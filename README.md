@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="docs/assets/dingo-mark.svg" alt="Dingo logo" width="128" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dingo-mark-dark.svg" />
+  <img src="docs/assets/dingo-mark-light.svg" alt="Dingo logo" width="172" />
+</picture>
 
 # dingo
 
