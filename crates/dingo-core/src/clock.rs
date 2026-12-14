@@ -263,15 +263,21 @@ mod tests {
     fn turn_time_context_reports_start_and_elapsed() {
         let started = 1_796_627_553_000; // 2026-12-07T10:12:33+03:00
         let now = started + 312_000;
-        let block = format_turn_time_context(now, started);
-        assert!(
-            block.contains("Current time: 2026-12-07T10:17:45+03:00"),
-            "{block}"
-        );
-        assert!(
-            block.contains("Run started at: 2026-12-07T10:12:33+03:00 (elapsed 5m 12s)"),
-            "{block}"
-        );
+        let clock = Arc::new(AdvancingClock {
+            now: AtomicI64::new(now),
+            offset: 3 * 3_600,
+        });
+        with_time_source(clock, || {
+            let block = format_turn_time_context(now, started);
+            assert!(
+                block.contains("Current time: 2026-12-07T10:17:45+03:00"),
+                "{block}"
+            );
+            assert!(
+                block.contains("Run started at: 2026-12-07T10:12:33+03:00 (elapsed 5m 12s)"),
+                "{block}"
+            );
+        });
     }
 
     #[test]
