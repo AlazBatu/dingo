@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Dingo — Multi-CLI Coding Agent Orchestrator">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141518"/>
+      <stop offset="55%" stop-color="#101114"/>
+      <stop offset="100%" stop-color="#0C0D10"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="22%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#F5C451" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#F5C451" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#F5C451" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="85%" cy="42%" r="36%">
+      <stop offset="0%" stop-color="#F5C451" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#F5C451" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="50%" stop-color="#F5C451"/>
+      <stop offset="100%" stop-color="#D99B26"/>
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#D99B26"/>
+      <stop offset="100%" stop-color="#9A6B12"/>
+    </linearGradient>
+    <linearGradient id="lineFade" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F5C451" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#F5C451" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#F5C451" stop-opacity="0.15"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.025" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="1" y="1" width="1198" height="338" rx="20" fill="url(#bg)" stroke="#262830" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="336" rx="19" fill="url(#grid)"/>
+  <rect x="2" y="2" width="1196" height="336" rx="19" fill="url(#glow)"/>
+  <rect x="2" y="2" width="1196" height="336" rx="19" fill="url(#glowRight)"/>
+
+  <!-- Top subtle accent hairline -->
+  <rect x="64" y="1" width="180" height="2.5" rx="1.25" fill="url(#gold)"/>
+
+  <!-- Left geometric Dingo emblem -->
+  <g transform="translate(76, 68)">
+    <!-- Outer badge frame -->
+    <rect x="0" y="0" width="144" height="144" rx="28" fill="#181A20" stroke="#2D303A" stroke-width="1.5"/>
+    <rect x="6" y="6" width="132" height="132" rx="22" fill="none" stroke="#F5C451" stroke-opacity="0.18" stroke-width="1"/>
+
+    <!-- Sharp geometric Dingo head -->
+    <g transform="translate(22, 20)">
+      <!-- Left ear -->
+      <polygon points="10,46 18,4 38,30" fill="url(#gold)"/>
+      <polygon points="16,40 20,15 32,31" fill="#181A20" opacity="0.72"/>
+      <!-- Right ear -->
+      <polygon points="90,46 82,4 62,30" fill="url(#gold)"/>
+      <polygon points="84,40 80,15 68,31" fill="#181A20" opacity="0.72"/>
+      <!-- Crown & cheeks -->
+      <polygon points="10,46 38,30 62,30 90,46 78,76 50,96 22,76" fill="url(#gold)"/>
+      <!-- Cheek shading facets -->
+      <polygon points="10,46 28,58 22,76" fill="url(#goldDark)" opacity="0.55"/>
+      <polygon points="90,46 72,58 78,76" fill="url(#goldDark)" opacity="0.55"/>
+      <!-- Snout bridge -->
+      <polygon points="38,30 62,30 56,70 44,70" fill="#FFE8A3" opacity="0.48"/>
+      <!-- Eyes -->
+      <polygon points="28,54 40,51 37,59 29,59" fill="#121316"/>
+      <polygon points="72,54 60,51 63,59 71,59" fill="#121316"/>
+      <!-- Eye glint -->
+      <circle cx="35" cy="54" r="1.4" fill="#FFE8A3"/>
+      <circle cx="65" cy="54" r="1.4" fill="#FFE8A3"/>
+      <!-- Nose -->
+      <polygon points="43,72 57,72 50,82" fill="#121316"/>
+      <!-- Jaw highlight -->
+      <polygon points="36,84 50,96 64,84 50,88" fill="#121316" opacity="0.28"/>
+    </g>
+  </g>
+
+  <!-- Main Title & Tagline -->
+  <g transform="translate(254, 108)">
+    <text x="0" y="0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" letter-spacing="3.2" fill="#F5C451">LOCAL MULTI-AGENT ORCHESTRATOR</text>
+    <text x="0" y="64" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-2" fill="#F5F6F8">DINGO</text>
+    <text x="0" y="102" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="19.5" font-weight="400" fill="#A1A6B3">Run Claude Code, Codex, OpenCode &amp; API models side-by-side</text>
+    <text x="0" y="128" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="19.5" font-weight="400" fill="#A1A6B3">in isolated git worktrees — with native TUI, Web UI &amp; OS sandbox.</text>
+  </g>
+
+  <!-- Right side: minimalist worktree / multi-agent topology graphic -->
+  <g transform="translate(838, 60)">
+    <rect x="0" y="0" width="302" height="178" rx="14" fill="#15171D" stroke="#262933" stroke-width="1.2"/>
+    <!-- Window dots -->
+    <circle cx="18" cy="18" r="3.5" fill="#3A3E4A"/>
+    <circle cx="31" cy="18" r="3.5" fill="#3A3E4A"/>
+    <circle cx="44" cy="18" r="3.5" fill="#3A3E4A"/>
+    <text x="284" y="22" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#6F7687">dingo daemon · :7878</text>
+    <line x1="0" y1="34" x2="302" y2="34" stroke="#232630" stroke-width="1"/>
+
+    <!-- Topology trunk and branches -->
+    <path d="M 36 62 L 36 146" stroke="#343846" stroke-width="2" stroke-linecap="round"/>
+    <path d="M 36 66 L 86 66" fill="none" stroke="#F5C451" stroke-opacity="0.55" stroke-width="2"/>
+    <path d="M 36 106 L 86 106" fill="none" stroke="#4ADE80" stroke-opacity="0.50" stroke-width="2"/>
+    <path d="M 36 146 L 86 146" fill="none" stroke="#60A5FA" stroke-opacity="0.45" stroke-width="2"/>
+
+    <!-- Trunk nodes -->
+    <circle cx="36" cy="66" r="5" fill="#F5C451"/>
+    <circle cx="36" cy="106" r="5" fill="#4ADE80"/>
+    <circle cx="36" cy="146" r="5" fill="#60A5FA"/>
+
+    <!-- Agent cards -->
+    <g transform="translate(90, 50)">
+      <rect width="194" height="30" rx="7" fill="#1C1F27" stroke="#F5C451" stroke-opacity="0.42" stroke-width="1"/>
+      <circle cx="14" cy="15" r="3.5" fill="#F5C451"/>
+      <text x="25" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#F3F4F6">claude</text>
+      <text x="182" y="19" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#F5C451">wt/auth-fix</text>
+    </g>
+    <g transform="translate(90, 90)">
+      <rect width="194" height="30" rx="7" fill="#1C1F27" stroke="#2D313D" stroke-width="1"/>
+      <circle cx="14" cy="15" r="3.5" fill="#4ADE80"/>
+      <text x="25" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#E5E7EB">codex</text>
+      <text x="182" y="19" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#4ADE80">tests ✓ 963</text>
+    </g>
+    <g transform="translate(90, 130)">
+      <rect width="194" height="30" rx="7" fill="#1C1F27" stroke="#2D313D" stroke-width="1"/>
+      <circle cx="14" cy="15" r="3.5" fill="#60A5FA"/>
+      <text x="25" y="19" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#E5E7EB">opencode</text>
+      <text x="182" y="19" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#93C5FD">wt/ui-diff</text>
+    </g>
+  </g>
+
+  <!-- Bottom capability pill bar -->
+  <g transform="translate(76, 272)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500">
+    <rect x="0" y="0" width="132" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="16" cy="15" r="3.5" fill="#F5C451"/>
+    <text x="28" y="19" fill="#D5D8E0">12 Adapters</text>
+
+    <rect x="144" y="0" width="166" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="160" cy="15" r="3.5" fill="#4ADE80"/>
+    <text x="172" y="19" fill="#D5D8E0">Git Worktrees</text>
+
+    <rect x="322" y="0" width="192" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="338" cy="15" r="3.5" fill="#60A5FA"/>
+    <text x="350" y="19" fill="#D5D8E0">Seatbelt / Landlock</text>
+
+    <rect x="526" y="0" width="176" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="542" cy="15" r="3.5" fill="#C084FC"/>
+    <text x="554" y="19" fill="#D5D8E0">TUI + Web UI</text>
+
+    <rect x="714" y="0" width="168" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="730" cy="15" r="3.5" fill="#FB923C"/>
+    <text x="742" y="19" fill="#D5D8E0">Local SQLite</text>
+
+    <rect x="894" y="0" width="154" height="30" rx="15" fill="#1A1C22" stroke="#2B2E38" stroke-width="1"/>
+    <circle cx="910" cy="15" r="3.5" fill="#F5C451"/>
+    <text x="922" y="19" fill="#D5D8E0">Rust · MIT</text>
+  </g>
+</svg>
