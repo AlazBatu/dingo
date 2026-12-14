@@ -2833,8 +2833,8 @@
     .skill-pack-body .skill-row { padding-left: 36px; }
 
     .brand .glyph.dingo {
-      width: 22px; height: 22px;
-      color: var(--accent);
+      width: 24px; height: 24px;
+      color: var(--accent-text);
     }
     .welcome-braille {
       display: inline-block;
@@ -3893,18 +3893,6 @@
       quota: 'M4 18A8 8 0 1 1 20 18M12 14L16.5 9.5M12 14A1.5 1.5 0 1 1 12 14.01',
       up: 'M18 15L12 9 6 15'
     };
-    function icon(name) {
-      var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('class', 'glyph ' + name);
-      svg.setAttribute('aria-hidden', 'true');
-      var path = document.createElementNS(svg.namespaceURI, 'path');
-      path.setAttribute('d', glyphs[name]);
-      svg.appendChild(path);
-      return svg;
-    }
-    document.querySelectorAll('[data-icon]').forEach(function (i) { i.replaceWith(icon(i.dataset.icon)); });
-
     var DINGO_PORTRAIT_BRAILLE = [
       '⠀⢀⡔⠓⠚⢢⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⡔⠓⠚⢢⡀⠀',
       '⢠⢎⡖⡀⢀⢰⡱⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⢎⡆⡀⢀⢰⡱⡄',
@@ -3922,6 +3910,64 @@
       '⠀⠀⠀⠀⠀⠀⠀⠀⠙⢳⣀⣀⣀⣉⡻⢞⣉⣀⣀⣀⡼⠋⠀⠀⠀⠀⠀⠀⠀⠀',
       '⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠯⣤⣤⣤⣤⠹⠉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀'
     ];
+    var _dingoBraillePath = null;
+    function getDingoBraillePath() {
+      if (_dingoBraillePath !== null) return _dingoBraillePath;
+      var bitPos = [
+        [0x01, 0, 0], [0x02, 0, 1], [0x04, 0, 2], [0x40, 0, 3],
+        [0x08, 1, 0], [0x10, 1, 1], [0x20, 1, 2], [0x80, 1, 3]
+      ];
+      var cellW = 10.2, cellH = 19.8, dotDx = 4.4, dotDy = 4.4, r = 3.05;
+      var pts = [], minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+      for (var row = 0; row < DINGO_PORTRAIT_BRAILLE.length; row++) {
+        var line = DINGO_PORTRAIT_BRAILLE[row];
+        for (var col = 0; col < line.length; col++) {
+          var code = line.charCodeAt(col);
+          if (code < 0x2800 || code > 0x28FF) continue;
+          var bits = code - 0x2800;
+          if (!bits) continue;
+          for (var b = 0; b < bitPos.length; b++) {
+            if (bits & bitPos[b][0]) {
+              var x = col * cellW + bitPos[b][1] * dotDx;
+              var y = row * cellH + bitPos[b][2] * dotDy;
+              pts.push([x, y]);
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+      }
+      var pad = 14, span = Math.max(maxX - minX, maxY - minY) + pad * 2;
+      var ox = (span - (maxX - minX)) / 2 - minX;
+      var oy = (span - (maxY - minY)) / 2 - minY;
+      var parts = [];
+      for (var i = 0; i < pts.length; i++) {
+        var cx = (pts[i][0] + ox).toFixed(1);
+        var cy = (pts[i][1] + oy).toFixed(1);
+        parts.push('M' + cx + ' ' + cy + 'm-' + r + ' 0a' + r + ' ' + r + ' 0 1 0 ' + (r * 2) + ' 0a' + r + ' ' + r + ' 0 1 0-' + (r * 2) + ' 0');
+      }
+      _dingoBraillePath = { d: parts.join(''), viewBox: '0 0 ' + span.toFixed(1) + ' ' + span.toFixed(1) };
+      return _dingoBraillePath;
+    }
+    function icon(name) {
+      var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'glyph ' + name);
+      svg.setAttribute('aria-hidden', 'true');
+      var path = document.createElementNS(svg.namespaceURI, 'path');
+      if (name === 'dingo') {
+        var b = getDingoBraillePath();
+        svg.setAttribute('viewBox', b.viewBox);
+        path.setAttribute('d', b.d);
+      } else {
+        svg.setAttribute('viewBox', '0 0 24 24');
+        path.setAttribute('d', glyphs[name]);
+      }
+      svg.appendChild(path);
+      return svg;
+    }
+    document.querySelectorAll('[data-icon]').forEach(function (i) { i.replaceWith(icon(i.dataset.icon)); });
     var DINGO_SLEEPING_BODY = [
       '⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⣀⡤⠤⠤⢤⣀⠀⠀⠀⠀⠀⠀',
       '⠀⠀⠀⠀⠀⢀⡤⠴⠯⠥⢚⣫⠏⠀⠀⠀⠀⠀⠙⠢⡀⠀⠀⠀',
