@@ -1,0 +1,909 @@
+//! OS-level process sandboxing for shell-spawning tools.
+//!
+//! - On macOS this wraps commands in `/usr/bin/sandbox-exec` with a Seatbelt profile
+//!   that denies all `file-write*` operations except under a small allowlist of scratch
+//!   directories, device files, and (in [`SandboxMode::WorkspaceWrite`]) the workspace
+//!   root and any extra writable paths.
+//! - On Linux [`apply_process_sandbox`] installs a Landlock ABI v1 ruleset in `pre_exec`
+//!   (read-only `/` + write allowlist for workspace/extra/scratch paths), degrading cleanly
+//!   when the host kernel does not support Landlock (`ENOSYS`/`EOPNOTSUPP`).
+//! - On other platforms commands are passed through unchanged.
+//!
+//! The mode is threaded process-wide via [`set_global_sandbox`] rather than through the
+//! (large) `RunOptions`/`ToolRunContext` structs. This keeps the change minimal at the
+//! cost of a single global value; the daemon re-sets it at the start of each run.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Path to the macOS Seatbelt profile compiler/runner.
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Directories that are always writable even in [`SandboxMode::ReadOnly`] so a shell can
+/// still create scratch/temporary files. These are fixed strings (never canonicalized) so
+/// the generated profile is deterministic across platforms.
+const SCRATCH_DIRS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
+
+/// Character/device files always writable for normal shell operation.
+const DEVICE_FILES: &[&str] = &[
+    "/dev/null",
+    "/dev/tty",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// Sandbox enforcement level for the `bash` tool and verification commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// No sandboxing; commands run unchanged.
+    #[default]
+    Off,
+    /// Writes are allowed under the workspace root, extra writable paths, and scratch dirs.
+    WorkspaceWrite,
+    /// No workspace writes; only scratch directories and device files remain writable.
+    ReadOnly,
+}
+
+/// Network policy applied inside the Seatbelt profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxNetwork {
+    /// Network access stays allowed.
+    #[default]
+    Allow,
+    /// All network operations are denied (`(deny network*)`).
+    Deny,
+}
+
+/// Sandbox configuration for the run executing on the current thread.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxConfig {
+    pub mode: SandboxMode,
+    pub extra_writable: Vec<PathBuf>,
+    pub network: SandboxNetwork,
+}
+
+thread_local! {
+    // Each run executes on its own thread (like the tool run context), so a thread-local keeps
+    // concurrent runs with different configs from affecting each other.
+    static THREAD_SANDBOX: RefCell<SandboxConfig> = RefCell::new(SandboxConfig::default());
+}
+
+/// Sets the sandbox configuration applied to shells spawned from the current thread.
+/// Called at the start of every run, so a stale value never carries over between runs.
+pub fn set_global_sandbox(
+    mode: SandboxMode,
+    extra_writable: Vec<PathBuf>,
+    network: SandboxNetwork,
+) {
+    THREAD_SANDBOX.with(|cell| {
+        *cell.borrow_mut() = SandboxConfig {
+            mode,
+            extra_writable,
+            network,
+        };
+    });
+}
+
+/// RAII guard that installs a thread-local sandbox configuration and restores the previous one
+/// on drop, preventing sandbox leakage across requests on shared threads.
+pub struct SandboxGuard {
+    previous: SandboxConfig,
+}
+
+impl Drop for SandboxGuard {
+    fn drop(&mut self) {
+        THREAD_SANDBOX.with(|cell| {
+            *cell.borrow_mut() = self.previous.clone();
+        });
+    }
+}
+
+/// Temporarily installs a sandbox configuration for the current thread until the returned guard
+/// is dropped.
+pub fn enter_sandbox(
+    mode: SandboxMode,
+    extra_writable: Vec<PathBuf>,
+    network: SandboxNetwork,
+) -> SandboxGuard {
+    let previous = THREAD_SANDBOX.with(|cell| {
+        let prev = cell.borrow().clone();
+        *cell.borrow_mut() = SandboxConfig {
+            mode,
+            extra_writable,
+            network,
+        };
+        prev
+    });
+    SandboxGuard { previous }
+}
+
+/// Returns the current thread's sandbox configuration (defaults to [`SandboxMode::Off`]).
+pub fn global_sandbox() -> SandboxConfig {
+    THREAD_SANDBOX.with(|cell| cell.borrow().clone())
+}
+
+/// Toolchain cache directories that must stay writable in [`SandboxMode::WorkspaceWrite`] so
+/// `cargo`, `npm`, `gradle`, and friends can populate their caches without tripping the
+/// `file-write*` deny rule. Only entries that already exist under `home` are returned.
+///
+/// Note: `.local/share` as a whole is intentionally NOT included because Dingo stores its own
+/// runtime state (`state.db`, `dingo.sock`, and worktrees) under `~/.local/share/dingo`.
+pub fn default_toolchain_writable(home: &Path) -> Vec<PathBuf> {
+    const TOOLCHAIN_DIRS: &[&str] = &[
+        ".cargo",
+        ".rustup",
+        ".npm",
+        ".cache",
+        ".gradle",
+        ".m2",
+        ".local/share/pnpm",
+        ".local/share/uv",
+        ".local/share/mise",
+        "Library/Caches",
+    ];
+    TOOLCHAIN_DIRS
+        .iter()
+        .map(|rel| home.join(rel))
+        .filter(|path| path.exists())
+        .collect()
+}
+
+/// Expands a leading `~` or `~/` to `home`; anything else is returned unchanged.
+pub fn expand_tilde(home: &Path, path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Resolves the full extra-writable path list for a run: the user-configured
+/// `sandbox_extra_writable` entries (`~` expanded) plus, in [`SandboxMode::WorkspaceWrite`],
+/// the existing built-in toolchain cache directories.
+pub fn extra_writable_paths(home: &Path, configured: &[String], mode: SandboxMode) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = configured.iter().map(|s| expand_tilde(home, s)).collect();
+    if mode == SandboxMode::WorkspaceWrite {
+        paths.extend(default_toolchain_writable(home));
+    }
+    paths
+}
+
+/// Wraps `program args...` in `sandbox-exec` when sandboxing is available and `mode` is not
+/// [`SandboxMode::Off`]. Returns `(program, args)` unchanged otherwise.
+pub fn wrap_command(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    program: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
+    wrap_command_with_denied_exec(
+        mode,
+        network,
+        workspace_root,
+        extra_writable,
+        program,
+        args,
+        &[],
+    )
+}
+
+/// Like [`wrap_command`], but also denies `process-exec` for every path in
+/// `denied_process_exec`. Later rules win in a Seatbelt profile, so these are emitted last.
+pub fn wrap_command_with_denied_exec(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    program: &str,
+    args: &[String],
+    denied_process_exec: &[PathBuf],
+) -> (String, Vec<String>) {
+    if mode == SandboxMode::Off || !sandbox_exec_available() {
+        return (program.to_owned(), args.to_vec());
+    }
+
+    let profile = build_profile_with_denied_exec(
+        mode,
+        network,
+        workspace_root,
+        extra_writable,
+        denied_process_exec,
+    );
+    let mut wrapped = Vec::with_capacity(args.len() + 3);
+    wrapped.push("-p".to_owned());
+    wrapped.push(profile);
+    wrapped.push(program.to_owned());
+    wrapped.extend_from_slice(args);
+    (SANDBOX_EXEC.to_owned(), wrapped)
+}
+
+/// Wraps a tool shell (`bash` tool, verification commands) and denies `process-exec` of the
+/// real agent CLI binaries, so `claude`/`opencode`/`agy`/`codex` cannot be started by absolute
+/// path either. Delegation still works through `dingo dispatch`, whose adapter processes the
+/// daemon spawns outside this sandbox.
+///
+/// Linux note: Landlock (ABI v1) can only allow, not revoke, execute access, so the hard exec
+/// boundary currently applies on macOS only; Linux keeps the `PATH` shims.
+fn allow_direct_cli_opt_out() -> bool {
+    std::env::var(crate::cli_shims::ALLOW_DIRECT_ENV)
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+}
+
+pub fn wrap_shell_command(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    program: &str,
+    args: &[String],
+) -> (String, Vec<String>) {
+    // Deliberate opt-out: the user exported this in Dingo's own environment. It is checked here,
+    // not inside the sandbox, so an agent cannot disable the hard boundary by exporting it in a
+    // command of its own.
+    if allow_direct_cli_opt_out() {
+        return wrap_command_with_denied_exec(
+            mode,
+            network,
+            workspace_root,
+            extra_writable,
+            program,
+            args,
+            &[],
+        );
+    }
+    let denied = crate::cli_shims::agent_cli_paths();
+    wrap_command_with_denied_exec(
+        mode,
+        network,
+        workspace_root,
+        extra_writable,
+        program,
+        args,
+        &denied,
+    )
+}
+
+/// Builds a deterministic Seatbelt profile for `mode`.
+///
+/// The profile starts with `(version 1)` and `(allow default)`, then denies every
+/// `file-write*` operation and re-allows writes only under the canonicalized workspace
+/// root (plus `extra_writable`) in [`SandboxMode::WorkspaceWrite`], the scratch
+/// directories, and the device files. [`SandboxMode::ReadOnly`] omits the workspace and
+/// extra writable paths. Quotes in any path are escaped.
+pub fn build_profile(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+) -> String {
+    build_profile_with_denied_exec(mode, network, workspace_root, extra_writable, &[])
+}
+
+/// Like [`build_profile`], plus `(deny process-exec (literal …))` rules for
+/// `denied_process_exec` (each path is canonicalized when possible).
+pub fn build_profile_with_denied_exec(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    denied_process_exec: &[PathBuf],
+) -> String {
+    let mut out = String::from("(version 1)\n(allow default)\n");
+    if mode == SandboxMode::Off {
+        return out;
+    }
+
+    out.push_str("(deny file-write*)\n");
+    if network == SandboxNetwork::Deny {
+        out.push_str("(deny network*)\n");
+    }
+
+    if mode == SandboxMode::WorkspaceWrite {
+        push_subpath_allow(&mut out, workspace_root);
+        for path in extra_writable {
+            push_subpath_allow(&mut out, path);
+        }
+    }
+
+    for dir in SCRATCH_DIRS {
+        push_subpath_allow(&mut out, Path::new(dir));
+    }
+    for dev in DEVICE_FILES {
+        out.push_str(&format!(
+            "(allow file-write* (literal \"{}\"))\n",
+            escape_path_str(dev)
+        ));
+    }
+    for path in denied_process_exec {
+        let canonical = canonicalize(path);
+        out.push_str(&format!(
+            "(deny process-exec (literal \"{}\"))\n",
+            escape_path_str(&canonical.to_string_lossy())
+        ));
+        if canonical != *path {
+            out.push_str(&format!(
+                "(deny process-exec (literal \"{}\"))\n",
+                escape_path_str(&path.to_string_lossy())
+            ));
+        }
+    }
+
+    out
+}
+
+/// Canonicalizes `path`, falling back to the input when it does not exist (e.g. a relative
+/// or not-yet-created workspace root). Seatbelt matches on resolved paths, so canonicalizing
+/// here keeps symlinked workspaces enforceable.
+fn canonicalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Escapes backslashes and double quotes so a path can be embedded verbatim in a Seatbelt string literal.
+fn escape_path_str(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn push_subpath_allow(out: &mut String, path: &Path) {
+    let canonical = canonicalize(path);
+    out.push_str(&format!(
+        "(allow file-write* (subpath \"{}\"))\n",
+        escape_path_str(&canonical.to_string_lossy())
+    ));
+}
+
+fn sandbox_exec_available() -> bool {
+    Path::new(SANDBOX_EXEC).exists()
+}
+
+/// Returns the deterministic list of writable paths enforced by Linux Landlock for `mode`.
+pub fn landlock_writable_paths(
+    mode: SandboxMode,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+) -> Vec<PathBuf> {
+    if mode == SandboxMode::Off {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if mode == SandboxMode::WorkspaceWrite {
+        paths.push(canonicalize(workspace_root));
+        for p in extra_writable {
+            paths.push(canonicalize(p));
+        }
+    }
+    for dir in ["/tmp", "/var/tmp"] {
+        paths.push(PathBuf::from(dir));
+    }
+    for dev in DEVICE_FILES {
+        paths.push(PathBuf::from(dev));
+    }
+    paths
+}
+
+/// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
+/// need write access to when running inside an OS sandbox.
+pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
+    let base = Path::new(binary)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(binary)
+        .to_ascii_lowercase();
+    let rels: &[&str] = match base.as_str() {
+        "claude" => &[".claude", ".claude.json", ".config/claude", ".cache/claude"],
+        "opencode" => &[
+            ".local/share/opencode",
+            ".config/opencode",
+            ".cache/opencode",
+        ],
+        "agy" => &[
+            ".gemini",
+            ".config/antigravity",
+            ".cache/antigravity",
+            "Library/Application Support/Antigravity",
+        ],
+        "codex" => &[".codex", ".config/codex"],
+        "gemini" => &[".gemini", ".config/gemini"],
+        _ => &[],
+    };
+    rels.iter()
+        .map(|rel| home.join(rel))
+        .filter(|path| path.exists())
+        .collect()
+}
+
+/// Wraps an external CLI `Command` (such as `claude`, `opencode`, `agy`) in the OS sandbox
+/// when `mode != SandboxMode::Off`, preserving network access, working directory, environment
+/// variables, and stdio piping while confining filesystem writes to `workspace_root`,
+/// `extra_writable`, and the vendor CLI's own state directories.
+pub fn sandbox_external_cli_command(
+    mut cmd: std::process::Command,
+    binary: &str,
+    workspace_root: &Path,
+) -> std::process::Command {
+    let cfg = global_sandbox();
+    if cfg.mode == SandboxMode::Off {
+        return cmd;
+    }
+
+    let mut writable = cfg.extra_writable.clone();
+    if let Some(home) = crate::config::user_home_dir() {
+        writable.extend(cli_state_writable_paths(&home, binary));
+    }
+    if let Some(ctx) = crate::tools::current_run_context() {
+        writable.push(ctx.data_dir);
+    }
+
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let (wrapped_prog, wrapped_args) = wrap_command(
+        cfg.mode,
+        SandboxNetwork::Allow,
+        workspace_root,
+        &writable,
+        &program,
+        &args,
+    );
+
+    if wrapped_prog != program {
+        let mut rebuilt = std::process::Command::new(wrapped_prog);
+        rebuilt.args(wrapped_args);
+        if let Some(dir) = cmd.get_current_dir() {
+            rebuilt.current_dir(dir);
+        } else {
+            rebuilt.current_dir(workspace_root);
+        }
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(val) => {
+                    rebuilt.env(k, val);
+                }
+                None => {
+                    rebuilt.env_remove(k);
+                }
+            }
+        }
+        rebuilt
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd = rebuilt;
+    }
+
+    apply_process_sandbox(&mut cmd, cfg.mode, workspace_root, &writable);
+    cmd
+}
+
+/// Applies in-process OS sandbox restrictions to `cmd` before `exec`.
+///
+/// On Linux this installs a Landlock ABI v1 filesystem ruleset (`pre_exec`); on macOS
+/// sandboxing is already applied via [`wrap_command`] (`sandbox-exec`), so this is a no-op.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_process_sandbox(
+    _cmd: &mut std::process::Command,
+    _mode: SandboxMode,
+    _workspace_root: &Path,
+    _extra_writable: &[PathBuf],
+) {
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_process_sandbox(
+    cmd: &mut std::process::Command,
+    mode: SandboxMode,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    if mode == SandboxMode::Off {
+        return;
+    }
+
+    let writable: Vec<(CString, bool)> =
+        landlock_writable_paths(mode, workspace_root, extra_writable)
+            .into_iter()
+            .filter_map(|p| {
+                let is_dir = p.is_dir();
+                let cstr = CString::new(p.as_os_str().as_bytes()).ok()?;
+                Some((cstr, is_dir))
+            })
+            .collect();
+    let root_cstr = CString::new("/").expect("static root path");
+
+    // SAFETY: only async-signal-safe syscalls (prctl, open, syscall, close) run inside pre_exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            linux_landlock::enforce(&root_cstr, &writable);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_landlock {
+    use std::ffi::CStr;
+
+    // Landlock ABI v1 access flags (include/uapi/linux/landlock.h).
+    const ACCESS_FS_EXECUTE: u64 = 1 << 0;
+    const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    const ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    const ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+    const ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+    const ACCESS_FS_MAKE_CHAR: u64 = 1 << 6;
+    const ACCESS_FS_MAKE_DIR: u64 = 1 << 7;
+    const ACCESS_FS_MAKE_REG: u64 = 1 << 8;
+    const ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
+    const ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
+    const ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
+    const ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+
+    const HANDLED_ACCESS_FS_V1: u64 = ACCESS_FS_EXECUTE
+        | ACCESS_FS_WRITE_FILE
+        | ACCESS_FS_READ_FILE
+        | ACCESS_FS_READ_DIR
+        | ACCESS_FS_REMOVE_DIR
+        | ACCESS_FS_REMOVE_FILE
+        | ACCESS_FS_MAKE_CHAR
+        | ACCESS_FS_MAKE_DIR
+        | ACCESS_FS_MAKE_REG
+        | ACCESS_FS_MAKE_SOCK
+        | ACCESS_FS_MAKE_FIFO
+        | ACCESS_FS_MAKE_BLOCK
+        | ACCESS_FS_MAKE_SYM;
+
+    const READ_ONLY_ACCESS: u64 = ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
+    const FILE_WRITE_ACCESS: u64 = ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE | ACCESS_FS_EXECUTE;
+    const RULE_PATH_BENEATH: u32 = 1;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    unsafe fn add_path_rule(ruleset_fd: i32, path: &CStr, allowed_access: u64) {
+        let fd = libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let rule = PathBeneathAttr {
+            allowed_access,
+            parent_fd: fd,
+        };
+        let _ = libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset_fd,
+            RULE_PATH_BENEATH,
+            &rule as *const PathBeneathAttr,
+            0u32,
+        );
+        libc::close(fd);
+    }
+
+    /// Best-effort Landlock enforcement: silently no-ops on kernels without Landlock support.
+    pub(super) unsafe fn enforce(root: &CStr, writable: &[(std::ffi::CString, bool)]) {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return;
+        }
+        let attr = RulesetAttr {
+            handled_access_fs: HANDLED_ACCESS_FS_V1,
+        };
+        let ruleset_fd = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr as *const RulesetAttr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        ) as i32;
+        if ruleset_fd < 0 {
+            return;
+        }
+        add_path_rule(ruleset_fd, root, READ_ONLY_ACCESS);
+        for (path, is_dir) in writable {
+            let access = if *is_dir {
+                HANDLED_ACCESS_FS_V1
+            } else {
+                FILE_WRITE_ACCESS
+            };
+            add_path_rule(ruleset_fd, path, access);
+        }
+        let _ = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32);
+        libc::close(ruleset_fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_profile_is_permissive() {
+        let profile = build_profile(
+            SandboxMode::Off,
+            SandboxNetwork::Allow,
+            Path::new("/x"),
+            &[],
+        );
+        assert!(profile.starts_with("(version 1)\n(allow default)\n"));
+        assert!(!profile.contains("(deny file-write*)"));
+    }
+
+    #[test]
+    fn workspace_write_profile_allows_workspace_and_scratch() {
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/does/not/exist/ws"),
+            &[],
+        );
+        assert!(profile.contains("(version 1)\n(allow default)\n(deny file-write*)\n"));
+        assert!(profile.contains("(allow file-write* (subpath \"/does/not/exist/ws\"))\n"));
+        // `/tmp` is a symlink on macOS; the profile always carries the resolved path.
+        assert!(profile.contains("(allow file-write* (subpath \"/private/tmp\"))\n"));
+        assert!(profile.contains("(allow file-write* (subpath \"/private/var/folders\"))\n"));
+        assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))\n"));
+        assert!(profile.contains("(allow file-write* (literal \"/dev/tty\"))\n"));
+    }
+
+    #[test]
+    fn landlock_writable_paths_respect_mode() {
+        assert!(landlock_writable_paths(SandboxMode::Off, Path::new("/ws"), &[]).is_empty());
+
+        let ro = landlock_writable_paths(
+            SandboxMode::ReadOnly,
+            Path::new("/ws"),
+            &[PathBuf::from("/extra")],
+        );
+        assert!(!ro.iter().any(|p| p == Path::new("/ws")));
+        assert!(!ro.iter().any(|p| p == Path::new("/extra")));
+        assert!(ro.iter().any(|p| p == Path::new("/tmp")));
+        assert!(ro.iter().any(|p| p == Path::new("/dev/null")));
+
+        let ww = landlock_writable_paths(
+            SandboxMode::WorkspaceWrite,
+            Path::new("/does/not/exist/ws"),
+            &[PathBuf::from("/does/not/exist/extra")],
+        );
+        assert!(ww.iter().any(|p| p == Path::new("/does/not/exist/ws")));
+        assert!(ww.iter().any(|p| p == Path::new("/does/not/exist/extra")));
+        assert!(ww.iter().any(|p| p == Path::new("/tmp")));
+    }
+
+    #[test]
+    fn cli_state_writable_paths_returns_only_existing_vendor_dirs() {
+        let home = std::env::temp_dir().join(format!("dingo-cli-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".claude")).expect("create .claude");
+        std::fs::create_dir_all(home.join(".config/opencode")).expect("create opencode");
+
+        let claude_paths = cli_state_writable_paths(&home, "/usr/local/bin/claude");
+        assert_eq!(claude_paths, vec![home.join(".claude")]);
+
+        let opencode_paths = cli_state_writable_paths(&home, "opencode");
+        assert_eq!(opencode_paths, vec![home.join(".config/opencode")]);
+
+        assert!(cli_state_writable_paths(&home, "unknown-cli").is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn deny_network_profile_includes_deny_network_rule() {
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Deny,
+            Path::new("/ws"),
+            &[],
+        );
+        assert!(profile.contains("(deny file-write*)\n(deny network*)\n"));
+
+        let allowed = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/ws"),
+            &[],
+        );
+        assert!(!allowed.contains("(deny network*)"));
+    }
+
+    #[test]
+    fn read_only_profile_omits_workspace_and_extra_writable() {
+        let extra = PathBuf::from("/does/not/exist/extra");
+        let profile = build_profile(
+            SandboxMode::ReadOnly,
+            SandboxNetwork::Allow,
+            Path::new("/does/not/exist/ws"),
+            &[extra],
+        );
+        assert!(profile.contains("(deny file-write*)\n"));
+        assert!(!profile.contains("/does/not/exist/ws"));
+        assert!(!profile.contains("/does/not/exist/extra"));
+        assert!(profile.contains("(allow file-write* (subpath \"/private/tmp\"))\n"));
+        assert!(profile.contains("(allow file-write* (literal \"/dev/null\"))\n"));
+    }
+
+    #[test]
+    fn workspace_write_profile_includes_extra_writable() {
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/does/not/exist/ws"),
+            &[PathBuf::from("/does/not/exist/extra")],
+        );
+        assert!(profile.contains("(allow file-write* (subpath \"/does/not/exist/extra\"))\n"));
+    }
+
+    #[test]
+    fn profile_escapes_quotes_in_paths() {
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/a\"b"),
+            &[PathBuf::from("/c\"d")],
+        );
+        assert!(profile.contains("(allow file-write* (subpath \"/a\\\"b\"))\n"));
+        assert!(profile.contains("(allow file-write* (subpath \"/c\\\"d\"))\n"));
+    }
+
+    #[test]
+    fn profile_denies_exec_of_agent_cli_paths() {
+        let denied = vec![
+            PathBuf::from("/does/not/exist/bin/claude"),
+            PathBuf::from("/does/not/exist/bin/opencode"),
+        ];
+        let profile = build_profile_with_denied_exec(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/ws"),
+            &[],
+            &denied,
+        );
+        assert!(profile.contains("(deny process-exec (literal \"/does/not/exist/bin/claude\"))\n"));
+        assert!(
+            profile.contains("(deny process-exec (literal \"/does/not/exist/bin/opencode\"))\n")
+        );
+        // The deny must come after `(allow default)`, since the last matching rule wins.
+        let allow_at = profile.find("(allow default)").expect("allow default");
+        let deny_at = profile
+            .find("(deny process-exec")
+            .expect("deny process-exec");
+        assert!(deny_at > allow_at);
+
+        // No deny rules when the list is empty.
+        let plain = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/ws"),
+            &[],
+        );
+        assert!(!plain.contains("(deny process-exec"));
+    }
+
+    #[test]
+    fn wrap_command_off_returns_unchanged() {
+        let args = vec!["-c".to_owned(), "echo hi".to_owned()];
+        let (program, wrapped) = wrap_command(
+            SandboxMode::Off,
+            SandboxNetwork::Allow,
+            Path::new("/x"),
+            &[],
+            "sh",
+            &args,
+        );
+        assert_eq!(program, "sh");
+        assert_eq!(wrapped, args);
+    }
+
+    #[test]
+    fn default_toolchain_writable_returns_only_existing_dirs() {
+        let home = std::env::temp_dir().join(format!("dingo-sandbox-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".cargo")).expect("create .cargo");
+        std::fs::create_dir_all(home.join("Library/Caches")).expect("create Library/Caches");
+
+        let dirs = default_toolchain_writable(&home);
+        let mut expected = vec![
+            home.join(".cargo"),
+            home.join(".rustup"),
+            home.join(".npm"),
+            home.join(".cache"),
+            home.join(".gradle"),
+            home.join(".m2"),
+            home.join(".local/share/pnpm"),
+            home.join(".local/share/uv"),
+            home.join(".local/share/mise"),
+            home.join("Library/Caches"),
+        ];
+        expected.retain(|p| p.exists());
+        assert_eq!(dirs, expected);
+        assert_eq!(dirs.len(), 2);
+        assert!(!dirs.contains(&home.join(".local/share")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn escape_path_str_escapes_backslashes_before_quotes() {
+        assert_eq!(
+            escape_path_str(r#"/tmp/a\"(allow default)"#),
+            r#"/tmp/a\\\"(allow default)"#
+        );
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new(r#"/tmp/evil\"(allow file-write*)"#),
+            &[],
+        );
+        assert!(profile.contains(r#"(subpath "/tmp/evil\\\"(allow file-write*)")"#));
+    }
+
+    #[test]
+    fn enter_sandbox_restores_previous_config_on_drop() {
+        set_global_sandbox(SandboxMode::ReadOnly, vec![], SandboxNetwork::Deny);
+        {
+            let _guard = enter_sandbox(
+                SandboxMode::WorkspaceWrite,
+                vec![PathBuf::from("/tmp/x")],
+                SandboxNetwork::Allow,
+            );
+            assert_eq!(global_sandbox().mode, SandboxMode::WorkspaceWrite);
+            assert_eq!(global_sandbox().network, SandboxNetwork::Allow);
+        }
+        assert_eq!(global_sandbox().mode, SandboxMode::ReadOnly);
+        assert_eq!(global_sandbox().network, SandboxNetwork::Deny);
+        set_global_sandbox(SandboxMode::Off, vec![], SandboxNetwork::Allow);
+    }
+
+    #[test]
+    fn expand_tilde_handles_bare_and_prefixed() {
+        let home = Path::new("/Users/alice");
+        assert_eq!(expand_tilde(home, "~"), PathBuf::from("/Users/alice"));
+        assert_eq!(
+            expand_tilde(home, "~/foo/bar"),
+            PathBuf::from("/Users/alice/foo/bar")
+        );
+        assert_eq!(expand_tilde(home, "/abs/path"), PathBuf::from("/abs/path"));
+        assert_eq!(expand_tilde(home, "rel/path"), PathBuf::from("rel/path"));
+    }
+
+    #[test]
+    fn extra_writable_paths_adds_toolchain_only_in_workspace_write() {
+        let home = std::env::temp_dir().join(format!("dingo-sandbox-ew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".cargo")).expect("create .cargo");
+
+        let configured = vec!["~/extra".to_owned(), "/abs/other".to_owned()];
+        let ww = extra_writable_paths(&home, &configured, SandboxMode::WorkspaceWrite);
+        assert!(ww.contains(&home.join("extra")));
+        assert!(ww.contains(&PathBuf::from("/abs/other")));
+        assert!(ww.contains(&home.join(".cargo")));
+
+        let ro = extra_writable_paths(&home, &configured, SandboxMode::ReadOnly);
+        assert!(ro.contains(&home.join("extra")));
+        assert!(!ro.contains(&home.join(".cargo")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

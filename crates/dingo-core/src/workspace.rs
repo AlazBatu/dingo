@@ -1,0 +1,1590 @@
+//! Git worktree isolation, merge policy contracts, and deterministic verification.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::process::{run_command_capture, RunCommandOptions};
+
+/// Determines whether a verified run requires explicit merge approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePolicy {
+    #[default]
+    ManualApproval,
+    AutoMerge,
+}
+
+impl MergePolicy {
+    /// Returns the canonical snake_case representation for persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualApproval => "manual_approval",
+            Self::AutoMerge => "auto_merge",
+        }
+    }
+}
+
+/// Error returned when parsing an unknown merge policy value.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid merge policy '{0}'")]
+pub struct ParseMergePolicyError(String);
+
+impl FromStr for MergePolicy {
+    type Err = ParseMergePolicyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "manual_approval" => Ok(Self::ManualApproval),
+            "auto_merge" => Ok(Self::AutoMerge),
+            other => Err(ParseMergePolicyError(other.to_owned())),
+        }
+    }
+}
+
+/// Captured outcome of running a single deterministic verification command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationResult {
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub passed: bool,
+}
+
+/// Detected git repository metadata for creating isolated worktrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepoInfo {
+    pub repo_root: PathBuf,
+    pub base_branch: String,
+    pub base_commit: String,
+}
+
+/// Handle to an active isolated git worktree created for a single run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeHandle {
+    pub repo_root: PathBuf,
+    pub worktree_path: PathBuf,
+    pub branch_name: String,
+    pub base_branch: String,
+    pub base_commit: String,
+}
+
+/// Errors returned while running verification commands or managing workspaces.
+#[derive(Debug, Error)]
+pub enum WorkspaceError {
+    #[error("failed to execute workspace command: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("git {action} failed: {stderr}")]
+    GitFailed { action: String, stderr: String },
+
+    #[error("{0} is not inside a git repository")]
+    NotAGitRepo(PathBuf),
+}
+
+fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(WorkspaceError::GitFailed {
+            action: args.join(" "),
+            stderr: detail,
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    Ok(run_git_raw(dir, args)?.trim().to_owned())
+}
+
+/// Detects whether `dir` belongs to a git repository with at least one commit (`HEAD`).
+pub fn detect_git_repo(dir: &Path) -> Option<GitRepoInfo> {
+    let repo_root = run_git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    let base_commit = run_git(dir, &["rev-parse", "--verify", "HEAD"]).ok()?;
+    let branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    let base_branch = if branch == "HEAD" {
+        base_commit.clone()
+    } else {
+        branch
+    };
+
+    Some(GitRepoInfo {
+        repo_root: PathBuf::from(repo_root),
+        base_branch,
+        base_commit,
+    })
+}
+
+/// Creates an isolated git worktree `<data_dir>/worktrees/<short_id>` on branch `dingo/<short_id>`.
+pub fn create_worktree(
+    repo: &GitRepoInfo,
+    data_dir: &Path,
+    run_id: &str,
+) -> Result<WorktreeHandle, WorkspaceError> {
+    let short_id: String = run_id.chars().take(8).collect();
+    let worktrees_dir = data_dir.join("worktrees");
+    fs::create_dir_all(&worktrees_dir)?;
+
+    let worktree_path = worktrees_dir.join(&short_id);
+    let branch_name = format!("dingo/{short_id}");
+
+    let worktree_str = worktree_path.to_string_lossy().into_owned();
+    run_git(
+        &repo.repo_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch_name,
+            &worktree_str,
+            &repo.base_commit,
+        ],
+    )?;
+
+    Ok(WorktreeHandle {
+        repo_root: repo.repo_root.clone(),
+        worktree_path,
+        branch_name,
+        base_branch: repo.base_branch.clone(),
+        base_commit: repo.base_commit.clone(),
+    })
+}
+
+/// Reconstructs a [`WorktreeHandle`] from persisted run metadata for follow-up runs.
+pub fn reconstruct_worktree_handle(
+    project_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    base_branch: &str,
+) -> Option<WorktreeHandle> {
+    if !worktree_path.exists() {
+        return None;
+    }
+    let repo_root_str = run_git(project_root, &["rev-parse", "--show-toplevel"]).ok()?;
+    let repo_root = PathBuf::from(repo_root_str);
+    let base_commit = run_git(&repo_root, &["merge-base", base_branch, branch_name])
+        .or_else(|_| run_git(&repo_root, &["rev-parse", "--verify", base_branch]))
+        .ok()?;
+    Some(WorktreeHandle {
+        repo_root,
+        worktree_path: worktree_path.to_path_buf(),
+        branch_name: branch_name.to_owned(),
+        base_branch: base_branch.to_owned(),
+        base_commit,
+    })
+}
+
+/// Stages and commits any uncommitted changes in the worktree, returning `true` if commits exist ahead of `base_commit`.
+pub fn commit_worktree_changes(
+    handle: &WorktreeHandle,
+    message: &str,
+) -> Result<bool, WorkspaceError> {
+    let status = run_git(&handle.worktree_path, &["status", "--porcelain"])?;
+    if !status.is_empty() {
+        run_git(&handle.worktree_path, &["add", "-A"])?;
+        run_git(
+            &handle.worktree_path,
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "commit",
+                "-m",
+                message,
+            ],
+        )?;
+    }
+
+    let range = format!("{}..HEAD", handle.base_commit);
+    let count_str = run_git(&handle.worktree_path, &["rev-list", "--count", &range])?;
+    let count: u64 = count_str.trim().parse().unwrap_or(0);
+    Ok(count > 0)
+}
+
+/// Lists repo-relative paths changed in the worktree.
+///
+/// Combines uncommitted `git status --porcelain` entries (rename `old -> new` maps to `new`) with
+/// `git diff --name-only <base_commit>..HEAD`, deduplicated in first-seen order.
+pub fn worktree_changed_paths(handle: &WorktreeHandle) -> Result<Vec<String>, WorkspaceError> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut push_unique = |path: &str| {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !paths.iter().any(|seen| seen == trimmed) {
+            paths.push(trimmed.to_owned());
+        }
+    };
+
+    let status = run_git_raw(
+        &handle.worktree_path,
+        &["-c", "core.quotepath=false", "status", "--porcelain"],
+    )?;
+    for line in status.lines() {
+        // Porcelain v1: "XY <path>" or "XY <old> -> <new>".
+        let entry = line.get(3..).unwrap_or("").trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let path = entry.rsplit(" -> ").next().unwrap_or(entry);
+        push_unique(path);
+    }
+
+    let range = format!("{}..HEAD", handle.base_commit);
+    let diff = run_git_raw(
+        &handle.worktree_path,
+        &["-c", "core.quotepath=false", "diff", "--name-only", &range],
+    )?;
+    for line in diff.lines() {
+        push_unique(line);
+    }
+
+    Ok(paths)
+}
+
+/// Returns the `git diff` (or `--stat`) between `base_ref` and `branch_name`.
+pub fn diff_worktree_branch(
+    repo_root: &Path,
+    base_ref: &str,
+    branch_name: &str,
+    stat_only: bool,
+) -> Result<String, WorkspaceError> {
+    let range = format!("{base_ref}...{branch_name}");
+    // Pin every output-affecting option so the same commits always produce byte-identical text,
+    // regardless of user/global git config (color, prefixes, renames, abbrev, external diff).
+    let mut args = vec!["diff"];
+    args.extend_from_slice(DETERMINISTIC_DIFF_FLAGS);
+    if stat_only {
+        args.push("--stat");
+    }
+    args.push(&range);
+    run_git(repo_root, &args)
+}
+
+/// Per-file counts for the inspector. Git uses "-" for binary files.
+#[derive(Debug, Serialize)]
+pub struct FileStat {
+    pub name: String,
+    pub add: Option<u64>,
+    pub del: Option<u64>,
+}
+
+/// Use the same branch range as the review pane without generating a patch.
+pub fn branch_file_stats(
+    repo_root: &Path,
+    base_ref: &str,
+    branch_name: &str,
+) -> Result<Vec<FileStat>, WorkspaceError> {
+    let range = format!("{base_ref}...{branch_name}");
+    let mut args = vec!["diff"];
+    args.extend_from_slice(DETERMINISTIC_DIFF_FLAGS);
+    args.extend(["--numstat", "-z", &range]);
+    let output = run_git(repo_root, &args)?;
+    Ok(output
+        .split_terminator('\0')
+        .filter_map(|record| {
+            let mut fields = record.splitn(3, '\t');
+            Some(FileStat {
+                add: fields.next()?.parse().ok(),
+                del: fields.next()?.parse().ok(),
+                name: fields.next()?.to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// Flags that make `git diff` output independent of user configuration.
+const DETERMINISTIC_DIFF_FLAGS: &[&str] = &[
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--full-index",
+    "--diff-algorithm=myers",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Merges `branch_name` into `base_branch` in `repo_root`, then cleans up the worktree and branch.
+pub fn merge_worktree_branch(
+    repo_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: &str,
+    base_branch: &str,
+) -> Result<(), WorkspaceError> {
+    merge_worktree_branch_with_options(repo_root, worktree_path, branch_name, base_branch, false)
+}
+
+/// Summarizes `git status --porcelain` output for an error message: the number of paths plus the
+/// first few, so a blocked merge names what to commit or stash instead of only saying "dirty".
+fn summarize_porcelain(porcelain: &str) -> String {
+    const MAX_LISTED: usize = 5;
+    let paths: Vec<&str> = porcelain
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.get(3..).unwrap_or(line).trim())
+        .filter(|path| !path.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return "no paths reported".to_owned();
+    }
+    let listed: Vec<&str> = paths.iter().take(MAX_LISTED).copied().collect();
+    let extra = paths.len().saturating_sub(listed.len());
+    let mut out = format!("{} path(s): {}", paths.len(), listed.join(", "));
+    if extra > 0 {
+        out.push_str(&format!(" (+{extra} more)"));
+    }
+    out
+}
+
+/// Merges `branch_name` into `base_branch` (optionally squashing commits), then cleans up worktree and branch.
+pub fn merge_worktree_branch_with_options(
+    repo_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: &str,
+    base_branch: &str,
+    squash: bool,
+) -> Result<(), WorkspaceError> {
+    let dirty = run_git_raw(
+        repo_root,
+        &["-c", "core.quotepath=false", "status", "--porcelain"],
+    )?;
+    if !dirty.trim().is_empty() {
+        return Err(WorkspaceError::GitFailed {
+            action: "merge preflight".to_owned(),
+            stderr: format!(
+                "repository working tree is dirty; commit or stash changes before merging ({})",
+                summarize_porcelain(&dirty)
+            ),
+        });
+    }
+
+    if let Some(wt_path) = worktree_path {
+        if worktree_has_uncommitted_changes(wt_path) {
+            return Err(WorkspaceError::GitFailed {
+                action: "merge preflight".to_owned(),
+                stderr: "worktree has uncommitted changes; commit or discard them before merging"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let current_branch = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if current_branch != base_branch {
+        return Err(WorkspaceError::GitFailed {
+            action: "merge preflight".to_owned(),
+            stderr: format!(
+                "checked-out branch is '{current_branch}', expected '{base_branch}'; checkout '{base_branch}' before merging"
+            ),
+        });
+    }
+
+    if squash {
+        if let Err(err) = run_git(repo_root, &["merge", "--squash", branch_name]) {
+            let _ = run_git(repo_root, &["reset", "--merge"]);
+            return Err(err);
+        }
+        let has_staged = !Command::new("git")
+            .args(["diff", "--cached", "--quiet"])
+            .current_dir(repo_root)
+            .status()?
+            .success();
+        if has_staged {
+            let msg = format!("Squash merge {branch_name} via Dingo");
+            if let Err(err) = run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "user.name=dingo",
+                    "-c",
+                    "user.email=dingo@local",
+                    "commit",
+                    "-m",
+                    &msg,
+                ],
+            ) {
+                let _ = run_git(repo_root, &["reset", "--merge"]);
+                return Err(err);
+            }
+        }
+    } else {
+        let merge_msg = format!("Merge {branch_name} via Dingo");
+        if let Err(err) = run_git(
+            repo_root,
+            &["merge", "--no-ff", branch_name, "-m", &merge_msg],
+        ) {
+            if run_git(repo_root, &["merge", "--abort"]).is_err() {
+                let _ = run_git(repo_root, &["reset", "--merge"]);
+            }
+            return Err(err);
+        }
+    }
+
+    let _ = backup_branch_to_trash(repo_root, branch_name);
+
+    if let Some(wt_path) = worktree_path {
+        if wt_path.exists() {
+            let wt_str = wt_path.to_string_lossy().into_owned();
+            run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
+        }
+    }
+
+    let ref_name = format!("refs/heads/{branch_name}");
+    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+        let delete_flag = if squash { "-D" } else { "-d" };
+        run_git(repo_root, &["branch", delete_flag, branch_name])?;
+    }
+
+    Ok(())
+}
+
+/// Snapshot metadata produced by [`create_checkpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointInfo {
+    pub ref_name: String,
+    pub commit_sha: String,
+}
+
+fn run_git_with_index(
+    dir: &Path,
+    index_file: &Path,
+    args: &[&str],
+) -> Result<String, WorkspaceError> {
+    let output = Command::new("git")
+        .args(args)
+        .env("GIT_INDEX_FILE", index_file)
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(WorkspaceError::GitFailed {
+            action: args.join(" "),
+            stderr: detail,
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Creates a lightweight git ref snapshot of `work_dir` (including untracked files) without touching `HEAD`.
+pub fn create_checkpoint(
+    work_dir: &Path,
+    run_id: &str,
+    turn_seq: u32,
+) -> Result<CheckpointInfo, WorkspaceError> {
+    let Some(_repo) = detect_git_repo(work_dir) else {
+        return Err(WorkspaceError::NotAGitRepo(work_dir.to_path_buf()));
+    };
+
+    let short_id = &run_id[..run_id.len().min(8)];
+    let ref_name = format!("refs/dingo/checkpoints/{short_id}/{turn_seq}");
+    let head_sha = run_git(work_dir, &["rev-parse", "HEAD"])?;
+    let dirty = run_git(work_dir, &["status", "--porcelain"])?;
+
+    let commit_sha = if dirty.is_empty() {
+        head_sha
+    } else {
+        let idx_path = env::temp_dir().join(format!("dingo-idx-{}", Uuid::new_v4()));
+        let res = (|| -> Result<String, WorkspaceError> {
+            run_git_with_index(work_dir, &idx_path, &["read-tree", "HEAD"])?;
+            run_git_with_index(work_dir, &idx_path, &["add", "-A"])?;
+            let tree = run_git_with_index(work_dir, &idx_path, &["write-tree"])?;
+            let msg = format!("dingo checkpoint {short_id}#{turn_seq}");
+            run_git(
+                work_dir,
+                &[
+                    "-c",
+                    "user.name=dingo",
+                    "-c",
+                    "user.email=dingo@local",
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &head_sha,
+                    "-m",
+                    &msg,
+                ],
+            )
+        })();
+        let _ = fs::remove_file(&idx_path);
+        res?
+    };
+
+    run_git(work_dir, &["update-ref", &ref_name, &commit_sha])?;
+    Ok(CheckpointInfo {
+        ref_name,
+        commit_sha,
+    })
+}
+
+/// Restores `work_dir` to `commit_sha` and removes untracked files created after that snapshot.
+pub fn rewind_to_checkpoint(work_dir: &Path, commit_sha: &str) -> Result<(), WorkspaceError> {
+    run_git(work_dir, &["reset", "--hard", commit_sha])?;
+    run_git(work_dir, &["clean", "-fd"])?;
+    Ok(())
+}
+
+/// Input entry for [`process_merge_queue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueItem {
+    pub run_id: String,
+    pub worktree_path: PathBuf,
+    pub branch_name: String,
+    pub base_branch: String,
+}
+
+/// Per-item status returned by [`process_merge_queue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeQueueStatus {
+    Merged,
+    Conflict(String),
+    VerificationFailed(String),
+    Error(String),
+}
+
+/// Result of attempting to rebase, verify, and merge one branch in [`process_merge_queue`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueOutcome {
+    pub run_id: String,
+    pub branch_name: String,
+    pub status: MergeQueueStatus,
+}
+
+/// Sequentially rebases each worktree onto `base_branch`, runs verification commands, and merges cleanly.
+pub fn process_merge_queue(
+    repo_root: &Path,
+    items: &[MergeQueueItem],
+    verify_commands: &[String],
+    squash: bool,
+) -> Vec<MergeQueueOutcome> {
+    let mut outcomes = Vec::with_capacity(items.len());
+    for item in items {
+        if item.worktree_path.exists() {
+            if let Err(err) = run_git(&item.worktree_path, &["rebase", &item.base_branch]) {
+                let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
+                outcomes.push(MergeQueueOutcome {
+                    run_id: item.run_id.clone(),
+                    branch_name: item.branch_name.clone(),
+                    status: MergeQueueStatus::Conflict(err.to_string()),
+                });
+                continue;
+            }
+            if !verify_commands.is_empty() {
+                match run_verification_commands(&item.worktree_path, verify_commands) {
+                    Ok(results) => {
+                        if let Some(failed) = results.into_iter().find(|r| !r.passed) {
+                            outcomes.push(MergeQueueOutcome {
+                                run_id: item.run_id.clone(),
+                                branch_name: item.branch_name.clone(),
+                                status: MergeQueueStatus::VerificationFailed(failed.command),
+                            });
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        outcomes.push(MergeQueueOutcome {
+                            run_id: item.run_id.clone(),
+                            branch_name: item.branch_name.clone(),
+                            status: MergeQueueStatus::Error(err.to_string()),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let wt_opt = if item.worktree_path.exists() {
+            Some(item.worktree_path.as_path())
+        } else {
+            None
+        };
+        match merge_worktree_branch_with_options(
+            repo_root,
+            wt_opt,
+            &item.branch_name,
+            &item.base_branch,
+            squash,
+        ) {
+            Ok(()) => outcomes.push(MergeQueueOutcome {
+                run_id: item.run_id.clone(),
+                branch_name: item.branch_name.clone(),
+                status: MergeQueueStatus::Merged,
+            }),
+            Err(err) => outcomes.push(MergeQueueOutcome {
+                run_id: item.run_id.clone(),
+                branch_name: item.branch_name.clone(),
+                status: MergeQueueStatus::Error(err.to_string()),
+            }),
+        }
+    }
+    outcomes
+}
+
+/// Ensures `entry` is listed in `<repo>/.git/info/exclude` (no-op outside a git repo).
+pub fn ensure_git_info_exclude(project_root: &Path, entry: &str) {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(exclude_rel) = run_git(project_root, &["rev-parse", "--git-path", "info/exclude"])
+    else {
+        return;
+    };
+    let exclude_path = {
+        let p = PathBuf::from(exclude_rel.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            project_root.join(p)
+        }
+    };
+    if let Some(parent) = exclude_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == trimmed) {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(trimmed);
+    updated.push('\n');
+    let _ = fs::write(&exclude_path, updated);
+}
+
+/// Returns `true` when `wt_path` exists and has staged, unstaged, or untracked files.
+pub fn worktree_has_uncommitted_changes(wt_path: &Path) -> bool {
+    if !wt_path.exists() {
+        return false;
+    }
+    match run_git(wt_path, &["status", "--porcelain"]) {
+        Ok(out) => !out.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `branch_name` has commits not reachable from `base_branch`.
+pub fn branch_has_unmerged_commits(repo_root: &Path, branch_name: &str, base_branch: &str) -> bool {
+    let ref_name = format!("refs/heads/{branch_name}");
+    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_err() {
+        return false;
+    }
+    let range = format!("{base_branch}..{branch_name}");
+    match run_git(repo_root, &["rev-list", "--count", &range]) {
+        Ok(count) => count.trim().parse::<u64>().unwrap_or(0) > 0,
+        Err(_) => false,
+    }
+}
+
+/// Saves a backup ref under `refs/dingo/trash/<branch>-<ts>` before a branch is deleted.
+pub fn backup_branch_to_trash(repo_root: &Path, branch_name: &str) -> Option<String> {
+    let ref_name = format!("refs/heads/{branch_name}");
+    let sha = run_git(repo_root, &["rev-parse", "--verify", &ref_name]).ok()?;
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let sanitized: String = branch_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let trash_ref = format!("refs/dingo/trash/{sanitized}-{ts}");
+    run_git(repo_root, &["update-ref", &trash_ref, sha]).ok()?;
+    Some(trash_ref)
+}
+
+/// Checked cleanup of a run's isolated dingo worktree and `dingo/*` branch.
+///
+/// Unless `force` is `true`, refuses to remove worktrees with uncommitted changes or branches
+/// with unmerged commits. Always backs up the deleted branch under `refs/dingo/trash/`.
+pub fn cleanup_unshared_worktree_checked(
+    project_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: Option<&str>,
+    is_shared: bool,
+    force: bool,
+) -> Result<bool, String> {
+    if is_shared {
+        return Ok(false);
+    }
+    let (Some(wt_path), Some(branch)) = (worktree_path, branch_name) else {
+        return Ok(false);
+    };
+    if !branch.starts_with("dingo/") {
+        return Ok(false);
+    }
+    let Some(repo_info) = detect_git_repo(project_root) else {
+        return Ok(false);
+    };
+    if branch == repo_info.base_branch {
+        return Ok(false);
+    }
+    if !force {
+        if worktree_has_uncommitted_changes(wt_path) {
+            return Err(format!(
+                "worktree '{}' has uncommitted changes; pass --force to delete anyway",
+                wt_path.display()
+            ));
+        }
+        if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
+            return Err(format!(
+                "branch '{branch}' has unmerged commits relative to '{}'; merge it first or pass --force to delete anyway",
+                repo_info.base_branch
+            ));
+        }
+    }
+    let _ = backup_branch_to_trash(&repo_info.repo_root, branch);
+    remove_worktree(&repo_info.repo_root, wt_path, branch)
+        .map(|()| true)
+        .map_err(|err| err.to_string())
+}
+
+/// Best-effort cleanup of a run's isolated dingo worktree and `dingo/*` branch
+/// when no other run shares the worktree path. Returns `true` if cleanup ran and succeeded.
+pub fn cleanup_unshared_worktree(
+    project_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: Option<&str>,
+    is_shared: bool,
+) -> bool {
+    cleanup_unshared_worktree_checked(project_root, worktree_path, branch_name, is_shared, true)
+        .unwrap_or(false)
+}
+
+/// Result of evaluating a finished run's worktree for [`sweep_decision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepDecision {
+    /// Nothing to clean (shared, not a dingo branch, or already gone).
+    Nothing,
+    /// Worktree and branch are fully merged and clean; safe to delete.
+    Removable,
+    /// Must be kept; the reason explains why (uncommitted or unmerged work).
+    Blocked(String),
+}
+
+/// Decides, without touching anything, whether a finished run's isolated worktree and
+/// `dingo/*` branch can be deleted without losing work (clean worktree, branch merged
+/// into the base branch). Callers must skip active runs themselves.
+pub fn sweep_decision(
+    project_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: Option<&str>,
+    is_shared: bool,
+) -> SweepDecision {
+    if is_shared {
+        return SweepDecision::Nothing;
+    }
+    let (Some(wt_path), Some(branch)) = (worktree_path, branch_name) else {
+        return SweepDecision::Nothing;
+    };
+    if !branch.starts_with("dingo/") {
+        return SweepDecision::Nothing;
+    }
+    let Some(repo_info) = detect_git_repo(project_root) else {
+        return SweepDecision::Nothing;
+    };
+    if branch == repo_info.base_branch {
+        return SweepDecision::Nothing;
+    }
+    let ref_name = format!("refs/heads/{branch}");
+    let branch_exists = run_git(
+        &repo_info.repo_root,
+        &["show-ref", "--verify", "--quiet", &ref_name],
+    )
+    .is_ok();
+    if !wt_path.exists() && !branch_exists {
+        return SweepDecision::Nothing;
+    }
+    if worktree_has_uncommitted_changes(wt_path) {
+        return SweepDecision::Blocked("uncommitted changes".to_owned());
+    }
+    if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
+        return SweepDecision::Blocked(format!("unmerged commits vs '{}'", repo_info.base_branch));
+    }
+    SweepDecision::Removable
+}
+
+/// Removes a worktree and force-deletes its temporary branch if present.
+pub fn remove_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+) -> Result<(), WorkspaceError> {
+    if worktree_path.exists() {
+        let wt_str = worktree_path.to_string_lossy().into_owned();
+        run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
+    }
+
+    let ref_name = format!("refs/heads/{branch_name}");
+    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
+        run_git(repo_root, &["branch", "-D", branch_name])?;
+    }
+
+    Ok(())
+}
+
+/// Default wall-clock timeout for deterministic verification commands.
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Runs each shell verification command sequentially inside `dir` in its own process group
+/// with stdin nulled, bounded output capture, wall-clock `timeout`, and optional `cancel_flag`.
+pub fn run_verification_commands_with_options(
+    dir: &Path,
+    commands: &[String],
+    timeout: Duration,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Vec<VerificationResult> {
+    let mut results = Vec::with_capacity(commands.len());
+    let opts = RunCommandOptions {
+        wall_timeout: Some(timeout),
+        idle_timeout: None,
+        ..RunCommandOptions::default()
+    };
+
+    for command in commands {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            results.push(VerificationResult {
+                command: command.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: "verification command cancelled by user".to_owned(),
+                passed: false,
+            });
+            break;
+        }
+
+        let sandbox_cfg = crate::sandbox::global_sandbox();
+        let (shell, shell_args) = crate::sandbox::wrap_shell_command(
+            sandbox_cfg.mode,
+            sandbox_cfg.network,
+            dir,
+            &sandbox_cfg.extra_writable,
+            "sh",
+            &["-c".to_owned(), command.clone()],
+        );
+
+        let mut cmd = Command::new(shell);
+        cmd.args(shell_args).current_dir(dir);
+        crate::sandbox::apply_process_sandbox(
+            &mut cmd,
+            sandbox_cfg.mode,
+            dir,
+            &sandbox_cfg.extra_writable,
+        );
+
+        match run_command_capture(cmd, &opts, cancel_flag) {
+            Ok(out) => {
+                let passed = out.success();
+                let exit_code = out.exit_code.unwrap_or(-1);
+                let mut stderr = out.stderr;
+
+                if out.cancelled {
+                    if !stderr.is_empty() {
+                        stderr.push('\n');
+                    }
+                    stderr.push_str("verification command cancelled by user");
+                } else if out.timed_out {
+                    if !stderr.is_empty() {
+                        stderr.push('\n');
+                    }
+                    let dur_label = if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
+                        format!("{}s", timeout.as_secs())
+                    } else {
+                        format!("{}ms", timeout.as_millis())
+                    };
+                    stderr.push_str(&format!("verification command timed out after {dur_label}"));
+                }
+
+                results.push(VerificationResult {
+                    command: command.clone(),
+                    exit_code,
+                    stdout: out.stdout,
+                    stderr,
+                    passed,
+                });
+
+                if out.cancelled {
+                    break;
+                }
+            }
+            Err(err) => {
+                results.push(VerificationResult {
+                    command: command.clone(),
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: format!("failed to spawn verification command: {err}"),
+                    passed: false,
+                });
+            }
+        }
+    }
+
+    results
+}
+
+/// Runs each shell verification command sequentially inside `working_dir`.
+pub fn run_verification_commands(
+    working_dir: &Path,
+    commands: &[String],
+) -> Result<Vec<VerificationResult>, WorkspaceError> {
+    Ok(run_verification_commands_with_options(
+        working_dir,
+        commands,
+        DEFAULT_VERIFY_TIMEOUT,
+        None,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn merge_policy_defaults_to_manual_approval() {
+        assert_eq!(MergePolicy::default(), MergePolicy::ManualApproval);
+    }
+
+    #[test]
+    fn runs_passing_and_failing_verification_commands() {
+        let dir = env::temp_dir();
+        let commands = vec!["echo hello".to_owned(), "echo oops >&2; exit 1".to_owned()];
+
+        let results = run_verification_commands(&dir, &commands).expect("run verification");
+        assert_eq!(results.len(), 2);
+
+        assert!(results[0].passed);
+        assert_eq!(results[0].exit_code, 0);
+        assert_eq!(results[0].stdout.trim(), "hello");
+
+        assert!(!results[1].passed);
+        assert_eq!(results[1].exit_code, 1);
+        assert_eq!(results[1].stderr.trim(), "oops");
+    }
+
+    #[test]
+    fn worktree_lifecycle_commit_diff_and_merge() {
+        let repo_dir = TempDirGuard::new("dingo-wt-repo");
+        let data_dir = TempDirGuard::new("dingo-wt-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
+        fs::write(repo_dir.0.join("README.md"), "# test\n").expect("write readme");
+        run_git(&repo_dir.0, &["add", "."]).expect("git add");
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+
+        let info = detect_git_repo(&repo_dir.0).expect("detect git repo");
+        assert_eq!(info.base_branch, "main");
+
+        let handle = create_worktree(&info, &data_dir.0, "12345678-abcd").expect("create worktree");
+        assert!(handle.worktree_path.exists());
+        assert_eq!(handle.branch_name, "dingo/12345678");
+
+        fs::write(handle.worktree_path.join("feature.txt"), "hello dingo\n")
+            .expect("write feature file");
+        assert!(!repo_dir.0.join("feature.txt").exists());
+
+        let committed =
+            commit_worktree_changes(&handle, "dingo task").expect("commit worktree changes");
+        assert!(committed);
+
+        let stat = diff_worktree_branch(
+            &info.repo_root,
+            &info.base_branch,
+            &handle.branch_name,
+            true,
+        )
+        .expect("diff stat");
+        assert!(stat.contains("feature.txt"));
+
+        merge_worktree_branch(
+            &handle.repo_root,
+            Some(&handle.worktree_path),
+            &handle.branch_name,
+            &handle.base_branch,
+        )
+        .expect("merge worktree branch");
+
+        assert!(repo_dir.0.join("feature.txt").exists());
+        assert!(!handle.worktree_path.exists());
+    }
+
+    #[test]
+    fn worktree_changed_paths_merges_status_and_committed_diff() {
+        let repo_dir = TempDirGuard::new("dingo-wt-paths-repo");
+        let data_dir = TempDirGuard::new("dingo-wt-paths-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
+        fs::write(repo_dir.0.join("README.md"), "# test\n").expect("write readme");
+        run_git(&repo_dir.0, &["add", "."]).expect("git add");
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+
+        let info = detect_git_repo(&repo_dir.0).expect("detect git repo");
+        let handle = create_worktree(&info, &data_dir.0, "98765432-abcd").expect("create worktree");
+
+        // Committed change: appears only in `git diff base..HEAD`.
+        fs::write(handle.worktree_path.join("committed.txt"), "one\n").expect("write committed");
+        commit_worktree_changes(&handle, "committed change").expect("commit");
+
+        // Uncommitted changes: rename, modification, and an untracked file.
+        run_git(&handle.worktree_path, &["mv", "README.md", "RENAMED.md"]).expect("git mv");
+        fs::write(handle.worktree_path.join("untracked.txt"), "two\n").expect("write untracked");
+
+        let paths = worktree_changed_paths(&handle).expect("changed paths");
+        assert!(paths.contains(&"committed.txt".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"RENAMED.md".to_owned()), "{paths:?}");
+        assert!(!paths.contains(&"README.md".to_owned()), "{paths:?}");
+        assert!(paths.contains(&"untracked.txt".to_owned()), "{paths:?}");
+        let mut deduped = paths.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(deduped.len(), paths.len(), "duplicate paths: {paths:?}");
+    }
+
+    #[test]
+    fn worktree_changed_paths_preserves_leading_space_on_first_unstaged_file() {
+        let repo_dir = TempDirGuard::new("dingo-wt-unstaged-repo");
+        let data_dir = TempDirGuard::new("dingo-wt-unstaged-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
+        fs::create_dir_all(repo_dir.0.join("src")).expect("mkdir src");
+        fs::write(repo_dir.0.join("src/lib.rs"), "pub fn a() {}\n").expect("write lib");
+        run_git(&repo_dir.0, &["add", "."]).expect("git add");
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+
+        let info = detect_git_repo(&repo_dir.0).expect("detect git repo");
+        let handle = create_worktree(&info, &data_dir.0, "11223344-abcd").expect("create worktree");
+
+        // Unstaged modification produces " M src/lib.rs" with a leading space.
+        fs::write(handle.worktree_path.join("src/lib.rs"), "pub fn b() {}\n").expect("modify lib");
+        let paths = worktree_changed_paths(&handle).expect("changed paths");
+        assert_eq!(paths, vec!["src/lib.rs".to_owned()]);
+
+        // Verify merge preflight dirty message also keeps the leading character intact.
+        fs::write(repo_dir.0.join("src/lib.rs"), "pub fn dirty() {}\n").expect("dirty main");
+        let err = merge_worktree_branch_with_options(
+            &repo_dir.0,
+            Some(&handle.worktree_path),
+            &handle.branch_name,
+            "main",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("src/lib.rs"), "unexpected error: {err}");
+        assert!(!err.contains("rc/lib.rs") || err.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn branch_stats_preserve_paths_and_binary_changes() {
+        let repo = TempDirGuard::new("dingo-branch-stats");
+        let git = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
+            full.extend_from_slice(args);
+            run_git(&repo.0, &full).expect("git")
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "init"]);
+        git(&["checkout", "-b", "feat"]);
+        let path = "line\nwith\ttabs and spaces.txt";
+        fs::write(repo.0.join(path), "a\nb\n").unwrap();
+        fs::write(repo.0.join("binary"), [0, 1, 2]).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "change"]);
+        let stats = branch_file_stats(&repo.0, "main", "feat").unwrap();
+        assert_eq!(stats.len(), 2);
+        let text = stats.iter().find(|s| s.name == path).unwrap();
+        assert_eq!((text.add, text.del), (Some(2), Some(0)));
+        let binary = stats.iter().find(|s| s.name == "binary").unwrap();
+        assert_eq!((binary.add, binary.del), (None, None));
+    }
+
+    #[test]
+    fn review_diff_is_identical_under_hostile_git_config() {
+        let repo = TempDirGuard::new("dingo-det-diff");
+        let git = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
+            full.extend_from_slice(args);
+            run_git(&repo.0, &full).expect("git")
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.0.join("old.txt"), "one\ntwo\nthree\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        git(&["checkout", "-b", "feat"]);
+        git(&["mv", "old.txt", "new.txt"]);
+        fs::write(repo.0.join("new.txt"), "one\nTWO\nthree\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-m", "change"]);
+
+        let plain = diff_worktree_branch(&repo.0, "main", "feat", false).expect("diff");
+        for (key, value) in [
+            ("color.ui", "always"),
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"),
+            ("diff.renames", "copies"),
+            ("core.abbrev", "4"),
+        ] {
+            git(&["config", key, value]);
+        }
+        let hostile = diff_worktree_branch(&repo.0, "main", "feat", false).expect("diff");
+        assert_eq!(plain, hostile);
+        assert!(!plain.contains('\u{1b}'));
+        assert!(plain.contains("--- a/old.txt") && plain.contains("+++ b/new.txt"));
+    }
+
+    #[test]
+    fn checkpoint_and_rewind_restores_modified_and_removes_untracked_files() {
+        let repo_dir = TempDirGuard::new("dingo-cp-repo");
+        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
+        fs::write(repo_dir.0.join("a.txt"), "v1\n").expect("write a.txt");
+        run_git(&repo_dir.0, &["add", "."]).expect("git add");
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("init commit");
+
+        fs::write(repo_dir.0.join("a.txt"), "v2\n").expect("modify a.txt");
+        fs::write(repo_dir.0.join("keep.txt"), "kept\n").expect("write keep.txt");
+
+        let cp = create_checkpoint(&repo_dir.0, "run-cp-1234", 1).expect("create checkpoint");
+        assert!(cp.ref_name.contains("refs/dingo/checkpoints/run-cp-1/1"));
+
+        fs::write(repo_dir.0.join("a.txt"), "bad-edit\n").expect("corrupt a.txt");
+        fs::write(repo_dir.0.join("junk.txt"), "remove me\n").expect("write junk");
+
+        rewind_to_checkpoint(&repo_dir.0, &cp.commit_sha).expect("rewind");
+        assert_eq!(
+            fs::read_to_string(repo_dir.0.join("a.txt")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_dir.0.join("keep.txt")).unwrap(),
+            "kept\n"
+        );
+        assert!(!repo_dir.0.join("junk.txt").exists());
+    }
+
+    #[test]
+    fn squash_merge_and_merge_queue_rebase_two_worktrees_cleanly() {
+        let repo_dir = TempDirGuard::new("dingo-mq-repo");
+        let data_dir = TempDirGuard::new("dingo-mq-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
+        fs::write(repo_dir.0.join("README.md"), "# mq\n").expect("write readme");
+        run_git(&repo_dir.0, &["add", "."]).expect("git add");
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("init commit");
+
+        let info = detect_git_repo(&repo_dir.0).expect("detect");
+        let wt1 = create_worktree(&info, &data_dir.0, "aaaa1111").expect("wt1");
+        let wt2 = create_worktree(&info, &data_dir.0, "bbbb2222").expect("wt2");
+
+        fs::write(wt1.worktree_path.join("one.txt"), "1\n").expect("write one");
+        commit_worktree_changes(&wt1, "add one").expect("commit one");
+
+        fs::write(wt2.worktree_path.join("two.txt"), "2\n").expect("write two");
+        commit_worktree_changes(&wt2, "add two").expect("commit two");
+
+        let outcomes = process_merge_queue(
+            &repo_dir.0,
+            &[
+                MergeQueueItem {
+                    run_id: "aaaa1111".to_owned(),
+                    worktree_path: wt1.worktree_path.clone(),
+                    branch_name: wt1.branch_name.clone(),
+                    base_branch: "main".to_owned(),
+                },
+                MergeQueueItem {
+                    run_id: "bbbb2222".to_owned(),
+                    worktree_path: wt2.worktree_path.clone(),
+                    branch_name: wt2.branch_name.clone(),
+                    base_branch: "main".to_owned(),
+                },
+            ],
+            &[],
+            true,
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].status, MergeQueueStatus::Merged);
+        assert_eq!(outcomes[1].status, MergeQueueStatus::Merged);
+        assert!(repo_dir.0.join("one.txt").exists());
+        assert!(repo_dir.0.join("two.txt").exists());
+    }
+
+    #[test]
+    fn merge_conflict_aborts_cleanly_leaving_main_ready() {
+        let repo_dir = TempDirGuard::new("dingo-conflict-repo");
+        let data_dir = TempDirGuard::new("dingo-conflict-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).unwrap();
+        fs::write(repo_dir.0.join("shared.txt"), "base\n").unwrap();
+        run_git(&repo_dir.0, &["add", "."]).unwrap();
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        let info = detect_git_repo(&repo_dir.0).unwrap();
+        let wt = create_worktree(&info, &data_dir.0, "conf1111").unwrap();
+        fs::write(wt.worktree_path.join("shared.txt"), "branch-version\n").unwrap();
+        commit_worktree_changes(&wt, "branch edit").unwrap();
+
+        fs::write(repo_dir.0.join("shared.txt"), "main-version\n").unwrap();
+        run_git(&repo_dir.0, &["add", "."]).unwrap();
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "main edit",
+            ],
+        )
+        .unwrap();
+
+        let err = merge_worktree_branch_with_options(
+            &repo_dir.0,
+            Some(&wt.worktree_path),
+            &wt.branch_name,
+            "main",
+            false,
+        );
+        assert!(err.is_err(), "conflicting merge must fail");
+        let status = run_git(&repo_dir.0, &["status", "--porcelain"]).unwrap();
+        assert!(
+            status.trim().is_empty(),
+            "main checkout must be clean after conflict abort, got: {status}"
+        );
+        assert!(
+            !repo_dir.0.join(".git/MERGE_HEAD").exists(),
+            "MERGE_HEAD must be cleared after conflict abort"
+        );
+    }
+
+    #[test]
+    fn cleanup_unshared_worktree_blocks_unmerged_without_force_and_backs_up_to_trash() {
+        let repo_dir = TempDirGuard::new("dingo-trash-repo");
+        let data_dir = TempDirGuard::new("dingo-trash-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).unwrap();
+        fs::write(repo_dir.0.join("README.md"), "# trash\n").unwrap();
+        run_git(&repo_dir.0, &["add", "."]).unwrap();
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        let info = detect_git_repo(&repo_dir.0).unwrap();
+        let wt = create_worktree(&info, &data_dir.0, "trsh1111").unwrap();
+        fs::write(wt.worktree_path.join("work.txt"), "important\n").unwrap();
+        commit_worktree_changes(&wt, "work").unwrap();
+
+        let blocked = cleanup_unshared_worktree_checked(
+            &repo_dir.0,
+            Some(&wt.worktree_path),
+            Some(&wt.branch_name),
+            false,
+            false,
+        );
+        assert!(blocked.is_err(), "unmerged branch must require force");
+        assert!(wt.worktree_path.exists());
+
+        let forced = cleanup_unshared_worktree_checked(
+            &repo_dir.0,
+            Some(&wt.worktree_path),
+            Some(&wt.branch_name),
+            false,
+            true,
+        );
+        assert_eq!(forced, Ok(true));
+        let trash_refs = run_git(&repo_dir.0, &["for-each-ref", "refs/dingo/trash/"]).unwrap();
+        assert!(
+            !trash_refs.trim().is_empty(),
+            "deleted branch must be backed up under refs/dingo/trash/"
+        );
+    }
+
+    #[test]
+    fn sweep_decision_removes_only_merged_clean_worktrees() {
+        let repo_dir = TempDirGuard::new("dingo-sweep-repo");
+        let data_dir = TempDirGuard::new("dingo-sweep-data");
+
+        run_git(&repo_dir.0, &["init", "-b", "main"]).unwrap();
+        fs::write(repo_dir.0.join("README.md"), "# sweep\n").unwrap();
+        run_git(&repo_dir.0, &["add", "."]).unwrap();
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        let info = detect_git_repo(&repo_dir.0).unwrap();
+        let wt = create_worktree(&info, &data_dir.0, "swp11111").unwrap();
+        let decide = |shared: bool| {
+            sweep_decision(
+                &repo_dir.0,
+                Some(&wt.worktree_path),
+                Some(&wt.branch_name),
+                shared,
+            )
+        };
+
+        // Branch with no commits ahead of main and a clean tree is removable.
+        assert_eq!(decide(false), SweepDecision::Removable);
+        // Shared worktrees are never touched.
+        assert_eq!(decide(true), SweepDecision::Nothing);
+
+        // Uncommitted work blocks removal.
+        fs::write(wt.worktree_path.join("wip.txt"), "wip\n").unwrap();
+        assert!(matches!(decide(false), SweepDecision::Blocked(r) if r.contains("uncommitted")));
+
+        // Committed but unmerged work blocks removal.
+        commit_worktree_changes(&wt, "work").unwrap();
+        assert!(matches!(decide(false), SweepDecision::Blocked(r) if r.contains("unmerged")));
+
+        // After merging into main, the branch becomes removable again.
+        run_git(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "merge",
+                "--no-ff",
+                &wt.branch_name,
+                "-m",
+                "m",
+            ],
+        )
+        .unwrap();
+        assert_eq!(decide(false), SweepDecision::Removable);
+
+        // Non-dingo branches and missing paths are ignored.
+        assert_eq!(
+            sweep_decision(
+                &repo_dir.0,
+                Some(&wt.worktree_path),
+                Some("feature/x"),
+                false
+            ),
+            SweepDecision::Nothing
+        );
+        assert_eq!(
+            sweep_decision(&repo_dir.0, None, Some(&wt.branch_name), false),
+            SweepDecision::Nothing
+        );
+    }
+
+    #[test]
+    fn verification_with_options_times_out_and_kills_process_group() {
+        let dir = env::temp_dir();
+        let commands = vec!["sleep 30 & sleep 30".to_owned()];
+        let start = std::time::Instant::now();
+        let results = run_verification_commands_with_options(
+            &dir,
+            &commands,
+            Duration::from_millis(200),
+            None,
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].passed);
+        assert!(
+            results[0].stderr.contains("timed out"),
+            "expected timeout message in stderr, got: {}",
+            results[0].stderr
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "process group should terminate promptly on timeout, elapsed: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn verification_with_options_cancels_and_kills_process_group() {
+        let dir = env::temp_dir();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel_clone.store(true, Ordering::Relaxed);
+        });
+
+        let commands = vec![
+            "sleep 30 & sleep 30".to_owned(),
+            "echo never-run".to_owned(),
+        ];
+        let start = std::time::Instant::now();
+        let results = run_verification_commands_with_options(
+            &dir,
+            &commands,
+            Duration::from_secs(10),
+            Some(&cancel_flag),
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            results.len(),
+            1,
+            "subsequent commands should not run after cancel"
+        );
+        assert!(!results[0].passed);
+        assert!(
+            results[0].stderr.contains("cancelled"),
+            "expected cancel message in stderr, got: {}",
+            results[0].stderr
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "process group should terminate promptly on cancel, elapsed: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn summarize_porcelain_names_paths_and_counts_the_rest() {
+        let porcelain = " M crates/a.rs\n?? notes.md\nA  docs/b.md\n";
+        assert_eq!(
+            summarize_porcelain(porcelain),
+            "3 path(s): crates/a.rs, notes.md, docs/b.md"
+        );
+
+        let many = " M a\n M b\n M c\n M d\n M e\n M f\n M g\n";
+        assert_eq!(
+            summarize_porcelain(many),
+            "7 path(s): a, b, c, d, e (+2 more)"
+        );
+
+        assert_eq!(summarize_porcelain("\n"), "no paths reported");
+    }
+}

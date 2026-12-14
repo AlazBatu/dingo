@@ -1,0 +1,5229 @@
+//! Central daemon server (`dingo serve`), Unix socket NDJSON bus, and cache metrics.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
+use crate::config::{
+    load_role_instructions, resolve_effort_with_overrides, DefaultsConfig, EffortLevel,
+    ProjectConfig, RoleModelConfig,
+};
+use crate::engine::{
+    compact_run, continue_run, execute_run_with_routing, rewind_run, switch_run_backend,
+    ContinueOptions, RunOptions, RunProgress, RunStatus,
+};
+use crate::goals::{
+    execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
+    validate_goal_verify_config, verify_goal_record_cancellable, GoalOptions,
+};
+use crate::memory::{capture_merge_memory, capture_run_handoff};
+use crate::permissions::{
+    load_permission_policy, ApprovalCallback, ApprovalRequest, PermissionMode,
+};
+use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
+use crate::store::{
+    now_ms, CheckpointRecord, MemoryEntry, MemoryKind, RunRecord, SqliteStore, StoreError,
+    StoredEvent, TodoItem, UsageRow, UsageScope,
+};
+use crate::workflows::{
+    execute_workflow_with_hooks, load_workflow, planned_workflow_steps,
+    resolve_council_step_worker, WorkflowError, WorkflowStepEvent,
+};
+use crate::workspace::{
+    diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
+    MergeQueueItem, MergeQueueStatus, VerificationResult,
+};
+
+/// Returns the Unix domain socket path for the Dingo daemon under `data_dir`.
+pub fn socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("dingo.sock")
+}
+
+static DAEMON_BUILD_ID: OnceLock<String> = OnceLock::new();
+
+/// Identifies the `dingo` binary currently on disk: package version plus the
+/// executable's size and modification time. A reinstall changes this value.
+pub fn current_build_id() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let meta = std::env::current_exe()
+        .ok()
+        .and_then(|exe| fs::canonicalize(exe).ok())
+        .and_then(|exe| fs::metadata(exe).ok());
+    let Some(meta) = meta else {
+        return version.to_owned();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{version}-{}-{mtime}", meta.len())
+}
+
+/// Build identity captured when this daemon process started.
+fn daemon_build_id() -> &'static str {
+    DAEMON_BUILD_ID.get_or_init(current_build_id)
+}
+
+/// Returns `true` when an active daemon is listening on `<data_dir>/dingo.sock`.
+pub fn is_daemon_running(data_dir: &Path) -> bool {
+    UnixStream::connect(socket_path(data_dir)).is_ok()
+}
+
+/// Computes rounded prompt cache hit percentage `cache_read / (input + cache_read + cache_write)`.
+pub fn compute_cache_hit_pct(
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+) -> Option<u8> {
+    let total = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    if total == 0 {
+        return None;
+    }
+    let pct = (cache_read_tokens
+        .saturating_mul(100)
+        .saturating_add(total / 2))
+        / total;
+    Some(pct.min(100) as u8)
+}
+
+fn default_rewind_steps() -> usize {
+    1
+}
+
+/// Version of the daemon/client NDJSON wire protocol.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+fn default_event_schema_version() -> String {
+    crate::adapter::EVENT_SCHEMA_VERSION.to_owned()
+}
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+/// Client-to-daemon NDJSON commands sent over `dingo.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ClientRequest {
+    SessionTool {
+        turn: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    Ping,
+    /// Asks the daemon for its build identity; legacy daemons answer with `Error`.
+    Version,
+    /// Stops the daemon process after removing its socket.
+    Shutdown,
+    Snapshot {
+        limit: Option<usize>,
+    },
+    GetEvents {
+        run_id: String,
+    },
+    GetDiff {
+        run_id: String,
+    },
+    Start {
+        project_root: PathBuf,
+        prompt: String,
+        worker: Option<CliKind>,
+        reviewer: Option<CliKind>,
+        no_review: bool,
+        auto_merge: bool,
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        #[serde(default)]
+        role_name: Option<String>,
+        #[serde(default)]
+        isolated_worktree: bool,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    FollowOnce {
+        run_id: String,
+        message_id: String,
+        prompt: String,
+        no_review: bool,
+    },
+    Follow {
+        run_id: String,
+        prompt: String,
+        no_review: bool,
+    },
+    Merge {
+        run_id: String,
+        #[serde(default)]
+        squash: bool,
+    },
+    MergeQueue {
+        #[serde(default)]
+        squash: bool,
+    },
+    /// A separate wire command prevents older daemons ignoring a selection
+    /// and processing the entire queue.
+    MergeSelected {
+        squash: bool,
+        run_ids: Vec<String>,
+    },
+    /// Read-only: lists the branches a merge-queue run would touch.
+    MergeQueuePreview,
+    Compact {
+        run_id: String,
+    },
+    Rewind {
+        run_id: String,
+        #[serde(default = "default_rewind_steps")]
+        steps: usize,
+    },
+    Cancel {
+        run_id: String,
+    },
+    DeleteRun {
+        run_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    Approve {
+        request_id: String,
+        approved: bool,
+    },
+    SetPermissionMode {
+        mode: PermissionMode,
+    },
+    SetRunModel {
+        run_id: String,
+        worker: CliKind,
+        model: Option<String>,
+    },
+    SetRunEffort {
+        run_id: String,
+        effort: Option<EffortLevel>,
+    },
+    SetRoleModel {
+        role: String,
+        worker: Option<CliKind>,
+        model: Option<String>,
+    },
+    Fork {
+        run_id: String,
+    },
+    Search {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Rename {
+        run_id: String,
+        name: String,
+    },
+    RunWorkflow {
+        project_root: PathBuf,
+        #[serde(default)]
+        workflow_name: Option<String>,
+        task: String,
+        #[serde(default)]
+        parent_run_id: Option<String>,
+    },
+    RunGoal {
+        project_root: PathBuf,
+        goal: String,
+        #[serde(default)]
+        verify_command: Option<String>,
+        #[serde(default)]
+        allow_no_verify: bool,
+        #[serde(default)]
+        max_iterations: Option<u32>,
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        #[serde(default)]
+        worker: Option<CliKind>,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    GetTodos {
+        run_id: String,
+    },
+    /// Lists a run's `/rewind` checkpoints, newest first (index 0 = `steps` 1).
+    ListCheckpoints {
+        run_id: String,
+    },
+    SearchMemory {
+        project_root: PathBuf,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        kind: Option<MemoryKind>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    AddMemory {
+        project_root: PathBuf,
+        #[serde(default)]
+        run_id: Option<String>,
+        kind: MemoryKind,
+        title: String,
+        body: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        pinned: bool,
+    },
+    CaptureHandoff {
+        run_id: String,
+    },
+    GetQuota {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Local consumption rollup (tokens, cache, tool calls) per backend.
+    GetUsage {
+        scope: UsageScope,
+        #[serde(default)]
+        run_id: Option<String>,
+        project_root: PathBuf,
+    },
+    /// GetEventsAfter returns only events whose `seq` is greater than `after_seq`.
+    GetEventsAfter {
+        run_id: String,
+        #[serde(default)]
+        after_seq: i64,
+    },
+    /// Shuts the daemon down only when it has no active runs or operations.
+    ShutdownIfIdle,
+    /// Overrides the auto-compaction threshold (clamped to the safe range).
+    SetCompactThreshold {
+        threshold_pct: u8,
+    },
+    /// Sets or clears the live reasoning effort override (`/effort`).
+    ///
+    /// Without `role` it applies to every role (and clears per-role effort overrides);
+    /// with `role` it applies to that role only. `None` clears the override.
+    SetEffort {
+        #[serde(default)]
+        effort: Option<EffortLevel>,
+        #[serde(default)]
+        role: Option<String>,
+    },
+    /// Requests recent git commits for a run's worktree or project repository.
+    GetCommits {
+        run_id: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Enables or disables automatic reviewer runs in the daemon (`/reviewer off|on`).
+    SetReviewerEnabled {
+        enabled: bool,
+    },
+    /// Sets live tool profile overrides (`/tools`).
+    SetToolProfile {
+        #[serde(default)]
+        enabled_tools: Option<Vec<String>>,
+        #[serde(default)]
+        disabled_tools: Vec<String>,
+    },
+}
+
+/// One branch eligible for the merge queue, returned by `MergeQueuePreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeQueueCandidate {
+    pub run_id: String,
+    pub name: String,
+    pub project_root: PathBuf,
+    pub branch_name: String,
+    pub base_branch: String,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Verification commands configured for the project at preview time.
+    pub verify_commands: Vec<String>,
+    /// Most recent recorded verification result for this run, if any.
+    #[serde(default)]
+    pub last_verification: Option<VerificationResult>,
+}
+
+/// Daemon-to-client NDJSON messages broadcast or replied over `dingo.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum ServerMessage {
+    SessionToolResult {
+        output: String,
+    },
+    Pong,
+    Version {
+        build_id: String,
+        pid: u32,
+        active_runs: usize,
+        // The wire envelope already emits `protocol_version`; skip it here to
+        // avoid a duplicate JSON key when the message is flattened.
+        #[serde(default = "default_protocol_version", skip_serializing)]
+        protocol_version: u32,
+    },
+    /// Emitted synchronously in reply to `Start` once the run has begun.
+    Started {
+        run_id: String,
+    },
+    Snapshot {
+        runs: Vec<RunRecord>,
+        active_run_ids: Vec<String>,
+    },
+    Events {
+        run_id: String,
+        events: Vec<StoredEvent>,
+        verifications: Vec<VerificationResult>,
+    },
+    Diff {
+        run_id: String,
+        diff: String,
+    },
+    Progress {
+        run_id: String,
+        progress: RunProgress,
+    },
+    RunCompleted {
+        run: RunRecord,
+    },
+    Merged {
+        run_id: String,
+        message: String,
+    },
+    MergeQueueCompleted {
+        summary: String,
+    },
+    /// Read-only preview of the branches a merge-queue run would touch.
+    MergeQueuePreview {
+        candidates: Vec<MergeQueueCandidate>,
+    },
+    Compacted {
+        run_id: String,
+        summary: String,
+    },
+    Rewound {
+        run_id: String,
+        commit_sha: String,
+        label: String,
+    },
+    Cancelled {
+        run_id: String,
+    },
+    Deleted {
+        run_id: String,
+        name: String,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        request_id: String,
+        approved: bool,
+    },
+    PermissionModeChanged {
+        mode: PermissionMode,
+    },
+    RoleModelChanged {
+        role: String,
+        worker: Option<CliKind>,
+        model: Option<String>,
+    },
+    CompactThresholdChanged {
+        threshold_pct: u8,
+    },
+    EffortChanged {
+        #[serde(default)]
+        effort: Option<EffortLevel>,
+        #[serde(default)]
+        role: Option<String>,
+    },
+    Commits {
+        run_id: String,
+        commits: String,
+    },
+    Forked {
+        source_run_id: String,
+        new_run: RunRecord,
+    },
+    SearchResults {
+        query: String,
+        runs: Vec<RunRecord>,
+    },
+    Renamed {
+        run_id: String,
+        name: String,
+    },
+    WorkflowCompleted {
+        workflow_name: String,
+        succeeded: bool,
+        summary: String,
+    },
+    GoalIteration {
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        goal: String,
+        iteration: u32,
+        max_iterations: u32,
+        run_id: String,
+        callsign: String,
+        status: RunStatus,
+        verify_passed: bool,
+        remaining_todos: usize,
+        made_progress: bool,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        verify_error: Option<String>,
+    },
+    GoalCompleted {
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        goal: String,
+        succeeded: bool,
+        stop_reason: String,
+        iterations: usize,
+    },
+    Todos {
+        run_id: String,
+        items: Vec<TodoItem>,
+    },
+    Checkpoints {
+        run_id: String,
+        items: Vec<CheckpointRecord>,
+    },
+    Memories {
+        query: Option<String>,
+        entries: Vec<MemoryEntry>,
+    },
+    MemorySaved {
+        entry: MemoryEntry,
+    },
+    Quota {
+        snapshot: QuotaSnapshot,
+    },
+    Usage {
+        scope: UsageScope,
+        rows: Vec<UsageRow>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Wire envelope wrapping a [`ClientRequest`] with optional correlation and
+/// protocol metadata. Raw `ClientRequest` JSON deserializes here with
+/// `req_id: None` and `protocol_version: None`, preserving backwards compatibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientEnvelope {
+    #[serde(default)]
+    pub req_id: Option<String>,
+    #[serde(default)]
+    pub protocol_version: Option<u32>,
+    #[serde(flatten)]
+    pub request: ClientRequest,
+}
+
+/// Wire envelope wrapping a [`ServerMessage`] with optional correlation and
+/// protocol metadata. Serializes as flat JSON so legacy `ServerMessage` parsers
+/// keep working (the extra `req_id`/`protocol_version` keys are ignored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req_id: Option<String>,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
+    /// Event schema version (`major.minor`); additive, absent on old servers.
+    #[serde(default = "default_event_schema_version")]
+    pub schema_version: String,
+    #[serde(flatten)]
+    pub message: ServerMessage,
+}
+
+/// Errors returned while starting or running the daemon server.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("daemon I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("persistence error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("daemon already running at {0}")]
+    AlreadyRunning(PathBuf),
+}
+
+const CLIENT_QUEUE_BOUND: usize = 256;
+/// Upper bound on simultaneously connected clients to protect daemon resources.
+const MAX_CONNECTED_CLIENTS: usize = 128;
+/// Upper bound on concurrent daemon operations (merge, merge queue, goal/workflow bootstrap) so
+/// clients cannot spawn unbounded threads. Runs themselves are capped by `max_concurrent_runs`.
+const MAX_CONCURRENT_OPS: usize = 32;
+
+#[derive(Clone)]
+struct ClientWriter {
+    tx: mpsc::SyncSender<String>,
+}
+
+impl ClientWriter {
+    fn try_send_line(&self, payload: String) -> bool {
+        self.tx.try_send(payload).is_ok()
+    }
+}
+
+/// A tool-approval prompt waiting for a client decision. The request is kept so clients that
+/// attach later (or reattach) still receive it; approvals never expire on their own.
+struct PendingApproval {
+    tx: mpsc::Sender<bool>,
+    request: ApprovalRequest,
+}
+
+struct Broker {
+    clients: Vec<ClientWriter>,
+    active_runs: HashSet<String>,
+    active_ops: usize,
+    pending_run_starts: usize,
+    active_cancels: HashMap<String, Arc<AtomicBool>>,
+    active_goals: HashMap<String, Arc<AtomicBool>>,
+    active_workflows: HashMap<String, Arc<AtomicBool>>,
+    merging_projects: HashSet<PathBuf>,
+    pending_approvals: HashMap<String, PendingApproval>,
+    permission_mode_override: Option<PermissionMode>,
+    role_overrides: HashMap<String, RoleModelConfig>,
+    compact_threshold_override: Option<u8>,
+    effort_override: Option<EffortLevel>,
+    reviewer_disabled: bool,
+    enabled_tools_override: Option<Vec<String>>,
+    disabled_tools_override: Vec<String>,
+    cached_quota: Option<QuotaSnapshot>,
+    quota_refresh_in_flight: bool,
+    connected_clients: usize,
+}
+
+impl Broker {
+    fn new() -> Self {
+        Self {
+            clients: Vec::new(),
+            active_runs: HashSet::new(),
+            active_ops: 0,
+            pending_run_starts: 0,
+            active_cancels: HashMap::new(),
+            active_goals: HashMap::new(),
+            active_workflows: HashMap::new(),
+            merging_projects: HashSet::new(),
+            pending_approvals: HashMap::new(),
+            permission_mode_override: None,
+            role_overrides: HashMap::new(),
+            compact_threshold_override: None,
+            effort_override: None,
+            reviewer_disabled: false,
+            enabled_tools_override: None,
+            disabled_tools_override: Vec::new(),
+            cached_quota: None,
+            quota_refresh_in_flight: false,
+            connected_clients: 0,
+        }
+    }
+
+    fn apply_policy(&self, policy: &mut crate::permissions::PermissionPolicy) {
+        if let Some(mode) = self.permission_mode_override {
+            policy.mode = mode;
+        }
+        if let Some(ref enabled) = self.enabled_tools_override {
+            policy.enabled_tools = Some(enabled.clone());
+        }
+        for tool in &self.disabled_tools_override {
+            if !policy.disabled_tools.iter().any(|d| d == tool) {
+                policy.disabled_tools.push(tool.clone());
+            }
+        }
+    }
+
+    // A pending command may outlive a switch to a more restrictive tool profile.
+    fn permits_approval(&self, request: &ApprovalRequest) -> bool {
+        if request.tool_name != "bash" {
+            return true;
+        }
+        let mut policy = crate::permissions::PermissionPolicy::default();
+        self.apply_policy(&mut policy);
+        policy.mode != PermissionMode::ReadOnly
+            && !matches!(
+                crate::permissions::evaluate_permission(&policy, "bash", &serde_json::Value::Null),
+                crate::permissions::PermissionDecision::Deny(_)
+            )
+    }
+
+    fn add_client(&mut self, mut writer: ClientWriter) {
+        if let Some(mode) = self.permission_mode_override {
+            send_reply(
+                &mut writer,
+                None,
+                &ServerMessage::PermissionModeChanged { mode },
+            );
+        }
+        // Replay still-unanswered approval prompts so a late or reconnecting client can answer.
+        let mut pending: Vec<&PendingApproval> = self.pending_approvals.values().collect();
+        pending.sort_by(|a, b| a.request.request_id.cmp(&b.request.request_id));
+        for p in pending {
+            let envelope = ServerEnvelope {
+                req_id: None,
+                protocol_version: PROTOCOL_VERSION,
+                schema_version: default_event_schema_version(),
+                message: ServerMessage::ApprovalRequested {
+                    request: p.request.clone(),
+                },
+            };
+            if let Ok(line) = serde_json::to_string(&envelope) {
+                let _ = writer.try_send_line(format!("{line}\n"));
+            }
+        }
+        self.clients.push(writer);
+    }
+
+    /// Non-blocking broadcast: enqueues the serialized NDJSON line onto each client's
+    /// bounded queue and drops slow or disconnected clients without blocking the lock.
+    fn broadcast(&mut self, msg: &ServerMessage) {
+        let envelope = ServerEnvelope {
+            req_id: None,
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: default_event_schema_version(),
+            message: msg.clone(),
+        };
+        let Ok(line) = serde_json::to_string(&envelope) else {
+            return;
+        };
+        let payload = format!("{line}\n");
+        self.clients
+            .retain(|client| client.try_send_line(payload.clone()));
+    }
+
+    fn active_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.active_runs.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn busy_count(&self) -> usize {
+        self.active_runs.len().saturating_add(self.active_ops)
+    }
+
+    /// Capacity error for starting another go-fetch goal or workflow, or `None` when a slot is
+    /// free. Goals/workflows do not reserve a run slot themselves (their steps do), so they get
+    /// their own count against the same `max_concurrent_runs` ceiling. Distinct cancel-flag
+    /// pointers are counted so a parented group registered under two keys counts once.
+    fn group_capacity_error(&self, max: usize) -> Option<String> {
+        let used: HashSet<*const AtomicBool> = self
+            .active_goals
+            .values()
+            .chain(self.active_workflows.values())
+            .map(Arc::as_ptr)
+            .collect();
+        let used = used.len();
+        at_capacity(used, max).then(|| {
+            format!(
+                "daemon at capacity: {used}/{} concurrent goals/workflows; retry later or cancel one",
+                max.max(1)
+            )
+        })
+    }
+
+    fn is_busy(&self) -> bool {
+        !self.active_runs.is_empty() || self.active_ops > 0
+    }
+}
+
+struct ActiveOpGuard {
+    broker: Arc<Mutex<Broker>>,
+}
+
+impl ActiveOpGuard {
+    /// Refuses once [`MAX_CONCURRENT_OPS`] operations are in flight so a client cannot spawn
+    /// unbounded merge/queue/goal/workflow threads.
+    fn try_enter(broker: &Arc<Mutex<Broker>>) -> Result<Self, String> {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        if guard.active_ops >= MAX_CONCURRENT_OPS {
+            return Err(format!(
+                "daemon busy: {} concurrent operations; retry later",
+                guard.active_ops
+            ));
+        }
+        guard.active_ops = guard.active_ops.saturating_add(1);
+        drop(guard);
+        Ok(Self {
+            broker: Arc::clone(broker),
+        })
+    }
+}
+
+impl Drop for ActiveOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.active_ops = guard.active_ops.saturating_sub(1);
+        }
+    }
+}
+
+/// Pure capacity decision: `true` when `active` runs already meet the cap (`0` acts as `1`).
+fn at_capacity(active: usize, max: usize) -> bool {
+    active >= max.max(1)
+}
+
+/// Loads the project's `max_concurrent_runs` (default 8; `0` clamps to 1).
+fn max_concurrent_runs_for(project_root: &Path) -> usize {
+    ProjectConfig::load_from_dir(project_root)
+        .ok()
+        .flatten()
+        .map(|c| c.defaults.effective_max_concurrent_runs())
+        .unwrap_or_else(|| DefaultsConfig::default().effective_max_concurrent_runs())
+}
+
+/// Slot reserved in the broker (under its lock) between the capacity check and the run
+/// being inserted into `active_runs`; released on drop.
+struct RunSlotGuard {
+    broker: Arc<Mutex<Broker>>,
+}
+
+impl RunSlotGuard {
+    /// Atomically checks capacity and reserves a slot under a single broker lock.
+    fn reserve(broker: &Arc<Mutex<Broker>>, max: usize) -> Result<Self, String> {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        let used = guard
+            .active_runs
+            .len()
+            .saturating_add(guard.pending_run_starts);
+        if at_capacity(used, max) {
+            let max = max.max(1);
+            return Err(format!(
+                "daemon at capacity: {used}/{max} concurrent runs; retry later or cancel a run"
+            ));
+        }
+        guard.pending_run_starts = guard.pending_run_starts.saturating_add(1);
+        drop(guard);
+        Ok(Self {
+            broker: Arc::clone(broker),
+        })
+    }
+}
+
+impl Drop for RunSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.pending_run_starts = guard.pending_run_starts.saturating_sub(1);
+        }
+    }
+}
+
+struct ActiveRunGuard {
+    broker: Arc<Mutex<Broker>>,
+    cancel_flag: Arc<AtomicBool>,
+    run_id: Option<String>,
+}
+
+impl ActiveRunGuard {
+    fn new(broker: Arc<Mutex<Broker>>, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            broker,
+            cancel_flag,
+            run_id: None,
+        }
+    }
+
+    /// Atomically checks that `run_id` is not already active and that the daemon has capacity,
+    /// then marks `run_id` active under a single broker lock.
+    fn try_reserve_existing(
+        broker: Arc<Mutex<Broker>>,
+        run_id: String,
+        cancel_flag: Arc<AtomicBool>,
+        max: usize,
+    ) -> Result<Self, String> {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        if guard.active_runs.contains(&run_id) {
+            return Err(format!("run '{run_id}' is already active"));
+        }
+        let used = guard
+            .active_runs
+            .len()
+            .saturating_add(guard.pending_run_starts);
+        if at_capacity(used, max) {
+            let max = max.max(1);
+            return Err(format!(
+                "daemon at capacity: {used}/{max} concurrent runs; retry later or cancel a run"
+            ));
+        }
+        guard.active_runs.insert(run_id.clone());
+        guard
+            .active_cancels
+            .insert(run_id.clone(), Arc::clone(&cancel_flag));
+        drop(guard);
+        Ok(Self {
+            broker,
+            cancel_flag,
+            run_id: Some(run_id),
+        })
+    }
+
+    fn set_run_id(&mut self, run_id: String) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.active_runs.insert(run_id.clone());
+            guard
+                .active_cancels
+                .insert(run_id.clone(), Arc::clone(&self.cancel_flag));
+        }
+        self.run_id = Some(run_id);
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        if let Some(ref run_id) = self.run_id {
+            if let Ok(mut guard) = self.broker.lock() {
+                guard.active_runs.remove(run_id);
+                guard.active_cancels.remove(run_id);
+            }
+        }
+    }
+}
+
+/// Increments the connected-client count on construction and decrements it on drop,
+/// so idle or panicking handler threads always release their slot.
+struct ClientConnectionGuard {
+    broker: Arc<Mutex<Broker>>,
+}
+
+impl ClientConnectionGuard {
+    fn try_enter(broker: &Arc<Mutex<Broker>>, max: usize) -> Option<Self> {
+        let mut guard = broker.lock().ok()?;
+        if guard.connected_clients >= max {
+            return None;
+        }
+        guard.connected_clients = guard.connected_clients.saturating_add(1);
+        Some(Self {
+            broker: Arc::clone(broker),
+        })
+    }
+}
+
+impl Drop for ClientConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.connected_clients = guard.connected_clients.saturating_sub(1);
+        }
+    }
+}
+
+/// Which registry a [`ActiveGroupGuard`] maintains.
+#[derive(Clone, Copy)]
+enum GroupCancelKind {
+    Goal,
+    Workflow,
+}
+
+/// Keeps a goal/workflow cancel flag registered under one or more keys and
+/// removes those keys when the owning thread exits (including on panic).
+struct ActiveGroupGuard {
+    broker: Arc<Mutex<Broker>>,
+    kind: GroupCancelKind,
+    keys: Vec<String>,
+}
+
+impl ActiveGroupGuard {
+    #[cfg(test)]
+    fn new(
+        broker: Arc<Mutex<Broker>>,
+        kind: GroupCancelKind,
+        keys: Vec<String>,
+        flag: Arc<AtomicBool>,
+    ) -> Self {
+        if let Ok(mut guard) = broker.lock() {
+            let registry = match kind {
+                GroupCancelKind::Goal => &mut guard.active_goals,
+                GroupCancelKind::Workflow => &mut guard.active_workflows,
+            };
+            for key in &keys {
+                registry.insert(key.clone(), Arc::clone(&flag));
+            }
+        }
+        Self { broker, kind, keys }
+    }
+
+    /// Atomically checks group capacity and inserts cancel keys under one broker lock.
+    fn try_reserve(
+        broker: Arc<Mutex<Broker>>,
+        kind: GroupCancelKind,
+        keys: Vec<String>,
+        flag: Arc<AtomicBool>,
+        max_groups: usize,
+    ) -> Result<Self, String> {
+        {
+            let mut guard = broker
+                .lock()
+                .map_err(|_| "broker lock poisoned".to_owned())?;
+            if let Some(err) = guard.group_capacity_error(max_groups) {
+                return Err(err);
+            }
+            let registry = match kind {
+                GroupCancelKind::Goal => &mut guard.active_goals,
+                GroupCancelKind::Workflow => &mut guard.active_workflows,
+            };
+            for key in &keys {
+                registry.insert(key.clone(), Arc::clone(&flag));
+            }
+        }
+        Ok(Self { broker, kind, keys })
+    }
+}
+
+/// Serializes git merges per repository root so concurrent `Merge` / `MergeQueue` calls cannot
+/// race `git rebase` or `git merge` in the same checkout.
+struct ProjectMergeGuard {
+    broker: Arc<Mutex<Broker>>,
+    project_root: PathBuf,
+}
+
+impl ProjectMergeGuard {
+    fn try_enter(broker: &Arc<Mutex<Broker>>, project_root: &Path) -> Result<Self, String> {
+        let canonical =
+            std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let mut guard = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        if !guard.merging_projects.insert(canonical.clone()) {
+            return Err(format!(
+                "a merge is already in progress for '{}'; retry shortly",
+                project_root.display()
+            ));
+        }
+        drop(guard);
+        Ok(Self {
+            broker: Arc::clone(broker),
+            project_root: canonical,
+        })
+    }
+}
+
+impl Drop for ProjectMergeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.merging_projects.remove(&self.project_root);
+        }
+    }
+}
+
+/// Temporarily marks a batch of runs active during a merge so a concurrent `Follow` cannot
+/// mutate a worktree while its branch is being rebased or merged.
+struct MergingRunsGuard {
+    broker: Arc<Mutex<Broker>>,
+    run_ids: Vec<String>,
+}
+
+impl MergingRunsGuard {
+    fn try_enter(broker: &Arc<Mutex<Broker>>, run_ids: Vec<String>) -> Result<Self, String> {
+        let mut guard = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        for id in &run_ids {
+            if guard.active_runs.contains(id) {
+                return Err(format!(
+                    "run '{id}' is currently active; wait for it to finish"
+                ));
+            }
+        }
+        for id in &run_ids {
+            guard.active_runs.insert(id.clone());
+        }
+        drop(guard);
+        Ok(Self {
+            broker: Arc::clone(broker),
+            run_ids,
+        })
+    }
+}
+
+impl Drop for MergingRunsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            for id in &self.run_ids {
+                guard.active_runs.remove(id);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveGroupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            let registry = match self.kind {
+                GroupCancelKind::Goal => &mut guard.active_goals,
+                GroupCancelKind::Workflow => &mut guard.active_workflows,
+            };
+            for key in &self.keys {
+                registry.remove(key);
+            }
+        }
+    }
+}
+
+/// Clears `quota_refresh_in_flight` when dropped, even if the refresh thread panics.
+struct QuotaRefreshGuard {
+    broker: Arc<Mutex<Broker>>,
+}
+
+impl QuotaRefreshGuard {
+    fn new(broker: Arc<Mutex<Broker>>) -> Self {
+        Self { broker }
+    }
+}
+
+impl Drop for QuotaRefreshGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.broker.lock() {
+            guard.quota_refresh_in_flight = false;
+        }
+    }
+}
+
+/// Starts the foreground Dingo daemon on `<data_dir>/dingo.sock`.
+pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
+    // Capture the build identity before the binary on disk can be replaced.
+    let _ = daemon_build_id();
+    fs::create_dir_all(data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+    }
+    let sock_path = socket_path(data_dir);
+
+    if is_daemon_running(data_dir) {
+        return Err(ServerError::AlreadyRunning(sock_path));
+    }
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    // Initialize database schema upfront so concurrent readers succeed immediately,
+    // and recover any active runs orphaned by an unexpected daemon crash.
+    let db_path = data_dir.join("state.db");
+    let store = SqliteStore::open(&db_path)?;
+    let _ = store.recover_stale_runs();
+
+    let listener = UnixListener::bind(&sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    }
+    serve_listener(listener, data_dir.to_path_buf(), None)
+}
+
+fn spawn_client_writer(mut stream: UnixStream) -> ClientWriter {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let (tx, rx) = mpsc::sync_channel::<String>(CLIENT_QUEUE_BOUND);
+    thread::spawn(move || {
+        while let Ok(payload) = rx.recv() {
+            if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+        }
+    });
+    ClientWriter { tx }
+}
+
+const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Collects distinct project roots from recent runs that have a `.dingo/schedules.toml` file.
+fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
+        return Vec::new();
+    };
+    let Ok(runs) = store.list_runs(200) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut projects = Vec::new();
+    for run in runs {
+        if seen.insert(run.project_root.clone())
+            && run
+                .project_root
+                .join(".dingo")
+                .join("schedules.toml")
+                .is_file()
+        {
+            projects.push(run.project_root);
+        }
+    }
+    projects
+}
+
+/// Evaluates all known projects' `.dingo/schedules.toml` jobs at `now_secs` and dispatches
+/// any due job directly through the daemon broker. Returns the number of dispatched jobs.
+fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
+    let projects = discover_scheduled_projects(data_dir);
+    if projects.is_empty() {
+        return 0;
+    }
+    let due = crate::schedule::collect_due_jobs_for_projects(data_dir, &projects, now_secs);
+    let mut dispatched = 0usize;
+    for (project_root, job) in due {
+        let worker = job
+            .worker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<CliKind>().ok());
+        if spawn_start_run(
+            data_dir,
+            broker,
+            project_root,
+            job.prompt,
+            worker,
+            None,
+            false,
+            false,
+            None,
+            job.role,
+            false,
+            None,
+        )
+        .is_ok()
+        {
+            dispatched += 1;
+        }
+    }
+    dispatched
+}
+
+fn role_overrides_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("role-routing.json")
+}
+
+/// Loads persisted live role routing overrides from `data_dir/role-routing.json`.
+pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
+    let Ok(raw) = fs::read_to_string(role_overrides_path(data_dir)) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, RoleModelConfig>>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+fn save_persisted_role_overrides(
+    data_dir: &Path,
+    overrides: &HashMap<String, RoleModelConfig>,
+) -> std::io::Result<()> {
+    let path = role_overrides_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let ordered: std::collections::BTreeMap<&String, &RoleModelConfig> = overrides.iter().collect();
+    let json = serde_json::to_string_pretty(&ordered)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+    fs::write(&tmp, json)?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn serve_listener(
+    listener: UnixListener,
+    data_dir: PathBuf,
+    max_connections: Option<usize>,
+) -> Result<(), ServerError> {
+    let mut initial_broker = Broker::new();
+    initial_broker.role_overrides = load_persisted_role_overrides(&data_dir);
+    let broker = Arc::new(Mutex::new(initial_broker));
+    let mut handled = 0usize;
+
+    if max_connections.is_none() {
+        let sched_data_dir = data_dir.clone();
+        let sched_broker = Arc::clone(&broker);
+        thread::spawn(move || loop {
+            thread::sleep(SCHEDULER_POLL_INTERVAL);
+            let now_secs = crate::clock::now_ms() / 1000;
+            let _ = run_scheduler_tick(&sched_data_dir, &sched_broker, now_secs);
+        });
+    }
+
+    for incoming in listener.incoming() {
+        let mut stream = match incoming {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+
+        let Some(connection_guard) =
+            ClientConnectionGuard::try_enter(&broker, MAX_CONNECTED_CLIENTS)
+        else {
+            if let Ok(line) = serde_json::to_string(&ServerMessage::Error {
+                message: format!(
+                    "daemon connection limit reached ({MAX_CONNECTED_CLIENTS}); try again later"
+                ),
+            }) {
+                let _ = writeln!(stream, "{line}");
+                let _ = stream.flush();
+            }
+            continue;
+        };
+
+        let Ok(writer_stream) = stream.try_clone() else {
+            continue;
+        };
+        let writer = spawn_client_writer(writer_stream);
+        if let Ok(mut guard) = broker.lock() {
+            guard.add_client(writer.clone());
+        }
+
+        let client_broker = Arc::clone(&broker);
+        let client_data_dir = data_dir.clone();
+        let join_handle = thread::spawn(move || {
+            let _connection_guard = connection_guard;
+            handle_client(stream, writer, &client_data_dir, &client_broker);
+        });
+
+        handled += 1;
+        if let Some(limit) = max_connections {
+            if handled >= limit {
+                let _ = join_handle.join();
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn send_reply(writer: &mut ClientWriter, req_id: Option<&str>, msg: &ServerMessage) {
+    let envelope = ServerEnvelope {
+        req_id: req_id.map(ToOwned::to_owned),
+        protocol_version: PROTOCOL_VERSION,
+        schema_version: default_event_schema_version(),
+        message: msg.clone(),
+    };
+    if let Ok(line) = serde_json::to_string(&envelope) {
+        let _ = writer.try_send_line(format!("{line}\n"));
+    }
+}
+
+fn build_snapshot(data_dir: &Path, limit: usize, broker: &Arc<Mutex<Broker>>) -> ServerMessage {
+    let db_path = data_dir.join("state.db");
+    match SqliteStore::open(&db_path).and_then(|store| store.list_runs(limit)) {
+        Ok(runs) => {
+            let active_run_ids = broker.lock().map(|b| b.active_ids()).unwrap_or_default();
+            ServerMessage::Snapshot {
+                runs,
+                active_run_ids,
+            }
+        }
+        Err(err) => ServerMessage::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn handle_client(
+    stream: UnixStream,
+    mut writer: ClientWriter,
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+) {
+    let reader = BufReader::new(stream);
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let envelope: ClientEnvelope = match serde_json::from_str(trimmed) {
+            Ok(env) => env,
+            Err(err) => {
+                send_reply(
+                    &mut writer,
+                    None,
+                    &ServerMessage::Error {
+                        message: format!("invalid request JSON: {err}"),
+                    },
+                );
+                continue;
+            }
+        };
+        let req_id = envelope.req_id;
+
+        match envelope.request {
+            ClientRequest::SessionTool {
+                turn,
+                name,
+                arguments,
+            } => {
+                let op_guard = match ActiveOpGuard::try_enter(broker) {
+                    Ok(g) => g,
+                    Err(message) => {
+                        send_reply(
+                            &mut writer,
+                            req_id.as_deref(),
+                            &ServerMessage::Error { message },
+                        );
+                        continue;
+                    }
+                };
+                let live = broker
+                    .lock()
+                    .map(|b| crate::session_tools::LivePolicyOverrides {
+                        mode: b.permission_mode_override,
+                        enabled_tools: b.enabled_tools_override.clone(),
+                        disabled_tools: b.disabled_tools_override.clone(),
+                    })
+                    .unwrap_or_else(|_| crate::session_tools::LivePolicyOverrides {
+                        mode: Some(PermissionMode::ReadOnly),
+                        ..Default::default()
+                    });
+                let response = match crate::session_tools::call(&turn, &name, &arguments, &live) {
+                    Ok(output) => ServerMessage::SessionToolResult { output },
+                    Err(message) => ServerMessage::Error { message },
+                };
+                drop(op_guard);
+                send_reply(&mut writer, req_id.as_deref(), &response);
+            }
+            ClientRequest::Version => {
+                let active_runs = broker.lock().map(|b| b.busy_count()).unwrap_or(0);
+                send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Version {
+                        build_id: daemon_build_id().to_owned(),
+                        pid: std::process::id(),
+                        active_runs,
+                        protocol_version: PROTOCOL_VERSION,
+                    },
+                );
+            }
+            ClientRequest::Shutdown => {
+                let busy = broker.lock().map(|b| b.is_busy()).unwrap_or(false);
+                if busy {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error {
+                            message:
+                                "daemon is busy with active runs or operations; refusing shutdown"
+                                    .to_owned(),
+                        },
+                    );
+                } else {
+                    send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = fs::remove_file(socket_path(data_dir));
+                    std::process::exit(0);
+                }
+            }
+            ClientRequest::ShutdownIfIdle => {
+                let (reply, idle) = shutdown_if_idle_response(broker);
+                send_reply(&mut writer, req_id.as_deref(), &reply);
+                if idle {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = fs::remove_file(socket_path(data_dir));
+                    std::process::exit(0);
+                }
+            }
+            ClientRequest::Ping => {
+                send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
+            }
+            ClientRequest::Snapshot { limit } => {
+                let msg = build_snapshot(data_dir, limit.unwrap_or(50), broker);
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::GetEvents { run_id } => {
+                let msg = load_events_message(data_dir, &run_id);
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::GetEventsAfter { run_id, after_seq } => {
+                let msg = load_events_after_message(data_dir, &run_id, after_seq);
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::GetDiff { run_id } => {
+                let msg = load_diff_message(data_dir, &run_id);
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::Start {
+                project_root,
+                prompt,
+                worker,
+                reviewer,
+                no_review,
+                auto_merge,
+                parent_run_id,
+                role_name,
+                isolated_worktree,
+                model,
+            } => match spawn_start_run(
+                data_dir,
+                broker,
+                project_root,
+                prompt,
+                worker,
+                reviewer,
+                no_review,
+                auto_merge,
+                parent_run_id,
+                role_name,
+                isolated_worktree,
+                model,
+            ) {
+                Ok(run_id) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Started { run_id },
+                ),
+                Err(err) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message: err },
+                ),
+            },
+            ClientRequest::FollowOnce {
+                run_id,
+                message_id,
+                prompt,
+                no_review,
+            } => {
+                let result = (|| -> Result<(), String> {
+                    let db =
+                        SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+                    let resolved_id = db
+                        .find_run_by_prefix(&run_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("run '{run_id}' not found"))?
+                        .id;
+                    match db
+                        .claim_follow(&resolved_id, &message_id)
+                        .map_err(|e| e.to_string())?
+                    {
+                        Some(true) => return Ok(()),
+                        Some(false) => return Err("Delivery pending confirmation".into()),
+                        None => {}
+                    }
+                    let result =
+                        spawn_follow_run(data_dir, broker, &resolved_id, prompt, no_review);
+                    if let Err(err) = db.finish_follow(&resolved_id, &message_id, result.is_ok()) {
+                        if result.is_ok() {
+                            eprintln!(
+                                "dingo: failed to confirm follow receipt {message_id} for {resolved_id}: {err}"
+                            );
+                        } else {
+                            return result;
+                        }
+                    }
+                    result
+                })();
+                if let Err(message) = result {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::Follow {
+                run_id,
+                prompt,
+                no_review,
+            } => {
+                if let Err(err) = spawn_follow_run(data_dir, broker, &run_id, prompt, no_review) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message: err },
+                    );
+                }
+            }
+            ClientRequest::Merge { run_id, squash } => {
+                let msg = execute_merge(data_dir, broker, &run_id, squash);
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::MergeQueue { squash } => {
+                if let Err(message) = execute_merge_queue(data_dir, broker, squash, None) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::MergeSelected { squash, run_ids } => {
+                if let Err(message) = execute_merge_queue(data_dir, broker, squash, Some(run_ids)) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::MergeQueuePreview => match collect_merge_candidates(data_dir, broker) {
+                Ok(candidates) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::MergeQueuePreview { candidates },
+                ),
+                Err(message) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message },
+                ),
+            },
+            ClientRequest::Compact { run_id } => {
+                if let Err(message) = execute_compact(data_dir, broker, &run_id) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::Rewind { run_id, steps } => {
+                if let Err(message) = execute_rewind(data_dir, broker, &run_id, steps) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::Cancel { run_id } => {
+                if let Err(message) = execute_cancel(data_dir, broker, &run_id) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::DeleteRun { run_id, force } => {
+                if let Err(message) = execute_delete(data_dir, broker, &run_id, force) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::Approve {
+                request_id,
+                approved,
+            } => {
+                if let Err(message) = execute_approve(broker, &request_id, approved) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::SetPermissionMode { mode } => {
+                if let Ok(mut b) = broker.lock() {
+                    b.permission_mode_override = Some(mode);
+                    b.broadcast(&ServerMessage::PermissionModeChanged { mode });
+                }
+            }
+            ClientRequest::SetRunModel {
+                run_id,
+                worker,
+                model,
+            } => {
+                if let Err(message) = update_run_routing(data_dir, broker, &run_id, |route| {
+                    route.worker = Some(worker);
+                    route.model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+                }) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::SetRunEffort { run_id, effort } => {
+                if let Err(message) =
+                    update_run_routing(data_dir, broker, &run_id, |route| route.effort = effort)
+                {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::SetRoleModel {
+                role,
+                worker,
+                model,
+            } => {
+                let role_key = role.trim().to_ascii_lowercase();
+                if role_key.is_empty() {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error {
+                            message: "role name cannot be empty".to_owned(),
+                        },
+                    );
+                } else if let Ok(mut b) = broker.lock() {
+                    // Keep a live per-role effort override set earlier via `/effort <level> <role>`.
+                    let effort = b.role_overrides.get(&role_key).and_then(|ov| ov.effort);
+                    b.role_overrides.insert(
+                        role_key.clone(),
+                        RoleModelConfig {
+                            worker,
+                            model: model.clone(),
+                            effort,
+                        },
+                    );
+                    let _ = save_persisted_role_overrides(data_dir, &b.role_overrides);
+                    b.broadcast(&ServerMessage::RoleModelChanged {
+                        role: role_key,
+                        worker,
+                        model,
+                    });
+                }
+            }
+            ClientRequest::Fork { run_id } => {
+                if let Err(message) = execute_fork(data_dir, broker, &run_id) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::Search { query, limit } => {
+                let msg = load_search_message(data_dir, &query, limit.unwrap_or(20));
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::Rename { run_id, name } => {
+                if let Err(message) = execute_rename(data_dir, broker, &run_id, &name) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::RunWorkflow {
+                project_root,
+                workflow_name,
+                task,
+                parent_run_id,
+            } => {
+                if let Err(message) = spawn_workflow_run(
+                    data_dir,
+                    broker,
+                    project_root,
+                    workflow_name,
+                    task,
+                    parent_run_id,
+                ) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::RunGoal {
+                project_root,
+                goal,
+                verify_command,
+                allow_no_verify,
+                max_iterations,
+                parent_run_id,
+                worker,
+                model,
+            } => {
+                if let Err(message) = spawn_goal_run(
+                    data_dir,
+                    broker,
+                    project_root,
+                    goal,
+                    verify_command,
+                    allow_no_verify,
+                    max_iterations,
+                    parent_run_id,
+                    worker,
+                    model,
+                ) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::GetTodos { run_id } => match execute_get_todos(data_dir, &run_id) {
+                Ok((resolved_run_id, items)) => {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Todos {
+                            run_id: resolved_run_id,
+                            items,
+                        },
+                    );
+                }
+                Err(message) => {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            },
+            ClientRequest::ListCheckpoints { run_id } => {
+                match execute_list_checkpoints(data_dir, &run_id) {
+                    Ok((resolved_run_id, items)) => send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Checkpoints {
+                            run_id: resolved_run_id,
+                            items,
+                        },
+                    ),
+                    Err(message) => send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    ),
+                }
+            }
+            ClientRequest::SearchMemory {
+                project_root,
+                query,
+                kind,
+                limit,
+            } => match execute_search_memory(data_dir, &project_root, query, kind, limit) {
+                Ok(msg) => send_reply(&mut writer, req_id.as_deref(), &msg),
+                Err(message) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message },
+                ),
+            },
+            ClientRequest::AddMemory {
+                project_root,
+                run_id,
+                kind,
+                title,
+                body,
+                tags,
+                pinned,
+            } => match execute_add_memory(
+                data_dir,
+                &project_root,
+                run_id,
+                kind,
+                &title,
+                &body,
+                &tags,
+                pinned,
+            ) {
+                Ok(entry) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::MemorySaved { entry },
+                ),
+                Err(message) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message },
+                ),
+            },
+            ClientRequest::CaptureHandoff { run_id } => {
+                match execute_capture_handoff(data_dir, &run_id) {
+                    Ok(entry) => send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::MemorySaved { entry },
+                    ),
+                    Err(message) => send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    ),
+                }
+            }
+            ClientRequest::GetUsage {
+                scope,
+                run_id,
+                project_root,
+            } => match execute_get_usage(data_dir, scope, run_id.as_deref(), &project_root) {
+                Ok(rows) => {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Usage { scope, rows },
+                    );
+                }
+                Err(message) => {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            },
+            ClientRequest::GetQuota { refresh } => {
+                handle_get_quota(data_dir, broker, &mut writer, req_id.as_deref(), refresh);
+            }
+            ClientRequest::SetCompactThreshold { threshold_pct } => {
+                let applied = apply_compact_threshold(broker, threshold_pct);
+                send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::CompactThresholdChanged {
+                        threshold_pct: applied,
+                    },
+                );
+            }
+            ClientRequest::SetEffort { effort, role } => {
+                let role_key = role
+                    .as_deref()
+                    .map(|r| r.trim().to_ascii_lowercase())
+                    .filter(|r| !r.is_empty());
+                if let Ok(mut b) = broker.lock() {
+                    match &role_key {
+                        Some(key) => {
+                            b.role_overrides.entry(key.clone()).or_default().effort = effort;
+                        }
+                        None => {
+                            // A global change supersedes earlier per-role effort overrides.
+                            b.effort_override = effort;
+                            for ov in b.role_overrides.values_mut() {
+                                ov.effort = None;
+                            }
+                        }
+                    }
+                    let _ = save_persisted_role_overrides(data_dir, &b.role_overrides);
+                    b.broadcast(&ServerMessage::EffortChanged {
+                        effort,
+                        role: role_key.clone(),
+                    });
+                }
+                send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::EffortChanged {
+                        effort,
+                        role: role_key,
+                    },
+                );
+            }
+            ClientRequest::GetCommits { run_id, limit } => {
+                let msg = load_commits_message(data_dir, &run_id, limit.unwrap_or(20));
+                send_reply(&mut writer, req_id.as_deref(), &msg);
+            }
+            ClientRequest::SetReviewerEnabled { enabled } => {
+                if let Ok(mut b) = broker.lock() {
+                    b.reviewer_disabled = !enabled;
+                }
+                send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
+            }
+            ClientRequest::SetToolProfile {
+                enabled_tools,
+                disabled_tools,
+            } => {
+                if let Ok(mut b) = broker.lock() {
+                    b.enabled_tools_override = enabled_tools;
+                    b.disabled_tools_override = disabled_tools;
+                }
+                send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
+            }
+        }
+    }
+}
+
+fn load_commits_message(data_dir: &Path, run_id: &str, limit: usize) -> ServerMessage {
+    let store = match SqliteStore::open(&data_dir.join("state.db")) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+    let run = match store.find_run_by_prefix(run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ServerMessage::Error {
+                message: format!("run '{run_id}' not found"),
+            }
+        }
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+    let dir = run
+        .worktree_path
+        .as_deref()
+        .filter(|p| p.exists())
+        .unwrap_or(&run.project_root);
+    let capped = limit.clamp(1, 50);
+    let count_arg = format!("-n{capped}");
+    let out = std::process::Command::new("git")
+        .args(["log", &count_arg, "--stat", "--decorate", "--oneline"])
+        .current_dir(dir)
+        .output();
+    let commits = match out {
+        Ok(output) if output.status.success() => {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if text.is_empty() {
+                "(no commits)".to_owned()
+            } else {
+                text
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            format!("(git log failed: {stderr})")
+        }
+        Err(err) => format!("(git unavailable: {err})"),
+    };
+    ServerMessage::Commits {
+        run_id: run.id,
+        commits,
+    }
+}
+
+const QUOTA_CACHE_TTL_MS: i64 = 90_000;
+
+fn handle_get_quota(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    writer: &mut ClientWriter,
+    req_id: Option<&str>,
+    refresh: bool,
+) {
+    let now = now_ms();
+    let mut should_spawn = false;
+    let mut cached_reply = None;
+
+    if let Ok(mut b) = broker.lock() {
+        if !refresh {
+            if let Some(ref cached) = b.cached_quota {
+                if now.saturating_sub(cached.fetched_at_ms) < QUOTA_CACHE_TTL_MS
+                    || b.quota_refresh_in_flight
+                {
+                    cached_reply = Some(cached.clone());
+                }
+            }
+        }
+        if cached_reply.is_none() && !b.quota_refresh_in_flight {
+            b.quota_refresh_in_flight = true;
+            should_spawn = true;
+        }
+    }
+
+    if let Some(snapshot) = cached_reply {
+        send_reply(writer, req_id, &ServerMessage::Quota { snapshot });
+        return;
+    }
+
+    if !should_spawn {
+        return;
+    }
+
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+    let refresh_guard = QuotaRefreshGuard::new(Arc::clone(&thread_broker));
+    thread::spawn(move || {
+        let _refresh_guard = refresh_guard;
+        let store_res = SqliteStore::open(&thread_data_dir.join("state.db"));
+        match store_res {
+            Ok(store) => {
+                let snapshot = collect_quota_snapshot(&store);
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.cached_quota = Some(snapshot.clone());
+                    b.broadcast(&ServerMessage::Quota { snapshot });
+                }
+            }
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Builds the reply for `ShutdownIfIdle`: `Pong` with `idle == true` when the
+/// broker has no active runs or operations, otherwise an `Error` with `idle == false`.
+fn shutdown_if_idle_response(broker: &Arc<Mutex<Broker>>) -> (ServerMessage, bool) {
+    let idle = broker.lock().map(|b| !b.is_busy()).unwrap_or(false);
+    if idle {
+        (ServerMessage::Pong, true)
+    } else {
+        (
+            ServerMessage::Error {
+                message: "daemon is busy with active runs or operations; refusing shutdown"
+                    .to_owned(),
+            },
+            false,
+        )
+    }
+}
+
+/// Clamps and stores a runtime auto-compaction threshold override, then broadcasts it.
+fn apply_compact_threshold(broker: &Arc<Mutex<Broker>>, threshold_pct: u8) -> u8 {
+    let clamped = crate::config::clamp_auto_compact_threshold_pct(threshold_pct);
+    if let Ok(mut b) = broker.lock() {
+        b.compact_threshold_override = Some(clamped);
+        b.broadcast(&ServerMessage::CompactThresholdChanged {
+            threshold_pct: clamped,
+        });
+    }
+    clamped
+}
+
+fn execute_rename(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|err| err.to_string())?;
+    let updated = store
+        .rename_run(run_id, name)
+        .map_err(|err| err.to_string())?;
+    let display = updated.display_name();
+
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Renamed {
+            run_id: updated.id,
+            name: display,
+        });
+    }
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+    Ok(())
+}
+
+fn load_search_message(data_dir: &Path, query: &str, limit: usize) -> ServerMessage {
+    let db_path = data_dir.join("state.db");
+    let store = match SqliteStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+    match store.search_runs(query, limit) {
+        Ok(runs) => ServerMessage::SearchResults {
+            query: query.to_owned(),
+            runs,
+        },
+        Err(err) => ServerMessage::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn execute_fork(data_dir: &Path, broker: &Arc<Mutex<Broker>>, run_id: &str) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|err| err.to_string())?;
+    let source = store
+        .find_run_by_prefix(run_id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("run '{run_id}' not found"))?;
+    let forked = store
+        .fork_run(&source.id, None)
+        .map_err(|err| err.to_string())?;
+
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Forked {
+            source_run_id: source.id,
+            new_run: forked,
+        });
+    }
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+    Ok(())
+}
+
+fn load_events_message(data_dir: &Path, run_id: &str) -> ServerMessage {
+    let db_path = data_dir.join("state.db");
+    let store = match SqliteStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let run = match store.find_run_by_prefix(run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ServerMessage::Error {
+                message: format!("run '{run_id}' not found"),
+            }
+        }
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    match (
+        store.list_events(&run.id),
+        store.list_verifications(&run.id),
+    ) {
+        (Ok(events), Ok(verifications)) => ServerMessage::Events {
+            run_id: run.id,
+            events,
+            verifications,
+        },
+        (Err(err), _) | (_, Err(err)) => ServerMessage::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn load_events_after_message(data_dir: &Path, run_id: &str, after_seq: i64) -> ServerMessage {
+    let db_path = data_dir.join("state.db");
+    let store = match SqliteStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let run = match store.find_run_by_prefix(run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ServerMessage::Error {
+                message: format!("run '{run_id}' not found"),
+            }
+        }
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    match (
+        store.list_events_after(&run.id, after_seq),
+        store.list_verifications(&run.id),
+    ) {
+        (Ok(events), Ok(verifications)) => ServerMessage::Events {
+            run_id: run.id,
+            events,
+            verifications,
+        },
+        (Err(err), _) | (_, Err(err)) => ServerMessage::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
+fn load_diff_message(data_dir: &Path, run_id: &str) -> ServerMessage {
+    let db_path = data_dir.join("state.db");
+    let store = match SqliteStore::open(&db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let run = match store.find_run_by_prefix(run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ServerMessage::Error {
+                message: format!("run '{run_id}' not found"),
+            }
+        }
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let diff = match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
+        (Some(base), Some(branch)) => {
+            match diff_worktree_branch(&run.project_root, base, branch, false) {
+                Ok(text) => text,
+                Err(err) => {
+                    return ServerMessage::Error {
+                        message: err.to_string(),
+                    }
+                }
+            }
+        }
+        _ => String::new(),
+    };
+
+    ServerMessage::Diff {
+        run_id: run.id,
+        diff,
+    }
+}
+
+/// Effort for `role_name` at run start: live per-role / global `/effort` overrides held by the
+/// broker, then `.dingo/config.toml`. Resolved per run so one run's override never leaks into
+/// another through process state.
+fn live_effort_for_role(
+    broker: &Arc<Mutex<Broker>>,
+    project_root: &Path,
+    role_name: &str,
+) -> Option<EffortLevel> {
+    let config = ProjectConfig::load_from_dir(project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (overrides, live) = broker
+        .lock()
+        .map(|b| (b.role_overrides.clone(), b.effort_override))
+        .unwrap_or_default();
+    resolve_effort_with_overrides(&config, &overrides, live, role_name)
+}
+
+fn resolve_role_backend(
+    config: &ProjectConfig,
+    project_root: &Path,
+    overrides: &HashMap<String, RoleModelConfig>,
+    role_name: &str,
+) -> (CliKind, Option<String>) {
+    let (mut active_worker, mut active_model) =
+        config.resolve_role_with_file(project_root, role_name);
+    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
+        if let Some(w) = ov.worker {
+            if w != active_worker && ov.model.is_none() {
+                active_model = None;
+            }
+            active_worker = w;
+        }
+        if let Some(ref m) = ov.model {
+            let trimmed = m.trim();
+            active_model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+    }
+    (active_worker, active_model)
+}
+
+/// Applies an explicit `--model` override over a resolved role model.
+///
+/// A non-empty override always wins; blank or absent input leaves the resolved
+/// model untouched.
+fn apply_model_override(resolved: Option<String>, model: Option<&str>) -> Option<String> {
+    match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(override_model) => Some(override_model.to_owned()),
+        None => resolved,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_start_run_options(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    project_root: PathBuf,
+    prompt: String,
+    worker: Option<CliKind>,
+    reviewer: Option<CliKind>,
+    no_review: bool,
+    auto_merge: bool,
+    parent_run_id: Option<String>,
+    role_name: Option<String>,
+    isolated_worktree: bool,
+    model: Option<String>,
+) -> Result<(RunOptions, Option<String>, Option<String>), String> {
+    // If this run is a child subagent spawned from inside a parent's worktree, inherit the
+    // parent's canonical `project_root` so project-scoped TUI views always display it.
+    let (project_root, parent_run_id) = if let Some(pid) = parent_run_id {
+        let parent = SqliteStore::open(&data_dir.join("state.db"))
+            .and_then(|store| store.find_run_by_prefix(&pid))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("parent run '{pid}' not found"))?;
+        (parent.project_root, Some(parent.id))
+    } else {
+        (project_root, None)
+    };
+
+    let config = ProjectConfig::load_from_dir(&project_root)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+
+    let active_role = role_name.unwrap_or_else(|| "worker".to_owned());
+    let mut policy = load_permission_policy(&project_root);
+    let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
+        b.apply_policy(&mut policy);
+        (b.role_overrides.clone(), b.reviewer_disabled)
+    } else {
+        (HashMap::new(), false)
+    };
+
+    let (role_worker, mut worker_model) =
+        resolve_role_backend(&config, &project_root, &role_overrides, &active_role);
+    let active_worker = worker.unwrap_or(role_worker);
+    if worker.is_some_and(|w| w != role_worker) {
+        worker_model = None;
+    }
+    worker_model = apply_model_override(worker_model, model.as_deref());
+
+    let (rev_role_worker, reviewer_model) =
+        resolve_role_backend(&config, &project_root, &role_overrides, "reviewer");
+    let active_reviewer = if no_review || reviewer_disabled {
+        None
+    } else {
+        reviewer.or(config.defaults.reviewer.map(|_| rev_role_worker))
+    };
+    let merge_policy = if auto_merge {
+        MergePolicy::AutoMerge
+    } else {
+        MergePolicy::ManualApproval
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let approval_handler = make_approval_handler(
+        data_dir.to_path_buf(),
+        Arc::clone(broker),
+        Arc::clone(&cancel_flag),
+    );
+    let role_instructions = load_role_instructions(&project_root, &active_role).or_else(|| {
+        if matches!(active_role.as_str(), "orchestrator" | "planner" | "adviser") {
+            None
+        } else {
+            load_role_instructions(&project_root, "worker")
+        }
+    });
+    let options = RunOptions {
+        role_instructions,
+        reviewer_instructions: load_role_instructions(&project_root, "reviewer"),
+        project_root,
+        data_dir: data_dir.to_path_buf(),
+        prompt,
+        worker: active_worker,
+        reviewer: active_reviewer,
+        merge_policy,
+        isolated_worktree,
+        max_retries: config.defaults.max_retries,
+        max_tool_calls: config.defaults.max_tool_calls,
+        verify_commands: config.verify.commands,
+        parent_run_id,
+        role_name: active_role,
+        cancel_flag: Some(cancel_flag),
+        permission_policy: policy,
+        approval_handler: Some(approval_handler),
+    };
+    Ok((options, worker_model, reviewer_model))
+}
+
+/// Bounds the live payload of a progress event before it reaches socket clients.
+///
+/// Persistence keeps the complete tool output; only the broadcast is clipped so a
+/// multi-megabyte result cannot stall a slow client writer.
+fn bound_progress_for_wire(mut progress: RunProgress) -> RunProgress {
+    if let RunProgress::Agent {
+        event: AgentEvent::ToolResult { output, .. },
+        ..
+    } = &mut progress
+    {
+        let (bounded, _) = crate::output_spill::truncate_wire_payload(
+            output,
+            crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES,
+        );
+        *output = bounded;
+    }
+    progress
+}
+
+fn execute_daemon_run_sync(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    options: RunOptions,
+    worker_model: Option<&str>,
+    reviewer_model: Option<&str>,
+    started_tx: Option<mpsc::SyncSender<Result<String, String>>>,
+) -> Result<RunRecord, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let worker_effort = live_effort_for_role(broker, &options.project_root, &options.role_name);
+    let reviewer_effort = live_effort_for_role(broker, &options.project_root, "reviewer");
+    let worker_adapter = adapter_for_with_model_effort(options.worker, worker_model, worker_effort);
+    let reviewer_adapter = options
+        .reviewer
+        .map(|k| adapter_for_with_model_effort(k, reviewer_model, reviewer_effort));
+    let cancel_flag = options
+        .cancel_flag
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let mut guard = ActiveRunGuard::new(Arc::clone(broker), cancel_flag);
+    let mut current_run_id = String::new();
+    let mut started_sent = false;
+
+    let res = execute_run_with_routing(
+        &store,
+        worker_adapter.as_ref(),
+        reviewer_adapter.as_deref(),
+        &options,
+        Some(RoleModelConfig {
+            worker: Some(options.worker),
+            model: worker_model.map(str::to_owned),
+            effort: worker_effort,
+        }),
+        &mut |progress| {
+            let is_started = matches!(progress, RunProgress::RunStarted { .. });
+            if let RunProgress::RunStarted { ref run_id, .. } = progress {
+                current_run_id = run_id.clone();
+                guard.set_run_id(run_id.clone());
+                if !started_sent {
+                    if let Some(ref tx) = started_tx {
+                        let _ = tx.send(Ok(run_id.clone()));
+                    }
+                    started_sent = true;
+                }
+            }
+            if !current_run_id.is_empty() {
+                if let Ok(mut b) = broker.lock() {
+                    b.broadcast(&ServerMessage::Progress {
+                        run_id: current_run_id.clone(),
+                        progress: bound_progress_for_wire(progress),
+                    });
+                }
+                if is_started {
+                    let snapshot = build_snapshot(data_dir, 50, broker);
+                    if let Ok(mut b) = broker.lock() {
+                        b.broadcast(&snapshot);
+                    }
+                }
+            }
+        },
+    );
+
+    drop(guard);
+
+    match res {
+        Ok(run) => {
+            notify_root_run_finished(data_dir, &run);
+            if let Ok(mut b) = broker.lock() {
+                b.broadcast(&ServerMessage::RunCompleted { run: run.clone() });
+            }
+            let snapshot = build_snapshot(data_dir, 50, broker);
+            if let Ok(mut b) = broker.lock() {
+                b.broadcast(&snapshot);
+            }
+            Ok(run)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if !started_sent {
+                if let Some(ref tx) = started_tx {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+            }
+            if !current_run_id.is_empty() && options.parent_run_id.is_none() {
+                maybe_dispatch_notification(
+                    data_dir,
+                    crate::notify::NotificationEvent::RunCompleted {
+                        run_id: current_run_id.clone(),
+                        role: options.role_name.clone(),
+                        status: RunStatus::Failed.as_str().to_owned(),
+                        summary: msg.clone(),
+                    },
+                );
+            }
+            if let Ok(mut b) = broker.lock() {
+                b.broadcast(&ServerMessage::Error {
+                    message: msg.clone(),
+                });
+            }
+            Err(msg)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_start_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    project_root: PathBuf,
+    prompt: String,
+    worker: Option<CliKind>,
+    reviewer: Option<CliKind>,
+    no_review: bool,
+    auto_merge: bool,
+    parent_run_id: Option<String>,
+    role_name: Option<String>,
+    isolated_worktree: bool,
+    model: Option<String>,
+) -> Result<String, String> {
+    let max_parallel = ProjectConfig::load_from_dir(&project_root)
+        .ok()
+        .flatten()
+        .map(|c| c.defaults.max_parallel)
+        .unwrap_or(16)
+        .max(1);
+    let active_runs = broker.lock().map(|b| b.active_runs.len()).unwrap_or(0);
+    if active_runs >= max_parallel {
+        return Err(format!(
+            "parallel run limit reached ({active_runs}/{max_parallel}); wait for a run to finish"
+        ));
+    }
+    // Held until the run is registered in `active_runs` (or the start fails).
+    let _slot = RunSlotGuard::reserve(broker, max_concurrent_runs_for(&project_root))?;
+
+    let (options, worker_model, reviewer_model) = prepare_start_run_options(
+        data_dir,
+        broker,
+        project_root,
+        prompt,
+        worker,
+        reviewer,
+        no_review,
+        auto_merge,
+        parent_run_id,
+        role_name,
+        isolated_worktree,
+        model,
+    )?;
+
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+    let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+    thread::spawn(move || {
+        let _ = execute_daemon_run_sync(
+            &thread_data_dir,
+            &thread_broker,
+            options,
+            worker_model.as_deref(),
+            reviewer_model.as_deref(),
+            Some(started_tx),
+        );
+    });
+
+    match started_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(run_id)) => Ok(run_id),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err("run failed to start within 5s".to_owned()),
+    }
+}
+
+fn group_cancel_keys(parent_run_id: &Option<String>) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(pid) = parent_run_id {
+        let trimmed = pid.trim();
+        if !trimmed.is_empty() {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys.push(format!("op-{}", uuid::Uuid::new_v4()));
+    keys
+}
+
+fn spawn_workflow_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    project_root: PathBuf,
+    workflow_name: Option<String>,
+    task: String,
+    parent_run_id: Option<String>,
+) -> Result<(), String> {
+    // If this run is a child subagent spawned from inside a parent's worktree, inherit the
+    // parent's canonical `project_root` so project-scoped TUI views always display it.
+    let project_root = if let Some(ref pid) = parent_run_id {
+        SqliteStore::open(&data_dir.join("state.db"))
+            .ok()
+            .and_then(|s| s.find_run_by_prefix(pid).ok().flatten())
+            .map(|parent| parent.project_root)
+            .unwrap_or(project_root)
+    } else {
+        project_root
+    };
+
+    let config = ProjectConfig::load_from_dir(&project_root)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let resolved_name = workflow_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.default_workflow_name())
+        .to_owned();
+    let spec = load_workflow(&project_root, &resolved_name)
+        .ok_or_else(|| format!("workflow '{resolved_name}' was not found"))?;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let max_groups = config.defaults.effective_max_concurrent_runs();
+    let group_guard = ActiveGroupGuard::try_reserve(
+        Arc::clone(broker),
+        GroupCancelKind::Workflow,
+        group_cancel_keys(&parent_run_id),
+        Arc::clone(&cancel_flag),
+        max_groups,
+    )?;
+
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+    let op_guard = ActiveOpGuard::try_enter(broker)?;
+    let wf_run_id = uuid::Uuid::new_v4().to_string();
+    let planned_steps = planned_workflow_steps(&spec).map_err(|e| e.to_string())?;
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        let _ = store.create_workflow_run(
+            &wf_run_id,
+            &spec.name,
+            &task,
+            &project_root,
+            parent_run_id.as_deref(),
+            &planned_steps,
+            now_ms(),
+        );
+    }
+    thread::spawn(move || {
+        let _op_guard = op_guard;
+        let _group_guard = group_guard;
+        let hook_data_dir = thread_data_dir.clone();
+        let hook_wf_id = wf_run_id.clone();
+        let res = execute_workflow_with_hooks(
+            &spec,
+            &task,
+            parent_run_id,
+            Some(Arc::clone(&cancel_flag)),
+            &|step, prompt, parent| {
+                let effective_worker = resolve_council_step_worker(&spec.name, step, &config);
+                let (mut options, worker_model, reviewer_model) = prepare_start_run_options(
+                    &thread_data_dir,
+                    &thread_broker,
+                    project_root.clone(),
+                    prompt,
+                    effective_worker,
+                    None,
+                    step.no_review,
+                    false,
+                    parent,
+                    Some(step.role.clone()),
+                    step.isolated,
+                    None,
+                )?;
+                if spec.name == "council" {
+                    options.permission_policy.mode = PermissionMode::ReadOnly;
+                    options.verify_commands.clear();
+                }
+                options.cancel_flag = Some(Arc::clone(&cancel_flag));
+                execute_daemon_run_sync(
+                    &thread_data_dir,
+                    &thread_broker,
+                    options,
+                    worker_model.as_deref(),
+                    reviewer_model.as_deref(),
+                    None,
+                )
+            },
+            &|event| {
+                if let Ok(store) = SqliteStore::open(&hook_data_dir.join("state.db")) {
+                    match event {
+                        WorkflowStepEvent::Started {
+                            step_id,
+                            started_at_ms,
+                        } => {
+                            let _ = store.mark_workflow_step_started(
+                                &hook_wf_id,
+                                &step_id,
+                                None,
+                                started_at_ms,
+                            );
+                        }
+                        WorkflowStepEvent::Finished {
+                            step_id,
+                            run_id,
+                            status,
+                            finished_at_ms,
+                            error,
+                        } => {
+                            let _ = store.mark_workflow_step_finished(
+                                &hook_wf_id,
+                                &step_id,
+                                run_id.as_deref(),
+                                &status,
+                                finished_at_ms,
+                                error.as_deref(),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+
+        let final_wf_status = match &res {
+            Ok(outcome) if outcome.succeeded => "completed",
+            Ok(_) => "failed",
+            Err(WorkflowError::Cancelled) => "cancelled",
+            Err(_) => "failed",
+        };
+        if let Ok(store) = SqliteStore::open(&thread_data_dir.join("state.db")) {
+            let _ = store.finish_workflow_run(&wf_run_id, final_wf_status, now_ms());
+        }
+
+        match res {
+            Ok(outcome) => {
+                let total = outcome.steps.len();
+                let passed = outcome
+                    .steps
+                    .iter()
+                    .filter(|s| s.status != RunStatus::Failed)
+                    .count();
+                let labels: Vec<String> = outcome
+                    .steps
+                    .iter()
+                    .map(|s| format!("{}[{}]", s.callsign, s.step_id))
+                    .collect();
+                let summary = format!(
+                    "Workflow '{}' finished ({passed}/{total} ok): {}",
+                    outcome.workflow_name,
+                    labels.join(" -> ")
+                );
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::WorkflowCompleted {
+                        workflow_name: outcome.workflow_name,
+                        succeeded: outcome.succeeded,
+                        summary,
+                    });
+                }
+            }
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_goal_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    project_root: PathBuf,
+    goal: String,
+    verify_command: Option<String>,
+    allow_no_verify: bool,
+    max_iterations: Option<u32>,
+    parent_run_id: Option<String>,
+    worker: Option<CliKind>,
+    model: Option<String>,
+) -> Result<(), String> {
+    let trimmed_goal = goal.trim().to_owned();
+    if trimmed_goal.is_empty() {
+        return Err("goal cannot be empty".to_owned());
+    }
+    // If this run is a child subagent spawned from inside a parent's worktree, inherit the
+    // parent's canonical `project_root` so project-scoped TUI views always display it.
+    let project_root = if let Some(ref pid) = parent_run_id {
+        SqliteStore::open(&data_dir.join("state.db"))
+            .ok()
+            .and_then(|s| s.find_run_by_prefix(pid).ok().flatten())
+            .map(|parent| parent.project_root)
+            .unwrap_or(project_root)
+    } else {
+        project_root
+    };
+
+    let config = ProjectConfig::load_from_dir(&project_root)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let fallback_verify = config.verify.commands.clone();
+    let cleaned_verify = verify_command
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    validate_goal_verify_config(cleaned_verify.as_deref(), &fallback_verify, allow_no_verify)?;
+
+    let goal_opts = GoalOptions {
+        goal: trimmed_goal,
+        verify_command: cleaned_verify,
+        allow_no_verify,
+        max_iterations: max_iterations.unwrap_or(8).max(1),
+        worker,
+        model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
+        ..GoalOptions::default()
+    };
+
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+    let initial_parent_id = parent_run_id.clone();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let max_groups = config.defaults.effective_max_concurrent_runs();
+    let group_guard = ActiveGroupGuard::try_reserve(
+        Arc::clone(broker),
+        GroupCancelKind::Goal,
+        group_cancel_keys(&parent_run_id),
+        Arc::clone(&cancel_flag),
+        max_groups,
+    )?;
+    let op_guard = ActiveOpGuard::try_enter(broker)?;
+    thread::spawn(move || {
+        let _op_guard = op_guard;
+        let _group_guard = group_guard;
+        let store_path = thread_data_dir.join("state.db");
+        let res = execute_goal_with_observer_cancellable(
+            &store_path,
+            parent_run_id,
+            &goal_opts,
+            Some(Arc::clone(&cancel_flag)),
+            &|_iter, prompt, parent| {
+                let iter_config = ProjectConfig::load_from_dir(&project_root)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default();
+                let role_overrides = thread_broker
+                    .lock()
+                    .map(|b| b.role_overrides.clone())
+                    .unwrap_or_default();
+                let parent_run =
+                    initial_parent_id
+                        .as_deref()
+                        .or(parent.as_deref())
+                        .and_then(|pid| {
+                            SqliteStore::open(&store_path)
+                                .ok()
+                                .and_then(|s| s.get_run(pid).ok().flatten())
+                        });
+                let (resolved_worker, resolved_model) = resolve_goal_backend(
+                    &iter_config,
+                    &role_overrides,
+                    parent_run.as_ref(),
+                    &goal_opts.role,
+                    goal_opts.worker,
+                    goal_opts.model.as_deref(),
+                );
+                let (mut options, _, reviewer_model) = prepare_start_run_options(
+                    &thread_data_dir,
+                    &thread_broker,
+                    project_root.clone(),
+                    prompt,
+                    Some(resolved_worker),
+                    None,
+                    true,
+                    false,
+                    parent,
+                    Some(goal_opts.role.clone()),
+                    false,
+                    resolved_model.clone(),
+                )?;
+                options.worker = resolved_worker;
+                options.verify_commands.clear();
+                options.cancel_flag = Some(Arc::clone(&cancel_flag));
+                execute_daemon_run_sync(
+                    &thread_data_dir,
+                    &thread_broker,
+                    options,
+                    resolved_model.as_deref(),
+                    reviewer_model.as_deref(),
+                    None,
+                )
+            },
+            &|record| {
+                verify_goal_record_cancellable(
+                    &store_path,
+                    &project_root,
+                    record,
+                    goal_opts.verify_command.as_deref(),
+                    &fallback_verify,
+                    goal_opts.allow_no_verify,
+                    Some(&cancel_flag),
+                )
+            },
+            &|outcome| {
+                if let Some(ref pid) = initial_parent_id {
+                    if pid != &outcome.run_id {
+                        if let Ok(store) = SqliteStore::open(&store_path) {
+                            if let Ok(seq) = store.next_event_seq(pid) {
+                                let summary = format_goal_iteration_summary(
+                                    outcome,
+                                    goal_opts.max_iterations,
+                                );
+                                let _ = store.append_event(
+                                    pid,
+                                    seq,
+                                    "goal",
+                                    &AgentEvent::Completed {
+                                        summary: Some(summary),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::GoalIteration {
+                        parent_run_id: initial_parent_id
+                            .clone()
+                            .or_else(|| Some(outcome.run_id.clone())),
+                        goal: goal_opts.goal.clone(),
+                        iteration: outcome.iteration,
+                        max_iterations: goal_opts.max_iterations,
+                        run_id: outcome.run_id.clone(),
+                        callsign: outcome.callsign.clone(),
+                        status: outcome.status,
+                        verify_passed: outcome.verify_passed,
+                        remaining_todos: outcome.remaining_todos,
+                        made_progress: outcome.made_progress,
+                        summary: outcome.summary.clone(),
+                        verify_error: outcome.verify_error.clone(),
+                    });
+                }
+            },
+        );
+
+        match res {
+            Ok(outcome) => {
+                let target_parent = initial_parent_id
+                    .clone()
+                    .or_else(|| outcome.iterations.first().map(|it| it.run_id.clone()));
+                if let Some(ref pid) = initial_parent_id {
+                    if let Ok(store) = SqliteStore::open(&store_path) {
+                        if let Ok(seq) = store.next_event_seq(pid) {
+                            let status_label = if outcome.succeeded { "DONE" } else { "STOPPED" };
+                            let summary = format!(
+                                "[goal {status_label} in {} iter(s)] {} — {}",
+                                outcome.iterations.len(),
+                                outcome.stop_reason,
+                                outcome.goal
+                            );
+                            let _ = store.append_event(
+                                pid,
+                                seq,
+                                "goal",
+                                &AgentEvent::Completed {
+                                    summary: Some(summary),
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::GoalCompleted {
+                        parent_run_id: target_parent,
+                        goal: outcome.goal,
+                        succeeded: outcome.succeeded,
+                        stop_reason: outcome.stop_reason,
+                        iterations: outcome.iterations.len(),
+                    });
+                }
+                let snapshot = build_snapshot(&thread_data_dir, 50, &thread_broker);
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&snapshot);
+                }
+            }
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error { message: err });
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn execute_get_todos(
+    data_dir: &Path,
+    run_id_or_prefix: &str,
+) -> Result<(String, Vec<TodoItem>), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id_or_prefix}' not found"))?;
+    let root_id = store
+        .resolve_root_run_id(&run.id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(run.id);
+    let items = store.get_todos(&root_id).map_err(|e| e.to_string())?;
+    Ok((root_id, items))
+}
+
+fn execute_list_checkpoints(
+    data_dir: &Path,
+    run_id_or_prefix: &str,
+) -> Result<(String, Vec<CheckpointRecord>), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id_or_prefix}' not found"))?;
+    let items = store.list_checkpoints(&run.id).map_err(|e| e.to_string())?;
+    Ok((run.id, items))
+}
+
+fn execute_get_usage(
+    data_dir: &Path,
+    scope: UsageScope,
+    run_id: Option<&str>,
+    project_root: &Path,
+) -> Result<Vec<UsageRow>, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let root_id = match (scope, run_id) {
+        (UsageScope::Session, Some(id)) => Some(
+            store
+                .resolve_root_run_id(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run '{id}' not found"))?,
+        ),
+        (UsageScope::Session, None) => return Err("select a session to view /usage".to_owned()),
+        _ => None,
+    };
+    let day_ms: i64 = 86_400_000;
+    let now = now_ms();
+    store
+        .usage_rollup(
+            scope,
+            root_id.as_deref(),
+            Some(project_root),
+            now - now.rem_euclid(day_ms),
+        )
+        .map_err(|e| e.to_string())
+}
+
+fn execute_search_memory(
+    data_dir: &Path,
+    project_root: &Path,
+    query: Option<String>,
+    kind: Option<MemoryKind>,
+    limit: Option<usize>,
+) -> Result<ServerMessage, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let trimmed = query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let max_items = limit.unwrap_or(15).clamp(1, 50);
+    let entries = match trimmed.as_deref() {
+        Some(q) => store.search_memories(project_root, q, kind, max_items),
+        None => store.list_memories(project_root, kind, max_items),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(ServerMessage::Memories {
+        query: trimmed,
+        entries,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_add_memory(
+    data_dir: &Path,
+    project_root: &Path,
+    run_id: Option<String>,
+    kind: MemoryKind,
+    title: &str,
+    body: &str,
+    tags: &[String],
+    pinned: bool,
+) -> Result<MemoryEntry, String> {
+    if title.trim().is_empty() || body.trim().is_empty() {
+        return Err("memory title and body cannot be empty".to_owned());
+    }
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    store
+        .add_memory(
+            project_root,
+            run_id.as_deref(),
+            kind,
+            title,
+            body,
+            tags,
+            &[],
+            pinned,
+        )
+        .map_err(|e| e.to_string())
+}
+
+fn execute_capture_handoff(data_dir: &Path, run_id_or_prefix: &str) -> Result<MemoryEntry, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id_or_prefix}' not found"))?;
+    capture_run_handoff(&store, &run.id, "manual")?
+        .ok_or_else(|| "project memory is disabled in .dingo/config.toml".to_owned())
+}
+
+fn update_run_routing(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    id: &str,
+    update: impl FnOnce(&mut RoleModelConfig),
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    store
+        .update_routing(id, update)
+        .map_err(|e| e.to_string())?;
+    let snapshot = build_snapshot(data_dir, 200, broker);
+    broker
+        .lock()
+        .map_err(|_| "broker lock poisoned".to_owned())?
+        .broadcast(&snapshot);
+    Ok(())
+}
+
+fn follow_routing(run: &RunRecord) -> (CliKind, Option<String>, Option<EffortLevel>) {
+    let route = run.routing.clone().unwrap_or_default();
+    (
+        route.worker.unwrap_or(run.worker),
+        route.model,
+        route.effort,
+    )
+}
+
+fn spawn_follow_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id_or_prefix: &str,
+    prompt: String,
+    no_review: bool,
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id_or_prefix}' not found"))?;
+
+    if !run.status.can_transition_to(RunStatus::Running) {
+        return Err(format!(
+            "run '{}' in state '{}' cannot be continued",
+            run.id,
+            run.status.as_str()
+        ));
+    }
+
+    let mut policy = load_permission_policy(&run.project_root);
+    let (role_overrides, compact_override, live_effort) = {
+        let b = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        if b.active_runs.contains(&run.id) {
+            return Err(format!("run '{}' is already active", run.id));
+        }
+        b.apply_policy(&mut policy);
+        (
+            b.role_overrides.clone(),
+            b.compact_threshold_override,
+            b.effort_override,
+        )
+    };
+
+    let config = ProjectConfig::load_from_dir(&run.project_root)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
+    // (such as clearing session_id in `switch_run_backend`).
+    let guard = ActiveRunGuard::try_reserve_existing(
+        Arc::clone(broker),
+        run.id.clone(),
+        Arc::clone(&cancel_flag),
+        config.defaults.effective_max_concurrent_runs(),
+    )?;
+
+    let active_reviewer = if no_review { None } else { run.reviewer };
+    // Role defaults only select new sessions. Old rows retain the provider owning their CLI session.
+    let (role_worker, worker_model, worker_effort) = follow_routing(&run);
+    let (_, reviewer_model) =
+        resolve_role_backend(&config, &run.project_root, &role_overrides, "reviewer");
+
+    let reviewer_effort =
+        resolve_effort_with_overrides(&config, &role_overrides, live_effort, "reviewer");
+
+    // An explicit session change can select a different backend for the next turn.
+    // A session id is only valid for the CLI that issued it, so compact the history into
+    // `compacted_context`, drop the stale id and persist the new worker before continuing.
+    if role_worker != run.worker {
+        switch_run_backend(&store, &run.id, role_worker, None).map_err(|e| e.to_string())?;
+    }
+
+    let approval_handler = make_approval_handler(
+        data_dir.to_path_buf(),
+        Arc::clone(broker),
+        Arc::clone(&cancel_flag),
+    );
+    let options = ContinueOptions {
+        data_dir: data_dir.to_path_buf(),
+        follow_up_prompt: prompt,
+        reviewer: active_reviewer,
+        max_retries: config.defaults.max_retries,
+        max_tool_calls: config.defaults.max_tool_calls,
+        context_window_tokens: config.defaults.context_window_tokens,
+        auto_compact_threshold_pct: compact_override
+            .unwrap_or(config.defaults.auto_compact_threshold_pct),
+        verify_commands: config.verify.commands,
+        role_instructions: load_role_instructions(&run.project_root, &run.role_name),
+        reviewer_instructions: load_role_instructions(&run.project_root, "reviewer"),
+        cancel_flag: Some(Arc::clone(&cancel_flag)),
+        permission_policy: policy,
+        approval_handler: Some(approval_handler),
+    };
+
+    let run_id = run.id.clone();
+    let worker_kind = role_worker;
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+
+    thread::spawn(move || {
+        let _active_guard = guard;
+        let thread_store = match SqliteStore::open(&thread_data_dir.join("state.db")) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error {
+                        message: err.to_string(),
+                    });
+                }
+                return;
+            }
+        };
+
+        let worker_adapter =
+            adapter_for_with_model_effort(worker_kind, worker_model.as_deref(), worker_effort);
+        let reviewer_adapter = options
+            .reviewer
+            .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
+        let res = continue_run(
+            &thread_store,
+            &run_id,
+            worker_adapter.as_ref(),
+            reviewer_adapter.as_deref(),
+            &options,
+            &mut |progress| {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Progress {
+                        run_id: run_id.clone(),
+                        progress: bound_progress_for_wire(progress),
+                    });
+                }
+            },
+        );
+
+        drop(_active_guard);
+
+        match res {
+            Ok(updated) => {
+                notify_root_run_finished(&thread_data_dir, &updated);
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::RunCompleted { run: updated });
+                }
+                let snapshot = build_snapshot(&thread_data_dir, 50, &thread_broker);
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&snapshot);
+                }
+            }
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn execute_merge(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    squash: bool,
+) -> ServerMessage {
+    let _op_guard = match ActiveOpGuard::try_enter(broker) {
+        Ok(guard) => guard,
+        Err(message) => return ServerMessage::Error { message },
+    };
+    let store = match SqliteStore::open(&data_dir.join("state.db")) {
+        Ok(s) => s,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let run = match store.find_run_by_prefix(run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ServerMessage::Error {
+                message: format!("run '{run_id}' not found"),
+            }
+        }
+        Err(err) => {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+
+    let _merge_lock = match ProjectMergeGuard::try_enter(broker, &run.project_root) {
+        Ok(guard) => guard,
+        Err(message) => return ServerMessage::Error { message },
+    };
+    let _run_lock = match MergingRunsGuard::try_enter(broker, vec![run.id.clone()]) {
+        Ok(guard) => guard,
+        Err(message) => return ServerMessage::Error { message },
+    };
+
+    if !matches!(run.status, RunStatus::ReadyForMerge | RunStatus::Completed) {
+        return ServerMessage::Error {
+            message: format!(
+                "run '{}' is '{}', expected 'ready_for_merge' or 'completed'",
+                run.id,
+                run.status.as_str()
+            ),
+        };
+    }
+
+    let (Some(branch_name), Some(base_branch)) =
+        (run.branch_name.as_deref(), run.base_branch.as_deref())
+    else {
+        return ServerMessage::Error {
+            message: format!("run '{}' has no isolated git worktree branch", run.id),
+        };
+    };
+
+    if let Err(err) = merge_worktree_branch_with_options(
+        &run.project_root,
+        run.worktree_path.as_deref(),
+        branch_name,
+        base_branch,
+        squash,
+    ) {
+        return ServerMessage::Error {
+            message: err.to_string(),
+        };
+    }
+
+    if let Err(err) = store.clear_worktree(&run.id) {
+        return ServerMessage::Error {
+            message: err.to_string(),
+        };
+    }
+    if run.status != RunStatus::Completed {
+        if let Err(err) = store.transition_run_status(&run.id, RunStatus::Completed, None, None) {
+            return ServerMessage::Error {
+                message: err.to_string(),
+            };
+        }
+    }
+
+    let _ = capture_merge_memory(&store, &run, branch_name, base_branch);
+    if ProjectConfig::load_from_dir(&run.project_root)
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.docs.enabled)
+    {
+        let _ = crate::docs::evaluate_and_record_docs_gate(&run.project_root, "merge", None);
+    }
+
+    let msg = if squash {
+        format!("Squash merged {branch_name} into {base_branch}")
+    } else {
+        format!("Merged {branch_name} into {base_branch}")
+    };
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+
+    ServerMessage::Merged {
+        run_id: run.id,
+        message: msg,
+    }
+}
+
+/// Groups queued runs by their project root, preserving insertion order within
+/// each group and deterministic project ordering via `BTreeMap`.
+fn group_runs_by_project(runs: Vec<RunRecord>) -> BTreeMap<PathBuf, Vec<RunRecord>> {
+    let mut groups: BTreeMap<PathBuf, Vec<RunRecord>> = BTreeMap::new();
+    for run in runs {
+        groups
+            .entry(run.project_root.clone())
+            .or_default()
+            .push(run);
+    }
+    groups
+}
+
+/// Returns every run whose isolated branch can still be merged, oldest first.
+///
+/// Runs that are active in the daemon, not mergeable by status, or missing a
+/// worktree branch are excluded.
+fn eligible_merge_runs(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+) -> Result<Vec<RunRecord>, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    runs.reverse();
+
+    let active_ids: HashSet<String> = broker
+        .lock()
+        .map(|b| b.active_runs.iter().cloned().collect())
+        .unwrap_or_default();
+
+    Ok(runs
+        .into_iter()
+        .filter(|r| {
+            !active_ids.contains(&r.id)
+                && matches!(r.status, RunStatus::ReadyForMerge | RunStatus::Completed)
+                && r.branch_name.is_some()
+                && r.base_branch.is_some()
+                && r.worktree_path.is_some()
+        })
+        .collect())
+}
+
+/// Narrows the eligible pool to the branches a user approved in the preview.
+///
+/// `None` keeps the legacy "merge every eligible run" behaviour. `Some(ids)`
+/// rejects the whole batch when any id is not eligible, so a stale preview can
+/// never silently merge a different branch.
+fn select_approved_merge_runs(
+    pool: Vec<RunRecord>,
+    approved_run_ids: Option<&[String]>,
+) -> Result<Vec<RunRecord>, String> {
+    let Some(ids) = approved_run_ids else {
+        return Ok(pool);
+    };
+    if ids.is_empty() {
+        return Err("select at least one branch to merge".to_owned());
+    }
+
+    let requested: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let available: HashSet<&str> = pool.iter().map(|r| r.id.as_str()).collect();
+    let mut missing: Vec<&str> = requested
+        .iter()
+        .copied()
+        .filter(|id| !available.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort_unstable();
+        return Err(format!(
+            "not eligible for merge (already merged, active, or missing a worktree branch): {}",
+            missing.join(", ")
+        ));
+    }
+
+    Ok(pool
+        .into_iter()
+        .filter(|r| requested.contains(r.id.as_str()))
+        .collect())
+}
+
+/// Builds the read-only preview shown before a merge-queue run starts.
+fn collect_merge_candidates(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+) -> Result<Vec<MergeQueueCandidate>, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let mut verify_by_project: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut candidates = Vec::new();
+
+    for run in eligible_merge_runs(data_dir, broker)? {
+        let (Some(branch_name), Some(base_branch)) =
+            (run.branch_name.clone(), run.base_branch.clone())
+        else {
+            continue;
+        };
+        let verify_commands = verify_by_project
+            .entry(run.project_root.clone())
+            .or_insert_with(|| {
+                ProjectConfig::load_from_dir(&run.project_root)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.verify.commands)
+                    .unwrap_or_default()
+            })
+            .clone();
+        let last_verification = store
+            .list_verifications(&run.id)
+            .ok()
+            .and_then(|results| results.into_iter().last());
+        candidates.push(MergeQueueCandidate {
+            name: run.display_name(),
+            run_id: run.id,
+            project_root: run.project_root,
+            branch_name,
+            base_branch,
+            status: run.status,
+            summary: run.summary,
+            verify_commands,
+            last_verification,
+        });
+    }
+
+    Ok(candidates)
+}
+
+fn execute_merge_queue(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    squash: bool,
+    approved_run_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    let _op_guard = ActiveOpGuard::try_enter(broker)?;
+    let queued_runs = eligible_merge_runs(data_dir, broker)?;
+    let queued_runs = select_approved_merge_runs(queued_runs, approved_run_ids.as_deref())?;
+
+    if queued_runs.is_empty() {
+        return Err("no pending worktree branches queued for merge".to_owned());
+    }
+
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let grouped = group_runs_by_project(queued_runs);
+    let mut merged = 0usize;
+    let mut conflicts = 0usize;
+    let mut verify_failed = 0usize;
+    let mut errors = 0usize;
+
+    for (project_root, group) in &grouped {
+        let _merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
+        let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
+        let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
+
+        let config = ProjectConfig::load_from_dir(project_root)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let extra_writable = crate::config::user_home_dir()
+            .map(|home| {
+                crate::sandbox::extra_writable_paths(
+                    &home,
+                    &config.defaults.sandbox_extra_writable,
+                    config.defaults.sandbox,
+                )
+            })
+            .unwrap_or_default();
+        let _sandbox_guard = crate::sandbox::enter_sandbox(
+            config.defaults.sandbox,
+            extra_writable,
+            config.defaults.sandbox_network,
+        );
+
+        let items: Vec<MergeQueueItem> = group
+            .iter()
+            .filter_map(|r| {
+                Some(MergeQueueItem {
+                    run_id: r.id.clone(),
+                    worktree_path: r.worktree_path.clone()?,
+                    branch_name: r.branch_name.clone()?,
+                    base_branch: r.base_branch.clone()?,
+                })
+            })
+            .collect();
+
+        let outcomes = process_merge_queue(project_root, &items, &config.verify.commands, squash);
+
+        for outcome in &outcomes {
+            match &outcome.status {
+                MergeQueueStatus::Merged => {
+                    merged += 1;
+                    if let Err(err) = store.clear_worktree(&outcome.run_id) {
+                        eprintln!(
+                            "dingo: failed to clear worktree metadata for {}: {err}",
+                            outcome.run_id
+                        );
+                        errors += 1;
+                    }
+                    if let Err(err) = store.transition_run_status(
+                        &outcome.run_id,
+                        RunStatus::Completed,
+                        None,
+                        None,
+                    ) {
+                        eprintln!(
+                            "dingo: failed to mark merged run {} completed: {err}",
+                            outcome.run_id
+                        );
+                        errors += 1;
+                    }
+                }
+                MergeQueueStatus::Conflict(_) => conflicts += 1,
+                MergeQueueStatus::VerificationFailed(_) => verify_failed += 1,
+                MergeQueueStatus::Error(_) => errors += 1,
+            }
+        }
+    }
+
+    let summary = format!(
+        "Merge queue: merged={merged}, conflicts={conflicts}, verify_failed={verify_failed}, errors={errors}"
+    );
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::MergeQueueCompleted { summary });
+    }
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+
+    Ok(())
+}
+
+fn execute_rewind(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    steps: usize,
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id}' not found"))?;
+
+    if let Ok(b) = broker.lock() {
+        if b.active_runs.contains(&run.id) {
+            return Err(format!(
+                "run '{}' is active; cancel or wait before rewinding",
+                run.id
+            ));
+        }
+    }
+
+    let cp = rewind_run(&store, &run.id, steps.max(1)).map_err(|e| e.to_string())?;
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Rewound {
+            run_id: run.id,
+            commit_sha: cp.commit_sha,
+            label: cp.label,
+        });
+    }
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+
+    Ok(())
+}
+
+fn execute_compact(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|err| err.to_string())?;
+
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("run '{run_id}' not found"))?;
+
+    if let Ok(b) = broker.lock() {
+        if b.active_runs.contains(&run.id) {
+            return Err(format!("run '{}' is active; wait for it to finish", run.id));
+        }
+    }
+
+    let summary = compact_run(&store, &run.id).map_err(|err| err.to_string())?;
+
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Compacted {
+            run_id: run.id,
+            summary,
+        });
+    }
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+
+    Ok(())
+}
+
+fn execute_cancel(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+) -> Result<(), String> {
+    // Resolve any SQLite prefix lookup BEFORE taking the broker mutex so we never
+    // hold the broker lock across blocking database I/O.
+    let db_resolved: Option<String> = SqliteStore::open(&data_dir.join("state.db"))
+        .ok()
+        .and_then(|s| s.find_run_by_prefix(run_id).ok().flatten())
+        .map(|r| r.id);
+
+    let mut b = broker
+        .lock()
+        .map_err(|_| "broker lock poisoned".to_owned())?;
+
+    let exact = b.active_cancels.contains_key(run_id)
+        || b.active_goals.contains_key(run_id)
+        || b.active_workflows.contains_key(run_id);
+
+    let resolved = if exact {
+        Some(run_id.to_owned())
+    } else {
+        let mut matches: Vec<String> = b
+            .active_cancels
+            .keys()
+            .chain(b.active_goals.keys())
+            .chain(b.active_workflows.keys())
+            .filter(|id| id.starts_with(run_id))
+            .cloned()
+            .collect();
+        matches.sort();
+        matches.dedup();
+        if matches.len() == 1 {
+            matches.pop()
+        } else if matches.len() > 1 {
+            return Err(format!("run prefix '{run_id}' is ambiguous"));
+        } else {
+            db_resolved.filter(|id| {
+                b.active_cancels.contains_key(id)
+                    || b.active_goals.contains_key(id)
+                    || b.active_workflows.contains_key(id)
+            })
+        }
+    };
+
+    let Some(resolved_id) = resolved else {
+        return Err(format!("run '{run_id}' is not active"));
+    };
+
+    let flag = b
+        .active_cancels
+        .get(&resolved_id)
+        .cloned()
+        .or_else(|| b.active_goals.get(&resolved_id).cloned())
+        .or_else(|| b.active_workflows.get(&resolved_id).cloned());
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
+    }
+    b.broadcast(&ServerMessage::Cancelled {
+        run_id: resolved_id,
+    });
+    Ok(())
+}
+
+fn execute_delete(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    force: bool,
+) -> Result<(), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|err| err.to_string())?;
+    let Some(run) = store
+        .find_run_by_prefix(run_id)
+        .map_err(|err| err.to_string())?
+    else {
+        return Err(format!("run '{run_id}' not found"));
+    };
+
+    let is_active = broker
+        .lock()
+        .map_err(|_| "broker lock poisoned".to_owned())?
+        .active_ids()
+        .contains(&run.id);
+    if is_active {
+        return Err(format!(
+            "run '{}' is active; cancel it before deleting",
+            run.display_name()
+        ));
+    }
+
+    let is_shared = if let Some(ref wt) = run.worktree_path {
+        store
+            .list_runs(10_000)
+            .map_err(|err| err.to_string())?
+            .iter()
+            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt))
+    } else {
+        false
+    };
+    crate::workspace::cleanup_unshared_worktree_checked(
+        &run.project_root,
+        run.worktree_path.as_deref(),
+        run.branch_name.as_deref(),
+        is_shared,
+        force,
+    )?;
+
+    let name = run.display_name();
+    store.delete_run(&run.id).map_err(|err| err.to_string())?;
+    // Clipboard image attachments are keyed by run id; drop them with the run.
+    let _ = fs::remove_dir_all(data_dir.join("attachments").join(&run.id));
+    // Spilled tool output is keyed by run id too; the run is gone, so sweep it.
+    let _ = crate::output_spill::gc_run_spills(data_dir, &run.id);
+
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Deleted {
+            run_id: run.id,
+            name,
+        });
+    }
+    let snapshot = build_snapshot(data_dir, 200, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
+    Ok(())
+}
+
+/// Fire-and-forget notification dispatch. Does nothing unless `<data_dir>/notify.toml` parses
+/// and enables at least one channel; delivery runs on a detached thread and never blocks.
+fn maybe_dispatch_notification(data_dir: &Path, event: crate::notify::NotificationEvent) {
+    let path = data_dir.join(crate::notify::NOTIFY_CONFIG_FILE);
+    if !path.exists() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(cfg) = crate::notify::NotifyConfig::from_toml_str(&raw) else {
+        return;
+    };
+    if !(cfg.macos_enabled || cfg.telegram.enabled || cfg.slack.enabled || cfg.discord.enabled) {
+        return;
+    }
+    thread::spawn(move || {
+        let _ = crate::notify::send_notification(&cfg, &event);
+    });
+}
+
+/// Notifies about a root run that reached a terminal Completed or Failed state.
+fn notify_root_run_finished(data_dir: &Path, run: &RunRecord) {
+    if run.parent_run_id.is_some()
+        || !matches!(run.status, RunStatus::Completed | RunStatus::Failed)
+    {
+        return;
+    }
+    let summary = run
+        .error
+        .clone()
+        .or_else(|| run.summary.clone())
+        .unwrap_or_default();
+    maybe_dispatch_notification(
+        data_dir,
+        crate::notify::NotificationEvent::RunCompleted {
+            run_id: run.id.clone(),
+            role: run.role_name.clone(),
+            status: run.status.as_str().to_owned(),
+            summary,
+        },
+    );
+}
+
+fn make_approval_handler(
+    data_dir: PathBuf,
+    broker: Arc<Mutex<Broker>>,
+    cancel_flag: Arc<AtomicBool>,
+) -> ApprovalCallback {
+    Arc::new(move |req: ApprovalRequest| {
+        let req_id = req.request_id.clone();
+        let (tx, rx) = mpsc::channel::<bool>();
+        if let Ok(mut b) = broker.lock() {
+            if !b.permits_approval(&req) {
+                return false;
+            }
+            b.pending_approvals.insert(
+                req_id.clone(),
+                PendingApproval {
+                    tx,
+                    request: req.clone(),
+                },
+            );
+            b.broadcast(&ServerMessage::ApprovalRequested {
+                request: req.clone(),
+            });
+        } else {
+            return false;
+        }
+
+        maybe_dispatch_notification(
+            &data_dir,
+            crate::notify::NotificationEvent::ApprovalRequested {
+                request_id: req_id.clone(),
+                title: format!("Approval needed: {}", req.tool_name),
+                detail: req.summary,
+            },
+        );
+
+        // No wall-clock deadline: wait until a client answers. Only cancellation or a
+        // dropped decision channel ends the wait early.
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                if let Ok(mut b) = broker.lock() {
+                    b.pending_approvals.remove(&req_id);
+                }
+                return false;
+            }
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(decision) => return decision,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    })
+}
+
+fn execute_approve(
+    broker: &Arc<Mutex<Broker>>,
+    request_id: &str,
+    approved: bool,
+) -> Result<(), String> {
+    let mut b = broker
+        .lock()
+        .map_err(|_| "broker lock poisoned".to_owned())?;
+    let pending = b
+        .pending_approvals
+        .remove(request_id)
+        .ok_or_else(|| format!("approval request '{request_id}' not found or already resolved"))?;
+    let blocked = approved && !b.permits_approval(&pending.request);
+    let approved = approved && !blocked;
+    let _ = pending.tx.send(approved);
+    b.broadcast(&ServerMessage::ApprovalResolved {
+        request_id: request_id.to_owned(),
+        approved,
+    });
+    if blocked {
+        return Err("Command blocked by the current Dingo permission policy".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_capacity_decision() {
+        assert!(!at_capacity(0, 8));
+        assert!(!at_capacity(7, 8));
+        assert!(at_capacity(8, 8));
+        assert!(at_capacity(9, 8));
+        assert!(!at_capacity(0, 0));
+        assert!(at_capacity(1, 0));
+    }
+
+    #[test]
+    fn group_capacity_counts_goals_and_workflows() {
+        let mut broker = Broker::new();
+        assert!(broker.group_capacity_error(2).is_none());
+        assert!(broker.group_capacity_error(0).is_none());
+
+        broker
+            .active_goals
+            .insert("g1".to_owned(), Arc::new(AtomicBool::new(false)));
+        assert!(broker.group_capacity_error(2).is_none());
+
+        broker
+            .active_workflows
+            .insert("w1".to_owned(), Arc::new(AtomicBool::new(false)));
+        let err = broker.group_capacity_error(2).expect("capacity error");
+        assert!(err.contains("2/2 concurrent goals/workflows"), "{err}");
+        assert!(broker.group_capacity_error(0).is_some());
+    }
+
+    #[test]
+    fn group_try_reserve_allows_one_parented_group_at_cap_one_and_blocks_second() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let flag1 = Arc::new(AtomicBool::new(false));
+        let keys1 = group_cancel_keys(&Some("parent-run".to_owned()));
+        assert_eq!(keys1.len(), 2);
+
+        let g1 = ActiveGroupGuard::try_reserve(
+            Arc::clone(&broker),
+            GroupCancelKind::Workflow,
+            keys1,
+            flag1,
+            1,
+        )
+        .expect("single parented group must fit under cap=1");
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let err = ActiveGroupGuard::try_reserve(
+            Arc::clone(&broker),
+            GroupCancelKind::Goal,
+            group_cancel_keys(&None),
+            flag2,
+            1,
+        )
+        .err()
+        .expect("second group must be rejected under cap=1");
+        assert!(err.contains("1/1 concurrent goals/workflows"), "{err}");
+
+        drop(g1);
+        assert!(broker.lock().unwrap().group_capacity_error(1).is_none());
+    }
+
+    #[test]
+    fn active_run_try_reserve_existing_rejects_duplicate_and_overflow() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let g1 = ActiveRunGuard::try_reserve_existing(
+            Arc::clone(&broker),
+            "run-1".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+            1,
+        )
+        .expect("first reservation succeeds");
+
+        let dup = ActiveRunGuard::try_reserve_existing(
+            Arc::clone(&broker),
+            "run-1".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+            4,
+        )
+        .err()
+        .expect("duplicate active run rejected");
+        assert!(dup.contains("already active"), "{dup}");
+
+        let cap = ActiveRunGuard::try_reserve_existing(
+            Arc::clone(&broker),
+            "run-2".to_owned(),
+            Arc::new(AtomicBool::new(false)),
+            1,
+        )
+        .err()
+        .expect("capacity overflow rejected");
+        assert!(cap.contains("at capacity"), "{cap}");
+
+        drop(g1);
+        assert!(broker.lock().unwrap().active_runs.is_empty());
+    }
+
+    #[test]
+    fn project_merge_guard_serializes_same_repo_only() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let g1 = ProjectMergeGuard::try_enter(&broker, Path::new("/tmp/repo-a")).unwrap();
+        assert!(ProjectMergeGuard::try_enter(&broker, Path::new("/tmp/repo-a")).is_err());
+        let g2 = ProjectMergeGuard::try_enter(&broker, Path::new("/tmp/repo-b")).unwrap();
+        drop(g1);
+        drop(g2);
+        assert!(ProjectMergeGuard::try_enter(&broker, Path::new("/tmp/repo-a")).is_ok());
+    }
+
+    #[test]
+    fn run_slot_reservation_is_atomic_and_released() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let a = RunSlotGuard::reserve(&broker, 2).unwrap();
+        let _b = RunSlotGuard::reserve(&broker, 2).unwrap();
+        let err = RunSlotGuard::reserve(&broker, 2).err().unwrap();
+        assert_eq!(
+            err,
+            "daemon at capacity: 2/2 concurrent runs; retry later or cancel a run"
+        );
+        drop(a);
+        assert!(RunSlotGuard::reserve(&broker, 2).is_ok());
+    }
+    use crate::adapter::AgentEvent;
+    use uuid::Uuid;
+
+    #[test]
+    fn parses_client_requests() {
+        let cases = [
+            r#"{"cmd":"ping"}"#,
+            r#"{"cmd":"snapshot","limit":20}"#,
+            r#"{"cmd":"get_events","run_id":"abc"}"#,
+            r#"{"cmd":"get_diff","run_id":"abc"}"#,
+            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false}"#,
+            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"parent_run_id":"p1","role_name":"orchestrator","isolated_worktree":true}"#,
+            r#"{"cmd":"fork","run_id":"abc"}"#,
+            r#"{"cmd":"search","query":"theme","limit":10}"#,
+            r#"{"cmd":"rename","run_id":"abc","name":"Kestrel"}"#,
+            r#"{"cmd":"run_workflow","project_root":"/tmp/repo","workflow_name":"egm","task":"Add auth"}"#,
+            r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","verify_command":"cargo test","max_iterations":5}"#,
+            r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","allow_no_verify":true,"max_iterations":3,"parent_run_id":"p1","worker":"agy","model":"gemini-4-neon-high"}"#,
+            r#"{"cmd":"get_todos","run_id":"abc"}"#,
+            r#"{"cmd":"search_memory","project_root":"/tmp/repo","query":"oauth","limit":10}"#,
+            r#"{"cmd":"add_memory","project_root":"/tmp/repo","kind":"decision","title":"Use PKCE","body":"CLI cannot store secrets","tags":["auth"],"pinned":true}"#,
+            r#"{"cmd":"capture_handoff","run_id":"abc"}"#,
+            r#"{"cmd":"get_quota","refresh":true}"#,
+            r#"{"cmd":"follow","run_id":"abc","prompt":"next","no_review":false}"#,
+            r#"{"cmd":"merge","run_id":"abc"}"#,
+            r#"{"cmd":"merge","run_id":"abc","squash":true}"#,
+            r#"{"cmd":"merge_queue","squash":true}"#,
+            r#"{"cmd":"merge_selected","squash":false,"run_ids":["r1","r2"]}"#,
+            r#"{"cmd":"merge_queue_preview"}"#,
+            r#"{"cmd":"compact","run_id":"abc"}"#,
+            r#"{"cmd":"rewind","run_id":"abc","steps":2}"#,
+            r#"{"cmd":"list_checkpoints","run_id":"abc"}"#,
+            r#"{"cmd":"cancel","run_id":"abc"}"#,
+            r#"{"cmd":"delete_run","run_id":"abc"}"#,
+            r#"{"cmd":"approve","request_id":"req-1","approved":true}"#,
+            r#"{"cmd":"set_permission_mode","mode":"ask"}"#,
+            r#"{"cmd":"set_role_model","role":"worker","worker":"claude-oauth","model":"claude-sonnet-5-5"}"#,
+        ];
+        for raw in cases {
+            let parsed: ClientRequest = serde_json::from_str(raw).expect("parse ClientRequest");
+            let reencoded = serde_json::to_string(&parsed).expect("serialize ClientRequest");
+            let reparsed: ClientRequest =
+                serde_json::from_str(&reencoded).expect("roundtrip ClientRequest");
+            assert_eq!(parsed, reparsed);
+        }
+    }
+
+    #[test]
+    fn start_request_model_is_optional() {
+        let legacy = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false}"#;
+        let parsed: ClientRequest = serde_json::from_str(legacy).expect("parse legacy start");
+        match parsed {
+            ClientRequest::Start { model, .. } => assert_eq!(model, None),
+            other => panic!("expected Start, got {other:?}"),
+        }
+
+        let with_model = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"model":"claude-opus-5-5"}"#;
+        let parsed: ClientRequest = serde_json::from_str(with_model).expect("parse start model");
+        match parsed {
+            ClientRequest::Start { model, .. } => {
+                assert_eq!(model.as_deref(), Some("claude-opus-5-5"))
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_override_prefers_non_empty() {
+        assert_eq!(
+            apply_model_override(Some("resolved".to_owned()), Some("explicit")),
+            Some("explicit".to_owned())
+        );
+        assert_eq!(
+            apply_model_override(Some("resolved".to_owned()), Some("  ")),
+            Some("resolved".to_owned())
+        );
+        assert_eq!(
+            apply_model_override(Some("resolved".to_owned()), None),
+            Some("resolved".to_owned())
+        );
+        assert_eq!(
+            apply_model_override(None, Some("explicit")),
+            Some("explicit".to_owned())
+        );
+        assert_eq!(apply_model_override(None, None), None);
+    }
+
+    #[test]
+    fn progress_round_trips_through_json() {
+        let items = vec![
+            RunProgress::RunStarted {
+                run_id: "r1".to_owned(),
+                parent_run_id: Some("p1".to_owned()),
+                role_name: "worker".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: Some(CliKind::OpenCode),
+                prompt: "hello".to_owned(),
+                name: Some("Atlas".to_owned()),
+                exec_dir: Some(PathBuf::from("/tmp/wt")),
+                worktree_path: Some(PathBuf::from("/tmp/wt")),
+            },
+            RunProgress::StatusChanged {
+                status: RunStatus::Running,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            RunProgress::WorktreeCreated {
+                path: PathBuf::from("/tmp/wt"),
+                branch: "dingo/r1".to_owned(),
+            },
+            RunProgress::Agent {
+                role: "worker".to_owned(),
+                event: AgentEvent::TextDelta {
+                    text: "OK".to_owned(),
+                },
+            },
+            RunProgress::ReviewOutcome {
+                approved: true,
+                feedback: None,
+            },
+        ];
+
+        for item in items {
+            let json = serde_json::to_string(&item).expect("serialize RunProgress");
+            let parsed: RunProgress = serde_json::from_str(&json).expect("deserialize RunProgress");
+            assert_eq!(parsed, item);
+        }
+    }
+
+    #[test]
+    fn serializes_server_messages() {
+        let msgs = vec![
+            ServerMessage::Pong,
+            ServerMessage::Snapshot {
+                runs: Vec::new(),
+                active_run_ids: vec!["r1".to_owned()],
+            },
+            ServerMessage::Diff {
+                run_id: "r1".to_owned(),
+                diff: "+line".to_owned(),
+            },
+            ServerMessage::Merged {
+                run_id: "r1".to_owned(),
+                message: "ok".to_owned(),
+            },
+            ServerMessage::Compacted {
+                run_id: "r1".to_owned(),
+                summary: "summary".to_owned(),
+            },
+            ServerMessage::Cancelled {
+                run_id: "r1".to_owned(),
+            },
+            ServerMessage::Deleted {
+                run_id: "r1".to_owned(),
+                name: "Atlas".to_owned(),
+            },
+            ServerMessage::ApprovalRequested {
+                request: ApprovalRequest {
+                    request_id: "req-1".to_owned(),
+                    run_id: "r1".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    summary: "bash: git push".to_owned(),
+                    input_preview: r#"{"command":"git push"}"#.to_owned(),
+                },
+            },
+            ServerMessage::ApprovalResolved {
+                request_id: "req-1".to_owned(),
+                approved: false,
+            },
+            ServerMessage::PermissionModeChanged {
+                mode: PermissionMode::ReadOnly,
+            },
+            ServerMessage::MergeQueueCompleted {
+                summary: "Merge queue: merged=1".to_owned(),
+            },
+            ServerMessage::Rewound {
+                run_id: "r1".to_owned(),
+                commit_sha: "abc12345".to_owned(),
+                label: "turn 1".to_owned(),
+            },
+            ServerMessage::RoleModelChanged {
+                role: "worker".to_owned(),
+                worker: Some(CliKind::Claude),
+                model: Some("claude-opus-5-5".to_owned()),
+            },
+            ServerMessage::SearchResults {
+                query: "dark".to_owned(),
+                runs: Vec::new(),
+            },
+            ServerMessage::Forked {
+                source_run_id: "r1".to_owned(),
+                new_run: RunRecord {
+                    routing: None,
+                    id: "r2".to_owned(),
+                    parent_run_id: None,
+                    role_name: "orchestrator".to_owned(),
+                    project_root: PathBuf::from("/tmp/p"),
+                    prompt: "fork".to_owned(),
+                    worker: CliKind::OpenCode,
+                    reviewer: None,
+                    status: RunStatus::ReadyForMerge,
+                    merge_policy: MergePolicy::ManualApproval,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    session_id: None,
+                    compacted_context: None,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    summary: None,
+                    error: None,
+                    worktree_path: None,
+                    branch_name: None,
+                    base_branch: None,
+                    name: Some("Atlas".to_owned()),
+                },
+            },
+            ServerMessage::Renamed {
+                run_id: "r1".to_owned(),
+                name: "Valkyrie".to_owned(),
+            },
+            ServerMessage::WorkflowCompleted {
+                workflow_name: "egm".to_owned(),
+                succeeded: true,
+                summary: "4/4 ok".to_owned(),
+            },
+            ServerMessage::GoalIteration {
+                parent_run_id: Some("p1".to_owned()),
+                goal: "Finish auth".to_owned(),
+                iteration: 1,
+                max_iterations: 5,
+                run_id: "r1".to_owned(),
+                callsign: "Echo".to_owned(),
+                status: RunStatus::Completed,
+                verify_passed: true,
+                remaining_todos: 1,
+                made_progress: true,
+                summary: Some("Implemented step 1".to_owned()),
+                verify_error: None,
+            },
+            ServerMessage::GoalCompleted {
+                parent_run_id: Some("p1".to_owned()),
+                goal: "Finish auth".to_owned(),
+                succeeded: true,
+                stop_reason: "verified and all checklist items completed".to_owned(),
+                iterations: 2,
+            },
+            ServerMessage::Todos {
+                run_id: "r1".to_owned(),
+                items: Vec::new(),
+            },
+            ServerMessage::Checkpoints {
+                run_id: "r1".to_owned(),
+                items: vec![CheckpointRecord {
+                    id: 7,
+                    run_id: "r1".to_owned(),
+                    turn_seq: 2,
+                    ref_name: "refs/dingo/checkpoints/r1/2".to_owned(),
+                    commit_sha: "0123456789abcdef".to_owned(),
+                    label: "turn 2".to_owned(),
+                    created_at_ms: 1_700_000_000_000,
+                }],
+            },
+            ServerMessage::Memories {
+                query: Some("oauth".to_owned()),
+                entries: Vec::new(),
+            },
+            ServerMessage::MemorySaved {
+                entry: MemoryEntry {
+                    id: 1,
+                    project_root: PathBuf::from("/tmp/p"),
+                    run_id: Some("r1".to_owned()),
+                    kind: MemoryKind::Observation,
+                    title: "Saved note".to_owned(),
+                    body: "Details".to_owned(),
+                    tags: vec!["tag".to_owned()],
+                    files: Vec::new(),
+                    pinned: false,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            },
+            ServerMessage::Quota {
+                snapshot: QuotaSnapshot {
+                    fetched_at_ms: 123,
+                    providers: Vec::new(),
+                },
+            },
+            ServerMessage::Usage {
+                scope: UsageScope::Today,
+                rows: Vec::new(),
+            },
+            ServerMessage::Error {
+                message: "boom".to_owned(),
+            },
+        ];
+
+        for msg in msgs {
+            let json = serde_json::to_string(&msg).expect("serialize ServerMessage");
+            let parsed: ServerMessage =
+                serde_json::from_str(&json).expect("deserialize ServerMessage");
+            assert_eq!(parsed, msg);
+        }
+    }
+
+    #[test]
+    fn cache_hit_pct_math() {
+        assert_eq!(compute_cache_hit_pct(0, 0, 0), None);
+        assert_eq!(compute_cache_hit_pct(100, 0, 0), Some(0));
+        assert_eq!(compute_cache_hit_pct(2, 52714, 326), Some(99));
+        assert_eq!(compute_cache_hit_pct(50, 50, 0), Some(50));
+        assert_eq!(compute_cache_hit_pct(0, 100, 0), Some(100));
+    }
+
+    #[test]
+    fn loopback_server_ping_and_snapshot() {
+        let short_id = Uuid::new_v4().to_string()[..8].to_owned();
+        let dir = PathBuf::from(format!("/tmp/dg-{short_id}"));
+        fs::create_dir_all(&dir).expect("create short socket dir");
+        let _ = SqliteStore::open(&dir.join("state.db")).expect("init db");
+
+        let sock = socket_path(&dir);
+        let listener = UnixListener::bind(&sock).expect("bind unix socket");
+        let server_dir = dir.clone();
+        let handle = thread::spawn(move || serve_listener(listener, server_dir, Some(1)));
+
+        let mut stream = UnixStream::connect(&sock).expect("connect to loopback socket");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+        writeln!(stream, r#"{{"cmd":"ping"}}"#).expect("send ping");
+        stream.flush().expect("flush ping");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read pong");
+        let pong: ServerMessage = serde_json::from_str(&line).expect("parse pong");
+        assert_eq!(pong, ServerMessage::Pong);
+
+        line.clear();
+        writeln!(stream, r#"{{"cmd":"version"}}"#).expect("send version");
+        stream.flush().expect("flush version");
+        reader.read_line(&mut line).expect("read version");
+        let version: ServerMessage = serde_json::from_str(&line).expect("parse version");
+        assert!(matches!(
+            version,
+            ServerMessage::Version { ref build_id, pid, active_runs: 0, .. }
+                if !build_id.is_empty() && pid == std::process::id()
+        ));
+
+        line.clear();
+        writeln!(stream, r#"{{"cmd":"snapshot","limit":10}}"#).expect("send snapshot");
+        stream.flush().expect("flush snapshot");
+        reader.read_line(&mut line).expect("read snapshot");
+        let snap: ServerMessage = serde_json::from_str(&line).expect("parse snapshot");
+        assert!(matches!(snap, ServerMessage::Snapshot { .. }));
+
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        drop(reader);
+        drop(stream);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("server exited cleanly");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_delete_removes_finished_run_and_blocks_active_run() {
+        let dir = PathBuf::from(format!("/tmp/dg-del-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp data dir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open sqlite store");
+
+        let active_run = RunRecord {
+            routing: None,
+            id: "active-run-1".to_owned(),
+            parent_run_id: None,
+            role_name: "orchestrator".to_owned(),
+            project_root: dir.clone(),
+            prompt: "running job".to_owned(),
+            worker: CliKind::Claude,
+            reviewer: None,
+            status: RunStatus::Running,
+            merge_policy: MergePolicy::ManualApproval,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            summary: None,
+            error: None,
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            name: Some("Falcon".to_owned()),
+        };
+        let done_run = RunRecord {
+            routing: None,
+            id: "done-run-2".to_owned(),
+            status: RunStatus::Completed,
+            name: Some("Otter".to_owned()),
+            ..active_run.clone()
+        };
+        store.insert_run(&active_run).expect("insert active run");
+        store.insert_run(&done_run).expect("insert done run");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        broker
+            .lock()
+            .expect("lock broker")
+            .active_runs
+            .insert(active_run.id.clone());
+
+        let err = execute_delete(&dir, &broker, "Falcon", false).expect_err("active run must fail");
+        assert!(err.contains("active"), "unexpected error: {err}");
+        assert!(store
+            .get_run(&active_run.id)
+            .expect("get active run")
+            .is_some());
+
+        execute_delete(&dir, &broker, "Otter", false).expect("delete finished run");
+        assert!(store
+            .get_run(&done_run.id)
+            .expect("get deleted run")
+            .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broadcast_drops_full_slow_client_without_blocking() {
+        let (slow_tx, _slow_rx) = mpsc::sync_channel::<String>(1);
+        let (fast_tx, fast_rx) = mpsc::sync_channel::<String>(16);
+
+        let mut broker = Broker::new();
+        broker.add_client(ClientWriter { tx: slow_tx });
+        broker.add_client(ClientWriter { tx: fast_tx });
+
+        broker.broadcast(&ServerMessage::Pong);
+        broker.broadcast(&ServerMessage::Pong);
+
+        assert_eq!(broker.clients.len(), 1, "full slow client must be dropped");
+        assert!(fast_rx.try_recv().is_ok());
+        assert!(fast_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn pending_approval_is_replayed_to_late_client_and_waits_for_decision() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handler = make_approval_handler(
+            std::env::temp_dir(),
+            Arc::clone(&broker),
+            Arc::clone(&cancel),
+        );
+        let req = ApprovalRequest {
+            request_id: "req-late".to_owned(),
+            run_id: "run-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            summary: "run ls".to_owned(),
+            input_preview: "ls".to_owned(),
+        };
+        // A probe client only serves as a sync point: it receives the broadcast once the
+        // prompt is registered. The client under test attaches afterwards.
+        let (probe_tx, probe_rx) = mpsc::sync_channel::<String>(8);
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: probe_tx });
+        let worker = thread::spawn(move || handler(req));
+        probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !worker.is_finished(),
+            "handler must keep waiting without a decision"
+        );
+
+        // A client attaching afterwards still receives the unanswered prompt.
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        broker.lock().unwrap().add_client(ClientWriter { tx });
+        let line = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(
+            env.message,
+            ServerMessage::ApprovalRequested { ref request } if request.request_id == "req-late"
+        ));
+
+        execute_approve(&broker, "req-late", true).unwrap();
+        assert!(
+            worker.join().unwrap(),
+            "approval must be delivered to the waiting run"
+        );
+        assert!(broker.lock().unwrap().pending_approvals.is_empty());
+    }
+
+    #[test]
+    fn pending_command_cannot_be_approved_after_a_policy_change() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        for mode in [Some(PermissionMode::ReadOnly), None] {
+            let (tx, rx) = mpsc::channel();
+            {
+                let mut b = broker.lock().unwrap();
+                b.permission_mode_override = mode;
+                if mode.is_none() {
+                    b.disabled_tools_override.push("bash".into());
+                }
+                b.pending_approvals.insert(
+                    "pending".into(),
+                    PendingApproval {
+                        tx,
+                        request: ApprovalRequest {
+                            request_id: "pending".into(),
+                            run_id: "run".into(),
+                            tool_name: "bash".into(),
+                            summary: "Codex command".into(),
+                            input_preview: "docker ps".into(),
+                        },
+                    },
+                );
+            }
+            assert!(execute_approve(&broker, "pending", true).is_err());
+            assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        }
+    }
+
+    #[test]
+    fn pending_approval_is_denied_when_run_is_cancelled() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handler = make_approval_handler(
+            std::env::temp_dir(),
+            Arc::clone(&broker),
+            Arc::clone(&cancel),
+        );
+        let req = ApprovalRequest {
+            request_id: "req-cancel".to_owned(),
+            run_id: "run-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            summary: "run ls".to_owned(),
+            input_preview: "ls".to_owned(),
+        };
+        let (probe_tx, probe_rx) = mpsc::sync_channel::<String>(8);
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: probe_tx });
+        let worker = thread::spawn(move || handler(req));
+        probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!worker.join().unwrap());
+        assert!(broker.lock().unwrap().pending_approvals.is_empty());
+    }
+
+    #[test]
+    fn active_op_guard_marks_broker_busy_until_dropped() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        assert!(!broker.lock().unwrap().is_busy());
+        {
+            let _guard = ActiveOpGuard::try_enter(&broker).expect("free op slot");
+            assert!(broker.lock().unwrap().is_busy());
+            assert_eq!(broker.lock().unwrap().busy_count(), 1);
+        }
+        assert!(!broker.lock().unwrap().is_busy());
+    }
+
+    #[test]
+    fn op_capacity_refuses_after_the_ceiling_and_releases_on_drop() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        broker.lock().unwrap().active_ops = MAX_CONCURRENT_OPS - 1;
+
+        let guard = match ActiveOpGuard::try_enter(&broker) {
+            Ok(guard) => guard,
+            Err(err) => panic!("one slot should be free: {err}"),
+        };
+        assert_eq!(broker.lock().unwrap().active_ops, MAX_CONCURRENT_OPS);
+
+        let err = match ActiveOpGuard::try_enter(&broker) {
+            Ok(_) => panic!("must refuse at the ceiling"),
+            Err(err) => err,
+        };
+        assert!(err.contains("concurrent operations"), "{err}");
+        assert_eq!(broker.lock().unwrap().active_ops, MAX_CONCURRENT_OPS);
+
+        drop(guard);
+        assert_eq!(broker.lock().unwrap().active_ops, MAX_CONCURRENT_OPS - 1);
+    }
+
+    #[test]
+    fn spawn_goal_run_rejects_missing_verify_command_without_flag() {
+        let dir = std::env::temp_dir().join(format!("dingo-goal-srv-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let err = spawn_goal_run(
+            &dir,
+            &broker,
+            dir.clone(),
+            "Finish backlog".to_owned(),
+            None,
+            false,
+            Some(3),
+            None,
+            None,
+            None,
+        )
+        .expect_err("goal without verify command must fail fast");
+        assert!(err.contains("--verify"));
+        assert!(err.contains("--allow-no-verify"));
+        assert!(!broker.lock().unwrap().is_busy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_run(id: &str, project_root: &Path) -> RunRecord {
+        RunRecord {
+            routing: None,
+            id: id.to_owned(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            project_root: project_root.to_path_buf(),
+            prompt: "do work".to_owned(),
+            worker: CliKind::Claude,
+            reviewer: None,
+            status: RunStatus::Completed,
+            merge_policy: MergePolicy::ManualApproval,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            summary: None,
+            error: None,
+            worktree_path: Some(PathBuf::from("/tmp/wt")),
+            branch_name: Some("dingo/branch".to_owned()),
+            base_branch: Some("main".to_owned()),
+            name: Some(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn session_routing_survives_restart_without_touching_sibling_or_live_session() {
+        let dir = std::env::temp_dir().join(format!("dg-route-{}", Uuid::new_v4()));
+        let db = dir.join("state.db");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            let mut a = sample_run("a", &dir);
+            a.worker = CliKind::OpenCode;
+            a.session_id = Some("old-session".into());
+            a.status = RunStatus::Running;
+            store.insert_run(&a).unwrap();
+            let mut b = sample_run("b", &dir);
+            b.routing = Some(RoleModelConfig {
+                worker: Some(CliKind::Claude),
+                model: Some("other".into()),
+                effort: None,
+            });
+            store.insert_run(&b).unwrap();
+            update_run_routing(&dir, &broker, "a", |r| r.effort = Some(EffortLevel::High)).unwrap();
+            update_run_routing(&dir, &broker, "a", |r| {
+                r.worker = Some(CliKind::Codex);
+                r.model = Some("gpt-6.3-astra".into());
+            })
+            .unwrap();
+        }
+        drop(broker);
+        let store = SqliteStore::open(&db).unwrap();
+        let a = store.get_run("a").unwrap().unwrap();
+        assert_eq!(a.worker, CliKind::OpenCode);
+        assert_eq!(a.session_id.as_deref(), Some("old-session"));
+        assert_eq!(a.status, RunStatus::Running);
+        assert!(store.list_events("a").unwrap().is_empty());
+        assert_eq!(
+            follow_routing(&a),
+            (
+                CliKind::Codex,
+                Some("gpt-6.3-astra".into()),
+                Some(EffortLevel::High)
+            )
+        );
+        let b = store.get_run("b").unwrap().unwrap();
+        assert_eq!(
+            follow_routing(&b),
+            (CliKind::Claude, Some("other".into()), None)
+        );
+        store.update_routing("a", |r| r.effort = None).unwrap();
+        assert_eq!(
+            follow_routing(&store.get_run("a").unwrap().unwrap()),
+            (CliKind::Codex, Some("gpt-6.3-astra".into()), None)
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_session_keeps_its_provider_instead_of_project_default() {
+        let mut run = sample_run("legacy", Path::new("/tmp"));
+        run.worker = CliKind::Codex;
+        assert_eq!(follow_routing(&run), (CliKind::Codex, None, None));
+    }
+
+    #[test]
+    fn client_envelope_roundtrip_and_legacy_compat() {
+        // A raw legacy ClientRequest must still parse, with no correlation metadata.
+        let legacy: ClientEnvelope = serde_json::from_str(r#"{"cmd":"ping"}"#).unwrap();
+        assert_eq!(legacy.req_id, None);
+        assert_eq!(legacy.protocol_version, None);
+        assert_eq!(legacy.request, ClientRequest::Ping);
+
+        let env = ClientEnvelope {
+            req_id: Some("req-42".to_owned()),
+            protocol_version: Some(PROTOCOL_VERSION),
+            request: ClientRequest::GetEventsAfter {
+                run_id: "abc".to_owned(),
+                after_seq: 7,
+            },
+        };
+        let json = serde_json::to_string(&env).unwrap();
+        let parsed: ClientEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, env);
+
+        // The same line still deserializes as a bare ClientRequest for legacy daemons.
+        let raw: ClientRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            raw,
+            ClientRequest::GetEventsAfter {
+                run_id: "abc".to_owned(),
+                after_seq: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn server_envelope_roundtrip_and_legacy_compat() {
+        // A raw legacy ServerMessage parses into an envelope with the default version.
+        let legacy: ServerEnvelope = serde_json::from_str(r#"{"type":"pong"}"#).unwrap();
+        assert_eq!(legacy.req_id, None);
+        assert_eq!(legacy.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(legacy.schema_version, crate::adapter::EVENT_SCHEMA_VERSION);
+        assert_eq!(legacy.message, ServerMessage::Pong);
+
+        let env = ServerEnvelope {
+            req_id: Some("req-7".to_owned()),
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: default_event_schema_version(),
+            message: ServerMessage::Started {
+                run_id: "r1".to_owned(),
+            },
+        };
+        let json = serde_json::to_string(&env).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["schema_version"],
+            serde_json::json!(crate::adapter::EVENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            value["protocol_version"],
+            serde_json::json!(PROTOCOL_VERSION)
+        );
+
+        // Legacy ServerMessage parsers read the flat JSON and ignore envelope metadata.
+        let legacy_msg: ServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            legacy_msg,
+            ServerMessage::Started {
+                run_id: "r1".to_owned(),
+            }
+        );
+
+        let parsed: ServerEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, env);
+    }
+
+    #[test]
+    fn broadcast_lines_carry_schema_version() {
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let mut broker = Broker::new();
+        broker.add_client(ClientWriter { tx });
+
+        broker.broadcast(&ServerMessage::Pong);
+
+        let line = rx.try_recv().expect("broadcast line");
+        let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(
+            value["schema_version"],
+            serde_json::json!(crate::adapter::EVENT_SCHEMA_VERSION)
+        );
+        assert_eq!(value["type"], serde_json::json!("pong"));
+    }
+
+    #[test]
+    fn version_message_carries_protocol_version_without_duplicate_keys() {
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let mut writer = ClientWriter { tx };
+        send_reply(
+            &mut writer,
+            Some("req-v"),
+            &ServerMessage::Version {
+                build_id: "b1".to_owned(),
+                pid: 7,
+                active_runs: 0,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        );
+        let line = rx.recv().unwrap();
+        // Exactly one `protocol_version` key: parseable both as envelope and message.
+        let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(env.req_id.as_deref(), Some("req-v"));
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        let msg: ServerMessage = serde_json::from_str(line.trim()).unwrap();
+        match msg {
+            ServerMessage::Version {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, PROTOCOL_VERSION),
+            other => panic!("expected Version, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn started_reply_echoes_req_id() {
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let mut writer = ClientWriter { tx };
+        send_reply(
+            &mut writer,
+            Some("req-99"),
+            &ServerMessage::Started {
+                run_id: "run-1".to_owned(),
+            },
+        );
+        let line = rx.recv().unwrap();
+        let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(env.req_id.as_deref(), Some("req-99"));
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            env.message,
+            ServerMessage::Started {
+                run_id: "run-1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn shutdown_if_idle_rejects_when_busy() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        let (reply, idle) = shutdown_if_idle_response(&broker);
+        assert!(idle);
+        assert_eq!(reply, ServerMessage::Pong);
+
+        broker.lock().unwrap().active_ops = 1;
+        let (reply, idle) = shutdown_if_idle_response(&broker);
+        assert!(!idle, "busy daemon must refuse idle shutdown");
+        match reply {
+            ServerMessage::Error { message } => assert!(message.contains("busy")),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_compact_threshold_clamps_and_broadcasts() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        broker.lock().unwrap().add_client(ClientWriter { tx });
+
+        assert_eq!(apply_compact_threshold(&broker, 100), 95);
+        assert_eq!(broker.lock().unwrap().compact_threshold_override, Some(95));
+        let line = rx.recv().unwrap();
+        let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(
+            env.message,
+            ServerMessage::CompactThresholdChanged { threshold_pct: 95 }
+        );
+
+        assert_eq!(apply_compact_threshold(&broker, 3), 10);
+        assert_eq!(broker.lock().unwrap().compact_threshold_override, Some(10));
+        let line = rx.recv().unwrap();
+        let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(
+            env.message,
+            ServerMessage::CompactThresholdChanged { threshold_pct: 10 }
+        );
+    }
+
+    #[test]
+    fn merge_queue_groups_runs_by_project() {
+        let a1 = sample_run("a1", Path::new("/tmp/proj-a"));
+        let b1 = sample_run("b1", Path::new("/tmp/proj-b"));
+        let a2 = sample_run("a2", Path::new("/tmp/proj-a"));
+
+        let grouped = group_runs_by_project(vec![a1, b1, a2]);
+        assert_eq!(grouped.len(), 2, "runs must split into two project groups");
+
+        let a_ids: Vec<&str> = grouped[Path::new("/tmp/proj-a")]
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(
+            a_ids,
+            vec!["a1", "a2"],
+            "insertion order preserved per project"
+        );
+        assert_eq!(grouped[Path::new("/tmp/proj-b")][0].id, "b1");
+
+        let keys: Vec<PathBuf> = grouped.keys().cloned().collect();
+        assert_eq!(
+            keys,
+            vec![PathBuf::from("/tmp/proj-a"), PathBuf::from("/tmp/proj-b")],
+            "BTreeMap gives deterministic project ordering"
+        );
+    }
+
+    #[test]
+    fn merge_queue_approved_ids_only_keep_selected_runs() {
+        let pool = vec![
+            sample_run("a1", Path::new("/tmp/proj-a")),
+            sample_run("b1", Path::new("/tmp/proj-b")),
+            sample_run("a2", Path::new("/tmp/proj-a")),
+        ];
+
+        let approved = vec!["b1".to_owned(), "a2".to_owned()];
+        let selected = select_approved_merge_runs(pool.clone(), Some(&approved)).expect("select");
+        let ids: Vec<&str> = selected.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["b1", "a2"],
+            "only approved runs survive, in queue order"
+        );
+
+        let none: Vec<String> = Vec::new();
+        assert!(select_approved_merge_runs(pool.clone(), Some(&none)).is_err());
+        assert_eq!(
+            select_approved_merge_runs(pool, None)
+                .expect("legacy")
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn merge_queue_rejects_stale_or_unknown_ids_entirely() {
+        let pool = vec![sample_run("a1", Path::new("/tmp/proj-a"))];
+        let approved = vec!["a1".to_owned(), "gone".to_owned()];
+        let err = select_approved_merge_runs(pool, Some(&approved)).expect_err("reject");
+        assert!(err.contains("gone"), "the rejected id must be named: {err}");
+    }
+
+    #[test]
+    fn merge_queue_preview_lists_branch_base_and_verification() {
+        let dir = std::env::temp_dir().join(format!("dingo-mq-preview-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+
+        let mut ready = sample_run("ready-1", Path::new("/tmp/proj-a"));
+        ready.status = RunStatus::ReadyForMerge;
+        ready.branch_name = Some("dingo/feature".to_owned());
+        ready.base_branch = Some("main".to_owned());
+        store.insert_run(&ready).expect("insert ready");
+
+        let mut active = sample_run("active-1", Path::new("/tmp/proj-a"));
+        active.status = RunStatus::Running;
+        store.insert_run(&active).expect("insert active");
+
+        store
+            .record_verification(
+                &ready.id,
+                &VerificationResult {
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    passed: true,
+                },
+            )
+            .expect("record verification");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let candidates = collect_merge_candidates(&dir, &broker).expect("preview");
+        assert_eq!(candidates.len(), 1, "only the mergeable run is listed");
+        let candidate = &candidates[0];
+        assert_eq!(candidate.run_id, "ready-1");
+        assert_eq!(candidate.branch_name, "dingo/feature");
+        assert_eq!(candidate.base_branch, "main");
+        assert_eq!(candidate.project_root, Path::new("/tmp/proj-a"));
+        assert_eq!(candidate.status, RunStatus::ReadyForMerge);
+        let verification = candidate.last_verification.as_ref().expect("verification");
+        assert_eq!(verification.command, "cargo test");
+        assert!(verification.passed);
+    }
+
+    #[test]
+    fn quota_refresh_guard_resets_on_drop_and_panic() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        broker.lock().unwrap().quota_refresh_in_flight = true;
+        {
+            let _guard = QuotaRefreshGuard::new(Arc::clone(&broker));
+        }
+        assert!(
+            !broker.lock().unwrap().quota_refresh_in_flight,
+            "guard drop must clear the in-flight flag"
+        );
+
+        broker.lock().unwrap().quota_refresh_in_flight = true;
+        let panic_broker = Arc::clone(&broker);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = QuotaRefreshGuard::new(panic_broker);
+            panic!("simulated refresh panic");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !broker.lock().unwrap().quota_refresh_in_flight,
+            "guard drop during unwind must clear the in-flight flag"
+        );
+    }
+
+    #[test]
+    fn goal_and_workflow_cancel_flags_wire_into_execute_cancel() {
+        let dir = std::env::temp_dir().join(format!("dingo-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        // Cancelling by parent run id must cancel the whole goal loop.
+        let goal_flag = Arc::new(AtomicBool::new(false));
+        let goal_guard = ActiveGroupGuard::new(
+            Arc::clone(&broker),
+            GroupCancelKind::Goal,
+            vec!["parent-goal".to_owned(), "op-goal".to_owned()],
+            Arc::clone(&goal_flag),
+        );
+        assert!(broker
+            .lock()
+            .unwrap()
+            .active_goals
+            .contains_key("parent-goal"));
+        execute_cancel(&dir, &broker, "parent-goal").expect("cancel goal by parent id");
+        assert!(goal_flag.load(Ordering::Relaxed));
+        drop(goal_guard);
+        assert!(broker.lock().unwrap().active_goals.is_empty());
+
+        // An active iteration run shares the goal flag, so cancelling the
+        // iteration cancels the entire goal loop too.
+        let iter_goal_flag = Arc::new(AtomicBool::new(false));
+        let iter_guard = ActiveGroupGuard::new(
+            Arc::clone(&broker),
+            GroupCancelKind::Goal,
+            vec!["parent-goal-2".to_owned(), "op-goal-2".to_owned()],
+            Arc::clone(&iter_goal_flag),
+        );
+        broker
+            .lock()
+            .unwrap()
+            .active_cancels
+            .insert("iter-run".to_owned(), Arc::clone(&iter_goal_flag));
+        execute_cancel(&dir, &broker, "iter-run").expect("cancel goal by iteration run id");
+        assert!(iter_goal_flag.load(Ordering::Relaxed));
+        broker.lock().unwrap().active_cancels.remove("iter-run");
+        drop(iter_guard);
+
+        // Workflow cancel flags are wired the same way, keyed by op id.
+        let wf_flag = Arc::new(AtomicBool::new(false));
+        let wf_guard = ActiveGroupGuard::new(
+            Arc::clone(&broker),
+            GroupCancelKind::Workflow,
+            vec!["op-wf".to_owned()],
+            Arc::clone(&wf_flag),
+        );
+        execute_cancel(&dir, &broker, "op-wf").expect("cancel workflow by op id");
+        assert!(wf_flag.load(Ordering::Relaxed));
+        drop(wf_guard);
+        assert!(broker.lock().unwrap().active_workflows.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,5939 @@
+//! Orchestration run lifecycle state machine and execution engine.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::adapter::{
+    adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind,
+};
+use crate::commit_message::{build_commit_message, CommitContext};
+use crate::config::{
+    clamp_auto_compact_threshold_pct, context_window_for_model, discover_roles,
+    format_roles_catalog, load_project_context, ProjectConfig, RoleModelConfig,
+};
+use crate::conflicts::WriteConflictRegistry;
+use crate::hooks::{run_hooks, HookEvent, HooksConfig};
+use crate::mcp::{discover_mcp_servers, format_mcp_catalog};
+use crate::permissions::{ApprovalCallback, PermissionPolicy};
+use crate::process::{run_command_capture, RunCommandOptions};
+use crate::quota::{collect_quota_snapshot, is_worker_exhausted, QuotaSnapshot};
+use crate::skills::{
+    discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
+};
+use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError, StoredEvent};
+use crate::tools::{enter_run_context, ToolRunContext};
+use crate::workflows::{discover_workflows, format_workflows_catalog};
+use crate::workspace::{
+    commit_worktree_changes, create_checkpoint, create_worktree, detect_git_repo,
+    diff_worktree_branch, merge_worktree_branch, reconstruct_worktree_handle, rewind_to_checkpoint,
+    run_verification_commands_with_options, worktree_changed_paths, GitRepoInfo, MergePolicy,
+    VerificationResult, WorkspaceError, WorktreeHandle,
+};
+
+const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
+const MAX_REVIEW_WORKER_OUTPUT_BYTES: usize = 4 * 1024;
+const MAX_COMPACT_BYTES: usize = 3 * 1024;
+
+/// Default staleness threshold (milliseconds) before a stuck direct CLI run is recovered as failed.
+pub const DEFAULT_STALE_HEARTBEAT_MS: i64 = 60_000;
+const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+const DEFAULT_ADAPTER_MAX_RETRIES: u32 = 2;
+#[cfg(not(test))]
+const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
+#[cfg(test)]
+const DEFAULT_BACKOFF_BASE_MS: u64 = 5;
+#[cfg(not(test))]
+const DEFAULT_BACKOFF_CAP_MS: u64 = 30_000;
+#[cfg(test)]
+const DEFAULT_BACKOFF_CAP_MS: u64 = 50;
+
+fn default_worker_role() -> String {
+    "worker".to_owned()
+}
+
+/// Lifecycle state for a single orchestration run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Verifying,
+    Reviewing,
+    ReadyForMerge,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RunStatus {
+    /// Returns the canonical snake_case representation for persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::Reviewing => "reviewing",
+            Self::ReadyForMerge => "ready_for_merge",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Returns `true` when transitioning from `self` to `next` is valid.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Queued, Self::Running | Self::Failed | Self::Cancelled)
+                | (
+                    Self::Running,
+                    Self::Verifying | Self::Failed | Self::Cancelled
+                )
+                | (
+                    Self::Verifying,
+                    Self::Reviewing
+                        | Self::ReadyForMerge
+                        | Self::Completed
+                        | Self::Running
+                        | Self::Failed
+                        | Self::Cancelled,
+                )
+                | (
+                    Self::Reviewing,
+                    Self::ReadyForMerge
+                        | Self::Completed
+                        | Self::Running
+                        | Self::Failed
+                        | Self::Cancelled,
+                )
+                | (
+                    Self::ReadyForMerge,
+                    Self::Running | Self::Completed | Self::Failed | Self::Cancelled,
+                )
+                | (
+                    Self::Completed | Self::Failed | Self::Cancelled,
+                    Self::Running,
+                )
+        )
+    }
+
+    /// Validates and performs a lifecycle transition, returning the new status.
+    ///
+    /// Same-state transitions are rejected; callers that want idempotence must check first.
+    pub const fn transition_to(self, next: Self) -> Result<Self, InvalidRunTransition> {
+        if self.can_transition_to(next) {
+            Ok(next)
+        } else {
+            Err(InvalidRunTransition {
+                from: self,
+                to: next,
+            })
+        }
+    }
+
+    /// Returns `true` if the run has reached a terminal state.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Error returned when a [`RunStatus`] transition is not allowed by the lifecycle.
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
+#[error("invalid run status transition from {from:?} to {to:?}")]
+pub struct InvalidRunTransition {
+    pub from: RunStatus,
+    pub to: RunStatus,
+}
+
+/// Error returned when parsing an unknown [`RunStatus`] string.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid run status '{0}'")]
+pub struct ParseRunStatusError(String);
+
+impl FromStr for RunStatus {
+    type Err = ParseRunStatusError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "verifying" => Ok(Self::Verifying),
+            "reviewing" => Ok(Self::Reviewing),
+            "ready_for_merge" => Ok(Self::ReadyForMerge),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(ParseRunStatusError(other.to_owned())),
+        }
+    }
+}
+
+/// Outcome parsed from a reviewer agent's response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Approve,
+    Reject(String),
+}
+
+/// JSON Schema (`additionalProperties: false`) for structured reviewer verdicts.
+pub const REVIEW_VERDICT_JSON_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["APPROVE", "REJECT"] },
+    "reason": { "type": "string" },
+    "issues": { "type": "array", "items": { "type": "string" } }
+  }
+}"#;
+
+/// Strict structured review payload validated with `deny_unknown_fields` (`additionalProperties: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StructuredReviewVerdict {
+    pub verdict: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub issues: Vec<String>,
+}
+
+/// Validates and converts a strict JSON [`StructuredReviewVerdict`] payload.
+pub fn parse_structured_review_verdict(raw_json: &str) -> Result<ReviewVerdict, String> {
+    let parsed: StructuredReviewVerdict = serde_json::from_str(raw_json.trim())
+        .map_err(|e| format!("invalid structured review verdict JSON: {e}"))?;
+    match parsed.verdict.trim().to_ascii_uppercase().as_str() {
+        "APPROVE" | "APPROVED" => Ok(ReviewVerdict::Approve),
+        "REJECT" | "REJECTED" => {
+            let reason = parsed
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    if parsed.issues.is_empty() {
+                        None
+                    } else {
+                        Some(parsed.issues.join("; "))
+                    }
+                })
+                .unwrap_or_else(|| "reviewer rejected changes".to_owned());
+            Ok(ReviewVerdict::Reject(reason))
+        }
+        other => Err(format!(
+            "invalid structured review verdict value '{other}' (expected APPROVE or REJECT)"
+        )),
+    }
+}
+
+fn extract_verdict_json_candidate(output: &str) -> Option<&str> {
+    let trimmed = output.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains("\"verdict\"") {
+        return Some(trimmed);
+    }
+    // Look for the last fenced ```json ... ``` or ``` ... ``` block containing `"verdict"`.
+    let mut best: Option<&str> = None;
+    let mut rest = output;
+    while let Some(fence_start) = rest.find("```") {
+        let after_fence = &rest[fence_start + 3..];
+        let Some(nl) = after_fence.find('\n') else {
+            break;
+        };
+        let lang = after_fence[..nl].trim();
+        let body_start = &after_fence[nl + 1..];
+        let Some(fence_end) = body_start.find("```") else {
+            break;
+        };
+        let block = body_start[..fence_end].trim();
+        if (lang.is_empty() || lang.eq_ignore_ascii_case("json"))
+            && block.starts_with('{')
+            && block.ends_with('}')
+            && block.contains("\"verdict\"")
+        {
+            best = Some(block);
+        }
+        rest = &body_start[fence_end + 3..];
+    }
+    best
+}
+
+/// Parses either a strict JSON [`StructuredReviewVerdict`] (`additionalProperties: false`)
+/// or `VERDICT: APPROVE(D)` / `VERDICT: REJECT(ED)[: - — <reason>]` from reviewer output.
+pub fn parse_review_verdict(output: &str) -> ReviewVerdict {
+    if let Some(json_candidate) = extract_verdict_json_candidate(output) {
+        return match parse_structured_review_verdict(json_candidate) {
+            Ok(verdict) => verdict,
+            Err(err) => ReviewVerdict::Reject(err),
+        };
+    }
+
+    static VERDICT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = VERDICT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:[>#*\-_`]+\s*)*verdict(?:\s*[*_`]*\s*[:\-—–]\s*[*_`]*\s*|\s+[*_`]*\s*)(approved?|reject(?:ed)?)\b(?:[*_`]*)(.*)$",
+        )
+        .expect("valid verdict regex")
+    });
+
+    for raw_line in output.lines().rev() {
+        let Some(caps) = re.captures(raw_line) else {
+            continue;
+        };
+        let decision = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if decision.to_ascii_lowercase().starts_with("approve") {
+            return ReviewVerdict::Approve;
+        }
+        let suffix = caps
+            .get(2)
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .trim_start_matches(|c: char| {
+                matches!(c, ':' | '-' | '—' | '–' | '*' | '_' | '`' | ' ' | '\t')
+            })
+            .trim_end_matches(['*', '_', '`', ' ', '\t'])
+            .trim();
+        let reason = if suffix.is_empty() || suffix == "." || suffix == "!" {
+            "reviewer rejected changes".to_owned()
+        } else {
+            suffix.to_owned()
+        };
+        return ReviewVerdict::Reject(reason);
+    }
+
+    ReviewVerdict::Reject(
+        "reviewer did not emit an explicit VERDICT: APPROVE or VERDICT: REJECT".to_owned(),
+    )
+}
+
+/// Live progress events emitted by [`execute_run`] and [`continue_run`] for CLI/TUI/daemon observers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunProgress {
+    RunStarted {
+        run_id: String,
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        #[serde(default = "default_worker_role")]
+        role_name: String,
+        worker: CliKind,
+        reviewer: Option<CliKind>,
+        prompt: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exec_dir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_path: Option<PathBuf>,
+    },
+    StatusChanged {
+        status: RunStatus,
+        attempt: u32,
+        max_attempts: u32,
+    },
+    WorktreeCreated {
+        path: PathBuf,
+        branch: String,
+    },
+    Agent {
+        role: String,
+        event: AgentEvent,
+    },
+    Verification(VerificationResult),
+    ReviewOutcome {
+        approved: bool,
+        feedback: Option<String>,
+    },
+}
+
+/// Parameters controlling a single orchestration run.
+#[derive(Clone)]
+pub struct RunOptions {
+    pub project_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub parent_run_id: Option<String>,
+    pub role_name: String,
+    pub prompt: String,
+    pub worker: CliKind,
+    pub reviewer: Option<CliKind>,
+    pub merge_policy: MergePolicy,
+    pub isolated_worktree: bool,
+    pub max_retries: u32,
+    pub max_tool_calls: u32,
+    pub verify_commands: Vec<String>,
+    pub role_instructions: Option<String>,
+    pub reviewer_instructions: Option<String>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub permission_policy: PermissionPolicy,
+    pub approval_handler: Option<ApprovalCallback>,
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("project_root", &self.project_root)
+            .field("data_dir", &self.data_dir)
+            .field("parent_run_id", &self.parent_run_id)
+            .field("role_name", &self.role_name)
+            .field("worker", &self.worker)
+            .field("reviewer", &self.reviewer)
+            .field("isolated_worktree", &self.isolated_worktree)
+            .field("permission_mode", &self.permission_policy.mode)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .finish()
+    }
+}
+
+/// Parameters controlling a follow-up continuation on an existing run.
+#[derive(Clone)]
+pub struct ContinueOptions {
+    pub data_dir: PathBuf,
+    pub follow_up_prompt: String,
+    pub reviewer: Option<CliKind>,
+    pub max_retries: u32,
+    pub max_tool_calls: u32,
+    pub context_window_tokens: u64,
+    pub auto_compact_threshold_pct: u8,
+    pub verify_commands: Vec<String>,
+    pub role_instructions: Option<String>,
+    pub reviewer_instructions: Option<String>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub permission_policy: PermissionPolicy,
+    pub approval_handler: Option<ApprovalCallback>,
+}
+
+impl std::fmt::Debug for ContinueOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContinueOptions")
+            .field("data_dir", &self.data_dir)
+            .field("reviewer", &self.reviewer)
+            .field("permission_mode", &self.permission_policy.mode)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .finish()
+    }
+}
+
+/// Errors returned by [`execute_run`].
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("persistence error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("adapter error: {0}")]
+    Adapter(#[from] AdapterError),
+
+    #[error("workspace error: {0}")]
+    Workspace(#[from] WorkspaceError),
+
+    #[error("invalid run status transition from {from:?} to {to:?}")]
+    InvalidTransition { from: RunStatus, to: RunStatus },
+
+    #[error(
+        "refusing to run in {} because the session worktree {} is active (project root {})",
+        actual.display(),
+        expected.display(),
+        project_root.display()
+    )]
+    WorktreeExecDirMismatch {
+        project_root: PathBuf,
+        expected: PathBuf,
+        actual: PathBuf,
+    },
+}
+
+/// Recovers direct CLI runs stuck in active non-terminal statuses (`running`, `verifying`,
+/// `reviewing`) whose recorded OS process is no longer alive or whose heartbeat expired.
+pub fn recover_stale_direct_runs(store: &SqliteStore) -> Result<Vec<String>, StoreError> {
+    store.recover_stale_direct_runs(DEFAULT_STALE_HEARTBEAT_MS)
+}
+
+/// RAII guard that records the executing process PID and refreshes `heartbeat_at_ms`
+/// periodically while a direct CLI run is active, clearing `pid` on exit or panic.
+struct RunHeartbeatGuard {
+    store: SqliteStore,
+    run_id: String,
+    active: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunHeartbeatGuard {
+    fn start(store: SqliteStore, run_id: String, interval: Duration) -> Self {
+        let _ = store.set_run_pid(&run_id, Some(std::process::id()));
+        let active = Arc::new(AtomicBool::new(true));
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let store_bg = store.clone();
+        let run_id_bg = run_id.clone();
+        let active_bg = Arc::clone(&active);
+
+        let handle = thread::Builder::new()
+            .name("dingo-run-heartbeat".to_owned())
+            .spawn(move || {
+                while active_bg.load(Ordering::Relaxed) {
+                    match stop_rx.recv_timeout(interval) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !active_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _ = store_bg.touch_run_heartbeat(&run_id_bg);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            store,
+            run_id,
+            active,
+            stop_tx: Some(stop_tx),
+            handle,
+        }
+    }
+}
+
+impl Drop for RunHeartbeatGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = self.store.set_run_pid(&self.run_id, None);
+    }
+}
+
+/// Fires `SessionStart` on creation and `OnStop` on drop, then releases the run's write-conflict
+/// claims, so claims never outlive the run regardless of how it exits.
+struct RunLifecycleGuard {
+    run_id: String,
+    hooks: Option<HooksConfig>,
+    exec_dir: PathBuf,
+}
+
+impl RunLifecycleGuard {
+    fn start(run_id: &str, agent_name: Option<&str>, project_root: &Path, exec_dir: &Path) -> Self {
+        let registry = WriteConflictRegistry::global();
+        registry.register_run_label(run_id, agent_name.unwrap_or(run_id));
+        let hooks = match HooksConfig::load(project_root) {
+            Ok(cfg) if !cfg.is_empty() => Some(cfg),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("dingo: ignoring hooks config: {err}");
+                None
+            }
+        };
+        let guard = Self {
+            run_id: run_id.to_owned(),
+            hooks,
+            exec_dir: exec_dir.to_path_buf(),
+        };
+        guard.fire(HookEvent::SessionStart);
+        guard
+    }
+
+    fn fire(&self, event: HookEvent) {
+        let Some(cfg) = &self.hooks else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "event": event.as_str(),
+            "run_id": self.run_id,
+            "cwd": self.exec_dir,
+        });
+        let decision = run_hooks(cfg, event, None, &payload.to_string(), &self.exec_dir);
+        if !decision.is_allow() {
+            eprintln!("dingo: {event} hook for run {}: {decision}", self.run_id);
+        }
+    }
+}
+
+impl Drop for RunLifecycleGuard {
+    fn drop(&mut self) {
+        self.fire(HookEvent::OnStop);
+        WriteConflictRegistry::global().release_run(&self.run_id);
+    }
+}
+
+/// Computes the backoff delay for retry attempt `retry_idx` (0-based), respecting server-provided
+/// `Retry-After` when present and capping at `cap_ms`.
+fn compute_retry_delay(err: &AdapterError, retry_idx: u32, base_ms: u64, cap_ms: u64) -> Duration {
+    let cap = Duration::from_millis(cap_ms);
+    if let Some(retry_after) = err.retry_after() {
+        return retry_after.min(cap);
+    }
+    let factor = 1u64.checked_shl(retry_idx.min(10)).unwrap_or(1024);
+    let ms = base_ms.saturating_mul(factor).min(cap_ms);
+    Duration::from_millis(ms)
+}
+
+/// Sleeps for `duration`, waking early if `cancel_flag` flips to `true`.
+/// Returns `true` if cancelled.
+fn sleep_with_cancel(duration: Duration, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
+    if duration.is_zero() {
+        return cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    }
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Selects the next healthy, untried fallback worker from `fallback_workers`
+/// (accepting `"<worker>"` or `"<worker>:<model>"` entries), skipping workers marked
+/// exhausted in `quota_snapshot`.
+pub fn select_fallback_worker(
+    fallback_workers: &[String],
+    tried: &HashSet<CliKind>,
+    quota_snapshot: Option<&QuotaSnapshot>,
+) -> Option<(CliKind, Option<String>)> {
+    for raw in fallback_workers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (worker_str, model_opt) = match trimmed.split_once(':') {
+            Some((w, m)) => {
+                let m = m.trim();
+                (w.trim(), (!m.is_empty()).then(|| m.to_owned()))
+            }
+            None => (trimmed, None),
+        };
+        let Ok(kind) = CliKind::from_str(worker_str) else {
+            continue;
+        };
+        if tried.contains(&kind) {
+            continue;
+        }
+        if let Some(snap) = quota_snapshot {
+            if is_worker_exhausted(snap, kind) {
+                continue;
+            }
+        }
+        return Some((kind, model_opt));
+    }
+    None
+}
+
+type FallbackAdapterFactory<'a> = &'a dyn Fn(CliKind, Option<&str>) -> Box<dyn CliAdapter>;
+
+struct RunContext<'a> {
+    store: &'a SqliteStore,
+    config: &'a ProjectConfig,
+    run_id: &'a str,
+    data_dir: &'a Path,
+    project_root: &'a Path,
+    seq: i64,
+    max_attempts: u32,
+    max_tool_calls: u32,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    permission_policy: &'a PermissionPolicy,
+    approval_handler: Option<ApprovalCallback>,
+    session_id: Option<String>,
+    cached_quota_snapshot: Option<QuotaSnapshot>,
+    fetch_live_quota_for_fallback: bool,
+    adapter_retry_max: u32,
+    backoff_base_ms: u64,
+    backoff_cap_ms: u64,
+    fallback_adapter_factory: Option<FallbackAdapterFactory<'a>>,
+    on_progress: &'a mut dyn FnMut(RunProgress),
+}
+
+/// Roles whose runs must never mutate the repository (read-only tool enforcement).
+fn is_read_only_role(role: &str) -> bool {
+    matches!(role, "planner" | "adviser")
+}
+
+/// Roles that run in direct mode: no worktree, no review gate, single attempt.
+fn is_direct_role(role: &str) -> bool {
+    matches!(role, "orchestrator" | "planner" | "adviser")
+}
+
+impl<'a> RunContext<'a> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn emit_system_notice(&mut self, text: String) {
+        let event = AgentEvent::TextDelta { text };
+        if self
+            .store
+            .append_event(self.run_id, self.seq, "system", &event)
+            .is_ok()
+        {
+            self.seq += 1;
+            (self.on_progress)(RunProgress::Agent {
+                role: "system".to_owned(),
+                event,
+            });
+        }
+    }
+
+    fn transition(
+        &mut self,
+        from: RunStatus,
+        to: RunStatus,
+        attempt: u32,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<RunStatus, EngineError> {
+        from.transition_to(to)
+            .map_err(|e| EngineError::InvalidTransition {
+                from: e.from,
+                to: e.to,
+            })?;
+        // Checked against the persisted status so a stale in-memory `from` can never overwrite
+        // a status written elsewhere.
+        self.store
+            .transition_run_status(self.run_id, to, summary, error)?;
+        (self.on_progress)(RunProgress::StatusChanged {
+            status: to,
+            attempt,
+            max_attempts: self.max_attempts,
+        });
+        Ok(to)
+    }
+
+    fn run_agent(
+        &mut self,
+        role: &str,
+        adapter: &dyn CliAdapter,
+        request: &AdapterRequest,
+        fallback_full_prompt: Option<&str>,
+        resume_session_id: Option<&str>,
+    ) -> Result<AgentPhaseResult, EngineError> {
+        if self.is_cancelled() {
+            return Ok(AgentPhaseResult {
+                output_text: String::new(),
+                summary: None,
+                error: Some("cancelled by user".to_owned()),
+            });
+        }
+
+        let _run_ctx_guard = enter_run_context(ToolRunContext {
+            run_id: self.run_id.to_owned(),
+            data_dir: self.data_dir.to_path_buf(),
+            project_root: self.project_root.to_path_buf(),
+            read_only: is_read_only_role(role)
+                || self.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
+            max_tool_calls: self.max_tool_calls,
+            cancel_flag: self.cancel_flag.clone(),
+            permission_policy: self.permission_policy.clone(),
+            approval_handler: self.approval_handler.clone(),
+        });
+
+        let mut tried_workers = HashSet::new();
+        tried_workers.insert(adapter.kind());
+
+        let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
+        let mut active_request = request.clone();
+        let mut current_resume = resume_session_id.map(ToOwned::to_owned);
+
+        'worker_loop: loop {
+            let current_kind = owned_fallback
+                .as_deref()
+                .map_or_else(|| adapter.kind(), CliAdapter::kind);
+
+            for retry_idx in 0..=self.adapter_retry_max {
+                if self.is_cancelled() {
+                    return Ok(AgentPhaseResult {
+                        output_text: String::new(),
+                        summary: None,
+                        error: Some("cancelled by user".to_owned()),
+                    });
+                }
+
+                let mut text_buf = String::new();
+                let mut final_summary: Option<String> = None;
+                let mut failure_message: Option<String> = None;
+                let mut store_error: Option<StoreError> = None;
+
+                let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
+                let adapter_result = active_adapter.run_with_session(
+                    &active_request,
+                    current_resume.as_deref(),
+                    &mut |event| {
+                        if store_error.is_none() {
+                            if let Err(err) =
+                                self.store.append_event(self.run_id, self.seq, role, &event)
+                            {
+                                store_error = Some(err);
+                                return;
+                            }
+                            self.seq += 1;
+
+                            match &event {
+                                AgentEvent::Started { session_id, .. } => {
+                                    if role != "reviewer" {
+                                        if let Some(session_id) = session_id {
+                                            self.session_id = Some(session_id.clone());
+                                            let _ =
+                                                self.store.set_session_id(self.run_id, session_id);
+                                        }
+                                    }
+                                }
+                                AgentEvent::TextDelta { text } => {
+                                    text_buf.push_str(text);
+                                }
+                                AgentEvent::Usage {
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                } => {
+                                    if let Err(err) = self.store.add_usage(
+                                        self.run_id,
+                                        *input_tokens,
+                                        *output_tokens,
+                                        *cache_read_tokens,
+                                        *cache_write_tokens,
+                                    ) {
+                                        store_error = Some(err);
+                                        return;
+                                    }
+                                }
+                                AgentEvent::Completed { summary } => {
+                                    if summary.is_some() {
+                                        final_summary = summary.clone();
+                                    }
+                                }
+                                AgentEvent::Failed { message } => {
+                                    failure_message = Some(message.clone());
+                                }
+                                AgentEvent::ToolCall { .. }
+                                | AgentEvent::ToolResult { .. }
+                                | AgentEvent::Unknown => {}
+                            }
+                        }
+
+                        (self.on_progress)(RunProgress::Agent {
+                            role: role.to_owned(),
+                            event,
+                        });
+                    },
+                );
+
+                if let Some(err) = store_error {
+                    return Err(err.into());
+                }
+
+                let output_text = if !text_buf.trim().is_empty() {
+                    text_buf.trim().to_owned()
+                } else {
+                    final_summary.clone().unwrap_or_default()
+                };
+
+                if final_summary.is_none() && !output_text.is_empty() {
+                    final_summary = Some(output_text.clone());
+                }
+
+                let Err(err) = adapter_result else {
+                    if self.is_cancelled() {
+                        return Ok(AgentPhaseResult {
+                            output_text,
+                            summary: final_summary,
+                            error: Some("cancelled by user".to_owned()),
+                        });
+                    }
+                    return Ok(AgentPhaseResult {
+                        output_text,
+                        summary: final_summary,
+                        error: failure_message,
+                    });
+                };
+
+                let cancelled = matches!(err, AdapterError::Cancelled) || self.is_cancelled();
+                if cancelled {
+                    return Ok(AgentPhaseResult {
+                        output_text,
+                        summary: final_summary,
+                        error: Some("cancelled by user".to_owned()),
+                    });
+                }
+
+                if err.is_retryable() {
+                    let has_fallbacks = !self.config.defaults.fallback_workers.is_empty();
+                    let skip_retry_for_long_rate_limit = has_fallbacks
+                        && matches!(
+                            err,
+                            AdapterError::RateLimited {
+                                retry_after: Some(ra),
+                                ..
+                            } if ra > Duration::from_millis(self.backoff_cap_ms)
+                        );
+
+                    if retry_idx < self.adapter_retry_max && !skip_retry_for_long_rate_limit {
+                        let delay = compute_retry_delay(
+                            &err,
+                            retry_idx,
+                            self.backoff_base_ms,
+                            self.backoff_cap_ms,
+                        );
+                        self.emit_system_notice(format!(
+                            "[retry {}/{}] {} ({}) failed ({}); retrying in {}ms",
+                            retry_idx + 1,
+                            self.adapter_retry_max,
+                            role,
+                            current_kind,
+                            err,
+                            delay.as_millis()
+                        ));
+                        if sleep_with_cancel(delay, self.cancel_flag.as_ref()) {
+                            return Ok(AgentPhaseResult {
+                                output_text,
+                                summary: final_summary,
+                                error: Some("cancelled by user".to_owned()),
+                            });
+                        }
+                        if role != "reviewer" && self.session_id.is_some() {
+                            current_resume = self.session_id.clone();
+                        }
+                        continue;
+                    }
+
+                    if has_fallbacks {
+                        if self.cached_quota_snapshot.is_none()
+                            && self.fetch_live_quota_for_fallback
+                        {
+                            self.cached_quota_snapshot = Some(collect_quota_snapshot(self.store));
+                        }
+                        if let Some((next_kind, explicit_model)) = select_fallback_worker(
+                            &self.config.defaults.fallback_workers,
+                            &tried_workers,
+                            self.cached_quota_snapshot.as_ref(),
+                        ) {
+                            tried_workers.insert(next_kind);
+                            let effective_model = explicit_model.or_else(|| {
+                                let (cfg_worker, cfg_model) = self.config.resolve_role(role);
+                                if cfg_worker == next_kind {
+                                    cfg_model
+                                } else {
+                                    None
+                                }
+                            });
+                            self.emit_system_notice(format!(
+                                "[fallback] switching {} worker from {} to {} ({})",
+                                role, current_kind, next_kind, err
+                            ));
+                            let next_adapter = match self.fallback_adapter_factory {
+                                Some(factory) => factory(next_kind, effective_model.as_deref()),
+                                None => adapter_for_with_timeouts(
+                                    next_kind,
+                                    effective_model.as_deref(),
+                                    &self.config.timeouts,
+                                ),
+                            };
+                            owned_fallback = Some(next_adapter);
+                            // Different backend cannot resume the previous provider's session.
+                            current_resume = None;
+                            if role != "reviewer" {
+                                self.session_id = None;
+                                let _ = self.store.clear_run_session_id(self.run_id);
+                            }
+                            if let Some(full_prompt) = fallback_full_prompt {
+                                active_request.prompt = full_prompt.to_owned();
+                            }
+                            continue 'worker_loop;
+                        }
+                    }
+                }
+
+                let msg = if let Some(message) = failure_message {
+                    message
+                } else {
+                    // The adapter errored without emitting `Failed`; record it so the
+                    // event log and TUI show why the run stopped.
+                    let message = err.to_string();
+                    let event = AgentEvent::Failed {
+                        message: message.clone(),
+                    };
+                    if self
+                        .store
+                        .append_event(self.run_id, self.seq, role, &event)
+                        .is_ok()
+                    {
+                        self.seq += 1;
+                    }
+                    (self.on_progress)(RunProgress::Agent {
+                        role: role.to_owned(),
+                        event,
+                    });
+                    message
+                };
+                return Ok(AgentPhaseResult {
+                    output_text,
+                    summary: final_summary,
+                    error: Some(msg),
+                });
+            }
+
+            break 'worker_loop;
+        }
+
+        Ok(AgentPhaseResult {
+            output_text: String::new(),
+            summary: None,
+            error: Some("adapter retry loop exited unexpectedly".to_owned()),
+        })
+    }
+}
+
+struct AgentPhaseResult {
+    output_text: String,
+    summary: Option<String>,
+    error: Option<String>,
+}
+
+struct LoopParams<'a> {
+    initial_status: RunStatus,
+    primary_role: &'a str,
+    /// Raw task prompt without dynamic turn-context preamble (used in reviewer prompts).
+    raw_task_prompt: &'a str,
+    /// User-turn body without the dynamic `<dingo-turn-context>` preamble. The preamble is
+    /// rebuilt before every attempt so the current time never goes stale.
+    turn_body: &'a str,
+    /// Run creation timestamp (ms since epoch) used to report elapsed time to the model.
+    run_started_ms: i64,
+    exec_dir: &'a Path,
+    worktree_handle: Option<&'a WorktreeHandle>,
+    owns_worktree: bool,
+    /// `git status --porcelain` snapshot taken before a worktree-less non-direct worker runs.
+    /// If `project_root` becomes dirtier by the end of the attempt, the run fails instead of
+    /// completing or becoming `ready_for_merge`.
+    initial_project_porcelain: Option<&'a str>,
+    verify_commands: &'a [String],
+    role_instructions: Option<&'a str>,
+    reviewer_instructions: Option<&'a str>,
+}
+
+/// Builds the worker prompt for an attempt.
+///
+/// When `has_active_session` is `true` (whether resuming a CLI session via `--resume`/`--session`/
+/// `--conversation` or continuing a native API adapter session stored under
+/// `<data_dir>/sessions/<session_id>.json` by `providers.rs`), retry turns send ONLY the concise
+/// verification/review delta feedback instead of re-sending the entire initial prompt.
+fn build_worker_turn_prompt(
+    initial_turn_prompt: &str,
+    retry_feedback: Option<&str>,
+    has_active_session: bool,
+    time_line: &str,
+) -> String {
+    match retry_feedback {
+        Some(feedback) if has_active_session => format!(
+            "Current time: {time_line}.\nPrevious attempt failed verification or review. Continuing from our active session, fix only the following issues:\n{feedback}"
+        ),
+        Some(feedback) => format!(
+            "{initial_turn_prompt}\n\nPrevious attempt failed verification or review. Fix the following issues:\n{feedback}"
+        ),
+        None => initial_turn_prompt.to_owned(),
+    }
+}
+
+struct LoopOutcome {
+    status: RunStatus,
+    final_summary: Option<String>,
+    ready_for_merge: bool,
+}
+
+fn record_failure_diagnostics(ctx: &mut RunContext<'_>, worktree: Option<&WorktreeHandle>) {
+    let mut parts = Vec::new();
+    if let Ok(verifs) = ctx.store.list_verifications(ctx.run_id) {
+        let failed: Vec<String> = verifs
+            .iter()
+            .filter(|v| !v.passed)
+            .map(|v| format!("`{}` (exit {})", v.command, v.exit_code))
+            .collect();
+        if !failed.is_empty() {
+            parts.push(format!("Failed check: {}", failed.join(", ")));
+        }
+    }
+    if let Some(handle) = worktree {
+        if let Ok(stat) = diff_worktree_branch(
+            &handle.repo_root,
+            &handle.base_commit,
+            &handle.branch_name,
+            true,
+        ) {
+            let trimmed = stat.trim();
+            if !trimmed.is_empty() {
+                let first_line = trimmed.lines().last().unwrap_or(trimmed).trim();
+                parts.push(format!("Changes: {first_line}"));
+            }
+        }
+    }
+    if let Ok(events) = ctx.store.list_events(ctx.run_id) {
+        let mut last_tools: Vec<String> = events
+            .iter()
+            .rev()
+            .filter_map(|e| match &e.event {
+                AgentEvent::ToolCall { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .take(5)
+            .collect();
+        if !last_tools.is_empty() {
+            last_tools.reverse();
+            parts.push(format!("Last steps: {}", last_tools.join(" → ")));
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let summary = format!("[failure summary] {}", parts.join(" · "));
+    let event = AgentEvent::Completed {
+        summary: Some(summary),
+    };
+    if ctx
+        .store
+        .append_event(ctx.run_id, ctx.seq, "system", &event)
+        .is_ok()
+    {
+        ctx.seq += 1;
+        (ctx.on_progress)(RunProgress::Agent {
+            role: "system".to_owned(),
+            event,
+        });
+    }
+}
+
+/// Records an internal error as `Failed` unless the lifecycle forbids it (for example the run
+/// already `Completed` or `Cancelled`). Returns the status that is actually persisted afterwards.
+fn mark_run_failed(store: &SqliteStore, run_id: &str, err_msg: &str) -> RunStatus {
+    match store.transition_run_status(run_id, RunStatus::Failed, None, Some(err_msg)) {
+        Ok(()) => RunStatus::Failed,
+        Err(_) => store
+            .get_run(run_id)
+            .ok()
+            .flatten()
+            .map_or(RunStatus::Failed, |r| r.status),
+    }
+}
+
+fn run_execution_loop(
+    ctx: &mut RunContext<'_>,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    params: &LoopParams<'_>,
+) -> Result<LoopOutcome, EngineError> {
+    match run_execution_loop_inner(ctx, worker_adapter, reviewer_adapter, params) {
+        Ok(outcome) => {
+            if outcome.status == RunStatus::Failed {
+                record_failure_diagnostics(ctx, params.worktree_handle);
+            }
+            Ok(outcome)
+        }
+        Err(err) => {
+            let err_msg = crate::security::format_safe_provider_error(&err.to_string());
+            let final_status = mark_run_failed(ctx.store, ctx.run_id, &err_msg);
+            (ctx.on_progress)(RunProgress::StatusChanged {
+                status: final_status,
+                attempt: 1,
+                max_attempts: ctx.max_attempts,
+            });
+            record_failure_diagnostics(ctx, params.worktree_handle);
+            Err(err)
+        }
+    }
+}
+
+fn run_execution_loop_inner(
+    ctx: &mut RunContext<'_>,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    params: &LoopParams<'_>,
+) -> Result<LoopOutcome, EngineError> {
+    let short_id: String = ctx.run_id.chars().take(8).collect();
+    let mut status = params.initial_status;
+    let mut final_summary: Option<String> = None;
+    let mut retry_feedback: Option<String> = None;
+
+    for attempt in 1..=ctx.max_attempts {
+        if ctx.is_cancelled() {
+            status = ctx.transition(
+                status,
+                RunStatus::Cancelled,
+                attempt,
+                final_summary.as_deref(),
+                Some("cancelled by user"),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
+            });
+        }
+
+        status = ctx.transition(status, RunStatus::Running, attempt, None, None)?;
+
+        // Refresh the dynamic turn context every attempt: time, roles, memory and docs state can
+        // change while a long-running session stays open. The static system prompt stays frozen.
+        let turn_preamble = build_turn_context_preamble_with_config(
+            ctx.project_root,
+            Some(ctx.store),
+            ctx.config,
+            params.run_started_ms,
+            Some(params.exec_dir),
+            Some(ctx.data_dir),
+        );
+        let turn_prompt = attach_turn_context_preamble(params.turn_body, turn_preamble.as_deref());
+
+        let resume = ctx.session_id.clone();
+        let feedback = retry_feedback.take();
+        let time_line = crate::clock::iso8601_at(crate::clock::now_ms());
+        let worker_prompt = build_worker_turn_prompt(
+            &turn_prompt,
+            feedback.as_deref(),
+            resume.is_some(),
+            &time_line,
+        );
+        let fallback_full_prompt = feedback
+            .as_deref()
+            .filter(|_| resume.is_some())
+            .map(|fb| build_worker_turn_prompt(&turn_prompt, Some(fb), false, &time_line));
+
+        let worker_req = AdapterRequest {
+            prompt: worker_prompt,
+            working_dir: params.exec_dir.to_path_buf(),
+            role_instructions: params.role_instructions.map(ToOwned::to_owned),
+        };
+
+        let worker_res = ctx.run_agent(
+            params.primary_role,
+            worker_adapter,
+            &worker_req,
+            fallback_full_prompt.as_deref(),
+            resume.as_deref(),
+        )?;
+
+        if worker_res.summary.is_some() {
+            final_summary = worker_res.summary.clone();
+        }
+
+        if let Some(err_msg) = worker_res.error {
+            let terminal = if ctx.is_cancelled() || err_msg == "cancelled by user" {
+                RunStatus::Cancelled
+            } else {
+                RunStatus::Failed
+            };
+            status = ctx.transition(
+                status,
+                terminal,
+                attempt,
+                final_summary.as_deref(),
+                Some(&err_msg),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
+            });
+        }
+
+        if ctx.is_cancelled() {
+            status = ctx.transition(
+                status,
+                RunStatus::Cancelled,
+                attempt,
+                final_summary.as_deref(),
+                Some("cancelled by user"),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
+            });
+        }
+
+        status = ctx.transition(
+            status,
+            RunStatus::Verifying,
+            attempt,
+            final_summary.as_deref(),
+            None,
+        )?;
+
+        let verify_timeout = Duration::from_secs(ctx.config.timeouts.verify_secs);
+        let verifications = run_verification_commands_with_options(
+            params.exec_dir,
+            params.verify_commands,
+            verify_timeout,
+            ctx.cancel_flag.as_ref(),
+        );
+        let mut failed_summary = String::new();
+        let mut first_failure_msg: Option<String> = None;
+
+        for result in &verifications {
+            ctx.store.record_verification(ctx.run_id, result)?;
+            (ctx.on_progress)(RunProgress::Verification(result.clone()));
+
+            if !result.passed {
+                if first_failure_msg.is_none() {
+                    first_failure_msg = Some(format!(
+                        "verification command '{}' failed with exit code {}",
+                        result.command, result.exit_code
+                    ));
+                }
+                let _ = writeln!(
+                    failed_summary,
+                    "- `{}` exited with {}\nstdout:\n{}\nstderr:\n{}",
+                    result.command,
+                    result.exit_code,
+                    result.stdout.trim(),
+                    result.stderr.trim()
+                );
+            }
+        }
+
+        if ctx.is_cancelled() {
+            status = ctx.transition(
+                status,
+                RunStatus::Cancelled,
+                attempt,
+                final_summary.as_deref(),
+                Some("cancelled by user"),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
+            });
+        }
+
+        if let Some(err_msg) = first_failure_msg {
+            if attempt < ctx.max_attempts {
+                retry_feedback = Some(failed_summary);
+                continue;
+            }
+            status = ctx.transition(
+                status,
+                RunStatus::Failed,
+                attempt,
+                final_summary.as_deref(),
+                Some(&err_msg),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
+            });
+        }
+
+        if let Some(handle) = params.worktree_handle {
+            let changed_paths = worktree_changed_paths(handle).unwrap_or_default();
+            let verified_commands: Vec<String> = verifications
+                .iter()
+                .filter(|result| result.passed)
+                .map(|result| result.command.clone())
+                .collect();
+            let commit_msg = build_commit_message(&CommitContext {
+                task: params.raw_task_prompt,
+                summary: final_summary
+                    .as_deref()
+                    .or(Some(worker_res.output_text.as_str())),
+                changed_paths: &changed_paths,
+                verified_commands: &verified_commands,
+                run_id: &short_id,
+                attempt,
+                role: params.primary_role,
+                worker: worker_adapter.binary_name(),
+            });
+            let _ = commit_worktree_changes(handle, &commit_msg)?;
+        }
+
+        if let Some(reviewer) = reviewer_adapter {
+            if ctx.is_cancelled() {
+                status = ctx.transition(
+                    status,
+                    RunStatus::Cancelled,
+                    attempt,
+                    final_summary.as_deref(),
+                    Some("cancelled by user"),
+                )?;
+                return Ok(LoopOutcome {
+                    status,
+                    final_summary,
+                    ready_for_merge: false,
+                });
+            }
+
+            let diff_text = match params.worktree_handle {
+                Some(handle) => diff_worktree_branch(
+                    &handle.repo_root,
+                    &handle.base_commit,
+                    &handle.branch_name,
+                    false,
+                )?,
+                None => String::new(),
+            };
+
+            if params.worktree_handle.is_some() && diff_text.trim().is_empty() {
+                (ctx.on_progress)(RunProgress::ReviewOutcome {
+                    approved: true,
+                    feedback: Some("skipped reviewer (no code changes)".to_owned()),
+                });
+            } else {
+                status = ctx.transition(
+                    status,
+                    RunStatus::Reviewing,
+                    attempt,
+                    final_summary.as_deref(),
+                    None,
+                )?;
+
+                let review_prompt = build_review_prompt(
+                    params.raw_task_prompt,
+                    &worker_res.output_text,
+                    &verifications,
+                    &diff_text,
+                );
+                let review_req = AdapterRequest {
+                    prompt: review_prompt,
+                    working_dir: params.exec_dir.to_path_buf(),
+                    role_instructions: params.reviewer_instructions.map(ToOwned::to_owned),
+                };
+
+                let review_res = ctx.run_agent("reviewer", reviewer, &review_req, None, None)?;
+
+                if let Some(err_msg) = review_res.error {
+                    let safe_err = crate::security::format_safe_provider_error(&err_msg);
+                    status = ctx.transition(
+                        status,
+                        RunStatus::Failed,
+                        attempt,
+                        final_summary.as_deref(),
+                        Some(&safe_err),
+                    )?;
+                    return Ok(LoopOutcome {
+                        status,
+                        final_summary,
+                        ready_for_merge: false,
+                    });
+                }
+
+                match parse_review_verdict(&review_res.output_text) {
+                    ReviewVerdict::Approve => {
+                        (ctx.on_progress)(RunProgress::ReviewOutcome {
+                            approved: true,
+                            feedback: None,
+                        });
+                    }
+                    ReviewVerdict::Reject(reason) => {
+                        (ctx.on_progress)(RunProgress::ReviewOutcome {
+                            approved: false,
+                            feedback: Some(reason.clone()),
+                        });
+                        if attempt < ctx.max_attempts {
+                            retry_feedback = Some(format!("Reviewer rejected changes: {reason}"));
+                            continue;
+                        }
+                        let err_msg = format!("review rejected: {reason}");
+                        status = ctx.transition(
+                            status,
+                            RunStatus::Failed,
+                            attempt,
+                            final_summary.as_deref(),
+                            Some(&err_msg),
+                        )?;
+                        return Ok(LoopOutcome {
+                            status,
+                            final_summary,
+                            ready_for_merge: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(before) = params.initial_project_porcelain {
+            if let Some(dirty_summary) = detect_project_root_pollution(ctx.project_root, before) {
+                let err_msg =
+                    format!("worktree-less worker modified project_root directly: {dirty_summary}");
+                status = ctx.transition(
+                    status,
+                    RunStatus::Failed,
+                    attempt,
+                    final_summary.as_deref(),
+                    Some(&err_msg),
+                )?;
+                return Ok(LoopOutcome {
+                    status,
+                    final_summary,
+                    ready_for_merge: false,
+                });
+            }
+        }
+
+        let has_mergeable_diff = if params.owns_worktree {
+            if let Some(handle) = params.worktree_handle {
+                let diff = diff_worktree_branch(
+                    &handle.repo_root,
+                    &handle.base_commit,
+                    &handle.branch_name,
+                    false,
+                )?;
+                !diff.trim().is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if has_mergeable_diff {
+            status = ctx.transition(
+                status,
+                RunStatus::ReadyForMerge,
+                attempt,
+                final_summary.as_deref(),
+                None,
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: true,
+            });
+        }
+
+        status = ctx.transition(
+            status,
+            RunStatus::Completed,
+            attempt,
+            final_summary.as_deref(),
+            None,
+        )?;
+        return Ok(LoopOutcome {
+            status,
+            final_summary,
+            ready_for_merge: false,
+        });
+    }
+
+    Ok(LoopOutcome {
+        status,
+        final_summary,
+        ready_for_merge: false,
+    })
+}
+
+/// Builds the frozen static system prompt for a role/session: built-in role guidance,
+/// static role instructions, project context (`AGENTS.md`, `CLAUDE.md`, `.dingo/CONTEXT.md`),
+/// installed skills catalog, and configured MCP servers.
+///
+/// Volatile per-turn context (memory index, `.remember/now.md`, docs-gate status, dynamic
+/// roles/workflows catalogs) is intentionally excluded so prompt-cache prefixes remain stable
+/// across turns; see [`build_turn_context_preamble`].
+pub fn build_effective_role_instructions(
+    project_root: &Path,
+    role_name: &str,
+    base_instructions: Option<&str>,
+) -> Option<String> {
+    build_effective_role_instructions_with_data_dir(
+        project_root,
+        None,
+        role_name,
+        base_instructions,
+    )
+}
+
+/// Like [`build_effective_role_instructions`], also loading per-project pinned/disabled skills
+/// saved in `data_dir/project-skills.json`.
+pub fn build_effective_role_instructions_with_data_dir(
+    project_root: &Path,
+    data_dir: Option<&Path>,
+    role_name: &str,
+    base_instructions: Option<&str>,
+) -> Option<String> {
+    let mut out = String::new();
+    if role_name == "orchestrator" {
+        out.push_str(
+            "You are Dingo's Main Orchestrator inside this repository.\n\
+             - For questions, architecture discussion, or planning, answer directly in chat.\n\
+             - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `reviewer`).\n\
+             - Use `todo_write` / `todo_read` to track multi-step session checklists (`pending`, `in_progress`, `completed`).\n\
+             - Use `memory_search`, `memory_get`, `memory_save`, and `session_search` to recall past sessions or persist project decisions, gotchas, and cross-session handoffs.\n\
+             - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline (ask or infer whether to save for this `project` or `global` across all projects), and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
+             - When the user asks to implement changes, research code in parallel, or run focused tasks, delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits, set `wait: false` for parallel runs and follow up with `read_subagent` / `wait_subagent`).\n\
+             - Some tools named here (`spawn_subagent`, `list_roles`, `memory_*`, `todo_*`) exist only when Dingo runs the model itself. If your tool list lacks them, you run inside an external CLI: delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH), and use `dingo roles` / `dingo memory` for the rest. Omit `--worker` and `--model` unless the user explicitly requested a different backend or model so Dingo enforces the user's configured role routing.\n\
+             - A request to use a specific model or agent (for example \"ask Opus via Claude for a review\", \"have Gemini check this\") is a delegation: map it to `--worker` (`claude`, `claude-oauth`, `opencode`, `agy`, `codex`, `antigravity`) and `--model` (`claude-opus-5-5`, `gemini-4-neon-high`, ...).\n\
+             - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
+             - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; pass `isolated: true` only for parallel competing experiments.\n\
+             - Always delegate subagents through `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID` (never an internal hidden CLI subagent/task tool) so Dingo tracks them live.\n\
+             - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat, written in the user's language (Turkish when the user writes Turkish).\n\
+             - Keep delegated subagent prompts concrete and verifiable.\n",
+        );
+    } else if role_name == "planner" {
+        out.push_str(
+            "You are Dingo's Read-Only Architect/Planner inside this repository.\n\
+             - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
+             - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n",
+        );
+    }
+
+    if let Some(base) = base_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(base);
+    }
+
+    if let Some(project_ctx) = load_project_context(project_root) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Project instructions:\n");
+        out.push_str(&project_ctx);
+    }
+
+    let skills = discover_skills(project_root);
+    let skill_prefs = load_project_skill_preferences(data_dir, project_root);
+    let skills_block = format_prioritized_skills_prompt(&skills, &skill_prefs, 12);
+    if !skills_block.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&skills_block);
+    }
+
+    let mcp_servers = discover_mcp_servers(project_root);
+    let mcp_catalog = format_mcp_catalog(&mcp_servers);
+    if !mcp_catalog.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Configured MCP servers (use `mcp_list_tools` / `mcp_call_tool`):\n");
+        out.push_str(&mcp_catalog);
+    }
+
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hex fingerprint of a system prompt
+/// for prompt-cache stability assertions across turns and retries.
+pub fn system_prompt_fingerprint(prompt: Option<&str>) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    if let Some(text) = prompt {
+        for byte in text.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// Preserved for API compatibility; delegates to [`build_effective_role_instructions`] without
+/// injecting volatile store data into the frozen system prompt.
+pub fn build_effective_role_instructions_with_store(
+    project_root: &Path,
+    role_name: &str,
+    base_instructions: Option<&str>,
+    _store: Option<&SqliteStore>,
+) -> Option<String> {
+    build_effective_role_instructions(project_root, role_name, base_instructions)
+}
+
+/// Builds the clearly delimited per-turn dynamic context preamble attached to user turns
+/// (current time, dynamic roles/workflows catalogs, persistent memory index + `.remember/now.md`,
+/// and docs-gate reminders) so the static system prompt stays frozen for prompt caching.
+///
+/// Time is read from the thread's injected [`crate::clock::TimeSource`]; the run start is assumed
+/// to be "now" because no run record is available here.
+pub fn build_turn_context_preamble(
+    project_root: &Path,
+    store: Option<&SqliteStore>,
+) -> Option<String> {
+    let cfg = ProjectConfig::load_from_dir(project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let data_dir = crate::config::resolve_data_dir().ok();
+    build_turn_context_preamble_with_config(
+        project_root,
+        store,
+        &cfg,
+        crate::clock::now_ms(),
+        None,
+        data_dir.as_deref(),
+    )
+}
+
+/// Resolves the effective `(backend, optional_model)` for a pack role.
+///
+/// Mirrors the daemon's `resolve_role_backend` precedence: `[roles.<name>]` in `config.toml`,
+/// then the role markdown frontmatter, then `[defaults]`, with live persisted overrides winning.
+/// The daemon's resolver is private to `server`, so engine duplicates that precedence here.
+fn resolve_pack_role_backend(
+    cfg: &ProjectConfig,
+    project_root: &Path,
+    overrides: &HashMap<String, RoleModelConfig>,
+    role_name: &str,
+) -> (CliKind, Option<String>) {
+    let (mut worker, mut model) = cfg.resolve_role_with_file(project_root, role_name);
+    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
+        if let Some(w) = ov.worker {
+            if w != worker && ov.model.is_none() {
+                model = None;
+            }
+            worker = w;
+        }
+        if let Some(raw_model) = ov.model.as_deref() {
+            let trimmed = raw_model.trim();
+            model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+    }
+    (worker, model)
+}
+
+fn build_turn_context_preamble_with_config(
+    project_root: &Path,
+    store: Option<&SqliteStore>,
+    cfg: &ProjectConfig,
+    run_started_ms: i64,
+    exec_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    let mut sections = vec![crate::clock::format_turn_time_context(
+        crate::clock::now_ms(),
+        run_started_ms,
+    )];
+
+    if let Some(dir) = exec_dir {
+        sections.push(format!("Working directory: {}", dir.display()));
+    }
+
+    // Pack routing must be the first delegation guidance the model reads: it pins the user's
+    // configured backend/model for worker / planner / reviewer ahead of any custom role catalog
+    // or skill-suggested model.
+    let overrides = data_dir
+        .map(crate::server::load_persisted_role_overrides)
+        .unwrap_or_default();
+    let mut pack_lines = Vec::with_capacity(3);
+    for (title, role) in [
+        ("Hunter", "worker"),
+        ("Scout", "planner"),
+        ("Watchdog", "reviewer"),
+    ] {
+        let (backend, model) = resolve_pack_role_backend(cfg, project_root, &overrides, role);
+        let line = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => format!("- {title} ({role}): {backend} (model: {model})"),
+            None => format!("- {title} ({role}): {backend}"),
+        };
+        pack_lines.push(line);
+    }
+    sections.push(format!(
+        "Pack routing (default — ALWAYS delegate with --role worker / planner / reviewer and omit --worker/--model unless the user explicitly asks for a different role or model, even if a skill recommends another model):\n{}",
+        pack_lines.join("\n")
+    ));
+
+    let roles = discover_roles(project_root);
+    let roles_catalog = format_roles_catalog(&roles, 30);
+    if !roles_catalog.is_empty() {
+        sections.push(format!(
+            "Custom roles (ONLY use when the user explicitly names one; never substitute these for worker / planner / reviewer):\n{roles_catalog}"
+        ));
+    }
+
+    let workflows = discover_workflows(project_root);
+    let wf_catalog = format_workflows_catalog(&workflows, 20);
+    if !wf_catalog.is_empty() {
+        sections.push(format!(
+            "Available workflows (use `run_workflow` or `create_workflow`):\n{wf_catalog}"
+        ));
+    }
+
+    if let Some(s) = store {
+        if cfg.memory.enabled {
+            if let Some(mem_idx) =
+                crate::memory::format_memory_index(s, project_root, cfg.memory.inject_limit)
+            {
+                sections.push(mem_idx);
+            }
+        }
+    }
+
+    if let Some(docs_gate) = crate::docs::format_docs_gate_prompt(project_root) {
+        sections.push(docs_gate);
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<dingo-turn-context>\n{}\n</dingo-turn-context>",
+            sections.join("\n\n")
+        ))
+    }
+}
+
+/// Prepends an optional dynamic turn-context preamble to a user prompt turn.
+pub fn attach_turn_context_preamble(user_prompt: &str, preamble: Option<&str>) -> String {
+    match preamble.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}\n\n{user_prompt}"),
+        None => user_prompt.to_owned(),
+    }
+}
+
+/// Returns the latest active turn's context footprint (`input + cache_read + cache_write`)
+/// for `role` ONLY, stopping at any compaction/rewind boundary and never falling back to
+/// cumulative run billing totals.
+pub fn latest_role_context_tokens(events: &[StoredEvent], role: &str) -> u64 {
+    for stored in events.iter().rev() {
+        if stored.role == "system" {
+            if let AgentEvent::Completed {
+                summary: Some(summary),
+            } = &stored.event
+            {
+                if summary.contains("[compacted context saved") || summary.contains("[rewound to ")
+                {
+                    return 0;
+                }
+            }
+        }
+        if stored.role != role {
+            continue;
+        }
+        if let AgentEvent::Usage {
+            input_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            ..
+        } = stored.event
+        {
+            return input_tokens
+                .saturating_add(cache_read_tokens)
+                .saturating_add(cache_write_tokens);
+        }
+    }
+    0
+}
+
+/// Returns the latest turn's active context footprint (`input + cache_read + cache_write`)
+/// for `run.role_name` (ignoring reviewer usage and cumulative billing totals).
+pub fn latest_context_tokens(events: &[StoredEvent], run: &RunRecord) -> u64 {
+    // Codex turn.completed sums every model call, not the active context.
+    // Leave automatic compaction to Codex until it reports a per-call footprint.
+    if run.worker == CliKind::Codex {
+        return 0;
+    }
+    latest_role_context_tokens(events, &run.role_name)
+}
+
+fn latest_role_model(events: &[StoredEvent], role: &str) -> Option<String> {
+    for stored in events.iter().rev() {
+        if stored.role != role {
+            continue;
+        }
+        if let AgentEvent::Started {
+            model: Some(model), ..
+        } = &stored.event
+        {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `(used_tokens, effective_context_window, clamped_threshold_pct)` for auto-compact
+/// evaluation using model-aware window sizing, role-scoped usage filtering, and clamped threshold.
+pub fn resolve_auto_compact_params(
+    events: &[StoredEvent],
+    run: &RunRecord,
+    config: &ProjectConfig,
+    fallback_window: u64,
+    requested_threshold_pct: u8,
+) -> (u64, u64, u8) {
+    let used_tokens = latest_context_tokens(events, run);
+    let effective_model =
+        latest_role_model(events, &run.role_name).or_else(|| config.resolve_role(&run.role_name).1);
+    let base_window = if fallback_window > 0 {
+        fallback_window
+    } else {
+        config.defaults.context_window_tokens
+    };
+    let effective_window =
+        context_window_for_model(effective_model.as_deref().unwrap_or(""), base_window);
+    let raw_threshold = if requested_threshold_pct > 0 {
+        requested_threshold_pct
+    } else {
+        config.defaults.auto_compact_threshold_pct
+    };
+    let clamped_threshold = clamp_auto_compact_threshold_pct(raw_threshold);
+    (used_tokens, effective_window, clamped_threshold)
+}
+
+/// Returns `true` when `used_tokens` meets or exceeds `threshold_pct`% of `context_window_tokens`.
+pub fn should_auto_compact(
+    used_tokens: u64,
+    context_window_tokens: u64,
+    threshold_pct: u8,
+) -> bool {
+    if used_tokens == 0 || context_window_tokens == 0 || threshold_pct == 0 {
+        return false;
+    }
+    u128::from(used_tokens).saturating_mul(100)
+        >= u128::from(context_window_tokens).saturating_mul(u128::from(threshold_pct))
+}
+
+/// Compacts a run's conversation and verification history into a concise digest and resets `session_id`.
+pub fn compact_run(store: &SqliteStore, run_id_or_prefix: &str) -> Result<String, EngineError> {
+    compact_run_with_adapter(store, run_id_or_prefix, None)
+}
+
+/// Compacts a run's history, optionally distilling it through a summarizer adapter before persisting.
+pub fn compact_run_with_adapter(
+    store: &SqliteStore,
+    run_id_or_prefix: &str,
+    summarizer: Option<&dyn CliAdapter>,
+) -> Result<String, EngineError> {
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)?
+        .ok_or_else(|| StoreError::RunNotFound(run_id_or_prefix.to_owned()))?;
+    let clipped = build_compaction_digest(store, &run, summarizer)?;
+    store.set_compacted_context(&run.id, &clipped)?;
+    let _ = crate::memory::capture_compaction_memory(store, &run.id, &clipped);
+    let seq = store.next_event_seq(&run.id)?;
+    store.append_event(
+        &run.id,
+        seq,
+        "system",
+        &AgentEvent::Completed {
+            summary: Some("[compacted context saved; next turn starts fresh]".to_owned()),
+        },
+    )?;
+
+    Ok(clipped)
+}
+
+/// Builds the compacted digest for `run` without persisting it.
+///
+/// An existing `compacted_context` is folded into the new digest, so repeated
+/// compactions never drop earlier summaries.
+fn build_compaction_digest(
+    store: &SqliteStore,
+    run: &RunRecord,
+    summarizer: Option<&dyn CliAdapter>,
+) -> Result<String, EngineError> {
+    let events = store.list_events(&run.id)?;
+    let verifications = store.list_verifications(&run.id)?;
+
+    // Absolute timestamps are attached to every digest line so a compacted summary never loses
+    // the time axis (models must not guess dates or relative ages).
+    let started_iso = crate::clock::iso8601_at(run.created_at_ms);
+    let last_event_ms = events.last().map_or(run.updated_at_ms, |e| e.created_at_ms);
+    let last_event_iso = crate::clock::iso8601_at(last_event_ms);
+
+    let mut digest = String::new();
+    let _ = writeln!(digest, "Task: {}", run.prompt);
+    let _ = writeln!(
+        digest,
+        "Role: {} | Status: {}",
+        run.role_name,
+        run.status.as_str()
+    );
+    let _ = writeln!(digest, "Run started at: {started_iso}");
+    let _ = writeln!(digest, "Last recorded event at: {last_event_iso}");
+    if let Some(ref branch) = run.branch_name {
+        let _ = writeln!(digest, "Branch: {branch}");
+    }
+    if let Some(ref prev) = run.compacted_context {
+        let _ = writeln!(digest, "\nPrevious digest:\n{}", prev.trim());
+    }
+    if !verifications.is_empty() {
+        let _ = writeln!(digest, "\nVerifications:");
+        for ver in &verifications {
+            let tag = if ver.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(digest, "- [{tag}] {}", ver.command);
+        }
+    }
+
+    let mut recent_lines = Vec::new();
+    for stored in events.iter().rev().take(24).rev() {
+        let at = crate::clock::iso8601_at(stored.created_at_ms);
+        match &stored.event {
+            AgentEvent::TextDelta { text } => {
+                let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !single.is_empty() {
+                    recent_lines.push(format!("[{at}] [{}] {}", stored.role, single));
+                }
+            }
+            AgentEvent::ToolCall { name, .. } => {
+                recent_lines.push(format!("[{at}] [{}] tool_call: {name}", stored.role));
+            }
+            AgentEvent::Completed {
+                summary: Some(summary),
+            } => {
+                let single = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !single.is_empty() {
+                    recent_lines.push(format!("[{at}] [{}] summary: {single}", stored.role));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !recent_lines.is_empty() {
+        let _ = writeln!(digest, "\nRecent turns:\n{}", recent_lines.join("\n"));
+    }
+
+    let todos = store.get_todos(&run.id).unwrap_or_default();
+    let guardian_snapshot = crate::context_guardian::capture_pre_compaction(&todos, &recent_lines);
+
+    let timeline =
+        format!("Run started at: {started_iso} | last recorded event at: {last_event_iso}");
+    let final_digest = if let Some(adapter) = summarizer {
+        let summarized = summarize_with_adapter(adapter, &run.project_root, digest.trim())
+            .unwrap_or_else(|| digest.trim().to_owned());
+        // Re-attach the timeline header after summarization: some summarizers drop it.
+        if summarized.contains(&started_iso) {
+            summarized
+        } else {
+            format!("{timeline}\n{summarized}")
+        }
+    } else {
+        digest.trim().to_owned()
+    };
+
+    let audit = crate::context_guardian::audit_compaction(&guardian_snapshot, &final_digest);
+    let guarded = crate::context_guardian::append_missing_items(&final_digest, &audit);
+
+    let clipped = truncate_utf8_bytes(&guarded, MAX_COMPACT_BYTES).to_owned();
+    Ok(clipped)
+}
+
+/// Switches a run to a different worker backend mid-conversation.
+///
+/// A provider `session_id` is only meaningful to the CLI that issued it, so the old one is
+/// never reused across backends. The conversation is compacted into `compacted_context`
+/// (an existing digest is folded in, never replaced by an empty one) and the digest, the new
+/// `worker` and the cleared `session_id` are written in a single atomic update.
+///
+/// Returns `true` when the backend actually changed; calling it with the run's current
+/// backend is a no-op that keeps the live `session_id`, so normal session continuation is
+/// unaffected.
+pub fn switch_run_backend(
+    store: &SqliteStore,
+    run_id: &str,
+    new_worker: CliKind,
+    summarizer: Option<&dyn CliAdapter>,
+) -> Result<bool, EngineError> {
+    let run = store
+        .get_run(run_id)?
+        .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
+    if run.worker == new_worker {
+        return Ok(false);
+    }
+
+    let clipped = build_compaction_digest(store, &run, summarizer)?;
+    store.switch_run_backend(&run.id, new_worker, &clipped)?;
+    let _ = crate::memory::capture_compaction_memory(store, &run.id, &clipped);
+    let seq = store.next_event_seq(&run.id)?;
+    store.append_event(
+        &run.id,
+        seq,
+        "system",
+        &AgentEvent::Completed {
+            summary: Some(format!(
+                "[backend switched: {} -> {}; earlier turns compacted]",
+                run.worker, new_worker
+            )),
+        },
+    )?;
+
+    Ok(true)
+}
+
+fn summarize_with_adapter(
+    adapter: &dyn CliAdapter,
+    project_root: &Path,
+    base_digest: &str,
+) -> Option<String> {
+    let prompt = format!(
+        "Summarize this coding session concisely in <= 25 lines. Preserve key architectural decisions, \
+         edited files, verification outcomes, and remaining steps. Keep every absolute timestamp \
+         (ISO 8601 with UTC offset) exactly as written; do not convert them to relative ages:\n\n{base_digest}"
+    );
+    let req = AdapterRequest {
+        prompt,
+        working_dir: project_root.to_path_buf(),
+        role_instructions: Some(
+            "You summarize coding sessions accurately in plain text without invoking tools."
+                .to_owned(),
+        ),
+    };
+
+    let mut text_buf = String::new();
+    let mut completed_summary: Option<String> = None;
+    let mut failed = false;
+
+    let res = adapter.run(&req, &mut |event| match event {
+        AgentEvent::TextDelta { text } => text_buf.push_str(&text),
+        AgentEvent::Completed { summary } => {
+            if summary.is_some() {
+                completed_summary = summary;
+            }
+        }
+        AgentEvent::Failed { .. } => failed = true,
+        _ => {}
+    });
+
+    if res.is_err() || failed {
+        return None;
+    }
+
+    let trimmed = text_buf.trim();
+    if !trimmed.is_empty() {
+        Some(trimmed.to_owned())
+    } else {
+        completed_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+}
+
+/// Restores a run's working directory to a recorded pre-turn checkpoint (`steps = 1` = latest checkpoint).
+pub fn rewind_run(
+    store: &SqliteStore,
+    run_id_or_prefix: &str,
+    steps: usize,
+) -> Result<CheckpointRecord, EngineError> {
+    let run = store
+        .find_run_by_prefix(run_id_or_prefix)?
+        .ok_or_else(|| StoreError::RunNotFound(run_id_or_prefix.to_owned()))?;
+    let checkpoints = store.list_checkpoints(&run.id)?;
+    if checkpoints.is_empty() {
+        return Err(WorkspaceError::GitFailed {
+            action: "rewind".to_owned(),
+            stderr: format!("no checkpoints recorded for run '{}'", run.id),
+        }
+        .into());
+    }
+
+    let idx = steps.saturating_sub(1).min(checkpoints.len() - 1);
+    let cp = checkpoints[idx].clone();
+    let target_dir = run
+        .worktree_path
+        .as_deref()
+        .filter(|p| p.exists())
+        .unwrap_or(&run.project_root);
+    rewind_to_checkpoint(target_dir, &cp.commit_sha)?;
+    store.delete_checkpoints_since(&run.id, cp.id)?;
+    store.clear_run_session_id(&run.id)?;
+    store.clear_conversation_history(&run.id)?;
+
+    let seq = store.next_event_seq(&run.id)?;
+    let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
+    store.append_event(
+        &run.id,
+        seq,
+        "system",
+        &AgentEvent::Completed {
+            summary: Some(format!(
+                "[rewound to {} ({short_sha}); session reset so next turn starts fresh]",
+                cp.label
+            )),
+        },
+    )?;
+
+    Ok(cp)
+}
+
+fn record_pre_turn_checkpoint(
+    store: &SqliteStore,
+    exec_dir: &Path,
+    run_id: &str,
+    turn_seq: u32,
+    label: &str,
+) {
+    if let Ok(info) = create_checkpoint(exec_dir, run_id, turn_seq) {
+        let _ = store.record_checkpoint(run_id, turn_seq, &info.ref_name, &info.commit_sha, label);
+    }
+}
+
+fn resolve_root_session(
+    store: &SqliteStore,
+    start_run_id: &str,
+) -> Result<Option<RunRecord>, StoreError> {
+    let mut visited = HashSet::new();
+    let mut current_id = start_run_id.to_owned();
+    loop {
+        if !visited.insert(current_id.clone()) {
+            return Ok(None);
+        }
+        let Some(run) = store.find_run_by_prefix(&current_id)? else {
+            return Ok(None);
+        };
+        match run.parent_run_id {
+            Some(ref pid) if !pid.trim().is_empty() && pid != &run.id => {
+                current_id = pid.clone();
+            }
+            _ => return Ok(Some(run)),
+        }
+    }
+}
+
+fn create_and_record_worktree(
+    store: &SqliteStore,
+    repo: &GitRepoInfo,
+    data_dir: &Path,
+    owner_run_id: &str,
+) -> Result<WorktreeHandle, EngineError> {
+    let handle = create_worktree(repo, data_dir, owner_run_id)?;
+    store.set_worktree(
+        owner_run_id,
+        &handle.worktree_path,
+        &handle.branch_name,
+        &handle.base_branch,
+    )?;
+    Ok(handle)
+}
+
+/// Session worktree resolved for a run: the handle (if any), whether this run owns the
+/// worktree, and the `(path, branch)` of a worktree created during resolution.
+type ResolvedSessionWorktree = (Option<WorktreeHandle>, bool, Option<(PathBuf, String)>);
+
+fn resolve_session_worktree(
+    store: &SqliteStore,
+    options: &RunOptions,
+    run_id: &str,
+    is_direct_mode: bool,
+) -> Result<ResolvedSessionWorktree, EngineError> {
+    if is_direct_mode {
+        return Ok((None, false, None));
+    }
+
+    if let Some(pid) = options
+        .parent_run_id
+        .as_deref()
+        .filter(|_| !options.isolated_worktree)
+    {
+        if let Some(root_run) = resolve_root_session(store, pid)? {
+            if let (Some(wt), Some(branch), Some(base)) = (
+                root_run.worktree_path.as_deref(),
+                root_run.branch_name.as_deref(),
+                root_run.base_branch.as_deref(),
+            ) {
+                if let Some(handle) =
+                    reconstruct_worktree_handle(&options.project_root, wt, branch, base)
+                {
+                    return Ok((Some(handle), false, None));
+                }
+            }
+            if let Some(repo) = detect_git_repo(&options.project_root) {
+                match create_and_record_worktree(store, &repo, &options.data_dir, &root_run.id) {
+                    Ok(handle) => {
+                        let created = (handle.worktree_path.clone(), handle.branch_name.clone());
+                        return Ok((Some(handle), false, Some(created)));
+                    }
+                    Err(err) => {
+                        if let Some(reloaded) = store.get_run(&root_run.id)? {
+                            if let (Some(wt), Some(branch), Some(base)) = (
+                                reloaded.worktree_path.as_deref(),
+                                reloaded.branch_name.as_deref(),
+                                reloaded.base_branch.as_deref(),
+                            ) {
+                                if let Some(handle) = reconstruct_worktree_handle(
+                                    &options.project_root,
+                                    wt,
+                                    branch,
+                                    base,
+                                ) {
+                                    return Ok((Some(handle), false, None));
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            return Ok((None, false, None));
+        }
+    }
+
+    if let Some(repo) = detect_git_repo(&options.project_root) {
+        let handle = create_and_record_worktree(store, &repo, &options.data_dir, run_id)?;
+        let created = (handle.worktree_path.clone(), handle.branch_name.clone());
+        return Ok((Some(handle), true, Some(created)));
+    }
+    Ok((None, false, None))
+}
+
+/// Returns `git status --porcelain` output for `dir`, or `None` if `dir` is not a git repo.
+fn git_status_porcelain(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Checks whether a worktree-less non-direct worker introduced new or modified entries in
+/// `project_root` compared to `before` (`git status --porcelain`).
+fn detect_project_root_pollution(project_root: &Path, before: &str) -> Option<String> {
+    let after = git_status_porcelain(project_root)?;
+    if after == before {
+        return None;
+    }
+    let before_lines: std::collections::HashSet<&str> = before.lines().collect();
+    let added: Vec<&str> = after
+        .lines()
+        .filter(|line| !before_lines.contains(line))
+        .collect();
+    if added.is_empty() {
+        return None;
+    }
+    let preview: Vec<&str> = added.iter().take(5).copied().collect();
+    if added.len() > 5 {
+        Some(format!(
+            "{} (+{} more)",
+            preview.join(", "),
+            added.len() - 5
+        ))
+    } else {
+        Some(preview.join(", "))
+    }
+}
+
+/// Rejects a run whose execution directory fell back to the project checkout while the session
+/// root still owns a worktree.
+///
+/// Without this guard a worker silently edits `main` instead of its `dingo/<id>` branch: tool
+/// path checks only reject writes that escape `exec_dir`, so they cannot notice that `exec_dir`
+/// itself is the wrong tree.
+fn ensure_exec_dir_matches_session_worktree(
+    store: &SqliteStore,
+    run_id: &str,
+    project_root: &Path,
+    exec_dir: &Path,
+    worktree: Option<&WorktreeHandle>,
+    is_direct_mode: bool,
+) -> Result<(), EngineError> {
+    if is_direct_mode || worktree.is_some() {
+        return Ok(());
+    }
+    let Some(root) = resolve_root_session(store, run_id)? else {
+        return Ok(());
+    };
+    let Some(worktree) = root.worktree_path.as_deref().map(Path::new) else {
+        return Ok(());
+    };
+    // A deleted worktree legitimately falls back to the project root; keep that behavior.
+    if !worktree.exists() || same_exec_dir(exec_dir, worktree) {
+        return Ok(());
+    }
+    Err(EngineError::WorktreeExecDirMismatch {
+        project_root: project_root.to_path_buf(),
+        expected: worktree.to_path_buf(),
+        actual: exec_dir.to_path_buf(),
+    })
+}
+
+/// Compares two paths after canonicalization so symlinked temp dirs still match.
+fn same_exec_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Executes a full orchestration run: session worktree resolution, worker, verification, review/retries, and optional auto-merge.
+pub fn execute_run(
+    store: &SqliteStore,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    options: &RunOptions,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
+    execute_run_with_routing(
+        store,
+        worker_adapter,
+        reviewer_adapter,
+        options,
+        None,
+        on_progress,
+    )
+}
+
+pub fn execute_run_with_routing(
+    store: &SqliteStore,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    options: &RunOptions,
+    routing: Option<crate::config::RoleModelConfig>,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
+    let run_id = Uuid::new_v4().to_string();
+    let read_only = is_read_only_role(&options.role_name)
+        || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
+    let is_direct_mode = read_only || is_direct_role(&options.role_name);
+    let max_attempts = if is_direct_mode {
+        1
+    } else {
+        options.max_retries.saturating_add(1)
+    };
+    let created_at_ms = now_ms();
+    let run_name = store.next_callsign(&run_id)?;
+
+    let initial = RunRecord {
+        routing,
+        id: run_id.clone(),
+        parent_run_id: options.parent_run_id.clone(),
+        role_name: options.role_name.clone(),
+        project_root: options.project_root.clone(),
+        prompt: options.prompt.clone(),
+        worker: options.worker,
+        reviewer: if is_direct_mode {
+            None
+        } else {
+            options.reviewer
+        },
+        status: RunStatus::Queued,
+        merge_policy: options.merge_policy,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        session_id: None,
+        compacted_context: None,
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        summary: None,
+        error: None,
+        worktree_path: None,
+        branch_name: None,
+        base_branch: None,
+        name: Some(run_name.clone()),
+    };
+    store.insert_run(&initial)?;
+    let _heartbeat_guard =
+        RunHeartbeatGuard::start(store.clone(), run_id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
+
+    let config = ProjectConfig::load_from_dir(&options.project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let home = crate::config::user_home_dir().unwrap_or_default();
+    let extra_writable = crate::sandbox::extra_writable_paths(
+        &home,
+        &config.defaults.sandbox_extra_writable,
+        config.defaults.sandbox,
+    );
+    crate::sandbox::set_global_sandbox(
+        config.defaults.sandbox,
+        extra_writable,
+        config.defaults.sandbox_network,
+    );
+
+    let (worktree_handle, owns_worktree, created_worktree) =
+        resolve_session_worktree(store, options, &run_id, is_direct_mode)?;
+
+    let exec_dir = worktree_handle
+        .as_ref()
+        .map(|h| h.worktree_path.clone())
+        .unwrap_or_else(|| options.project_root.clone());
+    ensure_exec_dir_matches_session_worktree(
+        store,
+        &run_id,
+        &options.project_root,
+        &exec_dir,
+        worktree_handle.as_ref(),
+        is_direct_mode,
+    )?;
+    if let Err(err) = store.set_last_exec_dir(&run_id, &exec_dir) {
+        eprintln!("dingo: failed to record exec dir for {run_id}: {err}");
+    }
+
+    let _lifecycle_guard =
+        RunLifecycleGuard::start(&run_id, Some(&run_name), &options.project_root, &exec_dir);
+
+    on_progress(RunProgress::RunStarted {
+        run_id: run_id.clone(),
+        parent_run_id: options.parent_run_id.clone(),
+        role_name: options.role_name.clone(),
+        worker: options.worker,
+        reviewer: if is_direct_mode {
+            None
+        } else {
+            options.reviewer
+        },
+        prompt: options.prompt.clone(),
+        name: Some(run_name),
+        exec_dir: Some(exec_dir.clone()),
+        worktree_path: worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
+    });
+    if let Some((path, branch)) = created_worktree {
+        on_progress(RunProgress::WorktreeCreated { path, branch });
+    }
+
+    let initial_project_porcelain = if !is_direct_mode && worktree_handle.is_none() {
+        git_status_porcelain(&options.project_root)
+    } else {
+        None
+    };
+
+    if !read_only {
+        record_pre_turn_checkpoint(store, &exec_dir, &run_id, 1, "turn 1");
+    }
+
+    let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
+        &options.project_root,
+        Some(&options.data_dir),
+        &options.role_name,
+        options.role_instructions.as_deref(),
+    );
+
+    let mut ctx = RunContext {
+        store,
+        config: &config,
+        run_id: &run_id,
+        data_dir: &options.data_dir,
+        project_root: &options.project_root,
+        seq: 0,
+        max_attempts,
+        max_tool_calls: options.max_tool_calls,
+        cancel_flag: options.cancel_flag.clone(),
+        permission_policy: &options.permission_policy,
+        approval_handler: options.approval_handler.clone(),
+        session_id: None,
+        cached_quota_snapshot: None,
+        fetch_live_quota_for_fallback: true,
+        adapter_retry_max: DEFAULT_ADAPTER_MAX_RETRIES,
+        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
+        fallback_adapter_factory: None,
+        on_progress,
+    };
+
+    let empty_verify: Vec<String> = Vec::new();
+    let outcome = run_execution_loop(
+        &mut ctx,
+        worker_adapter,
+        if is_direct_mode {
+            None
+        } else {
+            reviewer_adapter
+        },
+        &LoopParams {
+            initial_status: RunStatus::Queued,
+            primary_role: &options.role_name,
+            raw_task_prompt: &options.prompt,
+            turn_body: &options.prompt,
+            run_started_ms: created_at_ms,
+            exec_dir: &exec_dir,
+            worktree_handle: worktree_handle.as_ref(),
+            owns_worktree,
+            initial_project_porcelain: initial_project_porcelain.as_deref(),
+            verify_commands: if is_direct_mode {
+                &empty_verify
+            } else {
+                &options.verify_commands
+            },
+            role_instructions: frozen_system_instructions.as_deref(),
+            reviewer_instructions: options.reviewer_instructions.as_deref(),
+        },
+    )?;
+
+    finalize_run(
+        &mut ctx,
+        &config,
+        &outcome,
+        is_direct_mode,
+        options.merge_policy,
+        worktree_handle.as_ref(),
+        &exec_dir,
+        &options.role_name,
+        max_attempts,
+    )?;
+
+    store
+        .get_run(&run_id)?
+        .ok_or_else(|| StoreError::RunNotFound(run_id).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_run(
+    ctx: &mut RunContext<'_>,
+    config: &ProjectConfig,
+    outcome: &LoopOutcome,
+    is_direct_mode: bool,
+    merge_policy: MergePolicy,
+    worktree_handle: Option<&WorktreeHandle>,
+    exec_dir: &Path,
+    role_name: &str,
+    max_attempts: u32,
+) -> Result<(), EngineError> {
+    let mut worktree_removed = false;
+    if outcome.ready_for_merge && !is_direct_mode && merge_policy == MergePolicy::AutoMerge {
+        let merge_result = match worktree_handle {
+            Some(handle) => merge_worktree_branch(
+                &handle.repo_root,
+                Some(&handle.worktree_path),
+                &handle.branch_name,
+                &handle.base_branch,
+            ),
+            None => Ok(()),
+        };
+
+        match merge_result {
+            Ok(()) => {
+                let _ = ctx.store.clear_worktree(ctx.run_id);
+                worktree_removed = worktree_handle.is_some();
+                ctx.transition(
+                    outcome.status,
+                    RunStatus::Completed,
+                    max_attempts,
+                    outcome.final_summary.as_deref(),
+                    None,
+                )?;
+            }
+            Err(err) => {
+                let err_msg = format!("auto-merge failed: {err}");
+                ctx.transition(
+                    outcome.status,
+                    RunStatus::Failed,
+                    max_attempts,
+                    outcome.final_summary.as_deref(),
+                    Some(&err_msg),
+                )?;
+            }
+        }
+    }
+
+    let hook_dir = if worktree_removed || !exec_dir.exists() {
+        ctx.project_root
+    } else {
+        exec_dir
+    };
+
+    if !is_read_only_role(role_name)
+        && ctx.permission_policy.mode != crate::permissions::PermissionMode::ReadOnly
+    {
+        run_on_finish_hooks(ctx, config, hook_dir, role_name);
+        evaluate_run_docs_gate(ctx, config, role_name);
+    }
+    let _ = crate::memory::capture_run_handoff(ctx.store, ctx.run_id, "run_finished");
+    Ok(())
+}
+
+fn run_on_finish_hooks(
+    ctx: &mut RunContext<'_>,
+    cfg: &ProjectConfig,
+    work_dir: &Path,
+    role_name: &str,
+) {
+    if cfg.hooks.on_finish.is_empty() {
+        return;
+    }
+
+    let hook_timeout = Duration::from_secs(cfg.timeouts.hook_secs);
+    let opts = RunCommandOptions {
+        wall_timeout: Some(hook_timeout),
+        idle_timeout: None,
+        ..RunCommandOptions::default()
+    };
+
+    for raw_cmd in &cfg.hooks.on_finish {
+        let trimmed = raw_cmd.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(trimmed)
+            .current_dir(work_dir)
+            .env("DINGO_RUN_ID", ctx.run_id)
+            .env("DINGO_ROLE", role_name)
+            .env("DINGO_PROJECT_ROOT", ctx.project_root);
+
+        let notice = match run_command_capture(cmd, &opts, ctx.cancel_flag.as_ref()) {
+            Ok(out) if out.success() => None,
+            Ok(out) if out.timed_out => Some(format!(
+                "[on_finish hook `{trimmed}` timed out after {}s]\n{}",
+                cfg.timeouts.hook_secs,
+                out.stderr.trim()
+            )),
+            Ok(out) if out.cancelled => Some(format!("[on_finish hook `{trimmed}` cancelled]")),
+            Ok(out) => {
+                let code = out.exit_code.unwrap_or(-1);
+                Some(format!(
+                    "[on_finish hook `{trimmed}` exited with {code}]\n{}",
+                    out.stderr
+                ))
+            }
+            Err(err) => Some(format!(
+                "[on_finish hook `{trimmed}` failed to spawn: {err}]"
+            )),
+        };
+
+        if let Some(text) = notice {
+            let event = AgentEvent::TextDelta { text };
+            if ctx
+                .store
+                .append_event(ctx.run_id, ctx.seq, role_name, &event)
+                .is_ok()
+            {
+                ctx.seq += 1;
+                (ctx.on_progress)(RunProgress::Agent {
+                    role: role_name.to_owned(),
+                    event,
+                });
+            }
+        }
+    }
+}
+
+fn evaluate_run_docs_gate(ctx: &mut RunContext<'_>, cfg: &ProjectConfig, role_name: &str) {
+    if is_read_only_role(role_name) || !cfg.docs.enabled {
+        return;
+    }
+
+    let events = ctx.store.list_events(ctx.run_id).unwrap_or_default();
+    let mut touched = Vec::new();
+    for ev in events {
+        if let AgentEvent::ToolCall { name, input } = ev.event {
+            if matches!(name.as_str(), "write" | "edit") {
+                if let Some(p) = input
+                    .get("file_path")
+                    .or_else(|| input.get("path"))
+                    .and_then(|v| v.as_str())
+                {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        touched.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(Some(gate)) =
+        crate::docs::evaluate_and_record_docs_gate(ctx.project_root, "run_finished", Some(&touched))
+    {
+        let mut summary_parts = Vec::new();
+        if !gate.changed_code_files.is_empty() {
+            summary_parts.push(format!(
+                "{} code file(s) changed without wiki update",
+                gate.changed_code_files.len()
+            ));
+        }
+        if !gate.broken_links.is_empty() {
+            summary_parts.push(format!("{} broken link(s)", gate.broken_links.len()));
+        }
+        if !gate.orphan_pages.is_empty() {
+            summary_parts.push(format!("{} orphan page(s)", gate.orphan_pages.len()));
+        }
+        if !gate.taxonomy_warnings.is_empty() {
+            summary_parts.push(format!(
+                "{} taxonomy warning(s)",
+                gate.taxonomy_warnings.len()
+            ));
+        }
+        let text = format!(
+            "[docs-gate] {} (run `dingo docs check` or `/docs check`)",
+            summary_parts.join(", ")
+        );
+        ctx.emit_system_notice(text);
+    }
+}
+
+/// Drops a provider `session_id` that was issued in a different working directory.
+///
+/// A CLI session remembers the directory and permission profile it started with. After a
+/// merge or worktree cleanup that directory is gone, so resuming the old thread makes the
+/// CLI write into a deleted path (or refuse the main checkout). The conversation is folded
+/// into `compacted_context` first, so the next turn keeps its context.
+fn reset_session_when_exec_dir_changes(
+    store: &SqliteStore,
+    run: &mut RunRecord,
+    previous: Option<&Path>,
+    exec_dir: &Path,
+) -> Result<bool, EngineError> {
+    if run.session_id.is_none() {
+        return Ok(false);
+    }
+    let Some(previous) = previous else {
+        return Ok(false);
+    };
+    if same_exec_dir(previous, exec_dir) {
+        return Ok(false);
+    }
+
+    let digest = build_compaction_digest(store, run, None)?;
+    if digest.trim().is_empty() {
+        store.clear_run_session_id(&run.id)?;
+    } else {
+        store.set_compacted_context(&run.id, &digest)?;
+        run.compacted_context = Some(digest);
+    }
+    run.session_id = None;
+
+    let seq = store.next_event_seq(&run.id)?;
+    store.append_event(
+        &run.id,
+        seq,
+        "system",
+        &AgentEvent::Completed {
+            summary: Some(format!(
+                "[workdir changed: {} -> {}; earlier turns compacted, fresh session]",
+                previous.display(),
+                exec_dir.display()
+            )),
+        },
+    )?;
+    Ok(true)
+}
+
+/// Continues an existing run with a follow-up prompt, reusing its worktree and provider session ID.
+pub fn continue_run(
+    store: &SqliteStore,
+    run_id: &str,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    options: &ContinueOptions,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
+    let mut run = store
+        .get_run(run_id)?
+        .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
+
+    run.status
+        .transition_to(RunStatus::Running)
+        .map_err(|e| EngineError::InvalidTransition {
+            from: e.from,
+            to: e.to,
+        })?;
+
+    let _heartbeat_guard =
+        RunHeartbeatGuard::start(store.clone(), run.id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
+
+    let config = ProjectConfig::load_from_dir(&run.project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let home = crate::config::user_home_dir().unwrap_or_default();
+    let extra_writable = crate::sandbox::extra_writable_paths(
+        &home,
+        &config.defaults.sandbox_extra_writable,
+        config.defaults.sandbox,
+    );
+    crate::sandbox::set_global_sandbox(
+        config.defaults.sandbox,
+        extra_writable,
+        config.defaults.sandbox_network,
+    );
+
+    let read_only = is_read_only_role(&run.role_name)
+        || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
+    let is_direct_mode = read_only || is_direct_role(&run.role_name);
+    let worktree_handle = if is_direct_mode {
+        None
+    } else {
+        match (
+            run.worktree_path.as_deref(),
+            run.branch_name.as_deref(),
+            run.base_branch.as_deref(),
+        ) {
+            (Some(wt), Some(branch), Some(base)) => {
+                reconstruct_worktree_handle(&run.project_root, wt, branch, base)
+            }
+            _ => None,
+        }
+    };
+
+    let exec_dir = worktree_handle
+        .as_ref()
+        .map(|h| h.worktree_path.clone())
+        .or_else(|| run.worktree_path.clone().filter(|p| p.exists()))
+        .unwrap_or_else(|| run.project_root.clone());
+    ensure_exec_dir_matches_session_worktree(
+        store,
+        &run.id,
+        &run.project_root,
+        &exec_dir,
+        worktree_handle.as_ref(),
+        is_direct_mode,
+    )?;
+    let previous_exec_dir = store.last_exec_dir(&run.id)?;
+    reset_session_when_exec_dir_changes(store, &mut run, previous_exec_dir.as_deref(), &exec_dir)?;
+    if let Err(err) = store.set_last_exec_dir(&run.id, &exec_dir) {
+        eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
+    }
+    let owns_worktree = !is_direct_mode && worktree_handle.is_some();
+    let _lifecycle_guard =
+        RunLifecycleGuard::start(&run.id, run.name.as_deref(), &run.project_root, &exec_dir);
+
+    if !read_only {
+        let next_cp = u32::try_from(store.list_checkpoints(&run.id)?.len())
+            .unwrap_or(0)
+            .saturating_add(1);
+        record_pre_turn_checkpoint(
+            store,
+            &exec_dir,
+            &run.id,
+            next_cp,
+            &format!("turn {next_cp}"),
+        );
+    }
+
+    let existing_events = store.list_events(&run.id)?;
+    let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
+        &existing_events,
+        &run,
+        &config,
+        options.context_window_tokens,
+        options.auto_compact_threshold_pct,
+    );
+    if should_auto_compact(used_tokens, effective_window, effective_threshold) {
+        let mut compact_seq = store.next_event_seq(&run.id)?;
+        let compact_start = AgentEvent::Completed {
+            summary: Some(format!(
+                "[compacting context at {used_tokens}/{effective_window} tokens]"
+            )),
+        };
+        let _ = store.append_event(&run.id, compact_seq, "system", &compact_start);
+        compact_seq += 1;
+        on_progress(RunProgress::Agent {
+            role: "system".to_owned(),
+            event: compact_start,
+        });
+        if compact_run_with_adapter(store, &run.id, Some(worker_adapter)).is_ok() {
+            if let Some(updated) = store.get_run(&run.id)? {
+                run = updated;
+            }
+            let compact_done = AgentEvent::Completed {
+                summary: Some(format!(
+                    "[auto-compacted context at {used_tokens}/{effective_window} tokens]"
+                )),
+            };
+            let _ = store.append_event(&run.id, compact_seq, "system", &compact_done);
+            on_progress(RunProgress::Agent {
+                role: "system".to_owned(),
+                event: compact_done,
+            });
+        }
+    }
+
+    let max_attempts = if is_direct_mode {
+        1
+    } else {
+        options.max_retries.saturating_add(1)
+    };
+    let mut seq = store.next_event_seq(run_id)?;
+    if !options.follow_up_prompt.trim().is_empty() {
+        let user_event = AgentEvent::TextDelta {
+            text: options.follow_up_prompt.clone(),
+        };
+        store.append_event(&run.id, seq, "user", &user_event)?;
+        seq += 1;
+    }
+
+    let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
+        (true, Some(digest)) if !digest.trim().is_empty() => format!(
+            "Compacted context from earlier turns:\n{}\n\nUser follow-up (at {}):\n{}",
+            digest.trim(),
+            crate::clock::iso8601_at(crate::clock::now_ms()),
+            options.follow_up_prompt
+        ),
+        _ => format!(
+            "User follow-up (at {}):\n{}",
+            crate::clock::iso8601_at(crate::clock::now_ms()),
+            options.follow_up_prompt
+        ),
+    };
+
+    let initial_project_porcelain = if !is_direct_mode && worktree_handle.is_none() {
+        git_status_porcelain(&run.project_root)
+    } else {
+        None
+    };
+
+    on_progress(RunProgress::RunStarted {
+        run_id: run.id.clone(),
+        parent_run_id: run.parent_run_id.clone(),
+        role_name: run.role_name.clone(),
+        worker: run.worker,
+        reviewer: if is_direct_mode {
+            None
+        } else {
+            options.reviewer
+        },
+        prompt: options.follow_up_prompt.clone(),
+        name: run.name.clone(),
+        exec_dir: Some(exec_dir.clone()),
+        worktree_path: worktree_handle
+            .as_ref()
+            .map(|h| h.worktree_path.clone())
+            .or_else(|| run.worktree_path.clone().filter(|p| p.exists())),
+    });
+
+    let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
+        &run.project_root,
+        Some(&options.data_dir),
+        &run.role_name,
+        options.role_instructions.as_deref(),
+    );
+
+    let mut ctx = RunContext {
+        store,
+        config: &config,
+        run_id: &run.id,
+        data_dir: &options.data_dir,
+        project_root: &run.project_root,
+        seq,
+        max_attempts,
+        max_tool_calls: options.max_tool_calls,
+        cancel_flag: options.cancel_flag.clone(),
+        permission_policy: &options.permission_policy,
+        approval_handler: options.approval_handler.clone(),
+        session_id: run.session_id.clone(),
+        cached_quota_snapshot: None,
+        fetch_live_quota_for_fallback: true,
+        adapter_retry_max: DEFAULT_ADAPTER_MAX_RETRIES,
+        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
+        backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
+        fallback_adapter_factory: None,
+        on_progress,
+    };
+
+    let empty_verify: Vec<String> = Vec::new();
+    let outcome = run_execution_loop(
+        &mut ctx,
+        worker_adapter,
+        if is_direct_mode {
+            None
+        } else {
+            reviewer_adapter
+        },
+        &LoopParams {
+            initial_status: run.status,
+            primary_role: &run.role_name,
+            raw_task_prompt: &effective_prompt,
+            turn_body: &effective_prompt,
+            run_started_ms: run.created_at_ms,
+            exec_dir: &exec_dir,
+            worktree_handle: worktree_handle.as_ref(),
+            owns_worktree,
+            initial_project_porcelain: initial_project_porcelain.as_deref(),
+            verify_commands: if is_direct_mode {
+                &empty_verify
+            } else {
+                &options.verify_commands
+            },
+            role_instructions: frozen_system_instructions.as_deref(),
+            reviewer_instructions: options.reviewer_instructions.as_deref(),
+        },
+    )?;
+
+    finalize_run(
+        &mut ctx,
+        &config,
+        &outcome,
+        is_direct_mode,
+        run.merge_policy,
+        worktree_handle.as_ref(),
+        &exec_dir,
+        &run.role_name,
+        max_attempts,
+    )?;
+
+    store
+        .get_run(&run.id)?
+        .ok_or_else(|| StoreError::RunNotFound(run.id).into())
+}
+
+fn build_review_prompt(
+    task_prompt: &str,
+    worker_output: &str,
+    verifications: &[VerificationResult],
+    diff_text: &str,
+) -> String {
+    let mut prompt = String::new();
+    let _ = writeln!(prompt, "Review the completed task changes.");
+    let _ = writeln!(prompt, "\nOriginal task:\n{task_prompt}");
+
+    if worker_output.trim().is_empty() {
+        let _ = writeln!(prompt, "\nWorker output:\n(no worker text output)");
+    } else {
+        let clipped_output = clip_with_marker(
+            worker_output.trim(),
+            MAX_REVIEW_WORKER_OUTPUT_BYTES,
+            "output",
+        );
+        let _ = writeln!(prompt, "\nWorker output:\n{clipped_output}");
+    }
+
+    if !verifications.is_empty() {
+        let _ = writeln!(prompt, "\nVerification results:");
+        for res in verifications {
+            let status = if res.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(prompt, "- [{status}] `{}`", res.command);
+        }
+    }
+
+    if diff_text.trim().is_empty() {
+        let _ = writeln!(
+            prompt,
+            "\nGit diff:\n(no file changes committed on worktree branch)"
+        );
+    } else {
+        let clipped = clip_with_marker(diff_text, MAX_REVIEW_DIFF_BYTES, "diff");
+        let _ = writeln!(prompt, "\nGit diff:\n```diff\n{clipped}\n```");
+    }
+
+    let _ = write!(
+        prompt,
+        "\nInspect the changes above for correctness and regressions. End your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`."
+    );
+    prompt
+}
+
+/// Deterministically clips `input` to at most `max_bytes` (plus a fixed marker line).
+///
+/// The cut lands on a UTF-8 boundary; for multi-line text it is pulled back to the last full
+/// line so hunks are never split mid-line. The marker states the kept and total byte counts, so
+/// the reviewer knows the input is partial and identical inputs always yield identical prompts.
+fn clip_with_marker(input: &str, max_bytes: usize, what: &str) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut kept = truncate_utf8_bytes(input, max_bytes);
+    if let Some(idx) = kept.rfind('\n') {
+        kept = &kept[..idx];
+    }
+    format!(
+        "{kept}\n[{what} truncated: showing {} of {} bytes]",
+        kept.len(),
+        input.len()
+    )
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::env;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    struct ScriptedAdapter {
+        kind: CliKind,
+        responses: RefCell<Vec<Vec<AgentEvent>>>,
+        write_file_on_call: Option<(&'static str, &'static str)>,
+    }
+
+    impl ScriptedAdapter {
+        fn new(kind: CliKind, responses: Vec<Vec<AgentEvent>>) -> Self {
+            Self {
+                kind,
+                responses: RefCell::new(responses),
+                write_file_on_call: None,
+            }
+        }
+    }
+
+    impl CliAdapter for ScriptedAdapter {
+        fn kind(&self) -> CliKind {
+            self.kind
+        }
+
+        fn run(
+            &self,
+            request: &AdapterRequest,
+            on_event: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            if let Some((filename, content)) = self.write_file_on_call {
+                fs::write(request.working_dir.join(filename), content)?;
+            }
+
+            let mut queue = self.responses.borrow_mut();
+            let batch = if queue.is_empty() {
+                Vec::new()
+            } else {
+                queue.remove(0)
+            };
+
+            for event in batch {
+                on_event(event);
+            }
+            Ok(())
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn allows_valid_lifecycle_transitions() {
+        assert!(RunStatus::Queued.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Running.can_transition_to(RunStatus::Verifying));
+        assert!(RunStatus::Verifying.can_transition_to(RunStatus::Reviewing));
+        assert!(RunStatus::Verifying.can_transition_to(RunStatus::ReadyForMerge));
+        assert!(RunStatus::Verifying.can_transition_to(RunStatus::Completed));
+        assert!(RunStatus::Verifying.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Reviewing.can_transition_to(RunStatus::ReadyForMerge));
+        assert!(RunStatus::Reviewing.can_transition_to(RunStatus::Completed));
+        assert!(RunStatus::Reviewing.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::ReadyForMerge.can_transition_to(RunStatus::Completed));
+        assert!(RunStatus::ReadyForMerge.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Completed.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Failed.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Cancelled.can_transition_to(RunStatus::Running));
+        assert!(RunStatus::Running.can_transition_to(RunStatus::Failed));
+        assert!(RunStatus::Queued.can_transition_to(RunStatus::Cancelled));
+    }
+
+    #[test]
+    fn internal_error_guard_never_overwrites_completed_or_cancelled() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        for (id, seed, expected) in [
+            ("g-running", RunStatus::Running, RunStatus::Failed),
+            ("g-done", RunStatus::Completed, RunStatus::Completed),
+            ("g-cancelled", RunStatus::Cancelled, RunStatus::Cancelled),
+        ] {
+            store
+                .insert_run(&RunRecord {
+                    routing: None,
+                    id: id.to_owned(),
+                    parent_run_id: None,
+                    role_name: "worker".to_owned(),
+                    project_root: PathBuf::from("/tmp/repo"),
+                    prompt: "Task".to_owned(),
+                    worker: CliKind::OpenCode,
+                    reviewer: None,
+                    status: seed,
+                    merge_policy: MergePolicy::ManualApproval,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    session_id: None,
+                    compacted_context: None,
+                    created_at_ms: now_ms(),
+                    updated_at_ms: now_ms(),
+                    summary: None,
+                    error: None,
+                    worktree_path: None,
+                    branch_name: None,
+                    base_branch: None,
+                    name: None,
+                })
+                .expect("insert");
+            assert_eq!(mark_run_failed(&store, id, "boom"), expected, "{id}");
+            let stored = store.get_run(id).expect("get").expect("exists");
+            assert_eq!(stored.status, expected, "{id}");
+            assert_eq!(
+                stored.error.is_some(),
+                expected == RunStatus::Failed,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_terminal_transitions() {
+        assert!(!RunStatus::Queued.can_transition_to(RunStatus::Completed));
+        assert!(!RunStatus::Running.can_transition_to(RunStatus::ReadyForMerge));
+        assert!(!RunStatus::Completed.can_transition_to(RunStatus::Verifying));
+        assert!(!RunStatus::Failed.can_transition_to(RunStatus::Queued));
+        assert!(!RunStatus::Cancelled.can_transition_to(RunStatus::Queued));
+        assert_eq!(
+            RunStatus::Queued.transition_to(RunStatus::Running),
+            Ok(RunStatus::Running)
+        );
+        assert_eq!(
+            RunStatus::Queued.transition_to(RunStatus::Completed),
+            Err(InvalidRunTransition {
+                from: RunStatus::Queued,
+                to: RunStatus::Completed
+            })
+        );
+        assert!(RunStatus::Running
+            .transition_to(RunStatus::Running)
+            .is_err());
+        assert!(RunStatus::Completed.is_terminal());
+        assert!(RunStatus::Failed.is_terminal());
+        assert!(RunStatus::Cancelled.is_terminal());
+        assert!(!RunStatus::Running.is_terminal());
+    }
+
+    #[test]
+    fn parses_review_verdicts() {
+        assert_eq!(
+            parse_review_verdict("Looks clean.\nVERDICT: APPROVE"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("Looks clean.\nVERDICT: APPROVED"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("**verdict: approve**"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("**VERDICT:** APPROVED"),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: APPROVED."),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: REJECT"),
+            ReviewVerdict::Reject("reviewer rejected changes".to_owned())
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: REJECTED"),
+            ReviewVerdict::Reject("reviewer rejected changes".to_owned())
+        );
+        assert_eq!(
+            parse_review_verdict("Missing edge case.\nVERDICT: REJECT: add null check"),
+            ReviewVerdict::Reject("add null check".to_owned())
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: REJECTED: fix tests"),
+            ReviewVerdict::Reject("fix tests".to_owned())
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: REJECTED — missing validation"),
+            ReviewVerdict::Reject("missing validation".to_owned())
+        );
+        assert_eq!(
+            parse_review_verdict("**VERDICT:** REJECTED - broken build"),
+            ReviewVerdict::Reject("broken build".to_owned())
+        );
+        assert!(matches!(
+            parse_review_verdict("No verdict line here."),
+            ReviewVerdict::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn parse_review_verdict_enforces_strict_json_schema() {
+        assert_eq!(
+            parse_review_verdict(r#"{"verdict":"APPROVE"}"#),
+            ReviewVerdict::Approve
+        );
+        assert_eq!(
+            parse_review_verdict(
+                "Summary\n```json\n{\"verdict\": \"REJECT\", \"issues\": [\"missing test\", \"race\"]}\n```"
+            ),
+            ReviewVerdict::Reject("missing test; race".to_owned())
+        );
+        // Unknown fields must fail (`additionalProperties: false` / `deny_unknown_fields`).
+        let unknown_field =
+            parse_review_verdict(r#"{"verdict":"APPROVE","unexpected_field":true}"#);
+        assert!(
+            matches!(unknown_field, ReviewVerdict::Reject(ref msg) if msg.contains("invalid structured review verdict JSON")),
+            "{unknown_field:?}"
+        );
+        // Invalid enum value must fail.
+        let bad_enum = parse_review_verdict(r#"{"verdict":"MAYBE"}"#);
+        assert!(
+            matches!(bad_enum, ReviewVerdict::Reject(ref msg) if msg.contains("invalid structured review verdict value")),
+            "{bad_enum:?}"
+        );
+    }
+
+    #[test]
+    fn execute_run_with_reviewer_approves_and_persists() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-eng-data");
+        let work_dir = TempDirGuard::new("dingo-eng-work");
+
+        let worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![
+                AgentEvent::Started {
+                    cli: CliKind::OpenCode,
+                    model: None,
+                    session_id: None,
+                },
+                AgentEvent::TextDelta {
+                    text: "Implemented feature".to_owned(),
+                },
+                AgentEvent::Usage {
+                    input_tokens: 40,
+                    output_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                AgentEvent::Completed { summary: None },
+            ]],
+        );
+
+        let reviewer = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![
+                AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("sonnet".to_owned()),
+                    session_id: None,
+                },
+                AgentEvent::TextDelta {
+                    text: "Looks good.\nVERDICT: APPROVE".to_owned(),
+                },
+                AgentEvent::Usage {
+                    input_tokens: 20,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                AgentEvent::Completed { summary: None },
+            ]],
+        );
+
+        let options = RunOptions {
+            project_root: work_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Build feature".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: Some(CliKind::Claude),
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 1,
+            max_tool_calls: 80,
+            verify_commands: vec!["echo ok".to_owned()],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+
+        let mut saw_approved = false;
+        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |p| {
+            if let RunProgress::ReviewOutcome { approved: true, .. } = p {
+                saw_approved = true;
+            }
+        })
+        .expect("execute run");
+
+        assert!(saw_approved);
+        assert_eq!(record.status, RunStatus::Completed);
+        assert_eq!(record.input_tokens, 60);
+        assert_eq!(record.output_tokens, 15);
+    }
+
+    #[test]
+    fn execute_run_retries_after_reviewer_rejection_then_approves() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-retry-data");
+        let work_dir = TempDirGuard::new("dingo-retry-work");
+
+        let worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![
+                vec![AgentEvent::TextDelta {
+                    text: "Attempt 1".to_owned(),
+                }],
+                vec![AgentEvent::TextDelta {
+                    text: "Attempt 2".to_owned(),
+                }],
+            ],
+        );
+        let reviewer = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![
+                vec![AgentEvent::TextDelta {
+                    text: "VERDICT: REJECT: missing error handling".to_owned(),
+                }],
+                vec![AgentEvent::TextDelta {
+                    text: "VERDICT: APPROVE".to_owned(),
+                }],
+            ],
+        );
+
+        let options = RunOptions {
+            project_root: work_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Fix bug".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: Some(CliKind::Claude),
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 1,
+            max_tool_calls: 80,
+            verify_commands: vec!["echo ok".to_owned()],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+
+        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |_| {})
+            .expect("retry run");
+        assert_eq!(record.status, RunStatus::Completed);
+        assert_eq!(record.summary.as_deref(), Some("Attempt 2"));
+    }
+
+    #[test]
+    fn execute_run_retries_after_verification_failure_then_succeeds() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-vretry-data");
+        let work_dir = TempDirGuard::new("dingo-vretry-work");
+
+        struct CreateFileOnSecondCall {
+            calls: RefCell<u32>,
+        }
+
+        impl CliAdapter for CreateFileOnSecondCall {
+            fn kind(&self) -> CliKind {
+                CliKind::OpenCode
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let mut calls = self.calls.borrow_mut();
+                *calls += 1;
+                if *calls == 2 {
+                    fs::write(request.working_dir.join("pass.flag"), "ok")?;
+                    on_event(AgentEvent::TextDelta {
+                        text: "Fixed".to_owned(),
+                    });
+                } else {
+                    on_event(AgentEvent::TextDelta {
+                        text: "First try".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let worker = CreateFileOnSecondCall {
+            calls: RefCell::new(0),
+        };
+
+        let options = RunOptions {
+            project_root: work_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Create pass.flag".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 1,
+            max_tool_calls: 80,
+            verify_commands: vec!["test -f pass.flag".to_owned()],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+
+        let record =
+            execute_run(&store, &worker, None, &options, &mut |_| {}).expect("verify retry run");
+        assert_eq!(record.status, RunStatus::Completed);
+        assert_eq!(record.summary.as_deref(), Some("Fixed"));
+        let verifications = store
+            .list_verifications(&record.id)
+            .expect("list verifications");
+        assert_eq!(verifications.len(), 2);
+        assert!(!verifications[0].passed);
+        assert!(verifications[1].passed);
+    }
+
+    #[test]
+    fn execute_run_auto_merges_worktree_into_main() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-auto-repo");
+        let data_dir = TempDirGuard::new("dingo-auto-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::Completed {
+                summary: Some("Created hello.txt".to_owned()),
+            }]],
+        );
+        worker.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
+
+        let reviewer = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![AgentEvent::TextDelta {
+                text: "VERDICT: APPROVE".to_owned(),
+            }]],
+        );
+
+        let options = RunOptions {
+            project_root: repo_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Add hello.txt".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: Some(CliKind::Claude),
+            merge_policy: MergePolicy::AutoMerge,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 80,
+            verify_commands: vec!["test -f hello.txt".to_owned()],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+
+        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |_| {})
+            .expect("auto merge run");
+
+        assert_eq!(record.status, RunStatus::Completed);
+        assert!(repo_dir.0.join("hello.txt").exists());
+        if let Some(wt) = record.worktree_path {
+            assert!(!wt.exists());
+        }
+    }
+
+    #[test]
+    fn review_prompt_includes_and_truncates_worker_output() {
+        let short = build_review_prompt("Reply OK", "OK", &[], "");
+        assert!(short.contains("Worker output:\nOK"));
+
+        let long_output = "a".repeat(MAX_REVIEW_WORKER_OUTPUT_BYTES + 256);
+        let prompt = build_review_prompt("Task", &long_output, &[], "");
+        let section = prompt
+            .split("Worker output:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\nGit diff:").next())
+            .expect("worker output section present");
+        // Single-line input has no line boundary to pull back to, so it keeps the full budget.
+        assert!(section.starts_with(&"a".repeat(MAX_REVIEW_WORKER_OUTPUT_BYTES)));
+        assert!(section.ends_with(&format!(
+            "[output truncated: showing {MAX_REVIEW_WORKER_OUTPUT_BYTES} of {} bytes]",
+            MAX_REVIEW_WORKER_OUTPUT_BYTES + 256
+        )));
+    }
+
+    #[test]
+    fn clip_with_marker_is_deterministic_and_line_aligned() {
+        let line = "+added line of code\n";
+        let diff = line.repeat(2_000);
+        let a = clip_with_marker(&diff, MAX_REVIEW_DIFF_BYTES, "diff");
+        let b = clip_with_marker(&diff, MAX_REVIEW_DIFF_BYTES, "diff");
+        assert_eq!(a, b);
+        let body = a.rsplit_once('\n').expect("marker line").0;
+        assert!(body.len() <= MAX_REVIEW_DIFF_BYTES);
+        assert!(body.lines().all(|l| l == line.trim_end()));
+        assert!(a.contains("[diff truncated: showing "));
+        assert_eq!(clip_with_marker("short", 100, "diff"), "short");
+
+        // Multi-byte text never splits a character.
+        let wide = "é".repeat(100);
+        let clipped = clip_with_marker(&wide, 51, "output");
+        assert!(clipped.starts_with(&"é".repeat(25)));
+    }
+
+    #[test]
+    fn continue_run_reuses_session_id_and_appends_events() {
+        struct RecordingAdapter {
+            seen_sessions: RefCell<Vec<Option<String>>>,
+        }
+
+        impl CliAdapter for RecordingAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.run_with_session(request, None, on_event)
+            }
+
+            fn run_with_session(
+                &self,
+                _request: &AdapterRequest,
+                resume_session_id: Option<&str>,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_sessions
+                    .borrow_mut()
+                    .push(resume_session_id.map(ToOwned::to_owned));
+                on_event(AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("sonnet".to_owned()),
+                    session_id: Some("sess-worker-1".to_owned()),
+                });
+                on_event(AgentEvent::TextDelta {
+                    text: "Follow-up ok".to_owned(),
+                });
+                on_event(AgentEvent::Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 90,
+                    cache_write_tokens: 0,
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-cont-data");
+        let work_dir = TempDirGuard::new("dingo-cont-work");
+
+        let worker = RecordingAdapter {
+            seen_sessions: RefCell::new(Vec::new()),
+        };
+
+        let first = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Initial".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("initial run");
+        assert_eq!(first.session_id.as_deref(), Some("sess-worker-1"));
+        assert_eq!(first.status, RunStatus::Completed);
+
+        let second = continue_run(
+            &store,
+            &first.id,
+            &worker,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Continue".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("continue run");
+
+        assert_eq!(second.status, RunStatus::Completed);
+        assert_eq!(second.input_tokens, 20);
+        assert_eq!(second.cache_read_tokens, 180);
+
+        let seen = worker.seen_sessions.borrow();
+        assert_eq!(*seen, vec![None, Some("sess-worker-1".to_owned())]);
+
+        let events = store.list_events(&first.id).expect("list events");
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[3].role, "user");
+        let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn continue_run_starts_fresh_session_when_exec_dir_changed() {
+        struct RecordingAdapter {
+            seen_sessions: RefCell<Vec<Option<String>>>,
+        }
+
+        impl CliAdapter for RecordingAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Codex
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.run_with_session(request, None, on_event)
+            }
+
+            fn run_with_session(
+                &self,
+                request: &AdapterRequest,
+                resume_session_id: Option<&str>,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_sessions
+                    .borrow_mut()
+                    .push(resume_session_id.map(ToOwned::to_owned));
+                if self.seen_sessions.borrow().len() == 1 {
+                    fs::write(request.working_dir.join("parser.txt"), "from worktree")?;
+                }
+                on_event(AgentEvent::Started {
+                    cli: CliKind::Codex,
+                    model: None,
+                    session_id: Some(format!("sess-{}", self.seen_sessions.borrow().len())),
+                });
+                on_event(AgentEvent::TextDelta {
+                    text: "Follow-up ok".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-cont-moved-data");
+        let work_dir = TempDirGuard::new("dingo-cont-moved-work");
+        git_ok(&work_dir.0, &["init", "-b", "main"]);
+        git_ok(&work_dir.0, &["config", "user.name", "tester"]);
+        git_ok(&work_dir.0, &["config", "user.email", "tester@local"]);
+        git_ok(&work_dir.0, &["commit", "--allow-empty", "-m", "init"]);
+        let worker = RecordingAdapter {
+            seen_sessions: RefCell::new(Vec::new()),
+        };
+
+        let first = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Build the parser".to_owned(),
+                worker: CliKind::Codex,
+                reviewer: None,
+                merge_policy: MergePolicy::AutoMerge,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("initial run");
+        assert_eq!(first.status, RunStatus::Completed);
+
+        assert!(work_dir.0.join("parser.txt").exists());
+        let merged = store.get_run(&first.id).unwrap().unwrap();
+        assert!(merged.worktree_path.is_none());
+        assert_eq!(merged.session_id.as_deref(), Some("sess-1"));
+        let old_dir = store.last_exec_dir(&first.id).unwrap().unwrap();
+        assert_ne!(old_dir, work_dir.0);
+        assert!(!old_dir.exists());
+
+        let second = continue_run(
+            &store,
+            &first.id,
+            &worker,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Continue".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("continue run");
+        assert_eq!(second.status, RunStatus::Completed);
+
+        let seen = worker.seen_sessions.borrow();
+        assert_eq!(seen[0], None, "first turn starts a fresh session");
+        assert_eq!(
+            seen[1], None,
+            "stale session id from the removed worktree must not be resumed"
+        );
+
+        let stored = store.get_run(&first.id).expect("get").expect("exists");
+        assert_eq!(stored.session_id.as_deref(), Some("sess-2"));
+        let digest = stored.compacted_context.expect("digest kept from old dir");
+        assert!(digest.contains("Build the parser"), "digest: {digest}");
+        assert_eq!(
+            store.last_exec_dir(&first.id).expect("last exec dir"),
+            Some(work_dir.0.clone())
+        );
+        let events = store.list_events(&first.id).expect("events");
+        assert!(
+            events.iter().any(|e| matches!(
+                &e.event,
+                AgentEvent::Completed { summary: Some(text) } if text.contains("workdir changed")
+            )),
+            "workdir change must be recorded"
+        );
+    }
+
+    #[test]
+    fn orchestrator_mode_skips_worktree_and_links_parent() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-orch-repo");
+        let data_dir = TempDirGuard::new("dingo-orch-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let orchestrator = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Let me plan this.".to_owned(),
+            }]],
+        );
+        let mut child_worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Child finished.".to_owned(),
+            }]],
+        );
+        child_worker.write_file_on_call = Some(("shared.txt", "step1\n"));
+
+        let orch_run = execute_run(
+            &store,
+            &orchestrator,
+            Some(&child_worker),
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Discuss architecture".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: Some(CliKind::OpenCode),
+                merge_policy: MergePolicy::AutoMerge,
+                isolated_worktree: false,
+                max_retries: 2,
+                max_tool_calls: 80,
+                verify_commands: vec!["false".to_owned()],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("orchestrator run");
+
+        assert_eq!(orch_run.role_name, "orchestrator");
+        assert!(orch_run.worktree_path.is_none());
+        assert_eq!(orch_run.status, RunStatus::Completed);
+
+        let events = store.list_events(&orch_run.id).expect("events");
+        assert_eq!(events[0].role, "orchestrator");
+
+        let child_run = execute_run(
+            &store,
+            &child_worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(orch_run.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Implement change".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("child run");
+
+        assert_eq!(
+            child_run.parent_run_id.as_deref(),
+            Some(orch_run.id.as_str())
+        );
+        assert!(child_run.worktree_path.is_none());
+        assert_eq!(child_run.status, RunStatus::Completed);
+
+        let orch_with_wt = store
+            .get_run(&orch_run.id)
+            .expect("reload orch")
+            .expect("orch exists");
+        let shared_wt = orch_with_wt
+            .worktree_path
+            .as_ref()
+            .expect("root session owns shared worktree");
+        assert!(orch_with_wt.branch_name.is_some());
+        assert_eq!(
+            fs::read_to_string(shared_wt.join("shared.txt")).unwrap(),
+            "step1\n"
+        );
+
+        let child2_worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Second child finished.".to_owned(),
+            }]],
+        );
+        let child2_run = execute_run(
+            &store,
+            &child2_worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(orch_run.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Verify shared file".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec!["test -f shared.txt".to_owned()],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("second child run");
+        assert!(child2_run.worktree_path.is_none());
+        assert_eq!(child2_run.status, RunStatus::Completed);
+
+        let mut isolated_worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Isolated edit.".to_owned(),
+            }]],
+        );
+        isolated_worker.write_file_on_call = Some(("isolated.txt", "solo\n"));
+        let isolated_run = execute_run(
+            &store,
+            &isolated_worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(orch_run.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Experimental isolated branch".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: true,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("isolated child run");
+        assert!(isolated_run.worktree_path.is_some());
+        assert_ne!(
+            isolated_run.worktree_path.as_ref(),
+            orch_with_wt.worktree_path.as_ref()
+        );
+        assert_eq!(isolated_run.status, RunStatus::ReadyForMerge);
+    }
+
+    #[test]
+    fn compact_run_persists_digest_and_resets_session_for_continue() {
+        struct PromptCaptureAdapter {
+            seen_prompts: RefCell<Vec<String>>,
+        }
+
+        impl CliAdapter for PromptCaptureAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_prompts.borrow_mut().push(request.prompt.clone());
+                on_event(AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: None,
+                    session_id: Some("sess-initial".to_owned()),
+                });
+                on_event(AgentEvent::TextDelta {
+                    text: "Implemented auth handler.".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-cmp-data");
+        let work_dir = TempDirGuard::new("dingo-cmp-work");
+        let worker = PromptCaptureAdapter {
+            seen_prompts: RefCell::new(Vec::new()),
+        };
+
+        let first = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Build auth".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("first run");
+
+        let digest = compact_run(&store, &first.id).expect("compact run");
+        assert!(digest.contains("Build auth"));
+        assert!(digest.contains("Implemented auth handler."));
+
+        let after_compact = store.get_run(&first.id).expect("get").expect("exists");
+        assert!(after_compact.session_id.is_none());
+        assert_eq!(
+            after_compact.compacted_context.as_deref(),
+            Some(digest.as_str())
+        );
+
+        let _ = continue_run(
+            &store,
+            &first.id,
+            &worker,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Add rate limiting".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("continue after compact");
+
+        let prompts = worker.seen_prompts.borrow();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("Compacted context from earlier turns:"));
+        assert!(prompts[1].contains("Implemented auth handler."));
+        assert!(prompts[1].contains("Add rate limiting"));
+    }
+
+    #[test]
+    fn planner_mode_is_read_only_and_skips_worktree() {
+        struct PlanToolCheckAdapter;
+
+        impl CliAdapter for PlanToolCheckAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::ClaudeOauth
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let write_attempt = crate::tools::execute_tool(
+                    &request.working_dir,
+                    "write",
+                    &serde_json::json!({ "path": "x.txt", "content": "nope" }),
+                );
+                assert!(write_attempt.is_error);
+                assert!(write_attempt.output.contains("read-only plan mode"));
+                on_event(AgentEvent::TextDelta {
+                    text: "Step 1: inspect files.".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-plan-repo");
+        let data_dir = TempDirGuard::new("dingo-plan-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+
+        let record = execute_run(
+            &store,
+            &PlanToolCheckAdapter,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "planner".to_owned(),
+                prompt: "Design refactor".to_owned(),
+                worker: CliKind::ClaudeOauth,
+                reviewer: Some(CliKind::Claude),
+                merge_policy: MergePolicy::AutoMerge,
+                isolated_worktree: false,
+                max_retries: 2,
+                max_tool_calls: 20,
+                verify_commands: vec!["false".to_owned()],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("planner run");
+
+        assert_eq!(record.role_name, "planner");
+        assert!(record.worktree_path.is_none());
+        assert_eq!(record.status, RunStatus::Completed);
+        assert_eq!(record.summary.as_deref(), Some("Step 1: inspect files."));
+    }
+
+    struct ErroringAdapter;
+
+    impl CliAdapter for ErroringAdapter {
+        fn kind(&self) -> CliKind {
+            CliKind::OpenCode
+        }
+
+        fn run(
+            &self,
+            _request: &AdapterRequest,
+            _on_event: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            Err(AdapterError::ProcessFailed {
+                binary: "api".to_owned(),
+                exit_code: Some(400),
+                stderr: "bad schema".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn adapter_error_is_recorded_as_failed_event() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-adapter-err-data");
+        let work_dir = TempDirGuard::new("dingo-adapter-err-work");
+
+        let record = execute_run(
+            &store,
+            &ErroringAdapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Fail fast".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run completes with failure");
+
+        assert_eq!(record.status, RunStatus::Failed);
+        let events = store.list_events(&record.id).expect("list events");
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            AgentEvent::Failed { message } if message.contains("bad schema")
+        )));
+    }
+
+    #[test]
+    fn cancel_flag_aborts_run_cleanly() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-cancel-data");
+        let work_dir = TempDirGuard::new("dingo-cancel-work");
+        let flag = Arc::new(AtomicBool::new(true));
+        let worker = ScriptedAdapter::new(CliKind::OpenCode, vec![]);
+
+        let record = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Should abort".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 2,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: Some(flag),
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("cancelled run");
+
+        assert_eq!(record.status, RunStatus::Cancelled);
+        assert_eq!(record.error.as_deref(), Some("cancelled by user"));
+    }
+
+    #[test]
+    fn effective_instructions_include_project_context_prefix() {
+        let dir = TempDirGuard::new("dingo-eff-ctx");
+        fs::write(dir.0.join("AGENTS.md"), "Always run cargo test.").expect("write AGENTS.md");
+        let text = build_effective_role_instructions(&dir.0, "planner", Some("Role note"))
+            .expect("instructions");
+        let role_pos = text.find("Read-Only Architect/Planner").expect("planner");
+        let base_pos = text.find("Role note").expect("base");
+        let ctx_pos = text.find("Always run cargo test.").expect("ctx");
+        assert!(role_pos < base_pos && base_pos < ctx_pos);
+    }
+
+    #[test]
+    fn auto_compact_triggers_at_threshold_and_uses_summarizer_adapter() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-ac-data");
+        let work_dir = TempDirGuard::new("dingo-ac-work");
+
+        let adapter = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![
+                vec![
+                    AgentEvent::Started {
+                        cli: CliKind::Claude,
+                        model: None,
+                        session_id: Some("sess-heavy".to_owned()),
+                    },
+                    AgentEvent::Usage {
+                        input_tokens: 170_000,
+                        output_tokens: 500,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
+                    AgentEvent::TextDelta {
+                        text: "Heavy exploration turn.".to_owned(),
+                    },
+                ],
+                vec![AgentEvent::TextDelta {
+                    text: "LLM concise summary of auth module.".to_owned(),
+                }],
+                vec![AgentEvent::TextDelta {
+                    text: "Continued freshly.".to_owned(),
+                }],
+            ],
+        );
+
+        let first = execute_run(
+            &store,
+            &adapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Explore repo".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("first run");
+        assert_eq!(first.session_id.as_deref(), Some("sess-heavy"));
+
+        let mut saw_system_notice = false;
+        let second = continue_run(
+            &store,
+            &first.id,
+            &adapter,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Now finalize".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |p| {
+                if let RunProgress::Agent { role, .. } = p {
+                    if role == "system" {
+                        saw_system_notice = true;
+                    }
+                }
+            },
+        )
+        .expect("continue with auto compact");
+
+        assert!(saw_system_notice);
+        let compacted = second
+            .compacted_context
+            .as_deref()
+            .expect("compacted context after auto compact");
+        assert!(
+            compacted.contains("Run started at: "),
+            "timeline header must survive summarization: {compacted}"
+        );
+        assert!(
+            compacted.ends_with("LLM concise summary of auth module."),
+            "{compacted}"
+        );
+    }
+
+    #[test]
+    fn rewind_run_restores_pre_turn_checkpoint() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-rew-repo");
+        let data_dir = TempDirGuard::new("dingo-rew-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("app.txt"), "initial\n").expect("write app.txt");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Modified app.txt".to_owned(),
+            }]],
+        );
+        worker.write_file_on_call = Some(("app.txt", "changed\n"));
+
+        let run = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Modify app".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+
+        let wt = run.worktree_path.as_ref().expect("worktree");
+        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
+
+        let cp = rewind_run(&store, &run.id, 1).expect("rewind");
+        assert_eq!(cp.turn_seq, 1);
+        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "initial\n");
+    }
+
+    #[test]
+    fn orchestrator_instructions_route_model_requests_through_dispatch() {
+        let dir = TempDirGuard::new("dingo-eng-dispatch");
+        let text = build_effective_role_instructions(&dir.0, "orchestrator", None)
+            .expect("orchestrator instructions");
+        assert!(text.contains("dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>]"));
+        assert!(text.contains("Omit `--worker` and `--model`"));
+        assert!(text.contains("ask Opus via Claude"));
+        assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
+    }
+
+    #[test]
+    fn build_effective_role_instructions_includes_custom_roles_catalog() {
+        let dir = TempDirGuard::new("dingo-eng-roles");
+        crate::config::create_role(
+            &dir.0,
+            false,
+            "designer",
+            "Design systems & CSS craft",
+            "Follow accessible contrast.",
+            None,
+            None,
+        )
+        .expect("create designer role");
+
+        let built =
+            build_effective_role_instructions(&dir.0, "orchestrator", None).expect("instructions");
+        assert!(built.contains("list_roles"));
+        assert!(built.contains("create_role"));
+        assert!(built.contains("create_workflow"));
+        // Dynamic role catalog lives in the per-turn user context preamble, not the frozen system prompt.
+        assert!(!built.contains("Design systems & CSS craft"));
+
+        let preamble = build_turn_context_preamble(&dir.0, None).expect("turn context preamble");
+        assert!(preamble.contains("<dingo-turn-context>"));
+        assert!(preamble.contains("`egm`"));
+        assert!(preamble.contains("`designer`"));
+        assert!(preamble.contains("Design systems & CSS craft"));
+    }
+
+    fn guard_test_run(
+        id: &str,
+        parent: Option<&str>,
+        project_root: &Path,
+        worktree_path: Option<&Path>,
+    ) -> RunRecord {
+        let now = now_ms();
+        RunRecord {
+            routing: None,
+            id: id.to_owned(),
+            parent_run_id: parent.map(ToOwned::to_owned),
+            role_name: "worker".to_owned(),
+            project_root: project_root.to_path_buf(),
+            prompt: "Work".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            status: RunStatus::Running,
+            merge_policy: MergePolicy::ManualApproval,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            summary: None,
+            error: None,
+            worktree_path: worktree_path.map(Path::to_path_buf),
+            branch_name: worktree_path.map(|_| "dingo/guard".to_owned()),
+            base_branch: worktree_path.map(|_| "main".to_owned()),
+            name: Some("Guard".to_owned()),
+        }
+    }
+
+    #[test]
+    fn exec_dir_guard_rejects_project_root_when_session_worktree_is_active() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project = TempDirGuard::new("dingo-guard-proj");
+        let worktree = TempDirGuard::new("dingo-guard-wt");
+        store
+            .insert_run(&guard_test_run(
+                "guard-root-1",
+                None,
+                &project.0,
+                Some(&worktree.0),
+            ))
+            .expect("insert root");
+        store
+            .insert_run(&guard_test_run(
+                "guard-child-1",
+                Some("guard-root-1"),
+                &project.0,
+                None,
+            ))
+            .expect("insert child");
+
+        let err = ensure_exec_dir_matches_session_worktree(
+            &store,
+            "guard-child-1",
+            &project.0,
+            &project.0,
+            None,
+            false,
+        )
+        .expect_err("project root must be rejected while the worktree is active");
+        assert!(matches!(err, EngineError::WorktreeExecDirMismatch { .. }));
+
+        ensure_exec_dir_matches_session_worktree(
+            &store,
+            "guard-child-1",
+            &project.0,
+            &worktree.0,
+            None,
+            false,
+        )
+        .expect("the session worktree is a valid exec dir");
+        ensure_exec_dir_matches_session_worktree(
+            &store,
+            "guard-child-1",
+            &project.0,
+            &project.0,
+            None,
+            true,
+        )
+        .expect("direct-mode roles may run in the project root");
+    }
+
+    #[test]
+    fn exec_dir_guard_allows_sessions_without_a_worktree_or_with_a_missing_one() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project = TempDirGuard::new("dingo-guard-plain");
+        store
+            .insert_run(&guard_test_run("guard-solo-1", None, &project.0, None))
+            .expect("insert solo");
+        ensure_exec_dir_matches_session_worktree(
+            &store,
+            "guard-solo-1",
+            &project.0,
+            &project.0,
+            None,
+            false,
+        )
+        .expect("no worktree means the project root is fine");
+
+        let missing = project.0.join("deleted-worktree");
+        store
+            .insert_run(&guard_test_run(
+                "guard-root-2",
+                None,
+                &project.0,
+                Some(&missing),
+            ))
+            .expect("insert root");
+        ensure_exec_dir_matches_session_worktree(
+            &store,
+            "guard-root-2",
+            &project.0,
+            &project.0,
+            None,
+            false,
+        )
+        .expect("a deleted worktree keeps the existing project-root fallback");
+    }
+
+    #[test]
+    fn turn_context_preamble_reports_the_working_directory() {
+        let dir = TempDirGuard::new("dingo-preamble-exec");
+        let cfg = ProjectConfig::default();
+        let preamble = build_turn_context_preamble_with_config(
+            &dir.0,
+            None,
+            &cfg,
+            now_ms(),
+            Some(&dir.0),
+            None,
+        )
+        .expect("preamble");
+        assert!(preamble.contains(&format!("Working directory: {}", dir.0.display())));
+    }
+
+    #[test]
+    fn turn_context_preamble_leads_with_pack_routing_before_custom_roles() {
+        let dir = TempDirGuard::new("dingo-preamble-pack-routing");
+        let data_dir = TempDirGuard::new("dingo-preamble-pack-routing-data");
+        crate::config::create_role(
+            &dir.0,
+            false,
+            "designer",
+            "Design systems & CSS craft",
+            "Follow accessible contrast.",
+            None,
+            None,
+        )
+        .expect("create designer role");
+
+        let mut cfg = ProjectConfig::default();
+        cfg.roles.insert(
+            "worker".to_owned(),
+            RoleModelConfig {
+                worker: Some(CliKind::ClaudeOauth),
+                model: Some("claude-sonnet-5-5".to_owned()),
+                ..RoleModelConfig::default()
+            },
+        );
+
+        let preamble = build_turn_context_preamble_with_config(
+            &dir.0,
+            None,
+            &cfg,
+            now_ms(),
+            None,
+            Some(&data_dir.0),
+        )
+        .expect("preamble");
+
+        assert!(preamble.contains("Pack routing"));
+        assert!(preamble.contains("Hunter (worker)"));
+        assert!(preamble.contains("Scout (planner)"));
+        assert!(preamble.contains("Watchdog (reviewer)"));
+        assert!(preamble.contains("claude-sonnet-5-5"));
+        assert!(preamble.contains("Custom roles (ONLY use when the user explicitly names one"));
+
+        let pack_idx = preamble.find("Pack routing").expect("pack routing section");
+        let custom_idx = preamble.find("Custom roles").expect("custom roles section");
+        assert!(
+            pack_idx < custom_idx,
+            "pack routing must precede the custom roles catalog"
+        );
+        let designer_idx = preamble.find("`designer`").expect("designer role line");
+        assert!(
+            custom_idx < designer_idx,
+            "custom roles must be labeled explicit-request-only above the catalog"
+        );
+    }
+
+    #[test]
+    fn execute_run_runs_on_finish_hooks() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project_dir = TempDirGuard::new("dingo-hook-proj");
+        let data_dir = TempDirGuard::new("dingo-hook-data");
+
+        fs::create_dir_all(project_dir.0.join(".dingo")).expect("mkdir .dingo");
+        fs::write(
+            project_dir.0.join(".dingo/config.toml"),
+            r#"
+[hooks]
+on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.txt"]
+"#,
+        )
+        .expect("write config.toml");
+
+        let worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Done".to_owned(),
+            }]],
+        );
+
+        let run = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: project_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Say hi".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 20,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+
+        let marker = fs::read_to_string(project_dir.0.join("finish_marker.txt"))
+            .expect("finish marker created");
+        assert_eq!(marker, format!("orchestrator:{}", run.id));
+    }
+
+    #[test]
+    fn rewind_run_clears_session_id_and_records_rewind_notice() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-rew-sess-repo");
+        let data_dir = TempDirGuard::new("dingo-rew-sess-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("app.txt"), "v1\n").expect("write app.txt");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut worker = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![
+                AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    session_id: Some("sess-before-rewind".to_owned()),
+                },
+                AgentEvent::TextDelta {
+                    text: "Updated app.txt".to_owned(),
+                },
+            ]],
+        );
+        worker.write_file_on_call = Some(("app.txt", "v2\n"));
+
+        let run = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Modify app".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+
+        assert_eq!(run.session_id.as_deref(), Some("sess-before-rewind"));
+        store
+            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .expect("save conversation history");
+
+        let cp = rewind_run(&store, &run.id, 1).expect("rewind");
+        assert_eq!(cp.label, "turn 1");
+
+        let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
+        assert!(
+            reloaded.session_id.is_none(),
+            "session_id must be cleared after rewind"
+        );
+        assert!(
+            store
+                .load_conversation_history(&run.id, "worker")
+                .expect("load conv")
+                .is_none(),
+            "conversation history must be cleared after rewind"
+        );
+
+        let events = store.list_events(&run.id).expect("list events");
+        assert!(events.iter().any(|ev| {
+            ev.role == "system"
+                && matches!(
+                    &ev.event,
+                    AgentEvent::Completed { summary: Some(s) }
+                        if s.contains("rewound to turn 1") && s.contains("session reset")
+                )
+        }));
+    }
+
+    #[test]
+    fn retry_backoff_and_fallback_worker_selection_on_rate_limit() {
+        // 1. Backoff computation & Retry-After clamping.
+        let rl_with_after = AdapterError::RateLimited {
+            retry_after: Some(Duration::from_secs(12)),
+            message: "429".to_owned(),
+        };
+        assert_eq!(
+            compute_retry_delay(&rl_with_after, 0, 1_000, 30_000),
+            Duration::from_secs(12)
+        );
+        let rl_huge = AdapterError::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+            message: "429".to_owned(),
+        };
+        assert_eq!(
+            compute_retry_delay(&rl_huge, 0, 1_000, 30_000),
+            Duration::from_secs(30)
+        );
+        let transient = AdapterError::Transient("503".to_owned());
+        assert_eq!(
+            compute_retry_delay(&transient, 0, 1_000, 30_000),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_retry_delay(&transient, 1, 1_000, 30_000),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_retry_delay(&transient, 2, 1_000, 30_000),
+            Duration::from_secs(4)
+        );
+
+        // 2. Quota-aware fallback candidate selection skips tried and exhausted workers.
+        let snapshot = QuotaSnapshot {
+            fetched_at_ms: now_ms(),
+            providers: vec![
+                crate::quota::ProviderQuotaStatus {
+                    provider: "claude".to_owned(),
+                    windows: vec![crate::quota::QuotaWindow {
+                        label: "5h".to_owned(),
+                        used_pct: 100,
+                        remaining_pct: 0,
+                        reset_at: None,
+                    }],
+                    models: vec![],
+                    summary: None,
+                    local_5h: Default::default(),
+                    local_7d: Default::default(),
+                    error: None,
+                },
+                crate::quota::ProviderQuotaStatus {
+                    provider: "antigravity".to_owned(),
+                    windows: vec![crate::quota::QuotaWindow {
+                        label: "gemini_min".to_owned(),
+                        used_pct: 20,
+                        remaining_pct: 80,
+                        reset_at: None,
+                    }],
+                    models: vec![],
+                    summary: None,
+                    local_5h: Default::default(),
+                    local_7d: Default::default(),
+                    error: None,
+                },
+            ],
+        };
+        let fallbacks = vec![
+            "opencode".to_owned(),
+            "claude-oauth".to_owned(),
+            "antigravity:gemini-2.5-pro".to_owned(),
+        ];
+        let mut tried = HashSet::new();
+        tried.insert(CliKind::OpenCode);
+        let chosen = select_fallback_worker(&fallbacks, &tried, Some(&snapshot));
+        assert_eq!(
+            chosen,
+            Some((CliKind::Antigravity, Some("gemini-2.5-pro".to_owned())))
+        );
+
+        // 3. End-to-end RunContext retry + fallback failover on AdapterError::RateLimited.
+        struct AlwaysRateLimitedAdapter {
+            kind: CliKind,
+            calls: RefCell<u32>,
+            seen_sessions: RefCell<Vec<Option<String>>>,
+            fail_count: u32,
+        }
+
+        impl CliAdapter for AlwaysRateLimitedAdapter {
+            fn kind(&self) -> CliKind {
+                self.kind
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.run_with_session(request, None, on_event)
+            }
+
+            fn run_with_session(
+                &self,
+                _request: &AdapterRequest,
+                resume_session_id: Option<&str>,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let mut calls = self.calls.borrow_mut();
+                *calls += 1;
+                self.seen_sessions
+                    .borrow_mut()
+                    .push(resume_session_id.map(ToOwned::to_owned));
+                if *calls <= self.fail_count {
+                    on_event(AgentEvent::Started {
+                        cli: self.kind,
+                        model: None,
+                        session_id: Some("sess-preserve-me".to_owned()),
+                    });
+                    return Err(AdapterError::RateLimited {
+                        retry_after: Some(Duration::from_millis(2)),
+                        message: "429 too many requests".to_owned(),
+                    });
+                }
+                on_event(AgentEvent::TextDelta {
+                    text: "Recovered on retry".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-fb-work");
+        let data_dir = TempDirGuard::new("dingo-fb-data");
+        let run_id = "run-retry-fb-1".to_owned();
+        store
+            .insert_run(&RunRecord {
+                routing: None,
+                id: run_id.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                project_root: work_dir.0.clone(),
+                prompt: "Task".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                status: RunStatus::Running,
+                merge_policy: MergePolicy::ManualApproval,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                session_id: None,
+                compacted_context: None,
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+                summary: None,
+                error: None,
+                worktree_path: None,
+                branch_name: None,
+                base_branch: None,
+                name: Some("Atlas".to_owned()),
+            })
+            .expect("insert run");
+
+        // 3a. Succeeds on retry while preserving session_id.
+        let mut cfg = ProjectConfig::default();
+        let retry_adapter = AlwaysRateLimitedAdapter {
+            kind: CliKind::OpenCode,
+            calls: RefCell::new(0),
+            seen_sessions: RefCell::new(Vec::new()),
+            fail_count: 1,
+        };
+        let policy = PermissionPolicy::default();
+        let mut progress_log = Vec::new();
+        let mut on_prog = |p: RunProgress| progress_log.push(p);
+        let mut ctx = RunContext {
+            store: &store,
+            config: &cfg,
+            run_id: &run_id,
+            data_dir: &data_dir.0,
+            project_root: &work_dir.0,
+            seq: 0,
+            max_attempts: 1,
+            max_tool_calls: 20,
+            cancel_flag: None,
+            permission_policy: &policy,
+            approval_handler: None,
+            session_id: None,
+            cached_quota_snapshot: None,
+            fetch_live_quota_for_fallback: false,
+            adapter_retry_max: 2,
+            backoff_base_ms: 1,
+            backoff_cap_ms: 10,
+            fallback_adapter_factory: None,
+            on_progress: &mut on_prog,
+        };
+        let req = AdapterRequest {
+            prompt: "Do work".to_owned(),
+            working_dir: work_dir.0.clone(),
+            role_instructions: None,
+        };
+        let res = ctx
+            .run_agent("worker", &retry_adapter, &req, None, None)
+            .expect("retry succeeds");
+        assert!(res.error.is_none());
+        assert_eq!(res.output_text, "Recovered on retry");
+        assert_eq!(
+            *retry_adapter.seen_sessions.borrow(),
+            vec![None, Some("sess-preserve-me".to_owned())]
+        );
+
+        // 3b. Exhausted retries fail over to healthy fallback worker and switch to full prompt.
+        cfg.defaults.fallback_workers = vec!["claude-oauth".to_owned(), "antigravity".to_owned()];
+        let always_rl = AlwaysRateLimitedAdapter {
+            kind: CliKind::OpenCode,
+            calls: RefCell::new(0),
+            seen_sessions: RefCell::new(Vec::new()),
+            fail_count: 99,
+        };
+        let captured_fallback_prompts =
+            Arc::new(std::sync::Mutex::new(Vec::<(CliKind, String)>::new()));
+        let cap_clone = Arc::clone(&captured_fallback_prompts);
+        let factory = move |kind: CliKind, _model: Option<&str>| -> Box<dyn CliAdapter> {
+            struct CapturingFallback {
+                kind: CliKind,
+                captured: Arc<std::sync::Mutex<Vec<(CliKind, String)>>>,
+            }
+            impl CliAdapter for CapturingFallback {
+                fn kind(&self) -> CliKind {
+                    self.kind
+                }
+                fn run(
+                    &self,
+                    request: &AdapterRequest,
+                    on_event: &mut dyn FnMut(AgentEvent),
+                ) -> Result<(), AdapterError> {
+                    self.captured
+                        .lock()
+                        .unwrap()
+                        .push((self.kind, request.prompt.clone()));
+                    on_event(AgentEvent::TextDelta {
+                        text: format!("Completed via {}", self.kind),
+                    });
+                    Ok(())
+                }
+            }
+            Box::new(CapturingFallback {
+                kind,
+                captured: Arc::clone(&cap_clone),
+            })
+        };
+
+        let mut progress_fb = Vec::new();
+        let mut on_prog_fb = |p: RunProgress| progress_fb.push(p);
+        let mut ctx_fb = RunContext {
+            store: &store,
+            config: &cfg,
+            run_id: &run_id,
+            data_dir: &data_dir.0,
+            project_root: &work_dir.0,
+            seq: store.next_event_seq(&run_id).unwrap(),
+            max_attempts: 1,
+            max_tool_calls: 20,
+            cancel_flag: None,
+            permission_policy: &policy,
+            approval_handler: None,
+            session_id: Some("sess-old-provider".to_owned()),
+            cached_quota_snapshot: Some(snapshot),
+            fetch_live_quota_for_fallback: false,
+            adapter_retry_max: 1,
+            backoff_base_ms: 1,
+            backoff_cap_ms: 10,
+            fallback_adapter_factory: Some(&factory),
+            on_progress: &mut on_prog_fb,
+        };
+        let delta_req = AdapterRequest {
+            prompt: "Delta feedback only".to_owned(),
+            working_dir: work_dir.0.clone(),
+            role_instructions: None,
+        };
+        let fb_res = ctx_fb
+            .run_agent(
+                "worker",
+                &always_rl,
+                &delta_req,
+                Some("FULL TASK + feedback"),
+                Some("sess-old-provider"),
+            )
+            .expect("fallback succeeds");
+        assert!(fb_res.error.is_none());
+        assert_eq!(fb_res.output_text, "Completed via antigravity");
+        let captured = captured_fallback_prompts.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, CliKind::Antigravity);
+        assert_eq!(captured[0].1, "FULL TASK + feedback");
+        assert!(progress_fb.iter().any(|p| matches!(
+            p,
+            RunProgress::Agent {
+                role,
+                event: AgentEvent::TextDelta { text }
+            } if role == "system" && text.contains("[fallback]") && text.contains("antigravity")
+        )));
+    }
+
+    #[test]
+    fn frozen_system_prompt_stays_stable_while_turn_context_updates() {
+        struct CaptureBothAdapter {
+            seen_system: RefCell<Vec<Option<String>>>,
+            seen_prompts: RefCell<Vec<String>>,
+        }
+
+        impl CliAdapter for CaptureBothAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_system
+                    .borrow_mut()
+                    .push(request.role_instructions.clone());
+                self.seen_prompts.borrow_mut().push(request.prompt.clone());
+                on_event(AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    session_id: Some("sess-frozen".to_owned()),
+                });
+                on_event(AgentEvent::TextDelta {
+                    text: "Ack".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project_dir = TempDirGuard::new("dingo-frozen-proj");
+        let data_dir = TempDirGuard::new("dingo-frozen-data");
+        fs::write(project_dir.0.join("AGENTS.md"), "Static project rule.").expect("AGENTS.md");
+
+        let adapter = CaptureBothAdapter {
+            seen_system: RefCell::new(Vec::new()),
+            seen_prompts: RefCell::new(Vec::new()),
+        };
+
+        let first = execute_run(
+            &store,
+            &adapter,
+            None,
+            &RunOptions {
+                project_root: project_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Turn one question".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 20,
+                verify_commands: vec![],
+                role_instructions: Some("Custom role body".to_owned()),
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("turn 1");
+
+        // Mutate volatile state between turns: add memory, .remember/now.md, and a custom role.
+        store
+            .add_memory(
+                &project_dir.0,
+                Some(&first.id),
+                crate::store::MemoryKind::Decision,
+                "Use WAL mode",
+                "WAL keeps concurrent reads fast",
+                &[],
+                &[],
+                true,
+            )
+            .expect("add memory");
+        fs::create_dir_all(project_dir.0.join(".remember")).expect("mkdir .remember");
+        fs::write(
+            project_dir.0.join(".remember/now.md"),
+            "Next step: wire auth\n",
+        )
+        .expect("write now.md");
+        crate::config::create_role(
+            &project_dir.0,
+            false,
+            "qa",
+            "Writes regression tests",
+            "Focus on edge cases.",
+            None,
+            None,
+        )
+        .expect("create qa role");
+
+        let _second = continue_run(
+            &store,
+            &first.id,
+            &adapter,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Turn two follow-up".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 20,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: Some("Custom role body".to_owned()),
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("turn 2");
+
+        let systems = adapter.seen_system.borrow();
+        let prompts = adapter.seen_prompts.borrow();
+        assert_eq!(systems.len(), 2);
+        assert_eq!(
+            systems[0], systems[1],
+            "frozen system prompt must remain byte-for-byte identical across turns"
+        );
+        let sys_text = systems[0].as_deref().expect("system instructions present");
+        assert!(sys_text.contains("Static project rule."));
+        assert!(!sys_text.contains("Use WAL mode"));
+        assert!(!sys_text.contains("Writes regression tests"));
+
+        assert!(prompts[1].contains("<dingo-turn-context>"));
+        assert!(prompts[1].contains("Use WAL mode"));
+        assert!(prompts[1].contains("Next step: wire auth"));
+        assert!(prompts[1].contains("Writes regression tests"));
+        assert!(prompts[1].contains("Turn two follow-up"));
+    }
+
+    #[test]
+    fn delta_retry_prompt_omits_initial_task_when_session_active() {
+        struct SessionRetryAdapter {
+            seen_prompts: RefCell<Vec<String>>,
+            seen_sessions: RefCell<Vec<Option<String>>>,
+        }
+
+        impl CliAdapter for SessionRetryAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::ClaudeOauth
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.run_with_session(request, None, on_event)
+            }
+
+            fn run_with_session(
+                &self,
+                request: &AdapterRequest,
+                resume_session_id: Option<&str>,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let call_idx = self.seen_prompts.borrow().len();
+                self.seen_prompts.borrow_mut().push(request.prompt.clone());
+                self.seen_sessions
+                    .borrow_mut()
+                    .push(resume_session_id.map(ToOwned::to_owned));
+                on_event(AgentEvent::Started {
+                    cli: CliKind::ClaudeOauth,
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    session_id: Some("api-sess-42".to_owned()),
+                });
+                if call_idx == 1 {
+                    fs::write(request.working_dir.join("delta.flag"), "ok")?;
+                }
+                on_event(AgentEvent::TextDelta {
+                    text: format!("Attempt {}", call_idx + 1),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-delta-work");
+        let data_dir = TempDirGuard::new("dingo-delta-data");
+        let adapter = SessionRetryAdapter {
+            seen_prompts: RefCell::new(Vec::new()),
+            seen_sessions: RefCell::new(Vec::new()),
+        };
+
+        let record = execute_run(
+            &store,
+            &adapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "UNIQUE_ORIGINAL_TASK_MARKER create delta.flag".to_owned(),
+                worker: CliKind::ClaudeOauth,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 1,
+                max_tool_calls: 20,
+                verify_commands: vec!["test -f delta.flag".to_owned()],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run with delta retry");
+
+        assert_eq!(record.status, RunStatus::Completed);
+        let prompts = adapter.seen_prompts.borrow();
+        let sessions = adapter.seen_sessions.borrow();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(*sessions, vec![None, Some("api-sess-42".to_owned())]);
+        assert!(prompts[0].contains("UNIQUE_ORIGINAL_TASK_MARKER"));
+        assert!(
+            !prompts[1].contains("UNIQUE_ORIGINAL_TASK_MARKER"),
+            "retry with active session should send concise delta feedback only, got: {}",
+            prompts[1]
+        );
+        assert!(prompts[1].contains("test -f delta.flag"));
+    }
+
+    #[test]
+    fn auto_compact_uses_model_context_window_and_filters_by_role() {
+        let now = now_ms();
+        let run = RunRecord {
+            routing: None,
+            id: "run-ac-role".to_owned(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            project_root: PathBuf::from("/tmp/proj"),
+            prompt: "Work".to_owned(),
+            worker: CliKind::Antigravity,
+            reviewer: Some(CliKind::Claude),
+            status: RunStatus::Completed,
+            merge_policy: MergePolicy::ManualApproval,
+            // Cumulative billing sum across turns intentionally huge: must NOT be used.
+            input_tokens: 900_000,
+            output_tokens: 50_000,
+            cache_read_tokens: 400_000,
+            cache_write_tokens: 0,
+            session_id: Some("sess-1".to_owned()),
+            compacted_context: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            summary: None,
+            error: None,
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            name: Some("Atlas".to_owned()),
+        };
+
+        let cfg = ProjectConfig::default();
+
+        // When no events exist for the role, never fall back to cumulative billing totals.
+        assert_eq!(latest_context_tokens(&[], &run), 0);
+
+        // Reviewer usage after worker usage must be ignored (R-E9).
+        let events = vec![
+            StoredEvent {
+                seq: 0,
+                role: "worker".to_owned(),
+                event: AgentEvent::Started {
+                    cli: CliKind::Antigravity,
+                    model: Some("gemini-2.5-pro".to_owned()),
+                    session_id: Some("sess-1".to_owned()),
+                },
+                created_at_ms: now,
+            },
+            StoredEvent {
+                seq: 1,
+                role: "worker".to_owned(),
+                event: AgentEvent::Usage {
+                    input_tokens: 100_000,
+                    output_tokens: 1_000,
+                    cache_read_tokens: 70_000,
+                    cache_write_tokens: 0,
+                },
+                created_at_ms: now,
+            },
+            StoredEvent {
+                seq: 2,
+                role: "reviewer".to_owned(),
+                event: AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    session_id: None,
+                },
+                created_at_ms: now,
+            },
+            StoredEvent {
+                seq: 3,
+                role: "reviewer".to_owned(),
+                event: AgentEvent::Usage {
+                    input_tokens: 195_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                created_at_ms: now,
+            },
+        ];
+
+        let (used, window, threshold) =
+            resolve_auto_compact_params(&events, &run, &cfg, 200_000, 99);
+        let mut codex = run.clone();
+        codex.worker = CliKind::Codex;
+        let (total, limit, pct) = resolve_auto_compact_params(&events, &codex, &cfg, 200_000, 80);
+        assert_eq!(total, 0, "Codex turn totals are not a context measurement");
+        assert!(!should_auto_compact(total, limit, pct));
+
+        assert_eq!(used, 170_000, "must ignore reviewer usage and billing sum");
+        assert_eq!(window, 1_000_000, "gemini-2.5-pro has 1M context window");
+        assert_eq!(threshold, 95, "threshold must be clamped to <= 95");
+        assert!(
+            !should_auto_compact(used, window, threshold),
+            "170k / 1M must not auto-compact"
+        );
+
+        // Same 170k tokens on claude-sonnet-5-5 (200k window) DOES trigger auto-compact at 80%.
+        let claude_events = vec![
+            StoredEvent {
+                seq: 0,
+                role: "worker".to_owned(),
+                event: AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    session_id: Some("sess-2".to_owned()),
+                },
+                created_at_ms: now,
+            },
+            StoredEvent {
+                seq: 1,
+                role: "worker".to_owned(),
+                event: AgentEvent::Usage {
+                    input_tokens: 170_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                created_at_ms: now,
+            },
+        ];
+        let (used_c, window_c, threshold_c) =
+            resolve_auto_compact_params(&claude_events, &run, &cfg, 200_000, 80);
+        assert_eq!(used_c, 170_000);
+        assert_eq!(window_c, 200_000);
+        assert_eq!(threshold_c, 80);
+        assert!(should_auto_compact(used_c, window_c, threshold_c));
+
+        // After compaction marker, stale pre-compaction usage is ignored.
+        let mut post_compact = claude_events;
+        post_compact.push(StoredEvent {
+            seq: 2,
+            role: "system".to_owned(),
+            event: AgentEvent::Completed {
+                summary: Some("[compacted context saved; next turn starts fresh]".to_owned()),
+            },
+            created_at_ms: now,
+        });
+        assert_eq!(latest_context_tokens(&post_compact, &run), 0);
+    }
+
+    #[test]
+    fn pid_heartbeat_lifecycle_and_stale_run_recovery() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-pid-work");
+        let data_dir = TempDirGuard::new("dingo-pid-data");
+
+        struct PidCheckingAdapter {
+            store: SqliteStore,
+            observed_pid: RefCell<Option<u32>>,
+        }
+
+        impl CliAdapter for PidCheckingAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::OpenCode
+            }
+
+            fn run(
+                &self,
+                _request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let ctx = crate::tools::current_run_context().expect("run context active");
+                let pid = self.store.get_run_pid(&ctx.run_id).expect("get pid");
+                *self.observed_pid.borrow_mut() = pid;
+                on_event(AgentEvent::TextDelta {
+                    text: "Checked PID".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let adapter = PidCheckingAdapter {
+            store: store.clone(),
+            observed_pid: RefCell::new(None),
+        };
+        let run = execute_run(
+            &store,
+            &adapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Check PID".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 20,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+
+        assert_eq!(*adapter.observed_pid.borrow(), Some(std::process::id()));
+        assert_eq!(
+            store.get_run_pid(&run.id).expect("get pid after exit"),
+            None,
+            "PID must be cleared when execute_run returns"
+        );
+
+        // Simulate a crashed direct run with a dead PID and verify recover_stale_direct_runs recovers it.
+        let crashed_id = "run-crashed-direct-1".to_owned();
+        store
+            .insert_run(&RunRecord {
+                routing: None,
+                id: crashed_id.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                project_root: work_dir.0.clone(),
+                prompt: "Crashed run".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                status: RunStatus::Running,
+                merge_policy: MergePolicy::ManualApproval,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                session_id: None,
+                compacted_context: None,
+                created_at_ms: now_ms(),
+                updated_at_ms: now_ms(),
+                summary: None,
+                error: None,
+                worktree_path: None,
+                branch_name: None,
+                base_branch: None,
+                name: Some("Orion".to_owned()),
+            })
+            .expect("insert crashed run");
+        store
+            .set_run_pid(&crashed_id, Some(999_999))
+            .expect("set dead pid");
+
+        let recovered = recover_stale_direct_runs(&store).expect("recover stale runs");
+        assert_eq!(recovered, vec![crashed_id.clone()]);
+        let after = store.get_run(&crashed_id).expect("get").expect("exists");
+        assert_eq!(after.status, RunStatus::Failed);
+        assert_eq!(store.get_run_pid(&crashed_id).expect("pid"), None);
+    }
+
+    #[test]
+    fn auto_merge_runs_on_finish_hooks_in_project_root_and_continue_run_finalizes() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-fin-repo");
+        let data_dir = TempDirGuard::new("dingo-fin-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::create_dir_all(repo_dir.0.join(".dingo")).expect("mkdir .dingo");
+        fs::write(
+            repo_dir.0.join(".dingo/config.toml"),
+            r#"
+[hooks]
+on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
+"#,
+        )
+        .expect("write config.toml");
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::Completed {
+                summary: Some("Added merged.txt".to_owned()),
+            }]],
+        );
+        worker.write_file_on_call = Some(("merged.txt", "from worktree\n"));
+
+        let record = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Add merged.txt".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::AutoMerge,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 20,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("execute_run with auto-merge and on_finish");
+
+        assert_eq!(record.status, RunStatus::Completed);
+        assert!(repo_dir.0.join("merged.txt").exists());
+        let hook_cwd = fs::read_to_string(repo_dir.0.join("hook_cwd.txt"))
+            .expect("on_finish hook ran in project_root after worktree removal");
+        let expected_root = fs::canonicalize(&repo_dir.0).expect("canonical repo_dir");
+        let actual_cwd = fs::canonicalize(hook_cwd.trim()).expect("canonical hook cwd");
+        assert_eq!(actual_cwd, expected_root);
+
+        // Verify continue_run also executes on_finish hooks consistently.
+        fs::remove_file(repo_dir.0.join("hook_cwd.txt")).expect("remove marker");
+        let cont_worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Continued".to_owned(),
+            }]],
+        );
+        let cont = continue_run(
+            &store,
+            &record.id,
+            &cont_worker,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Follow up".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 20,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("continue_run");
+        assert_eq!(cont.status, RunStatus::Completed);
+        assert!(
+            repo_dir.0.join("hook_cwd.txt").exists(),
+            "continue_run must execute on_finish hooks"
+        );
+    }
+}

@@ -1,0 +1,175 @@
+#![cfg(unix)]
+
+use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CodexAdapter};
+use dingo_core::permissions::ApprovalRequest;
+use dingo_core::tools::{enter_run_context, ToolRunContext};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// Script a bidirectional app-server. Commands in the transcript are data only.
+const SERVER: &str = r#"#!/bin/sh
+set -eu
+check() { case "$1" in *"$2"*) ;; *) echo "missing: $2" >&2; exit 2 ;; esac; }
+check "$*" "app-server"
+check "$*" "mcp_servers.dingo_session"
+IFS= read -r msg; check "$msg" '"method":"initialize"'
+echo '{"id":1,"result":{}}'
+IFS= read -r msg; check "$msg" '"method":"initialized"'
+IFS= read -r msg; check "$msg" '"approvalPolicy":"on-request"'
+check "$msg" '"sandbox":"workspace-write"'
+case "$msg" in
+  *thread/resume*) check "$msg" '"threadId":"session-1"' ;;
+  *) check "$msg" '"method":"thread/start"' ;;
+esac
+echo '{"id":2,"result":{"thread":{"id":"session-1"},"model":"test-model"}}'
+IFS= read -r msg; check "$msg" '"method":"turn/start"'
+check "$msg" '"threadId":"session-1"'
+check "$msg" '"model":"test-model"'
+check "$msg" 'test prompt'
+echo '{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}'
+ask() {
+    printf '%s\n' "$1"
+    IFS= read -r reply
+    check "$reply" "$2"
+    check "$reply" "$3"
+}
+echo '{"method":"item/started","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"1","type":"commandExecution","command":"docker ps"}}}'
+ask '{"method":"item/commandExecution/requestApproval","id":"a","params":{"threadId":"session-1","turnId":"turn-1","itemId":"1","reason":"List containers"}}' '"id":"a"' '"decision":"accept"'
+ask '{"method":"item/commandExecution/requestApproval","id":19,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"2","command":"curl http://localhost:8080"}}' '"id":19' '"decision":"decline"'
+ask '{"method":"item/commandExecution/requestApproval","id":20,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"3","command":"sudo echo forbidden"}}' '"id":20' '"decision":"decline"'
+ask '{"method":"item/commandExecution/requestApproval","id":21,"params":{"threadId":"session-1","turnId":"wrong","itemId":"4","command":"docker ps"}}' '"id":21' '"decision":"decline"'
+ask '{"method":"item/commandExecution/requestApproval","id":22,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"5","networkApprovalContext":{"host":"localhost","protocol":"http","port":8080}}}' '"id":22' '"decision":"accept"'
+ask '{"method":"item/commandExecution/requestApproval","id":23,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"6","command":"docker ps","availableDecisions":["acceptForSession","decline"]}}' '"id":23' '"decision":"decline"'
+ask '{"method":"item/permissions/requestApproval","id":24,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"7","permissions":{"network":{"enabled":true}}}}' '"id":24' '"permissions":{}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"session-1","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":20,"cachedInputTokens":5,"outputTokens":3}}}}'
+echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"2","type":"commandExecution","command":"curl http://localhost:8080","status":"declined"}}}'
+echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"out","type":"agentMessage","text":"done"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"session-1","turn":{"id":"turn-1","status":"completed"}}}'
+"#;
+
+fn run_mock(
+    script: &str,
+    resume: Option<&str>,
+    read_only: bool,
+    cancel: Arc<AtomicBool>,
+    handler: impl Fn(ApprovalRequest) -> bool + Send + Sync + 'static,
+) -> Result<Vec<AgentEvent>, AdapterError> {
+    let root = std::env::temp_dir().join(format!("dingo-approval-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let binary = root.join("mock-server");
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let adapter = CodexAdapter::with_binary(&binary)
+        .with_model("test-model")
+        .with_timeouts(Some(Duration::from_secs(8)), Some(Duration::from_secs(1)));
+    let _guard = enter_run_context(ToolRunContext {
+        run_id: "run".into(),
+        data_dir: root.join("data"),
+        project_root: root.clone(),
+        read_only,
+        max_tool_calls: 10,
+        cancel_flag: Some(cancel),
+        permission_policy: Default::default(),
+        approval_handler: Some(Arc::new(handler)),
+    });
+    let mut events = Vec::new();
+    let result = adapter.run_with_session(
+        &AdapterRequest {
+            working_dir: root.clone(),
+            prompt: "test prompt".into(),
+            role_instructions: None,
+        },
+        resume,
+        &mut |ev| events.push(ev),
+    );
+    fs::remove_dir_all(root).unwrap();
+    result.map(|_| events)
+}
+
+#[test]
+fn writable_codex_turn_round_trips_each_decision_on_start_and_resume() {
+    for resume in [None, Some("session-1")] {
+        let approvals = Arc::new(Mutex::new(Vec::<ApprovalRequest>::new()));
+        let seen = approvals.clone();
+        let events = run_mock(SERVER, resume, false, Arc::default(), move |req| {
+            let mut list = seen.lock().unwrap();
+            list.push(req);
+            if resume.is_none() && list.len() == 1 {
+                // A human reply can arrive after the normal idle timeout.
+                std::thread::sleep(Duration::from_millis(1250));
+            }
+            list.len() != 2
+        })
+        .unwrap();
+        let list = approvals.lock().unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Usage {
+                input_tokens: 15,
+                output_tokens: 3,
+                cache_read_tokens: 5,
+                ..
+            }
+        )));
+        assert!(list.iter().all(|r| r.run_id == "run"));
+        assert_ne!(list[0].request_id, list[1].request_id);
+        assert!(list[0].input_preview.contains("docker ps"));
+        assert!(list[1].input_preview.contains("localhost:8080"));
+        assert!(
+            list[2].input_preview.contains("localhost") && list[2].input_preview.contains("8080")
+        );
+        assert!(
+            matches!(events.first(), Some(AgentEvent::Started {session_id:Some(id), ..}) if id=="session-1")
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolResult { is_error: true, .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta{text} if text=="done")));
+        assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
+    }
+}
+
+#[test]
+fn cancellation_while_awaiting_approval_ends_the_turn() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let result = run_mock(SERVER, None, false, cancel.clone(), move |_| {
+        cancel.store(true, Ordering::Release);
+        true
+    });
+    assert!(matches!(result, Err(AdapterError::Cancelled)));
+}
+
+#[test]
+fn read_only_turn_cannot_request_escalation() {
+    let script = r#"#!/bin/sh
+set -eu
+test "$1" = exec
+test "$3" = --sandbox
+test "$4" = read-only
+echo '{"type":"turn.completed"}'
+"#;
+    let events = run_mock(script, None, true, Arc::default(), |_| {
+        panic!("unexpected approval")
+    })
+    .unwrap();
+    assert!(matches!(events.as_slice(), [AgentEvent::Completed { .. }]));
+}
+
+#[test]
+fn unexpected_eof_is_not_a_successful_turn() {
+    let err = run_mock(
+        "#!/bin/sh\nread -r msg\n",
+        None,
+        false,
+        Arc::default(),
+        |_| false,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("before turn/completed"), "{err}");
+}

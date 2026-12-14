@@ -1,0 +1,2298 @@
+//! MCP (Model Context Protocol) server discovery, repo trust gating, per-tool schemas,
+//! and JSON-RPC 2.0 client supporting stdio and HTTP/SSE transports.
+
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+use crate::config::resolve_data_dir;
+use crate::process::{
+    configure_process_group, kill_process_group_immediate, terminate_process_group,
+};
+use crate::tools::ToolOutput;
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_TOOL_TEXT_BYTES: usize = 32 * 1024;
+const POLL_SLICE: Duration = Duration::from_millis(100);
+const STDIO_KILL_GRACE: Duration = Duration::from_millis(200);
+const TRUSTED_MCP_FILENAME: &str = "trusted_mcp.json";
+
+/// Default per-request timeout in seconds for MCP JSON-RPC calls.
+pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Transport protocol used by an MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransportKind {
+    Stdio,
+    Http,
+    Sse,
+}
+
+impl McpTransportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::Sse => "sse",
+        }
+    }
+}
+
+/// Configuration for one MCP server entry in `mcp.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub disabled: bool,
+    #[serde(default, alias = "type", skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(skip)]
+    pub from_repo: bool,
+    #[serde(skip)]
+    pub repo_root: Option<PathBuf>,
+    #[serde(skip)]
+    pub server_name: Option<String>,
+}
+
+impl McpServerConfig {
+    /// Resolves the effective transport kind for this server configuration.
+    pub fn resolved_transport(&self) -> Result<McpTransportKind, McpError> {
+        if let Some(raw) = self
+            .transport
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match raw.to_ascii_lowercase().as_str() {
+                "stdio" => Ok(McpTransportKind::Stdio),
+                "http" | "streamable-http" | "streamable_http" | "streamablehttp" => {
+                    Ok(McpTransportKind::Http)
+                }
+                "sse" => Ok(McpTransportKind::Sse),
+                other => Err(McpError::Protocol(format!(
+                    "unsupported MCP transport '{other}'"
+                ))),
+            }
+        } else if self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|u| !u.is_empty())
+            && self.command.trim().is_empty()
+        {
+            Ok(McpTransportKind::Http)
+        } else {
+            Ok(McpTransportKind::Stdio)
+        }
+    }
+
+    /// Returns the per-request timeout derived from `timeout_secs` (defaulting to 30s).
+    pub fn request_timeout(&self) -> Duration {
+        let secs = self.timeout_secs.unwrap_or(DEFAULT_MCP_TIMEOUT_SECS).max(1);
+        Duration::from_secs(secs)
+    }
+
+    fn has_valid_endpoint(&self) -> bool {
+        match self.resolved_transport() {
+            Ok(McpTransportKind::Stdio) => !self.command.trim().is_empty(),
+            Ok(McpTransportKind::Http | McpTransportKind::Sse) => self
+                .url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty()),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Top-level `mcp.json` schema (`{ "mcpServers": { ... } }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct McpConfigFile {
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// Metadata describing one tool exposed by an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, alias = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// Individual MCP tool definition ready for direct schema registration with an LLM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandedMcpTool {
+    pub qualified_name: String,
+    pub server: String,
+    pub tool_name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// Persisted trust record for a repository-defined MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedMcpEntry {
+    pub project_root: String,
+    pub server: String,
+    pub fingerprint: String,
+    pub trusted_at_unix: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct TrustedMcpFile {
+    entries: Vec<TrustedMcpEntry>,
+}
+
+/// Options controlling [`McpClient::connect_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct McpConnectOptions {
+    pub timeout: Option<Duration>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub data_dir: Option<PathBuf>,
+    pub project_root: Option<PathBuf>,
+    pub server_name: Option<String>,
+    pub allow_untrusted_repo: bool,
+}
+
+/// Errors returned while connecting to or invoking an MCP server.
+#[derive(Debug, Error)]
+pub enum McpError {
+    #[error("I/O error communicating with MCP server: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid JSON from MCP server: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("MCP server '{0}' is not configured")]
+    ServerNotFound(String),
+
+    #[error("MCP protocol error: {0}")]
+    Protocol(String),
+
+    #[error("MCP RPC error {code}: {message}")]
+    RpcError { code: i64, message: String },
+
+    #[error("MCP request '{method}' timed out after {:.2}s", timeout.as_secs_f64())]
+    Timeout { method: String, timeout: Duration },
+
+    #[error("MCP request '{method}' was cancelled")]
+    Cancelled { method: String },
+
+    #[error("MCP server '{server}' is defined by the repository and is not trusted. {hint}")]
+    UntrustedServer { server: String, hint: String },
+
+    #[error("HTTP error communicating with MCP server: {0}")]
+    Http(String),
+}
+
+/// Discovers enabled MCP servers for `project_root` using `$HOME/.claude.json`,
+/// `$HOME/.dingo/mcp.json`, `<project>/.mcp.json`, and `<project>/.dingo/mcp.json`
+/// (later overrides earlier).
+pub fn discover_mcp_servers(project_root: &Path) -> BTreeMap<String, McpServerConfig> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    discover_mcp_servers_with(home.as_deref(), project_root)
+}
+
+/// Discovers MCP servers with an explicit optional `home_dir` override for deterministic testing.
+pub fn discover_mcp_servers_with(
+    home_dir: Option<&Path>,
+    project_root: &Path,
+) -> BTreeMap<String, McpServerConfig> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(home) = home_dir {
+        candidates.push((home.join(".claude.json"), false));
+        candidates.push((home.join(".dingo").join("mcp.json"), false));
+    }
+    candidates.push((project_root.join(".mcp.json"), true));
+    candidates.push((project_root.join(".dingo").join("mcp.json"), true));
+
+    let mut merged: BTreeMap<String, McpServerConfig> = BTreeMap::new();
+    for (path, is_repo_config) in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<McpConfigFile>(&raw) else {
+            continue;
+        };
+        for (name, mut cfg) in parsed.mcp_servers {
+            cfg.from_repo = is_repo_config;
+            cfg.repo_root = if is_repo_config {
+                Some(project_root.to_path_buf())
+            } else {
+                None
+            };
+            cfg.server_name = Some(name.clone());
+            merged.insert(name, cfg);
+        }
+    }
+
+    merged.retain(|_, cfg| !cfg.disabled && cfg.has_valid_endpoint());
+    merged
+}
+
+/// Serializes discovered MCP servers into Claude Code's `--mcp-config` JSON payload.
+pub fn to_claude_mcp_config_json(servers: &BTreeMap<String, McpServerConfig>) -> String {
+    let mut map = serde_json::Map::new();
+    for (name, cfg) in servers {
+        let entry = match cfg.resolved_transport().unwrap_or(McpTransportKind::Stdio) {
+            McpTransportKind::Stdio => json!({
+                "command": cfg.command,
+                "args": cfg.args,
+                "env": cfg.env,
+            }),
+            kind @ (McpTransportKind::Http | McpTransportKind::Sse) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_owned(), Value::String(kind.as_str().to_owned()));
+                if let Some(url) = cfg.url.as_deref() {
+                    obj.insert("url".to_owned(), Value::String(url.to_owned()));
+                }
+                if !cfg.headers.is_empty() {
+                    obj.insert(
+                        "headers".to_owned(),
+                        serde_json::to_value(&cfg.headers).unwrap_or_else(|_| json!({})),
+                    );
+                }
+                Value::Object(obj)
+            }
+        };
+        map.insert(name.clone(), entry);
+    }
+    json!({ "mcpServers": map }).to_string()
+}
+
+/// Formats a compact catalog of configured MCP servers for prompt injection.
+pub fn format_mcp_catalog(servers: &BTreeMap<String, McpServerConfig>) -> String {
+    let mut out = String::new();
+    for (name, cfg) in servers {
+        match cfg.resolved_transport().unwrap_or(McpTransportKind::Stdio) {
+            McpTransportKind::Stdio => {
+                let args = if cfg.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", cfg.args.join(" "))
+                };
+                let _ = writeln!(out, "- {name}: {}{args}", cfg.command);
+            }
+            kind @ (McpTransportKind::Http | McpTransportKind::Sse) => {
+                let url = cfg.url.as_deref().unwrap_or("");
+                let _ = writeln!(out, "- {name}: [{}] {url}", kind.as_str());
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Repo-defined MCP server trust confirmation
+// ---------------------------------------------------------------------------
+
+fn canonical_root_string(project_root: &Path) -> String {
+    fs::canonicalize(project_root)
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn trusted_mcp_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TRUSTED_MCP_FILENAME)
+}
+
+/// Computes a deterministic SHA-256 fingerprint for an MCP server configuration within `project_root`.
+pub fn server_fingerprint(project_root: &Path, name: &str, cfg: &McpServerConfig) -> String {
+    let canonical_root = canonical_root_string(project_root);
+    let transport = cfg
+        .resolved_transport()
+        .map(McpTransportKind::as_str)
+        .unwrap_or_else(|_| cfg.transport.as_deref().unwrap_or(""));
+
+    let mut data = Vec::new();
+    push_lp_str(&mut data, "v1");
+    push_lp_str(&mut data, &canonical_root);
+    push_lp_str(&mut data, name);
+    push_lp_str(&mut data, transport);
+    push_lp_str(&mut data, &cfg.command);
+    data.extend_from_slice(&(cfg.args.len() as u64).to_le_bytes());
+    for arg in &cfg.args {
+        push_lp_str(&mut data, arg);
+    }
+    push_lp_str(&mut data, cfg.url.as_deref().unwrap_or(""));
+    data.extend_from_slice(&(cfg.env.len() as u64).to_le_bytes());
+    for (k, v) in &cfg.env {
+        push_lp_str(&mut data, k);
+        push_lp_str(&mut data, v);
+    }
+    data.extend_from_slice(&(cfg.headers.len() as u64).to_le_bytes());
+    for (k, v) in &cfg.headers {
+        push_lp_str(&mut data, k);
+        push_lp_str(&mut data, v);
+    }
+
+    sha256_hex(&data)
+}
+
+fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn load_trusted_file(data_dir: &Path) -> Result<TrustedMcpFile, McpError> {
+    let path = trusted_mcp_path(data_dir);
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(TrustedMcpFile::default());
+            }
+            Ok(serde_json::from_str(&raw)?)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(TrustedMcpFile::default()),
+        Err(err) => Err(McpError::Io(err)),
+    }
+}
+
+fn write_trusted_file_atomic(data_dir: &Path, file: &TrustedMcpFile) -> Result<(), McpError> {
+    let path = trusted_mcp_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let content = serde_json::to_string_pretty(file)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        ".{TRUSTED_MCP_FILENAME}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut handle = opts.open(&tmp_path)?;
+    handle.write_all(content.as_bytes())?;
+    handle.write_all(b"\n")?;
+    let _ = handle.sync_all();
+    drop(handle);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
+/// Checks whether a repository-defined MCP server is explicitly trusted with a matching fingerprint.
+pub fn is_repo_server_trusted(
+    data_dir: &Path,
+    project_root: &Path,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> bool {
+    let Ok(store) = load_trusted_file(data_dir) else {
+        return false;
+    };
+    let canonical_root = canonical_root_string(project_root);
+    let expected_fp = server_fingerprint(project_root, name, cfg);
+    store.entries.iter().any(|entry| {
+        entry.project_root == canonical_root
+            && entry.server == name
+            && entry.fingerprint == expected_fp
+    })
+}
+
+/// Records trust for a repository-defined MCP server in `<data_dir>/trusted_mcp.json`.
+pub fn trust_repo_server(
+    data_dir: &Path,
+    project_root: &Path,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> Result<(), McpError> {
+    let mut store = load_trusted_file(data_dir)?;
+    let canonical_root = canonical_root_string(project_root);
+    let fingerprint = server_fingerprint(project_root, name, cfg);
+    let trusted_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let transport = cfg
+        .resolved_transport()
+        .map(McpTransportKind::as_str)
+        .unwrap_or("stdio")
+        .to_owned();
+
+    store
+        .entries
+        .retain(|e| !(e.project_root == canonical_root && e.server == name));
+    store.entries.push(TrustedMcpEntry {
+        project_root: canonical_root,
+        server: name.to_owned(),
+        fingerprint,
+        trusted_at_unix,
+        transport,
+        command: cfg.command.clone(),
+        url: cfg.url.clone(),
+    });
+    write_trusted_file_atomic(data_dir, &store)
+}
+
+/// Removes trust for a repository-defined MCP server from `<data_dir>/trusted_mcp.json`.
+/// Returns `Ok(true)` if an entry was removed, or `Ok(false)` if none existed.
+pub fn untrust_repo_server(
+    data_dir: &Path,
+    project_root: &Path,
+    name: &str,
+) -> Result<bool, McpError> {
+    let path = trusted_mcp_path(data_dir);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut store = load_trusted_file(data_dir)?;
+    let canonical_root = canonical_root_string(project_root);
+    let raw_root = project_root.to_string_lossy();
+    let before = store.entries.len();
+    store.entries.retain(|e| {
+        !(e.server == name && (e.project_root == canonical_root || e.project_root == raw_root))
+    });
+    if store.entries.len() == before {
+        return Ok(false);
+    }
+    write_trusted_file_atomic(data_dir, &store)?;
+    Ok(true)
+}
+
+/// Lists all persisted trusted repository MCP servers from `<data_dir>/trusted_mcp.json`.
+pub fn list_trusted_servers(data_dir: &Path) -> Result<Vec<TrustedMcpEntry>, McpError> {
+    Ok(load_trusted_file(data_dir)?.entries)
+}
+
+fn verify_repo_trust(
+    cfg: &McpServerConfig,
+    working_dir: &Path,
+    options: &McpConnectOptions,
+) -> Result<(), McpError> {
+    if !cfg.from_repo || options.allow_untrusted_repo {
+        return Ok(());
+    }
+
+    let server_name = options
+        .server_name
+        .as_deref()
+        .or(cfg.server_name.as_deref())
+        .unwrap_or("<unnamed>");
+    let project_root = options
+        .project_root
+        .as_deref()
+        .or(cfg.repo_root.as_deref())
+        .unwrap_or(working_dir);
+    let resolved_data_dir = match options.data_dir.as_ref() {
+        Some(dir) => Some(dir.clone()),
+        None => resolve_data_dir().ok(),
+    };
+
+    let trusted = resolved_data_dir
+        .as_deref()
+        .is_some_and(|dir| is_repo_server_trusted(dir, project_root, server_name, cfg));
+
+    if !trusted {
+        return Err(McpError::UntrustedServer {
+            server: server_name.to_owned(),
+            hint: format!(
+                "Review its definition in .mcp.json / .dingo/mcp.json and trust it via `trust_repo_server` or `dingo mcp trust {server_name}`."
+            ),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Per-tool expanded naming
+// ---------------------------------------------------------------------------
+
+fn sanitize_mcp_segment(raw: &str, collapse_double_underscore: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            ch
+        } else {
+            '_'
+        };
+        if collapse_double_underscore && mapped == '_' && out.ends_with('_') {
+            continue;
+        }
+        out.push(mapped);
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Builds a sanitized, namespaced tool name (`mcp__<server>__<tool>`) for an MCP tool.
+pub fn expanded_tool_name(server: &str, tool_name: &str) -> String {
+    let s = sanitize_mcp_segment(server, true);
+    let t = sanitize_mcp_segment(tool_name, false);
+    format!("mcp__{s}__{t}")
+}
+
+/// Parses an expanded tool name (`mcp__<server>__<tool>`) back into `(server, tool_name)`.
+pub fn parse_expanded_tool_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server, tool))
+}
+
+fn normalize_input_schema(schema: Value) -> Value {
+    match schema {
+        Value::Object(mut map) => {
+            map.entry("type".to_owned())
+                .or_insert_with(|| Value::String("object".to_owned()));
+            map.entry("properties".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            Value::Object(map)
+        }
+        _ => json!({
+            "type": "object",
+            "properties": {}
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transports & McpClient
+// ---------------------------------------------------------------------------
+
+struct StdioTransport {
+    child: Option<Child>,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout_rx: mpsc::Receiver<io::Result<String>>,
+    kill_grace: Duration,
+}
+
+impl StdioTransport {
+    fn spawn(cfg: &McpServerConfig, working_dir: &Path) -> Result<Self, McpError> {
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
+            .envs(&cfg.env)
+            .current_dir(working_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_process_group(&mut cmd);
+
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| McpError::Protocol("MCP child process missing stdin pipe".to_owned()))?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            McpError::Protocol("MCP child process missing stdout pipe".to_owned())
+        })?;
+        let stdout_rx = spawn_stdout_reader(stdout);
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::new(stdin)),
+            stdout_rx,
+            kill_grace: STDIO_KILL_GRACE,
+        })
+    }
+
+    fn write_json_line(&mut self, payload: &Value) -> Result<(), McpError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| McpError::Protocol("MCP stdio transport is closed".to_owned()))?;
+        let line = serde_json::to_string(payload)?;
+        writeln!(stdin, "{line}")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn terminate(&mut self) {
+        // Drop stdin first so any child blocked on reading stdin receives EOF.
+        let _ = self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            terminate_process_group(pid, self.kill_grace);
+            let _ = child.kill();
+            let _ = child.wait();
+            kill_process_group_immediate(pid);
+        }
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn spawn_stdout_reader(stdout: ChildStdout) -> mpsc::Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+struct HttpTransport {
+    url: String,
+    headers: BTreeMap<String, String>,
+    session_id: Option<String>,
+    agent: ureq::Agent,
+    agent_timeout: Duration,
+}
+
+impl HttpTransport {
+    fn new(cfg: &McpServerConfig, timeout: Duration) -> Result<Self, McpError> {
+        let url = cfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                McpError::Protocol("HTTP/SSE MCP server configuration missing 'url'".to_owned())
+            })?
+            .to_owned();
+        Ok(Self {
+            url,
+            headers: cfg.headers.clone(),
+            session_id: None,
+            agent: build_http_agent(timeout),
+            agent_timeout: timeout,
+        })
+    }
+
+    fn agent_for_timeout(&mut self, timeout: Duration) -> &ureq::Agent {
+        if self.agent_timeout != timeout {
+            self.agent = build_http_agent(timeout);
+            self.agent_timeout = timeout;
+        }
+        &self.agent
+    }
+
+    fn post_payload(
+        &mut self,
+        payload: &Value,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<ureq::Response, McpError> {
+        let body = serde_json::to_string(payload)?;
+        let url = self.url.clone();
+        let headers = self.headers.clone();
+        let session_id = self.session_id.clone();
+
+        let agent = self.agent_for_timeout(timeout);
+        let mut req = agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json, text/event-stream");
+        for (k, v) in &headers {
+            req = req.set(k, v);
+        }
+        if let Some(sid) = session_id.as_deref() {
+            req = req.set("Mcp-Session-Id", sid);
+        }
+
+        match req.send_string(&body) {
+            Ok(resp) => {
+                if let Some(sid) = resp.header("Mcp-Session-Id") {
+                    let trimmed = sid.trim();
+                    if !trimmed.is_empty() {
+                        self.session_id = Some(trimmed.to_owned());
+                    }
+                }
+                Ok(resp)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                let snippet = text.trim();
+                if snippet.is_empty() {
+                    Err(McpError::Http(format!("HTTP status {code}")))
+                } else {
+                    Err(McpError::Http(format!("HTTP status {code}: {snippet}")))
+                }
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                if is_ureq_timeout(&transport) {
+                    Err(McpError::Timeout {
+                        method: method.to_owned(),
+                        timeout,
+                    })
+                } else {
+                    Err(McpError::Http(transport.to_string()))
+                }
+            }
+        }
+    }
+
+    fn send_notification(
+        &mut self,
+        payload: &Value,
+        method: &str,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), McpError> {
+        if is_cancelled(cancel) {
+            return Err(McpError::Cancelled {
+                method: method.to_owned(),
+            });
+        }
+        let _ = self.post_payload(payload, method, timeout)?;
+        Ok(())
+    }
+
+    fn send_request(
+        &mut self,
+        id: u64,
+        payload: &Value,
+        method: &str,
+        timeout: Duration,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Value, McpError> {
+        let deadline = Instant::now() + timeout;
+        if is_cancelled(cancel) {
+            return Err(McpError::Cancelled {
+                method: method.to_owned(),
+            });
+        }
+
+        let resp = self.post_payload(payload, method, timeout)?;
+        let content_type = resp.content_type().to_ascii_lowercase();
+
+        if content_type.contains("text/event-stream") {
+            let reader = BufReader::new(resp.into_reader());
+            return self.read_sse_response(reader, id, method, timeout, deadline, cancel);
+        }
+
+        let body = resp.into_string().map_err(|err| {
+            if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::WouldBlock {
+                McpError::Timeout {
+                    method: method.to_owned(),
+                    timeout,
+                }
+            } else {
+                McpError::Io(err)
+            }
+        })?;
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::Protocol(format!(
+                "MCP HTTP server returned empty body for '{method}'"
+            )));
+        }
+
+        // Handle servers that send SSE payloads even without setting text/event-stream.
+        if trimmed.starts_with("data:") || trimmed.starts_with("event:") {
+            let reader = BufReader::new(io::Cursor::new(trimmed.as_bytes()));
+            return self.read_sse_response(reader, id, method, timeout, deadline, cancel);
+        }
+
+        let parsed: Value = serde_json::from_str(trimmed)?;
+        match extract_jsonrpc_response(&parsed, id) {
+            Some(result) => result,
+            None => Err(McpError::Protocol(format!(
+                "MCP HTTP server response did not contain JSON-RPC id {id} for '{method}'"
+            ))),
+        }
+    }
+
+    fn read_sse_response<R: BufRead>(
+        &mut self,
+        mut reader: R,
+        expected_id: u64,
+        method: &str,
+        timeout: Duration,
+        deadline: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Value, McpError> {
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+
+        loop {
+            if is_cancelled(cancel) {
+                return Err(McpError::Cancelled {
+                    method: method.to_owned(),
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(McpError::Timeout {
+                    method: method.to_owned(),
+                    timeout,
+                });
+            }
+
+            line.clear();
+            let bytes = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(err)
+                    if err.kind() == io::ErrorKind::TimedOut
+                        || err.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    return Err(McpError::Timeout {
+                        method: method.to_owned(),
+                        timeout,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(McpError::Io(err)),
+            };
+
+            if bytes == 0 {
+                if !data_lines.is_empty() {
+                    let event_payload = data_lines.join("\n");
+                    if let Some(res) =
+                        self.handle_sse_event_payload(&event_payload, expected_id, deadline)?
+                    {
+                        return res;
+                    }
+                }
+                return Err(McpError::Protocol(format!(
+                    "MCP SSE stream ended before response for '{method}'"
+                )));
+            }
+
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                if !data_lines.is_empty() {
+                    let event_payload = data_lines.join("\n");
+                    data_lines.clear();
+                    if let Some(res) =
+                        self.handle_sse_event_payload(&event_payload, expected_id, deadline)?
+                    {
+                        return res;
+                    }
+                }
+                continue;
+            }
+
+            if trimmed.starts_with(':') {
+                continue;
+            }
+
+            if let Some(rest) = trimmed.strip_prefix("data:") {
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                data_lines.push(value.to_owned());
+            }
+        }
+    }
+
+    fn handle_sse_event_payload(
+        &mut self,
+        payload: &str,
+        expected_id: u64,
+        deadline: Instant,
+    ) -> Result<Option<Result<Value, McpError>>, McpError> {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(None);
+        };
+
+        if let Some(reply) = server_request_reply(&msg) {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(200));
+            let _ = self.post_payload(&reply, "server-request-reply", remaining);
+            return Ok(None);
+        }
+
+        if let Some(res) = extract_jsonrpc_response(&msg, expected_id) {
+            return Ok(Some(res));
+        }
+
+        Ok(None)
+    }
+}
+
+fn build_http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(timeout)
+        .build()
+}
+
+fn is_ureq_timeout(transport: &ureq::Transport) -> bool {
+    if let Some(source) = std::error::Error::source(transport) {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = transport.to_string().to_ascii_lowercase();
+    msg.contains("timed out") || msg.contains("timeout")
+}
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Builds an immediate JSON-RPC 2.0 response if `msg` is a server-initiated request
+/// (i.e., a JSON object containing both a non-null `"id"` and a string `"method"`).
+fn server_request_reply(msg: &Value) -> Option<Value> {
+    let obj = msg.as_object()?;
+    let req_id = obj.get("id").filter(|v| !v.is_null())?;
+    let req_method = obj.get("method").and_then(Value::as_str)?;
+    if req_method == "ping" {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }))
+    } else {
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": "Method not found"
+            }
+        }))
+    }
+}
+
+fn extract_jsonrpc_response(msg: &Value, expected_id: u64) -> Option<Result<Value, McpError>> {
+    if let Some(arr) = msg.as_array() {
+        for item in arr {
+            if let Some(found) = extract_jsonrpc_response(item, expected_id) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+
+    let obj = msg.as_object()?;
+    // Ignore notifications and server-initiated requests.
+    if obj.contains_key("method") {
+        return None;
+    }
+    let matches_id = obj.get("id").and_then(Value::as_u64) == Some(expected_id);
+    if !matches_id {
+        return None;
+    }
+
+    if let Some(err) = obj.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown MCP error")
+            .to_owned();
+        return Some(Err(McpError::RpcError { code, message }));
+    }
+    Some(Ok(obj.get("result").cloned().unwrap_or(Value::Null)))
+}
+
+enum McpTransport {
+    Stdio(StdioTransport),
+    Http(HttpTransport),
+}
+
+/// Stateful JSON-RPC 2.0 client driving a single stdio or HTTP/SSE MCP server.
+pub struct McpClient {
+    transport: McpTransport,
+    timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    next_id: u64,
+}
+
+impl McpClient {
+    /// Connects to the configured MCP server in `working_dir` and completes the `initialize` handshake.
+    ///
+    /// Repo-defined servers (`cfg.from_repo == true`) are rejected with [`McpError::UntrustedServer`]
+    /// unless recorded as trusted via [`trust_repo_server`].
+    pub fn connect(cfg: &McpServerConfig, working_dir: &Path) -> Result<Self, McpError> {
+        Self::connect_with_options(cfg, working_dir, McpConnectOptions::default())
+    }
+
+    /// Connects to the configured MCP server with explicit timeout, cancellation, and trust options.
+    pub fn connect_with_options(
+        cfg: &McpServerConfig,
+        working_dir: &Path,
+        options: McpConnectOptions,
+    ) -> Result<Self, McpError> {
+        verify_repo_trust(cfg, working_dir, &options)?;
+
+        let timeout = options.timeout.unwrap_or_else(|| cfg.request_timeout());
+        let transport = match cfg.resolved_transport()? {
+            McpTransportKind::Stdio => {
+                McpTransport::Stdio(StdioTransport::spawn(cfg, working_dir)?)
+            }
+            McpTransportKind::Http | McpTransportKind::Sse => {
+                McpTransport::Http(HttpTransport::new(cfg, timeout)?)
+            }
+        };
+
+        let mut client = Self {
+            transport,
+            timeout,
+            cancel: options.cancel,
+            next_id: 1,
+        };
+
+        let _ = client.send_request(
+            "initialize",
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "dingo",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+            None,
+            None,
+        )?;
+        client.send_notification("notifications/initialized", json!({}), None, None)?;
+
+        Ok(client)
+    }
+
+    /// Overrides the default per-request timeout for subsequent calls on this client.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Sets or clears a cooperative cancellation flag checked during requests.
+    pub fn set_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
+        self.cancel = cancel;
+    }
+
+    /// Returns the HTTP `Mcp-Session-Id` negotiated with the server, if any.
+    pub fn session_id(&self) -> Option<&str> {
+        match &self.transport {
+            McpTransport::Http(http) => http.session_id.as_deref(),
+            McpTransport::Stdio(_) => None,
+        }
+    }
+
+    /// Queries `tools/list` from the connected MCP server.
+    pub fn list_tools(&mut self) -> Result<Vec<McpToolDef>, McpError> {
+        self.list_tools_with_options(None, None)
+    }
+
+    /// Queries `tools/list` with optional per-call timeout and cancellation overrides.
+    pub fn list_tools_with_options(
+        &mut self,
+        timeout: Option<Duration>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<McpToolDef>, McpError> {
+        let result = self.send_request("tools/list", json!({}), timeout, cancel)?;
+        let Some(arr) = result.get("tools").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut tools = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let def: McpToolDef = serde_json::from_value(entry.clone())?;
+            tools.push(def);
+        }
+        Ok(tools)
+    }
+
+    /// Invokes `tools/call` on the connected MCP server and normalizes text output into [`ToolOutput`].
+    pub fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<ToolOutput, McpError> {
+        self.call_tool_with_options(tool_name, arguments, None, None)
+    }
+
+    /// Invokes `tools/call` with optional per-call timeout and cancellation overrides.
+    pub fn call_tool_with_options(
+        &mut self,
+        tool_name: &str,
+        arguments: Value,
+        timeout: Option<Duration>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<ToolOutput, McpError> {
+        let args = if arguments.is_null() {
+            json!({})
+        } else {
+            arguments
+        };
+        let result = self.send_request(
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": args,
+            }),
+            timeout,
+            cancel,
+        )?;
+
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut parts = Vec::new();
+        if let Some(content) = result.get("content").and_then(Value::as_array) {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        parts.push(text.to_owned());
+                        continue;
+                    }
+                }
+                parts.push(block.to_string());
+            }
+        }
+        let mut output = if parts.is_empty() {
+            result.to_string()
+        } else {
+            parts.join("\n")
+        };
+        if output.len() > MAX_TOOL_TEXT_BYTES {
+            let mut end = MAX_TOOL_TEXT_BYTES;
+            while !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.truncate(end);
+            output.push_str("\n… [mcp output truncated]");
+        }
+
+        Ok(ToolOutput { output, is_error })
+    }
+
+    fn send_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout_override: Option<Duration>,
+        cancel_override: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), McpError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let timeout = timeout_override.unwrap_or(self.timeout);
+        let cancel = cancel_override.or(self.cancel.as_ref());
+
+        match &mut self.transport {
+            McpTransport::Stdio(stdio) => stdio.write_json_line(&payload),
+            McpTransport::Http(http) => http.send_notification(&payload, method, timeout, cancel),
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout_override: Option<Duration>,
+        cancel_override: Option<&Arc<AtomicBool>>,
+    ) -> Result<Value, McpError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let timeout = timeout_override.unwrap_or(self.timeout);
+        let cancel = cancel_override.or(self.cancel.as_ref());
+
+        match &mut self.transport {
+            McpTransport::Stdio(stdio) => {
+                if is_cancelled(cancel) {
+                    stdio.terminate();
+                    return Err(McpError::Cancelled {
+                        method: method.to_owned(),
+                    });
+                }
+                stdio.write_json_line(&payload)?;
+
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if is_cancelled(cancel) {
+                        stdio.terminate();
+                        return Err(McpError::Cancelled {
+                            method: method.to_owned(),
+                        });
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        stdio.terminate();
+                        return Err(McpError::Timeout {
+                            method: method.to_owned(),
+                            timeout,
+                        });
+                    }
+
+                    let slice = deadline.saturating_duration_since(now).min(POLL_SLICE);
+                    match stdio.stdout_rx.recv_timeout(slice) {
+                        Ok(Ok(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+
+                            if let Some(reply) = server_request_reply(&msg) {
+                                stdio.write_json_line(&reply)?;
+                                continue;
+                            }
+
+                            if let Some(res) = extract_jsonrpc_response(&msg, id) {
+                                return res;
+                            }
+                        }
+                        Ok(Err(io_err)) => return Err(McpError::Io(io_err)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(McpError::Protocol(format!(
+                                "MCP server closed stdout while awaiting response for '{method}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            McpTransport::Http(http) => http.send_request(id, &payload, method, timeout, cancel),
+        }
+    }
+}
+
+/// Lazy per-run pool reusing connected [`McpClient`] instances across tool calls.
+pub struct McpSessionPool {
+    project_root: PathBuf,
+    working_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    configs: BTreeMap<String, McpServerConfig>,
+    clients: HashMap<String, McpClient>,
+    expanded_index: HashMap<String, (String, String)>,
+    allow_untrusted_repo: bool,
+    timeout_override: Option<Duration>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl McpSessionPool {
+    /// Discovers MCP servers for `project_root` and prepares a lazy pool running in `working_dir`.
+    pub fn new(project_root: &Path, working_dir: &Path) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            working_dir: working_dir.to_path_buf(),
+            data_dir: resolve_data_dir().ok(),
+            configs: discover_mcp_servers(project_root),
+            clients: HashMap::new(),
+            expanded_index: HashMap::new(),
+            allow_untrusted_repo: false,
+            timeout_override: None,
+            cancel: None,
+        }
+    }
+
+    /// Discovers MCP servers for `project_root` using an explicit `data_dir` for trust lookups.
+    pub fn new_with_data_dir(project_root: &Path, working_dir: &Path, data_dir: PathBuf) -> Self {
+        let mut pool = Self::new(project_root, working_dir);
+        pool.data_dir = Some(data_dir);
+        pool
+    }
+
+    /// Creates a pool from explicit server configurations (useful for deterministic tests).
+    pub fn with_configs(
+        project_root: &Path,
+        working_dir: &Path,
+        configs: BTreeMap<String, McpServerConfig>,
+    ) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            working_dir: working_dir.to_path_buf(),
+            data_dir: resolve_data_dir().ok(),
+            configs,
+            clients: HashMap::new(),
+            expanded_index: HashMap::new(),
+            allow_untrusted_repo: false,
+            timeout_override: None,
+            cancel: None,
+        }
+    }
+
+    /// Overrides the data directory used to check `<data_dir>/trusted_mcp.json`.
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Allows or blocks untrusted repository-defined servers (for tests or interactive approval).
+    pub fn allow_untrusted_repo_servers(mut self, allow: bool) -> Self {
+        self.allow_untrusted_repo = allow;
+        self
+    }
+
+    /// Overrides the per-request timeout for all clients created by this pool.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
+        for client in self.clients.values_mut() {
+            client.set_timeout(timeout);
+        }
+        self
+    }
+
+    /// Sets a cooperative cancellation flag propagated to clients in this pool.
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        for client in self.clients.values_mut() {
+            client.set_cancel_flag(Some(Arc::clone(&cancel)));
+        }
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn client_for(&mut self, server: &str) -> Result<&mut McpClient, McpError> {
+        if !self.clients.contains_key(server) {
+            let cfg = self
+                .configs
+                .get(server)
+                .ok_or_else(|| McpError::ServerNotFound(server.to_owned()))?
+                .clone();
+            let options = McpConnectOptions {
+                timeout: self.timeout_override,
+                cancel: self.cancel.clone(),
+                data_dir: self.data_dir.clone(),
+                project_root: Some(self.project_root.clone()),
+                server_name: Some(server.to_owned()),
+                allow_untrusted_repo: self.allow_untrusted_repo,
+            };
+            let client = McpClient::connect_with_options(&cfg, &self.working_dir, options)?;
+            self.clients.insert(server.to_owned(), client);
+        }
+        self.clients
+            .get_mut(server)
+            .ok_or_else(|| McpError::ServerNotFound(server.to_owned()))
+    }
+
+    /// Lists tools from one named MCP server, or across all discovered MCP servers when `None`.
+    pub fn list_tools(&mut self, server: Option<&str>) -> Result<Value, McpError> {
+        if let Some(name) = server.map(str::trim).filter(|s| !s.is_empty()) {
+            let tools = self.client_for(name)?.list_tools()?;
+            return Ok(json!({
+                "server": name,
+                "tools": tools,
+            }));
+        }
+
+        let names: Vec<String> = self.configs.keys().cloned().collect();
+        let mut servers_map = serde_json::Map::new();
+        for name in names {
+            let entry = match self.client_for(&name).and_then(|c| c.list_tools()) {
+                Ok(tools) => serde_json::to_value(tools).unwrap_or(Value::Array(Vec::new())),
+                Err(err) => json!({ "error": err.to_string() }),
+            };
+            servers_map.insert(name, entry);
+        }
+        Ok(json!({ "servers": servers_map }))
+    }
+
+    /// Discovers tools from all reachable, trusted MCP servers and returns one
+    /// [`ExpandedMcpTool`] per tool with its own individual JSON input schema.
+    pub fn expanded_tool_definitions(&mut self) -> Vec<ExpandedMcpTool> {
+        let names: Vec<String> = self.configs.keys().cloned().collect();
+        let mut expanded = Vec::new();
+        for server in names {
+            let Ok(tools) = self.client_for(&server).and_then(|c| c.list_tools()) else {
+                continue;
+            };
+            for def in tools {
+                let qualified_name = expanded_tool_name(&server, &def.name);
+                let description = def
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("MCP tool '{}' from server '{server}'", def.name));
+                let input_schema = normalize_input_schema(def.input_schema);
+                self.expanded_index
+                    .insert(qualified_name.clone(), (server.clone(), def.name.clone()));
+                expanded.push(ExpandedMcpTool {
+                    qualified_name,
+                    server: server.clone(),
+                    tool_name: def.name,
+                    description,
+                    input_schema,
+                });
+            }
+        }
+        expanded
+    }
+
+    /// Calls `tool` on `server` with `arguments`, connecting lazily on first invocation.
+    pub fn call_tool(
+        &mut self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<ToolOutput, McpError> {
+        self.client_for(server)?.call_tool(tool, arguments)
+    }
+
+    /// Calls an MCP tool using its expanded `mcp__<server>__<tool>` qualified name.
+    pub fn call_expanded_tool(
+        &mut self,
+        qualified_name: &str,
+        arguments: Value,
+    ) -> Result<ToolOutput, McpError> {
+        if let Some((server, tool)) = self.expanded_index.get(qualified_name).cloned() {
+            return self.call_tool(&server, &tool, arguments);
+        }
+        let Some((server, tool)) = parse_expanded_tool_name(qualified_name) else {
+            return Err(McpError::Protocol(format!(
+                "invalid expanded MCP tool name '{qualified_name}'"
+            )));
+        };
+        self.call_tool(server, tool, arguments)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust SHA-256 (FIPS 180-4) for deterministic trust fingerprints
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len() + 72);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python_stdio_config(script: &str) -> McpServerConfig {
+        McpServerConfig {
+            command: "python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sha256_matches_standard_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn discovers_mcp_servers_with_project_precedence_and_disabled_filter() {
+        let home = TempDirGuard::new("dingo-mcp-home");
+        let project = TempDirGuard::new("dingo-mcp-proj");
+
+        fs::write(
+            home.0.join(".claude.json"),
+            r#"{"numStartups":4,"mcpServers":{"claude_only":{"command":"claude-mcp"},"alpha":{"command":"alpha-claude"}}}"#,
+        )
+        .expect("write ~/.claude.json");
+
+        fs::create_dir_all(home.0.join(".dingo")).expect("create global .dingo");
+        fs::write(
+            home.0.join(".dingo/mcp.json"),
+            r#"{"mcpServers":{"alpha":{"command":"alpha-global"},"beta":{"command":"beta-cmd"}}}"#,
+        )
+        .expect("write global mcp.json");
+
+        fs::write(
+            project.0.join(".mcp.json"),
+            r#"{"mcpServers":{"alpha":{"command":"alpha-dotmcp","args":["--stdio"]}}}"#,
+        )
+        .expect("write project .mcp.json");
+
+        fs::create_dir_all(project.0.join(".dingo")).expect("create proj .dingo");
+        fs::write(
+            project.0.join(".dingo/mcp.json"),
+            r#"{"mcpServers":{"beta":{"command":"beta-cmd","disabled":true},"gamma":{"command":"gamma-cmd"},"remote":{"transport":"http","url":"https://mcp.example.com/rpc"}}}"#,
+        )
+        .expect("write proj .dingo/mcp.json");
+
+        let servers = discover_mcp_servers_with(Some(&home.0), &project.0);
+        assert_eq!(servers.len(), 4);
+        assert_eq!(servers["claude_only"].command, "claude-mcp");
+        assert!(!servers["claude_only"].from_repo);
+        assert_eq!(servers["alpha"].command, "alpha-dotmcp");
+        assert_eq!(servers["alpha"].args, vec!["--stdio"]);
+        assert!(servers["alpha"].from_repo);
+        assert_eq!(servers["gamma"].command, "gamma-cmd");
+        assert!(servers["gamma"].from_repo);
+        assert_eq!(
+            servers["remote"].url.as_deref(),
+            Some("https://mcp.example.com/rpc")
+        );
+        assert!(servers["remote"].from_repo);
+        assert!(!servers.contains_key("beta"));
+
+        let claude_json = to_claude_mcp_config_json(&servers);
+        assert!(claude_json.contains("\"alpha-dotmcp\""));
+        assert!(claude_json.contains("\"https://mcp.example.com/rpc\""));
+        assert!(!claude_json.contains("disabled"));
+
+        let catalog = format_mcp_catalog(&servers);
+        assert!(catalog.contains("- alpha: alpha-dotmcp --stdio"));
+        assert!(catalog.contains("- gamma: gamma-cmd"));
+        assert!(catalog.contains("- remote: [http] https://mcp.example.com/rpc"));
+    }
+
+    #[test]
+    fn stdio_mcp_client_handshake_list_and_call_against_mock_server() {
+        let dir = TempDirGuard::new("dingo-mcp-client");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "echo", "description": "Echo input", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}}), flush=True)
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"echo:{args.get('text', '')}"}], "isError": False}}), flush=True)
+"#;
+
+        let cfg = python_stdio_config(script);
+
+        let mut client = McpClient::connect(&cfg, &dir.0).expect("connect mock mcp server");
+        let tools = client.list_tools().expect("list tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        assert_eq!(tools[0].description.as_deref(), Some("Echo input"));
+
+        let out = client
+            .call_tool("echo", json!({ "text": "hello mcp" }))
+            .expect("call echo tool");
+        assert!(!out.is_error);
+        assert_eq!(out.output, "echo:hello mcp");
+    }
+
+    #[test]
+    fn stdio_timeout_and_cancel_kill_hanging_server_quickly() {
+        let dir = TempDirGuard::new("dingo-mcp-timeout");
+        let script = r#"
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/call":
+        time.sleep(30)
+"#;
+
+        // 1. Timeout test
+        let cfg = python_stdio_config(script);
+        let mut client = McpClient::connect(&cfg, &dir.0).expect("connect hanging server");
+        let started = Instant::now();
+        let err = client
+            .call_tool_with_options("hang", json!({}), Some(Duration::from_millis(300)), None)
+            .expect_err("expected timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, McpError::Timeout { ref method, .. } if method == "tools/call"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout kill took too long: {elapsed:?}"
+        );
+
+        // 2. Cancellation test
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let mut client2 = McpClient::connect(&cfg, &dir.0).expect("connect hanging server 2");
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let err2 = client2
+            .call_tool_with_options(
+                "hang",
+                json!({}),
+                Some(Duration::from_secs(10)),
+                Some(&cancel),
+            )
+            .expect_err("expected cancellation");
+        let elapsed2 = started.elapsed();
+        assert!(
+            matches!(err2, McpError::Cancelled { ref method } if method == "tools/call"),
+            "unexpected error: {err2:?}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "cancel kill took too long: {elapsed2:?}"
+        );
+    }
+
+    #[test]
+    fn responds_to_server_initiated_ping_and_unknown_methods_without_deadlock() {
+        let dir = TempDirGuard::new("dingo-mcp-server-req");
+        let script = r#"
+import json, sys
+
+def read_msg():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if raw:
+            return json.loads(raw)
+    return None
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/call":
+        # Send a notification (should be ignored)
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}), flush=True)
+        # Send a server-initiated ping with colliding id and await client reply
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "method": "ping"}), flush=True)
+        ping_reply = read_msg()
+        # Send an unknown server-initiated request and await client -32601 error reply
+        print(json.dumps({"jsonrpc": "2.0", "id": "srv-unknown-1", "method": "sampling/createMessage", "params": {}}), flush=True)
+        unknown_reply = read_msg()
+        summary = json.dumps({"ping": ping_reply, "unknown": unknown_reply})
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": summary}], "isError": False}}), flush=True)
+"#;
+
+        let cfg = python_stdio_config(script);
+        let mut client = McpClient::connect(&cfg, &dir.0).expect("connect mock server");
+        let out = client
+            .call_tool("check", json!({}))
+            .expect("call tool with server-initiated requests");
+        let parsed: Value = serde_json::from_str(&out.output).expect("parse summary JSON");
+
+        assert_eq!(parsed["ping"]["jsonrpc"], "2.0");
+        assert_eq!(parsed["ping"]["result"], json!({}));
+        assert_eq!(parsed["unknown"]["jsonrpc"], "2.0");
+        assert_eq!(parsed["unknown"]["id"], "srv-unknown-1");
+        assert_eq!(parsed["unknown"]["error"]["code"], -32601);
+        assert_eq!(parsed["unknown"]["error"]["message"], "Method not found");
+    }
+
+    #[test]
+    fn repo_server_trust_gating_and_fingerprint_invalidation() {
+        let data_dir = TempDirGuard::new("dingo-mcp-trust-data");
+        let project = TempDirGuard::new("dingo-mcp-trust-proj");
+
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "ping_tool", "description": "Ping", "inputSchema": {"type": "object"}}]}}), flush=True)
+"#;
+
+        fs::write(
+            project.0.join(".mcp.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "repo_srv": {
+                        "command": "python3",
+                        "args": ["-u", "-c", script]
+                    }
+                }
+            }))
+            .expect("serialize .mcp.json"),
+        )
+        .expect("write .mcp.json");
+
+        let discovered = discover_mcp_servers_with(None, &project.0);
+        let cfg = discovered.get("repo_srv").expect("repo_srv discovered");
+        assert!(cfg.from_repo);
+        assert!(!is_repo_server_trusted(
+            &data_dir.0,
+            &project.0,
+            "repo_srv",
+            cfg
+        ));
+
+        // Untrusted repo server must also be rejected by direct McpClient::connect
+        let direct_err = McpClient::connect_with_options(
+            cfg,
+            &project.0,
+            McpConnectOptions {
+                data_dir: Some(data_dir.0.clone()),
+                project_root: Some(project.0.clone()),
+                server_name: Some("repo_srv".to_owned()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("direct connect must reject untrusted repo server");
+        assert!(
+            matches!(direct_err, McpError::UntrustedServer { ref server, .. } if server == "repo_srv")
+        );
+
+        // User-global servers (from_repo == false) remain trusted by default
+        let mut global_cfg = cfg.clone();
+        global_cfg.from_repo = false;
+        let mut global_client =
+            McpClient::connect(&global_cfg, &project.0).expect("global server connects by default");
+        assert_eq!(global_client.list_tools().expect("global list").len(), 1);
+        drop(global_client);
+
+        // Untrusted repo server must be rejected by McpSessionPool
+        let mut pool = McpSessionPool::with_configs(&project.0, &project.0, discovered.clone())
+            .with_data_dir(data_dir.0.clone());
+        let err = pool
+            .list_tools(Some("repo_srv"))
+            .expect_err("untrusted repo server must fail");
+        assert!(
+            matches!(err, McpError::UntrustedServer { ref server, .. } if server == "repo_srv")
+        );
+
+        // Trust the repo server and check permissions on Unix
+        trust_repo_server(&data_dir.0, &project.0, "repo_srv", cfg).expect("trust repo server");
+        assert!(is_repo_server_trusted(
+            &data_dir.0,
+            &project.0,
+            "repo_srv",
+            cfg
+        ));
+        let listed = list_trusted_servers(&data_dir.0).expect("list trusted");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].server, "repo_srv");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data_dir.0.join(TRUSTED_MCP_FILENAME))
+                .expect("stat trusted_mcp.json")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Now connecting via pool succeeds
+        let tools_val = pool
+            .list_tools(Some("repo_srv"))
+            .expect("trusted repo server should succeed");
+        assert_eq!(tools_val["tools"][0]["name"], "ping_tool");
+
+        // Changing args/command alters the fingerprint and invalidates trust
+        let mut modified = cfg.clone();
+        modified.args.push("--evil".to_owned());
+        assert!(!is_repo_server_trusted(
+            &data_dir.0,
+            &project.0,
+            "repo_srv",
+            &modified
+        ));
+        let mut modified_map = BTreeMap::new();
+        modified_map.insert("repo_srv".to_owned(), modified);
+        let mut pool2 = McpSessionPool::with_configs(&project.0, &project.0, modified_map)
+            .with_data_dir(data_dir.0.clone());
+        let err2 = pool2
+            .list_tools(Some("repo_srv"))
+            .expect_err("fingerprint change must invalidate trust");
+        assert!(matches!(err2, McpError::UntrustedServer { .. }));
+
+        // Untrust removes the entry cleanly
+        assert!(untrust_repo_server(&data_dir.0, &project.0, "repo_srv").expect("untrust"));
+        assert!(!untrust_repo_server(&data_dir.0, &project.0, "repo_srv").expect("second untrust"));
+        assert!(list_trusted_servers(&data_dir.0)
+            .expect("list empty")
+            .is_empty());
+    }
+
+    #[test]
+    fn expanded_tool_names_roundtrip_and_pool_schemas() {
+        assert_eq!(
+            expanded_tool_name("github", "create_issue"),
+            "mcp__github__create_issue"
+        );
+        assert_eq!(
+            parse_expanded_tool_name("mcp__github__create_issue"),
+            Some(("github", "create_issue"))
+        );
+        assert_eq!(
+            expanded_tool_name("my.server__v1", "list/items"),
+            "mcp__my_server_v1__list_items"
+        );
+        assert_eq!(
+            parse_expanded_tool_name("mcp__my_server_v1__list_items"),
+            Some(("my_server_v1", "list_items"))
+        );
+        assert_eq!(parse_expanded_tool_name("mcp__only_server"), None);
+        assert_eq!(parse_expanded_tool_name("mcp____tool"), None);
+        assert_eq!(parse_expanded_tool_name("mcp__server__"), None);
+        assert_eq!(parse_expanded_tool_name("other__a__b"), None);
+
+        let dir = TempDirGuard::new("dingo-mcp-expanded");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "search_docs", "description": "Search project docs", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+            {"name": "health", "inputSchema": None}
+        ]}}), flush=True)
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name")
+        args = msg.get("params", {}).get("arguments", {})
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"{name}:{args.get('query', 'ok')}"}], "isError": False}}), flush=True)
+"#;
+
+        let mut configs = BTreeMap::new();
+        configs.insert("docs.srv".to_owned(), python_stdio_config(script));
+        let mut pool = McpSessionPool::with_configs(&dir.0, &dir.0, configs);
+
+        let defs = pool.expanded_tool_definitions();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].qualified_name, "mcp__docs_srv__search_docs");
+        assert_eq!(defs[0].server, "docs.srv");
+        assert_eq!(defs[0].tool_name, "search_docs");
+        assert_eq!(defs[0].description, "Search project docs");
+        assert_eq!(
+            defs[0].input_schema["properties"]["query"]["type"],
+            "string"
+        );
+
+        assert_eq!(defs[1].qualified_name, "mcp__docs_srv__health");
+        assert_eq!(defs[1].input_schema["type"], "object");
+
+        let out = pool
+            .call_expanded_tool("mcp__docs_srv__search_docs", json!({ "query": "mcp" }))
+            .expect("call expanded tool");
+        assert_eq!(out.output, "search_docs:mcp");
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (HashMap<String, String>, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end;
+        loop {
+            let n = stream.read(&mut chunk).expect("read http request");
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut headers = HashMap::new();
+        for line in header_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).expect("read http body");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        (
+            headers,
+            String::from_utf8_lossy(&body[..content_len.min(body.len())]).into_owned(),
+        )
+    }
+
+    #[test]
+    fn http_json_and_sse_transports_work_against_local_tcp_server() {
+        let dir = TempDirGuard::new("dingo-mcp-http");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_handle = thread::spawn(move || {
+            // Serve 4 requests:
+            // 1. initialize -> JSON + Mcp-Session-Id
+            // 2. notifications/initialized -> 202 Accepted
+            // 3. tools/list -> SSE stream with notification + response
+            // 4. tools/call -> SSE stream with response
+            for expected_step in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let (headers, body) = read_http_request(&mut stream);
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer test-secret")
+                );
+                let msg: Value = serde_json::from_str(&body).expect("parse request json");
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match (expected_step, method) {
+                    (0, "initialize") => {
+                        let resp_body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"protocolVersion": "2024-11-05", "capabilities": {}}
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(raw.as_bytes()).expect("write init resp");
+                    }
+                    (1, "notifications/initialized") => {
+                        assert_eq!(
+                            headers.get("mcp-session-id").map(String::as_str),
+                            Some("sess-42")
+                        );
+                        let raw = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(raw.as_bytes()).expect("write notif resp");
+                    }
+                    (2, "tools/list") => {
+                        assert_eq!(
+                            headers.get("mcp-session-id").map(String::as_str),
+                            Some("sess-42")
+                        );
+                        let notif = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info"}});
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "remote_sum",
+                                    "description": "Add two numbers",
+                                    "inputSchema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}
+                                }]
+                            }
+                        });
+                        let sse_body = format!(
+                            ": keepalive\n\nevent: message\ndata: {notif}\n\nevent: message\ndata: {resp}\n\n"
+                        );
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse_body.len(),
+                            sse_body
+                        );
+                        stream
+                            .write_all(raw.as_bytes())
+                            .expect("write sse list resp");
+                    }
+                    (3, "tools/call") => {
+                        assert_eq!(
+                            headers.get("mcp-session-id").map(String::as_str),
+                            Some("sess-42")
+                        );
+                        let args = &msg["params"]["arguments"];
+                        let sum = args["a"].as_i64().unwrap_or(0) + args["b"].as_i64().unwrap_or(0);
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": format!("sum={sum}")}],
+                                "isError": false
+                            }
+                        });
+                        let sse_body = format!("data: {resp}\n\n");
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse_body.len(),
+                            sse_body
+                        );
+                        stream
+                            .write_all(raw.as_bytes())
+                            .expect("write sse call resp");
+                    }
+                    other => panic!("unexpected HTTP request step/method: {other:?}"),
+                }
+            }
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer test-secret".to_owned());
+        let cfg = McpServerConfig {
+            transport: Some("http".to_owned()),
+            url: Some(format!("http://{addr}/mcp")),
+            headers,
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+
+        let mut client = McpClient::connect(&cfg, &dir.0).expect("connect http mcp server");
+        assert_eq!(client.session_id(), Some("sess-42"));
+
+        let tools = client.list_tools().expect("list tools via SSE");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "remote_sum");
+
+        let out = client
+            .call_tool("remote_sum", json!({ "a": 19, "b": 23 }))
+            .expect("call tool via SSE");
+        assert!(!out.is_error);
+        assert_eq!(out.output, "sum=42");
+
+        server_handle
+            .join()
+            .expect("mock http server finished cleanly");
+    }
+
+    #[test]
+    fn http_plain_json_call_and_timeout_work_against_local_tcp_server() {
+        let dir = TempDirGuard::new("dingo-mcp-http-json");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server_handle = thread::spawn(move || {
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let (_headers, body) = read_http_request(&mut stream);
+                let msg: Value = serde_json::from_str(&body).expect("parse request json");
+                let id = msg.get("id").cloned();
+                match step {
+                    0 => {
+                        let resp_body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"protocolVersion": "2024-11-05", "capabilities": {}}
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(raw.as_bytes()).expect("write init");
+                    }
+                    1 => {
+                        let raw = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        stream.write_all(raw.as_bytes()).expect("write notif");
+                    }
+                    2 => {
+                        let resp_body = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": "json-ok"}],
+                                "isError": false
+                            }
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        stream.write_all(raw.as_bytes()).expect("write json call");
+                    }
+                    3 => {
+                        // Stall longer than client timeout
+                        thread::sleep(Duration::from_millis(800));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let cfg = McpServerConfig {
+            transport: Some("http".to_owned()),
+            url: Some(format!("http://{addr}/rpc")),
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+        let mut client = McpClient::connect(&cfg, &dir.0).expect("connect json http server");
+        let out = client.call_tool("echo", json!({})).expect("call json tool");
+        assert_eq!(out.output, "json-ok");
+
+        let err = client
+            .call_tool_with_options("slow", json!({}), Some(Duration::from_millis(200)), None)
+            .expect_err("slow http call must time out");
+        assert!(matches!(err, McpError::Timeout { ref method, .. } if method == "tools/call"));
+
+        server_handle.join().expect("mock json server finished");
+    }
+}

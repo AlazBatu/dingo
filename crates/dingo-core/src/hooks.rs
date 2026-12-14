@@ -1,0 +1,1126 @@
+//! Lifecycle hooks modeled after Claude Code / Hermes.
+//!
+//! Hooks are shell commands configured in `<project>/.dingo/hooks.toml` and
+//! `$HOME/.dingo/hooks.toml`. A hook observes a lifecycle event, receives a JSON payload on
+//! stdin (plus `DINGO_HOOK_EVENT` / `DINGO_TOOL_NAME` in its environment), and communicates
+//! its verdict through its exit status:
+//!
+//! * `0` — allow; the next matching hook runs.
+//! * `2` — block; `stderr` (falling back to `stdout`) becomes the block reason.
+//! * any other status — the hook failed; surfaced as [`HookDecision::Error`].
+//!
+//! A hook that exceeds its timeout (default [`DEFAULT_HOOK_TIMEOUT_SECS`] seconds) is killed
+//! together with its process group and reported as an error.
+//!
+//! ```toml
+//! [[hooks]]
+//! event = "PreToolUse"
+//! matcher = "Bash|Edit"          # regex over the tool name; omit to match every tool
+//! command = "scripts/check-tool.sh"
+//! timeout_secs = 5               # optional per-rule override
+//!
+//! [[hooks]]
+//! event = "SessionStart"
+//! command = "scripts/warm-cache.sh"
+//! ```
+//!
+//! Global hooks load first, project hooks second, and both run in declaration order.
+
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
+
+use crate::process::{configure_process_group, terminate_process_group};
+use crate::trust::{check_trust_with_bypass, TrustDecision, TrustKind};
+
+/// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// Project hooks file, relative to the project root.
+///
+/// The same relative path is used as the trust-store key, so
+/// `dingo trust approve hook .dingo/hooks.toml` matches the runtime check.
+pub const PROJECT_HOOKS_REL_PATH: &str = ".dingo/hooks.toml";
+
+/// Maximum number of bytes captured from each of a hook's stdout/stderr streams.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of characters kept in a block reason or error summary.
+const MAX_REASON_CHARS: usize = 2_000;
+
+/// Grace period between SIGTERM and SIGKILL when a hook times out.
+const KILL_GRACE: Duration = Duration::from_millis(250);
+
+/// How long to wait for a stream reader thread after the hook process has exited.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Poll interval for the hook's exit status.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Lifecycle point at which hooks may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HookEvent {
+    /// Before a tool call is executed; exit code 2 blocks the call.
+    PreToolUse,
+    /// After a tool call has completed.
+    PostToolUse,
+    /// When an agent session starts.
+    SessionStart,
+    /// When the agent finishes a turn or session.
+    OnStop,
+}
+
+impl HookEvent {
+    /// Every supported event, in declaration order.
+    pub const ALL: [HookEvent; 4] = [
+        HookEvent::PreToolUse,
+        HookEvent::PostToolUse,
+        HookEvent::SessionStart,
+        HookEvent::OnStop,
+    ];
+
+    /// Canonical name, also used for `DINGO_HOOK_EVENT`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::SessionStart => "SessionStart",
+            Self::OnStop => "OnStop",
+        }
+    }
+
+    /// Whether the event carries a tool name that a `matcher` can filter on.
+    pub const fn is_tool_event(self) -> bool {
+        matches!(self, Self::PreToolUse | Self::PostToolUse)
+    }
+}
+
+impl fmt::Display for HookEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for HookEvent {
+    type Err = String;
+
+    /// Accepts `PreToolUse`, `pre_tool_use`, `pre-tool-use`, `SessionStart`, `stop`, and
+    /// similar spellings (case-insensitive, separators optional).
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let key: String = value
+            .chars()
+            .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect();
+        match key.as_str() {
+            "pretooluse" => Ok(Self::PreToolUse),
+            "posttooluse" => Ok(Self::PostToolUse),
+            "sessionstart" | "start" => Ok(Self::SessionStart),
+            "onstop" | "stop" => Ok(Self::OnStop),
+            _ => Err(format!(
+                "invalid hook event '{value}'; expected PreToolUse, PostToolUse, SessionStart or OnStop"
+            )),
+        }
+    }
+}
+
+impl Serialize for HookEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for HookEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A single hook entry from `hooks.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRule {
+    /// Lifecycle event this rule reacts to.
+    pub event: HookEvent,
+    /// Optional regex matched against the tool name. `None`, empty and `"*"` match every tool.
+    /// For non-tool events the matcher does not restrict execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Shell command executed with `sh -c` (via `cmd /C` on Windows).
+    pub command: String,
+    /// Per-rule hard timeout in seconds; `None` uses [`DEFAULT_HOOK_TIMEOUT_SECS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+impl HookRule {
+    /// Returns `true` when this rule applies to `tool_name`.
+    pub fn matches(&self, tool_name: Option<&str>) -> bool {
+        let Some(matcher) = self
+            .matcher
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        else {
+            return true;
+        };
+        if matcher == "*" {
+            return true;
+        }
+        let Some(tool_name) = tool_name else {
+            // Matchers only restrict tool events; SessionStart/OnStop hooks always run.
+            return true;
+        };
+        match Regex::new(matcher) {
+            Ok(regex) => regex.is_match(tool_name),
+            // An invalid regex degrades to an exact, case-insensitive tool-name match.
+            Err(_) => tool_name.eq_ignore_ascii_case(matcher),
+        }
+    }
+
+    /// Effective timeout for this rule, clamped to at least one second.
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.timeout_secs
+                .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS)
+                .max(1),
+        )
+    }
+}
+
+/// Errors returned while loading `hooks.toml` files.
+#[derive(Debug, Error)]
+pub enum HooksConfigError {
+    #[error("failed to read hooks config {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to parse hooks config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+}
+
+/// Hook entries loaded from the global and project `hooks.toml` files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    /// Rules in execution order.
+    #[serde(alias = "hook")]
+    pub hooks: Vec<HookRule>,
+}
+
+impl HooksConfig {
+    /// Parses a `hooks.toml` document.
+    pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(input)
+    }
+
+    /// Loads `$HOME/.dingo/hooks.toml` then `<project_dir>/.dingo/hooks.toml`.
+    ///
+    /// Missing files yield an empty config; unreadable or malformed files are errors.
+    pub fn load(project_dir: &Path) -> Result<Self, HooksConfigError> {
+        Self::load_with(project_dir, crate::config::user_home_dir().as_deref())
+    }
+
+    /// Same as [`HooksConfig::load`] with an explicit home directory for deterministic testing.
+    pub fn load_with(
+        project_dir: &Path,
+        home_dir: Option<&Path>,
+    ) -> Result<Self, HooksConfigError> {
+        let mut merged = Self::default();
+        if let Some(home) = home_dir {
+            merged.merge(Self::load_file(&home.join(".dingo").join("hooks.toml"))?);
+        }
+        merged.merge(Self::load_file(
+            &project_dir.join(".dingo").join("hooks.toml"),
+        )?);
+        Ok(merged)
+    }
+
+    /// Appends `other`'s rules after this config's rules.
+    pub fn merge(&mut self, other: Self) {
+        self.hooks.extend(other.hooks);
+    }
+
+    /// Whether no hooks are configured at all.
+    pub fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+
+    /// Rules that apply to `event` and `tool_name`, in declaration order.
+    ///
+    /// Rules with a blank command are ignored so a half-written config cannot execute `sh -c ""`.
+    pub fn matching(&self, event: HookEvent, tool_name: Option<&str>) -> Vec<&HookRule> {
+        self.hooks
+            .iter()
+            .filter(|rule| rule.event == event)
+            .filter(|rule| !rule.command.trim().is_empty())
+            .filter(|rule| rule.matches(tool_name))
+            .collect()
+    }
+
+    fn load_file(path: &Path) -> Result<Self, HooksConfigError> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(HooksConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        };
+        Self::from_toml_str(&raw).map_err(|source| HooksConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// Outcome of running the matching hooks for one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDecision {
+    /// Every matching hook exited 0 (or none matched).
+    Allow,
+    /// A hook exited 2 and vetoed the operation.
+    Block { reason: String, command: String },
+    /// A hook could not run, timed out, or exited with an unexpected status.
+    Error(String),
+}
+
+impl HookDecision {
+    /// Whether the operation may proceed.
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    /// Whether a hook blocked the operation.
+    pub fn is_block(&self) -> bool {
+        matches!(self, Self::Block { .. })
+    }
+
+    /// The block reason, when a hook blocked the operation.
+    pub fn block_reason(&self) -> Option<&str> {
+        match self {
+            Self::Block { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// The error message, when hook execution failed.
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Error(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for HookDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allow => f.write_str("allow"),
+            Self::Block { reason, command } => {
+                write!(f, "blocked by `{command}`: {reason}")
+            }
+            Self::Error(message) => write!(f, "hook error: {message}"),
+        }
+    }
+}
+
+/// Executes every matching hook for `event` in declaration order.
+///
+/// `payload_json` is written verbatim to each hook's stdin (an empty payload becomes `{}`).
+/// The first hook that exits 2 yields [`HookDecision::Block`]; the first unexpected failure
+/// yields [`HookDecision::Error`]. `cwd` is the working directory of the hook processes.
+pub fn run_hooks(
+    config: &HooksConfig,
+    event: HookEvent,
+    tool_name: Option<&str>,
+    payload_json: &str,
+    cwd: &Path,
+) -> HookDecision {
+    let tool_name = tool_name.map(str::trim).filter(|name| !name.is_empty());
+    let payload = if payload_json.trim().is_empty() {
+        "{}"
+    } else {
+        payload_json
+    };
+
+    for rule in config.matching(event, tool_name) {
+        let run = match execute_rule(rule, event, tool_name, payload, cwd) {
+            Ok(run) => run,
+            Err(err) => {
+                return HookDecision::Error(format!("failed to run hook `{}`: {err}", rule.command))
+            }
+        };
+
+        if run.timed_out {
+            return HookDecision::Error(format!(
+                "hook `{}` timed out after {}s",
+                rule.command,
+                rule.timeout().as_secs()
+            ));
+        }
+
+        match run.exit_code {
+            Some(0) => continue,
+            Some(2) => {
+                return HookDecision::Block {
+                    reason: block_reason(rule, &run),
+                    command: rule.command.clone(),
+                }
+            }
+            Some(code) => {
+                return HookDecision::Error(format!(
+                    "hook `{}` exited with status {code}: {}",
+                    rule.command,
+                    output_summary(&run)
+                ))
+            }
+            None => {
+                return HookDecision::Error(format!(
+                    "hook `{}` terminated without an exit status: {}",
+                    rule.command,
+                    output_summary(&run)
+                ))
+            }
+        }
+    }
+
+    HookDecision::Allow
+}
+
+/// Checks whether `<project_dir>/.dingo/hooks.toml` matches its recorded approval.
+///
+/// A missing project hooks file needs no approval and is reported as trusted.
+pub fn check_project_hooks_trust(
+    project_dir: &Path,
+    data_dir: &Path,
+    bypass: bool,
+) -> Result<TrustDecision, String> {
+    let path = project_dir.join(PROJECT_HOOKS_REL_PATH);
+    let content = match fs::read(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(TrustDecision::Trusted),
+        Err(err) => {
+            return Err(format!(
+                "failed to read project hooks {} for trust check: {err}",
+                path.display()
+            ))
+        }
+    };
+    check_trust_with_bypass(
+        data_dir,
+        TrustKind::Hook,
+        PROJECT_HOOKS_REL_PATH,
+        &content,
+        bypass,
+    )
+    .map_err(|err| format!("failed to check project hooks trust: {err}"))
+}
+
+/// Runs hooks only when the project hooks file is trusted (or trust checking is disabled).
+///
+/// `data_dir` selects the trust store; `None` skips the check. `bypass_trust` is the explicit
+/// opt-out (`--bypass-hook-trust`). Untrusted or modified project hooks yield
+/// [`HookDecision::Block`] instead of executing anything.
+pub fn run_hooks_checked(
+    project_dir: &Path,
+    data_dir: Option<&Path>,
+    bypass_trust: bool,
+    config: &HooksConfig,
+    event: HookEvent,
+    tool_name: Option<&str>,
+    input: &serde_json::Value,
+) -> HookDecision {
+    if let Some(data_dir) = data_dir {
+        match check_project_hooks_trust(project_dir, data_dir, bypass_trust) {
+            Ok(TrustDecision::Trusted) => {}
+            Ok(_) => {
+                let path = project_dir.join(PROJECT_HOOKS_REL_PATH);
+                return HookDecision::Block {
+                    reason: format!(
+                        "project hooks untrusted/changed: run `dingo trust approve hook {}` or pass --bypass-hook-trust",
+                        path.display()
+                    ),
+                    command: PROJECT_HOOKS_REL_PATH.to_owned(),
+                };
+            }
+            Err(err) => return HookDecision::Error(err),
+        }
+    }
+    run_hooks(config, event, tool_name, &input.to_string(), project_dir)
+}
+
+/// Result of a single hook invocation.
+struct HookRun {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+fn execute_rule(
+    rule: &HookRule,
+    event: HookEvent,
+    tool_name: Option<&str>,
+    payload: &str,
+    cwd: &Path,
+) -> io::Result<HookRun> {
+    let mut command = shell_command(&rule.command);
+    command
+        .current_dir(cwd)
+        .env("DINGO_HOOK_EVENT", event.as_str())
+        .env("DINGO_TOOL_NAME", tool_name.unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut command);
+
+    let mut child = command.spawn()?;
+    let pid = child.id();
+
+    // Feed the payload from a detached thread so a hook that ignores stdin cannot stall us.
+    let stdin = child.stdin.take();
+    let payload = payload.to_owned();
+    let (writer_done_tx, writer_done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Some(mut pipe) = stdin {
+            let _ = pipe.write_all(payload.as_bytes());
+            let _ = pipe.flush();
+        }
+        let _ = writer_done_tx.send(());
+    });
+
+    let stdout_rx = child.stdout.take().map(spawn_capture);
+    let stderr_rx = child.stderr.take().map(spawn_capture);
+
+    let deadline = Instant::now() + rule.timeout();
+    let mut timed_out = false;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                terminate_process_group(pid, KILL_GRACE);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+
+        if Instant::now() >= deadline {
+            timed_out = true;
+            terminate_process_group(pid, KILL_GRACE);
+            let _ = child.kill();
+            break child.wait()?;
+        }
+
+        thread::sleep(WAIT_POLL_INTERVAL);
+    };
+
+    let _ = writer_done_rx.recv_timeout(READER_JOIN_TIMEOUT);
+    let stdout = stdout_rx
+        .map(|rx| rx.recv_timeout(READER_JOIN_TIMEOUT).unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .map(|rx| rx.recv_timeout(READER_JOIN_TIMEOUT).unwrap_or_default())
+        .unwrap_or_default();
+
+    Ok(HookRun {
+        exit_code: status.code(),
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("cmd");
+    cmd.arg("/C").arg(command);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    // Hooks are trusted local configuration, mirroring Claude Code's shell-hook semantics.
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command);
+    cmd
+}
+
+/// Spawns a reader thread and forwards its bounded capture over a channel.
+fn spawn_capture(mut reader: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(read_capped(&mut reader));
+    });
+    rx
+}
+
+/// Reads at most [`MAX_CAPTURE_BYTES`] from `reader`, noting truncation.
+fn read_capped(mut reader: impl Read) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
+                if room == 0 {
+                    truncated = true;
+                    continue;
+                }
+                let take = n.min(room);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("\n...[output truncated]...");
+    }
+    text
+}
+
+fn block_reason(rule: &HookRule, run: &HookRun) -> String {
+    non_empty(&run.stderr)
+        .or_else(|| non_empty(&run.stdout))
+        .map(clip)
+        .unwrap_or_else(|| {
+            format!(
+                "hook `{}` blocked the operation (exit code 2)",
+                rule.command
+            )
+        })
+}
+
+fn output_summary(run: &HookRun) -> String {
+    non_empty(&run.stderr)
+        .or_else(|| non_empty(&run.stdout))
+        .map(clip)
+        .unwrap_or_else(|| "no output".to_owned())
+}
+
+fn non_empty(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn clip(text: &str) -> String {
+    if text.chars().count() <= MAX_REASON_CHARS {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(MAX_REASON_CHARS).collect();
+    clipped.push('…');
+    clipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_hooks_file(dir: &Path, body: &str) {
+        let dingo_dir = dir.join(".dingo");
+        fs::create_dir_all(&dingo_dir).expect("create .dingo dir");
+        fs::write(dingo_dir.join("hooks.toml"), body).expect("write hooks.toml");
+    }
+
+    fn matching_commands<'a>(
+        cfg: &'a HooksConfig,
+        event: HookEvent,
+        tool_name: Option<&str>,
+    ) -> Vec<&'a str> {
+        cfg.matching(event, tool_name)
+            .into_iter()
+            .map(|rule| rule.command.as_str())
+            .collect()
+    }
+
+    fn single_rule(event: &str, command: &str, timeout_secs: Option<u64>) -> HooksConfig {
+        HooksConfig {
+            hooks: vec![HookRule {
+                event: event.parse().expect("valid event"),
+                matcher: None,
+                command: command.to_owned(),
+                timeout_secs,
+            }],
+        }
+    }
+
+    #[test]
+    fn parses_hooks_toml_and_applies_timeout_defaults() {
+        let raw = r#"
+[[hooks]]
+event = "PreToolUse"
+matcher = "Bash|Edit"
+command = "check-edit"
+timeout_secs = 5
+
+[[hooks]]
+event = "session_start"
+command = "warm-cache"
+
+[[hooks]]
+event = "on_stop"
+command = "report"
+"#;
+        let cfg = HooksConfig::from_toml_str(raw).expect("parse hooks");
+        assert_eq!(cfg.hooks.len(), 3);
+        assert_eq!(cfg.hooks[0].event, HookEvent::PreToolUse);
+        assert_eq!(cfg.hooks[0].matcher.as_deref(), Some("Bash|Edit"));
+        assert_eq!(cfg.hooks[0].timeout(), Duration::from_secs(5));
+        assert_eq!(cfg.hooks[1].event, HookEvent::SessionStart);
+        assert!(cfg.hooks[1].matcher.is_none());
+        assert_eq!(
+            cfg.hooks[1].timeout(),
+            Duration::from_secs(DEFAULT_HOOK_TIMEOUT_SECS)
+        );
+        assert_eq!(cfg.hooks[2].event, HookEvent::OnStop);
+    }
+
+    #[test]
+    fn hook_event_parsing_accepts_common_spellings_and_rejects_unknown() {
+        let cases = [
+            ("PreToolUse", HookEvent::PreToolUse),
+            ("pre_tool_use", HookEvent::PreToolUse),
+            ("pre-tool-use", HookEvent::PreToolUse),
+            ("POSTTOOLUSE", HookEvent::PostToolUse),
+            ("SessionStart", HookEvent::SessionStart),
+            ("session_start", HookEvent::SessionStart),
+            ("on_stop", HookEvent::OnStop),
+            ("STOP", HookEvent::OnStop),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(raw.parse::<HookEvent>(), Ok(expected), "raw={raw}");
+        }
+        assert!("BeforeTool".parse::<HookEvent>().is_err());
+        assert!(
+            HooksConfig::from_toml_str("[[hooks]]\nevent = \"Nope\"\ncommand = \"x\"\n").is_err(),
+            "unknown events must fail parsing"
+        );
+    }
+
+    #[test]
+    fn matcher_filters_rules_by_tool_name() {
+        let cfg = HooksConfig::from_toml_str(
+            r#"
+[[hooks]]
+event = "PreToolUse"
+command = "all"
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "Edit"
+command = "edit"
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "Bash|Write"
+command = "bash-write"
+
+[[hooks]]
+event = "PostToolUse"
+command = "post"
+"#,
+        )
+        .expect("parse hooks");
+
+        assert_eq!(
+            matching_commands(&cfg, HookEvent::PreToolUse, Some("MultiEdit")),
+            vec!["all", "edit"],
+            "matchers are unanchored regexes"
+        );
+        assert_eq!(
+            matching_commands(&cfg, HookEvent::PreToolUse, Some("Bash")),
+            vec!["all", "bash-write"]
+        );
+        assert_eq!(
+            matching_commands(&cfg, HookEvent::PreToolUse, None),
+            vec!["all", "edit", "bash-write"],
+            "non-tool lookups are never matcher-filtered"
+        );
+        assert_eq!(
+            matching_commands(&cfg, HookEvent::PostToolUse, Some("Bash")),
+            vec!["post"]
+        );
+        assert!(matching_commands(&cfg, HookEvent::SessionStart, Some("Bash")).is_empty());
+    }
+
+    #[test]
+    fn blank_commands_and_wildcard_matchers_are_handled() {
+        let cfg = HooksConfig::from_toml_str(
+            r#"
+[[hooks]]
+event = "PreToolUse"
+matcher = "*"
+command = "run"
+
+[[hooks]]
+event = "PreToolUse"
+command = "   "
+"#,
+        )
+        .expect("parse hooks");
+        assert_eq!(
+            matching_commands(&cfg, HookEvent::PreToolUse, Some("Anything")),
+            vec!["run"]
+        );
+    }
+
+    #[test]
+    fn loads_global_then_project_hooks() {
+        let project = TempDirGuard::new("dingo-hooks-project");
+        let home = TempDirGuard::new("dingo-hooks-home");
+
+        write_hooks_file(
+            &home.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"global\"\n",
+        );
+        write_hooks_file(
+            &project.0,
+            "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"local\"\n",
+        );
+
+        let cfg = HooksConfig::load_with(&project.0, Some(&home.0)).expect("load hooks");
+        assert_eq!(
+            cfg.hooks
+                .iter()
+                .map(|rule| rule.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["global", "local"]
+        );
+
+        let empty = TempDirGuard::new("dingo-hooks-empty");
+        let loaded = HooksConfig::load_with(&empty.0, Some(&empty.0)).expect("load empty hooks");
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn malformed_hooks_file_is_reported() {
+        let dir = TempDirGuard::new("dingo-hooks-malformed");
+        write_hooks_file(&dir.0, "this is not valid toml");
+
+        let err = HooksConfig::load_with(&dir.0, None).expect_err("malformed config must fail");
+        assert!(matches!(err, HooksConfigError::Parse { .. }));
+    }
+
+    #[test]
+    fn empty_config_allows_without_spawning() {
+        let dir = TempDirGuard::new("dingo-hooks-noop");
+        let decision = run_hooks(
+            &HooksConfig::default(),
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            "{}",
+            &dir.0,
+        );
+        assert_eq!(decision, HookDecision::Allow);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_when_hook_exits_zero() {
+        let dir = TempDirGuard::new("dingo-hook-allow");
+        let cfg = single_rule("PreToolUse", "exit 0", None);
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Bash"), "{}", &dir.0);
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(decision.is_allow());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_on_exit_two_with_stderr_reason() {
+        let dir = TempDirGuard::new("dingo-hook-block");
+        let cfg = single_rule("PreToolUse", "echo 'denied by policy' >&2; exit 2", None);
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Bash"), "{}", &dir.0);
+
+        match &decision {
+            HookDecision::Block { reason, command } => {
+                assert!(reason.contains("denied by policy"), "reason={reason}");
+                assert!(command.contains("exit 2"), "command={command}");
+            }
+            other => panic!("expected block, got {other:?}"),
+        }
+        assert!(decision.is_block());
+        assert_eq!(decision.block_reason(), Some("denied by policy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn block_reason_falls_back_to_stdout() {
+        let dir = TempDirGuard::new("dingo-hook-block-stdout");
+        let cfg = single_rule("PreToolUse", "echo use-the-other-tool; exit 2", None);
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Bash"), "{}", &dir.0);
+        assert_eq!(decision.block_reason(), Some("use-the-other-tool"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_status_is_an_error() {
+        let dir = TempDirGuard::new("dingo-hook-error");
+        let cfg = single_rule("PreToolUse", "echo boom >&2; exit 3", None);
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Bash"), "{}", &dir.0);
+
+        match decision {
+            HookDecision::Error(message) => {
+                assert!(message.contains("status 3"), "message={message}");
+                assert!(message.contains("boom"), "message={message}");
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_hook_and_reports_error() {
+        let dir = TempDirGuard::new("dingo-hook-timeout");
+        let cfg = single_rule("PreToolUse", "sleep 30", Some(1));
+
+        let started = Instant::now();
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Bash"), "{}", &dir.0);
+        let elapsed = started.elapsed();
+
+        match decision {
+            HookDecision::Error(message) => {
+                assert!(message.contains("timed out after 1s"), "message={message}");
+            }
+            other => panic!("expected timeout error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout must kill the child promptly, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_event_tool_name_cwd_and_payload_to_hook() {
+        let dir = TempDirGuard::new("dingo-hook-env");
+        let cfg = single_rule(
+            "PreToolUse",
+            concat!(
+                "printf \"%s|%s|%s\" ",
+                "\"$DINGO_HOOK_EVENT\" \"$DINGO_TOOL_NAME\" \"$(cat)\" > hook-capture.txt"
+            ),
+            None,
+        );
+
+        let decision = run_hooks(
+            &cfg,
+            HookEvent::PreToolUse,
+            Some("Edit"),
+            r#"{"path":"src/lib.rs"}"#,
+            &dir.0,
+        );
+        assert_eq!(decision, HookDecision::Allow);
+
+        let captured = fs::read_to_string(dir.0.join("hook-capture.txt"))
+            .expect("hook must write into the configured cwd");
+        assert_eq!(captured, "PreToolUse|Edit|{\"path\":\"src/lib.rs\"}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_payload_becomes_empty_json_object() {
+        let dir = TempDirGuard::new("dingo-hook-empty-payload");
+        let cfg = single_rule("SessionStart", "cat > payload.json", None);
+
+        let decision = run_hooks(&cfg, HookEvent::SessionStart, None, "  ", &dir.0);
+        assert_eq!(decision, HookDecision::Allow);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("payload.json")).expect("payload written"),
+            "{}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_matching_rules_execute() {
+        let dir = TempDirGuard::new("dingo-hook-filter");
+        let cfg = HooksConfig::from_toml_str(
+            r#"
+[[hooks]]
+event = "PreToolUse"
+matcher = "Edit"
+command = "touch matched.txt"
+
+[[hooks]]
+event = "PreToolUse"
+matcher = "Bash"
+command = "touch skipped.txt"
+"#,
+        )
+        .expect("parse hooks");
+
+        let decision = run_hooks(&cfg, HookEvent::PreToolUse, Some("Edit"), "{}", &dir.0);
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(dir.0.join("matched.txt").exists());
+        assert!(
+            !dir.0.join("skipped.txt").exists(),
+            "non-matching hooks must not run"
+        );
+    }
+
+    #[test]
+    fn missing_project_hooks_file_is_trusted() {
+        let project = TempDirGuard::new("dingo-hooks-trust-absent");
+        let data = TempDirGuard::new("dingo-hooks-trust-absent-data");
+
+        assert_eq!(
+            check_project_hooks_trust(&project.0, &data.0, false).expect("check"),
+            crate::trust::TrustDecision::Trusted
+        );
+        assert!(!data.0.join("trust.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modified_project_hooks_block_until_reapproved_or_bypassed() {
+        use crate::trust::{approve_trust, TrustScope};
+
+        let project = TempDirGuard::new("dingo-hooks-trust-project");
+        let data = TempDirGuard::new("dingo-hooks-trust-data");
+        let body = "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"touch ran.txt\"\n";
+        write_hooks_file(&project.0, body);
+
+        approve_trust(
+            &data.0,
+            crate::trust::TrustKind::Hook,
+            PROJECT_HOOKS_REL_PATH,
+            body.as_bytes(),
+            TrustScope::Project,
+            Some("project hooks".to_owned()),
+            1_700_000_000_000,
+        )
+        .expect("approve project hooks");
+
+        let cfg = HooksConfig::load_with(&project.0, None).expect("load hooks");
+        let payload = serde_json::json!({"tool_name": "Bash"});
+
+        let decision = run_hooks_checked(
+            &project.0,
+            Some(&data.0),
+            false,
+            &cfg,
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            &payload,
+        );
+        assert_eq!(decision, HookDecision::Allow, "approved hooks must run");
+        assert!(project.0.join("ran.txt").exists());
+
+        fs::remove_file(project.0.join("ran.txt")).expect("reset marker");
+        let mut tampered = body.as_bytes().to_vec();
+        tampered[0] ^= 0x01;
+        fs::write(project.0.join(".dingo").join("hooks.toml"), &tampered).expect("tamper hooks");
+
+        let decision = run_hooks_checked(
+            &project.0,
+            Some(&data.0),
+            false,
+            &cfg,
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            &payload,
+        );
+        match &decision {
+            HookDecision::Block { reason, .. } => {
+                assert!(
+                    reason.contains("untrusted/changed"),
+                    "reason must explain trust failure: {reason}"
+                );
+                assert!(
+                    reason.contains("dingo trust approve hook"),
+                    "reason must name the fix: {reason}"
+                );
+            }
+            other => panic!("expected trust block, got {other:?}"),
+        }
+        assert!(
+            !project.0.join("ran.txt").exists(),
+            "untrusted hooks must not execute"
+        );
+
+        let decision = run_hooks_checked(
+            &project.0,
+            Some(&data.0),
+            true,
+            &cfg,
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            &payload,
+        );
+        assert_eq!(decision, HookDecision::Allow, "bypass must run hooks");
+        assert!(project.0.join("ran.txt").exists());
+
+        approve_trust(
+            &data.0,
+            crate::trust::TrustKind::Hook,
+            PROJECT_HOOKS_REL_PATH,
+            &tampered,
+            TrustScope::Project,
+            None,
+            1_700_000_000_001,
+        )
+        .expect("re-approve");
+        let decision = run_hooks_checked(
+            &project.0,
+            Some(&data.0),
+            false,
+            &cfg,
+            HookEvent::PreToolUse,
+            Some("Bash"),
+            &payload,
+        );
+        assert_eq!(decision, HookDecision::Allow, "re-approved hooks must run");
+    }
+}

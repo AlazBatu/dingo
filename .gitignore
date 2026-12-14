@@ -1,0 +1,11 @@
+/target
+.DS_Store
+*.swp
+.env
+
+# Local notes and workspace state
+.dingo/
+.remember/
+docs/backlog.md
+docs/research/
+reviews/

@@ -1,0 +1,4401 @@
+//! Persistence layer and models for local SQLite run state (`state.db`).
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::adapter::{AgentEvent, CliKind};
+use crate::engine::RunStatus;
+use crate::workspace::{MergePolicy, VerificationResult};
+
+const CURRENT_SCHEMA_VERSION: i32 = 7;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    parent_run_id TEXT,
+    role_name TEXT NOT NULL DEFAULT 'worker',
+    project_root TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    reviewer TEXT,
+    status TEXT NOT NULL,
+    merge_policy TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT,
+    compacted_context TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    summary TEXT,
+    error TEXT,
+    worktree_path TEXT,
+    branch_name TEXT,
+    base_branch TEXT,
+    name TEXT,
+    pid INTEGER,
+    heartbeat_at_ms INTEGER,
+    routing_json TEXT,
+    last_exec_dir TEXT
+);
+
+CREATE TABLE IF NOT EXISTS follow_receipts (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    accepted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(run_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'worker',
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    command TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    stdout TEXT NOT NULL,
+    stderr TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_verifications_run ON verifications(run_id, id);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    turn_seq INTEGER NOT NULL,
+    ref_name TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS todos (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    items_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_conversations (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    messages_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_root TEXT NOT NULL,
+    run_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_project
+    ON memories(project_root, pinned DESC, updated_at_ms DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    workflow_name TEXT NOT NULL,
+    task TEXT NOT NULL,
+    project_root TEXT NOT NULL,
+    parent_run_id TEXT,
+    status TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent
+    ON workflow_runs(parent_run_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_step_runs (
+    workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    wave INTEGER NOT NULL DEFAULT 0,
+    ord INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    run_id TEXT,
+    queued_at_ms INTEGER NOT NULL,
+    started_at_ms INTEGER,
+    finished_at_ms INTEGER,
+    error TEXT,
+    PRIMARY KEY (workflow_run_id, step_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_run
+    ON workflow_step_runs(run_id);
+"#;
+
+const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json";
+
+const CALLSIGN_POOL: &[&str] = &[
+    "Atlas",
+    "Valkyrie",
+    "Zephyr",
+    "Hyperion",
+    "Kestrel",
+    "Cipher",
+    "Solstice",
+    "Ronin",
+    "Aether",
+    "Onyx",
+    "Borealis",
+    "Orion",
+    "Phoenix",
+    "Sovereign",
+    "Tempest",
+    "Aegis",
+    "Mirage",
+    "Vortex",
+    "Helios",
+    "Specter",
+    "Nautilus",
+    "Cobalt",
+    "Astral",
+    "Sentinel",
+    "Rift",
+    "Draco",
+    "Nova",
+    "Cinder",
+    "Strider",
+    "Vanguard",
+    "Echo",
+    "Griffin",
+    "Prism",
+    "Talon",
+    "Lyra",
+    "Chronos",
+    "Pulse",
+    "Nimbus",
+    "Obsidian",
+    "Falcon",
+    "Quasar",
+    "Ember",
+    "Zenith",
+    "Vector",
+    "Polaris",
+    "Mantis",
+    "Siren",
+    "Warden",
+];
+
+/// Generates a deterministic, unique callsign from `seed` avoiding `existing_lower`.
+pub fn generate_callsign(seed: &str, existing_lower: &HashSet<String>) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in seed.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let start = (hash as usize) % CALLSIGN_POOL.len();
+    for offset in 0..CALLSIGN_POOL.len() {
+        let candidate = CALLSIGN_POOL[(start + offset) % CALLSIGN_POOL.len()];
+        if !existing_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate.to_owned();
+        }
+    }
+    let base = CALLSIGN_POOL[start];
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn default_worker_role() -> String {
+    "worker".to_owned()
+}
+
+/// Persisted metadata for a single orchestration run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    /// Pinned settings for the next turn. Worker remains the owner of session_id.
+    #[serde(default)]
+    pub routing: Option<crate::config::RoleModelConfig>,
+    pub id: String,
+    #[serde(default)]
+    pub parent_run_id: Option<String>,
+    #[serde(default = "default_worker_role")]
+    pub role_name: String,
+    pub project_root: PathBuf,
+    pub prompt: String,
+    pub worker: CliKind,
+    pub reviewer: Option<CliKind>,
+    pub status: RunStatus,
+    pub merge_policy: MergePolicy,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub compacted_context: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+    pub worktree_path: Option<PathBuf>,
+    pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl RunRecord {
+    /// Returns the human-friendly callsign if assigned, otherwise the 8-char short ID.
+    pub fn display_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.id.chars().take(8).collect())
+    }
+}
+
+/// Persisted event entry returned from `state.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default = "default_worker_role")]
+    pub role: String,
+    pub event: AgentEvent,
+    pub created_at_ms: i64,
+}
+
+/// Persisted pre-turn git checkpoint metadata for `/rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub turn_seq: u32,
+    pub ref_name: String,
+    pub commit_sha: String,
+    pub label: String,
+    pub created_at_ms: i64,
+}
+
+/// Completion state of a persistent session checklist item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+/// Persistent session checklist entry stored in `todos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+/// Classification of a persisted cross-session memory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Observation,
+    Decision,
+    Gotcha,
+    Handoff,
+    Preference,
+}
+
+impl MemoryKind {
+    /// Returns the canonical snake_case storage string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observation => "observation",
+            Self::Decision => "decision",
+            Self::Gotcha => "gotcha",
+            Self::Handoff => "handoff",
+            Self::Preference => "preference",
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemoryKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "observation" => Ok(Self::Observation),
+            "decision" => Ok(Self::Decision),
+            "gotcha" => Ok(Self::Gotcha),
+            "handoff" => Ok(Self::Handoff),
+            "preference" => Ok(Self::Preference),
+            other => Err(format!(
+                "unknown memory kind '{other}' (expected observation|decision|gotcha|handoff|preference)"
+            )),
+        }
+    }
+}
+
+/// Persistent cross-session memory entry stored in `memories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: i64,
+    pub project_root: PathBuf,
+    pub run_id: Option<String>,
+    pub kind: MemoryKind,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub files: Vec<String>,
+    pub pinned: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Aggregated local token usage per backend CLI since a cutoff timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerUsageRollup {
+    pub worker: CliKind,
+    pub runs: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+}
+
+/// Aggregation window for local `/usage` summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageScope {
+    /// The session's root run and all of its descendant subagent runs.
+    Session,
+    /// Every run recorded for the active project root.
+    Project,
+    /// Every run created since the start of the current UTC day (all projects).
+    Today,
+}
+
+impl UsageScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Project => "project",
+            Self::Today => "today",
+        }
+    }
+}
+
+/// Local consumption totals for one backend CLI, including persisted tool-call counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    pub worker: CliKind,
+    pub runs: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub tool_calls: u64,
+}
+
+/// Errors returned by [`SqliteStore`].
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("I/O error while opening state database: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("invalid persisted data in state.db: {0}")]
+    InvalidData(String),
+
+    #[error("run '{0}' was not found")]
+    RunNotFound(String),
+
+    #[error("run '{run_id}': {source}")]
+    InvalidTransition {
+        run_id: String,
+        #[source]
+        source: crate::engine::InvalidRunTransition,
+    },
+
+    #[error("run id prefix '{0}' matches multiple runs; provide more characters")]
+    AmbiguousRunId(String),
+}
+
+/// Crash-safe SQLite store backed by `state.db`.
+#[derive(Clone)]
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteStore").finish_non_exhaustive()
+    }
+}
+
+impl SqliteStore {
+    /// Reserve before dispatch. A concurrent retry can only read the existing receipt.
+    pub(crate) fn claim_follow(&self, run: &str, id: &str) -> Result<Option<bool>, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO follow_receipts(run_id,message_id) VALUES (?1,?2)",
+            params![run, id],
+        )? == 1
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let accepted: bool = tx.query_row(
+            "SELECT accepted FROM follow_receipts WHERE run_id=?1 AND message_id=?2",
+            params![run, id],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok(Some(accepted))
+    }
+
+    pub(crate) fn finish_follow(
+        &self,
+        run: &str,
+        id: &str,
+        accepted: bool,
+    ) -> Result<(), StoreError> {
+        let query = if accepted {
+            "UPDATE follow_receipts SET accepted=1 WHERE run_id=?1 AND message_id=?2"
+        } else {
+            "DELETE FROM follow_receipts WHERE run_id=?1 AND message_id=?2 AND accepted=0"
+        };
+        self.lock_conn()?.execute(query, params![run, id])?;
+        Ok(())
+    }
+
+    /// Opens (or creates) a SQLite store at `path` with WAL mode enabled.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        // Set busy_timeout BEFORE any journal_mode check/switch so concurrent readers
+        // (e.g. `dingo web` polling while `dingo serve` writes) never fail immediately
+        // with SQLITE_BUSY (busy_timeout=0).
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        let current_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !current_mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
+        if read_user_version(&conn)? < CURRENT_SCHEMA_VERSION {
+            migrate_schema(&mut conn)?;
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite store for tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        if read_user_version(&conn)? < CURRENT_SCHEMA_VERSION {
+            migrate_schema(&mut conn)?;
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Returns the current SQLite `PRAGMA user_version` schema version.
+    pub fn schema_version(&self) -> Result<i32, StoreError> {
+        let conn = self.lock_conn()?;
+        read_user_version(&conn)
+    }
+
+    fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        self.conn
+            .lock()
+            .map_err(|_| StoreError::InvalidData("sqlite connection mutex poisoned".to_owned()))
+    }
+
+    /// Inserts a new run record.
+    pub fn insert_run(&self, record: &RunRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        insert_run_conn(&conn, record)
+    }
+
+    /// Update one preference without racing independent model and effort requests.
+    pub fn update_routing(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut crate::config::RoleModelConfig),
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = match get_run_conn(&tx, id)? {
+            Some(run) => run,
+            None => {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM runs WHERE id LIKE ?1 ESCAPE '\\' ORDER BY created_at_ms DESC LIMIT 2",
+                )?;
+                let escaped = id
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("{escaped}%");
+                let ids: Vec<String> = stmt
+                    .query_map(params![pattern], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                match ids.as_slice() {
+                    [only] => get_run_conn(&tx, only)?
+                        .ok_or_else(|| StoreError::RunNotFound(id.to_owned()))?,
+                    _ => return Err(StoreError::RunNotFound(id.to_owned())),
+                }
+            }
+        };
+        let mut routing = run.routing.unwrap_or_default();
+        routing.worker.get_or_insert(run.worker);
+        update(&mut routing);
+        tx.execute(
+            "UPDATE runs SET routing_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![run.id, serde_json::to_string(&routing)?, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records the isolated git worktree location and branch names for a run.
+    pub fn set_worktree(
+        &self,
+        run_id: &str,
+        worktree_path: &Path,
+        branch_name: &str,
+        base_branch: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            r#"
+            UPDATE runs
+            SET worktree_path = ?2,
+                branch_name = ?3,
+                base_branch = ?4,
+                updated_at_ms = ?5
+            WHERE id = ?1
+            "#,
+            params![
+                run_id,
+                worktree_path.to_string_lossy().as_ref(),
+                branch_name,
+                base_branch,
+                updated_at_ms,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Records the directory the run's last turn executed in.
+    pub fn set_last_exec_dir(&self, run_id: &str, exec_dir: &Path) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET last_exec_dir = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![run_id, exec_dir.to_string_lossy(), updated_at_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Returns the directory that issued the run's current provider session id, if known.
+    pub fn last_exec_dir(&self, run_id: &str) -> Result<Option<PathBuf>, StoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT last_exec_dir FROM runs WHERE id = ?1",
+            params![run_id],
+            |row| Ok(row.get::<_, Option<String>>(0)?.map(PathBuf::from)),
+        )
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => StoreError::RunNotFound(run_id.to_owned()),
+            other => other.into(),
+        })
+    }
+
+    /// Clears persisted worktree and branch metadata from a run (e.g., after merge cleanup).
+    pub fn clear_worktree(&self, run_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            r#"
+            UPDATE runs
+            SET last_exec_dir = COALESCE(last_exec_dir, worktree_path),
+                worktree_path = NULL,
+                branch_name = NULL,
+                base_branch = NULL,
+                updated_at_ms = ?2
+            WHERE id = ?1
+            "#,
+            params![run_id, updated_at_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Updates a run's status and optional summary/error fields.
+    pub fn update_run_status(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            r#"
+            UPDATE runs
+            SET status = ?2,
+                updated_at_ms = ?3,
+                summary = COALESCE(?4, summary),
+                error = CASE
+                    WHEN ?2 IN ('running', 'ready_for_merge', 'completed') AND ?5 IS NULL THEN NULL
+                    ELSE COALESCE(?5, error)
+                END
+            WHERE id = ?1
+            "#,
+            params![run_id, status.as_str(), updated_at_ms, summary, error],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        if summary.is_some() {
+            refresh_run_fts_by_id(&conn, run_id);
+        }
+        Ok(())
+    }
+
+    /// Like [`update_run_status`](Self::update_run_status) but only applies lifecycle-valid
+    /// transitions, checking the stored status under the same connection lock.
+    ///
+    /// Re-applying the current status is a no-op, so repeated merges stay idempotent.
+    pub fn transition_run_status(
+        &self,
+        run_id: &str,
+        to: RunStatus,
+        summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        {
+            let conn = self.lock_conn()?;
+            let current = get_run_conn(&conn, run_id)?
+                .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?
+                .status;
+            if current == to {
+                return Ok(());
+            }
+            current
+                .transition_to(to)
+                .map_err(|source| StoreError::InvalidTransition {
+                    run_id: run_id.to_owned(),
+                    source,
+                })?;
+        }
+        self.update_run_status(run_id, to, summary, error)
+    }
+
+    /// Increments token usage counters for an existing run.
+    pub fn add_usage(
+        &self,
+        run_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            r#"
+            UPDATE runs
+            SET input_tokens = input_tokens + ?2,
+                output_tokens = output_tokens + ?3,
+                cache_read_tokens = cache_read_tokens + ?4,
+                cache_write_tokens = cache_write_tokens + ?5,
+                updated_at_ms = ?6
+            WHERE id = ?1
+            "#,
+            params![
+                run_id,
+                input_tokens as i64,
+                output_tokens as i64,
+                cache_read_tokens as i64,
+                cache_write_tokens as i64,
+                updated_at_ms
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Persists the provider session id for later continuation (`--resume` / `--session`).
+    pub fn set_session_id(&self, run_id: &str, session_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET session_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![run_id, session_id, updated_at_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Clears the provider session id on a run (e.g., after `/rewind`).
+    pub fn clear_run_session_id(&self, run_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET session_id = NULL, updated_at_ms = ?2 WHERE id = ?1",
+            params![run_id, updated_at_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Saves compacted context digest and clears `session_id` so the next turn starts fresh.
+    pub fn set_compacted_context(&self, run_id: &str, summary: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET compacted_context = ?2, session_id = NULL, updated_at_ms = ?3 WHERE id = ?1",
+            params![run_id, summary, updated_at_ms],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Switches a run to a new worker backend in one atomic update.
+    ///
+    /// The compacted digest replaces `compacted_context` and `session_id` is cleared because
+    /// the stored id belongs to the previous backend's CLI and must never be resumed by the
+    /// new one.
+    pub fn switch_run_backend(
+        &self,
+        run_id: &str,
+        worker: CliKind,
+        compacted_context: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let changed = conn.execute(
+            r#"
+            UPDATE runs
+            SET worker = ?2,
+                compacted_context = ?3,
+                session_id = NULL,
+                updated_at_ms = ?4
+            WHERE id = ?1
+            "#,
+            params![
+                run_id,
+                worker.binary_name(),
+                compacted_context,
+                updated_at_ms
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Records or clears the active OS process ID for a direct CLI run.
+    /// When `pid` is `Some`, also updates `heartbeat_at_ms = now_ms()`.
+    pub fn set_run_pid(&self, run_id: &str, pid: Option<u32>) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let now = now_ms();
+        let changed = match pid {
+            Some(p) => conn.execute(
+                "UPDATE runs SET pid = ?2, heartbeat_at_ms = ?3, updated_at_ms = ?3 WHERE id = ?1",
+                params![run_id, i64::from(p), now],
+            )?,
+            None => conn.execute(
+                "UPDATE runs SET pid = NULL, updated_at_ms = ?2 WHERE id = ?1",
+                params![run_id, now],
+            )?,
+        };
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Updates `heartbeat_at_ms` for an active run to prove liveness.
+    pub fn touch_run_heartbeat(&self, run_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let now = now_ms();
+        let changed = conn.execute(
+            "UPDATE runs SET heartbeat_at_ms = ?2, updated_at_ms = ?2 WHERE id = ?1",
+            params![run_id, now],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::RunNotFound(run_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Fetches the recorded OS process ID for a run, if any.
+    pub fn get_run_pid(&self, run_id: &str) -> Result<Option<u32>, StoreError> {
+        let conn = self.lock_conn()?;
+        let pid_opt: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT pid FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(pid_opt.flatten().and_then(|p| u32::try_from(p).ok()))
+    }
+
+    /// Recovers direct CLI runs stuck in active non-terminal statuses (`running`, `verifying`,
+    /// `reviewing`) whose recorded process is no longer alive or whose heartbeat is older than
+    /// `stale_heartbeat_ms`. Marks each recovered run `failed`, appends a crash recovery event,
+    /// and returns the recovered run IDs.
+    pub fn recover_stale_direct_runs(
+        &self,
+        stale_heartbeat_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let cutoff = now.saturating_sub(stale_heartbeat_ms.max(0));
+
+        let candidates: Vec<(String, Option<i64>, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, pid, heartbeat_at_ms
+                FROM runs
+                WHERE status IN ('running', 'verifying', 'reviewing')
+                  AND (pid IS NOT NULL OR heartbeat_at_ms IS NOT NULL)
+                ORDER BY created_at_ms ASC, rowid ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            items
+        };
+
+        let mut recovered = Vec::new();
+        for (run_id, pid_opt, heartbeat_opt) in candidates {
+            let pid_u32 = pid_opt.and_then(|p| u32::try_from(p).ok());
+            let dead_pid = pid_u32.is_some_and(|pid| !crate::process::is_process_alive(pid));
+            let stale_hb = heartbeat_opt.is_some_and(|hb| hb < cutoff);
+            if !dead_pid && !stale_hb {
+                continue;
+            }
+
+            let reason = if dead_pid {
+                format!(
+                    "crash recovery: direct CLI process (pid {}) is no longer alive",
+                    pid_u32.unwrap_or(0)
+                )
+            } else {
+                format!(
+                    "crash recovery: run heartbeat expired (stale > {}ms)",
+                    stale_heartbeat_ms
+                )
+            };
+
+            tx.execute(
+                r#"
+                UPDATE runs
+                SET status = 'failed',
+                    error = COALESCE(error, ?2),
+                    pid = NULL,
+                    updated_at_ms = ?3
+                WHERE id = ?1
+                "#,
+                params![run_id, reason, now],
+            )?;
+            append_event_conn(
+                &tx,
+                &run_id,
+                0,
+                "system",
+                &AgentEvent::Failed { message: reason },
+            )?;
+            recovered.push(run_id);
+        }
+
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    /// Persists or updates the serialized conversation message history for `(run_id, role)`.
+    pub fn save_conversation_history(
+        &self,
+        run_id: &str,
+        role: &str,
+        messages_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO run_conversations (run_id, role, messages_json, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(run_id, role) DO UPDATE SET
+                messages_json = excluded.messages_json,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![run_id, role, messages_json, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the serialized conversation message history for `(run_id, role)`, if persisted.
+    pub fn load_conversation_history(
+        &self,
+        run_id: &str,
+        role: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT messages_json FROM run_conversations WHERE run_id = ?1 AND role = ?2",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![run_id, role], |row| row.get(0))
+            .optional()?;
+        Ok(raw)
+    }
+
+    /// Clears all persisted conversation message histories for `run_id`.
+    pub fn clear_conversation_history(&self, run_id: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM run_conversations WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the next free event sequence number for a run (for continuation runs).
+    pub fn next_event_seq(&self, run_id: &str) -> Result<i64, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT COALESCE(MAX(seq), -1) + 1 FROM events WHERE run_id = ?1")?;
+        let seq: i64 = stmt.query_row(params![run_id], |row| row.get(0))?;
+        Ok(seq)
+    }
+
+    /// Appends a normalized [`AgentEvent`] to the `events` table with its source `role`.
+    /// Sequence numbers are assigned monotonically per `run_id` inside SQLite.
+    pub fn append_event(
+        &self,
+        run_id: &str,
+        seq: i64,
+        role: &str,
+        event: &AgentEvent,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        append_event_conn(&conn, run_id, seq, role, event)
+    }
+
+    /// Persists the result of a deterministic verification command.
+    pub fn record_verification(
+        &self,
+        run_id: &str,
+        result: &VerificationResult,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let created_at_ms = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO verifications (run_id, command, exit_code, stdout, stderr, created_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![
+                run_id,
+                result.command,
+                result.exit_code,
+                result.stdout,
+                result.stderr,
+                created_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a single run by exact ID.
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        get_run_conn(&conn, run_id)
+    }
+
+    /// Generates the next unused callsign for a newly created run.
+    pub fn next_callsign(&self, seed: &str) -> Result<String, StoreError> {
+        let conn = self.lock_conn()?;
+        next_callsign_conn(&conn, seed)
+    }
+
+    /// Renames a run (found by ID, prefix, or existing callsign) to a unique display name.
+    pub fn rename_run(&self, id_or_name: &str, new_name: &str) -> Result<RunRecord, StoreError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 32
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(StoreError::InvalidData(
+                "callsign must be 1-32 non-control characters".to_owned(),
+            ));
+        }
+
+        let conn = self.lock_conn()?;
+        let target = find_run_by_prefix_conn(&conn, id_or_name)?
+            .ok_or_else(|| StoreError::RunNotFound(id_or_name.to_owned()))?;
+
+        let mut conflict_stmt = conn.prepare(
+            "SELECT COUNT(*) FROM runs WHERE LOWER(COALESCE(name, '')) = LOWER(?1) AND id != ?2",
+        )?;
+        let conflicts: i64 = conflict_stmt.query_row(params![trimmed, target.id], |r| r.get(0))?;
+        if conflicts > 0 {
+            return Err(StoreError::InvalidData(format!(
+                "callsign '{trimmed}' is already in use"
+            )));
+        }
+
+        let updated_at_ms = now_ms();
+        conn.execute(
+            "UPDATE runs SET name = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![target.id, trimmed, updated_at_ms],
+        )?;
+        refresh_run_fts_by_id(&conn, &target.id);
+        get_run_conn(&conn, &target.id)?.ok_or(StoreError::RunNotFound(target.id))
+    }
+
+    /// Fetches a run by exact ID, callsign (case-insensitive), or unique ID/callsign prefix.
+    pub fn find_run_by_prefix(&self, id_or_prefix: &str) -> Result<Option<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        find_run_by_prefix_conn(&conn, id_or_prefix)
+    }
+
+    /// Lists the most recent runs ordered by `created_at_ms` descending.
+    pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], map_run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    }
+
+    /// Lists direct child subagent runs belonging to `parent_run_id`.
+    pub fn list_children(&self, parent_run_id: &str) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE parent_run_id = ?1 ORDER BY created_at_ms ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![parent_run_id], map_run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    }
+
+    /// Lists all events for a run in sequence order.
+    pub fn list_events(&self, run_id: &str) -> Result<Vec<StoredEvent>, StoreError> {
+        let conn = self.lock_conn()?;
+        list_events_conn(&conn, run_id)
+    }
+
+    /// Lists events for `run_id` strictly after `after_seq`, ordered by `seq ASC, id ASC`.
+    pub fn list_events_after(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT seq, role, payload_json, created_at_ms
+            FROM events
+            WHERE run_id = ?1 AND seq > ?2
+            ORDER BY seq ASC, id ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![run_id, after_seq], |row| {
+            let seq: i64 = row.get(0)?;
+            let role: String = row.get(1)?;
+            let payload_json: String = row.get(2)?;
+            let created_at_ms: i64 = row.get(3)?;
+            Ok((seq, role, payload_json, created_at_ms))
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, role, payload_json, created_at_ms) = row?;
+            let event: AgentEvent = serde_json::from_str(&payload_json)?;
+            events.push(StoredEvent {
+                seq,
+                role,
+                event,
+                created_at_ms,
+            });
+        }
+        Ok(events)
+    }
+
+    /// Lists all verification results recorded for a run.
+    pub fn list_verifications(&self, run_id: &str) -> Result<Vec<VerificationResult>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT command, exit_code, stdout, stderr
+            FROM verifications
+            WHERE run_id = ?1
+            ORDER BY id ASC
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![run_id], |row| {
+            let command: String = row.get(0)?;
+            let exit_code: i32 = row.get(1)?;
+            let stdout: String = row.get(2)?;
+            let stderr: String = row.get(3)?;
+            Ok(VerificationResult {
+                command,
+                exit_code,
+                stdout,
+                stderr,
+                passed: exit_code == 0,
+            })
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+
+    /// Persists one git checkpoint snapshot created prior to a turn.
+    pub fn record_checkpoint(
+        &self,
+        run_id: &str,
+        turn_seq: u32,
+        ref_name: &str,
+        commit_sha: &str,
+        label: &str,
+    ) -> Result<CheckpointRecord, StoreError> {
+        let conn = self.lock_conn()?;
+        let created_at_ms = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO checkpoints (run_id, turn_seq, ref_name, commit_sha, label, created_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![
+                run_id,
+                i64::from(turn_seq),
+                ref_name,
+                commit_sha,
+                label,
+                created_at_ms
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(CheckpointRecord {
+            id,
+            run_id: run_id.to_owned(),
+            turn_seq,
+            ref_name: ref_name.to_owned(),
+            commit_sha: commit_sha.to_owned(),
+            label: label.to_owned(),
+            created_at_ms,
+        })
+    }
+
+    /// Lists recorded git checkpoints for `run_id`, newest first (`id DESC`).
+    pub fn list_checkpoints(&self, run_id: &str) -> Result<Vec<CheckpointRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms
+            FROM checkpoints
+            WHERE run_id = ?1
+            ORDER BY id DESC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            let turn_seq_raw: i64 = row.get(2)?;
+            Ok(CheckpointRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                turn_seq: u32::try_from(turn_seq_raw).unwrap_or(0),
+                ref_name: row.get(3)?,
+                commit_sha: row.get(4)?,
+                label: row.get(5)?,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes checkpoints from `min_id_inclusive` upward after rewinding past them.
+    pub fn delete_checkpoints_since(
+        &self,
+        run_id: &str,
+        min_id_inclusive: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM checkpoints WHERE run_id = ?1 AND id >= ?2",
+            params![run_id, min_id_inclusive],
+        )?;
+        Ok(())
+    }
+
+    /// Searches runs by id, prompt, role, summary, or serialized event payloads (newest first).
+    /// Queries FTS5 (`runs_fts` and `events_fts`) first and falls back cleanly to `LIKE`.
+    pub fn search_runs(&self, query: &str, limit: usize) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let cap = i64::try_from(limit.max(1)).unwrap_or(50);
+        let trimmed = query.trim();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let sql =
+                format!("SELECT {RUN_SELECT_COLS} FROM runs ORDER BY updated_at_ms DESC LIMIT ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![cap], map_run_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+            return Ok(out);
+        }
+
+        if let Some(fts_query) = build_fts_match_query(trimmed) {
+            let fts_sql = format!(
+                "SELECT {RUN_SELECT_COLS} FROM runs
+                 WHERE id IN (
+                     SELECT run_id FROM runs_fts WHERE runs_fts MATCH ?1
+                     UNION
+                     SELECT run_id FROM events_fts WHERE events_fts MATCH ?1
+                 )
+                 ORDER BY updated_at_ms DESC
+                 LIMIT ?2"
+            );
+            let fts_res = conn.prepare(&fts_sql).and_then(|mut stmt| {
+                let rows = stmt.query_map(params![fts_query, cap], map_run_row)?;
+                rows.collect::<Result<Vec<_>, _>>()
+            });
+            if let Ok(hits) = fts_res {
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+        }
+
+        let escaped = trimmed
+            .to_ascii_lowercase()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs
+             WHERE LOWER(id) LIKE ?1 ESCAPE '\\'
+                OR LOWER(COALESCE(name, '')) LIKE ?1 ESCAPE '\\'
+                OR LOWER(prompt) LIKE ?1 ESCAPE '\\'
+                OR LOWER(role_name) LIKE ?1 ESCAPE '\\'
+                OR LOWER(COALESCE(summary, '')) LIKE ?1 ESCAPE '\\'
+                OR EXISTS (
+                    SELECT 1 FROM events e
+                    WHERE e.run_id = runs.id AND LOWER(e.payload_json) LIKE ?1 ESCAPE '\\'
+                )
+             ORDER BY updated_at_ms DESC
+             LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![pattern, cap], map_run_row)?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Forks a run record and copies its persisted event history into a new independent run
+    /// inside an explicit SQLite transaction.
+    pub fn fork_run(
+        &self,
+        source_run_id_or_prefix: &str,
+        new_prompt: Option<&str>,
+    ) -> Result<RunRecord, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let source = find_run_by_prefix_conn(&tx, source_run_id_or_prefix)?
+            .ok_or_else(|| StoreError::RunNotFound(source_run_id_or_prefix.to_owned()))?;
+        let events = list_events_conn(&tx, &source.id)?;
+        let now = now_ms();
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let forked_name = next_callsign_conn(&tx, &new_id)?;
+
+        let short_src = &source.id[..source.id.len().min(8)];
+        let compacted_context = if let Some(existing) = source.compacted_context.as_ref() {
+            Some(existing.clone())
+        } else {
+            Some(summarize_events_for_fork(&source, &events))
+        };
+
+        let forked = RunRecord {
+            routing: source.routing.clone(),
+            id: new_id,
+            parent_run_id: None,
+            role_name: source.role_name.clone(),
+            project_root: source.project_root.clone(),
+            prompt: new_prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&source.prompt)
+                .to_owned(),
+            worker: source.worker,
+            reviewer: source.reviewer,
+            status: RunStatus::Completed,
+            merge_policy: source.merge_policy,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context,
+            created_at_ms: now,
+            updated_at_ms: now,
+            summary: Some(format!("Forked from {short_src}")),
+            error: None,
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            name: Some(forked_name),
+        };
+
+        insert_run_conn(&tx, &forked)?;
+        for ev in &events {
+            append_event_conn(&tx, &forked.id, ev.seq, &ev.role, &ev.event)?;
+        }
+        tx.commit()?;
+        Ok(forked)
+    }
+
+    /// Deletes a run (by exact id or unique prefix) and all associated rows (events, FTS entries,
+    /// verifications, checkpoints, todos, conversation history) and cleans orphaned child links
+    /// inside an explicit SQLite transaction.
+    pub fn delete_run(&self, run_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target = find_run_by_prefix_conn(&tx, run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
+
+        // Clean FTS virtual tables explicitly (not covered by FK cascades).
+        let _ = tx.execute(
+            "DELETE FROM events_fts WHERE run_id = ?1",
+            params![target.id],
+        );
+        let _ = tx.execute("DELETE FROM runs_fts WHERE run_id = ?1", params![target.id]);
+
+        // Delete associated auxiliary rows explicitly.
+        tx.execute("DELETE FROM events WHERE run_id = ?1", params![target.id])?;
+        tx.execute(
+            "DELETE FROM verifications WHERE run_id = ?1",
+            params![target.id],
+        )?;
+        tx.execute(
+            "DELETE FROM checkpoints WHERE run_id = ?1",
+            params![target.id],
+        )?;
+        tx.execute("DELETE FROM todos WHERE run_id = ?1", params![target.id])?;
+        tx.execute(
+            "DELETE FROM run_conversations WHERE run_id = ?1",
+            params![target.id],
+        )?;
+
+        // Clean orphaned child links and memory references so no dangling run_id remains.
+        tx.execute(
+            "UPDATE runs SET parent_run_id = NULL WHERE parent_run_id = ?1",
+            params![target.id],
+        )?;
+        tx.execute(
+            "UPDATE memories SET run_id = NULL WHERE run_id = ?1",
+            params![target.id],
+        )?;
+
+        tx.execute("DELETE FROM runs WHERE id = ?1", params![target.id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Walks `parent_run_id` links up to the root session ID (with cycle guard).
+    pub fn resolve_root_run_id(
+        &self,
+        run_id_or_prefix: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut visited = HashSet::new();
+        let mut current = match find_run_by_prefix_conn(&conn, run_id_or_prefix)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        while visited.insert(current.id.clone()) {
+            match current.parent_run_id {
+                Some(ref pid) if !pid.trim().is_empty() && pid != &current.id => {
+                    if let Some(parent) = get_run_conn(&conn, pid)? {
+                        current = parent;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(Some(current.id))
+    }
+
+    /// Upserts the persistent checklist for `run_id`.
+    pub fn set_todos(&self, run_id: &str, items: &[TodoItem]) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let items_json = serde_json::to_string(items)?;
+        let updated_at_ms = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO todos (run_id, items_json, updated_at_ms)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(run_id) DO UPDATE SET
+                items_json = excluded.items_json,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![run_id, items_json, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the persistent checklist for `run_id` (empty if none stored yet).
+    pub fn get_todos(&self, run_id: &str) -> Result<Vec<TodoItem>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT items_json FROM todos WHERE run_id = ?1")?;
+        let raw: Option<String> = stmt
+            .query_row(params![run_id], |row| row.get(0))
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Marks any non-terminal active runs left over from an unclean daemon shutdown as failed,
+    /// and clears unconfirmed (`accepted = 0`) follow receipts so a crash mid-dispatch never
+    /// permanently locks out retries.
+    pub fn recover_stale_runs(&self) -> Result<usize, StoreError> {
+        let conn = self.lock_conn()?;
+        let updated_at_ms = now_ms();
+        let count = conn.execute(
+            r#"
+            UPDATE runs
+            SET status = 'failed',
+                error = COALESCE(error, 'interrupted by daemon restart'),
+                updated_at_ms = ?1
+            WHERE status IN ('queued', 'running', 'verifying', 'reviewing')
+            "#,
+            params![updated_at_ms],
+        )?;
+        let _ = conn.execute("DELETE FROM follow_receipts WHERE accepted = 0", []);
+        Ok(count)
+    }
+
+    /// Inserts a persistent project memory entry and updates the FTS index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_memory(
+        &self,
+        project_root: &Path,
+        run_id: Option<&str>,
+        kind: MemoryKind,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        files: &[String],
+        pinned: bool,
+    ) -> Result<MemoryEntry, StoreError> {
+        let conn = self.lock_conn()?;
+        add_memory_conn(
+            &conn,
+            project_root,
+            run_id,
+            kind,
+            title,
+            body,
+            tags,
+            files,
+            pinned,
+        )
+    }
+
+    /// Inserts or updates the latest `handoff` memory for `(project_root, run_id)`.
+    pub fn upsert_run_handoff(
+        &self,
+        project_root: &Path,
+        run_id: &str,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        files: &[String],
+    ) -> Result<MemoryEntry, StoreError> {
+        let conn = self.lock_conn()?;
+        let project_key = canonical_project_key(project_root);
+        let existing_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM memories WHERE project_root = ?1 AND run_id = ?2 AND kind = 'handoff' ORDER BY id DESC LIMIT 1",
+                params![project_key, run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing_id {
+            let tags_json = serde_json::to_string(tags)?;
+            let files_json = serde_json::to_string(files)?;
+            let ts = now_ms();
+            conn.execute(
+                r#"
+                UPDATE memories
+                SET title = ?2, body = ?3, tags_json = ?4, files_json = ?5, updated_at_ms = ?6
+                WHERE id = ?1
+                "#,
+                params![id, title.trim(), body.trim(), tags_json, files_json, ts],
+            )?;
+            sync_memory_fts(&conn, id, title.trim(), body.trim(), tags, files);
+            return get_memory_conn(&conn, id)?
+                .ok_or_else(|| StoreError::InvalidData(format!("updated memory #{id} missing")));
+        }
+
+        add_memory_conn(
+            &conn,
+            project_root,
+            Some(run_id),
+            MemoryKind::Handoff,
+            title,
+            body,
+            tags,
+            files,
+            false,
+        )
+    }
+
+    /// Fetches a single memory entry by integer ID.
+    pub fn get_memory(&self, id: i64) -> Result<Option<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        get_memory_conn(&conn, id)
+    }
+
+    /// Lists project memories ordered by `pinned DESC, updated_at_ms DESC, id DESC`.
+    pub fn list_memories(
+        &self,
+        project_root: &Path,
+        kind: Option<MemoryKind>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        list_memories_conn(&conn, project_root, kind, limit)
+    }
+
+    /// Searches project memories using FTS5 with sanitized `LIKE` fallback.
+    pub fn search_memories(
+        &self,
+        project_root: &Path,
+        query: &str,
+        kind: Option<MemoryKind>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return list_memories_conn(&conn, project_root, kind, limit);
+        }
+
+        let project_key = canonical_project_key(project_root);
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+
+        if let Some(fts_query) = build_fts_match_query(trimmed) {
+            let fts_res = match kind {
+                Some(k) => conn
+                    .prepare(
+                        r#"
+                    SELECT m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms
+                    FROM memories m
+                    JOIN memories_fts f ON m.id = f.rowid
+                    WHERE m.project_root = ?1 AND m.kind = ?2 AND memories_fts MATCH ?3
+                    ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC
+                    LIMIT ?4
+                    "#,
+                    )
+                    .and_then(|mut stmt| {
+                        let rows = stmt.query_map(
+                            params![project_key, k.as_str(), fts_query, limit_i64],
+                            map_memory_row,
+                        )?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    }),
+                None => conn
+                    .prepare(
+                        r#"
+                    SELECT m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms
+                    FROM memories m
+                    JOIN memories_fts f ON m.id = f.rowid
+                    WHERE m.project_root = ?1 AND memories_fts MATCH ?2
+                    ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC
+                    LIMIT ?3
+                    "#,
+                    )
+                    .and_then(|mut stmt| {
+                        let rows = stmt.query_map(
+                            params![project_key, fts_query, limit_i64],
+                            map_memory_row,
+                        )?;
+                        rows.collect::<Result<Vec<_>, _>>()
+                    }),
+            };
+
+            if let Ok(entries) = fts_res {
+                if !entries.is_empty() {
+                    return Ok(entries);
+                }
+            }
+        }
+
+        let like_pattern = format!("%{}%", trimmed.to_ascii_lowercase());
+        let mut out = Vec::new();
+        if let Some(k) = kind {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
+                FROM memories
+                WHERE project_root = ?1
+                  AND kind = ?2
+                  AND (
+                      LOWER(title) LIKE ?3
+                      OR LOWER(body) LIKE ?3
+                      OR LOWER(tags_json) LIKE ?3
+                      OR LOWER(files_json) LIKE ?3
+                  )
+                ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                LIMIT ?4
+                "#,
+            )?;
+            let rows = stmt.query_map(
+                params![project_key, k.as_str(), like_pattern, limit_i64],
+                map_memory_row,
+            )?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
+                FROM memories
+                WHERE project_root = ?1
+                  AND (
+                      LOWER(title) LIKE ?2
+                      OR LOWER(body) LIKE ?2
+                      OR LOWER(tags_json) LIKE ?2
+                      OR LOWER(files_json) LIKE ?2
+                  )
+                ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows = stmt.query_map(
+                params![project_key, like_pattern, limit_i64],
+                map_memory_row,
+            )?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Updates an existing memory entry in-place (for consolidation/merging) and refreshes FTS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_memory(
+        &self,
+        id: i64,
+        kind: MemoryKind,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        files: &[String],
+        pinned: bool,
+    ) -> Result<Option<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        let tags_json = serde_json::to_string(tags)?;
+        let files_json = serde_json::to_string(files)?;
+        let ts = now_ms();
+        let updated = conn.execute(
+            r#"
+            UPDATE memories
+            SET kind = ?2, title = ?3, body = ?4, tags_json = ?5, files_json = ?6, pinned = ?7, updated_at_ms = ?8
+            WHERE id = ?1
+            "#,
+            params![
+                id,
+                kind.as_str(),
+                title.trim(),
+                body.trim(),
+                tags_json,
+                files_json,
+                if pinned { 1 } else { 0 },
+                ts
+            ],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        sync_memory_fts(&conn, id, title.trim(), body.trim(), tags, files);
+        get_memory_conn(&conn, id)
+    }
+
+    /// Deletes a memory entry by ID and returns `true` if a row was removed.
+    pub fn delete_memory(&self, id: i64) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        let _ = conn.execute("DELETE FROM memories_fts WHERE rowid = ?1", params![id]);
+        Ok(deleted > 0)
+    }
+
+    /// Aggregates local run counts and token totals grouped by backend CLI since `since_ms`.
+    pub fn usage_by_worker_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<WorkerUsageRollup>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT worker, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0)
+            FROM runs
+            WHERE created_at_ms >= ?1
+            GROUP BY worker
+            ORDER BY worker ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![since_ms], |row| {
+            let worker_str: String = row.get(0)?;
+            let runs_i64: i64 = row.get(1)?;
+            let input_i64: i64 = row.get(2)?;
+            let output_i64: i64 = row.get(3)?;
+            let cache_i64: i64 = row.get(4)?;
+            Ok((worker_str, runs_i64, input_i64, output_i64, cache_i64))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (worker_str, runs_i64, input_i64, output_i64, cache_i64) = row?;
+            let Ok(worker) = CliKind::from_str(&worker_str) else {
+                continue;
+            };
+            out.push(WorkerUsageRollup {
+                worker,
+                runs: usize::try_from(runs_i64).unwrap_or(0),
+                input_tokens: u64::try_from(input_i64).unwrap_or(0),
+                output_tokens: u64::try_from(output_i64).unwrap_or(0),
+                cache_read_tokens: u64::try_from(cache_i64).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl SqliteStore {
+    /// Aggregates local token totals and `tool_call` event counts per backend for `scope`.
+    ///
+    /// `session_root_id` is required for [`UsageScope::Session`], `project_root` for
+    /// [`UsageScope::Project`] and `since_ms` for [`UsageScope::Today`].
+    pub fn usage_rollup(
+        &self,
+        scope: UsageScope,
+        session_root_id: Option<&str>,
+        project_root: Option<&Path>,
+        since_ms: i64,
+    ) -> Result<Vec<UsageRow>, StoreError> {
+        let conn = self.lock_conn()?;
+        let (cte, filter, arg): (&str, &str, String) = match scope {
+            UsageScope::Session => (
+                "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id) ",
+                "id IN (SELECT id FROM tree)",
+                session_root_id.unwrap_or_default().to_owned(),
+            ),
+            UsageScope::Project => (
+                "",
+                "project_root = ?1",
+                project_root
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            UsageScope::Today => ("", "created_at_ms >= CAST(?1 AS INTEGER)", since_ms.to_string()),
+        };
+        let sql = format!(
+            "{cte}SELECT worker, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
+             COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(tool_calls), 0) \
+             FROM (SELECT r.worker, r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, \
+                   (SELECT COUNT(*) FROM events e WHERE e.run_id = r.id AND e.event_type = 'tool_call') AS tool_calls \
+                   FROM runs r WHERE r.{filter}) \
+             GROUP BY worker ORDER BY worker ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![arg], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (worker_str, runs, input, output, cache_r, cache_w, tools) = row?;
+            let Ok(worker) = CliKind::from_str(&worker_str) else {
+                continue;
+            };
+            out.push(UsageRow {
+                worker,
+                runs: usize::try_from(runs).unwrap_or(0),
+                input_tokens: u64::try_from(input).unwrap_or(0),
+                output_tokens: u64::try_from(output).unwrap_or(0),
+                cache_read_tokens: u64::try_from(cache_r).unwrap_or(0),
+                cache_write_tokens: u64::try_from(cache_w).unwrap_or(0),
+                tool_calls: u64::try_from(tools).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreError> {
+    conn.execute(
+        r#"
+        INSERT INTO runs (
+            id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context,
+            created_at_ms, updated_at_ms, summary, error,
+            worktree_path, branch_name, base_branch, name, routing_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+        "#,
+        params![
+            record.id,
+            record.parent_run_id.as_deref(),
+            record.role_name,
+            record.project_root.to_string_lossy().as_ref(),
+            record.prompt,
+            record.worker.binary_name(),
+            record.reviewer.map(|r| r.binary_name()),
+            record.status.as_str(),
+            record.merge_policy.as_str(),
+            record.input_tokens as i64,
+            record.output_tokens as i64,
+            record.cache_read_tokens as i64,
+            record.cache_write_tokens as i64,
+            record.session_id.as_deref(),
+            record.compacted_context.as_deref(),
+            record.created_at_ms,
+            record.updated_at_ms,
+            record.summary.as_deref(),
+            record.error.as_deref(),
+            record
+                .worktree_path
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            record.branch_name.as_deref(),
+            record.base_branch.as_deref(),
+            record.name.as_deref(),
+            record.routing.as_ref().map(serde_json::to_string).transpose()?,
+        ],
+    )?;
+    sync_run_fts(
+        conn,
+        &record.id,
+        record.name.as_deref(),
+        &record.prompt,
+        &record.role_name,
+        record.summary.as_deref(),
+    );
+    Ok(())
+}
+
+fn append_event_conn(
+    conn: &Connection,
+    run_id: &str,
+    _seq: i64,
+    role: &str,
+    event: &AgentEvent,
+) -> Result<(), StoreError> {
+    let payload_json = serde_json::to_string(event)?;
+    let created_at_ms = now_ms();
+    conn.execute(
+        r#"
+        INSERT INTO events (run_id, seq, role, event_type, payload_json, created_at_ms)
+        VALUES (
+            ?1,
+            (SELECT COALESCE(MAX(seq), -1) + 1 FROM events WHERE run_id = ?1),
+            ?2,
+            ?3,
+            ?4,
+            ?5
+        )
+        "#,
+        params![
+            run_id,
+            role,
+            event.event_type(),
+            payload_json,
+            created_at_ms
+        ],
+    )?;
+    let event_id = conn.last_insert_rowid();
+    let content = extract_event_search_content(event);
+    sync_event_fts(conn, run_id, event_id, role, &content);
+    Ok(())
+}
+
+fn get_run_conn(conn: &Connection, run_id: &str) -> Result<Option<RunRecord>, StoreError> {
+    let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let row = stmt.query_row(params![run_id], map_run_row).optional()?;
+    Ok(row)
+}
+
+fn next_callsign_conn(conn: &Connection, seed: &str) -> Result<String, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT name FROM runs WHERE name IS NOT NULL AND TRIM(name) != ''")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut existing_lower = HashSet::new();
+    for row in rows {
+        existing_lower.insert(row?.trim().to_ascii_lowercase());
+    }
+    Ok(generate_callsign(seed, &existing_lower))
+}
+
+fn find_run_by_prefix_conn(
+    conn: &Connection,
+    id_or_prefix: &str,
+) -> Result<Option<RunRecord>, StoreError> {
+    let needle = id_or_prefix.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exact) = get_run_conn(conn, needle)? {
+        return Ok(Some(exact));
+    }
+
+    let exact_name_sql = format!(
+        "SELECT {RUN_SELECT_COLS} FROM runs WHERE LOWER(COALESCE(name, '')) = LOWER(?1) ORDER BY created_at_ms DESC LIMIT 2"
+    );
+    let mut name_stmt = conn.prepare(&exact_name_sql)?;
+    let name_rows = name_stmt.query_map(params![needle], map_run_row)?;
+    let mut exact_names = Vec::new();
+    for row in name_rows {
+        exact_names.push(row?);
+    }
+    match exact_names.len() {
+        0 => {}
+        1 => return Ok(exact_names.into_iter().next()),
+        _ => return Err(StoreError::AmbiguousRunId(needle.to_owned())),
+    }
+
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let escaped_lower = escaped.to_ascii_lowercase();
+    let sql = format!(
+        "SELECT {RUN_SELECT_COLS} FROM runs
+         WHERE id LIKE ?1 || '%' ESCAPE '\\'
+            OR LOWER(COALESCE(name, '')) LIKE ?2 || '%' ESCAPE '\\'
+         ORDER BY created_at_ms DESC LIMIT 2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![escaped, escaped_lower], map_run_row)?;
+    let mut matches = Vec::new();
+    for row in rows {
+        matches.push(row?);
+    }
+
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(matches.into_iter().next()),
+        _ => Err(StoreError::AmbiguousRunId(needle.to_owned())),
+    }
+}
+
+fn list_events_conn(conn: &Connection, run_id: &str) -> Result<Vec<StoredEvent>, StoreError> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT seq, role, payload_json, created_at_ms
+        FROM events
+        WHERE run_id = ?1
+        ORDER BY seq ASC, id ASC
+        "#,
+    )?;
+
+    let rows = stmt.query_map(params![run_id], |row| {
+        let seq: i64 = row.get(0)?;
+        let role: String = row.get(1)?;
+        let payload_json: String = row.get(2)?;
+        let created_at_ms: i64 = row.get(3)?;
+        Ok((seq, role, payload_json, created_at_ms))
+    })?;
+
+    let mut events = Vec::new();
+    for row in rows {
+        let (seq, role, payload_json, created_at_ms) = row?;
+        let event: AgentEvent = serde_json::from_str(&payload_json)?;
+        events.push(StoredEvent {
+            seq,
+            role,
+            event,
+            created_at_ms,
+        });
+    }
+    Ok(events)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_memory_conn(
+    conn: &Connection,
+    project_root: &Path,
+    run_id: Option<&str>,
+    kind: MemoryKind,
+    title: &str,
+    body: &str,
+    tags: &[String],
+    files: &[String],
+    pinned: bool,
+) -> Result<MemoryEntry, StoreError> {
+    let project_key = canonical_project_key(project_root);
+    let tags_json = serde_json::to_string(tags)?;
+    let files_json = serde_json::to_string(files)?;
+    let ts = now_ms();
+    let pinned_i64 = i64::from(pinned);
+
+    conn.execute(
+        r#"
+        INSERT INTO memories (
+            project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "#,
+        params![
+            project_key,
+            run_id,
+            kind.as_str(),
+            title.trim(),
+            body.trim(),
+            tags_json,
+            files_json,
+            pinned_i64,
+            ts,
+            ts
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    sync_memory_fts(conn, id, title.trim(), body.trim(), tags, files);
+
+    get_memory_conn(conn, id)?
+        .ok_or_else(|| StoreError::InvalidData(format!("inserted memory #{id} missing")))
+}
+
+fn get_memory_conn(conn: &Connection, id: i64) -> Result<Option<MemoryEntry>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms FROM memories WHERE id = ?1",
+    )?;
+    let entry = stmt.query_row(params![id], map_memory_row).optional()?;
+    Ok(entry)
+}
+
+fn list_memories_conn(
+    conn: &Connection,
+    project_root: &Path,
+    kind: Option<MemoryKind>,
+    limit: usize,
+) -> Result<Vec<MemoryEntry>, StoreError> {
+    let project_key = canonical_project_key(project_root);
+    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let mut out = Vec::new();
+    if let Some(k) = kind {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
+            FROM memories
+            WHERE project_root = ?1 AND kind = ?2
+            ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![project_key, k.as_str(), limit_i64], map_memory_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
+            FROM memories
+            WHERE project_root = ?1
+            ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![project_key, limit_i64], map_memory_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+fn canonical_project_key(project_root: &Path) -> String {
+    fs::canonicalize(project_root)
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn build_fts_match_query(query: &str) -> Option<String> {
+    let tokens: Vec<String> = query
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{}\"*", s.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+fn sync_memory_fts(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    body: &str,
+    tags: &[String],
+    files: &[String],
+) {
+    let _ = conn.execute("DELETE FROM memories_fts WHERE rowid = ?1", params![id]);
+    let tags_str = tags.join(" ");
+    let files_str = files.join(" ");
+    let _ = conn.execute(
+        "INSERT INTO memories_fts(rowid, title, body, tags, files) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, title, body, tags_str, files_str],
+    );
+}
+
+fn sync_run_fts(
+    conn: &Connection,
+    run_id: &str,
+    name: Option<&str>,
+    prompt: &str,
+    role_name: &str,
+    summary: Option<&str>,
+) {
+    let _ = conn.execute("DELETE FROM runs_fts WHERE run_id = ?1", params![run_id]);
+    let _ = conn.execute(
+        "INSERT INTO runs_fts(run_id, id_text, name, prompt, role_name, summary) VALUES (?1, ?1, ?2, ?3, ?4, ?5)",
+        params![
+            run_id,
+            name.unwrap_or(""),
+            prompt,
+            role_name,
+            summary.unwrap_or("")
+        ],
+    );
+}
+
+fn refresh_run_fts_by_id(conn: &Connection, run_id: &str) {
+    let row = conn
+        .query_row(
+            "SELECT name, prompt, role_name, summary FROM runs WHERE id = ?1",
+            params![run_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional();
+    if let Ok(Some((name, prompt, role_name, summary))) = row {
+        sync_run_fts(
+            conn,
+            run_id,
+            name.as_deref(),
+            &prompt,
+            &role_name,
+            summary.as_deref(),
+        );
+    }
+}
+
+fn sync_event_fts(conn: &Connection, run_id: &str, event_id: i64, role: &str, content: &str) {
+    if content.trim().is_empty() {
+        return;
+    }
+    let _ = conn.execute(
+        "INSERT INTO events_fts(run_id, event_id, role, content) VALUES (?1, ?2, ?3, ?4)",
+        params![run_id, event_id, role, content],
+    );
+}
+
+fn extract_event_search_content(event: &AgentEvent) -> String {
+    match event {
+        AgentEvent::Started {
+            cli,
+            model,
+            session_id,
+        } => {
+            let mut parts = vec![cli.binary_name().to_owned()];
+            if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(m.to_owned());
+            }
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(sid.to_owned());
+            }
+            parts.join(" ")
+        }
+        AgentEvent::TextDelta { text } => text.clone(),
+        AgentEvent::ToolCall { name, input } => format!("{name} {input}"),
+        AgentEvent::ToolResult { name, output, .. } => format!("{name} {output}"),
+        AgentEvent::Usage { .. } => String::new(),
+        AgentEvent::Completed { summary } => summary.clone().unwrap_or_default(),
+        AgentEvent::Failed { message } => message.clone(),
+        AgentEvent::Unknown => String::new(),
+    }
+}
+
+fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+    let id: i64 = row.get(0)?;
+    let project_root_str: String = row.get(1)?;
+    let run_id: Option<String> = row.get(2)?;
+    let kind_str: String = row.get(3)?;
+    let title: String = row.get(4)?;
+    let body: String = row.get(5)?;
+    let tags_json: String = row.get(6)?;
+    let files_json: String = row.get(7)?;
+    let pinned_i64: i64 = row.get(8)?;
+    let created_at_ms: i64 = row.get(9)?;
+    let updated_at_ms: i64 = row.get(10)?;
+
+    let kind = MemoryKind::from_str(&kind_str).unwrap_or(MemoryKind::Observation);
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+
+    Ok(MemoryEntry {
+        id,
+        project_root: PathBuf::from(project_root_str),
+        run_id,
+        kind,
+        title,
+        body,
+        tags,
+        files,
+        pinned: pinned_i64 != 0,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn summarize_events_for_fork(source: &RunRecord, events: &[StoredEvent]) -> String {
+    let short_src = &source.id[..source.id.len().min(8)];
+    let mut lines = vec![
+        format!("[Forked from session {short_src}]"),
+        format!("Original task: {}", source.prompt),
+    ];
+    if let Some(summary) = source.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("Summary: {summary}"));
+    }
+    let start = events.len().saturating_sub(12);
+    for ev in &events[start..] {
+        let desc = match &ev.event {
+            AgentEvent::TextDelta { text } => {
+                let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if snippet.is_empty() {
+                    continue;
+                }
+                format!("[{}] {}", ev.role, snippet)
+            }
+            AgentEvent::ToolCall { name, .. } => format!("[{}] tool_call: {name}", ev.role),
+            AgentEvent::ToolResult { name, is_error, .. } => {
+                format!("[{}] tool_result: {name} (error={is_error})", ev.role)
+            }
+            AgentEvent::Completed {
+                summary: Some(text),
+            } if !text.trim().is_empty() => {
+                format!("[{}] completed: {}", ev.role, text.trim())
+            }
+            _ => continue,
+        };
+        lines.push(desc);
+    }
+    lines.join("\n")
+}
+
+/// Input descriptor for creating a tracked workflow step row.
+#[derive(Debug, Clone)]
+pub struct NewWorkflowStep {
+    pub step_id: String,
+    pub role: String,
+    pub depends_on: Vec<String>,
+    pub wave: usize,
+    pub ord: usize,
+}
+
+/// Live or completed timing and dependency state for a single workflow step.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowStepSnapshot {
+    pub step_id: String,
+    pub role: String,
+    pub depends_on: Vec<String>,
+    pub wave: usize,
+    pub ord: usize,
+    pub status: String,
+    pub run_id: Option<String>,
+    pub queued_at_ms: i64,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// Live or completed workflow execution snapshot with all steps and dependencies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowRunSnapshot {
+    pub id: String,
+    pub workflow_name: String,
+    pub task: String,
+    pub project_root: PathBuf,
+    pub parent_run_id: Option<String>,
+    pub status: String,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub steps: Vec<WorkflowStepSnapshot>,
+}
+
+impl SqliteStore {
+    /// Persists a newly started workflow execution and all of its steps as `pending`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_run(
+        &self,
+        id: &str,
+        workflow_name: &str,
+        task: &str,
+        project_root: &Path,
+        parent_run_id: Option<&str>,
+        steps: &[NewWorkflowStep],
+        queued_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            r#"
+            INSERT INTO workflow_runs (
+                id, workflow_name, task, project_root, parent_run_id, status, created_at_ms, finished_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, NULL)
+            "#,
+            params![
+                id,
+                workflow_name,
+                task,
+                project_root.to_string_lossy().as_ref(),
+                parent_run_id,
+                queued_at_ms,
+            ],
+        )?;
+        for step in steps {
+            let deps_json = serde_json::to_string(&step.depends_on)?;
+            tx.execute(
+                r#"
+                INSERT INTO workflow_step_runs (
+                    workflow_run_id, step_id, role, depends_on_json, wave, ord, status,
+                    run_id, queued_at_ms, started_at_ms, finished_at_ms, error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', NULL, ?7, NULL, NULL, NULL)
+                "#,
+                params![
+                    id,
+                    step.step_id,
+                    step.role,
+                    deps_json,
+                    i64::try_from(step.wave).unwrap_or(0),
+                    i64::try_from(step.ord).unwrap_or(0),
+                    queued_at_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks a workflow step as `running` and records its actual start timestamp.
+    pub fn mark_workflow_step_started(
+        &self,
+        workflow_run_id: &str,
+        step_id: &str,
+        run_id: Option<&str>,
+        started_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            UPDATE workflow_step_runs
+            SET status = 'running',
+                run_id = COALESCE(?3, run_id),
+                started_at_ms = COALESCE(started_at_ms, ?4)
+            WHERE workflow_run_id = ?1 AND step_id = ?2
+            "#,
+            params![workflow_run_id, step_id, run_id, started_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a workflow step as terminal (`completed`, `failed`, `cancelled`, or `ready_for_merge`)
+    /// and records its finish timestamp and optional child run ID.
+    pub fn mark_workflow_step_finished(
+        &self,
+        workflow_run_id: &str,
+        step_id: &str,
+        run_id: Option<&str>,
+        status: &str,
+        finished_at_ms: i64,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            UPDATE workflow_step_runs
+            SET status = ?4,
+                run_id = COALESCE(?3, run_id),
+                started_at_ms = COALESCE(started_at_ms, ?5),
+                finished_at_ms = ?5,
+                error = ?6
+            WHERE workflow_run_id = ?1 AND step_id = ?2
+            "#,
+            params![
+                workflow_run_id,
+                step_id,
+                run_id,
+                status,
+                finished_at_ms,
+                error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Finalizes a workflow execution and marks any unstarted `pending` steps as `skipped` or `cancelled`.
+    pub fn finish_workflow_run(
+        &self,
+        workflow_run_id: &str,
+        status: &str,
+        finished_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE workflow_runs SET status = ?2, finished_at_ms = ?3 WHERE id = ?1",
+            params![workflow_run_id, status, finished_at_ms],
+        )?;
+        let unstarted_status = if status == "cancelled" {
+            "cancelled"
+        } else {
+            "skipped"
+        };
+        tx.execute(
+            r#"
+            UPDATE workflow_step_runs
+            SET status = ?2,
+                finished_at_ms = COALESCE(finished_at_ms, ?3)
+            WHERE workflow_run_id = ?1 AND status = 'pending'
+            "#,
+            params![workflow_run_id, unstarted_status, finished_at_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns the most recent workflow execution associated with `run_id`, either because
+    /// `run_id` is its `parent_run_id` or because `run_id` is one of its step runs.
+    pub fn find_workflow_run_for_session(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<WorkflowRunSnapshot>, StoreError> {
+        let conn = self.lock_conn()?;
+        let wf_id: Option<String> = conn
+            .query_row(
+                r#"
+                SELECT w.id
+                FROM workflow_runs w
+                WHERE w.parent_run_id = ?1
+                   OR EXISTS (
+                       SELECT 1 FROM workflow_step_runs s
+                       WHERE s.workflow_run_id = w.id AND s.run_id = ?1
+                   )
+                ORDER BY w.created_at_ms DESC
+                LIMIT 1
+                "#,
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(wf_id) = wf_id else {
+            return Ok(None);
+        };
+        let (workflow_name, task, project_root_str, parent_run_id, status, created_at_ms, finished_at_ms): (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            Option<i64>,
+        ) = conn.query_row(
+            r#"
+            SELECT workflow_name, task, project_root, parent_run_id, status, created_at_ms, finished_at_ms
+            FROM workflow_runs
+            WHERE id = ?1
+            "#,
+            params![wf_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT step_id, role, depends_on_json, wave, ord, status, run_id,
+                   queued_at_ms, started_at_ms, finished_at_ms, error
+            FROM workflow_step_runs
+            WHERE workflow_run_id = ?1
+            ORDER BY wave ASC, ord ASC, step_id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![wf_id], |row| {
+            let deps_json: String = row.get(2)?;
+            let depends_on: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
+            let wave_i64: i64 = row.get(3)?;
+            let ord_i64: i64 = row.get(4)?;
+            Ok(WorkflowStepSnapshot {
+                step_id: row.get(0)?,
+                role: row.get(1)?,
+                depends_on,
+                wave: usize::try_from(wave_i64.max(0)).unwrap_or(0),
+                ord: usize::try_from(ord_i64.max(0)).unwrap_or(0),
+                status: row.get(5)?,
+                run_id: row.get(6)?,
+                queued_at_ms: row.get(7)?,
+                started_at_ms: row.get(8)?,
+                finished_at_ms: row.get(9)?,
+                error: row.get(10)?,
+            })
+        })?;
+        let mut steps = Vec::new();
+        for row in rows {
+            steps.push(row?);
+        }
+        Ok(Some(WorkflowRunSnapshot {
+            id: wf_id,
+            workflow_name,
+            task,
+            project_root: PathBuf::from(project_root_str),
+            parent_run_id,
+            status,
+            created_at_ms,
+            finished_at_ms,
+            steps,
+        }))
+    }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut existing = HashSet::new();
+    for col in cols {
+        existing.insert(col?);
+    }
+    Ok(existing)
+}
+
+fn read_user_version(conn: &Connection) -> Result<i32, StoreError> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(version)
+}
+
+fn set_user_version(conn: &Connection, version: i32) -> Result<(), StoreError> {
+    conn.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    Ok(())
+}
+
+fn backfill_event_sequences(conn: &Connection, force_all_runs: bool) -> Result<(), StoreError> {
+    let run_ids: Vec<String> = if force_all_runs {
+        let mut stmt = conn.prepare("SELECT DISTINCT run_id FROM events ORDER BY run_id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        ids
+    } else {
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT run_id
+            FROM events
+            GROUP BY run_id
+            HAVING COUNT(*) > 1 AND COUNT(DISTINCT seq) < COUNT(*)
+            ORDER BY run_id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        ids
+    };
+
+    for run_id in run_ids {
+        let event_ids: Vec<i64> = {
+            let mut stmt =
+                conn.prepare("SELECT id FROM events WHERE run_id = ?1 ORDER BY id ASC")?;
+            let rows = stmt.query_map(params![run_id], |row| row.get::<_, i64>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        for (idx, event_id) in event_ids.into_iter().enumerate() {
+            let new_seq = i64::try_from(idx + 1).unwrap_or(i64::MAX);
+            conn.execute(
+                "UPDATE events SET seq = ?2 WHERE id = ?1",
+                params![event_id, new_seq],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut version = read_user_version(&tx)?;
+
+    if version < 1 {
+        tx.execute_batch(SCHEMA_SQL)?;
+
+        let run_cols = table_columns(&tx, "runs")?;
+        for (col_name, col_type) in [
+            ("parent_run_id", "TEXT"),
+            ("role_name", "TEXT NOT NULL DEFAULT 'worker'"),
+            ("worktree_path", "TEXT"),
+            ("branch_name", "TEXT"),
+            ("base_branch", "TEXT"),
+            ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("session_id", "TEXT"),
+            ("compacted_context", "TEXT"),
+            ("name", "TEXT"),
+            ("pid", "INTEGER"),
+            ("heartbeat_at_ms", "INTEGER"),
+        ] {
+            if !run_cols.contains(col_name) {
+                let sql = format!("ALTER TABLE runs ADD COLUMN {col_name} {col_type}");
+                tx.execute(&sql, [])?;
+            }
+        }
+
+        let mut existing_lower = HashSet::new();
+        let mut missing_ids = Vec::new();
+        {
+            let mut name_stmt =
+                tx.prepare("SELECT id, name FROM runs ORDER BY created_at_ms ASC, rowid ASC")?;
+            let name_rows = name_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in name_rows {
+                let (id, name_opt) = row?;
+                match name_opt
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(existing) => {
+                        existing_lower.insert(existing.to_ascii_lowercase());
+                    }
+                    None => missing_ids.push(id),
+                }
+            }
+        }
+
+        for id in missing_ids {
+            let callsign = generate_callsign(&id, &existing_lower);
+            existing_lower.insert(callsign.to_ascii_lowercase());
+            tx.execute(
+                "UPDATE runs SET name = ?2 WHERE id = ?1",
+                params![id, callsign],
+            )?;
+        }
+
+        let event_cols = table_columns(&tx, "events")?;
+        if !event_cols.contains("role") {
+            tx.execute(
+                "ALTER TABLE events ADD COLUMN role TEXT NOT NULL DEFAULT 'worker'",
+                [],
+            )?;
+        }
+        let seq_added_v1 = if !event_cols.contains("seq") {
+            tx.execute(
+                "ALTER TABLE events ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            true
+        } else {
+            false
+        };
+        if seq_added_v1 {
+            backfill_event_sequences(&tx, true)?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq);")?;
+
+        // Best-effort FTS5 virtual table for memory keyword search.
+        let _ = tx.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, body, tags, files);",
+        );
+
+        set_user_version(&tx, 1)?;
+        version = 1;
+    }
+
+    if version < 2 {
+        // Best-effort FTS5 virtual tables for runs and events search, backfilled once.
+        let runs_fts_ok = tx
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS runs_fts USING fts5(run_id UNINDEXED, id_text, name, prompt, role_name, summary);",
+            )
+            .is_ok();
+        if runs_fts_ok {
+            let _ = tx.execute("DELETE FROM runs_fts", []);
+            struct RunFtsRow {
+                run_id: String,
+                name: Option<String>,
+                prompt: String,
+                role_name: String,
+                summary: Option<String>,
+            }
+            let run_rows: Vec<RunFtsRow> = {
+                let mut stmt =
+                    tx.prepare("SELECT id, name, prompt, role_name, summary FROM runs")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(RunFtsRow {
+                        run_id: row.get(0)?,
+                        name: row.get(1)?,
+                        prompt: row.get(2)?,
+                        role_name: row.get(3)?,
+                        summary: row.get(4)?,
+                    })
+                })?;
+                let mut items = Vec::new();
+                for row in rows {
+                    items.push(row?);
+                }
+                items
+            };
+            for row in run_rows {
+                sync_run_fts(
+                    &tx,
+                    &row.run_id,
+                    row.name.as_deref(),
+                    &row.prompt,
+                    &row.role_name,
+                    row.summary.as_deref(),
+                );
+            }
+        }
+
+        let events_fts_ok = tx
+            .execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(run_id UNINDEXED, event_id UNINDEXED, role, content);",
+            )
+            .is_ok();
+        if events_fts_ok {
+            let _ = tx.execute("DELETE FROM events_fts", []);
+            let event_rows: Vec<(i64, String, String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, run_id, role, payload_json FROM events ORDER BY id ASC")?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                let mut items = Vec::new();
+                for row in rows {
+                    items.push(row?);
+                }
+                items
+            };
+            for (event_id, run_id, role, payload_json) in event_rows {
+                let content = serde_json::from_str::<AgentEvent>(&payload_json)
+                    .map(|ev| extract_event_search_content(&ev))
+                    .unwrap_or(payload_json);
+                sync_event_fts(&tx, &run_id, event_id, &role, &content);
+            }
+        }
+
+        set_user_version(&tx, 2)?;
+        version = 2;
+    }
+
+    if version < 3 {
+        let run_cols = table_columns(&tx, "runs")?;
+        for (col_name, col_type) in [("pid", "INTEGER"), ("heartbeat_at_ms", "INTEGER")] {
+            if !run_cols.contains(col_name) {
+                let sql = format!("ALTER TABLE runs ADD COLUMN {col_name} {col_type}");
+                tx.execute(&sql, [])?;
+            }
+        }
+
+        let event_cols = table_columns(&tx, "events")?;
+        let seq_added_v3 = if !event_cols.contains("seq") {
+            tx.execute(
+                "ALTER TABLE events ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            true
+        } else {
+            false
+        };
+        backfill_event_sequences(&tx, seq_added_v3)?;
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq);")?;
+
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS run_conversations (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                messages_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (run_id, role)
+            );
+            "#,
+        )?;
+
+        set_user_version(&tx, 3)?;
+    }
+    // Two v4 builds shipped different subsets. Repair either layout in place.
+    if version < 5 {
+        if !table_columns(&tx, "runs")?.contains("routing_json") {
+            tx.execute("ALTER TABLE runs ADD COLUMN routing_json TEXT", [])?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS follow_receipts (
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            accepted INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(run_id, message_id)
+        );",
+        )?;
+        set_user_version(&tx, 5)?;
+    }
+    // Tracks the directory that issued the current provider session id so a merged or
+    // cleaned-up worktree can never be resumed from the main checkout.
+    if version < 6 {
+        if !table_columns(&tx, "runs")?.contains("last_exec_dir") {
+            tx.execute("ALTER TABLE runs ADD COLUMN last_exec_dir TEXT", [])?;
+        }
+        set_user_version(&tx, 6)?;
+    }
+    if version < 7 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                id TEXT PRIMARY KEY,
+                workflow_name TEXT NOT NULL,
+                task TEXT NOT NULL,
+                project_root TEXT NOT NULL,
+                parent_run_id TEXT,
+                status TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                finished_at_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent
+                ON workflow_runs(parent_run_id, created_at_ms DESC);
+            CREATE TABLE IF NOT EXISTS workflow_step_runs (
+                workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+                step_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                wave INTEGER NOT NULL DEFAULT 0,
+                ord INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                run_id TEXT,
+                queued_at_ms INTEGER NOT NULL,
+                started_at_ms INTEGER,
+                finished_at_ms INTEGER,
+                error TEXT,
+                PRIMARY KEY (workflow_run_id, step_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_run
+                ON workflow_step_runs(run_id);
+            "#,
+        )?;
+        set_user_version(&tx, 7)?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    let id: String = row.get(0)?;
+    let parent_run_id: Option<String> = row.get(1)?;
+    let role_name: String = row.get(2)?;
+    let project_root_str: String = row.get(3)?;
+    let prompt: String = row.get(4)?;
+    let worker_str: String = row.get(5)?;
+    let reviewer_str: Option<String> = row.get(6)?;
+    let status_str: String = row.get(7)?;
+    let merge_policy_str: String = row.get(8)?;
+    let input_tokens: i64 = row.get(9)?;
+    let output_tokens: i64 = row.get(10)?;
+    let cache_read_tokens: i64 = row.get(11)?;
+    let cache_write_tokens: i64 = row.get(12)?;
+    let session_id: Option<String> = row.get(13)?;
+    let compacted_context: Option<String> = row.get(14)?;
+    let created_at_ms: i64 = row.get(15)?;
+    let updated_at_ms: i64 = row.get(16)?;
+    let summary: Option<String> = row.get(17)?;
+    let error: Option<String> = row.get(18)?;
+    let worktree_path_str: Option<String> = row.get(19)?;
+    let branch_name: Option<String> = row.get(20)?;
+    let base_branch: Option<String> = row.get(21)?;
+    let name: Option<String> = row.get(22)?;
+
+    let worker = CliKind::from_str(&worker_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let reviewer = reviewer_str
+        .map(|s| CliKind::from_str(&s))
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let status = RunStatus::from_str(&status_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let merge_policy = MergePolicy::from_str(&merge_policy_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(RunRecord {
+        routing: row
+            .get::<_, Option<String>>(23)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    23,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+        id,
+        parent_run_id,
+        role_name,
+        project_root: PathBuf::from(project_root_str),
+        prompt,
+        worker,
+        reviewer,
+        status,
+        merge_policy,
+        input_tokens: u64::try_from(input_tokens).unwrap_or(0),
+        output_tokens: u64::try_from(output_tokens).unwrap_or(0),
+        cache_read_tokens: u64::try_from(cache_read_tokens).unwrap_or(0),
+        cache_write_tokens: u64::try_from(cache_write_tokens).unwrap_or(0),
+        session_id,
+        compacted_context,
+        created_at_ms,
+        updated_at_ms,
+        summary,
+        error,
+        worktree_path: worktree_path_str.map(PathBuf::from),
+        branch_name,
+        base_branch,
+        name,
+    })
+}
+
+/// Returns the current Unix timestamp in milliseconds.
+pub fn now_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use uuid::Uuid;
+
+    fn sample_run(id: &str, created_at_ms: i64) -> RunRecord {
+        RunRecord {
+            routing: None,
+            id: id.to_owned(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            project_root: PathBuf::from("/tmp/repo"),
+            prompt: format!("task {id}"),
+            worker: CliKind::OpenCode,
+            reviewer: Some(CliKind::Claude),
+            status: RunStatus::Queued,
+            merge_policy: MergePolicy::ManualApproval,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context: None,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            summary: None,
+            error: None,
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn upgrades_both_v4_layouts_without_losing_routing_or_receipts() {
+        for with_routing in [true, false] {
+            let db = SqliteStore::open_in_memory().unwrap();
+            let mut run = sample_run("existing", 1);
+            if with_routing {
+                run.routing = Some(crate::config::RoleModelConfig::default());
+            }
+            db.insert_run(&run).unwrap();
+            db.claim_follow("existing", "sent").unwrap();
+            db.finish_follow("existing", "sent", true).unwrap();
+            {
+                let mut conn = db.lock_conn().unwrap();
+                let sql = if with_routing {
+                    "DROP TABLE follow_receipts"
+                } else {
+                    "ALTER TABLE runs DROP COLUMN routing_json"
+                };
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch("PRAGMA user_version = 4").unwrap();
+                migrate_schema(&mut conn).unwrap();
+            }
+            assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            assert_eq!(
+                db.get_run("existing").unwrap().unwrap().routing.is_some(),
+                with_routing
+            );
+            assert_eq!(
+                db.claim_follow("existing", "sent").unwrap(),
+                (!with_routing).then_some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn follow_receipts_block_replays_and_release_rejections() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        db.insert_run(&sample_run("a", 1)).unwrap();
+        assert_eq!(db.claim_follow("a", "one").unwrap(), None);
+        assert_eq!(db.claim_follow("a", "one").unwrap(), Some(false));
+        db.finish_follow("a", "one", false).unwrap();
+        assert_eq!(db.claim_follow("a", "one").unwrap(), None);
+        db.finish_follow("a", "one", true).unwrap();
+        assert_eq!(db.claim_follow("a", "one").unwrap(), Some(true));
+        assert_eq!(db.claim_follow("a", "two").unwrap(), None);
+
+        // Simulate daemon crash leaving `two` at accepted=0: recover_stale_runs releases it
+        // while preserving confirmed receipt `one`.
+        db.recover_stale_runs().unwrap();
+        assert_eq!(db.claim_follow("a", "two").unwrap(), None);
+        assert_eq!(db.claim_follow("a", "one").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn transition_run_status_enforces_lifecycle_and_is_idempotent() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        store
+            .insert_run(&sample_run("run-t", 100))
+            .expect("insert run");
+        store
+            .update_run_status("run-t", RunStatus::ReadyForMerge, None, None)
+            .expect("seed status");
+
+        store
+            .transition_run_status("run-t", RunStatus::Completed, Some("merged"), None)
+            .expect("ready_for_merge -> completed");
+        // Same-state re-apply is a no-op and keeps the summary.
+        store
+            .transition_run_status("run-t", RunStatus::Completed, Some("again"), None)
+            .expect("idempotent");
+        let run = store.get_run("run-t").expect("get").expect("exists");
+        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(run.summary.as_deref(), Some("merged"));
+
+        let err = store
+            .transition_run_status("run-t", RunStatus::Verifying, None, None)
+            .expect_err("completed -> verifying is invalid");
+        assert!(matches!(err, StoreError::InvalidTransition { .. }));
+        assert!(matches!(
+            store.transition_run_status("nope", RunStatus::Running, None, None),
+            Err(StoreError::RunNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn cleanup_keeps_the_last_directory_for_sessions_created_before_v6() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.insert_run(&sample_run("old", 100)).unwrap();
+        let worktree = Path::new("/tmp/wt/old");
+        store
+            .set_worktree("old", worktree, "dingo/old", "main")
+            .unwrap();
+        store.set_session_id("old", "thread").unwrap();
+        assert_eq!(store.last_exec_dir("old").unwrap(), None);
+        store.clear_worktree("old").unwrap();
+        store.clear_worktree("old").unwrap();
+        assert_eq!(
+            store.last_exec_dir("old").unwrap().as_deref(),
+            Some(worktree)
+        );
+        let run = store.get_run("old").unwrap().unwrap();
+        assert!(run.worktree_path.is_none());
+        assert_eq!(run.session_id.as_deref(), Some("thread"));
+    }
+
+    #[test]
+    fn persists_runs_status_usage_events_and_verifications() {
+        let store = SqliteStore::open_in_memory().expect("open in-memory store");
+
+        let mut run1 = sample_run("run-1", 100);
+        run1.role_name = "orchestrator".to_owned();
+        let mut child = sample_run("run-2", 200);
+        child.parent_run_id = Some("run-1".to_owned());
+
+        store.insert_run(&run1).expect("insert run1");
+        store.insert_run(&child).expect("insert child");
+
+        store
+            .set_worktree("run-1", Path::new("/tmp/wt/run-1"), "dingo/run-1", "main")
+            .expect("set worktree");
+
+        store
+            .update_run_status("run-1", RunStatus::Running, None, None)
+            .expect("update to running");
+        store
+            .add_usage("run-1", 100, 25, 60, 10)
+            .expect("add usage 1");
+        store
+            .add_usage("run-1", 50, 15, 30, 0)
+            .expect("add usage 2");
+        store
+            .set_session_id("run-1", "sess-123")
+            .expect("set session id");
+        store
+            .update_run_status("run-1", RunStatus::ReadyForMerge, Some("All good"), None)
+            .expect("update to ready_for_merge");
+
+        store
+            .append_event(
+                "run-1",
+                0,
+                "orchestrator",
+                &AgentEvent::Started {
+                    cli: CliKind::OpenCode,
+                    model: None,
+                    session_id: None,
+                },
+            )
+            .expect("append event 0");
+        store
+            .append_event(
+                "run-1",
+                1,
+                "reviewer",
+                &AgentEvent::TextDelta {
+                    text: "OK".to_owned(),
+                },
+            )
+            .expect("append event 1");
+
+        store
+            .record_verification(
+                "run-1",
+                &VerificationResult {
+                    command: "cargo test".to_owned(),
+                    exit_code: 0,
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                    passed: true,
+                },
+            )
+            .expect("record verification");
+
+        let fetched = store
+            .get_run("run-1")
+            .expect("get run-1")
+            .expect("run-1 exists");
+        assert_eq!(fetched.role_name, "orchestrator");
+        assert_eq!(fetched.status, RunStatus::ReadyForMerge);
+        assert_eq!(fetched.input_tokens, 150);
+        assert_eq!(fetched.output_tokens, 40);
+        assert_eq!(fetched.cache_read_tokens, 90);
+        assert_eq!(fetched.cache_write_tokens, 10);
+        assert_eq!(fetched.session_id.as_deref(), Some("sess-123"));
+        assert_eq!(fetched.summary.as_deref(), Some("All good"));
+
+        store
+            .set_compacted_context("run-1", "Compacted digest")
+            .expect("compact context");
+        let after_compact = store
+            .get_run("run-1")
+            .expect("get compacted")
+            .expect("exists");
+        assert_eq!(
+            after_compact.compacted_context.as_deref(),
+            Some("Compacted digest")
+        );
+        assert!(after_compact.session_id.is_none());
+
+        let children = store.list_children("run-1").expect("list children");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, "run-2");
+
+        let events = store.list_events("run-1").expect("list events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].role, "orchestrator");
+        assert_eq!(events[1].role, "reviewer");
+
+        let verifications = store
+            .list_verifications("run-1")
+            .expect("list verifications");
+        assert_eq!(verifications.len(), 1);
+        assert!(verifications[0].passed);
+    }
+
+    #[test]
+    fn migrates_phase1_schema_and_supports_prefix_lookup() {
+        let db_path = env::temp_dir().join(format!("dingo-migrate-{}.db", Uuid::new_v4()));
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    project_root TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    worker TEXT NOT NULL,
+                    reviewer TEXT,
+                    status TEXT NOT NULL,
+                    merge_policy TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    summary TEXT,
+                    error TEXT
+                );
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    seq INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO runs (
+                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    input_tokens, output_tokens, created_at_ms, updated_at_ms
+                ) VALUES (
+                    'abc12345-0000', '/tmp/p', 'legacy', 'opencode', 'claude', 'ready_for_merge',
+                    'manual_approval', 10, 5, 100, 100
+                );
+                "#,
+            )
+            .expect("seed phase 1 schema");
+        }
+
+        let store = SqliteStore::open(&db_path).expect("open and migrate");
+        let legacy = store
+            .find_run_by_prefix("abc12345")
+            .expect("lookup by prefix")
+            .expect("legacy run exists");
+        assert_eq!(legacy.id, "abc12345-0000");
+        assert_eq!(legacy.role_name, "worker");
+        assert!(legacy.parent_run_id.is_none());
+
+        store
+            .insert_run(&sample_run("abc12345-1111", 200))
+            .expect("insert second matching prefix");
+        let err = store
+            .find_run_by_prefix("abc12345")
+            .expect_err("ambiguous prefix");
+        assert!(matches!(err, StoreError::AmbiguousRunId(_)));
+
+        let exact = store
+            .find_run_by_prefix("abc12345-1111")
+            .expect("exact lookup")
+            .expect("exact match");
+        assert_eq!(exact.id, "abc12345-1111");
+
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn records_lists_and_deletes_checkpoints() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        store
+            .insert_run(&sample_run("run-cp", 100))
+            .expect("insert run");
+
+        let cp1 = store
+            .record_checkpoint(
+                "run-cp",
+                1,
+                "refs/dingo/checkpoints/run-cp/1",
+                "sha1",
+                "turn 1",
+            )
+            .expect("cp1");
+        let cp2 = store
+            .record_checkpoint(
+                "run-cp",
+                2,
+                "refs/dingo/checkpoints/run-cp/2",
+                "sha2",
+                "turn 2",
+            )
+            .expect("cp2");
+
+        let listed = store.list_checkpoints("run-cp").expect("list cps");
+        assert_eq!(listed, vec![cp2.clone(), cp1.clone()]);
+
+        store
+            .delete_checkpoints_since("run-cp", cp2.id)
+            .expect("delete since cp2");
+        let remaining = store.list_checkpoints("run-cp").expect("list remaining");
+        assert_eq!(remaining, vec![cp1]);
+    }
+
+    #[test]
+    fn searches_forks_and_deletes_runs() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut r1 = sample_run("11111111-aaaa", 100);
+        r1.prompt = "Design dark theme tokens".to_owned();
+        r1.summary = Some("Added CSS variables".to_owned());
+        r1.session_id = Some("upstream-sess".to_owned());
+        store.insert_run(&r1).expect("insert r1");
+        store
+            .append_event(
+                &r1.id,
+                0,
+                "worker",
+                &AgentEvent::TextDelta {
+                    text: "Updated palette constants".to_owned(),
+                },
+            )
+            .expect("append event");
+
+        let mut r2 = sample_run("22222222-bbbb", 200);
+        r2.prompt = "Refactor SQLite queries".to_owned();
+        store.insert_run(&r2).expect("insert r2");
+
+        let by_prompt = store.search_runs("palette", 10).expect("search event");
+        assert_eq!(by_prompt.len(), 1);
+        assert_eq!(by_prompt[0].id, r1.id);
+
+        let all = store.search_runs("", 10).expect("empty search");
+        assert_eq!(all.len(), 2);
+
+        let forked = store
+            .fork_run("11111111", Some("Branch dark mode"))
+            .expect("fork r1");
+        assert_ne!(forked.id, r1.id);
+        assert_eq!(forked.prompt, "Branch dark mode");
+        assert_eq!(forked.status, RunStatus::Completed);
+        assert!(forked.session_id.is_none());
+        assert!(forked
+            .compacted_context
+            .as_deref()
+            .unwrap_or("")
+            .contains("Updated palette constants"));
+        let forked_events = store.list_events(&forked.id).expect("forked events");
+        assert_eq!(forked_events.len(), 1);
+
+        store.delete_run(&forked.id).expect("delete fork");
+        assert!(store.get_run(&forked.id).expect("get deleted").is_none());
+    }
+
+    #[test]
+    fn callsign_generation_migration_backfill_lookup_and_rename() {
+        let db_path = env::temp_dir().join(format!("dingo-callsign-{}.db", Uuid::new_v4()));
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    project_root TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    worker TEXT NOT NULL,
+                    reviewer TEXT,
+                    status TEXT NOT NULL,
+                    merge_policy TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    summary TEXT,
+                    error TEXT
+                );
+                INSERT INTO runs (
+                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    input_tokens, output_tokens, created_at_ms, updated_at_ms
+                ) VALUES (
+                    '11111111-aaaa', '/tmp/p', 'task 1', 'opencode', NULL, 'completed',
+                    'manual_approval', 0, 0, 100, 100
+                ), (
+                    '22222222-bbbb', '/tmp/p', 'task 2', 'claude', NULL, 'completed',
+                    'manual_approval', 0, 0, 200, 200
+                );
+                "#,
+            )
+            .expect("seed legacy rows");
+        }
+
+        let store = SqliteStore::open(&db_path).expect("open and migrate");
+        let r1 = store.get_run("11111111-aaaa").unwrap().unwrap();
+        let r2 = store.get_run("22222222-bbbb").unwrap().unwrap();
+        let n1 = r1.name.clone().expect("r1 backfilled callsign");
+        let n2 = r2.name.clone().expect("r2 backfilled callsign");
+        assert_ne!(n1.to_ascii_lowercase(), n2.to_ascii_lowercase());
+
+        let found = store
+            .find_run_by_prefix(&n1.to_ascii_lowercase())
+            .expect("lookup by callsign")
+            .expect("found by callsign");
+        assert_eq!(found.id, r1.id);
+
+        let renamed = store
+            .rename_run(&n1, "Kestrel-9")
+            .expect("rename to Kestrel-9");
+        assert_eq!(renamed.display_name(), "Kestrel-9");
+        let found_prefix = store
+            .find_run_by_prefix("kestrel-9")
+            .unwrap()
+            .expect("found after rename");
+        assert_eq!(found_prefix.id, r1.id);
+
+        let err = store
+            .rename_run(&r2.id, "kestrel-9")
+            .expect_err("duplicate");
+        assert!(matches!(err, StoreError::InvalidData(_)));
+
+        let searched = store.search_runs("kestrel", 10).expect("search by name");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, r1.id);
+
+        let mut used = HashSet::new();
+        for c in CALLSIGN_POOL {
+            used.insert(c.to_ascii_lowercase());
+        }
+        let overflow = generate_callsign("seed", &used);
+        assert!(overflow.ends_with("-2"));
+
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn persists_and_updates_todos() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let run = sample_run("todo-root", 100);
+        store.insert_run(&run).expect("insert run");
+
+        assert!(store.get_todos(&run.id).expect("empty todos").is_empty());
+
+        let items = vec![
+            TodoItem {
+                id: "1".to_owned(),
+                content: "Add schema".to_owned(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                id: "2".to_owned(),
+                content: "Write tests".to_owned(),
+                status: TodoStatus::InProgress,
+            },
+        ];
+        store.set_todos(&run.id, &items).expect("set todos");
+        assert_eq!(store.get_todos(&run.id).expect("get todos"), items);
+
+        let updated = vec![TodoItem {
+            id: "1".to_owned(),
+            content: "Add schema".to_owned(),
+            status: TodoStatus::Completed,
+        }];
+        store.set_todos(&run.id, &updated).expect("update todos");
+        assert_eq!(store.get_todos(&run.id).expect("get updated"), updated);
+    }
+
+    #[test]
+    fn recovers_stale_active_runs_on_startup() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut r_running = sample_run("stale-run", 100);
+        r_running.status = RunStatus::Running;
+        store.insert_run(&r_running).expect("insert running");
+
+        let mut r_done = sample_run("done-run", 200);
+        r_done.status = RunStatus::Completed;
+        store.insert_run(&r_done).expect("insert done");
+
+        let recovered = store.recover_stale_runs().expect("recover stale");
+        assert_eq!(recovered, 1);
+
+        let after_stale = store.get_run("stale-run").unwrap().unwrap();
+        assert_eq!(after_stale.status, RunStatus::Failed);
+        assert_eq!(
+            after_stale.error.as_deref(),
+            Some("interrupted by daemon restart")
+        );
+
+        let after_done = store.get_run("done-run").unwrap().unwrap();
+        assert_eq!(after_done.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn persists_searches_upserts_and_deletes_memories() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let proj = PathBuf::from("/tmp/dingo-mem-proj");
+        let other_proj = PathBuf::from("/tmp/dingo-other-proj");
+
+        let obs = store
+            .add_memory(
+                &proj,
+                Some("run-1"),
+                MemoryKind::Decision,
+                "Use PKCE for OAuth",
+                "Chosen because desktop CLI cannot keep a client secret.",
+                &["auth".to_owned(), "oauth".to_owned()],
+                &["src/auth.rs".to_owned()],
+                true,
+            )
+            .expect("add decision");
+        assert!(obs.pinned);
+        assert_eq!(obs.kind, MemoryKind::Decision);
+
+        let _other = store
+            .add_memory(
+                &other_proj,
+                None,
+                MemoryKind::Observation,
+                "Other project note",
+                "Should stay isolated from /tmp/dingo-mem-proj",
+                &[],
+                &[],
+                false,
+            )
+            .expect("add other");
+
+        let listed = store.list_memories(&proj, None, 10).expect("list memories");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, obs.id);
+
+        let h1 = store
+            .upsert_run_handoff(
+                &proj,
+                "run-1",
+                "Initial handoff",
+                "Step 1 done",
+                &["handoff".to_owned()],
+                &["src/auth.rs".to_owned()],
+            )
+            .expect("insert handoff");
+        let h2 = store
+            .upsert_run_handoff(
+                &proj,
+                "run-1",
+                "Updated handoff",
+                "Step 2 finished cleanly",
+                &["handoff".to_owned()],
+                &["src/auth.rs".to_owned(), "tests/auth.rs".to_owned()],
+            )
+            .expect("update handoff");
+        assert_eq!(h1.id, h2.id);
+        assert_eq!(h2.title, "Updated handoff");
+
+        let hits = store
+            .search_memories(&proj, "PKCE desktop", None, 5)
+            .expect("search fts");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, obs.id);
+
+        let symbol_hits = store
+            .search_memories(&proj, "step-missing-nope", None, 5)
+            .expect("empty search safe");
+        assert!(symbol_hits.is_empty());
+
+        assert!(store.delete_memory(h2.id).expect("delete memory"));
+        assert!(store.get_memory(h2.id).expect("get deleted").is_none());
+    }
+
+    #[test]
+    fn usage_rollup_counts_tools_by_scope() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut root = sample_run("root", 1_000);
+        root.worker = CliKind::Claude;
+        root.input_tokens = 100;
+        root.output_tokens = 10;
+        store.insert_run(&root).expect("insert root");
+        let mut child = sample_run("child", 2_000);
+        child.parent_run_id = Some("root".to_owned());
+        child.worker = CliKind::OpenCode;
+        child.input_tokens = 50;
+        child.cache_read_tokens = 25;
+        store.insert_run(&child).expect("insert child");
+        let mut other = sample_run("other", 9_000);
+        other.worker = CliKind::Claude;
+        other.project_root = PathBuf::from("/tmp/elsewhere");
+        other.input_tokens = 7;
+        store.insert_run(&other).expect("insert other");
+        let call = AgentEvent::ToolCall {
+            name: "bash".to_owned(),
+            input: serde_json::json!({}),
+        };
+        store.append_event("root", 0, "worker", &call).unwrap();
+        store.append_event("child", 0, "worker", &call).unwrap();
+        store.append_event("child", 1, "worker", &call).unwrap();
+
+        let session = store
+            .usage_rollup(UsageScope::Session, Some("root"), None, 0)
+            .expect("session");
+        assert_eq!(session.len(), 2);
+        let claude = session
+            .iter()
+            .find(|r| r.worker == CliKind::Claude)
+            .unwrap();
+        assert_eq!(
+            (claude.runs, claude.input_tokens, claude.tool_calls),
+            (1, 100, 1)
+        );
+        let oc = session
+            .iter()
+            .find(|r| r.worker == CliKind::OpenCode)
+            .unwrap();
+        assert_eq!((oc.cache_read_tokens, oc.tool_calls), (25, 2));
+
+        let project = store
+            .usage_rollup(UsageScope::Project, None, Some(Path::new("/tmp/repo")), 0)
+            .expect("project");
+        assert_eq!(project.iter().map(|r| r.runs).sum::<usize>(), 2);
+
+        let today = store
+            .usage_rollup(UsageScope::Today, None, None, 5_000)
+            .expect("today");
+        assert_eq!(today.len(), 1);
+        assert_eq!(today[0].input_tokens, 7);
+    }
+
+    #[test]
+    fn aggregates_worker_usage_since_timestamp() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut r1 = sample_run("u1", 1_000);
+        r1.worker = CliKind::Antigravity;
+        r1.input_tokens = 200;
+        r1.output_tokens = 50;
+        r1.cache_read_tokens = 1_000;
+        store.insert_run(&r1).expect("insert r1");
+
+        let mut r2 = sample_run("u2", 5_000);
+        r2.worker = CliKind::Antigravity;
+        r2.input_tokens = 300;
+        r2.output_tokens = 100;
+        r2.cache_read_tokens = 2_000;
+        store.insert_run(&r2).expect("insert r2");
+
+        let mut r3 = sample_run("u3", 6_000);
+        r3.worker = CliKind::ClaudeOauth;
+        r3.input_tokens = 400;
+        r3.output_tokens = 80;
+        store.insert_run(&r3).expect("insert r3");
+
+        let rollups = store.usage_by_worker_since(2_000).expect("rollup");
+        assert_eq!(rollups.len(), 2);
+        let ag = rollups
+            .iter()
+            .find(|r| r.worker == CliKind::Antigravity)
+            .expect("antigravity rollup");
+        assert_eq!(ag.runs, 1);
+        assert_eq!(ag.input_tokens, 300);
+        assert_eq!(ag.cache_read_tokens, 2_000);
+    }
+
+    #[test]
+    fn user_version_migrations_run_once_and_store_is_clone_debug() {
+        let db_path = env::temp_dir().join(format!("dingo-uversion-{}.db", Uuid::new_v4()));
+        {
+            let store = SqliteStore::open(&db_path).expect("open db");
+            assert_eq!(
+                store.schema_version().expect("schema version"),
+                CURRENT_SCHEMA_VERSION
+            );
+            let cloned = store.clone();
+            assert!(format!("{cloned:?}").contains("SqliteStore"));
+
+            let run = sample_run("uv-run-1", 100);
+            store.insert_run(&run).expect("insert via original");
+            let fetched = cloned.get_run("uv-run-1").expect("get via clone");
+            assert!(fetched.is_some());
+
+            // Verify WAL, busy_timeout, and foreign_keys pragmas were configured on open.
+            let conn = store.lock_conn().expect("lock");
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .expect("journal_mode");
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            let fk: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .expect("foreign_keys");
+            assert_eq!(fk, 1);
+            let busy: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("busy_timeout");
+            assert!(busy >= 5000);
+        }
+
+        // Reopen: since user_version == CURRENT_SCHEMA_VERSION, callsign backfill must NOT re-run
+        // on a row whose `name` is NULL.
+        let reopened = SqliteStore::open(&db_path).expect("reopen db");
+        assert_eq!(
+            reopened.schema_version().expect("schema version"),
+            CURRENT_SCHEMA_VERSION
+        );
+        let after = reopened.get_run("uv-run-1").expect("get").expect("exists");
+        assert!(after.name.is_none());
+
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn delete_run_cleans_fts_auxiliary_tables_and_orphaned_links() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let parent = sample_run("del-parent", 100);
+        let mut child = sample_run("del-child", 200);
+        child.parent_run_id = Some(parent.id.clone());
+        store.insert_run(&parent).expect("insert parent");
+        store.insert_run(&child).expect("insert child");
+
+        store
+            .append_event(
+                &parent.id,
+                0,
+                "worker",
+                &AgentEvent::TextDelta {
+                    text: "unique_orphan_token_xyz".to_owned(),
+                },
+            )
+            .expect("append event");
+        store
+            .set_todos(
+                &parent.id,
+                &[TodoItem {
+                    id: "t1".to_owned(),
+                    content: "clean me".to_owned(),
+                    status: TodoStatus::Pending,
+                }],
+            )
+            .expect("set todos");
+        store
+            .save_conversation_history(&parent.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .expect("save conv");
+        let mem = store
+            .add_memory(
+                Path::new("/tmp/repo"),
+                Some(&parent.id),
+                MemoryKind::Observation,
+                "Keep memory",
+                "Only detach run_id",
+                &[],
+                &[],
+                false,
+            )
+            .expect("add memory");
+
+        store.delete_run(&parent.id).expect("delete parent");
+
+        assert!(store.get_run(&parent.id).expect("get parent").is_none());
+        assert!(store
+            .search_runs("unique_orphan_token_xyz", 10)
+            .expect("search deleted token")
+            .is_empty());
+        assert!(store.get_todos(&parent.id).expect("todos").is_empty());
+        assert!(store
+            .load_conversation_history(&parent.id, "worker")
+            .expect("conv")
+            .is_none());
+
+        // Child run remains intact but has its dangling parent_run_id cleared.
+        let reloaded_child = store
+            .get_run(&child.id)
+            .expect("get child")
+            .expect("child exists");
+        assert!(reloaded_child.parent_run_id.is_none());
+
+        // Memory remains intact with detached run_id.
+        let reloaded_mem = store.get_memory(mem.id).expect("get mem").expect("exists");
+        assert!(reloaded_mem.run_id.is_none());
+
+        // Verify zero rows left in FTS and auxiliary tables for the deleted run.
+        let conn = store.lock_conn().expect("lock");
+        for sql in [
+            "SELECT COUNT(*) FROM events WHERE run_id = ?1",
+            "SELECT COUNT(*) FROM events_fts WHERE run_id = ?1",
+            "SELECT COUNT(*) FROM runs_fts WHERE run_id = ?1",
+            "SELECT COUNT(*) FROM todos WHERE run_id = ?1",
+            "SELECT COUNT(*) FROM run_conversations WHERE run_id = ?1",
+        ] {
+            let count: i64 = conn
+                .query_row(sql, params![parent.id], |r| r.get(0))
+                .expect("count query");
+            assert_eq!(count, 0, "expected 0 rows for `{sql}`");
+        }
+    }
+
+    #[test]
+    fn fts5_search_backfills_on_migration_and_falls_back_cleanly() {
+        let db_path = env::temp_dir().join(format!("dingo-fts-mig-{}.db", Uuid::new_v4()));
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY,
+                    project_root TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    worker TEXT NOT NULL,
+                    reviewer TEXT,
+                    status TEXT NOT NULL,
+                    merge_policy TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    summary TEXT,
+                    error TEXT
+                );
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO runs (
+                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    input_tokens, output_tokens, created_at_ms, updated_at_ms, summary
+                ) VALUES (
+                    'legacy-fts-1', '/tmp/p', 'Migrate quantum scheduler', 'opencode', NULL,
+                    'completed', 'manual_approval', 0, 0, 100, 100, 'Finished quantum rollout'
+                );
+                INSERT INTO events (run_id, event_type, payload_json, created_at_ms) VALUES
+                    ('legacy-fts-1', 'text_delta', '{"type":"text_delta","text":"Calibrated hyperdrive flux"}', 101),
+                    ('legacy-fts-1', 'text_delta', '{"type":"text_delta","text":"Verified plasma coil"}', 102);
+                "#,
+            )
+            .expect("seed legacy db without seq or fts");
+        }
+
+        let store = SqliteStore::open(&db_path).expect("open and migrate");
+
+        // Legacy events without `seq` column should be backfilled 1, 2, ...
+        let events = store.list_events("legacy-fts-1").expect("list events");
+        let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+
+        // Backfilled runs_fts and events_fts should match via FTS5.
+        let by_prompt = store.search_runs("quantum", 10).expect("search prompt");
+        assert_eq!(by_prompt.len(), 1);
+        assert_eq!(by_prompt[0].id, "legacy-fts-1");
+
+        let by_event = store.search_runs("hyperdrive", 10).expect("search event");
+        assert_eq!(by_event.len(), 1);
+        assert_eq!(by_event[0].id, "legacy-fts-1");
+
+        // Special FTS5 syntax must be sanitized safely without error.
+        let special_hit = store
+            .search_runs("(\"hyperdrive\": * ^ -)", 10)
+            .expect("sanitized fts query");
+        assert_eq!(special_hit.len(), 1);
+        assert_eq!(special_hit[0].id, "legacy-fts-1");
+
+        let operator_word = store
+            .search_runs("NOT (\"hyperdrive\": * ^ -)", 10)
+            .expect("sanitized operator word query");
+        assert!(operator_word.is_empty());
+
+        // Mid-word substring misses FTS prefix search and falls back cleanly to LIKE.
+        let like_fallback = store.search_runs("yperdriv", 10).expect("like fallback");
+        assert_eq!(like_fallback.len(), 1);
+        assert_eq!(like_fallback[0].id, "legacy-fts-1");
+
+        // Punctuation-only query skips FTS5 and falls back cleanly to LIKE.
+        let punct = store.search_runs("---", 10).expect("punctuation query");
+        assert!(punct.is_empty());
+
+        // Updating summary refreshes runs_fts.
+        store
+            .update_run_status(
+                "legacy-fts-1",
+                RunStatus::Completed,
+                Some("Updated nebula telemetry"),
+                None,
+            )
+            .expect("update summary");
+        let by_new_summary = store.search_runs("nebula", 10).expect("search new summary");
+        assert_eq!(by_new_summary.len(), 1);
+        assert_eq!(by_new_summary[0].id, "legacy-fts-1");
+
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn direct_cli_pid_heartbeat_and_crash_recovery() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+
+        // 1. Active run with a dead PID -> should be recovered.
+        let mut dead_run = sample_run("direct-dead", 100);
+        dead_run.status = RunStatus::Running;
+        store.insert_run(&dead_run).expect("insert dead_run");
+        // Spawn and immediately wait for a child process so we get a guaranteed-dead PID.
+        let dead_pid = {
+            let mut child = std::process::Command::new("true")
+                .spawn()
+                .expect("spawn true");
+            let pid = child.id();
+            let _ = child.wait();
+            pid
+        };
+        store
+            .set_run_pid(&dead_run.id, Some(dead_pid))
+            .expect("set dead pid");
+        assert_eq!(
+            store.get_run_pid(&dead_run.id).expect("get pid"),
+            Some(dead_pid)
+        );
+
+        // 2. Active run with current live PID and fresh heartbeat -> should NOT be recovered.
+        let mut live_run = sample_run("direct-live", 200);
+        live_run.status = RunStatus::Verifying;
+        store.insert_run(&live_run).expect("insert live_run");
+        store
+            .set_run_pid(&live_run.id, Some(std::process::id()))
+            .expect("set live pid");
+        store
+            .touch_run_heartbeat(&live_run.id)
+            .expect("touch heartbeat");
+
+        // 3. Active run with live PID but stale heartbeat -> should be recovered.
+        let mut stale_hb_run = sample_run("direct-stale-hb", 300);
+        stale_hb_run.status = RunStatus::Reviewing;
+        store
+            .insert_run(&stale_hb_run)
+            .expect("insert stale_hb_run");
+        store
+            .set_run_pid(&stale_hb_run.id, Some(std::process::id()))
+            .expect("set pid");
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute(
+                "UPDATE runs SET heartbeat_at_ms = ?2 WHERE id = ?1",
+                params![stale_hb_run.id, now_ms() - 120_000],
+            )
+            .expect("backdate heartbeat");
+        }
+
+        // 4. Active run with NO pid and NO heartbeat (e.g., daemon-managed) -> untouched.
+        let mut daemon_run = sample_run("daemon-running", 400);
+        daemon_run.status = RunStatus::Running;
+        store.insert_run(&daemon_run).expect("insert daemon_run");
+
+        // 5. Completed run with dead PID -> untouched.
+        let mut done_run = sample_run("direct-done", 500);
+        done_run.status = RunStatus::Completed;
+        store.insert_run(&done_run).expect("insert done_run");
+        store
+            .set_run_pid(&done_run.id, Some(dead_pid))
+            .expect("set done pid");
+
+        let recovered = store
+            .recover_stale_direct_runs(30_000)
+            .expect("recover stale direct runs");
+        assert_eq!(
+            recovered,
+            vec!["direct-dead".to_owned(), "direct-stale-hb".to_owned()]
+        );
+
+        let dead_after = store.get_run(&dead_run.id).unwrap().unwrap();
+        assert_eq!(dead_after.status, RunStatus::Failed);
+        assert!(dead_after
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("crash recovery"));
+        assert_eq!(store.get_run_pid(&dead_run.id).unwrap(), None);
+        let dead_events = store.list_events(&dead_run.id).unwrap();
+        assert_eq!(dead_events.len(), 1);
+        assert!(matches!(dead_events[0].event, AgentEvent::Failed { .. }));
+
+        let stale_after = store.get_run(&stale_hb_run.id).unwrap().unwrap();
+        assert_eq!(stale_after.status, RunStatus::Failed);
+        assert!(stale_after
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("heartbeat expired"));
+        let stale_events = store.list_events(&stale_hb_run.id).unwrap();
+        assert_eq!(stale_events.len(), 1);
+
+        assert_eq!(
+            store.get_run(&live_run.id).unwrap().unwrap().status,
+            RunStatus::Verifying
+        );
+        assert_eq!(
+            store.get_run(&daemon_run.id).unwrap().unwrap().status,
+            RunStatus::Running
+        );
+        assert_eq!(
+            store.get_run(&done_run.id).unwrap().unwrap().status,
+            RunStatus::Completed
+        );
+
+        // Clearing PID explicitly works.
+        store.set_run_pid(&live_run.id, None).expect("clear pid");
+        assert_eq!(store.get_run_pid(&live_run.id).unwrap(), None);
+    }
+
+    #[test]
+    fn monotonic_event_seq_and_list_events_after() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let run = sample_run("seq-run", 100);
+        store.insert_run(&run).expect("insert run");
+
+        // Passing duplicate/stale seq values still yields strictly monotonic sequences.
+        for text in ["first", "second", "third", "fourth"] {
+            store
+                .append_event(
+                    &run.id,
+                    0,
+                    "worker",
+                    &AgentEvent::TextDelta {
+                        text: text.to_owned(),
+                    },
+                )
+                .expect("append event");
+        }
+
+        let all = store.list_events(&run.id).expect("list all");
+        let all_seqs: Vec<i64> = all.iter().map(|e| e.seq).collect();
+        assert_eq!(all_seqs, vec![0, 1, 2, 3]);
+
+        let tail = store
+            .list_events_after(&run.id, 1)
+            .expect("list_events_after");
+        let tail_seqs: Vec<i64> = tail.iter().map(|e| e.seq).collect();
+        assert_eq!(tail_seqs, vec![2, 3]);
+
+        let none = store
+            .list_events_after(&run.id, 3)
+            .expect("list_events_after end");
+        assert!(none.is_empty());
+
+        let from_start = store
+            .list_events_after(&run.id, -1)
+            .expect("list_events_after -1");
+        assert_eq!(from_start.len(), 4);
+    }
+
+    #[test]
+    fn clears_session_id_and_persists_conversation_history() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let run = sample_run("conv-run", 100);
+        store.insert_run(&run).expect("insert run");
+
+        store
+            .set_session_id(&run.id, "sess-abc")
+            .expect("set session id");
+        assert_eq!(
+            store
+                .get_run(&run.id)
+                .unwrap()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("sess-abc")
+        );
+
+        store
+            .clear_run_session_id(&run.id)
+            .expect("clear session id");
+        assert!(store
+            .get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .is_none());
+
+        assert!(matches!(
+            store.clear_run_session_id("nonexistent"),
+            Err(StoreError::RunNotFound(_))
+        ));
+
+        assert!(store
+            .load_conversation_history(&run.id, "worker")
+            .expect("load empty")
+            .is_none());
+
+        store
+            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"turn 1"}]"#)
+            .expect("save worker v1");
+        store
+            .save_conversation_history(
+                &run.id,
+                "reviewer",
+                r#"[{"role":"user","content":"review 1"}]"#,
+            )
+            .expect("save reviewer");
+        store
+            .save_conversation_history(
+                &run.id,
+                "worker",
+                r#"[{"role":"user","content":"turn 1"},{"role":"assistant","content":"ok"}]"#,
+            )
+            .expect("upsert worker v2");
+
+        assert_eq!(
+            store
+                .load_conversation_history(&run.id, "worker")
+                .expect("load worker")
+                .as_deref(),
+            Some(r#"[{"role":"user","content":"turn 1"},{"role":"assistant","content":"ok"}]"#)
+        );
+        assert_eq!(
+            store
+                .load_conversation_history(&run.id, "reviewer")
+                .expect("load reviewer")
+                .as_deref(),
+            Some(r#"[{"role":"user","content":"review 1"}]"#)
+        );
+
+        store
+            .clear_conversation_history(&run.id)
+            .expect("clear history");
+        assert!(store
+            .load_conversation_history(&run.id, "worker")
+            .expect("cleared worker")
+            .is_none());
+        assert!(store
+            .load_conversation_history(&run.id, "reviewer")
+            .expect("cleared reviewer")
+            .is_none());
+    }
+
+    #[test]
+    fn workflow_run_tracks_parallel_steps_and_wait_vs_run_timings() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let steps = vec![
+            NewWorkflowStep {
+                step_id: "plan".into(),
+                role: "planner".into(),
+                depends_on: vec![],
+                wave: 0,
+                ord: 0,
+            },
+            NewWorkflowStep {
+                step_id: "audit_a".into(),
+                role: "reviewer".into(),
+                depends_on: vec!["plan".into()],
+                wave: 1,
+                ord: 1,
+            },
+            NewWorkflowStep {
+                step_id: "audit_b".into(),
+                role: "reviewer".into(),
+                depends_on: vec!["plan".into()],
+                wave: 1,
+                ord: 2,
+            },
+            NewWorkflowStep {
+                step_id: "merge".into(),
+                role: "worker".into(),
+                depends_on: vec!["audit_a".into(), "audit_b".into()],
+                wave: 2,
+                ord: 3,
+            },
+        ];
+        store
+            .create_workflow_run(
+                "wf-1",
+                "council",
+                "Check auth",
+                Path::new("/tmp/repo"),
+                Some("root-run"),
+                &steps,
+                1_000,
+            )
+            .expect("create workflow run");
+        store
+            .mark_workflow_step_started("wf-1", "plan", Some("run-plan"), 1_050)
+            .expect("start plan");
+        store
+            .mark_workflow_step_finished("wf-1", "plan", Some("run-plan"), "completed", 2_050, None)
+            .expect("finish plan");
+        store
+            .mark_workflow_step_started("wf-1", "audit_a", Some("run-a"), 2_100)
+            .expect("start audit_a");
+        store
+            .mark_workflow_step_started("wf-1", "audit_b", None, 2_150)
+            .expect("start audit_b");
+
+        let by_parent = store
+            .find_workflow_run_for_session("root-run")
+            .expect("lookup by parent")
+            .expect("workflow found");
+        let by_step = store
+            .find_workflow_run_for_session("run-a")
+            .expect("lookup by child")
+            .expect("workflow found");
+        assert_eq!(by_parent, by_step);
+        assert_eq!(by_parent.steps.len(), 4);
+        assert_eq!(by_parent.steps[0].started_at_ms, Some(1_050));
+        assert_eq!(by_parent.steps[0].finished_at_ms, Some(2_050));
+        assert_eq!(by_parent.steps[3].depends_on, vec!["audit_a", "audit_b"]);
+        assert_eq!(by_parent.steps[3].status, "pending");
+
+        store
+            .finish_workflow_run("wf-1", "failed", 3_000)
+            .expect("finish workflow");
+        let done = store
+            .find_workflow_run_for_session("root-run")
+            .expect("lookup done")
+            .expect("workflow");
+        assert_eq!(done.status, "failed");
+        assert_eq!(done.finished_at_ms, Some(3_000));
+        assert_eq!(done.steps[3].status, "skipped");
+    }
+}

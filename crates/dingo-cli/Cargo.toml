@@ -1,0 +1,20 @@
+[package]
+name = "dingo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "dingo"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+crossterm.workspace = true
+dingo-core = { path = "../dingo-core" }
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true

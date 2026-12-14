@@ -1,0 +1,660 @@
+//! Content-addressed trust store for hooks, MCP server definitions, and skills.
+//!
+//! Every trusted artifact is recorded by `(kind, path)` together with the
+//! SHA-256 of the exact bytes the user approved. Re-reading the artifact and
+//! comparing hashes yields a three-way [`TrustDecision`]: never seen, still
+//! matching the approved bytes, or modified since approval.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+const TRUST_FILE: &str = "trust.json";
+const TRUST_SCHEMA_VERSION: u32 = 1;
+
+/// Kind of trustable artifact. Paths are namespaced per kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustKind {
+    Hook,
+    Mcp,
+    Skill,
+}
+
+/// Where an approval came from: the current project's config, or the user's
+/// global config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustScope {
+    Project,
+    Global,
+}
+
+/// One recorded approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustEntry {
+    pub kind: TrustKind,
+    pub path: String,
+    pub sha256: String,
+    pub confirmed_at_ms: i64,
+    pub scope: TrustScope,
+    pub label: Option<String>,
+}
+
+/// Result of comparing on-disk content against the recorded approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum TrustDecision {
+    Trusted,
+    Untrusted {
+        current_sha256: String,
+    },
+    Changed {
+        previous_sha256: String,
+        current_sha256: String,
+    },
+}
+
+impl TrustDecision {
+    pub fn is_trusted(&self) -> bool {
+        matches!(self, Self::Trusted)
+    }
+}
+
+/// On-disk document wrapper, so the file can grow without breaking readers.
+#[derive(Debug, Serialize, Deserialize)]
+struct TrustDocument {
+    version: u32,
+    entries: Vec<TrustEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4), dependency-free
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+/// Returns the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut state = SHA256_IV;
+
+    let mut padded = Vec::with_capacity(bytes.len() + 72);
+    padded.extend_from_slice(bytes);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&((bytes.len() as u64).wrapping_mul(8)).to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        sha256_compress(&mut state, chunk);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in state {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (i, word) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+
+    for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(value);
+    }
+}
+
+/// Hashes a file's contents. Read errors are propagated unchanged.
+pub fn hash_file(path: &Path) -> io::Result<String> {
+    Ok(sha256_hex(&fs::read(path)?))
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn trust_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(TRUST_FILE)
+}
+
+/// Loads all recorded approvals. A missing file means "nothing approved yet".
+pub fn load_trust_entries(data_dir: &Path) -> io::Result<Vec<TrustEntry>> {
+    let path = trust_path(data_dir);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+
+    // Accept both the wrapped document and a bare array of entries.
+    let parsed: Result<TrustDocument, _> = serde_json::from_slice(&bytes);
+    match parsed {
+        Ok(doc) => Ok(doc.entries),
+        Err(doc_err) => serde_json::from_slice::<Vec<TrustEntry>>(&bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid trust store {}: {doc_err}", path.display()),
+            )
+        }),
+    }
+}
+
+/// Replaces the trust store atomically (temp file + fsync + rename).
+pub fn save_trust_entries(data_dir: &Path, entries: &[TrustEntry]) -> io::Result<()> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| (a.kind, a.path.as_str()).cmp(&(b.kind, b.path.as_str())));
+    sorted.dedup_by(|a, b| a.kind == b.kind && a.path == b.path);
+
+    let doc = TrustDocument {
+        version: TRUST_SCHEMA_VERSION,
+        entries: sorted,
+    };
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_atomic(&trust_path(data_dir), &bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("trust store path has no parent: {}", path.display()),
+        )
+    })?;
+    fs::create_dir_all(dir)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(TRUST_FILE);
+    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        unique
+    ));
+
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            // Best effort: make the rename durable as well.
+            if let Ok(dir_handle) = fs::File::open(dir) {
+                let _ = dir_handle.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn find_entry<'a>(
+    entries: &'a [TrustEntry],
+    kind: TrustKind,
+    path: &str,
+) -> Option<&'a TrustEntry> {
+    entries
+        .iter()
+        .find(|entry| entry.kind == kind && entry.path == path)
+}
+
+// ---------------------------------------------------------------------------
+// Trust checks
+// ---------------------------------------------------------------------------
+
+/// Compares `content` against the approved hash for `(kind, path)`.
+pub fn check_trust(
+    data_dir: &Path,
+    kind: TrustKind,
+    path: &str,
+    content: &[u8],
+) -> io::Result<TrustDecision> {
+    let current_sha256 = sha256_hex(content);
+    let entries = load_trust_entries(data_dir)?;
+    Ok(match find_entry(&entries, kind, path) {
+        None => TrustDecision::Untrusted { current_sha256 },
+        Some(entry) if entry.sha256 == current_sha256 => TrustDecision::Trusted,
+        Some(entry) => TrustDecision::Changed {
+            previous_sha256: entry.sha256.clone(),
+            current_sha256,
+        },
+    })
+}
+
+/// Records (or refreshes) approval for `(kind, path)` at the current content hash.
+pub fn approve_trust(
+    data_dir: &Path,
+    kind: TrustKind,
+    path: &str,
+    content: &[u8],
+    scope: TrustScope,
+    label: Option<String>,
+    now_ms: i64,
+) -> io::Result<TrustEntry> {
+    let entry = TrustEntry {
+        kind,
+        path: path.to_string(),
+        sha256: sha256_hex(content),
+        confirmed_at_ms: now_ms,
+        scope,
+        label,
+    };
+
+    let mut entries = load_trust_entries(data_dir)?;
+    entries.retain(|existing| !(existing.kind == kind && existing.path == path));
+    entries.push(entry.clone());
+    save_trust_entries(data_dir, &entries)?;
+    Ok(entry)
+}
+
+/// Removes approval for `(kind, path)`. Returns `true` when something was removed.
+pub fn revoke_trust(data_dir: &Path, kind: TrustKind, path: &str) -> io::Result<bool> {
+    let mut entries = load_trust_entries(data_dir)?;
+    let before = entries.len();
+    entries.retain(|entry| !(entry.kind == kind && entry.path == path));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    save_trust_entries(data_dir, &entries)?;
+    Ok(true)
+}
+
+/// Like [`check_trust`], but `bypass` short-circuits to [`TrustDecision::Trusted`]
+/// (the explicit user opt-out, e.g. `--trust-all`).
+pub fn check_trust_with_bypass(
+    data_dir: &Path,
+    kind: TrustKind,
+    path: &str,
+    content: &[u8],
+    bypass: bool,
+) -> io::Result<TrustDecision> {
+    if bypass {
+        return Ok(TrustDecision::Trusted);
+    }
+    check_trust(data_dir, kind, path, content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dingo-trust-test-{tag}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sha256_matches_fips_test_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"The quick brown fox jumps over the lazy dog"),
+            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
+        // Multi-block input (crosses the 64-byte padding boundary).
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn hash_file_matches_sha256_of_contents() {
+        let dir = TempDir::new("hash-file");
+        let file = dir.path().join("payload.bin");
+        fs::write(&file, b"abc").expect("write file");
+
+        assert_eq!(
+            hash_file(&file).expect("hash file"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(hash_file(&dir.path().join("missing.bin")).is_err());
+    }
+
+    #[test]
+    fn untrusted_approve_trusted_change_revoke_lifecycle() {
+        let dir = TempDir::new("lifecycle");
+        let path = ".dingo/hooks/guard.sh";
+        let original = b"#!/bin/sh\necho ok\n";
+
+        let decision = check_trust(dir.path(), TrustKind::Hook, path, original).expect("check");
+        assert_eq!(
+            decision,
+            TrustDecision::Untrusted {
+                current_sha256: sha256_hex(original)
+            }
+        );
+
+        let entry = approve_trust(
+            dir.path(),
+            TrustKind::Hook,
+            path,
+            original,
+            TrustScope::Project,
+            Some("guard".to_string()),
+            1_700_000_000_000,
+        )
+        .expect("approve");
+        assert_eq!(entry.kind, TrustKind::Hook);
+        assert_eq!(entry.path, path);
+        assert_eq!(entry.sha256, sha256_hex(original));
+        assert_eq!(entry.scope, TrustScope::Project);
+        assert_eq!(entry.label.as_deref(), Some("guard"));
+
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Hook, path, original).expect("check"),
+            TrustDecision::Trusted
+        );
+
+        let mut tampered = original.to_vec();
+        tampered[2] ^= 0x01;
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Hook, path, &tampered).expect("check"),
+            TrustDecision::Changed {
+                previous_sha256: sha256_hex(original),
+                current_sha256: sha256_hex(&tampered),
+            }
+        );
+
+        assert!(revoke_trust(dir.path(), TrustKind::Hook, path).expect("revoke"));
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Hook, path, original).expect("check"),
+            TrustDecision::Untrusted {
+                current_sha256: sha256_hex(original)
+            }
+        );
+        assert!(!revoke_trust(dir.path(), TrustKind::Hook, path).expect("revoke again"));
+    }
+
+    #[test]
+    fn kinds_and_paths_are_namespaced() {
+        let dir = TempDir::new("namespaced");
+        let path = "shared/name";
+        let body = b"same bytes";
+
+        approve_trust(
+            dir.path(),
+            TrustKind::Skill,
+            path,
+            body,
+            TrustScope::Global,
+            None,
+            1,
+        )
+        .expect("approve skill");
+
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Skill, path, body).expect("check skill"),
+            TrustDecision::Trusted
+        );
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Mcp, path, body).expect("check mcp"),
+            TrustDecision::Untrusted {
+                current_sha256: sha256_hex(body)
+            }
+        );
+    }
+
+    #[test]
+    fn bypass_returns_trusted_without_touching_store() {
+        let dir = TempDir::new("bypass");
+        let path = "mcp/evil.json";
+
+        let decision =
+            check_trust_with_bypass(dir.path(), TrustKind::Mcp, path, b"{}", true).expect("bypass");
+        assert_eq!(decision, TrustDecision::Trusted);
+        assert!(load_trust_entries(dir.path()).expect("load").is_empty());
+        assert!(!dir.path().join(TRUST_FILE).exists());
+
+        assert_eq!(
+            check_trust_with_bypass(dir.path(), TrustKind::Mcp, path, b"{}", false).expect("check"),
+            TrustDecision::Untrusted {
+                current_sha256: sha256_hex(b"{}")
+            }
+        );
+    }
+
+    #[test]
+    fn persistence_round_trip_is_atomic_and_replaces_entries() {
+        let dir = TempDir::new("persistence");
+        let hook = TrustEntry {
+            kind: TrustKind::Hook,
+            path: ".dingo/hooks/a.sh".to_string(),
+            sha256: sha256_hex(b"a"),
+            confirmed_at_ms: 10,
+            scope: TrustScope::Project,
+            label: None,
+        };
+        let skill = TrustEntry {
+            kind: TrustKind::Skill,
+            path: "~/.config/dingo/skills/b".to_string(),
+            sha256: sha256_hex(b"b"),
+            confirmed_at_ms: 20,
+            scope: TrustScope::Global,
+            label: Some("b".to_string()),
+        };
+
+        save_trust_entries(dir.path(), &[hook.clone(), skill.clone()]).expect("save");
+        let loaded = load_trust_entries(dir.path()).expect("load");
+        assert_eq!(loaded, vec![hook.clone(), skill.clone()]);
+
+        // Approving the same (kind, path) replaces instead of duplicating.
+        approve_trust(
+            dir.path(),
+            TrustKind::Hook,
+            &hook.path,
+            b"updated",
+            TrustScope::Global,
+            Some("renamed".to_string()),
+            30,
+        )
+        .expect("re-approve");
+
+        let loaded = load_trust_entries(dir.path()).expect("load");
+        assert_eq!(loaded.len(), 2);
+        let updated = find_entry(&loaded, TrustKind::Hook, &hook.path).expect("hook entry");
+        assert_eq!(updated.sha256, sha256_hex(b"updated"));
+        assert_eq!(updated.confirmed_at_ms, 30);
+        assert_eq!(updated.label.as_deref(), Some("renamed"));
+
+        // No temp files left behind.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join(TRUST_FILE))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "trust store must be private");
+        }
+    }
+
+    #[test]
+    fn missing_store_loads_empty_and_corrupt_store_errors() {
+        let dir = TempDir::new("corrupt");
+        assert!(load_trust_entries(dir.path()).expect("missing").is_empty());
+
+        fs::write(dir.path().join(TRUST_FILE), b"not json").expect("write");
+        let err = load_trust_entries(dir.path()).expect_err("corrupt store must error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trust_decisions_serialize_with_snake_case() {
+        let json = serde_json::to_value(TrustDecision::Changed {
+            previous_sha256: "aa".to_string(),
+            current_sha256: "bb".to_string(),
+        })
+        .expect("serialize");
+        assert_eq!(json["status"], "changed");
+        assert_eq!(json["previous_sha256"], "aa");
+
+        let kind = serde_json::to_value(TrustScope::Global).expect("serialize");
+        assert_eq!(kind, serde_json::json!("global"));
+    }
+}
