@@ -4,6 +4,7 @@ members = [
     "crates/dingo-core",
     "crates/dingo-cli",
 ]
+exclude = ["desktop"]
 
 [workspace.package]
 version = "0.1.0"

@@ -130,10 +130,27 @@ pub fn enqueue_message(
     wake_on_restart: bool,
     now_ms: i64,
 ) -> io::Result<InboxMessage> {
+    enqueue_message_with_status(data_dir, run_id, id, lane, body, wake_on_restart, now_ms)
+        .map(|(message, _)| message)
+}
+
+/// Enqueues a message and reports whether this call actually inserted it (`false` when an
+/// identical id was already pending). Callers that also emit a side effect (such as a parent
+/// event) use the flag to keep retries idempotent under concurrency.
+pub fn enqueue_message_with_status(
+    data_dir: &Path,
+    run_id: &str,
+    id: &str,
+    lane: DeliveryLane,
+    body: &str,
+    wake_on_restart: bool,
+    now_ms: i64,
+) -> io::Result<(InboxMessage, bool)> {
+    let _lock = lock_inbox(data_dir, run_id)?;
     let mut state = load_inbox(data_dir, run_id)?;
 
     if let Some(existing) = state.messages.iter().find(|message| message.id == id) {
-        return Ok(existing.clone());
+        return Ok((existing.clone(), false));
     }
 
     let enqueued_seq = state.next_seq;
@@ -149,7 +166,7 @@ pub fn enqueue_message(
     state.next_seq = enqueued_seq.saturating_add(1);
     state.messages.push(message.clone());
     persist(data_dir, &state)?;
-    Ok(message)
+    Ok((message, true))
 }
 
 /// Removes and returns every pending `Steer` message, oldest first.
@@ -157,6 +174,10 @@ pub fn enqueue_message(
 /// `Queue` messages are left untouched. Nothing is written when there is no steer message, so an
 /// idle poll does not churn the inbox file.
 pub fn drain_steer_messages(data_dir: &Path, run_id: &str) -> io::Result<Vec<InboxMessage>> {
+    if !inbox_path(data_dir, run_id)?.exists() {
+        return Ok(Vec::new());
+    }
+    let _lock = lock_inbox(data_dir, run_id)?;
     let mut state = load_inbox(data_dir, run_id)?;
 
     let (mut drained, remaining): (Vec<InboxMessage>, Vec<InboxMessage>) = state
@@ -178,6 +199,10 @@ pub fn drain_steer_messages(data_dir: &Path, run_id: &str) -> io::Result<Vec<Inb
 ///
 /// `Steer` messages and the rest of the queue are left untouched.
 pub fn pop_next_queue_message(data_dir: &Path, run_id: &str) -> io::Result<Option<InboxMessage>> {
+    if !inbox_path(data_dir, run_id)?.exists() {
+        return Ok(None);
+    }
+    let _lock = lock_inbox(data_dir, run_id)?;
     let mut state = load_inbox(data_dir, run_id)?;
 
     let next_index = state
@@ -253,6 +278,47 @@ pub fn list_wake_on_restart_runs(data_dir: &Path) -> io::Result<Vec<String>> {
     runs.sort();
     runs.dedup();
     Ok(runs)
+}
+
+/// Cross-process lock serializing read-modify-write mutations of per-run inbox files.
+///
+/// Without this, two child subagents finishing at the same time could both read an empty
+/// inbox and the later rename would drop the earlier notification.
+struct InboxLock {
+    #[allow(dead_code)]
+    file: fs::File,
+}
+
+impl Drop for InboxLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+fn lock_inbox(data_dir: &Path, run_id: &str) -> io::Result<InboxLock> {
+    // Validate the run id before touching the filesystem so rejected ids create nothing.
+    let _ = validate_run_id(run_id)?;
+    let dir = data_dir.join(INBOX_DIR);
+    fs::create_dir_all(&dir)?;
+    let lock_path = dir.join(".lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    let file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(InboxLock { file })
 }
 
 /// Writes `state` to its run's inbox file.
@@ -910,5 +976,33 @@ mod tests {
 
         let decoded: DeliveryLane = serde_json::from_str("\"queue\"").expect("deserialize queue");
         assert_eq!(decoded, DeliveryLane::Queue);
+    }
+    #[test]
+    fn concurrent_enqueues_keep_every_message() {
+        let temp = TempDir::new("concurrent");
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let dir = temp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                enqueue_message(
+                    &dir,
+                    "run-1",
+                    &format!("msg-{index}"),
+                    DeliveryLane::Steer,
+                    &format!("body-{index}"),
+                    true,
+                    index,
+                )
+                .map(|_| ())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join").expect("enqueue");
+        }
+        let state = load_inbox(temp.path(), "run-1").expect("load inbox");
+        assert_eq!(state.messages.len(), 8);
+        let mut ids: Vec<String> = state.messages.iter().map(|m| m.id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, (0..8).map(|i| format!("msg-{i}")).collect::<Vec<_>>());
     }
 }

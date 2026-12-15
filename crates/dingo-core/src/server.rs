@@ -15,12 +15,12 @@ use thiserror::Error;
 
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
-    load_role_instructions, resolve_effort_with_overrides, DefaultsConfig, EffortLevel,
-    ProjectConfig, RoleModelConfig,
+    load_role_instructions, load_role_summary, resolve_effort_with_overrides, DefaultsConfig,
+    EffortLevel, ProjectConfig, RoleModelConfig,
 };
 use crate::engine::{
-    compact_run, continue_run, execute_run_with_routing, rewind_run, switch_run_backend,
-    ContinueOptions, RunOptions, RunProgress, RunStatus,
+    compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
+    switch_run_backend, ContinueOptions, RunOptions, RunProgress, RunStatus,
 };
 use crate::goals::{
     execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
@@ -32,12 +32,15 @@ use crate::permissions::{
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::store::{
-    now_ms, CheckpointRecord, MemoryEntry, MemoryKind, RunRecord, SqliteStore, StoreError,
-    StoredEvent, TodoItem, UsageRow, UsageScope,
+    now_ms, CheckpointRecord, MemoryEntry, MemoryKind, ResponseCapability, RunRecord,
+    RuntimeRequestRecord, RuntimeRequestStatus, SqliteStore, StoreError, StoredEvent, TodoItem,
+    UsageRow, UsageScope,
 };
 use crate::workflows::{
-    execute_workflow_with_hooks, load_workflow, planned_workflow_steps,
-    resolve_council_step_worker, WorkflowError, WorkflowStepEvent,
+    execute_workflow_with_policy_and_model, load_workflow, load_workflow_retry_context,
+    planned_workflow_steps, preflight_workflow, probe_provider_availability,
+    resolve_workflow_step_worker, retry_workflow_step_with_policy_and_model,
+    workflow_retry_final_status, WorkflowError, WorkflowSeatAction, WorkflowStepEvent,
 };
 use crate::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
@@ -104,6 +107,10 @@ fn default_rewind_steps() -> usize {
     1
 }
 
+fn default_revert_files() -> bool {
+    true
+}
+
 /// Version of the daemon/client NDJSON wire protocol.
 pub const PROTOCOL_VERSION: u32 = 2;
 
@@ -153,6 +160,9 @@ pub enum ClientRequest {
         isolated_worktree: bool,
         #[serde(default)]
         model: Option<String>,
+        /// Optional soul/persona name (`.dingo/souls/<name>.md` or built-in) for this run.
+        #[serde(default)]
+        soul: Option<String>,
     },
     FollowOnce {
         run_id: String,
@@ -189,6 +199,8 @@ pub enum ClientRequest {
         run_id: String,
         #[serde(default = "default_rewind_steps")]
         steps: usize,
+        #[serde(default = "default_revert_files")]
+        revert_files: bool,
     },
     Cancel {
         run_id: String,
@@ -238,6 +250,13 @@ pub enum ClientRequest {
         task: String,
         #[serde(default)]
         parent_run_id: Option<String>,
+    },
+    /// Retries a single failed/skipped workflow step without rerunning completed independent steps.
+    RetryWorkflowStep {
+        run_id: String,
+        step_id: String,
+        #[serde(default)]
+        project_root: Option<PathBuf>,
     },
     RunGoal {
         project_root: PathBuf,
@@ -1122,6 +1141,15 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     // and recover any active runs orphaned by an unexpected daemon crash.
     let db_path = data_dir.join("state.db");
     let store = SqliteStore::open(&db_path)?;
+    // A `live` approval prompt is bound to a blocked callback in the old process, so it
+    // can never be answered after a restart. Expire it first and record why, then let
+    // `recover_stale_runs` move the owning run out of `running`.
+    let now_ms = crate::clock::now_ms();
+    if let Ok(expired) = store.expire_orphaned_runtime_requests(now_ms) {
+        for req in &expired {
+            record_expired_approval_event(&store, req);
+        }
+    }
     let _ = store.recover_stale_runs();
 
     let listener = UnixListener::bind(&sock_path)?;
@@ -1201,6 +1229,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             job.role,
             false,
             None,
+            None,
         )
         .is_ok()
         {
@@ -1216,17 +1245,7 @@ fn role_overrides_path(data_dir: &Path) -> PathBuf {
 
 /// Loads persisted live role routing overrides from `data_dir/role-routing.json`.
 pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
-    let Ok(raw) = fs::read_to_string(role_overrides_path(data_dir)) else {
-        return HashMap::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<HashMap<String, RoleModelConfig>>(&raw) else {
-        return HashMap::new();
-    };
-    parsed
-        .into_iter()
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
-        .filter(|(k, _)| !k.is_empty())
-        .collect()
+    crate::config::load_persisted_role_overrides(data_dir)
 }
 
 fn save_persisted_role_overrides(
@@ -1267,6 +1286,27 @@ fn serve_listener(
             let now_secs = crate::clock::now_ms() / 1000;
             let _ = run_scheduler_tick(&sched_data_dir, &sched_broker, now_secs);
         });
+
+        let wake_data_dir = data_dir.clone();
+        let wake_broker = Arc::clone(&broker);
+        thread::spawn(
+            move || match crate::inbox::list_wake_on_restart_runs(&wake_data_dir) {
+                Ok(runs) => {
+                    for run_id in runs {
+                        if let Err(err) =
+                            wake_run_with_pending_notices(&wake_data_dir, &wake_broker, &run_id)
+                        {
+                            eprintln!(
+                            "dingo: failed to wake run {run_id} from pending inbox on startup: {err}"
+                        );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("dingo: failed to scan pending inbox wakes on startup: {err}")
+                }
+            },
+        );
     }
 
     for incoming in listener.incoming() {
@@ -1482,6 +1522,7 @@ fn handle_client(
                 role_name,
                 isolated_worktree,
                 model,
+                soul,
             } => match spawn_start_run(
                 data_dir,
                 broker,
@@ -1495,6 +1536,7 @@ fn handle_client(
                 role_name,
                 isolated_worktree,
                 model,
+                soul,
             ) {
                 Ok(run_id) => send_reply(
                     &mut writer,
@@ -1606,8 +1648,13 @@ fn handle_client(
                     );
                 }
             }
-            ClientRequest::Rewind { run_id, steps } => {
-                if let Err(message) = execute_rewind(data_dir, broker, &run_id, steps) {
+            ClientRequest::Rewind {
+                run_id,
+                steps,
+                revert_files,
+            } => {
+                if let Err(message) = execute_rewind(data_dir, broker, &run_id, steps, revert_files)
+                {
                     send_reply(
                         &mut writer,
                         req_id.as_deref(),
@@ -1637,7 +1684,7 @@ fn handle_client(
                 request_id,
                 approved,
             } => {
-                if let Err(message) = execute_approve(broker, &request_id, approved) {
+                if let Err(message) = execute_approve(data_dir, broker, &request_id, approved) {
                     send_reply(
                         &mut writer,
                         req_id.as_deref(),
@@ -1746,6 +1793,25 @@ fn handle_client(
                     workflow_name,
                     task,
                     parent_run_id,
+                ) {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
+            ClientRequest::RetryWorkflowStep {
+                run_id,
+                step_id,
+                project_root,
+            } => {
+                if let Err(message) = spawn_retry_workflow_step(
+                    data_dir,
+                    broker,
+                    &run_id,
+                    &step_id,
+                    project_root.as_deref(),
                 ) {
                     send_reply(
                         &mut writer,
@@ -2330,25 +2396,7 @@ fn resolve_role_backend(
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
 ) -> (CliKind, Option<String>) {
-    let (mut active_worker, mut active_model) =
-        config.resolve_role_with_file(project_root, role_name);
-    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
-        if let Some(w) = ov.worker {
-            if w != active_worker && ov.model.is_none() {
-                active_model = None;
-            }
-            active_worker = w;
-        }
-        if let Some(ref m) = ov.model {
-            let trimmed = m.trim();
-            active_model = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            };
-        }
-    }
-    (active_worker, active_model)
+    crate::config::resolve_role_with_overrides(config, project_root, overrides, role_name)
 }
 
 /// Applies an explicit `--model` override over a resolved role model.
@@ -2376,6 +2424,7 @@ fn prepare_start_run_options(
     role_name: Option<String>,
     isolated_worktree: bool,
     model: Option<String>,
+    soul: Option<String>,
 ) -> Result<(RunOptions, Option<String>, Option<String>), String> {
     // If this run is a child subagent spawned from inside a parent's worktree, inherit the
     // parent's canonical `project_root` so project-scoped TUI views always display it.
@@ -2394,7 +2443,18 @@ fn prepare_start_run_options(
         .unwrap_or_default();
 
     let active_role = role_name.unwrap_or_else(|| "worker".to_owned());
+    let role_summary = load_role_summary(&project_root, &active_role);
+    let selected_soul = crate::souls::resolve_soul_selection(
+        &project_root,
+        soul.as_deref(),
+        role_summary
+            .as_ref()
+            .and_then(|role| role.default_soul.as_deref()),
+    )?;
     let mut policy = load_permission_policy(&project_root);
+    if let Some(profile) = role_summary.as_ref().and_then(|role| role.permission) {
+        policy.mode = profile.permission_mode();
+    }
     let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
         b.apply_policy(&mut policy);
         (b.role_overrides.clone(), b.reviewer_disabled)
@@ -2436,6 +2496,8 @@ fn prepare_start_run_options(
             load_role_instructions(&project_root, "worker")
         }
     });
+    let role_instructions =
+        crate::souls::apply_soul_to_instructions(role_instructions, selected_soul.as_ref());
     let options = RunOptions {
         role_instructions,
         reviewer_instructions: load_role_instructions(&project_root, "reviewer"),
@@ -2475,6 +2537,114 @@ fn bound_progress_for_wire(mut progress: RunProgress) -> RunProgress {
         *output = bounded;
     }
     progress
+}
+
+fn is_wakeable_parent_status(status: RunStatus) -> bool {
+    matches!(status, RunStatus::Completed | RunStatus::ReadyForMerge)
+}
+
+/// Wakes an idle run that holds durable `wake_on_restart` steer notices by starting a
+/// follow-up turn with an empty prompt; `continue_run` drains the inbox into that turn.
+fn wake_run_with_pending_notices_with<F>(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    spawn_follow: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&Path, &Arc<Mutex<Broker>>, &str, String, bool) -> Result<(), String>,
+{
+    let state = crate::inbox::load_inbox(data_dir, run_id).map_err(|e| e.to_string())?;
+    let has_wake_notice = state.messages.iter().any(|message| {
+        message.lane == crate::inbox::DeliveryLane::Steer && message.wake_on_restart
+    });
+    if !has_wake_notice {
+        return Ok(false);
+    }
+    {
+        let b = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?;
+        if b.active_runs.contains(run_id)
+            || b.active_goals.contains_key(run_id)
+            || b.active_workflows.contains_key(run_id)
+        {
+            return Ok(false);
+        }
+    }
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let Some(run) = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(false);
+    };
+    if !is_wakeable_parent_status(run.status) {
+        return Ok(false);
+    }
+    match spawn_follow(data_dir, broker, &run.id, String::new(), false) {
+        Ok(()) => Ok(true),
+        Err(err) if err.contains("already active") || err.contains("at capacity") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Production wake path: schedules a follow-up turn for an idle run with pending notices.
+fn wake_run_with_pending_notices(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+) -> Result<bool, String> {
+    wake_run_with_pending_notices_with(
+        data_dir,
+        broker,
+        run_id,
+        |data_dir, broker, run_id, prompt, no_review| {
+            spawn_follow_run(data_dir, broker, run_id, prompt, no_review)
+        },
+    )
+}
+
+fn wake_after_run_finished(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    parent_run_id: Option<&str>,
+) {
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(parent_id) = parent_run_id.map(str::trim).filter(|id| !id.is_empty()) {
+        ids.push(parent_id);
+    }
+    let trimmed = run_id.trim();
+    if !trimmed.is_empty() && !ids.contains(&trimmed) {
+        ids.push(trimmed);
+    }
+    for id in ids {
+        if let Err(err) = wake_run_with_pending_notices(data_dir, broker, id) {
+            eprintln!("dingo: failed to wake run {id} with pending notices: {err}");
+        }
+    }
+}
+
+fn notify_parent_after_error(data_dir: &Path, run_id: &str) {
+    if run_id.trim().is_empty() {
+        return;
+    }
+    let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
+        return;
+    };
+    if let Err(err) = crate::parent_notify::notify_parent_for_run(&store, data_dir, run_id) {
+        eprintln!("dingo: failed to notify parent of failed run {run_id}: {err}");
+    }
+}
+
+fn run_parent_id(data_dir: &Path, run_id: &str, fallback: Option<String>) -> Option<String> {
+    fallback.or_else(|| {
+        SqliteStore::open(&data_dir.join("state.db"))
+            .ok()
+            .and_then(|store| store.get_run(run_id).ok().flatten())
+            .and_then(|run| run.parent_run_id)
+    })
 }
 
 fn execute_daemon_run_sync(
@@ -2551,6 +2721,7 @@ fn execute_daemon_run_sync(
             if let Ok(mut b) = broker.lock() {
                 b.broadcast(&snapshot);
             }
+            wake_after_run_finished(data_dir, broker, &run.id, run.parent_run_id.as_deref());
             Ok(run)
         }
         Err(err) => {
@@ -2560,21 +2731,29 @@ fn execute_daemon_run_sync(
                     let _ = tx.send(Err(msg.clone()));
                 }
             }
-            if !current_run_id.is_empty() && options.parent_run_id.is_none() {
-                maybe_dispatch_notification(
-                    data_dir,
-                    crate::notify::NotificationEvent::RunCompleted {
-                        run_id: current_run_id.clone(),
-                        role: options.role_name.clone(),
-                        status: RunStatus::Failed.as_str().to_owned(),
-                        summary: msg.clone(),
-                    },
-                );
+            if !current_run_id.is_empty() {
+                notify_parent_after_error(data_dir, &current_run_id);
+                if options.parent_run_id.is_none() {
+                    maybe_dispatch_notification(
+                        data_dir,
+                        crate::notify::NotificationEvent::RunCompleted {
+                            run_id: current_run_id.clone(),
+                            role: options.role_name.clone(),
+                            status: RunStatus::Failed.as_str().to_owned(),
+                            summary: msg.clone(),
+                        },
+                    );
+                }
             }
             if let Ok(mut b) = broker.lock() {
                 b.broadcast(&ServerMessage::Error {
                     message: msg.clone(),
                 });
+            }
+            if !current_run_id.is_empty() {
+                let parent_id =
+                    run_parent_id(data_dir, &current_run_id, options.parent_run_id.clone());
+                wake_after_run_finished(data_dir, broker, &current_run_id, parent_id.as_deref());
             }
             Err(msg)
         }
@@ -2595,6 +2774,7 @@ fn spawn_start_run(
     role_name: Option<String>,
     isolated_worktree: bool,
     model: Option<String>,
+    soul: Option<String>,
 ) -> Result<String, String> {
     let max_parallel = ProjectConfig::load_from_dir(&project_root)
         .ok()
@@ -2624,6 +2804,7 @@ fn spawn_start_run(
         role_name,
         isolated_worktree,
         model,
+        soul,
     )?;
 
     let thread_data_dir = data_dir.to_path_buf();
@@ -2659,6 +2840,19 @@ fn group_cancel_keys(parent_run_id: &Option<String>) -> Vec<String> {
     keys
 }
 
+fn combined_role_overrides(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+) -> HashMap<String, RoleModelConfig> {
+    let mut overrides = crate::config::load_persisted_role_overrides(data_dir);
+    if let Ok(broker) = broker.lock() {
+        for (role, cfg) in &broker.role_overrides {
+            overrides.insert(role.to_ascii_lowercase(), cfg.clone());
+        }
+    }
+    overrides
+}
+
 fn spawn_workflow_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -2690,6 +2884,16 @@ fn spawn_workflow_run(
         .to_owned();
     let spec = load_workflow(&project_root, &resolved_name)
         .ok_or_else(|| format!("workflow '{resolved_name}' was not found"))?;
+    let role_overrides = combined_role_overrides(data_dir, broker);
+    let preflight = preflight_workflow(
+        &config,
+        &project_root,
+        &spec,
+        &role_overrides,
+        &probe_provider_availability,
+    )
+    .map_err(|e| e.to_string())?;
+    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let max_groups = config.defaults.effective_max_concurrent_runs();
@@ -2722,28 +2926,46 @@ fn spawn_workflow_run(
         let _group_guard = group_guard;
         let hook_data_dir = thread_data_dir.clone();
         let hook_wf_id = wf_run_id.clone();
-        let res = execute_workflow_with_hooks(
+        let runner_config = &config;
+        let runner_overrides = &role_overrides;
+        let runner_project_root = &project_root;
+        let runner_spec_name = &spec.name;
+        let res = execute_workflow_with_policy_and_model(
             &spec,
             &task,
             parent_run_id,
             Some(Arc::clone(&cancel_flag)),
-            &|step, prompt, parent| {
-                let effective_worker = resolve_council_step_worker(&spec.name, step, &config);
+            &execution_policy,
+            &|step, model, prompt, parent| {
+                let mut effective_step = step.clone();
+                if effective_step.worker.is_none() {
+                    effective_step.worker = Some(
+                        resolve_workflow_step_worker(
+                            runner_spec_name,
+                            step,
+                            runner_config,
+                            runner_project_root,
+                            runner_overrides,
+                        )
+                        .0,
+                    );
+                }
                 let (mut options, worker_model, reviewer_model) = prepare_start_run_options(
                     &thread_data_dir,
                     &thread_broker,
-                    project_root.clone(),
+                    runner_project_root.clone(),
                     prompt,
-                    effective_worker,
+                    effective_step.worker,
                     None,
-                    step.no_review,
+                    effective_step.no_review,
                     false,
                     parent,
-                    Some(step.role.clone()),
-                    step.isolated,
+                    Some(effective_step.role.clone()),
+                    effective_step.isolated,
+                    model.map(str::to_owned),
                     None,
                 )?;
-                if spec.name == "council" {
+                if runner_spec_name == "council" {
                     options.permission_policy.mode = PermissionMode::ReadOnly;
                     options.verify_commands.clear();
                 }
@@ -2838,6 +3060,187 @@ fn spawn_workflow_run(
         }
     });
 
+    Ok(())
+}
+
+fn spawn_retry_workflow_step(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    step_id: &str,
+    project_root_hint: Option<&Path>,
+) -> Result<(), String> {
+    let mut ctx =
+        load_workflow_retry_context(data_dir, run_id, step_id).map_err(|e| e.to_string())?;
+    if !ctx.project_root.is_dir() {
+        if let Some(root) = project_root_hint {
+            if root.is_dir() {
+                ctx.project_root = root.to_path_buf();
+            }
+        }
+    }
+    let spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
+        .ok_or_else(|| format!("workflow '{}' was not found", ctx.workflow_name))?;
+    let config = ProjectConfig::load_from_dir(&ctx.project_root)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let role_overrides = combined_role_overrides(data_dir, broker);
+    let preflight = preflight_workflow(
+        &config,
+        &ctx.project_root,
+        &spec,
+        &role_overrides,
+        &probe_provider_availability,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(seat) = preflight.seat(step_id) {
+        if seat.action == WorkflowSeatAction::Skip {
+            return Err(seat
+                .warning
+                .clone()
+                .unwrap_or_else(|| format!("step '{step_id}' cannot run")));
+        }
+    }
+    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
+    let op_guard = ActiveOpGuard::try_enter(broker)?;
+    let thread_data_dir = data_dir.to_path_buf();
+    let thread_broker = Arc::clone(broker);
+    let step_id_owned = step_id.to_owned();
+    let hook_wf_id = ctx.workflow_run_id.clone();
+    thread::spawn(move || {
+        let _op_guard = op_guard;
+        let hook_data_dir = thread_data_dir.clone();
+        let hook_step_id = step_id_owned.clone();
+        let runner_project_root = ctx.project_root.clone();
+        let runner_task = ctx.task.clone();
+        let runner_parent = ctx.parent_run_id.clone();
+        let res = retry_workflow_step_with_policy_and_model(
+            &spec,
+            &runner_task,
+            runner_parent,
+            &ctx.completed_outputs,
+            &ctx.completed_run_ids,
+            &step_id_owned,
+            &execution_policy,
+            &|step, model, prompt, parent| {
+                let mut effective_step = step.clone();
+                if effective_step.worker.is_none() {
+                    effective_step.worker = Some(
+                        resolve_workflow_step_worker(
+                            &spec.name,
+                            step,
+                            &config,
+                            &runner_project_root,
+                            &role_overrides,
+                        )
+                        .0,
+                    );
+                }
+                let (mut options, worker_model, reviewer_model) = prepare_start_run_options(
+                    &thread_data_dir,
+                    &thread_broker,
+                    runner_project_root.clone(),
+                    prompt,
+                    effective_step.worker,
+                    None,
+                    effective_step.no_review,
+                    false,
+                    parent,
+                    Some(effective_step.role.clone()),
+                    effective_step.isolated,
+                    model.map(str::to_owned),
+                    None,
+                )?;
+                if spec.name == "council" {
+                    options.permission_policy.mode = PermissionMode::ReadOnly;
+                    options.verify_commands.clear();
+                }
+                execute_daemon_run_sync(
+                    &thread_data_dir,
+                    &thread_broker,
+                    options,
+                    worker_model.as_deref(),
+                    reviewer_model.as_deref(),
+                    None,
+                )
+            },
+            &|event| {
+                if let Ok(store) = SqliteStore::open(&hook_data_dir.join("state.db")) {
+                    match event {
+                        WorkflowStepEvent::Started {
+                            step_id,
+                            started_at_ms,
+                        } => {
+                            let _ = store.mark_workflow_step_started(
+                                &hook_wf_id,
+                                &step_id,
+                                None,
+                                started_at_ms,
+                            );
+                        }
+                        WorkflowStepEvent::Finished {
+                            step_id,
+                            run_id,
+                            status,
+                            finished_at_ms,
+                            error,
+                        } => {
+                            let _ = store.mark_workflow_step_finished(
+                                &hook_wf_id,
+                                &step_id,
+                                run_id.as_deref(),
+                                &status,
+                                finished_at_ms,
+                                error.as_deref(),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+
+        let succeeded = res.as_ref().map(|r| r.succeeded).unwrap_or(false);
+        if let Ok(store) = SqliteStore::open(&thread_data_dir.join("state.db")) {
+            let final_status =
+                workflow_retry_final_status(&thread_data_dir, &hook_wf_id, succeeded);
+            let _ = store.finish_workflow_run(&hook_wf_id, final_status, now_ms());
+        }
+
+        match res {
+            Ok(outcome) => {
+                let summary = match outcome.steps.first() {
+                    Some(step) if step.status != RunStatus::Failed => format!(
+                        "Workflow '{}' step '{}' retry completed ({})",
+                        outcome.workflow_name, hook_step_id, step.callsign
+                    ),
+                    Some(step) => format!(
+                        "Workflow '{}' step '{}' retry failed: {}",
+                        outcome.workflow_name,
+                        hook_step_id,
+                        step.error.as_deref().unwrap_or("failed")
+                    ),
+                    None => format!(
+                        "Workflow '{}' step '{}' retry produced no step result",
+                        outcome.workflow_name, hook_step_id
+                    ),
+                };
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::WorkflowCompleted {
+                        workflow_name: outcome.workflow_name,
+                        succeeded: outcome.succeeded,
+                        summary,
+                    });
+                }
+            }
+            Err(err) => {
+                if let Ok(mut b) = thread_broker.lock() {
+                    b.broadcast(&ServerMessage::Error {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
     Ok(())
 }
 
@@ -2949,6 +3352,7 @@ fn spawn_goal_run(
                     Some(goal_opts.role.clone()),
                     false,
                     resolved_model.clone(),
+                    None,
                 )?;
                 options.worker = resolved_worker;
                 options.verify_commands.clear();
@@ -3350,12 +3754,20 @@ fn spawn_follow_run(
             Ok(updated) => {
                 notify_root_run_finished(&thread_data_dir, &updated);
                 if let Ok(mut b) = thread_broker.lock() {
-                    b.broadcast(&ServerMessage::RunCompleted { run: updated });
+                    b.broadcast(&ServerMessage::RunCompleted {
+                        run: updated.clone(),
+                    });
                 }
                 let snapshot = build_snapshot(&thread_data_dir, 50, &thread_broker);
                 if let Ok(mut b) = thread_broker.lock() {
                     b.broadcast(&snapshot);
                 }
+                wake_after_run_finished(
+                    &thread_data_dir,
+                    &thread_broker,
+                    &updated.id,
+                    updated.parent_run_id.as_deref(),
+                );
             }
             Err(err) => {
                 if let Ok(mut b) = thread_broker.lock() {
@@ -3363,6 +3775,14 @@ fn spawn_follow_run(
                         message: err.to_string(),
                     });
                 }
+                notify_parent_after_error(&thread_data_dir, &run_id);
+                let parent_id = run_parent_id(&thread_data_dir, &run_id, None);
+                wake_after_run_finished(
+                    &thread_data_dir,
+                    &thread_broker,
+                    &run_id,
+                    parent_id.as_deref(),
+                );
             }
         }
     });
@@ -3493,10 +3913,147 @@ fn group_runs_by_project(runs: Vec<RunRecord>) -> BTreeMap<PathBuf, Vec<RunRecor
     groups
 }
 
+/// Result of checking a queued run's persisted branch metadata against the real git repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRunGitState {
+    /// The branch exists and still has real work to merge.
+    Eligible,
+    /// The project root is missing or no longer a git repository.
+    MissingProjectRoot,
+    /// `refs/heads/<branch_name>` no longer exists in the repository.
+    MissingBranch,
+    /// The base branch or the commit range cannot be resolved safely.
+    MissingBaseBranch,
+    /// The branch has zero commits ahead of base and its worktree is clean.
+    AlreadyMerged,
+}
+
+impl MergeRunGitState {
+    /// Returns `true` when the branch can still be offered to the merge queue.
+    pub const fn is_mergeable(self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+
+    /// Returns `true` when the stored record is dead or already merged and safe to reconcile.
+    pub const fn is_stale(self) -> bool {
+        matches!(
+            self,
+            Self::MissingProjectRoot | Self::MissingBranch | Self::AlreadyMerged
+        )
+    }
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_succeeds(dir: &Path, args: &[&str]) -> bool {
+    git_stdout(dir, args).is_some()
+}
+
+/// Validates a run's persisted branch metadata against the actual git repository.
+pub fn merge_run_git_state(run: &RunRecord) -> MergeRunGitState {
+    let (Some(branch_name), Some(base_branch)) =
+        (run.branch_name.as_deref(), run.base_branch.as_deref())
+    else {
+        return MergeRunGitState::MissingBranch;
+    };
+    if branch_name.trim().is_empty() || base_branch.trim().is_empty() {
+        return MergeRunGitState::MissingBranch;
+    }
+
+    let project_root = &run.project_root;
+    if !project_root.is_dir() || !git_succeeds(project_root, &["rev-parse", "--git-dir"]) {
+        return MergeRunGitState::MissingProjectRoot;
+    }
+
+    let branch_ref = format!("refs/heads/{branch_name}");
+    if !git_succeeds(
+        project_root,
+        &["show-ref", "--verify", "--quiet", &branch_ref],
+    ) {
+        return MergeRunGitState::MissingBranch;
+    }
+
+    let base_commit = format!("{base_branch}^{{commit}}");
+    if !git_succeeds(
+        project_root,
+        &["rev-parse", "--verify", "--quiet", &base_commit],
+    ) {
+        return MergeRunGitState::MissingBaseBranch;
+    }
+
+    let range = format!("{base_branch}..{branch_name}");
+    let count = git_stdout(project_root, &["rev-list", "--count", &range])
+        .and_then(|out| out.trim().parse::<u64>().ok());
+    match count {
+        None => MergeRunGitState::MissingBaseBranch,
+        Some(0) => {
+            let dirty = run
+                .worktree_path
+                .as_deref()
+                .is_some_and(crate::workspace::worktree_has_uncommitted_changes);
+            if dirty {
+                MergeRunGitState::Eligible
+            } else {
+                MergeRunGitState::AlreadyMerged
+            }
+        }
+        Some(_) => MergeRunGitState::Eligible,
+    }
+}
+
+fn is_live_merge_candidate(run: &RunRecord, active_ids: &HashSet<String>) -> bool {
+    !active_ids.contains(&run.id)
+        && matches!(run.status, RunStatus::ReadyForMerge | RunStatus::Completed)
+        && run.branch_name.is_some()
+        && run.base_branch.is_some()
+        && run.worktree_path.is_some()
+}
+
+/// Clears stored worktree/branch metadata for dead or already-merged run records.
+///
+/// Only records that are provably stale (missing repo, deleted branch, or zero commits with a
+/// clean worktree) are reconciled. Runs with uncommitted work or missing base refs are left intact.
+pub fn reconcile_stale_merge_runs(
+    store: &SqliteStore,
+    active_ids: &HashSet<String>,
+) -> Result<usize, String> {
+    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    runs.reverse();
+    let mut cleared = 0usize;
+    for run in runs {
+        if active_ids.contains(&run.id)
+            || !matches!(run.status, RunStatus::ReadyForMerge | RunStatus::Completed)
+            || run.branch_name.is_none()
+            || run.base_branch.is_none()
+            || run.worktree_path.is_none()
+        {
+            continue;
+        }
+        if merge_run_git_state(&run).is_stale() {
+            store.clear_worktree(&run.id).map_err(|e| e.to_string())?;
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
+}
+
 /// Returns every run whose isolated branch can still be merged, oldest first.
 ///
-/// Runs that are active in the daemon, not mergeable by status, or missing a
-/// worktree branch are excluded.
+/// Runs that are active in the daemon, not mergeable by status, missing a
+/// worktree branch, or stale against the real git repository are excluded.
 fn eligible_merge_runs(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -3513,11 +4070,7 @@ fn eligible_merge_runs(
     Ok(runs
         .into_iter()
         .filter(|r| {
-            !active_ids.contains(&r.id)
-                && matches!(r.status, RunStatus::ReadyForMerge | RunStatus::Completed)
-                && r.branch_name.is_some()
-                && r.base_branch.is_some()
-                && r.worktree_path.is_some()
+            is_live_merge_candidate(r, &active_ids) && merge_run_git_state(r).is_mergeable()
         })
         .collect())
 }
@@ -3611,6 +4164,12 @@ fn execute_merge_queue(
     approved_run_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
     let _op_guard = ActiveOpGuard::try_enter(broker)?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let active_ids: HashSet<String> = broker
+        .lock()
+        .map(|b| b.active_runs.iter().cloned().collect())
+        .unwrap_or_default();
+    let _ = reconcile_stale_merge_runs(&store, &active_ids)?;
     let queued_runs = eligible_merge_runs(data_dir, broker)?;
     let queued_runs = select_approved_merge_runs(queued_runs, approved_run_ids.as_deref())?;
 
@@ -3618,7 +4177,6 @@ fn execute_merge_queue(
         return Err("no pending worktree branches queued for merge".to_owned());
     }
 
-    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let grouped = group_runs_by_project(queued_runs);
     let mut merged = 0usize;
     let mut conflicts = 0usize;
@@ -3712,6 +4270,7 @@ fn execute_rewind(
     broker: &Arc<Mutex<Broker>>,
     run_id: &str,
     steps: usize,
+    revert_files: bool,
 ) -> Result<(), String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let run = store
@@ -3728,7 +4287,8 @@ fn execute_rewind(
         }
     }
 
-    let cp = rewind_run(&store, &run.id, steps.max(1)).map_err(|e| e.to_string())?;
+    let cp = rewind_run_with_options(&store, &run.id, steps.max(1), revert_files)
+        .map_err(|e| e.to_string())?;
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::Rewound {
             run_id: run.id,
@@ -3950,16 +4510,41 @@ fn notify_root_run_finished(data_dir: &Path, run: &RunRecord) {
     );
 }
 
+/// Appends a visible system note to a run whose `live` approval expired on daemon restart.
+///
+/// Without this the run history would show a truncated run with no explanation, which is
+/// exactly the "silent hanging approval" the persistent runtime request table is meant to end.
+fn record_expired_approval_event(store: &SqliteStore, req: &RuntimeRequestRecord) {
+    let Ok(Some(run)) = store.get_run(&req.run_id) else {
+        return;
+    };
+    if !matches!(run.status, RunStatus::Running) {
+        return;
+    }
+    let Ok(seq) = store.next_event_seq(&req.run_id) else {
+        return;
+    };
+    let tool = req.tool_name.as_deref().unwrap_or(req.kind.as_str());
+    let text = format!(
+        "[approval expired on daemon restart] The pending approval for '{tool}' can no longer \
+         be answered because the daemon restarted. This run was stopped; re-run the task if \
+         the action is still needed."
+    );
+    let _ = store.append_event(&req.run_id, seq, "system", &AgentEvent::TextDelta { text });
+}
+
 fn make_approval_handler(
     data_dir: PathBuf,
     broker: Arc<Mutex<Broker>>,
     cancel_flag: Arc<AtomicBool>,
 ) -> ApprovalCallback {
+    let store = SqliteStore::open(&data_dir.join("state.db")).ok();
     Arc::new(move |req: ApprovalRequest| {
         let req_id = req.request_id.clone();
         let (tx, rx) = mpsc::channel::<bool>();
         if let Ok(mut b) = broker.lock() {
             if !b.permits_approval(&req) {
+                resolve_persisted_request(store.as_ref(), &req_id, RuntimeRequestStatus::Denied);
                 return false;
             }
             b.pending_approvals.insert(
@@ -3974,6 +4559,21 @@ fn make_approval_handler(
             });
         } else {
             return false;
+        }
+
+        if let Some(store) = store.as_ref() {
+            let record = RuntimeRequestRecord {
+                id: req_id.clone(),
+                run_id: req.run_id.clone(),
+                kind: "approval".to_owned(),
+                tool_name: Some(req.tool_name.clone()),
+                summary: req.summary.clone(),
+                response_capability: ResponseCapability::Live,
+                status: RuntimeRequestStatus::Pending,
+                created_at_ms: now_ms(),
+                resolved_at_ms: None,
+            };
+            let _ = store.insert_runtime_request(&record);
         }
 
         maybe_dispatch_notification(
@@ -3992,18 +4592,39 @@ fn make_approval_handler(
                 if let Ok(mut b) = broker.lock() {
                     b.pending_approvals.remove(&req_id);
                 }
+                resolve_persisted_request(store.as_ref(), &req_id, RuntimeRequestStatus::Denied);
                 return false;
             }
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(decision) => return decision,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    resolve_persisted_request(
+                        store.as_ref(),
+                        &req_id,
+                        RuntimeRequestStatus::Denied,
+                    );
+                    return false;
+                }
             }
         }
     })
 }
 
+/// Marks a persisted runtime request terminal, ignoring store failures so an approval
+/// path never fails because of bookkeeping.
+fn resolve_persisted_request(
+    store: Option<&SqliteStore>,
+    request_id: &str,
+    status: RuntimeRequestStatus,
+) {
+    if let Some(store) = store {
+        let _ = store.resolve_runtime_request(request_id, status, now_ms());
+    }
+}
+
 fn execute_approve(
+    data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     request_id: &str,
     approved: bool,
@@ -4022,6 +4643,15 @@ fn execute_approve(
         request_id: request_id.to_owned(),
         approved,
     });
+    drop(b);
+    let status = if approved {
+        RuntimeRequestStatus::Approved
+    } else {
+        RuntimeRequestStatus::Denied
+    };
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        resolve_persisted_request(Some(&store), request_id, status);
+    }
     if blocked {
         return Err("Command blocked by the current Dingo permission policy".into());
     }
@@ -4168,6 +4798,7 @@ mod tests {
             r#"{"cmd":"search","query":"theme","limit":10}"#,
             r#"{"cmd":"rename","run_id":"abc","name":"Kestrel"}"#,
             r#"{"cmd":"run_workflow","project_root":"/tmp/repo","workflow_name":"egm","task":"Add auth"}"#,
+            r#"{"cmd":"retry_workflow_step","run_id":"abc","step_id":"vote_b"}"#,
             r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","verify_command":"cargo test","max_iterations":5}"#,
             r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","allow_no_verify":true,"max_iterations":3,"parent_run_id":"p1","worker":"agy","model":"gemini-4-neon-high"}"#,
             r#"{"cmd":"get_todos","run_id":"abc"}"#,
@@ -4183,6 +4814,7 @@ mod tests {
             r#"{"cmd":"merge_queue_preview"}"#,
             r#"{"cmd":"compact","run_id":"abc"}"#,
             r#"{"cmd":"rewind","run_id":"abc","steps":2}"#,
+            r#"{"cmd":"rewind","run_id":"abc","steps":2,"revert_files":false}"#,
             r#"{"cmd":"list_checkpoints","run_id":"abc"}"#,
             r#"{"cmd":"cancel","run_id":"abc"}"#,
             r#"{"cmd":"delete_run","run_id":"abc"}"#,
@@ -4196,6 +4828,33 @@ mod tests {
             let reparsed: ClientRequest =
                 serde_json::from_str(&reencoded).expect("roundtrip ClientRequest");
             assert_eq!(parsed, reparsed);
+        }
+    }
+
+    #[test]
+    fn rewind_request_defaults_to_reverting_files() {
+        let legacy: ClientRequest =
+            serde_json::from_str(r#"{"cmd":"rewind","run_id":"abc","steps":2}"#)
+                .expect("parse legacy rewind");
+        match legacy {
+            ClientRequest::Rewind {
+                steps,
+                revert_files,
+                ..
+            } => {
+                assert_eq!(steps, 2);
+                assert!(revert_files, "legacy requests default to reverting files");
+            }
+            other => panic!("expected Rewind, got {other:?}"),
+        }
+
+        let chat_only: ClientRequest = serde_json::from_str(
+            r#"{"cmd":"rewind","run_id":"abc","steps":2,"revert_files":false}"#,
+        )
+        .expect("parse chat-only rewind");
+        match chat_only {
+            ClientRequest::Rewind { revert_files, .. } => assert!(!revert_files),
+            other => panic!("expected Rewind, got {other:?}"),
         }
     }
 
@@ -4216,6 +4875,103 @@ mod tests {
             }
             other => panic!("expected Start, got {other:?}"),
         }
+
+        let with_soul = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"role_name":"visual-designer","soul":"mentor"}"#;
+        let parsed: ClientRequest = serde_json::from_str(with_soul).expect("parse start soul");
+        match parsed {
+            ClientRequest::Start {
+                role_name, soul, ..
+            } => {
+                assert_eq!(role_name.as_deref(), Some("visual-designer"));
+                assert_eq!(soul.as_deref(), Some("mentor"));
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_options_apply_role_default_soul_explicit_soul_and_permission_profile() {
+        let dir = std::env::temp_dir().join(format!("dingo-start-soul-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        let roles_dir = project.join(".dingo/roles");
+        let souls_dir = project.join(".dingo/souls");
+        std::fs::create_dir_all(&roles_dir).unwrap();
+        std::fs::create_dir_all(&souls_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            roles_dir.join("visual-designer.md"),
+            "---\nname: visual-designer\ndescription: Visual UI specialist\ninstructions: Design accessible interfaces.\nskills: [impeccable, frontend-design]\ndefault_soul: mentor\npermission: read-only\n---\n\nPolish layout and contrast.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            souls_dir.join("polish.md"),
+            "---\nlabel: Polish\ntagline: Pixel-tight details\ntriggers: [polish]\nrisk: bold\n---\n\nInspect every visual detail before editing.\n",
+        )
+        .unwrap();
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        let (options, _, _) = prepare_start_run_options(
+            &data_dir,
+            &broker,
+            project.clone(),
+            "polish the UI".into(),
+            None,
+            None,
+            true,
+            false,
+            None,
+            Some("visual-designer".into()),
+            false,
+            None,
+            None,
+        )
+        .expect("prepare default soul options");
+        let instructions = options.role_instructions.expect("role instructions");
+        assert!(instructions.contains("[SOUL: Mentor (mentor)]"));
+        assert!(instructions.contains("Polish layout and contrast."));
+        assert!(instructions.contains("impeccable, frontend-design"));
+        assert_eq!(options.permission_policy.mode, PermissionMode::ReadOnly);
+
+        let (options, _, _) = prepare_start_run_options(
+            &data_dir,
+            &broker,
+            project.clone(),
+            "polish the UI".into(),
+            None,
+            None,
+            true,
+            false,
+            None,
+            Some("visual-designer".into()),
+            false,
+            None,
+            Some("polish".into()),
+        )
+        .expect("prepare explicit soul options");
+        let instructions = options.role_instructions.expect("role instructions");
+        assert!(instructions.contains("[SOUL: Polish (polish)]"));
+        assert!(instructions.contains("Inspect every visual detail before editing."));
+        assert!(!instructions.contains("[SOUL: Mentor (mentor)]"));
+
+        let err = prepare_start_run_options(
+            &data_dir,
+            &broker,
+            project,
+            "polish the UI".into(),
+            None,
+            None,
+            true,
+            false,
+            None,
+            Some("visual-designer".into()),
+            false,
+            None,
+            Some("missing-soul".into()),
+        )
+        .expect_err("missing soul must fail");
+        assert!(err.contains("soul 'missing-soul' not found"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4603,11 +5359,9 @@ mod tests {
     fn pending_approval_is_replayed_to_late_client_and_waits_for_decision() {
         let broker = Arc::new(Mutex::new(Broker::new()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let handler = make_approval_handler(
-            std::env::temp_dir(),
-            Arc::clone(&broker),
-            Arc::clone(&cancel),
-        );
+        let dir = std::env::temp_dir().join(format!("dingo-approve-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = make_approval_handler(dir.clone(), Arc::clone(&broker), Arc::clone(&cancel));
         let req = ApprovalRequest {
             request_id: "req-late".to_owned(),
             run_id: "run-1".to_owned(),
@@ -4639,17 +5393,25 @@ mod tests {
             ServerMessage::ApprovalRequested { ref request } if request.request_id == "req-late"
         ));
 
-        execute_approve(&broker, "req-late", true).unwrap();
+        execute_approve(&dir, &broker, "req-late", true).unwrap();
         assert!(
             worker.join().unwrap(),
             "approval must be delivered to the waiting run"
         );
         assert!(broker.lock().unwrap().pending_approvals.is_empty());
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let persisted = store
+            .list_runtime_requests(Some("run-1"), true)
+            .expect("list persisted requests");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status, RuntimeRequestStatus::Approved);
     }
 
     #[test]
     fn pending_command_cannot_be_approved_after_a_policy_change() {
         let broker = Arc::new(Mutex::new(Broker::new()));
+        let dir = std::env::temp_dir().join(format!("dingo-approve-policy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         for mode in [Some(PermissionMode::ReadOnly), None] {
             let (tx, rx) = mpsc::channel();
             {
@@ -4672,7 +5434,7 @@ mod tests {
                     },
                 );
             }
-            assert!(execute_approve(&broker, "pending", true).is_err());
+            assert!(execute_approve(&dir, &broker, "pending", true).is_err());
             assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
         }
     }
@@ -4681,11 +5443,9 @@ mod tests {
     fn pending_approval_is_denied_when_run_is_cancelled() {
         let broker = Arc::new(Mutex::new(Broker::new()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let handler = make_approval_handler(
-            std::env::temp_dir(),
-            Arc::clone(&broker),
-            Arc::clone(&cancel),
-        );
+        let dir = std::env::temp_dir().join(format!("dingo-approve-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = make_approval_handler(dir, Arc::clone(&broker), Arc::clone(&cancel));
         let req = ApprovalRequest {
             request_id: "req-cancel".to_owned(),
             run_id: "run-1".to_owned(),
@@ -4763,6 +5523,116 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn child_terminal_notice_wakes_idle_parent_without_polling() {
+        let dir = std::env::temp_dir().join(format!("dingo-wake-parent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        let parent = sample_run("parent-wake", &dir);
+        store.insert_run(&parent).expect("insert parent");
+        let mut child = sample_run("child-wake", &dir);
+        child.parent_run_id = Some(parent.id.clone());
+        child.status = RunStatus::Completed;
+        store.insert_run(&child).expect("insert child");
+
+        let notice = crate::parent_notify::notify_parent_of_child_terminal(&store, &dir, &child)
+            .expect("notify")
+            .expect("notice enqueued");
+        assert_eq!(notice.run_id, parent.id);
+        assert!(notice.wake_on_restart);
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let woke = wake_run_with_pending_notices_with(
+            &dir,
+            &broker,
+            &parent.id,
+            |_, _, run_id, prompt, no_review| {
+                calls
+                    .borrow_mut()
+                    .push((run_id.to_owned(), prompt, no_review));
+                Ok(())
+            },
+        )
+        .expect("wake");
+        assert!(woke);
+        assert_eq!(
+            calls.into_inner(),
+            vec![(parent.id.clone(), String::new(), false)]
+        );
+        // The inbox stays durable until continue_run drains it into the wake turn.
+        assert_eq!(
+            crate::inbox::load_inbox(&dir, &parent.id)
+                .expect("inbox")
+                .messages
+                .len(),
+            1
+        );
+        assert!(store
+            .list_events(&parent.id)
+            .expect("events")
+            .iter()
+            .any(|event| event.role == "system"
+                && matches!(&event.event, AgentEvent::TextDelta { text } if text.contains(&child.id))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_skips_active_or_non_wakeable_parents() {
+        let dir = std::env::temp_dir().join(format!("dingo-wake-skip-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        let parent = sample_run("parent-active", &dir);
+        store.insert_run(&parent).expect("insert parent");
+        crate::inbox::enqueue_message(
+            &dir,
+            &parent.id,
+            "child-completed-skip",
+            crate::inbox::DeliveryLane::Steer,
+            "notice",
+            true,
+            now_ms(),
+        )
+        .expect("enqueue");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        broker.lock().unwrap().active_runs.insert(parent.id.clone());
+        let calls = std::cell::Cell::new(0u32);
+        let woke =
+            wake_run_with_pending_notices_with(&dir, &broker, &parent.id, |_, _, _, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .expect("active skip");
+        assert!(!woke);
+        assert_eq!(calls.get(), 0);
+
+        broker.lock().unwrap().active_runs.remove(&parent.id);
+        let mut cancelled = parent.clone();
+        cancelled.id = "parent-cancelled".to_owned();
+        cancelled.status = RunStatus::Cancelled;
+        store.insert_run(&cancelled).expect("insert cancelled");
+        crate::inbox::enqueue_message(
+            &dir,
+            &cancelled.id,
+            "child-completed-cancelled",
+            crate::inbox::DeliveryLane::Steer,
+            "notice",
+            true,
+            now_ms(),
+        )
+        .expect("enqueue cancelled");
+        let woke =
+            wake_run_with_pending_notices_with(&dir, &broker, &cancelled.id, |_, _, _, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .expect("cancelled skip");
+        assert!(!woke);
+        assert_eq!(calls.get(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn sample_run(id: &str, project_root: &Path) -> RunRecord {
         RunRecord {
             routing: None,
@@ -4790,6 +5660,86 @@ mod tests {
             base_branch: Some("main".to_owned()),
             name: Some(id.to_owned()),
         }
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_test_repo(root: &Path) {
+        fs::create_dir_all(root).expect("mkdir repo");
+        test_git(root, &["init", "-q"]);
+        test_git(root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(root.join("README.md"), "initial\n").expect("write readme");
+        test_git(root, &["add", "README.md"]);
+        test_git(
+            root,
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ],
+        );
+    }
+
+    fn add_test_worktree(repo: &Path, worktree: &Path, branch: &str) {
+        if let Some(parent) = worktree.parent() {
+            fs::create_dir_all(parent).expect("mkdir worktree parent");
+        }
+        let worktree_str = worktree.to_string_lossy().into_owned();
+        test_git(
+            repo,
+            &["worktree", "add", "-q", "-b", branch, &worktree_str],
+        );
+    }
+
+    fn commit_test_file(worktree: &Path, name: &str, content: &str) {
+        fs::write(worktree.join(name), content).expect("write file");
+        test_git(worktree, &["add", name]);
+        test_git(
+            worktree,
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "commit",
+                "-q",
+                "-m",
+                "change",
+            ],
+        );
+    }
+
+    fn queueable_run(
+        id: &str,
+        project_root: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> RunRecord {
+        let mut run = sample_run(id, project_root);
+        run.status = RunStatus::ReadyForMerge;
+        run.worktree_path = Some(worktree_path.to_path_buf());
+        run.branch_name = Some(branch.to_owned());
+        run.base_branch = Some(base.to_owned());
+        run
     }
 
     #[test]
@@ -5101,17 +6051,22 @@ mod tests {
 
     #[test]
     fn merge_queue_preview_lists_branch_base_and_verification() {
-        let dir = std::env::temp_dir().join(format!("dingo-mq-preview-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("dingo-mq-preview-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+        let worktree = root.join("wt-feature");
+        add_test_worktree(&repo, &worktree, "dingo/feature");
+        commit_test_file(&worktree, "feature.txt", "feature\n");
+
+        let dir = root.join("data");
         fs::create_dir_all(&dir).expect("mkdir");
         let store = SqliteStore::open(&dir.join("state.db")).expect("store");
 
-        let mut ready = sample_run("ready-1", Path::new("/tmp/proj-a"));
+        let mut ready = queueable_run("ready-1", &repo, &worktree, "dingo/feature", "main");
         ready.status = RunStatus::ReadyForMerge;
-        ready.branch_name = Some("dingo/feature".to_owned());
-        ready.base_branch = Some("main".to_owned());
         store.insert_run(&ready).expect("insert ready");
 
-        let mut active = sample_run("active-1", Path::new("/tmp/proj-a"));
+        let mut active = sample_run("active-1", &repo);
         active.status = RunStatus::Running;
         store.insert_run(&active).expect("insert active");
 
@@ -5135,11 +6090,191 @@ mod tests {
         assert_eq!(candidate.run_id, "ready-1");
         assert_eq!(candidate.branch_name, "dingo/feature");
         assert_eq!(candidate.base_branch, "main");
-        assert_eq!(candidate.project_root, Path::new("/tmp/proj-a"));
+        assert_eq!(candidate.project_root, repo);
         assert_eq!(candidate.status, RunStatus::ReadyForMerge);
         let verification = candidate.last_verification.as_ref().expect("verification");
         assert_eq!(verification.command, "cargo test");
         assert!(verification.passed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_queue_preview_filters_ghost_and_empty_branches() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-ghost-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+
+        let wt_real = root.join("wt-real");
+        add_test_worktree(&repo, &wt_real, "dingo/real");
+        commit_test_file(&wt_real, "real.txt", "real work\n");
+
+        // Clean branch with zero commits ahead of main.
+        let wt_empty = root.join("wt-empty");
+        add_test_worktree(&repo, &wt_empty, "dingo/empty");
+
+        // Branch that existed when the run was recorded, then was deleted.
+        test_git(&repo, &["branch", "dingo/deleted"]);
+        test_git(&repo, &["branch", "-D", "dingo/deleted"]);
+        let wt_deleted = root.join("wt-deleted");
+
+        // Repository whose project_root directory was removed after the run.
+        let gone_repo = root.join("gone-repo");
+        init_test_repo(&gone_repo);
+        let wt_gone = root.join("wt-gone");
+        add_test_worktree(&gone_repo, &wt_gone, "dingo/gone");
+        commit_test_file(&wt_gone, "gone.txt", "gone\n");
+        fs::remove_dir_all(&gone_repo).expect("remove project root");
+
+        // Branch whose base ref cannot be resolved must be skipped safely.
+        let wt_bad_base = root.join("wt-bad-base");
+        add_test_worktree(&repo, &wt_bad_base, "dingo/bad-base");
+        commit_test_file(&wt_bad_base, "bad-base.txt", "work\n");
+
+        let dir = root.join("data");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+
+        let runs = [
+            queueable_run("real-1", &repo, &wt_real, "dingo/real", "main"),
+            queueable_run("empty-1", &repo, &wt_empty, "dingo/empty", "main"),
+            queueable_run("deleted-1", &repo, &wt_deleted, "dingo/deleted", "main"),
+            queueable_run("gone-repo-1", &gone_repo, &wt_gone, "dingo/gone", "main"),
+            queueable_run(
+                "bad-base-1",
+                &repo,
+                &wt_bad_base,
+                "dingo/bad-base",
+                "missing-base",
+            ),
+        ];
+        for run in &runs {
+            store.insert_run(run).expect("insert run");
+        }
+
+        assert_eq!(merge_run_git_state(&runs[0]), MergeRunGitState::Eligible);
+        assert_eq!(
+            merge_run_git_state(&runs[1]),
+            MergeRunGitState::AlreadyMerged
+        );
+        assert_eq!(
+            merge_run_git_state(&runs[2]),
+            MergeRunGitState::MissingBranch
+        );
+        assert_eq!(
+            merge_run_git_state(&runs[3]),
+            MergeRunGitState::MissingProjectRoot
+        );
+        assert_eq!(
+            merge_run_git_state(&runs[4]),
+            MergeRunGitState::MissingBaseBranch
+        );
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let candidates = collect_merge_candidates(&dir, &broker).expect("preview");
+        let ids: Vec<&str> = candidates.iter().map(|c| c.run_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["real-1"],
+            "ghost, missing-repo, empty, and bad-base branches must not appear in MergeQueuePreview"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_queue_keeps_dirty_worktree_with_zero_branch_commits() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-dirty-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+        let wt = root.join("wt-dirty");
+        add_test_worktree(&repo, &wt, "dingo/dirty");
+        fs::write(wt.join("uncommitted.txt"), "work in progress\n").expect("write dirty file");
+
+        let run = queueable_run("dirty-1", &repo, &wt, "dingo/dirty", "main");
+        assert_eq!(merge_run_git_state(&run), MergeRunGitState::Eligible);
+
+        let dir = root.join("data");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+        store.insert_run(&run).expect("insert run");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let candidates = collect_merge_candidates(&dir, &broker).expect("preview");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].run_id, "dirty-1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_queue_reconciles_stale_records_and_merges_real_branch() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-run-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+
+        let wt_real = root.join("wt-real");
+        add_test_worktree(&repo, &wt_real, "dingo/real");
+        commit_test_file(&wt_real, "merged.txt", "merged\n");
+
+        let wt_empty = root.join("wt-empty");
+        add_test_worktree(&repo, &wt_empty, "dingo/empty");
+
+        test_git(&repo, &["branch", "dingo/deleted"]);
+        test_git(&repo, &["branch", "-D", "dingo/deleted"]);
+        let wt_deleted = root.join("wt-deleted");
+
+        let gone_repo = root.join("gone-repo");
+        init_test_repo(&gone_repo);
+        let wt_gone = root.join("wt-gone");
+        add_test_worktree(&gone_repo, &wt_gone, "dingo/gone");
+        commit_test_file(&wt_gone, "gone.txt", "gone\n");
+        fs::remove_dir_all(&gone_repo).expect("remove project root");
+
+        let dir = root.join("data");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+        for run in [
+            queueable_run("real-1", &repo, &wt_real, "dingo/real", "main"),
+            queueable_run("empty-1", &repo, &wt_empty, "dingo/empty", "main"),
+            queueable_run("deleted-1", &repo, &wt_deleted, "dingo/deleted", "main"),
+            queueable_run("gone-repo-1", &gone_repo, &wt_gone, "dingo/gone", "main"),
+        ] {
+            store.insert_run(&run).expect("insert run");
+        }
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_merge_queue(&dir, &broker, false, Some(vec!["real-1".to_owned()]))
+            .expect("merge queue should merge the real branch");
+
+        assert_eq!(
+            fs::read_to_string(repo.join("merged.txt")).expect("read merged file"),
+            "merged\n"
+        );
+        assert!(
+            !git_succeeds(
+                &repo,
+                &["show-ref", "--verify", "--quiet", "refs/heads/dingo/real"]
+            ),
+            "merged branch must be deleted"
+        );
+
+        let runs = store.list_runs(100).expect("list runs");
+        let merged = runs
+            .iter()
+            .find(|r| r.id == "real-1")
+            .expect("merged run record");
+        assert_eq!(merged.status, RunStatus::Completed);
+        assert!(merged.worktree_path.is_none());
+        assert!(merged.branch_name.is_none());
+        assert!(merged.base_branch.is_none());
+        for stale_id in ["empty-1", "deleted-1", "gone-repo-1"] {
+            let stale = runs
+                .iter()
+                .find(|r| r.id == stale_id)
+                .unwrap_or_else(|| panic!("missing run {stale_id}"));
+            assert!(
+                stale.branch_name.is_none() && stale.worktree_path.is_none(),
+                "stale record {stale_id} must be reconciled"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

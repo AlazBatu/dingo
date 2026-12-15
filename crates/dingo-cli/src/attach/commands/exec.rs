@@ -26,6 +26,23 @@ fn push_system_entries(state: &mut AttachState, entries: Vec<ChatEntry>) {
     state.auto_scroll = true;
 }
 
+fn mcp_servers_for_listing(
+    project_root: &Path,
+) -> std::collections::BTreeMap<String, dingo_core::mcp::McpServerConfig> {
+    let mut servers = discover_mcp_servers(project_root);
+    if let Ok(project) = dingo_core::mcp::list_project_servers(project_root) {
+        for (name, cfg) in project {
+            servers.insert(name, cfg);
+        }
+    }
+    servers
+}
+
+fn mcp_report(state: &mut AttachState, tag: StatusTag, message: String) {
+    state.banner = Some(message.clone());
+    push_system_entries(state, vec![ChatEntry::Status { tag, text: message }]);
+}
+
 pub(crate) fn execute_input_action(
     action: InputAction,
     state: &mut AttachState,
@@ -77,6 +94,7 @@ pub(crate) fn execute_input_action(
         InputAction::Ignore => {}
         InputAction::ShowApiKeys => {
             const PROVIDERS: &[(&str, &str)] = &[
+                ("anthropic", "ANTHROPIC_API_KEY"),
                 ("refuseless", "REFUSELESS_API_KEY"),
                 ("openai", "OPENAI_API_KEY"),
                 ("openrouter", "OPENROUTER_API_KEY"),
@@ -97,6 +115,10 @@ pub(crate) fn execute_input_action(
                 lines.push(format!("  - {name:<11} {status}  ({env_var})"));
             }
             lines.push("Usage: /key <provider> <api-key>  |  /key <provider> clear".to_owned());
+            lines.push(
+                "Interactive: /login (aliases /auth, /providers) for adapter status & sign-in"
+                    .to_owned(),
+            );
             push_system_entries(
                 state,
                 vec![ChatEntry::AgentText {
@@ -106,6 +128,7 @@ pub(crate) fn execute_input_action(
             );
             state.banner = Some("API key status shown in chat".to_owned());
         }
+        InputAction::OpenLoginModal => open_login_modal(state),
         InputAction::SetApiKey { provider, api_key } => {
             match dingo_core::providers::write_provider_api_key(&provider, &api_key) {
                 Ok(()) => {
@@ -442,6 +465,7 @@ pub(crate) fn execute_input_action(
                     role_name: Some(role_name.clone()),
                     isolated_worktree: false,
                     model: None,
+                    soul: None,
                 },
             ) {
                 state.new_session_draft = false;
@@ -454,6 +478,8 @@ pub(crate) fn execute_input_action(
                         attached.join(", ")
                     ));
                 }
+            } else {
+                state.prompt_send_failed = true;
             }
         }
         InputAction::Spawn {
@@ -493,6 +519,7 @@ pub(crate) fn execute_input_action(
                     role_name: Some(role_name.clone()),
                     isolated_worktree: false,
                     model: None,
+                    soul: None,
                 },
             ) {
                 let via = parent_run_id.as_deref().map(short_id).unwrap_or("root");
@@ -505,6 +532,8 @@ pub(crate) fn execute_input_action(
                         attached.join(", ")
                     ));
                 }
+            } else {
+                state.prompt_send_failed = true;
             }
         }
         InputAction::ListRoles => {
@@ -574,7 +603,11 @@ pub(crate) fn execute_input_action(
             "  /paste                                               Attach clipboard image (PNG/JPEG) to prompt",
             "  /rename <name> | /diff | /merge [squash] | /delete | /cancel   Worktree & run controls",
             "  /worker <cli> | /model <role> <cli> [model]                    Switch worker/model routing",
-            "  /skills | /skill <name> | /mcp | /quit                         Inspect skills, MCP & exit",
+            "  /login | /auth | /providers                                    Connections: adapter status, sign in, API keys",
+            "  /key <provider> <api-key> | /key <provider> clear             Keys: anthropic, openai, openrouter, deepseek, refuseless",
+            "  /skills | /skill <name> | /learn [focus] | /learn explore      Inspect, extract, or explore skills (learn_skill)",
+            "  /quit                                                        Exit",
+            "  /mcp | /mcp enable|disable|test|remove <name> | /mcp add <name> <cmd> [args...]  Manage MCP servers",
             "Shortcuts: Tab (switch pane)  Ctrl+G (map)  Ctrl+O (sidebar)  Ctrl+D (diff)  Ctrl+V (paste image)  Ctrl+C (cancel)  Ctrl+S (select)  Ctrl+Q (quit)  PgUp/PgDn (scroll)  End (empty input: live · with text: line end)  ↑/↓ (history)",
             "Mouse: wheel (scroll pane under cursor: Sessions selection ↑/↓ 3 rows, chat/subagent transcript; wheel up pauses live, reaching the bottom resumes)  click (Sessions row: select, project header: fold, message box: focus)  Ctrl+S (select mode turns mouse capture off for native text selection)",
             "Input editing: ←/→ (char)  Home/End or Ctrl+A/E (line start/end)  Alt+←/→ (word)  Delete (forward)  Ctrl+W (delete word)  Ctrl+U (delete to start)  ↑/↓ (wrapped lines, else history)",
@@ -674,6 +707,8 @@ pub(crate) fn execute_input_action(
                 state.subagent_pane_override = Some(true);
                 state.subagent_view = SubagentViewMode::Graph;
                 state.banner = Some("Autonomous goal loop started...".to_owned());
+            } else {
+                state.prompt_send_failed = true;
             }
         }
         InputAction::ListMemory { query } => {
@@ -999,6 +1034,7 @@ pub(crate) fn execute_input_action(
                         role_name: Some("orchestrator".to_owned()),
                         isolated_worktree: false,
                         model: None,
+                        soul: None,
                     },
                 ) {
                     state.new_session_draft = false;
@@ -1120,6 +1156,7 @@ pub(crate) fn execute_input_action(
                         role_name: Some("worker".to_owned()),
                         isolated_worktree: true,
                         model: None,
+                        soul: None,
                     },
                 ) {
                     failed = true;
@@ -1149,29 +1186,162 @@ pub(crate) fn execute_input_action(
                     role_name: Some("adviser".to_owned()),
                     isolated_worktree: false,
                     model: None,
+                    soul: None,
                 },
             ) {
                 state.banner = Some(format!("Asking adviser ({worker})..."));
             }
         }
         InputAction::ListMcp => {
-            let servers = discover_mcp_servers(&state.project_root);
+            let servers = mcp_servers_for_listing(&state.project_root);
             if servers.is_empty() {
                 state.banner =
                     Some("No MCP servers configured (.mcp.json / .dingo/mcp.json)".to_owned());
             } else {
                 let names: Vec<&str> = servers.keys().map(String::as_str).collect();
                 state.banner = Some(format!("MCP ({}): {}", servers.len(), names.join(", ")));
-                if let Some(run_id) = state.selected_run_id() {
-                    let entries = state.buffers.entry(run_id).or_default();
-                    for (name, cfg) in servers {
-                        entries.push(ChatEntry::Status {
+                let entries: Vec<ChatEntry> = servers
+                    .iter()
+                    .map(|(name, cfg)| {
+                        let (transport, endpoint) = match cfg.resolved_transport() {
+                            Ok(kind) => {
+                                let endpoint = match kind {
+                                    dingo_core::mcp::McpTransportKind::Stdio => {
+                                        if cfg.args.is_empty() {
+                                            cfg.command.clone()
+                                        } else {
+                                            format!("{} {}", cfg.command, cfg.args.join(" "))
+                                        }
+                                    }
+                                    _ => cfg
+                                        .url
+                                        .clone()
+                                        .filter(|url| !url.trim().is_empty())
+                                        .unwrap_or_else(|| cfg.command.clone()),
+                                };
+                                (kind.as_str(), endpoint)
+                            }
+                            Err(_) => ("invalid", cfg.command.clone()),
+                        };
+                        let state_label = if cfg.disabled { "disabled" } else { "enabled" };
+                        ChatEntry::Status {
                             tag: StatusTag::Info,
-                            text: format!("mcp {name}: {} {}", cfg.command, cfg.args.join(" ")),
-                        });
-                    }
-                    state.auto_scroll = true;
+                            text: format!("mcp {name}: [{transport}] {state_label} {endpoint}"),
+                        }
+                    })
+                    .collect();
+                push_system_entries(state, entries);
+            }
+        }
+        InputAction::McpEnable { name } => {
+            match dingo_core::mcp::set_project_server_enabled(&state.project_root, &name, true) {
+                Ok(()) => mcp_report(
+                    state,
+                    StatusTag::Info,
+                    format!("MCP: enabled server '{name}' in .mcp.json"),
+                ),
+                Err(err) => mcp_report(
+                    state,
+                    StatusTag::Error,
+                    format!("MCP: enable '{name}' failed: {err}"),
+                ),
+            }
+        }
+        InputAction::McpDisable { name } => {
+            match dingo_core::mcp::set_project_server_enabled(&state.project_root, &name, false) {
+                Ok(()) => mcp_report(
+                    state,
+                    StatusTag::Info,
+                    format!("MCP: disabled server '{name}' in .mcp.json"),
+                ),
+                Err(err) => mcp_report(
+                    state,
+                    StatusTag::Error,
+                    format!("MCP: disable '{name}' failed: {err}"),
+                ),
+            }
+        }
+        InputAction::McpTest { name } => {
+            match dingo_core::mcp::test_project_server(&state.project_root, &name) {
+                Ok(tools) => {
+                    let count = tools.len();
+                    state.banner = Some(format!(
+                        "MCP: server '{name}' OK ({count} tool{})",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                    let listed = if tools.is_empty() {
+                        "no tools".to_owned()
+                    } else {
+                        let names: Vec<String> = tools
+                            .iter()
+                            .map(|tool| tool.name.split_whitespace().collect::<Vec<_>>().join(" "))
+                            .collect();
+                        let shown: Vec<&str> = names.iter().take(20).map(String::as_str).collect();
+                        if names.len() > 20 {
+                            format!("{} (+{} more)", shown.join(", "), names.len() - 20)
+                        } else {
+                            shown.join(", ")
+                        }
+                    };
+                    push_system_entries(
+                        state,
+                        vec![ChatEntry::Status {
+                            tag: StatusTag::Info,
+                            text: format!(
+                                "MCP: server '{name}' connected — {count} tool(s): {listed}"
+                            ),
+                        }],
+                    );
                 }
+                Err(err) => mcp_report(
+                    state,
+                    StatusTag::Error,
+                    format!("MCP: test '{name}' failed: {err}"),
+                ),
+            }
+        }
+        InputAction::McpAdd {
+            name,
+            command,
+            args,
+        } => {
+            let cfg = dingo_core::mcp::McpServerConfig {
+                command: command.clone(),
+                args: args.clone(),
+                ..Default::default()
+            };
+            match dingo_core::mcp::write_project_server(&state.project_root, &name, &cfg) {
+                Ok(()) => {
+                    let detail = if args.is_empty() {
+                        command
+                    } else {
+                        format!("{command} {}", args.join(" "))
+                    };
+                    mcp_report(
+                        state,
+                        StatusTag::Info,
+                        format!("MCP: saved server '{name}' ({detail}) in .mcp.json"),
+                    );
+                }
+                Err(err) => mcp_report(
+                    state,
+                    StatusTag::Error,
+                    format!("MCP: add '{name}' failed: {err}"),
+                ),
+            }
+        }
+        InputAction::McpRemove { name } => {
+            match dingo_core::mcp::remove_project_server(&state.project_root, &name) {
+                Ok(()) => mcp_report(
+                    state,
+                    StatusTag::Info,
+                    format!("MCP: removed server '{name}' from .mcp.json"),
+                ),
+                Err(err) => mcp_report(
+                    state,
+                    StatusTag::Error,
+                    format!("MCP: remove '{name}' failed: {err}"),
+                ),
             }
         }
         InputAction::Follow {

@@ -21,11 +21,12 @@ use crate::adapter::{
 };
 use crate::commit_message::{build_commit_message, CommitContext};
 use crate::config::{
-    clamp_auto_compact_threshold_pct, context_window_for_model, discover_roles,
-    format_roles_catalog, load_project_context, ProjectConfig, RoleModelConfig,
+    clamp_auto_compact_threshold_pct, discover_roles, format_roles_catalog, load_project_context,
+    resolve_context_window_for_model, resolve_provider_default_model, ProjectConfig,
+    RoleModelConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::hooks::{run_hooks, HookEvent, HooksConfig};
+use crate::hooks::{run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
 use crate::mcp::{discover_mcp_servers, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
@@ -39,8 +40,8 @@ use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     commit_worktree_changes, create_checkpoint, create_worktree, detect_git_repo,
     diff_worktree_branch, merge_worktree_branch, reconstruct_worktree_handle, rewind_to_checkpoint,
-    run_verification_commands_with_options, worktree_changed_paths, GitRepoInfo, MergePolicy,
-    VerificationResult, WorkspaceError, WorktreeHandle,
+    run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
+    MergePolicy, VerificationResult, WorkspaceError, WorktreeHandle,
 };
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
@@ -525,6 +526,7 @@ impl Drop for RunHeartbeatGuard {
 struct RunLifecycleGuard {
     run_id: String,
     hooks: Option<HooksConfig>,
+    project_root: PathBuf,
     exec_dir: PathBuf,
 }
 
@@ -543,6 +545,7 @@ impl RunLifecycleGuard {
         let guard = Self {
             run_id: run_id.to_owned(),
             hooks,
+            project_root: project_root.to_path_buf(),
             exec_dir: exec_dir.to_path_buf(),
         };
         guard.fire(HookEvent::SessionStart);
@@ -558,7 +561,16 @@ impl RunLifecycleGuard {
             "run_id": self.run_id,
             "cwd": self.exec_dir,
         });
-        let decision = run_hooks(cfg, event, None, &payload.to_string(), &self.exec_dir);
+        let cargo_target_dir =
+            crate::workspace::shared_cargo_target_dir(&self.project_root, &self.exec_dir);
+        let decision = run_hooks_with_cargo_target_dir(
+            cfg,
+            event,
+            None,
+            &payload.to_string(),
+            &self.exec_dir,
+            cargo_target_dir.as_deref(),
+        );
         if !decision.is_allow() {
             eprintln!("dingo: {event} hook for run {}: {decision}", self.run_id);
         }
@@ -658,6 +670,7 @@ struct RunContext<'a> {
     backoff_base_ms: u64,
     backoff_cap_ms: u64,
     fallback_adapter_factory: Option<FallbackAdapterFactory<'a>>,
+    alpha_delegate_only: bool,
     on_progress: &'a mut dyn FnMut(RunProgress),
 }
 
@@ -669,6 +682,40 @@ fn is_read_only_role(role: &str) -> bool {
 /// Roles that run in direct mode: no worktree, no review gate, single attempt.
 fn is_direct_role(role: &str) -> bool {
     matches!(role, "orchestrator" | "planner" | "adviser")
+}
+
+/// Fixed lock line prepended to compacted/resumed Alpha turns so the delegate-only
+/// role boundary survives restarts and context compaction.
+pub const ALPHA_DELEGATE_ONLY_LOCK: &str = "Role: Alpha (orchestrator) — delegate-only";
+
+/// Explicit Solo escape hatch via env (`DINGO_ALPHA_SOLO=1|true|yes|on`).
+pub fn alpha_solo_env_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Solo mode from project config or environment.
+pub fn alpha_solo_enabled(config: &ProjectConfig) -> bool {
+    config.defaults.alpha_solo
+        || alpha_solo_env_enabled(std::env::var("DINGO_ALPHA_SOLO").ok().as_deref())
+}
+
+/// Alpha runs are delegate-only unless Solo was explicitly enabled.
+pub fn alpha_delegate_only_for(role: &str, config: &ProjectConfig) -> bool {
+    role == "orchestrator" && !alpha_solo_enabled(config)
+}
+
+/// Prepends the fixed delegate-only lock once.
+pub fn alpha_lock_prompt(prompt: &str) -> String {
+    if prompt.trim_start().starts_with(ALPHA_DELEGATE_ONLY_LOCK) {
+        prompt.to_owned()
+    } else {
+        format!("{ALPHA_DELEGATE_ONLY_LOCK}\n\n{prompt}")
+    }
 }
 
 impl<'a> RunContext<'a> {
@@ -744,10 +791,12 @@ impl<'a> RunContext<'a> {
             cancel_flag: self.cancel_flag.clone(),
             permission_policy: self.permission_policy.clone(),
             approval_handler: self.approval_handler.clone(),
+            delegate_only: role == "orchestrator" && self.alpha_delegate_only,
         });
 
         let mut tried_workers = HashSet::new();
         tried_workers.insert(adapter.kind());
+        let mut announced_notices = HashSet::new();
 
         let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
         let mut active_request = request.clone();
@@ -773,6 +822,11 @@ impl<'a> RunContext<'a> {
                 let mut store_error: Option<StoreError> = None;
 
                 let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
+                for notice in active_adapter.preflight_notices() {
+                    if announced_notices.insert(notice.clone()) {
+                        self.emit_system_notice(format!("[warning] {role}: {notice}"));
+                    }
+                }
                 let adapter_result = active_adapter.run_with_session(
                     &active_request,
                     current_resume.as_deref(),
@@ -846,9 +900,40 @@ impl<'a> RunContext<'a> {
                 } else {
                     final_summary.clone().unwrap_or_default()
                 };
+                let (output_text, degeneration_hit) = crate::degeneration::truncate_degeneration(
+                    &output_text,
+                    &crate::degeneration::DegenerationConfig::default(),
+                );
+                if let Some(hit) = &degeneration_hit {
+                    eprintln!(
+                        "dingo: degeneration guard truncated output for run {} (repeats={}, coverage={:.1}%, distinct_line_ratio={:.2}, cut_at={})",
+                        self.run_id,
+                        hit.repeated_count,
+                        hit.coverage * 100.0,
+                        hit.distinct_line_ratio,
+                        hit.cut_byte_offset
+                    );
+                }
 
                 if final_summary.is_none() && !output_text.is_empty() {
                     final_summary = Some(output_text.clone());
+                }
+
+                if let Some(summary) = final_summary.as_deref() {
+                    let (guarded, summary_hit) = crate::degeneration::truncate_degeneration(
+                        summary,
+                        &crate::degeneration::DegenerationConfig::default(),
+                    );
+                    if let Some(hit) = &summary_hit {
+                        eprintln!(
+                            "dingo: degeneration guard truncated summary for run {} (repeats={}, coverage={:.1}%, distinct_line_ratio={:.2})",
+                            self.run_id,
+                            hit.repeated_count,
+                            hit.coverage * 100.0,
+                            hit.distinct_line_ratio
+                        );
+                        final_summary = Some(guarded);
+                    }
                 }
 
                 let Err(err) = adapter_result else {
@@ -1204,12 +1289,15 @@ fn run_execution_loop_inner(
         let resume = ctx.session_id.clone();
         let feedback = retry_feedback.take();
         let time_line = crate::clock::iso8601_at(crate::clock::now_ms());
-        let worker_prompt = build_worker_turn_prompt(
+        let mut worker_prompt = build_worker_turn_prompt(
             &turn_prompt,
             feedback.as_deref(),
             resume.is_some(),
             &time_line,
         );
+        if ctx.alpha_delegate_only && resume.is_some() && params.primary_role == "orchestrator" {
+            worker_prompt = alpha_lock_prompt(&worker_prompt);
+        }
         let fallback_full_prompt = feedback
             .as_deref()
             .filter(|_| resume.is_some())
@@ -1277,8 +1365,9 @@ fn run_execution_loop_inner(
         )?;
 
         let verify_timeout = Duration::from_secs(ctx.config.timeouts.verify_secs);
-        let verifications = run_verification_commands_with_options(
+        let verifications = run_verification_commands_with_options_in_project(
             params.exec_dir,
+            ctx.project_root,
             params.verify_commands,
             verify_timeout,
             ctx.cancel_flag.as_ref(),
@@ -1569,8 +1658,10 @@ pub fn build_effective_role_instructions_with_data_dir(
 ) -> Option<String> {
     let mut out = String::new();
     if role_name == "orchestrator" {
-        out.push_str(
-            "You are Dingo's Main Orchestrator inside this repository.\n\
+        let display = crate::role_display_name(role_name);
+        out.push_str(&format!(
+            "You are Dingo's Main {display} inside this repository.\n\
+             - Delegate-only lock: edit/write/patch and file-mutation tools are disabled by default; shell stays available for `dingo dispatch`, `git status`, and `dingo roles` / `dingo souls` commands. Use Solo mode only when the user explicitly asks for it (`[defaults].alpha_solo = true` in `.dingo/config.toml` or `DINGO_ALPHA_SOLO=1`).\n\
              - For questions, architecture discussion, or planning, answer directly in chat.\n\
              - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `reviewer`).\n\
              - Use `todo_write` / `todo_read` to track multi-step session checklists (`pending`, `in_progress`, `completed`).\n\
@@ -1583,14 +1674,15 @@ pub fn build_effective_role_instructions_with_data_dir(
              - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; pass `isolated: true` only for parallel competing experiments.\n\
              - Always delegate subagents through `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID` (never an internal hidden CLI subagent/task tool) so Dingo tracks them live.\n\
              - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat, written in the user's language (Turkish when the user writes Turkish).\n\
-             - Keep delegated subagent prompts concrete and verifiable.\n",
-        );
+             - Keep delegated subagent prompts concrete and verifiable.\n"
+        ));
     } else if role_name == "planner" {
-        out.push_str(
-            "You are Dingo's Read-Only Architect/Planner inside this repository.\n\
+        let display = crate::role_display_name(role_name);
+        out.push_str(&format!(
+            "You are Dingo's Read-Only Architect/{display} inside this repository.\n\
              - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
-             - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n",
-        );
+             - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n"
+        ));
     }
 
     if let Some(base) = base_instructions.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1739,11 +1831,8 @@ fn build_turn_context_preamble_with_config(
         .map(crate::server::load_persisted_role_overrides)
         .unwrap_or_default();
     let mut pack_lines = Vec::with_capacity(3);
-    for (title, role) in [
-        ("Hunter", "worker"),
-        ("Scout", "planner"),
-        ("Watchdog", "reviewer"),
-    ] {
+    for role in ["worker", "planner", "reviewer"] {
+        let title = crate::role_display_name(role);
         let (backend, model) = resolve_pack_role_backend(cfg, project_root, &overrides, role);
         let line = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             Some(model) => format!("- {title} ({role}): {backend} (model: {model})"),
@@ -1877,15 +1966,21 @@ pub fn resolve_auto_compact_params(
     requested_threshold_pct: u8,
 ) -> (u64, u64, u8) {
     let used_tokens = latest_context_tokens(events, run);
-    let effective_model =
-        latest_role_model(events, &run.role_name).or_else(|| config.resolve_role(&run.role_name).1);
+    let effective_model = latest_role_model(events, &run.role_name)
+        .or_else(|| run.routing.as_ref().and_then(|r| r.model.clone()))
+        .or_else(|| {
+            config
+                .resolve_role_with_file(&run.project_root, &run.role_name)
+                .1
+        })
+        .or_else(|| resolve_provider_default_model(run.worker));
     let base_window = if fallback_window > 0 {
         fallback_window
     } else {
         config.defaults.context_window_tokens
     };
     let effective_window =
-        context_window_for_model(effective_model.as_deref().unwrap_or(""), base_window);
+        resolve_context_window_for_model(effective_model.as_deref().unwrap_or(""), base_window);
     let raw_threshold = if requested_threshold_pct > 0 {
         requested_threshold_pct
     } else {
@@ -2131,11 +2226,24 @@ pub fn rewind_run(
     run_id_or_prefix: &str,
     steps: usize,
 ) -> Result<CheckpointRecord, EngineError> {
+    rewind_run_with_options(store, run_id_or_prefix, steps, true)
+}
+
+/// Rewinds a run with an explicit file-restore choice. `revert_files = true`
+/// restores the worktree checkpoint exactly like [`rewind_run`]; `false` resets
+/// only the conversation history and provider session while leaving worktree
+/// files and recorded checkpoints untouched.
+pub fn rewind_run_with_options(
+    store: &SqliteStore,
+    run_id_or_prefix: &str,
+    steps: usize,
+    revert_files: bool,
+) -> Result<CheckpointRecord, EngineError> {
     let run = store
         .find_run_by_prefix(run_id_or_prefix)?
         .ok_or_else(|| StoreError::RunNotFound(run_id_or_prefix.to_owned()))?;
     let checkpoints = store.list_checkpoints(&run.id)?;
-    if checkpoints.is_empty() {
+    if revert_files && checkpoints.is_empty() {
         return Err(WorkspaceError::GitFailed {
             action: "rewind".to_owned(),
             stderr: format!("no checkpoints recorded for run '{}'", run.id),
@@ -2143,33 +2251,63 @@ pub fn rewind_run(
         .into());
     }
 
-    let idx = steps.saturating_sub(1).min(checkpoints.len() - 1);
-    let cp = checkpoints[idx].clone();
-    let target_dir = run
-        .worktree_path
-        .as_deref()
-        .filter(|p| p.exists())
-        .unwrap_or(&run.project_root);
-    rewind_to_checkpoint(target_dir, &cp.commit_sha)?;
-    store.delete_checkpoints_since(&run.id, cp.id)?;
+    let selected = if checkpoints.is_empty() {
+        None
+    } else {
+        let idx = steps.saturating_sub(1).min(checkpoints.len() - 1);
+        Some(checkpoints[idx].clone())
+    };
+
+    if revert_files {
+        let cp = selected.as_ref().expect("checkpoints checked above");
+        let target_dir = run
+            .worktree_path
+            .as_deref()
+            .filter(|p| p.exists())
+            .unwrap_or(&run.project_root);
+        rewind_to_checkpoint(target_dir, &cp.commit_sha)?;
+        store.delete_checkpoints_since(&run.id, cp.id)?;
+    }
     store.clear_run_session_id(&run.id)?;
     store.clear_conversation_history(&run.id)?;
 
     let seq = store.next_event_seq(&run.id)?;
-    let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
+    let summary = match (&selected, revert_files) {
+        (Some(cp), true) => {
+            let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
+            format!(
+                "[rewound to {} ({short_sha}); session reset so next turn starts fresh]",
+                cp.label
+            )
+        }
+        (Some(cp), false) => format!(
+            "[rewound conversation to {} (files kept); session reset so next turn starts fresh]",
+            cp.label
+        ),
+        (None, false) => {
+            "[rewound conversation (files kept); session reset so next turn starts fresh]"
+                .to_owned()
+        }
+        (None, true) => unreachable!("revert_files requires a checkpoint"),
+    };
     store.append_event(
         &run.id,
         seq,
         "system",
         &AgentEvent::Completed {
-            summary: Some(format!(
-                "[rewound to {} ({short_sha}); session reset so next turn starts fresh]",
-                cp.label
-            )),
+            summary: Some(summary),
         },
     )?;
 
-    Ok(cp)
+    Ok(selected.unwrap_or_else(|| CheckpointRecord {
+        id: 0,
+        run_id: run.id.clone(),
+        turn_seq: 0,
+        ref_name: String::new(),
+        commit_sha: String::new(),
+        label: "conversation".to_owned(),
+        created_at_ms: now_ms(),
+    }))
 }
 
 fn record_pre_turn_checkpoint(
@@ -2524,6 +2662,7 @@ pub fn execute_run_with_routing(
         options.role_instructions.as_deref(),
     );
 
+    let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
     let mut ctx = RunContext {
         store,
         config: &config,
@@ -2543,11 +2682,12 @@ pub fn execute_run_with_routing(
         backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
         backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
         fallback_adapter_factory: None,
+        alpha_delegate_only,
         on_progress,
     };
 
     let empty_verify: Vec<String> = Vec::new();
-    let outcome = run_execution_loop(
+    let outcome = match run_execution_loop(
         &mut ctx,
         worker_adapter,
         if is_direct_mode {
@@ -2573,9 +2713,15 @@ pub fn execute_run_with_routing(
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            notify_parent_best_effort(store, &options.data_dir, &run_id);
+            return Err(err);
+        }
+    };
 
-    finalize_run(
+    if let Err(err) = finalize_run(
         &mut ctx,
         &config,
         &outcome,
@@ -2585,11 +2731,22 @@ pub fn execute_run_with_routing(
         &exec_dir,
         &options.role_name,
         max_attempts,
-    )?;
+    ) {
+        notify_parent_best_effort(store, &options.data_dir, &run_id);
+        return Err(err);
+    }
 
-    store
+    let record = store
         .get_run(&run_id)?
-        .ok_or_else(|| StoreError::RunNotFound(run_id).into())
+        .ok_or_else(|| StoreError::RunNotFound(run_id.clone()))?;
+    notify_parent_best_effort(store, &options.data_dir, &run_id);
+    Ok(record)
+}
+
+fn notify_parent_best_effort(store: &SqliteStore, data_dir: &Path, run_id: &str) {
+    if let Err(err) = crate::parent_notify::notify_parent_for_run(store, data_dir, run_id) {
+        eprintln!("dingo: failed to notify parent of run {run_id} completion: {err}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2970,18 +3127,53 @@ pub fn continue_run(
         seq += 1;
     }
 
+    // Durable notices queued while this run was idle (for example a finished child
+    // subagent) are delivered on this turn. A daemon wake starts continue_run with an
+    // empty follow-up prompt, so the drained notices become the turn body.
+    let pending_notices = match crate::inbox::drain_steer_messages(&options.data_dir, run_id) {
+        Ok(messages) => messages,
+        Err(err) => {
+            eprintln!("dingo: failed to drain inbox for run {run_id}: {err}");
+            Vec::new()
+        }
+    };
+    let notice_text = pending_notices
+        .iter()
+        .map(|message| message.body.trim())
+        .filter(|body| !body.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let user_follow_up = options.follow_up_prompt.as_str();
+    let now_line = crate::clock::iso8601_at(crate::clock::now_ms());
+    let prompt_body = if notice_text.is_empty() {
+        format!("User follow-up (at {now_line}):\n{user_follow_up}")
+    } else if user_follow_up.trim().is_empty() {
+        format!("Subagent notification (at {now_line}):\n{notice_text}")
+    } else {
+        format!(
+            "Subagent notification (at {now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
+        )
+    };
+    let alpha_delegate_only = alpha_delegate_only_for(&run.role_name, &config);
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
         (true, Some(digest)) if !digest.trim().is_empty() => format!(
-            "Compacted context from earlier turns:\n{}\n\nUser follow-up (at {}):\n{}",
+            "Compacted context from earlier turns:\n{}\n\n{}",
             digest.trim(),
-            crate::clock::iso8601_at(crate::clock::now_ms()),
-            options.follow_up_prompt
+            prompt_body
         ),
-        _ => format!(
-            "User follow-up (at {}):\n{}",
-            crate::clock::iso8601_at(crate::clock::now_ms()),
-            options.follow_up_prompt
-        ),
+        _ => prompt_body,
+    };
+    let effective_prompt = if alpha_delegate_only {
+        alpha_lock_prompt(&effective_prompt)
+    } else {
+        effective_prompt
+    };
+    let started_prompt = if notice_text.is_empty() {
+        options.follow_up_prompt.clone()
+    } else if user_follow_up.trim().is_empty() {
+        notice_text.clone()
+    } else {
+        format!("{notice_text}\n\n{user_follow_up}")
     };
 
     let initial_project_porcelain = if !is_direct_mode && worktree_handle.is_none() {
@@ -3000,7 +3192,7 @@ pub fn continue_run(
         } else {
             options.reviewer
         },
-        prompt: options.follow_up_prompt.clone(),
+        prompt: started_prompt,
         name: run.name.clone(),
         exec_dir: Some(exec_dir.clone()),
         worktree_path: worktree_handle
@@ -3035,11 +3227,12 @@ pub fn continue_run(
         backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
         backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
         fallback_adapter_factory: None,
+        alpha_delegate_only,
         on_progress,
     };
 
     let empty_verify: Vec<String> = Vec::new();
-    let outcome = run_execution_loop(
+    let outcome = match run_execution_loop(
         &mut ctx,
         worker_adapter,
         if is_direct_mode {
@@ -3065,9 +3258,15 @@ pub fn continue_run(
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            notify_parent_best_effort(store, &options.data_dir, &run.id);
+            return Err(err);
+        }
+    };
 
-    finalize_run(
+    if let Err(err) = finalize_run(
         &mut ctx,
         &config,
         &outcome,
@@ -3077,11 +3276,16 @@ pub fn continue_run(
         &exec_dir,
         &run.role_name,
         max_attempts,
-    )?;
+    ) {
+        notify_parent_best_effort(store, &options.data_dir, &run.id);
+        return Err(err);
+    }
 
-    store
+    let record = store
         .get_run(&run.id)?
-        .ok_or_else(|| StoreError::RunNotFound(run.id).into())
+        .ok_or_else(|| StoreError::RunNotFound(run.id.clone()))?;
+    notify_parent_best_effort(store, &options.data_dir, &run.id);
+    Ok(record)
 }
 
 fn build_review_prompt(
@@ -4188,6 +4392,337 @@ mod tests {
     }
 
     #[test]
+    fn terminal_child_runs_notify_parent_inbox_events_and_next_turn_prompt() {
+        struct PromptCaptureAdapter {
+            seen_prompts: RefCell<Vec<String>>,
+        }
+
+        impl CliAdapter for PromptCaptureAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_prompts.borrow_mut().push(request.prompt.clone());
+                on_event(AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: None,
+                    session_id: Some("sess-parent".to_owned()),
+                });
+                on_event(AgentEvent::TextDelta {
+                    text: "Parent resumed after child notices.".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-parent-notify-data");
+        let work_dir = TempDirGuard::new("dingo-parent-notify-work");
+
+        let parent_adapter = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Parent idle.".to_owned(),
+            }]],
+        );
+        let parent = execute_run(
+            &store,
+            &parent_adapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Plan the work".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("parent run");
+        assert_eq!(parent.status, RunStatus::Completed);
+
+        let child_completed = execute_run(
+            &store,
+            &ScriptedAdapter::new(
+                CliKind::OpenCode,
+                vec![vec![AgentEvent::TextDelta {
+                    text: "Child finished work.".to_owned(),
+                }]],
+            ),
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(parent.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Implement step".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("completed child");
+        assert_eq!(
+            child_completed.parent_run_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(child_completed.status, RunStatus::Completed);
+
+        let child_failed = execute_run(
+            &store,
+            &ErroringAdapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(parent.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Fail a step".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("failed child run record");
+        assert_eq!(child_failed.status, RunStatus::Failed);
+
+        let child_cancelled = execute_run(
+            &store,
+            &ScriptedAdapter::new(CliKind::OpenCode, vec![]),
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: Some(parent.id.clone()),
+                role_name: "worker".to_owned(),
+                prompt: "Cancel a step".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("cancelled child");
+        assert_eq!(child_cancelled.status, RunStatus::Cancelled);
+
+        let inbox = crate::inbox::load_inbox(&data_dir.0, &parent.id).expect("load inbox");
+        assert_eq!(inbox.messages.len(), 3);
+        for child in [&child_completed, &child_failed, &child_cancelled] {
+            let message = inbox
+                .messages
+                .iter()
+                .find(|m| m.id == crate::parent_notify::child_completion_message_id(&child.id))
+                .unwrap_or_else(|| panic!("missing notice for {}", child.id));
+            assert_eq!(message.lane, crate::inbox::DeliveryLane::Steer);
+            assert!(message.wake_on_restart);
+            assert!(message.body.contains(&child.id));
+            assert!(message.body.contains(child.status.as_str()));
+        }
+        let parent_events = store.list_events(&parent.id).expect("parent events");
+        let system_notices: Vec<_> = parent_events
+            .iter()
+            .filter(|event| {
+                event.role == "system"
+                    && matches!(
+                        &event.event,
+                        AgentEvent::TextDelta { text } if text.contains("[subagent notification]")
+                    )
+            })
+            .collect();
+        assert_eq!(system_notices.len(), 3);
+
+        // The daemon wake path calls continue_run with an empty follow-up prompt; the durable
+        // inbox notice must become the turn body and drain the queue without a user message.
+        let resume_adapter = PromptCaptureAdapter {
+            seen_prompts: RefCell::new(Vec::new()),
+        };
+        let resumed = continue_run(
+            &store,
+            &parent.id,
+            &resume_adapter,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: String::new(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("wake continuation");
+        assert_eq!(resumed.status, RunStatus::Completed);
+        let prompts = resume_adapter.seen_prompts.borrow();
+        assert_eq!(prompts.len(), 1);
+        for child in [&child_completed, &child_failed, &child_cancelled] {
+            assert!(prompts[0].contains(&child.id), "prompt: {}", prompts[0]);
+        }
+        assert!(prompts[0].contains("Subagent notification"));
+        assert!(prompts[0].contains("Child finished work."));
+        assert!(!prompts[0].contains("User follow-up"));
+        let after = crate::inbox::load_inbox(&data_dir.0, &parent.id).expect("inbox after");
+        assert!(after.messages.is_empty());
+    }
+
+    #[test]
+    fn pending_notice_is_prepended_to_next_user_follow_up() {
+        struct PromptCaptureAdapter {
+            seen_prompts: RefCell<Vec<String>>,
+        }
+
+        impl CliAdapter for PromptCaptureAdapter {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.seen_prompts.borrow_mut().push(request.prompt.clone());
+                on_event(AgentEvent::TextDelta {
+                    text: "Handled follow-up.".to_owned(),
+                });
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-notice-user-data");
+        let work_dir = TempDirGuard::new("dingo-notice-user-work");
+        let adapter = PromptCaptureAdapter {
+            seen_prompts: RefCell::new(Vec::new()),
+        };
+        let parent = execute_run(
+            &store,
+            &adapter,
+            None,
+            &RunOptions {
+                project_root: work_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "orchestrator".to_owned(),
+                prompt: "Initial".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("parent");
+
+        crate::inbox::enqueue_message(
+            &data_dir.0,
+            &parent.id,
+            "child-completed-manual",
+            crate::inbox::DeliveryLane::Steer,
+            "[subagent notification] manual child notice",
+            true,
+            crate::store::now_ms(),
+        )
+        .expect("enqueue notice");
+
+        let _ = continue_run(
+            &store,
+            &parent.id,
+            &adapter,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Next user task".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("follow-up");
+        let prompts = adapter.seen_prompts.borrow();
+        let prompt = prompts.last().expect("prompt");
+        assert!(prompt.contains("[subagent notification] manual child notice"));
+        assert!(prompt.contains("Next user task"));
+        assert!(
+            prompt.find("manual child notice").unwrap() < prompt.find("Next user task").unwrap()
+        );
+        assert!(crate::inbox::load_inbox(&data_dir.0, &parent.id)
+            .expect("inbox")
+            .messages
+            .is_empty());
+    }
+
+    #[test]
     fn compact_run_persists_digest_and_resets_session_for_continue() {
         struct PromptCaptureAdapter {
             seen_prompts: RefCell<Vec<String>>,
@@ -4466,7 +5001,7 @@ mod tests {
         fs::write(dir.0.join("AGENTS.md"), "Always run cargo test.").expect("write AGENTS.md");
         let text = build_effective_role_instructions(&dir.0, "planner", Some("Role note"))
             .expect("instructions");
-        let role_pos = text.find("Read-Only Architect/Planner").expect("planner");
+        let role_pos = text.find("Read-Only Architect/Scout").expect("planner");
         let base_pos = text.find("Role note").expect("base");
         let ctx_pos = text.find("Always run cargo test.").expect("ctx");
         assert!(role_pos < base_pos && base_pos < ctx_pos);
@@ -4646,14 +5181,178 @@ mod tests {
     }
 
     #[test]
+    fn rewind_run_with_options_chat_only_keeps_files_and_revert_restores_them() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-rew-files-repo");
+        let data_dir = TempDirGuard::new("dingo-rew-files-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("app.txt"), "initial\n").expect("write app.txt");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut worker = ScriptedAdapter::new(
+            CliKind::Claude,
+            vec![vec![
+                AgentEvent::Started {
+                    cli: CliKind::Claude,
+                    model: None,
+                    session_id: Some("sess-chat-only".to_owned()),
+                },
+                AgentEvent::TextDelta {
+                    text: "Modified app.txt".to_owned(),
+                },
+            ]],
+        );
+        worker.write_file_on_call = Some(("app.txt", "changed\n"));
+
+        let run = execute_run(
+            &store,
+            &worker,
+            None,
+            &RunOptions {
+                project_root: repo_dir.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Modify app".to_owned(),
+                worker: CliKind::Claude,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+
+        let wt = run.worktree_path.as_ref().expect("worktree");
+        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
+        store
+            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .expect("save conversation history");
+
+        // Chat-only rewind clears provider context but preserves worktree files and checkpoints.
+        let cp = rewind_run_with_options(&store, &run.id, 1, false).expect("chat-only rewind");
+        assert_eq!(cp.turn_seq, 1);
+        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
+        let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
+        assert!(
+            reloaded.session_id.is_none(),
+            "session_id must be cleared after chat-only rewind"
+        );
+        assert!(
+            store
+                .load_conversation_history(&run.id, "worker")
+                .expect("load conv")
+                .is_none(),
+            "conversation history must be cleared after chat-only rewind"
+        );
+        assert_eq!(
+            store.list_checkpoints(&run.id).expect("checkpoints").len(),
+            1,
+            "chat-only rewind must keep checkpoints"
+        );
+        assert!(store
+            .list_events(&run.id)
+            .expect("events")
+            .iter()
+            .any(|ev| {
+                ev.role == "system"
+                    && matches!(
+                        &ev.event,
+                        AgentEvent::Completed { summary: Some(s) }
+                            if s.contains("rewound conversation to turn 1")
+                                && s.contains("files kept")
+                    )
+            }));
+
+        // With revert_files = true the same checkpoint restores the file.
+        let cp = rewind_run_with_options(&store, &run.id, 1, true).expect("file rewind");
+        assert_eq!(cp.turn_seq, 1);
+        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "initial\n");
+        assert!(
+            store
+                .list_checkpoints(&run.id)
+                .expect("checkpoints")
+                .is_empty(),
+            "file rewind consumes checkpoints since the target"
+        );
+    }
+
+    #[test]
     fn orchestrator_instructions_route_model_requests_through_dispatch() {
         let dir = TempDirGuard::new("dingo-eng-dispatch");
         let text = build_effective_role_instructions(&dir.0, "orchestrator", None)
             .expect("orchestrator instructions");
+        assert!(text.contains("You are Dingo's Main Alpha"));
+        assert!(!text.contains("Main Orchestrator"));
         assert!(text.contains("dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>]"));
         assert!(text.contains("Omit `--worker` and `--model`"));
         assert!(text.contains("ask Opus via Claude"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
+        assert!(text.contains("Delegate-only lock"));
+        assert!(text.contains("DINGO_ALPHA_SOLO=1"));
+    }
+
+    #[test]
+    fn alpha_delegate_only_defaults_on_and_solo_escape_disables_it() {
+        let mut config = ProjectConfig::default();
+        assert!(!config.defaults.alpha_solo);
+        assert!(alpha_delegate_only_for("orchestrator", &config));
+        assert!(!alpha_delegate_only_for("worker", &config));
+        assert!(!alpha_delegate_only_for("planner", &config));
+
+        let toml = "[defaults]\nalpha_solo = true\n";
+        let parsed = ProjectConfig::from_toml_str(toml).expect("parse alpha_solo");
+        assert!(parsed.defaults.alpha_solo);
+        assert!(!alpha_delegate_only_for("orchestrator", &parsed));
+
+        config.defaults.alpha_solo = true;
+        assert!(!alpha_delegate_only_for("orchestrator", &config));
+    }
+
+    #[test]
+    fn alpha_solo_env_values_parse_explicitly() {
+        for value in ["1", "true", "TRUE", "yes", "on", " On "] {
+            assert!(alpha_solo_env_enabled(Some(value)), "{value}");
+        }
+        for value in ["", "0", "false", "no", "off", "maybe"] {
+            assert!(!alpha_solo_env_enabled(Some(value)), "{value}");
+        }
+        assert!(!alpha_solo_env_enabled(None));
+    }
+
+    #[test]
+    fn alpha_lock_prompt_is_fixed_at_top_and_idempotent() {
+        let locked = alpha_lock_prompt("Compacted context from earlier turns:\nsummary");
+        assert!(locked.starts_with(ALPHA_DELEGATE_ONLY_LOCK));
+        assert!(locked.contains("Compacted context from earlier turns:"));
+        assert_eq!(alpha_lock_prompt(&locked), locked);
+        assert_eq!(
+            alpha_lock_prompt("User follow-up (at 2026-12-15T00:00:00+03:00):\nnext"),
+            format!(
+                "{ALPHA_DELEGATE_ONLY_LOCK}\n\nUser follow-up (at 2026-12-15T00:00:00+03:00):\nnext"
+            )
+        );
     }
 
     #[test]
@@ -5225,6 +5924,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             backoff_base_ms: 1,
             backoff_cap_ms: 10,
             fallback_adapter_factory: None,
+            alpha_delegate_only: false,
             on_progress: &mut on_prog,
         };
         let req = AdapterRequest {
@@ -5304,6 +6004,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             backoff_base_ms: 1,
             backoff_cap_ms: 10,
             fallback_adapter_factory: Some(&factory),
+            alpha_delegate_only: false,
             on_progress: &mut on_prog_fb,
         };
         let delta_req = AdapterRequest {
@@ -5664,21 +6365,59 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         assert!(!should_auto_compact(total, limit, pct));
 
         assert_eq!(used, 170_000, "must ignore reviewer usage and billing sum");
-        assert_eq!(window, 1_000_000, "gemini-2.5-pro has 1M context window");
+        assert!(
+            window >= 1_000_000,
+            "gemini-2.5-pro has >=1M context window, got {window}"
+        );
         assert_eq!(threshold, 95, "threshold must be clamped to <= 95");
         assert!(
             !should_auto_compact(used, window, threshold),
-            "170k / 1M must not auto-compact"
+            "170k / >=1M must not auto-compact"
         );
 
-        // Same 170k tokens on claude-sonnet-5-5 (200k window) DOES trigger auto-compact at 80%.
+        // OpenCode DeepSeek v4 Pro (1M window) at 170k tokens must not auto-compact.
+        let deepseek_events = vec![
+            StoredEvent {
+                seq: 0,
+                role: "worker".to_owned(),
+                event: AgentEvent::Started {
+                    cli: CliKind::OpenCode,
+                    model: Some("opencode-go/deepseek-v4-pro".to_owned()),
+                    session_id: Some("sess-ds".to_owned()),
+                },
+                created_at_ms: now,
+            },
+            StoredEvent {
+                seq: 1,
+                role: "worker".to_owned(),
+                event: AgentEvent::Usage {
+                    input_tokens: 170_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                created_at_ms: now,
+            },
+        ];
+        let mut opencode_run = run.clone();
+        opencode_run.worker = CliKind::OpenCode;
+        let (used_ds, window_ds, threshold_ds) =
+            resolve_auto_compact_params(&deepseek_events, &opencode_run, &cfg, 200_000, 80);
+        assert_eq!(used_ds, 170_000);
+        assert!(
+            window_ds >= 1_000_000,
+            "opencode-go/deepseek-v4-pro has >=1M context window, got {window_ds}"
+        );
+        assert!(!should_auto_compact(used_ds, window_ds, threshold_ds));
+
+        // Same 170k tokens on a 200k-window Claude model DOES trigger auto-compact at 80%.
         let claude_events = vec![
             StoredEvent {
                 seq: 0,
                 role: "worker".to_owned(),
                 event: AgentEvent::Started {
                     cli: CliKind::Claude,
-                    model: Some("claude-sonnet-5-5".to_owned()),
+                    model: Some("claude-opus-4-5-20251101".to_owned()),
                     session_id: Some("sess-2".to_owned()),
                 },
                 created_at_ms: now,

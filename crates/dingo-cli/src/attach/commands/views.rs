@@ -10,8 +10,8 @@ use dingo_core::store::{RunRecord, TodoItem, TodoStatus, UsageRow, UsageScope};
 use std::os::unix::net::UnixStream;
 
 use dingo_core::config::{
-    clamp_auto_compact_threshold_pct, context_window_for_model, load_role_instructions,
-    ProjectConfig,
+    clamp_auto_compact_threshold_pct, load_role_instructions, resolve_context_window_for_model,
+    resolve_provider_default_model, ProjectConfig,
 };
 use dingo_core::mcp::{discover_mcp_servers, format_mcp_catalog};
 use dingo_core::server::ClientRequest;
@@ -207,6 +207,15 @@ pub(crate) fn show_context(state: &mut AttachState) {
         state.banner = Some("Select a session to view /context".to_owned());
         return;
     };
+    let inputs = context_inputs(state, &run);
+    state.banner = Some("Context estimate printed to chat".to_owned());
+    push_info_lines(state, format_context_lines(&inputs));
+}
+
+/// Gathers every input to the context estimate for `run`.
+///
+/// Shared by `/context` and the header `ctx%` so the two numbers can never disagree.
+pub(crate) fn context_inputs(state: &AttachState, run: &RunRecord) -> ContextInputs {
     let (message_chars, tool_chars) = state
         .buffers
         .get(&run.id)
@@ -214,9 +223,11 @@ pub(crate) fn show_context(state: &mut AttachState) {
     let model = state
         .role_models
         .get(&run.role_name)
-        .and_then(|(_, model)| model.clone());
+        .and_then(|(_, model)| model.clone())
+        .or_else(|| run.routing.as_ref().and_then(|r| r.model.clone()))
+        .or_else(|| resolve_provider_default_model(run.worker));
     let window_tokens = match model.as_deref() {
-        Some(m) => context_window_for_model(m, state.context_window_tokens),
+        Some(m) => resolve_context_window_for_model(m, state.context_window_tokens),
         None => state.context_window_tokens,
     };
     let threshold_pct = clamp_auto_compact_threshold_pct(
@@ -235,7 +246,7 @@ pub(crate) fn show_context(state: &mut AttachState) {
     let mcp_chars = format_mcp_catalog(&discover_mcp_servers(&state.project_root))
         .chars()
         .count();
-    let inputs = ContextInputs {
+    ContextInputs {
         model,
         window_tokens,
         threshold_pct,
@@ -248,9 +259,44 @@ pub(crate) fn show_context(state: &mut AttachState) {
             .compacted_context
             .as_deref()
             .map_or(0, |t| t.chars().count()),
-    };
-    state.banner = Some("Context estimate printed to chat".to_owned());
-    push_info_lines(state, format_context_lines(&inputs));
+    }
+}
+
+/// `(used_tokens, window_tokens)` for `run`; the single source for `/context` and `ctx%`.
+pub(crate) fn context_usage(state: &AttachState, run: &RunRecord) -> (u64, u64) {
+    let inputs = context_inputs(state, run);
+    (inputs.total_tokens(), inputs.window_tokens.max(1))
+}
+
+/// `ctx%` label; same integer percentage as the `/context` total line.
+pub(crate) fn context_pct(used_tokens: u64, window_tokens: u64) -> String {
+    let window = window_tokens.max(1);
+    if used_tokens == 0 {
+        "-".to_owned()
+    } else {
+        format!("{}%", used_tokens.saturating_mul(100) / window)
+    }
+}
+
+/// Header `ctx%`, recomputed only when the run, its role model or the transcript changed.
+pub(crate) fn context_pct_label(state: &mut AttachState, run: &RunRecord) -> String {
+    let version = state.transcript_version;
+    let fresh =
+        state
+            .context_usage_cache
+            .as_ref()
+            .is_some_and(|(run_id, role, cached_version, _, _)| {
+                run_id == &run.id && role == &run.role_name && *cached_version == version
+            });
+    if !fresh {
+        let (used, window) = context_usage(state, run);
+        state.context_usage_cache =
+            Some((run.id.clone(), run.role_name.clone(), version, used, window));
+    }
+    match state.context_usage_cache.as_ref() {
+        Some((_, _, _, used, window)) => context_pct(*used, *window),
+        None => "-".to_owned(),
+    }
 }
 
 /// Rough `char/4` token estimate (rounded up).
@@ -286,17 +332,29 @@ pub(crate) struct ContextInputs {
     pub(crate) compacted_chars: usize,
 }
 
+impl ContextInputs {
+    /// `(label, estimated tokens)` parts shown by `/context`.
+    pub(crate) fn parts(&self) -> [(&'static str, u64); 5] {
+        [
+            ("System prompt", estimate_tokens(self.system_chars)),
+            ("Compacted summary", estimate_tokens(self.compacted_chars)),
+            ("User/agent messages", estimate_tokens(self.message_chars)),
+            ("Tool outputs", estimate_tokens(self.tool_chars)),
+            ("Skills/MCP", estimate_tokens(self.skills_mcp_chars)),
+        ]
+    }
+
+    /// Sum of every part; this is the number the header `ctx%` reports.
+    pub(crate) fn total_tokens(&self) -> u64 {
+        self.parts().iter().map(|(_, tokens)| *tokens).sum()
+    }
+}
+
 /// `/context` breakdown with percentages of the window and a simple fill bar.
 pub(crate) fn format_context_lines(input: &ContextInputs) -> Vec<String> {
     let window = input.window_tokens.max(1);
-    let parts = [
-        ("System prompt", estimate_tokens(input.system_chars)),
-        ("Compacted summary", estimate_tokens(input.compacted_chars)),
-        ("User/agent messages", estimate_tokens(input.message_chars)),
-        ("Tool outputs", estimate_tokens(input.tool_chars)),
-        ("Skills/MCP", estimate_tokens(input.skills_mcp_chars)),
-    ];
-    let total: u64 = parts.iter().map(|(_, t)| *t).sum();
+    let parts = input.parts();
+    let total = input.total_tokens();
     let pct_of = |t: u64| t.saturating_mul(100) / window;
     let total_pct = pct_of(total);
     let threshold_tokens = window.saturating_mul(u64::from(input.threshold_pct)) / 100;

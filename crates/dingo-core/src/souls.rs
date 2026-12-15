@@ -6,19 +6,51 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{user_home_dir, validate_role_name};
+use crate::config::{user_home_dir, validate_role_name, ConfigError};
 
 /// Risk profile of a persona; even `Bold` stays inside Dingo's sandbox and verify gates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SoulRisk {
     Conservative,
+    #[default]
     Balanced,
     Bold,
+}
+
+impl SoulRisk {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conservative => "conservative",
+            Self::Balanced => "balanced",
+            Self::Bold => "bold",
+        }
+    }
+}
+
+impl std::fmt::Display for SoulRisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SoulRisk {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "conservative" | "safe" => Ok(Self::Conservative),
+            "balanced" | "medium" | "default" => Ok(Self::Balanced),
+            "bold" | "high" => Ok(Self::Bold),
+            other => Err(format!(
+                "invalid soul risk '{other}'; expected one of: conservative, balanced, bold"
+            )),
+        }
+    }
 }
 
 /// Complete persona specification loaded from built-ins or `.dingo/souls/<name>.md`.
@@ -255,6 +287,204 @@ pub fn parse_soul_markdown(name: &str, raw: &str, source: &str) -> Option<SoulSp
     })
 }
 
+/// Editable soul specification used by `dingo souls create`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoulDraft {
+    pub name: String,
+    pub label: Option<String>,
+    pub tagline: String,
+    pub triggers: Vec<String>,
+    pub effort: Option<String>,
+    pub risk: SoulRisk,
+    pub instructions: String,
+}
+
+/// Renders a canonical soul markdown document from a [`SoulDraft`].
+pub fn render_soul_markdown(draft: &SoulDraft) -> String {
+    let name = draft.name.trim().to_ascii_lowercase();
+    let label = draft
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| title_case(&name));
+    let tagline = draft.tagline.trim().replace('\n', " ");
+    let triggers: Vec<String> = draft
+        .triggers
+        .iter()
+        .map(|t| t.trim().replace('"', "'"))
+        .filter(|t| !t.is_empty())
+        .fold(Vec::new(), |mut acc, trigger| {
+            if !acc.iter().any(|existing| existing == &trigger) {
+                acc.push(trigger);
+            }
+            acc
+        })
+        .into_iter()
+        .map(|t| format!("\"{t}\""))
+        .collect();
+    let instructions = draft.instructions.trim();
+    let instructions = if instructions.is_empty() {
+        format!("Act in the {label} soul style.")
+    } else {
+        instructions.to_owned()
+    };
+    let tagline = if tagline.is_empty() {
+        instructions
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    } else {
+        tagline
+    };
+
+    let mut doc = String::from("---\n");
+    doc.push_str(&format!("label: {label}\n"));
+    doc.push_str(&format!("tagline: {tagline}\n"));
+    doc.push_str(&format!("triggers: [{}]\n", triggers.join(", ")));
+    if let Some(effort) = draft
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc.push_str(&format!("effort: {}\n", effort.to_ascii_lowercase()));
+    }
+    doc.push_str(&format!("risk: {}\n", draft.risk.as_str()));
+    doc.push_str("---\n\n");
+    doc.push_str(&instructions);
+    doc.push('\n');
+    doc
+}
+
+/// Creates or overwrites a soul markdown definition in `<project_dir>/.dingo/souls/<name>.md`
+/// or `$HOME/.dingo/souls/<name>.md` when `global == true`.
+pub fn create_soul(
+    project_dir: &Path,
+    global: bool,
+    draft: &SoulDraft,
+) -> Result<PathBuf, ConfigError> {
+    let home = user_home_dir();
+    create_soul_with(project_dir, home.as_deref(), global, draft)
+}
+
+/// Same as [`create_soul`] with an explicit home directory for deterministic testing.
+pub fn create_soul_with(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    global: bool,
+    draft: &SoulDraft,
+) -> Result<PathBuf, ConfigError> {
+    let normalized = draft.name.trim().to_ascii_lowercase();
+    if validate_role_name(&normalized).is_err() {
+        return Err(ConfigError::InvalidSoulName(draft.name.clone()));
+    }
+    let souls_dir = if global {
+        user_home
+            .ok_or(ConfigError::MissingHomeDir)?
+            .join(".dingo")
+            .join("souls")
+    } else {
+        project_dir.join(".dingo").join("souls")
+    };
+    fs::create_dir_all(&souls_dir)?;
+    let mut normalized_draft = draft.clone();
+    normalized_draft.name = normalized.clone();
+    let path = souls_dir.join(format!("{normalized}.md"));
+    fs::write(&path, render_soul_markdown(&normalized_draft))?;
+    Ok(path)
+}
+
+/// Resolves a soul by name (built-in or project/global markdown), returning a clear error
+/// listing available souls when missing.
+pub fn resolve_soul(project_root: &Path, name: &str) -> Result<SoulSpec, String> {
+    resolve_soul_with(project_root, user_home_dir().as_deref(), name)
+}
+
+/// Same as [`resolve_soul`] with an explicit home directory for deterministic testing.
+pub fn resolve_soul_with(
+    project_root: &Path,
+    user_home: Option<&Path>,
+    name: &str,
+) -> Result<SoulSpec, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("soul name must not be empty".to_owned());
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if validate_role_name(&normalized).is_err() {
+        return Err(format!(
+            "invalid soul name '{trimmed}': use ASCII letters, digits, '-' or '_'"
+        ));
+    }
+    let souls = discover_souls_with(project_root, user_home);
+    if let Some(soul) = souls.iter().find(|soul| soul.name == normalized) {
+        return Ok(soul.clone());
+    }
+    let available: Vec<&str> = souls.iter().map(|soul| soul.name.as_str()).collect();
+    Err(format!(
+        "soul '{trimmed}' not found; available souls: {}",
+        if available.is_empty() {
+            "(none)".to_owned()
+        } else {
+            available.join(", ")
+        }
+    ))
+}
+
+/// Picks an explicit soul over a role's default soul and resolves it.
+pub fn resolve_soul_selection_with(
+    project_root: &Path,
+    user_home: Option<&Path>,
+    explicit: Option<&str>,
+    default_soul: Option<&str>,
+) -> Result<Option<SoulSpec>, String> {
+    let selected = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_soul.map(str::trim).filter(|s| !s.is_empty()));
+    match selected {
+        Some(name) => resolve_soul_with(project_root, user_home, name).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Picks an explicit soul over a role's default soul and resolves it.
+pub fn resolve_soul_selection(
+    project_root: &Path,
+    explicit: Option<&str>,
+    default_soul: Option<&str>,
+) -> Result<Option<SoulSpec>, String> {
+    resolve_soul_selection_with(
+        project_root,
+        user_home_dir().as_deref(),
+        explicit,
+        default_soul,
+    )
+}
+
+/// Prepends the rendered soul block ahead of the role/run instructions so soul content
+/// reaches the child run's system prompt.
+pub fn apply_soul_to_instructions(base: Option<String>, soul: Option<&SoulSpec>) -> Option<String> {
+    match soul {
+        None => base,
+        Some(soul) => {
+            let block = render_soul_block(soul);
+            match base
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                Some(base) => Some(format!("{block}\n\n{base}")),
+                None => Some(block),
+            }
+        }
+    }
+}
+
 fn title_case(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
@@ -301,6 +531,73 @@ mod tests {
     use super::*;
     use std::env;
     use uuid::Uuid;
+
+    #[test]
+    fn create_soul_writes_project_markdown_and_round_trips() {
+        let dir = env::temp_dir().join(format!("dingo-soul-create-{}", Uuid::new_v4()));
+        let home = env::temp_dir().join(format!("dingo-soul-home-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let draft = SoulDraft {
+            name: "Visual-Designer".into(),
+            label: Some("Visual Designer".into()),
+            tagline: "Pixel-tight UI with disciplined spacing".into(),
+            triggers: vec!["ui polish".into(), "tasarım cila".into()],
+            effort: Some("medium".into()),
+            risk: SoulRisk::Bold,
+            instructions: "Inspect the real UI and polish layout, typography, and contrast.".into(),
+        };
+        let path = create_soul_with(&dir, Some(&home), false, &draft).expect("create soul");
+        assert_eq!(path, dir.join(".dingo/souls/visual-designer.md"));
+        let raw = fs::read_to_string(&path).expect("read soul markdown");
+        assert!(raw.contains("label: Visual Designer"));
+        assert!(raw.contains("triggers: [\"ui polish\", \"tasarım cila\"]"));
+        assert!(raw.contains("risk: bold"));
+
+        let souls = discover_souls_with(&dir, Some(&home));
+        let soul = souls
+            .iter()
+            .find(|soul| soul.name == "visual-designer")
+            .expect("created soul discovered");
+        assert_eq!(soul.source, "project");
+        assert_eq!(soul.label, "Visual Designer");
+        assert_eq!(soul.effort.as_deref(), Some("medium"));
+        assert_eq!(soul.risk, SoulRisk::Bold);
+        assert_eq!(
+            soul.triggers,
+            vec!["ui polish".to_owned(), "tasarım cila".to_owned()]
+        );
+        assert!(soul.instructions.contains("polish layout"));
+
+        let resolved =
+            resolve_soul_selection_with(&dir, Some(&home), Some("visual-designer"), None)
+                .expect("resolve explicit soul")
+                .expect("soul present");
+        assert_eq!(resolved.name, "visual-designer");
+
+        let defaulted =
+            resolve_soul_selection_with(&dir, Some(&home), None, Some("visual-designer"))
+                .expect("resolve default soul")
+                .expect("soul present");
+        assert_eq!(defaulted.name, "visual-designer");
+
+        let err = resolve_soul_with(&dir, Some(&home), "missing-soul")
+            .expect_err("missing soul must fail");
+        assert!(err.contains("soul 'missing-soul' not found"));
+        assert!(err.contains("available souls"));
+
+        let combined =
+            apply_soul_to_instructions(Some("Role instructions.".to_owned()), Some(&resolved))
+                .expect("combined instructions");
+        let soul_pos = combined.find("[SOUL: Visual Designer (visual-designer)]");
+        let role_pos = combined.find("Role instructions.");
+        assert!(soul_pos.is_some());
+        assert!(role_pos.is_some());
+        assert!(soul_pos < role_pos);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn builtin_souls_cover_five_distinct_personas() {

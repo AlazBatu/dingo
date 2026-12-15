@@ -3,9 +3,10 @@
 *.swp
 .env
 
-# Local notes and workspace state
-.dingo/
-.remember/
-docs/backlog.md
-docs/research/
-reviews/
+__pycache__/
+*.pyc
+/desktop/target
+/desktop/gen
+
+# Local docs (not published)
+/docs/

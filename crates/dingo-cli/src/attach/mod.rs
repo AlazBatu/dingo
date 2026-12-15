@@ -36,6 +36,7 @@ mod commands;
 mod filerefs;
 mod input;
 mod keys;
+mod login;
 mod mouse;
 mod paste_image;
 mod protocol;
@@ -52,6 +53,7 @@ pub(crate) use self::commands::*;
 pub(crate) use self::filerefs::*;
 pub(crate) use self::input::*;
 pub(crate) use self::keys::*;
+pub(crate) use self::login::*;
 pub(crate) use self::mouse::*;
 pub(crate) use self::paste_image::*;
 pub(crate) use self::protocol::*;
@@ -233,6 +235,9 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
             }
         }
 
+        // Banners are transient: drop one that has been visible for 8 seconds.
+        state.expire_banner_if_stale(Instant::now());
+
         if state.dirty {
             guard
                 .terminal
@@ -256,12 +261,14 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                 }
                 Event::Paste(text) => {
                     state.dirty = true;
-                    if state.pending_approvals.is_empty()
+                    let cleaned = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                    if state.login.is_some() {
+                        login_paste(&mut state, &cleaned);
+                    } else if state.pending_approvals.is_empty()
                         && state.confirm_merge.is_none()
                         && state.confirm_delete.is_none()
                         && state.confirm_rewind.is_none()
                     {
-                        let cleaned = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
                         match state.focus {
                             FocusPane::Sessions if state.session_search_editing => {
                                 state.session_query.insert_str(&cleaned);

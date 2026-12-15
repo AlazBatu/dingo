@@ -179,6 +179,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: Default::default(),
             approval_handler: Some(Arc::new(|_| false)),
+            delegate_only: false,
         }
     }
 

@@ -23,3 +23,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
+
+  desktop:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Check desktop shell
+        run: cargo check --manifest-path desktop/Cargo.toml
+      - name: Test desktop helpers
+        run: cargo test --manifest-path desktop/Cargo.toml

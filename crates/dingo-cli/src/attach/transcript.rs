@@ -96,9 +96,10 @@ pub(crate) fn apply_progress_to_entries(entries: &mut Vec<ChatEntry>, progress: 
 pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: &AgentEvent) {
     match event {
         AgentEvent::Started { cli, model, .. } => {
+            let label = dingo_core::role_display_name(role);
             let text = match model {
-                Some(m) => format!("{role} started ({cli} / {m})"),
-                None => format!("{role} started ({cli})"),
+                Some(m) => format!("{label} started ({cli} / {m})"),
+                None => format!("{label} started ({cli})"),
             };
             entries.push(ChatEntry::Status {
                 tag: StatusTag::Info,
@@ -162,9 +163,10 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             }
         }
         AgentEvent::Failed { message } => {
+            let label = dingo_core::role_display_name(role);
             entries.push(ChatEntry::Status {
                 tag: StatusTag::Error,
-                text: format!("{role} failed: {message}"),
+                text: format!("{label} failed: {message}"),
             });
         }
         AgentEvent::Unknown => {}
@@ -179,16 +181,23 @@ pub(crate) fn push_verification(entries: &mut Vec<ChatEntry>, res: &Verification
     });
 }
 
-fn role_label_and_color(role: &str) -> (&'static str, Color) {
-    match role {
-        "orchestrator" => ("Orchestrator", Color::Cyan),
-        "planner" => ("Planner", Color::Blue),
-        "reviewer" => ("Reviewer", Color::Magenta),
-        "worker" => ("Worker", Color::Green),
-        "goal" => ("Goal", Color::Yellow),
-        "adviser" => ("Adviser", Color::Cyan),
-        _ => ("Agent", Color::Cyan),
-    }
+fn role_label_and_color(role: &str) -> (String, Color) {
+    let color = match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => Color::Cyan,
+        "planner" => Color::Blue,
+        "reviewer" => Color::Magenta,
+        "worker" => Color::Green,
+        "goal" => Color::Yellow,
+        "adviser" | "advisor" => Color::Cyan,
+        _ => Color::Cyan,
+    };
+    let label = match role.trim().to_ascii_lowercase().as_str() {
+        "goal" => "Goal".to_owned(),
+        "adviser" | "advisor" => "Adviser".to_owned(),
+        "" => "Agent".to_owned(),
+        _ => dingo_core::role_display_name(role),
+    };
+    (label, color)
 }
 
 fn push_plain(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {

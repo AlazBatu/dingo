@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Dingo — Local orchestration for coding CLIs</title>
+  <meta name="description" content="Dingo orchestrates Claude Code, OpenCode, Codex, Antigravity/agy, and API providers from one local daemon with a native TUI and an embedded Web UI.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#14161c">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23FFD21E'/%3E%3Cg transform='translate(4 4)'%3E%3Cpath fill='%231C1914' fill-rule='evenodd' d='M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z'/%3E%3C/g%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('dingo-site-theme');
+        var light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        var theme = saved === 'light' || saved === 'dark' ? saved : (light ? 'light' : 'dark');
+        document.documentElement.dataset.theme = theme;
+      } catch (e) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Dingo home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" focusable="false">
+            <path fill="currentColor" fill-rule="evenodd" d="M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z"/>
+          </svg>
+        </span>
+        <span class="brand-name">Dingo</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#quickstart">Quick start</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to light theme">
+        <svg class="icon icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        <svg class="icon icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+          <path d="M20 14.2A8.2 8.2 0 0 1 9.8 4a8.4 8.4 0 1 0 10.2 10.2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+        </svg>
+        <span class="theme-toggle-label" id="theme-toggle-label">Light</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">Local orchestration for coding CLIs</p>
+          <h1 id="hero-title">Every coding CLI, one local workspace.</h1>
+          <p class="lead">
+            Dingo orchestrates Claude Code, OpenCode, Codex, Antigravity/<code>agy</code>, and API
+            providers from a single local daemon, with a native TUI and an embedded Web UI.
+          </p>
+
+          <div class="hero-actions">
+            <a class="button button-primary" href="#install">Install Dingo</a>
+            <a class="button button-secondary" href="#quickstart">Quick start</a>
+          </div>
+
+          <ul class="hero-meta" aria-label="Platform and license">
+            <li>macOS &amp; Linux</li>
+            <li>arm64 &amp; x86_64</li>
+            <li>MIT / Apache-2.0</li>
+          </ul>
+        </div>
+
+        <figure class="workspace-demo" aria-label="Illustration of the Dingo workspace showing sessions, a conversation, and verification checks.">
+          <div class="demo-bar" aria-hidden="true">
+            <span class="demo-dots"><span></span><span></span><span></span></span>
+            <span class="demo-title">dingo — ~/work/project</span>
+          </div>
+          <div class="demo-body" aria-hidden="true">
+            <div class="demo-sessions">
+              <p class="demo-heading">Sessions</p>
+              <div class="demo-session demo-session-active">
+                <span class="demo-dot demo-dot-yellow"></span>
+                <span class="demo-session-name">Atlas</span>
+                <span class="demo-session-state">running</span>
+              </div>
+              <div class="demo-session">
+                <span class="demo-dot demo-dot-amber"></span>
+                <span class="demo-session-name">Valkyrie</span>
+                <span class="demo-session-state">approval</span>
+              </div>
+              <div class="demo-session">
+                <span class="demo-dot demo-dot-muted"></span>
+                <span class="demo-session-name">Zephyr</span>
+                <span class="demo-session-state">ready</span>
+              </div>
+              <p class="demo-heading demo-heading-spaced">Worktree</p>
+              <p class="demo-path">dingo/atlas–a1c4</p>
+              <p class="demo-path">base: main</p>
+            </div>
+
+            <div class="demo-chat">
+              <div class="demo-recipient">
+                <span>Atlas</span>
+                <span class="demo-recipient-model">claude</span>
+              </div>
+              <div class="demo-message demo-message-user">
+                <p>Add crash recovery for stale runs and cover it with a test.</p>
+              </div>
+              <div class="demo-message demo-message-agent">
+                <p>Updated <code>recover_stale_runs</code> in the daemon startup path. Running checks in the isolated worktree.</p>
+              </div>
+              <div class="demo-checks">
+                <div class="demo-check">
+                  <span class="demo-check-mark">✓</span>
+                  <code>cargo test --workspace</code>
+                  <span class="demo-check-result">exit 0</span>
+                </div>
+                <div class="demo-check">
+                  <span class="demo-check-mark">✓</span>
+                  <code>cargo clippy --all-targets</code>
+                  <span class="demo-check-result">exit 0</span>
+                </div>
+              </div>
+              <div class="demo-composer">
+                <span>Message Atlas…</span>
+                <span class="demo-composer-key">⌘K</span>
+              </div>
+            </div>
+
+            <div class="demo-agents">
+              <p class="demo-heading">Agents</p>
+              <div class="demo-agent-row">
+                <span>Atlas</span>
+                <span class="demo-agent-badge">worker</span>
+              </div>
+              <div class="demo-agent-child">
+                <span class="demo-tree">└─</span>
+                <span>Scout</span>
+                <span class="demo-agent-state">plan</span>
+              </div>
+              <div class="demo-agent-child">
+                <span class="demo-tree">└─</span>
+                <span>Watchdog</span>
+                <span class="demo-agent-state">review</span>
+              </div>
+              <p class="demo-heading demo-heading-spaced">Checks</p>
+              <p class="demo-note">Verification is required before a branch enters the merge queue.</p>
+            </div>
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="features" aria-labelledby="features-title">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">What Dingo does</p>
+          <h2 id="features-title">Built for hours of real work in one repository.</h2>
+          <p class="section-lead">
+            Keep the selected session, its recipient, and its work visible together. Direct several
+            agents without losing a draft or the place you were reading.
+          </p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">01</p>
+            <h3>Isolated git worktrees and verification</h3>
+            <p>
+              Dingo runs tasks in separate git worktrees, checkpoints each turn, and requires explicit
+              test and lint commands to exit <code>0</code> before review or merge.
+            </p>
+          </article>
+
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">02</p>
+            <h3>Crash-safe local SQLite state</h3>
+            <p>
+              Shared project settings live in <code>.dingo/config.toml</code>. Runtime state — schema v5
+              with FTS5 search, session routing, and delivery receipts — and worktrees live under
+              <code>~/.local/share/dingo/</code> (<code>DINGO_HOME</code>).
+            </p>
+          </article>
+
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">03</p>
+            <h3>Native TUI and embedded Web UI</h3>
+            <p>
+              Attach with <code>dingo</code>, a <code>ratatui</code> TUI with mouse support, an approval
+              queue, a subagent graph, and diff and commit panes. Or open the loopback Web UI with
+              <code>dingo web</code> on <code>127.0.0.1:7878</code>.
+            </p>
+          </article>
+
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">04</p>
+            <h3>OS sandbox and scoped permissions</h3>
+            <p>
+              Optional macOS Seatbelt and Linux Landlock sandboxing wraps shells and external CLIs.
+              PATH shims and exec-deny rules prevent untracked CLI spawns. Use Auto, Ask, or Read-only
+              modes, plus turn-scoped MCP tools for Codex.
+            </p>
+          </article>
+
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">05</p>
+            <h3>DAG workflows and verification-gated goals</h3>
+            <p>
+              Run multi-step parallel workflows from declarative TOML templates, including built-in
+              <code>egm</code> and <code>plan-build</code> presets. Autonomous goal loops keep iterating
+              only while verification commands pass and iteration budgets hold.
+            </p>
+          </article>
+
+          <article class="feature">
+            <p class="feature-index" aria-hidden="true">06</p>
+            <h3>Memory, skills, schedules, eval, and PRs</h3>
+            <p>
+              Search persistent project memory with FTS5, load project skills from <code>SKILL.md</code>,
+              schedule recurring prompts with cron-compatible jobs, grade runs with the eval and replay
+              suite, and open pull requests with <code>dingo pr create</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-install" id="install" aria-labelledby="install-title">
+      <div class="container">
+        <div class="install-panel">
+          <div class="section-head section-head-compact">
+            <p class="eyebrow">Install</p>
+            <h2 id="install-title">One line, then you are local.</h2>
+            <p class="section-lead">
+              The install script detects macOS or Linux on arm64 or x86_64, downloads the matching
+              release tarball, and writes the binary atomically to <code>~/.cargo/bin</code> or
+              <code>/usr/local/bin</code>.
+            </p>
+          </div>
+
+          <div class="command-block">
+            <pre><code id="install-command">curl -fsSL https://dingo.baturella.com/install.sh | sh</code></pre>
+            <button class="copy-button" type="button" data-copy-target="install-command" aria-label="Copy install command">
+              Copy
+            </button>
+          </div>
+          <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
+
+          <p class="install-note">
+            Release tarballs are not published yet. Until they are, build from a checkout with
+            <code>./scripts/install-local.sh</code>. The script also accepts <code>DINGO_VERSION</code>,
+            <code>DINGO_TARBALL_URL</code>, and <code>DINGO_INSTALL_DIR</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="container split-grid">
+        <div class="section-head">
+          <p class="eyebrow">Quick start</p>
+          <h2 id="quickstart-title">Four commands from a fresh repository.</h2>
+          <p class="section-lead">
+            Initialize project configuration, start the workspace, open the Web UI, or check your
+            environment. The Web UI binds to loopback only and never listens on a non-loopback
+            interface.
+          </p>
+        </div>
+
+        <ol class="steps">
+          <li class="step">
+            <code class="step-command">dingo init</code>
+            <p>Create <code>.dingo/config.toml</code> in the current repository.</p>
+          </li>
+          <li class="step">
+            <code class="step-command">dingo</code>
+            <p>Start a local daemon or attach to the interactive TUI.</p>
+          </li>
+          <li class="step">
+            <code class="step-command">dingo web</code>
+            <p>Start the local Web UI on <code>http://127.0.0.1:7878/</code>.</p>
+          </li>
+          <li class="step">
+            <code class="step-command">dingo doctor</code>
+            <p>Verify CLIs, OAuth tokens, the daemon, SQLite, and git status.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section" id="faq" aria-labelledby="faq-title">
+      <div class="container faq-layout">
+        <div class="section-head">
+          <p class="eyebrow">FAQ</p>
+          <h2 id="faq-title">Questions before you hand over a task.</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Which coding CLIs and providers can Dingo run?</summary>
+            <p>
+              Dingo normalizes structured JSON streams from <code>claude</code>, <code>opencode</code>,
+              <code>codex</code>, <code>agy</code>, and OAuth and API providers behind one adapter
+              contract. Each session can choose its own provider, model, and reasoning effort.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Does Dingo send my repository anywhere?</summary>
+            <p>
+              Dingo itself runs locally: the daemon, SQLite state, and worktrees stay on your machine
+              under <code>DINGO_HOME</code>. Prompts still reach whichever model provider you configure
+              for a session, under that provider's terms. The Web UI accepts connections on
+              <code>127.0.0.1</code> only.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>What happens if the daemon crashes mid-run?</summary>
+            <p>
+              Runtime state is stored in SQLite with delivery receipts. On startup Dingo recovers stale
+              runs, and queued follow-ups keep their message ID until a receipt confirms delivery. If a
+              delivery remains unverified, inspect the transcript before sending a replacement.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>How are changes checked before they merge?</summary>
+            <p>
+              Tasks run in isolated git worktrees with per-turn checkpoints. Project test and lint
+              commands must exit <code>0</code> before a run becomes ready for review. You can inspect
+              the branch diff, rewind to a checkpoint, compare candidates, or merge through the queue.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Can I restrict what an agent is allowed to touch?</summary>
+            <p>
+              Yes. Choose Auto, Ask, or Read-only permission modes per session. Project rules define
+              tool policies, and optional OS sandboxing limits writes on macOS and Linux. For writable
+              Codex turns, Dingo checks exception requests against project shell rules and asks for
+              approval in the TUI or Web UI.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary>What does Dingo need installed?</summary>
+            <p>
+              Dingo runs on macOS and Linux for arm64 and x86_64. You need at least one supported
+              coding CLI or provider configured. Creating pull requests with <code>dingo pr create</code>
+              requires an installed and authenticated GitHub CLI (<code>gh</code>).
+            </p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" focusable="false">
+            <path fill="currentColor" fill-rule="evenodd" d="M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z"/>
+          </svg>
+        </span>
+        <div>
+          <p class="footer-name">Dingo</p>
+          <p class="footer-tagline">Local orchestration for coding CLIs.</p>
+        </div>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#quickstart">Quick start</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="footer-legal">
+        <p>Dual-licensed under MIT or Apache-2.0, at your option.</p>
+        <p>dingo.baturella.com</p>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

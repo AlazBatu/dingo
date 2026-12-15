@@ -356,6 +356,19 @@ pub fn run_hooks(
     payload_json: &str,
     cwd: &Path,
 ) -> HookDecision {
+    run_hooks_with_cargo_target_dir(config, event, tool_name, payload_json, cwd, None)
+}
+
+/// Like [`run_hooks`], but exports `CARGO_TARGET_DIR` to hook processes when set (e.g. a shared
+/// target directory for worktree runs).
+pub fn run_hooks_with_cargo_target_dir(
+    config: &HooksConfig,
+    event: HookEvent,
+    tool_name: Option<&str>,
+    payload_json: &str,
+    cwd: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> HookDecision {
     let tool_name = tool_name.map(str::trim).filter(|name| !name.is_empty());
     let payload = if payload_json.trim().is_empty() {
         "{}"
@@ -364,7 +377,7 @@ pub fn run_hooks(
     };
 
     for rule in config.matching(event, tool_name) {
-        let run = match execute_rule(rule, event, tool_name, payload, cwd) {
+        let run = match execute_rule(rule, event, tool_name, payload, cwd, cargo_target_dir) {
             Ok(run) => run,
             Err(err) => {
                 return HookDecision::Error(format!("failed to run hook `{}`: {err}", rule.command))
@@ -483,6 +496,7 @@ fn execute_rule(
     tool_name: Option<&str>,
     payload: &str,
     cwd: &Path,
+    cargo_target_dir: Option<&Path>,
 ) -> io::Result<HookRun> {
     let mut command = shell_command(&rule.command);
     command
@@ -492,6 +506,9 @@ fn execute_rule(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(target) = cargo_target_dir {
+        command.env("CARGO_TARGET_DIR", target);
+    }
     configure_process_group(&mut command);
 
     let mut child = command.spawn()?;

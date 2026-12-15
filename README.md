@@ -23,86 +23,113 @@
   <p><em>Local Web UI (<code>dingo web</code>) in light theme with the project backlog rail, session todos, and the multi-role agent graph.</em></p>
 </div>
 
-## Installation
+Dingo is a local orchestrator for coding CLIs. It runs Claude Code, OpenCode, Codex, Antigravity/`agy`, and direct provider backends behind one adapter contract, each task in its own git worktree with per-turn checkpoints. A project test and lint gate must exit `0` before a branch becomes eligible for review or merge. State lives in SQLite on your machine, and you drive the work from a native `ratatui` TUI or a loopback-only Web UI. The goal is simple: hand several agents real tasks in one repository, inspect the diff, and keep the changes that passed.
 
-Requires Rust (`cargo`) and `git` on macOS or Linux.
+## How it works
 
-```bash
-git clone https://github.com/AlazBatu/dingo.git
-cd dingo
-cargo install --path crates/dingo-cli
+```
+task (TUI, Web UI, CLI, schedule, or workflow)
+  │
+  ▼
+.dingo/config.toml ──► role routing: worker / planner / reviewer
+  │
+  ▼
+isolated git worktree branch          ~/.local/share/dingo/state.db
+  │  prompt-cached turns,              runs, events, FTS5 search,
+  │  checkpoints per turn              session routing, delivery receipts
+  ▼
+run test + lint commands ──► exit 0 gate ──► review ──► merge queue
+  │
+  ▼
+dingo merge <run-id> · dingo pr create <run-id> · --auto-merge (opt-in)
 ```
 
-Start in any git repository:
+Runtime data and worktrees go to `~/.local/share/dingo/` unless `DINGO_HOME` points elsewhere. The daemon listens on a Unix socket; `dingo web` binds only to `127.0.0.1`.
+
+## Quick start
+
+Requirements: Rust 1.80 or newer, Git, and at least one installed coding CLI or configured provider API key. Release tarballs are not published yet, so build from a checkout:
 
 ```bash
-dingo init       # create .dingo/config.toml
-dingo doctor     # check installed CLIs, adapters, daemon, SQLite, and git status
-dingo            # attach to the native TUI
-dingo web        # open the local Web UI on http://127.0.0.1:7878/
+./scripts/install-local.sh    # builds release binary into ~/.cargo/bin/dingo
+dingo init                    # create .dingo/config.toml
+dingo                         # start the daemon if needed, open the TUI
+dingo web                     # serve the Web UI on http://127.0.0.1:7878/
+dingo doctor                  # check CLIs, OAuth tokens, daemon, SQLite, config, Git
 ```
 
-## Pack and roles
+`dingo doctor` reports failures across adapter binaries, OAuth credentials, daemon state, the SQLite store, project config, and whether the main checkout has uncommitted paths.
 
-Dingo runs a local daemon (`dingo serve`) that keeps sessions, events, and git worktrees in SQLite. Instead of juggling separate terminal tabs, one orchestrator session (`Alpha`) delegates work to role-specific child agents:
+## Why Dingo
 
-- **Scout** (`planner`) reads the codebase and maps changes without editing files.
-- **Hunter** (`worker`) implements tasks inside its own git worktree branch.
-- **Watchdog** (`reviewer`) audits diffs and test output before anything merges back to `main`.
+- **One adapter contract for many backends.** Structured JSON streams from external CLIs and direct provider APIs normalize into the same run lifecycle and event stream. A session can switch provider, model, and reasoning effort without changing how work is tracked.
+- **Verification is a gate, not a suggestion.** Every task runs in a separate git worktree. Project test and lint commands must exit `0` before a run reaches review or merge, and merges default to manual approval (`dingo merge <run-id>`). `--auto-merge` is opt-in per run.
+- **State survives crashes and disconnects.** Runtime state sits in a local SQLite database (schema v5, FTS5 search, session routing, delivery receipts). Closing the TUI leaves daemon runs alive, reattaching restores history, and startup recovers stale runs. Follow-ups keep a message ID until a receipt confirms delivery.
+- **Permissions are explicit.** Choose Auto, Ask, or Read-only per session. The native tool harness honors `deny_bash`, `deny_paths`, and optional macOS Seatbelt or Linux Landlock sandboxing for shells and verification commands. External CLIs keep their own approval modes and are isolated by worktrees.
+- **Built for long sessions, not one-shot prompts.** Prompt-cache hit rates are persisted and shown, turns checkpoint for rewind, and sessions can fork, compact, and run multi-step workflows, goal loops, schedules, evals, and PR creation from the same local daemon.
 
-You can route each role to a different CLI or model in `.dingo/config.toml`. Every worker branch checkpoints each turn and runs your test and lint commands before entering the merge queue.
+## Backends
 
-## Adapters
+External CLI adapters (`claude`, `opencode`, `codex`, `agy`) run the vendor CLI's own agent loop with its approval mode. Direct providers reuse credentials or API keys and run Dingo's native tool harness, which enforces project deny rules and the OS sandbox.
 
-Dingo speaks to 12 backends behind one adapter trait. Run `dingo doctor` to inspect installed binaries and declared capabilities on your machine.
+| Kind | Source |
+| --- | --- |
+| `claude` | Claude Code CLI |
+| `opencode` | OpenCode CLI |
+| `codex` | Codex CLI (`codex exec --json`, or App Server for writable sessions) |
+| `agy` | Antigravity CLI (`agy -p --output-format stream-json`) |
+| `claude-oauth` | Anthropic Messages API via local Claude Code OAuth credentials (opt-in) |
+| `antigravity` | Google Cloud Code endpoint via local Antigravity OAuth token (opt-in) |
+| `anthropic` | Anthropic Messages API with `ANTHROPIC_API_KEY` |
+| `openai`, `openrouter`, `deepseek`, `refuseless` | OpenAI-compatible gateways via provider API keys |
+| `ollama` | Local Ollama endpoint on `http://127.0.0.1:11434/v1` |
 
-| Adapter | Resume | Streaming | Interactive approval | Usage tracking | Effort control | Native tool loop |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `claude` | yes | yes | yes | yes | yes | yes |
-| `codex` | yes | yes | yes | yes | yes | yes |
-| `opencode` | yes | yes | no | yes | yes | yes |
-| `agy` | yes | yes | no | yes | yes | yes |
-| `claude-oauth` | yes | no | no | yes | yes | yes |
-| `antigravity` | yes | no | no | yes | yes | yes |
-| `anthropic`, `openai`, `openrouter`, `deepseek`, `ollama`, `refuseless` | no | no | no | yes | yes | yes |
+Defaults favor the external CLIs: `worker = OpenCode`, `reviewer = Claude`. External CLI subprocesses do not inherit Dingo's `deny_bash` or `deny_paths` rules; containment there relies on the worktree, the vendor approval mode, and the sandbox when enabled.
 
-## Sandbox, trust, and permissions
+## CLI
 
-External CLIs and shell commands can run inside an OS sandbox (`sandbox-exec` on macOS, Landlock ABI v1 on Linux) with write access restricted to the active worktree and toolchain caches.
+`dingo --help` lists every command. The main surface:
 
-Project hooks, MCP definitions, and skills are hashed with SHA-256 before running (`dingo trust list`, `dingo trust approve`). A one-byte edit blocks execution until you re-approve it. Interactive tool approvals share one FIFO queue across the TUI and Web UI, and approved rules can be saved per project (`dingo perm list`).
+| Area | Commands |
+| --- | --- |
+| Setup and runtime | `init`, `serve`, `attach`, `status`, `doctor`, `update`, `version` |
+| Runs | `run`, `dispatch`, `logs`, `search`, `fork`, `compact`, `rewind`, `delete`, `steer`, `compare` |
+| Review and merge | `merge`, `merge-queue`, `pr create` (requires `gh`) |
+| Orchestration | `workflows`, `workflow`, `workflow-retry-step`, `goal`, `schedule list`, `schedule run-due` |
+| Context and policy | `memory`, `skills`, `skills cost`, `learn`, `souls`, `roles`, `mcp`, `trust`, `perm`, `quota`, `models` |
+| Evaluation and maintenance | `eval`, `replay`, `gc`, `maintenance`, `notify`, `docs`, `contribute` |
 
-## Everyday commands
+Built-in workflow templates include `egm`, `plan-build`, `council`, `best-of-n`, and `review-panel`. Override or add templates per project under `.dingo/workflows/`. Scheduled jobs are defined in `.dingo/schedules.toml` and dispatched by cron or launchd calling `dingo schedule run-due`.
 
-```bash
-dingo steer <run_id> "stop editing web.rs and fix the test first"
-dingo skills cost           # measure skill prompt budget and downgraded entries
-dingo quota                 # check 5h and 7d provider quotas and local token rollups
-dingo memory search "merge" # search FTS5 project memory across sessions
-dingo eval run suite.toml   # run offline deterministic evals
-dingo pr create <run_id>    # open a GitHub PR from a verified worktree branch
-```
+The Web UI (`dingo web`) serves an embedded three-column workspace with sessions, chat, agents, branch diff, checks, memory, merge queue, permission approvals, provider keys, and workflow template editing. It binds to `127.0.0.1`, validates `Host` and `Origin` headers, and renders dynamic text without `innerHTML`.
 
-Built-in DAG workflows (`plan-build`, `best-of-n`, `council`, `egm`, `review-panel`) run multi-stage pipelines across isolated worktrees and feed results into the same diff review and merge queue.
+## Verification
 
-## Development
-
-The test suite is offline and deterministic (963 tests across `dingo-core` and `dingo-cli`).
+Run before sending a change:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-python3 crates/dingo-cli/tests/workspace.py   # Playwright Web UI check
+python3 crates/dingo-cli/tests/workspace.py   # optional Playwright Web UI check
 ```
 
 ## Documentation
 
-- [DESIGN.md](DESIGN.md) and [PRODUCT.md](PRODUCT.md)
-- [Web UI](docs/web-ui.md), [Automation](docs/automation.md), [Remote bridge](docs/remote-bridge.md), [Testing](docs/testing.md), [Contributing](docs/contribute.md)
-- [CLI exit codes](docs/cli-exit-codes.md), [Event schema](docs/event-schema.md), [Roadmap](docs/roadmap.md)
-- Architecture decisions: [0001 Core](docs/decisions/0001-core-architecture.md), [0002 OAuth](docs/decisions/0002-subscription-oauth-providers.md), [0003 Daemon and TUI](docs/decisions/0003-daemon-and-subagent-tui.md), [0004 Permissions](docs/decisions/0004-external-cli-permissions-and-oauth-policy.md), [0005 OS sandbox](docs/decisions/0005-os-sandbox.md)
+- [Architecture: Core](docs/decisions/0001-core-architecture.md)
+- [Architecture: Subscription OAuth Providers](docs/decisions/0002-subscription-oauth-providers.md)
+- [Architecture: Daemon and Subagent TUI](docs/decisions/0003-daemon-and-subagent-tui.md)
+- [Architecture: External CLI Permissions and OAuth Policy](docs/decisions/0004-external-cli-permissions-and-oauth-policy.md)
+- [Architecture: OS Sandbox](docs/decisions/0005-os-sandbox.md)
+- [Web UI](docs/web-ui.md)
+- [Automation: schedules and pull requests](docs/automation.md)
+- [CLI exit codes and JSON contracts](docs/cli-exit-codes.md)
+- [Event schema](docs/event-schema.md)
+- [Remote bridge](docs/remote-bridge.md)
+- [Testing](docs/testing.md)
+- [Contributing](docs/contribute.md)
+- [Roadmap](docs/roadmap.md) · [Backlog](docs/backlog.md)
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

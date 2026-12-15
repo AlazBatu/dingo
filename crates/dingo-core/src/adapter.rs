@@ -281,6 +281,11 @@ pub trait CliAdapter {
         let _ = resume_session_id;
         self.run(request, on_event)
     }
+
+    /// Configuration notices to surface before a run starts (for example, an effort fallback).
+    fn preflight_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Value passed to `claude --effort` / `agy --effort` for a resolved effort.
@@ -291,7 +296,10 @@ pub(crate) fn effort_cli_arg(effort: Option<EffortLevel>) -> Option<&'static str
     effort.map(EffortLevel::as_str)
 }
 
-pub(crate) fn opencode_deny_subagent_config(existing: Option<&str>) -> String {
+/// Builds `OPENCODE_CONFIG_CONTENT` with Dingo's mandatory denies merged in.
+/// When `delegate_only` is true (Alpha orchestrator without Solo mode), file
+/// mutation tools `edit`/`write`/`patch` are denied while shell stays available.
+pub(crate) fn opencode_permission_config(existing: Option<&str>, delegate_only: bool) -> String {
     let mut root = existing
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| match v {
@@ -308,8 +316,20 @@ pub(crate) fn opencode_deny_subagent_config(existing: Option<&str>) -> String {
     if let Value::Object(perm_obj) = perm_val {
         perm_obj.insert("subagent".to_owned(), Value::String("deny".to_owned()));
         perm_obj.insert("task".to_owned(), Value::String("deny".to_owned()));
+        if delegate_only {
+            for tool in ["edit", "write", "patch"] {
+                perm_obj.insert(tool.to_owned(), Value::String("deny".to_owned()));
+            }
+        }
     }
     Value::Object(root).to_string()
+}
+
+/// Claude Code CLI flags that enforce the Alpha delegate-only lock.
+pub(crate) const CLAUDE_DELEGATE_DISALLOWED_TOOLS: &str = "Edit,Write,NotebookEdit";
+
+fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'static str)> {
+    delegate_only.then_some(("--disallowedTools", CLAUDE_DELEGATE_DISALLOWED_TOOLS))
 }
 
 /// Value passed to `opencode run --variant` for a resolved effort.
@@ -608,6 +628,9 @@ impl CliAdapter for ClaudeAdapter {
                 PermissionMode::ReadOnly => "plan",
                 PermissionMode::Auto | PermissionMode::Ask => "acceptEdits",
             });
+            if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.delegate_only) {
+                cmd.arg(flag).arg(tools);
+            }
         }
         if let Some(ref model) = self.model_override {
             cmd.arg("--model").arg(model);
@@ -664,6 +687,7 @@ pub struct OpenCodeAdapter {
     binary_override: Option<PathBuf>,
     model_override: Option<String>,
     effort: Option<EffortLevel>,
+    home_override: Option<PathBuf>,
     wall_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
 }
@@ -675,6 +699,7 @@ impl Default for OpenCodeAdapter {
             binary_override: None,
             model_override: None,
             effort: None,
+            home_override: None,
             wall_timeout: Some(Duration::from_secs(t.agent_wall_secs)),
             idle_timeout: Some(Duration::from_secs(t.agent_idle_secs)),
         }
@@ -704,6 +729,12 @@ impl OpenCodeAdapter {
         self
     }
 
+    /// Overrides the home directory used to read `~/.cache/opencode/models.json`.
+    pub fn with_home(mut self, home: PathBuf) -> Self {
+        self.home_override = Some(home);
+        self
+    }
+
     pub fn with_timeouts(mut self, wall: Option<Duration>, idle: Option<Duration>) -> Self {
         self.wall_timeout = wall;
         self.idle_timeout = idle;
@@ -716,11 +747,27 @@ impl OpenCodeAdapter {
             .and_then(|p| p.to_str())
             .unwrap_or("opencode")
     }
+
+    fn resolve_model_arg(&self, model: &str) -> crate::config::OpencodeVariantResolution {
+        match self.home_override.as_deref() {
+            Some(home) => {
+                crate::config::resolve_opencode_variant_with_home(Some(home), model, self.effort)
+            }
+            None => crate::config::resolve_opencode_variant(model, self.effort),
+        }
+    }
 }
 
 impl CliAdapter for OpenCodeAdapter {
     fn kind(&self) -> CliKind {
         CliKind::OpenCode
+    }
+
+    fn preflight_notices(&self) -> Vec<String> {
+        let Some(model) = self.model_override.as_deref() else {
+            return Vec::new();
+        };
+        self.resolve_model_arg(model).warning.into_iter().collect()
     }
 
     fn run(
@@ -762,8 +809,9 @@ impl CliAdapter for OpenCodeAdapter {
             .arg("json")
             .env(
                 "OPENCODE_CONFIG_CONTENT",
-                opencode_deny_subagent_config(
+                opencode_permission_config(
                     std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+                    crate::tools::current_run_context().is_some_and(|ctx| ctx.delegate_only),
                 ),
             );
         if let Some(ctx) = crate::tools::current_run_context() {
@@ -779,11 +827,11 @@ impl CliAdapter for OpenCodeAdapter {
         }
 
         if let Some(ref model) = self.model_override {
-            let model_arg = match opencode_variant(self.effort) {
-                Some(variant) if !model.contains('#') => format!("{model}#{variant}"),
-                _ => model.clone(),
-            };
-            cmd.arg("--model").arg(model_arg);
+            let resolution = self.resolve_model_arg(model);
+            if let Some(warning) = &resolution.warning {
+                eprintln!("dingo: warning: {warning}");
+            }
+            cmd.arg("--model").arg(resolution.model_arg);
         }
 
         if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -796,13 +844,28 @@ impl CliAdapter for OpenCodeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let fallback_model = self
+            .model_override
+            .as_deref()
+            .map(|m| m.split('#').next().unwrap_or(m).trim().to_owned())
+            .filter(|m| !m.is_empty())
+            .or_else(|| crate::config::resolve_provider_default_model(CliKind::OpenCode));
+        let mut forward = |mut ev: AgentEvent| {
+            if let AgentEvent::Started { ref mut model, .. } = ev {
+                if model.is_none() {
+                    *model = fallback_model.clone();
+                }
+            }
+            on_event(ev);
+        };
+
         run_streaming_command_with_timeouts(
             self.binary(),
             cmd,
             self.wall_timeout,
             self.idle_timeout,
             parse_opencode_line,
-            on_event,
+            &mut forward,
         )
     }
 }
@@ -1545,6 +1608,11 @@ fn run_cli_stream(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     if let Some(ctx) = crate::tools::current_run_context() {
+        if let Some(target) =
+            crate::workspace::shared_cargo_target_dir(&ctx.project_root, &workspace_root)
+        {
+            cmd.env("CARGO_TARGET_DIR", target);
+        }
         approve_cli(&ctx, binary, &workspace_root)?;
     }
     cmd = crate::sandbox::sandbox_external_cli_command(cmd, binary, &workspace_root);
@@ -2071,14 +2139,24 @@ pub fn parse_opencode_line(line: &str) -> Vec<AgentEvent> {
     };
 
     match event_type {
-        "step_start" => vec![AgentEvent::Started {
-            cli: CliKind::OpenCode,
-            model: None,
-            session_id: val
-                .get("sessionID")
+        "step_start" => {
+            let model = val
+                .get("part")
+                .and_then(|p| p.get("modelID").or_else(|| p.get("model")))
+                .or_else(|| val.get("modelID").or_else(|| val.get("model")))
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        }],
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            vec![AgentEvent::Started {
+                cli: CliKind::OpenCode,
+                model,
+                session_id: val
+                    .get("sessionID")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            }]
+        }
         "text" => {
             if let Some(text) = val
                 .get("part")
@@ -2280,13 +2358,42 @@ mod tests {
         assert_eq!(opencode_variant(Some(EffortLevel::XHigh)), Some("max"));
     }
 
-    fn recorded_args(adapter_kind: CliKind, effort: Option<EffortLevel>) -> String {
+    fn write_opencode_models_cache(home: &std::path::Path) {
+        let dir = home.join(".cache/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.json"),
+            r#"{
+                "opencode-go": {
+                    "models": {
+                        "deepseek-v4.1-flash": {
+                            "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}]
+                        }
+                    }
+                },
+                "opencode": {
+                    "models": {
+                        "test-model": {
+                            "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+    }
+
+    fn recorded_args_with_opencode(
+        adapter_kind: CliKind,
+        effort: Option<EffortLevel>,
+        opencode_model: &str,
+        opencode_home: Option<&std::path::Path>,
+    ) -> String {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
-            "dingo-effort-{}-{}-{:?}",
+            "dingo-effort-{}-{}",
             std::process::id(),
-            adapter_kind,
-            effort
+            uuid::Uuid::new_v4()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2311,10 +2418,15 @@ mod tests {
             CliKind::Agy => AgyAdapter::with_binary(bin.clone())
                 .with_effort(effort)
                 .run(&req, &mut |_| {}),
-            CliKind::OpenCode => OpenCodeAdapter::with_binary(bin.clone())
-                .with_model("opencode/test-model".to_owned())
-                .with_effort(effort)
-                .run(&req, &mut |_| {}),
+            CliKind::OpenCode => {
+                let mut adapter = OpenCodeAdapter::with_binary(bin.clone())
+                    .with_model(opencode_model.to_owned())
+                    .with_effort(effort);
+                if let Some(home) = opencode_home {
+                    adapter = adapter.with_home(home.to_path_buf());
+                }
+                adapter.run(&req, &mut |_| {})
+            }
             CliKind::Codex => {
                 let mut adapter =
                     CodexAdapter::with_binary(bin.clone()).with_model("gpt-6.3-astra");
@@ -2328,6 +2440,19 @@ mod tests {
         args
     }
 
+    fn recorded_args(adapter_kind: CliKind, effort: Option<EffortLevel>) -> String {
+        recorded_args_with_opencode(adapter_kind, effort, "opencode/test-model", None)
+    }
+
+    fn model_arg_from_recorded(args: &str) -> String {
+        let lines: Vec<&str> = args.lines().collect();
+        let pos = lines
+            .iter()
+            .position(|l| *l == "--model")
+            .unwrap_or_else(|| panic!("missing --model in {lines:?}"));
+        lines[pos + 1].to_owned()
+    }
+
     #[test]
     fn external_cli_ask_requires_approval_and_read_only_wins() {
         let mut ctx = crate::tools::ToolRunContext {
@@ -2339,6 +2464,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: Default::default(),
             approval_handler: None,
+            delegate_only: false,
         };
         let cwd = std::path::Path::new(".");
         assert!(approve_cli(&ctx, "codex", cwd).is_ok());
@@ -2396,41 +2522,148 @@ mod tests {
 
     #[test]
     fn opencode_passes_effort_as_variant() {
-        let with = recorded_args(CliKind::OpenCode, Some(EffortLevel::XHigh));
+        let home =
+            std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+        let with = recorded_args_with_opencode(
+            CliKind::OpenCode,
+            Some(EffortLevel::XHigh),
+            "opencode/test-model",
+            Some(&home),
+        );
         let lines: Vec<&str> = with.lines().collect();
-        let pos = lines
-            .iter()
-            .position(|l| *l == "--model")
-            .unwrap_or_else(|| panic!("missing --model in {lines:?}"));
-        assert_eq!(lines[pos + 1], "opencode/test-model#max");
+        assert_eq!(model_arg_from_recorded(&with), "opencode/test-model#max");
         assert!(!lines.contains(&"--pure"), "{lines:?}");
         assert!(!lines.contains(&"--dir"), "{lines:?}");
         assert!(!lines.contains(&"--variant"), "{lines:?}");
-        let without = recorded_args(CliKind::OpenCode, None);
+        let without = recorded_args_with_opencode(
+            CliKind::OpenCode,
+            None,
+            "opencode/test-model",
+            Some(&home),
+        );
         let without_lines: Vec<&str> = without.lines().collect();
-        let pos_without = without_lines
-            .iter()
-            .position(|l| *l == "--model")
-            .unwrap_or_else(|| panic!("missing --model in {without_lines:?}"));
-        assert_eq!(without_lines[pos_without + 1], "opencode/test-model");
+        assert_eq!(model_arg_from_recorded(&without), "opencode/test-model");
         assert!(without_lines.contains(&"--standalone"), "{without_lines:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_medium_effort_falls_back_to_supported_variant_for_deepseek() {
+        let home =
+            std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+        let args = recorded_args_with_opencode(
+            CliKind::OpenCode,
+            Some(EffortLevel::Medium),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(&home),
+        );
+        assert_eq!(
+            model_arg_from_recorded(&args),
+            "opencode-go/deepseek-v4.1-flash#high"
+        );
+        let adapter = OpenCodeAdapter::new()
+            .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
+            .with_effort(Some(EffortLevel::Medium))
+            .with_home(home.clone());
+        let notices = adapter.preflight_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("medium"), "{notices:?}");
+        assert!(notices[0].contains("high"), "{notices:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_explicit_variant_is_preserved() {
+        let home =
+            std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+        let args = recorded_args_with_opencode(
+            CliKind::OpenCode,
+            Some(EffortLevel::Medium),
+            "opencode-go/deepseek-v4.1-flash#low",
+            Some(&home),
+        );
+        assert_eq!(
+            model_arg_from_recorded(&args),
+            "opencode-go/deepseek-v4.1-flash#low"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_missing_models_cache_omits_unverified_variant() {
+        let home =
+            std::env::temp_dir().join(format!("dingo-opencode-empty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let args = recorded_args_with_opencode(
+            CliKind::OpenCode,
+            Some(EffortLevel::Medium),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(&home),
+        );
+        assert_eq!(
+            model_arg_from_recorded(&args),
+            "opencode-go/deepseek-v4.1-flash"
+        );
+        let adapter = OpenCodeAdapter::new()
+            .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
+            .with_effort(Some(EffortLevel::Medium))
+            .with_home(home.clone());
+        let notices = adapter.preflight_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("cached model metadata"), "{notices:?}");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn opencode_deny_subagent_config_merges_without_clobbering_user_keys() {
         let fresh: Value =
-            serde_json::from_str(&opencode_deny_subagent_config(None)).expect("parse fresh");
+            serde_json::from_str(&opencode_permission_config(None, false)).expect("parse fresh");
         assert_eq!(fresh["permission"]["subagent"], "deny");
         assert_eq!(fresh["permission"]["task"], "deny");
 
-        let merged: Value = serde_json::from_str(&opencode_deny_subagent_config(Some(
-            r#"{"theme":"dark","permission":{"bash":"allow"}}"#,
-        )))
+        let merged: Value = serde_json::from_str(&opencode_permission_config(
+            Some(r#"{"theme":"dark","permission":{"bash":"allow"}}"#),
+            false,
+        ))
         .expect("parse merged");
         assert_eq!(merged["theme"], "dark");
         assert_eq!(merged["permission"]["bash"], "allow");
         assert_eq!(merged["permission"]["subagent"], "deny");
         assert_eq!(merged["permission"]["task"], "deny");
+    }
+
+    #[test]
+    fn opencode_delegate_only_config_denies_file_mutations_and_keeps_shell() {
+        let cfg: Value = serde_json::from_str(&opencode_permission_config(
+            Some(r#"{"theme":"dark","permission":{"bash":"allow"}}"#),
+            true,
+        ))
+        .expect("parse delegate config");
+        assert_eq!(cfg["theme"], "dark");
+        assert_eq!(cfg["permission"]["bash"], "allow");
+        assert_eq!(cfg["permission"]["subagent"], "deny");
+        assert_eq!(cfg["permission"]["task"], "deny");
+        assert_eq!(cfg["permission"]["edit"], "deny");
+        assert_eq!(cfg["permission"]["write"], "deny");
+        assert_eq!(cfg["permission"]["patch"], "deny");
+
+        let regular: Value =
+            serde_json::from_str(&opencode_permission_config(None, false)).expect("parse regular");
+        assert!(regular["permission"]["edit"].is_null());
+        assert!(regular["permission"]["write"].is_null());
+        assert!(regular["permission"]["patch"].is_null());
+    }
+
+    #[test]
+    fn claude_delegate_only_disallows_edit_write_notebook() {
+        assert_eq!(
+            claude_disallowed_tools_arg(true),
+            Some(("--disallowedTools", "Edit,Write,NotebookEdit"))
+        );
+        assert_eq!(claude_disallowed_tools_arg(false), None);
     }
 
     #[test]

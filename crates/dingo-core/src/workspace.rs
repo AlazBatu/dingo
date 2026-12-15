@@ -425,17 +425,7 @@ pub fn merge_worktree_branch_with_options(
         let merge_msg = format!("Merge {branch_name} via Dingo");
         if let Err(err) = run_git(
             repo_root,
-            &[
-                "-c",
-                "user.name=dingo",
-                "-c",
-                "user.email=dingo@local",
-                "merge",
-                "--no-ff",
-                branch_name,
-                "-m",
-                &merge_msg,
-            ],
+            &["merge", "--no-ff", branch_name, "-m", &merge_msg],
         ) {
             if run_git(repo_root, &["merge", "--abort"]).is_err() {
                 let _ = run_git(repo_root, &["reset", "--merge"]);
@@ -585,17 +575,7 @@ pub fn process_merge_queue(
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
         if item.worktree_path.exists() {
-            if let Err(err) = run_git(
-                &item.worktree_path,
-                &[
-                    "-c",
-                    "user.name=dingo",
-                    "-c",
-                    "user.email=dingo@local",
-                    "rebase",
-                    &item.base_branch,
-                ],
-            ) {
+            if let Err(err) = run_git(&item.worktree_path, &["rebase", &item.base_branch]) {
                 let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
                 outcomes.push(MergeQueueOutcome {
                     run_id: item.run_id.clone(),
@@ -605,25 +585,20 @@ pub fn process_merge_queue(
                 continue;
             }
             if !verify_commands.is_empty() {
-                match run_verification_commands(&item.worktree_path, verify_commands) {
-                    Ok(results) => {
-                        if let Some(failed) = results.into_iter().find(|r| !r.passed) {
-                            outcomes.push(MergeQueueOutcome {
-                                run_id: item.run_id.clone(),
-                                branch_name: item.branch_name.clone(),
-                                status: MergeQueueStatus::VerificationFailed(failed.command),
-                            });
-                            continue;
-                        }
-                    }
-                    Err(err) => {
-                        outcomes.push(MergeQueueOutcome {
-                            run_id: item.run_id.clone(),
-                            branch_name: item.branch_name.clone(),
-                            status: MergeQueueStatus::Error(err.to_string()),
-                        });
-                        continue;
-                    }
+                let results = run_verification_commands_with_options_in_project(
+                    &item.worktree_path,
+                    repo_root,
+                    verify_commands,
+                    DEFAULT_VERIFY_TIMEOUT,
+                    None,
+                );
+                if let Some(failed) = results.into_iter().find(|r| !r.passed) {
+                    outcomes.push(MergeQueueOutcome {
+                        run_id: item.run_id.clone(),
+                        branch_name: item.branch_name.clone(),
+                        status: MergeQueueStatus::VerificationFailed(failed.command),
+                    });
+                    continue;
                 }
             }
         }
@@ -870,6 +845,27 @@ pub fn remove_worktree(
     Ok(())
 }
 
+/// Returns the shared Cargo target directory for a worktree checkout of a Rust project.
+///
+/// Worktrees otherwise create a separate multi-gigabyte `target/` directory each. Returning
+/// `Some(project_root/target)` lets every worktree reuse the main checkout's build cache.
+/// Returns `None` when:
+/// - the user already set `CARGO_TARGET_DIR` (respecting their override),
+/// - `exec_dir` is the project root itself (not a worktree),
+/// - `project_root` has no `Cargo.toml` (not a Rust project).
+pub fn shared_cargo_target_dir(project_root: &Path, exec_dir: &Path) -> Option<PathBuf> {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    if exec_dir == project_root {
+        return None;
+    }
+    if !project_root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    Some(project_root.join("target"))
+}
+
 /// Default wall-clock timeout for deterministic verification commands.
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -881,6 +877,19 @@ pub fn run_verification_commands_with_options(
     timeout: Duration,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Vec<VerificationResult> {
+    run_verification_commands_with_options_in_project(dir, dir, commands, timeout, cancel_flag)
+}
+
+/// Like [`run_verification_commands_with_options`], but resolves the shared Cargo target dir
+/// from `project_root` while running commands inside `dir` (typically a worktree).
+pub fn run_verification_commands_with_options_in_project(
+    dir: &Path,
+    project_root: &Path,
+    commands: &[String],
+    timeout: Duration,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Vec<VerificationResult> {
+    let shared_target = shared_cargo_target_dir(project_root, dir);
     let mut results = Vec::with_capacity(commands.len());
     let opts = RunCommandOptions {
         wall_timeout: Some(timeout),
@@ -901,23 +910,27 @@ pub fn run_verification_commands_with_options(
         }
 
         let sandbox_cfg = crate::sandbox::global_sandbox();
+        let mut extra_writable = sandbox_cfg.extra_writable.clone();
+        if let Some(target) = &shared_target {
+            if !extra_writable.contains(target) {
+                extra_writable.push(target.clone());
+            }
+        }
         let (shell, shell_args) = crate::sandbox::wrap_shell_command(
             sandbox_cfg.mode,
             sandbox_cfg.network,
             dir,
-            &sandbox_cfg.extra_writable,
+            &extra_writable,
             "sh",
             &["-c".to_owned(), command.clone()],
         );
 
         let mut cmd = Command::new(shell);
         cmd.args(shell_args).current_dir(dir);
-        crate::sandbox::apply_process_sandbox(
-            &mut cmd,
-            sandbox_cfg.mode,
-            dir,
-            &sandbox_cfg.extra_writable,
-        );
+        if let Some(target) = &shared_target {
+            cmd.env("CARGO_TARGET_DIR", target);
+        }
+        crate::sandbox::apply_process_sandbox(&mut cmd, sandbox_cfg.mode, dir, &extra_writable);
 
         match run_command_capture(cmd, &opts, cancel_flag) {
             Ok(out) => {
@@ -1002,6 +1015,92 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct CargoTargetEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl CargoTargetEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = env::var_os("CARGO_TARGET_DIR");
+            match value {
+                Some(val) => env::set_var("CARGO_TARGET_DIR", val),
+                None => env::remove_var("CARGO_TARGET_DIR"),
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for CargoTargetEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => env::set_var("CARGO_TARGET_DIR", val),
+                None => env::remove_var("CARGO_TARGET_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn shared_cargo_target_dir_uses_project_target_for_rust_worktree() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = CargoTargetEnvGuard::set(None);
+        let project = TempDirGuard::new("dingo-shared-target-project");
+        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+            .expect("write Cargo.toml");
+        let worktree = project.0.join("worktree");
+        fs::create_dir_all(&worktree).expect("create worktree");
+
+        assert_eq!(
+            shared_cargo_target_dir(&project.0, &worktree),
+            Some(project.0.join("target"))
+        );
+    }
+
+    #[test]
+    fn shared_cargo_target_dir_none_for_project_root() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = CargoTargetEnvGuard::set(None);
+        let project = TempDirGuard::new("dingo-shared-target-root");
+        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+            .expect("write Cargo.toml");
+
+        assert_eq!(shared_cargo_target_dir(&project.0, &project.0), None);
+    }
+
+    #[test]
+    fn shared_cargo_target_dir_none_for_non_rust_project() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = CargoTargetEnvGuard::set(None);
+        let project = TempDirGuard::new("dingo-shared-target-nonrust");
+        let worktree = TempDirGuard::new("dingo-shared-target-nonrust-wt");
+
+        assert_eq!(shared_cargo_target_dir(&project.0, &worktree.0), None);
+    }
+
+    #[test]
+    fn shared_cargo_target_dir_respects_existing_env_override() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = CargoTargetEnvGuard::set(Some("/custom/cargo-target"));
+        let project = TempDirGuard::new("dingo-shared-target-env");
+        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+            .expect("write Cargo.toml");
+        let worktree = project.0.join("worktree");
+        fs::create_dir_all(&worktree).expect("create worktree");
+
+        assert_eq!(shared_cargo_target_dir(&project.0, &worktree), None);
+        assert_eq!(
+            env::var("CARGO_TARGET_DIR").as_deref(),
+            Ok("/custom/cargo-target")
+        );
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Project configuration (`.dingo/config.toml`) and runtime data path resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -44,6 +46,18 @@ pub enum ConfigError {
 
     #[error("invalid role name '{0}': use ASCII letters, digits, '-' or '_'")]
     InvalidRoleName(String),
+
+    #[error("role '{0}' not found in .dingo/roles or ~/.dingo/roles")]
+    RoleNotFound(String),
+
+    #[error("role '{0}' already exists at {1} (use `dingo roles edit {0}` or --force)")]
+    RoleAlreadyExists(String, PathBuf),
+
+    #[error("invalid permission profile '{0}'; expected 'read-only' or 'write'")]
+    InvalidPermissionProfile(String),
+
+    #[error("invalid soul name '{0}': use ASCII letters, digits, '-' or '_'")]
+    InvalidSoulName(String),
 }
 
 const MAX_PROJECT_CONTEXT_BYTES: usize = 16 * 1024;
@@ -160,6 +174,10 @@ pub fn context_window_for_model(model: &str, fallback_default: u64) -> u64 {
         return 1_000_000;
     }
 
+    if lower.contains("gpt-6") {
+        return 1_000_000;
+    }
+
     if lower.contains("gpt-5")
         || lower.contains("codex")
         || lower.starts_with("o3")
@@ -173,10 +191,504 @@ pub fn context_window_for_model(model: &str, fallback_default: u64) -> u64 {
     }
 
     if lower.contains("deepseek") {
+        if lower.contains("deepseek-v4") || lower.contains("deepseek-flash") {
+            return 1_000_000;
+        }
         return 128_000;
     }
 
     fallback_default
+}
+
+#[derive(Debug, Default)]
+struct ModelLimitsCatalog {
+    qualified: HashMap<String, u64>,
+    bare: HashMap<String, (u8, u64)>,
+    variants: ModelVariantsCatalog,
+}
+
+#[derive(Debug, Default)]
+struct ModelVariantsCatalog {
+    /// Lowercased `provider/model` keys (model key, model id, and canonical id) to effort variants.
+    qualified: HashMap<String, Vec<String>>,
+    /// Lowercased bare model key/id/canonical id to `(provider rank, provider id, variants)`.
+    bare: HashMap<String, (u8, String, Vec<String>)>,
+}
+
+impl ModelVariantsCatalog {
+    fn lookup(&self, model: &str) -> Option<Vec<String>> {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(variants) = self.qualified.get(&lower) {
+            return Some(variants.clone());
+        }
+        if let Some((provider, model_part)) = lower.split_once('/') {
+            for alias in opencode_provider_aliases(provider) {
+                if let Some(variants) = self.qualified.get(&format!("{alias}/{model_part}")) {
+                    return Some(variants.clone());
+                }
+            }
+            if let Some(variants) = self.lookup_bare(model_part) {
+                return Some(variants);
+            }
+        }
+        self.lookup_bare(&lower)
+    }
+
+    fn lookup_bare(&self, key: &str) -> Option<Vec<String>> {
+        self.bare.get(key).map(|(_, _, variants)| variants.clone())
+    }
+}
+
+struct CachedModelLimits {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    catalog: ModelLimitsCatalog,
+}
+
+fn model_limits_cache() -> &'static Mutex<Option<CachedModelLimits>> {
+    static CACHE: OnceLock<Mutex<Option<CachedModelLimits>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn provider_rank(provider: &str) -> u8 {
+    match provider {
+        "anthropic" | "openai" | "google" | "deepseek" => 3,
+        "opencode-go" | "opencode" => 2,
+        "openrouter" => 1,
+        _ => 0,
+    }
+}
+
+fn opencode_provider_aliases(provider: &str) -> Vec<&str> {
+    let mut aliases = vec![provider];
+    match provider {
+        "opencode" => aliases.push("opencode-go"),
+        "opencode-go" => aliases.push("opencode"),
+        _ => {}
+    }
+    aliases
+}
+
+fn opencode_effort_variants(meta: &serde_json::Value) -> Vec<String> {
+    let mut variants = Vec::new();
+    let Some(options) = meta.get("reasoning_options").and_then(|v| v.as_array()) else {
+        return variants;
+    };
+    for option in options {
+        if option.get("type").and_then(|v| v.as_str()) != Some("effort") {
+            continue;
+        }
+        let Some(values) = option.get("values").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for value in values {
+            let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let lower = raw.to_ascii_lowercase();
+            if !variants.iter().any(|existing| existing == &lower) {
+                variants.push(lower);
+            }
+        }
+    }
+    variants
+}
+
+fn record_opencode_variants(
+    catalog: &mut ModelVariantsCatalog,
+    prov_lower: &str,
+    rank: u8,
+    keys: &[String],
+    variants: &[String],
+) {
+    for key in keys {
+        catalog
+            .qualified
+            .insert(format!("{prov_lower}/{key}"), variants.to_vec());
+        let replace = match catalog.bare.get(key) {
+            None => true,
+            Some((existing_rank, existing_provider, _)) => {
+                rank > *existing_rank
+                    || (rank == *existing_rank && prov_lower < existing_provider.as_str())
+            }
+        };
+        if replace {
+            catalog.bare.insert(
+                key.clone(),
+                (rank, prov_lower.to_owned(), variants.to_vec()),
+            );
+        }
+    }
+}
+
+fn parse_models_dev_catalog(raw: &str) -> ModelLimitsCatalog {
+    let mut catalog = ModelLimitsCatalog::default();
+    let Ok(serde_json::Value::Object(providers)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return catalog;
+    };
+    for (prov_id, prov_val) in providers {
+        let Some(models) = prov_val.get("models").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let prov_lower = prov_id.trim().to_ascii_lowercase();
+        let rank = provider_rank(&prov_lower);
+        for (model_id, meta) in models {
+            let limit = meta.get("limit");
+            let ctx = limit
+                .and_then(|l| l.get("context").or_else(|| l.get("input")))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= 4_096);
+            let bare_lower = model_id.trim().to_ascii_lowercase();
+            if bare_lower.is_empty() {
+                continue;
+            }
+            let variants = opencode_effort_variants(meta);
+            let mut variant_keys = vec![bare_lower.clone()];
+            for alias in [
+                meta.get("id").and_then(|v| v.as_str()),
+                meta.get("canonical_model_id").and_then(|v| v.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|k| !k.is_empty())
+            {
+                if !variant_keys.contains(&alias) {
+                    variant_keys.push(alias);
+                }
+            }
+            record_opencode_variants(
+                &mut catalog.variants,
+                &prov_lower,
+                rank,
+                &variant_keys,
+                &variants,
+            );
+            let Some(ctx) = ctx else {
+                continue;
+            };
+            catalog
+                .qualified
+                .insert(format!("{prov_lower}/{bare_lower}"), ctx);
+            match catalog.bare.get(&bare_lower).copied() {
+                Some((existing_rank, existing_ctx))
+                    if existing_rank > rank || (existing_rank == rank && existing_ctx >= ctx) => {}
+                _ => {
+                    catalog.bare.insert(bare_lower, (rank, ctx));
+                }
+            }
+        }
+    }
+    catalog
+}
+
+fn lookup_context_window_in_catalog(model: &str, catalog: &ModelLimitsCatalog) -> Option<u64> {
+    let cleaned = model
+        .split('#')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(&ctx) = catalog.qualified.get(&cleaned) {
+        return Some(ctx);
+    }
+    let bare = cleaned.rsplit('/').next().unwrap_or(&cleaned);
+    if let Some(&(_, ctx)) = catalog.bare.get(bare) {
+        return Some(ctx);
+    }
+    let mut best: Option<(usize, u64)> = None;
+    for (key, &(_, ctx)) in &catalog.bare {
+        if key.len() >= 6 && bare.starts_with(key.as_str()) {
+            let next_byte = bare.as_bytes().get(key.len()).copied();
+            if matches!(next_byte, Some(b'-') | Some(b':') | Some(b'@'))
+                && match best {
+                    None => true,
+                    Some((best_len, _)) => key.len() > best_len,
+                }
+            {
+                best = Some((key.len(), ctx));
+            }
+        }
+    }
+    best.map(|(_, ctx)| ctx)
+}
+
+fn ensure_cached_model_catalog<'a>(
+    guard: &'a mut Option<CachedModelLimits>,
+    home: &Path,
+) -> Option<&'a CachedModelLimits> {
+    let path = home.join(".cache").join("opencode").join("models.json");
+    let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let needs_reload = match guard.as_ref() {
+        Some(cached) => cached.path != path || cached.mtime != mtime,
+        None => true,
+    };
+    if needs_reload {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            *guard = None;
+            return None;
+        };
+        let catalog = parse_models_dev_catalog(&raw);
+        *guard = Some(CachedModelLimits {
+            path,
+            mtime,
+            catalog,
+        });
+    }
+    guard.as_ref()
+}
+
+fn load_cached_model_limits(home: &Path, model: &str) -> Option<u64> {
+    let mut guard = model_limits_cache().lock().ok()?;
+    let cached = ensure_cached_model_catalog(&mut guard, home)?;
+    lookup_context_window_in_catalog(model, &cached.catalog)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpencodeVariantLookup {
+    Supported(Vec<String>),
+    NoVariants,
+    Unknown,
+}
+
+fn load_cached_opencode_variants(home: Option<&Path>, model: &str) -> OpencodeVariantLookup {
+    let Some(home) = home else {
+        return OpencodeVariantLookup::Unknown;
+    };
+    let Ok(mut guard) = model_limits_cache().lock() else {
+        return OpencodeVariantLookup::Unknown;
+    };
+    let Some(cached) = ensure_cached_model_catalog(&mut guard, home) else {
+        return OpencodeVariantLookup::Unknown;
+    };
+    match cached.catalog.variants.lookup(model) {
+        Some(variants) if !variants.is_empty() => OpencodeVariantLookup::Supported(variants),
+        Some(_) => OpencodeVariantLookup::NoVariants,
+        None => OpencodeVariantLookup::Unknown,
+    }
+}
+
+/// Resolved `opencode run --model` argument plus any warning explaining a variant adjustment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpencodeVariantResolution {
+    /// Full `--model` value, including `#variant` only when the variant is supported or explicit.
+    pub model_arg: String,
+    /// Variant id actually selected (also populated for an explicit `#variant`).
+    pub variant: Option<String>,
+    /// Human-readable warning when the requested effort was adjusted or dropped.
+    pub warning: Option<String>,
+}
+
+fn opencode_variant_rank(variant: &str) -> Option<u8> {
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(0),
+        "minimal" => Some(1),
+        "low" => Some(2),
+        "medium" => Some(3),
+        "high" => Some(4),
+        "xhigh" => Some(5),
+        "max" => Some(6),
+        _ => None,
+    }
+}
+
+fn choose_supported_opencode_variant(requested: &str, supported: &[String]) -> Option<String> {
+    if let Some(exact) = supported
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(requested))
+    {
+        return Some(exact.clone());
+    }
+    let requested_rank = opencode_variant_rank(requested)?;
+    let mut best: Option<(u8, u8, &String)> = None;
+    for candidate in supported {
+        let Some(rank) = opencode_variant_rank(candidate) else {
+            continue;
+        };
+        let distance = rank.abs_diff(requested_rank);
+        let better = match best {
+            None => true,
+            Some((best_distance, best_rank, _)) => {
+                distance < best_distance || (distance == best_distance && rank > best_rank)
+            }
+        };
+        if better {
+            best = Some((distance, rank, candidate));
+        }
+    }
+    best.map(|(_, _, candidate)| candidate.clone())
+}
+
+/// Resolves the OpenCode `--model` argument for `model` and `effort` against the cached
+/// `~/.cache/opencode/models.json` `reasoning_options` capability metadata.
+pub fn resolve_opencode_variant(
+    model: &str,
+    effort: Option<EffortLevel>,
+) -> OpencodeVariantResolution {
+    let home = user_home_dir();
+    resolve_opencode_variant_with_home(home.as_deref(), model, effort)
+}
+
+/// Deterministic variant of [`resolve_opencode_variant`] accepting an explicit home directory.
+pub fn resolve_opencode_variant_with_home(
+    home: Option<&Path>,
+    model: &str,
+    effort: Option<EffortLevel>,
+) -> OpencodeVariantResolution {
+    let trimmed = model.trim();
+    if let Some((_, explicit)) = trimmed.split_once('#') {
+        let explicit = explicit.trim();
+        return OpencodeVariantResolution {
+            model_arg: trimmed.to_owned(),
+            variant: (!explicit.is_empty()).then(|| explicit.to_owned()),
+            warning: None,
+        };
+    }
+    let Some(level) = effort else {
+        return OpencodeVariantResolution {
+            model_arg: trimmed.to_owned(),
+            variant: None,
+            warning: None,
+        };
+    };
+    let requested = crate::adapter::opencode_variant(Some(level)).unwrap_or(level.as_str());
+    match load_cached_opencode_variants(home, trimmed) {
+        OpencodeVariantLookup::Supported(supported) => {
+            if let Some(chosen) = choose_supported_opencode_variant(requested, &supported) {
+                let warning = if chosen.eq_ignore_ascii_case(requested) {
+                    None
+                } else {
+                    Some(format!(
+                        "OpenCode model '{trimmed}' does not support variant '{requested}' (supported: {}); using '{chosen}' for effort '{level}'",
+                        supported.join(", ")
+                    ))
+                };
+                OpencodeVariantResolution {
+                    model_arg: format!("{trimmed}#{chosen}"),
+                    variant: Some(chosen),
+                    warning,
+                }
+            } else {
+                OpencodeVariantResolution {
+                    model_arg: trimmed.to_owned(),
+                    variant: None,
+                    warning: Some(format!(
+                        "OpenCode model '{trimmed}' has no usable reasoning variant for effort '{level}' (supported: {}); running without a model variant",
+                        supported.join(", ")
+                    )),
+                }
+            }
+        }
+        OpencodeVariantLookup::NoVariants => OpencodeVariantResolution {
+            model_arg: trimmed.to_owned(),
+            variant: None,
+            warning: Some(format!(
+                "OpenCode model '{trimmed}' exposes no effort variants; ignoring effort '{level}' and running without a model variant"
+            )),
+        },
+        OpencodeVariantLookup::Unknown => OpencodeVariantResolution {
+            model_arg: trimmed.to_owned(),
+            variant: None,
+            warning: Some(format!(
+                "cannot verify OpenCode variant '{requested}' for model '{trimmed}': cached model metadata is missing or does not list this model; running without a model variant (effort '{level}' not applied)"
+            )),
+        },
+    }
+}
+
+/// Resolves the active context window for `model` using live local model metadata caches
+/// (`~/.cache/opencode/models.json`) before falling back to [`context_window_for_model`].
+pub fn resolve_context_window_for_model(model: &str, fallback_default: u64) -> u64 {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return fallback_default;
+    }
+    if let Some(home) = user_home_dir() {
+        if let Some(ctx) = load_cached_model_limits(&home, trimmed) {
+            return ctx;
+        }
+    }
+    context_window_for_model(trimmed, fallback_default)
+}
+
+/// Resolves a CLI provider's currently configured default model from its local config/state.
+pub fn resolve_provider_default_model(kind: CliKind) -> Option<String> {
+    let home = user_home_dir()?;
+    resolve_provider_default_model_with_home(kind, &home)
+}
+
+/// Deterministic variant of [`resolve_provider_default_model`] accepting an explicit `home` path.
+pub fn resolve_provider_default_model_with_home(kind: CliKind, home: &Path) -> Option<String> {
+    match kind {
+        CliKind::OpenCode => {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                let cfg_path = home.join(".config").join("opencode").join(name);
+                if let Ok(raw) = fs::read_to_string(cfg_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(m) = val
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(m.to_owned());
+                        }
+                    }
+                }
+            }
+            let state_path = home
+                .join(".local")
+                .join("state")
+                .join("opencode")
+                .join("model.json");
+            let raw = fs::read_to_string(state_path).ok()?;
+            let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+            let first = val.get("recent")?.as_array()?.first()?;
+            let provider = first.get("providerID")?.as_str()?.trim();
+            let model = first.get("modelID")?.as_str()?.trim();
+            if provider.is_empty() || model.is_empty() {
+                return None;
+            }
+            Some(format!("{provider}/{model}"))
+        }
+        CliKind::Codex => {
+            let raw = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    break;
+                }
+                let Some(rest) = trimmed.strip_prefix("model") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let Some(val) = rest.strip_prefix('=') else {
+                    continue;
+                };
+                let val = val.trim();
+                let extracted = if let Some(inner) = val.strip_prefix('"') {
+                    inner.split('"').next()
+                } else if let Some(inner) = val.strip_prefix('\'') {
+                    inner.split('\'').next()
+                } else {
+                    val.split('#').next().map(str::trim)
+                };
+                if let Some(m) = extracted.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(m.to_owned());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Clamps auto-compact threshold percentage into the safe `10..=95` range.
@@ -250,6 +762,58 @@ pub struct RoleModelConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<EffortLevel>,
+}
+
+/// Loads persisted live role routing overrides from `<data_dir>/role-routing.json`.
+///
+/// Missing or invalid files are treated as no overrides so callers can safely fall back to
+/// project configuration. Keys are normalized to lowercase role names.
+pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
+    let path = data_dir.join("role-routing.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, RoleModelConfig>>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
+/// Resolves `(worker, optional_model)` for `role_name`, merging project/role-file config with
+/// persisted or live role routing overrides.
+///
+/// Precedence: live `overrides[role]` > `[roles.<name>]` > role markdown frontmatter >
+/// `[defaults]`. A worker-only override clears an inherited model; an explicit model override
+/// (including a blank value, which clears it) always wins.
+pub fn resolve_role_with_overrides(
+    config: &ProjectConfig,
+    project_root: &Path,
+    overrides: &HashMap<String, RoleModelConfig>,
+    role_name: &str,
+) -> (CliKind, Option<String>) {
+    let (mut active_worker, mut active_model) =
+        config.resolve_role_with_file(project_root, role_name);
+    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
+        if let Some(w) = ov.worker {
+            if w != active_worker && ov.model.is_none() {
+                active_model = None;
+            }
+            active_worker = w;
+        }
+        if let Some(ref m) = ov.model {
+            let trimmed = m.trim();
+            active_model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+    }
+    (active_worker, active_model)
 }
 
 /// Effort configured for `role_name` in `project_root`'s `.dingo/config.toml`
@@ -358,6 +922,105 @@ impl Default for DocsConfig {
     }
 }
 
+/// Built-in roles that always exist even without a role markdown file.
+pub const BUILTIN_ROLE_NAMES: &[&str] =
+    &["orchestrator", "worker", "reviewer", "planner", "adviser"];
+
+/// Permission profile declared in role frontmatter (`permission: read-only|write`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RolePermissionProfile {
+    ReadOnly,
+    Write,
+}
+
+impl RolePermissionProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Write => "write",
+        }
+    }
+
+    /// Maps the role profile onto the runtime permission mode.
+    pub const fn permission_mode(self) -> crate::permissions::PermissionMode {
+        match self {
+            Self::ReadOnly => crate::permissions::PermissionMode::ReadOnly,
+            Self::Write => crate::permissions::PermissionMode::Auto,
+        }
+    }
+}
+
+impl std::fmt::Display for RolePermissionProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RolePermissionProfile {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read-only" | "readonly" | "read_only" | "read" => Ok(Self::ReadOnly),
+            "write" | "write-access" | "write_access" | "full" => Ok(Self::Write),
+            other => Err(ConfigError::InvalidPermissionProfile(other.to_owned())),
+        }
+    }
+}
+
+/// Parsed YAML frontmatter of `.dingo/roles/<name>.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleFrontmatter {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub worker: Option<CliKind>,
+    pub model: Option<String>,
+    pub instructions: Option<String>,
+    pub skills: Vec<String>,
+    pub default_soul: Option<String>,
+    pub permission: Option<RolePermissionProfile>,
+}
+
+/// Full editable role definition used by `roles create|edit` and by tests.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleDefinition {
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub worker: Option<CliKind>,
+    pub model: Option<String>,
+    pub skills: Vec<String>,
+    pub default_soul: Option<String>,
+    pub permission: Option<RolePermissionProfile>,
+}
+
+impl RoleDefinition {
+    /// Loads a role definition from project/global role markdown by name.
+    pub fn load(project_root: &Path, role_name: &str) -> Option<Self> {
+        let valid = validate_role_name(role_name).ok()?;
+        let summary = load_role_summary(project_root, &valid)?;
+        let raw = fs::read_to_string(&summary.path).ok()?;
+        let fm = parse_role_frontmatter(&raw);
+        let body = strip_markdown_frontmatter(&raw).trim();
+        let instructions = if !body.is_empty() {
+            body.to_owned()
+        } else {
+            fm.instructions.unwrap_or_default()
+        };
+        Some(Self {
+            name: fm.name.unwrap_or_else(|| summary.name.clone()),
+            description: fm.description.unwrap_or(summary.description),
+            instructions,
+            worker: fm.worker,
+            model: fm.model,
+            skills: fm.skills,
+            default_soul: fm.default_soul,
+            permission: fm.permission,
+        })
+    }
+}
+
 /// Metadata summary for a discovered agent role markdown definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleSummary {
@@ -366,6 +1029,12 @@ pub struct RoleSummary {
     pub path: PathBuf,
     pub worker: Option<CliKind>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub default_soul: Option<String>,
+    #[serde(default)]
+    pub permission: Option<RolePermissionProfile>,
 }
 
 /// Shareable project configuration stored in `.dingo/config.toml`.
@@ -388,14 +1057,48 @@ pub struct ProjectConfig {
     pub skills: SkillsConfig,
 }
 
-/// Optional per-project skill prioritization and exclusion under `[skills]` in `.dingo/config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+fn default_idle_learn() -> bool {
+    true
+}
+
+fn default_idle_after_hours() -> u64 {
+    6
+}
+
+fn default_idle_explore_limit() -> usize {
+    10
+}
+
+/// Optional per-project skill prioritization, exclusion, and idle learning settings
+/// under `[skills]` in `.dingo/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillsConfig {
     /// Ordered list of skill names prioritized and highlighted in the system prompt.
     pub pinned: Vec<String>,
     /// Skill names excluded from the system prompt catalog for this project.
     pub disabled: Vec<String>,
+    /// Enables background/idle skill discovery for this project.
+    #[serde(default = "default_idle_learn")]
+    pub idle_learn: bool,
+    /// Minimum idle hours after a session's last update before it is scanned.
+    #[serde(default = "default_idle_after_hours")]
+    pub idle_after_hours: u64,
+    /// Maximum number of idle sessions scanned per idle explore pass.
+    #[serde(default = "default_idle_explore_limit")]
+    pub idle_explore_limit: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            pinned: Vec::new(),
+            disabled: Vec::new(),
+            idle_learn: default_idle_learn(),
+            idle_after_hours: default_idle_after_hours(),
+            idle_explore_limit: default_idle_explore_limit(),
+        }
+    }
 }
 
 impl ProjectConfig {
@@ -497,6 +1200,10 @@ pub struct DefaultsConfig {
     pub sandbox_extra_writable: Vec<String>,
     #[serde(default)]
     pub sandbox_network: SandboxNetwork,
+    /// Explicit Solo escape hatch for the Alpha orchestrator: when true, the
+    /// delegate-only write lock is disabled and Alpha may edit files directly.
+    #[serde(default)]
+    pub alpha_solo: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -517,6 +1224,7 @@ impl Default for DefaultsConfig {
             sandbox: SandboxMode::Off,
             sandbox_extra_writable: Vec::new(),
             sandbox_network: SandboxNetwork::default(),
+            alpha_solo: false,
         }
     }
 }
@@ -638,60 +1346,171 @@ pub fn load_role_instructions_with(
         let Ok(raw) = fs::read_to_string(&role_path) else {
             continue;
         };
+        let fm = parse_role_frontmatter(&raw);
         let body = strip_markdown_frontmatter(&raw).trim();
-        if !body.is_empty() {
-            return Some(body.to_owned());
+        let mut instructions = if !body.is_empty() {
+            body.to_owned()
+        } else {
+            fm.instructions.unwrap_or_default().trim().to_owned()
+        };
+        if instructions.is_empty() {
+            continue;
         }
+        if !fm.skills.is_empty() {
+            instructions.push_str(
+                "\n\nPrioritized installed skills for this role (load with `load_skill` when relevant; do not install new packages): ",
+            );
+            instructions.push_str(&fm.skills.join(", "));
+        }
+        return Some(instructions);
     }
     None
 }
 
-fn parse_role_frontmatter(
-    raw: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<CliKind>,
-    Option<String>,
-) {
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            return trimmed[1..trimmed.len() - 1].trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn parse_yaml_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let name = unquote_yaml_scalar(item);
+        if !name.is_empty() && !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Parses role markdown frontmatter, including `instructions`, `skills`, default soul,
+/// and permission profile (`read-only` or `write`). Missing or malformed frontmatter
+/// yields an empty [`RoleFrontmatter`].
+pub fn parse_role_frontmatter(raw: &str) -> RoleFrontmatter {
     let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let Some(rest) = normalized
         .strip_prefix("---\n")
         .or_else(|| normalized.strip_prefix("---\r\n"))
     else {
-        return (None, None, None, None);
+        return RoleFrontmatter::default();
     };
     let Some(end_idx) = rest.find("\n---") else {
-        return (None, None, None, None);
+        return RoleFrontmatter::default();
     };
     let header = &rest[..end_idx];
-    let mut name = None;
-    let mut description = None;
-    let mut worker = None;
-    let mut model = None;
+    let lines: Vec<&str> = header.lines().collect();
+    let mut out = RoleFrontmatter::default();
+    let mut index = 0usize;
 
-    for line in header.lines() {
-        let Some((key, val)) = line.split_once(':') else {
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            index += 1;
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            index += 1;
             continue;
         };
-        let key = key.trim();
-        let val = val.trim().trim_matches('"').trim_matches('\'').trim();
-        if val.is_empty() {
+        let key = raw_key.trim().to_ascii_lowercase().replace('-', "_");
+        let raw_val = raw_val.trim();
+
+        if matches!(key.as_str(), "instructions" | "instruction")
+            && matches!(raw_val, "|" | "|-" | ">" | ">-")
+        {
+            let folded = raw_val.starts_with('>');
+            let mut parts = Vec::new();
+            let mut next = index + 1;
+            while next < lines.len() {
+                let candidate = lines[next];
+                if candidate.trim().is_empty() {
+                    parts.push(String::new());
+                    next += 1;
+                    continue;
+                }
+                if !candidate.starts_with(' ') && !candidate.starts_with('\t') {
+                    break;
+                }
+                parts.push(candidate.trim().to_owned());
+                next += 1;
+            }
+            let joined = if folded {
+                parts
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                parts.join("\n").trim_end().to_owned()
+            };
+            if !joined.trim().is_empty() {
+                out.instructions = Some(joined);
+            }
+            index = next;
             continue;
         }
-        match key {
-            "name" => name = Some(val.to_owned()),
-            "description" => description = Some(val.to_owned()),
-            "worker" => {
-                if let Ok(parsed) = val.parse::<CliKind>() {
-                    worker = Some(parsed);
+
+        if matches!(key.as_str(), "skills" | "skill") && raw_val.is_empty() {
+            let mut list = Vec::new();
+            let mut next = index + 1;
+            while next < lines.len() {
+                let candidate = lines[next].trim();
+                if let Some(item) = candidate.strip_prefix('-') {
+                    let item = unquote_yaml_scalar(item);
+                    if !item.is_empty() && !list.iter().any(|existing| existing == &item) {
+                        list.push(item);
+                    }
+                    next += 1;
+                } else {
+                    break;
                 }
             }
-            "model" => model = Some(val.to_owned()),
+            out.skills = list;
+            index = next;
+            continue;
+        }
+
+        let val = unquote_yaml_scalar(raw_val);
+        if val.is_empty() {
+            index += 1;
+            continue;
+        }
+        match key.as_str() {
+            "name" => out.name = Some(val),
+            "description" => out.description = Some(val),
+            "worker" => {
+                if let Ok(parsed) = val.parse::<CliKind>() {
+                    out.worker = Some(parsed);
+                }
+            }
+            "model" => out.model = Some(val),
+            "instructions" | "instruction" => out.instructions = Some(val),
+            "skills" | "skill" => out.skills = parse_yaml_list(raw_val),
+            "soul" | "default_soul" | "default_soul_name" => out.default_soul = Some(val),
+            "permission" | "permission_profile" | "permissions" | "profile" => {
+                if let Ok(profile) = val.parse::<RolePermissionProfile>() {
+                    out.permission = Some(profile);
+                }
+            }
             _ => {}
         }
+        index += 1;
     }
-    (name, description, worker, model)
+    out
 }
 
 fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
@@ -709,9 +1528,9 @@ fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let (fm_name, fm_desc, worker, model) = parse_role_frontmatter(&raw);
-        let name = fm_name.unwrap_or_else(|| stem.to_owned());
-        let description = fm_desc.unwrap_or_else(|| {
+        let fm = parse_role_frontmatter(&raw);
+        let name = fm.name.unwrap_or_else(|| stem.to_owned());
+        let description = fm.description.unwrap_or_else(|| {
             strip_markdown_frontmatter(&raw)
                 .lines()
                 .map(str::trim)
@@ -725,8 +1544,11 @@ fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
                 name,
                 description,
                 path,
-                worker,
-                model,
+                worker: fm.worker,
+                model: fm.model,
+                skills: fm.skills,
+                default_soul: fm.default_soul,
+                permission: fm.permission,
             },
         );
     }
@@ -841,6 +1663,209 @@ pub fn create_role_with(
 
     let path = roles_dir.join(format!("{valid_name}.md"));
     fs::write(&path, doc)?;
+    Ok(path)
+}
+
+/// Returns `true` when `role_name` is built-in or has a project/global role markdown file.
+pub fn is_known_role(project_root: &Path, role_name: &str) -> bool {
+    let Ok(valid) = validate_role_name(role_name) else {
+        return false;
+    };
+    BUILTIN_ROLE_NAMES.contains(&valid.as_str())
+        || load_role_summary(project_root, &valid).is_some()
+}
+
+/// Validates that `role_name` is safe and known (built-in or discovered custom role).
+pub fn validate_known_role(project_root: &Path, role_name: &str) -> Result<String, ConfigError> {
+    let valid = validate_role_name(role_name)?;
+    if BUILTIN_ROLE_NAMES.contains(&valid.as_str())
+        || load_role_summary(project_root, &valid).is_some()
+    {
+        Ok(valid)
+    } else {
+        Err(ConfigError::RoleNotFound(valid))
+    }
+}
+
+/// Renders a canonical role markdown document from [`RoleDefinition`].
+pub fn render_role_markdown(def: &RoleDefinition) -> String {
+    let clean_desc = def
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut doc = format!("---\nname: {}\ndescription: {clean_desc}\n", def.name);
+    if let Some(worker) = def.worker {
+        doc.push_str(&format!("worker: {worker}\n"));
+    }
+    if let Some(model) = def
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc.push_str(&format!("model: {model}\n"));
+    }
+    if !def.skills.is_empty() {
+        doc.push_str(&format!("skills: [{}]\n", def.skills.join(", ")));
+    }
+    if let Some(soul) = def
+        .default_soul
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        doc.push_str(&format!("default_soul: {soul}\n"));
+    }
+    if let Some(permission) = def.permission {
+        doc.push_str(&format!("permission: {permission}\n"));
+    }
+    doc.push_str("---\n\n");
+    doc.push_str(def.instructions.trim());
+    doc.push('\n');
+    doc
+}
+
+/// Resolves the markdown path for a role write/delete, optionally requiring existence.
+fn role_file_path(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    global: bool,
+    name: &str,
+    must_exist: bool,
+) -> Result<PathBuf, ConfigError> {
+    let valid = validate_role_name(name)?;
+    let project_path = project_dir
+        .join(".dingo")
+        .join("roles")
+        .join(format!("{valid}.md"));
+    let global_path = user_home.map(|home| {
+        home.join(".dingo")
+            .join("roles")
+            .join(format!("{valid}.md"))
+    });
+
+    if global {
+        let Some(path) = global_path else {
+            return Err(ConfigError::MissingHomeDir);
+        };
+        if must_exist && !path.exists() {
+            return Err(ConfigError::RoleNotFound(valid));
+        }
+        return Ok(path);
+    }
+    if project_path.exists() || !must_exist {
+        return Ok(project_path);
+    }
+    if let Some(path) = global_path {
+        if path.exists() {
+            return Ok(path);
+        }
+    }
+    Err(ConfigError::RoleNotFound(valid))
+}
+
+/// Writes a full role definition (including skills, default soul, permission profile) to
+/// `<project_dir>/.dingo/roles/<name>.md` or `$HOME/.dingo/roles/<name>.md`.
+pub fn write_role_definition(
+    project_dir: &Path,
+    global: bool,
+    def: &RoleDefinition,
+) -> Result<PathBuf, ConfigError> {
+    let home = user_home_dir();
+    write_role_definition_with(project_dir, home.as_deref(), global, def)
+}
+
+/// Same as [`write_role_definition`] with an explicit home directory for deterministic testing.
+pub fn write_role_definition_with(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    global: bool,
+    def: &RoleDefinition,
+) -> Result<PathBuf, ConfigError> {
+    let valid_name = validate_role_name(&def.name)?;
+    let mut normalized = def.clone();
+    normalized.name = valid_name.clone();
+    normalized.description = def
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.description.is_empty() {
+        normalized.description = format!("Custom {valid_name} role");
+    }
+    normalized.skills = def
+        .skills
+        .iter()
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_owned())
+        .filter(|s| !s.is_empty())
+        .fold(Vec::new(), |mut acc, skill| {
+            if !acc.iter().any(|existing| existing == &skill) {
+                acc.push(skill);
+            }
+            acc
+        });
+    normalized.default_soul = def
+        .default_soul
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    normalized.model = def
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let path = role_file_path(project_dir, user_home, global, &valid_name, false)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, render_role_markdown(&normalized))?;
+    Ok(path)
+}
+
+/// Deletes a role markdown definition using the process user home directory.
+pub fn delete_role(project_dir: &Path, global: bool, name: &str) -> Result<PathBuf, ConfigError> {
+    let home = user_home_dir();
+    delete_role_with(project_dir, home.as_deref(), global, name)
+}
+
+/// Resolves the existing role markdown path for editing (project copy first, then global).
+pub fn locate_role_path(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    global: bool,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    role_file_path(project_dir, user_home, global, name, true)
+}
+
+/// Deletes a role markdown definition from project or global scope.
+pub fn delete_role_with(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    global: bool,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    let valid = validate_role_name(name)?;
+    let path = if global {
+        user_home
+            .ok_or(ConfigError::MissingHomeDir)?
+            .join(".dingo")
+            .join("roles")
+            .join(format!("{valid}.md"))
+    } else {
+        project_dir
+            .join(".dingo")
+            .join("roles")
+            .join(format!("{valid}.md"))
+    };
+    if !path.exists() {
+        return Err(ConfigError::RoleNotFound(valid));
+    }
+    fs::remove_file(&path)?;
     Ok(path)
 }
 
@@ -983,6 +2008,36 @@ mod tests {
     }
 
     #[test]
+    fn skills_idle_learning_defaults_and_toml_parse() {
+        let defaults = SkillsConfig::default();
+        assert!(defaults.idle_learn);
+        assert_eq!(defaults.idle_after_hours, 6);
+        assert_eq!(defaults.idle_explore_limit, 10);
+
+        let empty = ProjectConfig::from_toml_str("").unwrap();
+        assert!(empty.skills.idle_learn);
+        assert_eq!(empty.skills.idle_after_hours, 6);
+        assert_eq!(empty.skills.idle_explore_limit, 10);
+
+        let legacy =
+            ProjectConfig::from_toml_str("[skills]\npinned = [\"a\"]\ndisabled = [\"b\"]\n")
+                .unwrap();
+        assert_eq!(legacy.skills.pinned, vec!["a"]);
+        assert_eq!(legacy.skills.disabled, vec!["b"]);
+        assert!(legacy.skills.idle_learn);
+        assert_eq!(legacy.skills.idle_after_hours, 6);
+        assert_eq!(legacy.skills.idle_explore_limit, 10);
+
+        let custom = ProjectConfig::from_toml_str(
+            "[skills]\nidle_learn = false\nidle_after_hours = 12\nidle_explore_limit = 3\n",
+        )
+        .unwrap();
+        assert!(!custom.skills.idle_learn);
+        assert_eq!(custom.skills.idle_after_hours, 12);
+        assert_eq!(custom.skills.idle_explore_limit, 3);
+    }
+
+    #[test]
     fn resolve_profile_data_dir_isolates_valid_profiles_and_rejects_traversal() {
         let base = Path::new("/tmp/dingo-home");
         assert_eq!(
@@ -1013,6 +2068,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn persisted_role_routing_overrides_config_and_clears_inherited_model() {
+        let dir = TempDirGuard::new("dingo-role-routing");
+        let payload = serde_json::json!({
+            "planner": {"worker": "opencode", "model": "planner-model"},
+            "worker": {"worker": "codex"}
+        });
+        fs::write(
+            dir.0.join("role-routing.json"),
+            serde_json::to_string(&payload).unwrap(),
+        )
+        .expect("write role-routing.json");
+        let overrides = load_persisted_role_overrides(&dir.0);
+        assert_eq!(overrides.len(), 2);
+        let cfg = ProjectConfig::from_toml_str(
+            "[defaults]\nworker = \"claude\"\n[roles.worker]\nworker = \"claude\"\nmodel = \"stale-model\"\n",
+        )
+        .unwrap();
+        let (planner_worker, planner_model) =
+            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "planner");
+        assert_eq!(planner_worker, CliKind::OpenCode);
+        assert_eq!(planner_model.as_deref(), Some("planner-model"));
+        let (worker_worker, worker_model) =
+            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "worker");
+        assert_eq!(worker_worker, CliKind::Codex);
+        assert_eq!(worker_model, None);
     }
 
     #[test]
@@ -1366,6 +2449,106 @@ diagnostics = "cargo check --message-format=short"
     }
 
     #[test]
+    fn parses_role_frontmatter_skills_default_soul_and_permission_profile() {
+        let raw = "---\nname: visual-designer\ndescription: Pixel-tight UI specialist\nmodel: claude-sonnet-5-5\ninstructions: |\n  Design accessible interfaces.\n  Verify contrast tokens.\nskills: [impeccable, \"frontend-design\"]\ndefault_soul: mentor\npermission: read-only\n---\n\nBody fallback.\n";
+        let fm = parse_role_frontmatter(raw);
+        assert_eq!(fm.name.as_deref(), Some("visual-designer"));
+        assert_eq!(fm.description.as_deref(), Some("Pixel-tight UI specialist"));
+        assert_eq!(fm.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(
+            fm.instructions.as_deref(),
+            Some("Design accessible interfaces.\nVerify contrast tokens.")
+        );
+        assert_eq!(fm.skills, vec!["impeccable", "frontend-design"]);
+        assert_eq!(fm.default_soul.as_deref(), Some("mentor"));
+        assert_eq!(fm.permission, Some(RolePermissionProfile::ReadOnly));
+
+        let write_raw = "---\nname: builder\nsoul: bold\npermission: write\n---\nBuild it.\n";
+        let write_fm = parse_role_frontmatter(write_raw);
+        assert_eq!(write_fm.default_soul.as_deref(), Some("bold"));
+        assert_eq!(write_fm.permission, Some(RolePermissionProfile::Write));
+        assert_eq!(
+            RolePermissionProfile::ReadOnly.permission_mode(),
+            crate::permissions::PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            RolePermissionProfile::Write.permission_mode(),
+            crate::permissions::PermissionMode::Auto
+        );
+        assert!("read-only".parse::<RolePermissionProfile>().is_ok());
+        assert!("write".parse::<RolePermissionProfile>().is_ok());
+        assert!("admin".parse::<RolePermissionProfile>().is_err());
+    }
+
+    #[test]
+    fn write_edit_delete_role_definition_round_trip() {
+        let proj = TempDirGuard::new("dingo-role-def-proj");
+        let home = TempDirGuard::new("dingo-role-def-home");
+        let def = RoleDefinition {
+            name: "visual-designer".to_owned(),
+            description: "Owns visual polish and layout".to_owned(),
+            instructions: "Design and polish UI with existing design skills.".to_owned(),
+            worker: Some(CliKind::ClaudeOauth),
+            model: Some("claude-sonnet-5-5".to_owned()),
+            skills: vec!["impeccable".to_owned(), "frontend-design".to_owned()],
+            default_soul: Some("mentor".to_owned()),
+            permission: Some(RolePermissionProfile::ReadOnly),
+        };
+        let path = write_role_definition_with(&proj.0, Some(&home.0), false, &def)
+            .expect("write role definition");
+        assert_eq!(path, proj.0.join(".dingo/roles/visual-designer.md"));
+        let raw = fs::read_to_string(&path).expect("read role");
+        assert!(raw.contains("skills: [impeccable, frontend-design]"));
+        assert!(raw.contains("default_soul: mentor"));
+        assert!(raw.contains("permission: read-only"));
+        assert!(raw.contains("model: claude-sonnet-5-5"));
+
+        let roles = discover_roles_with(&proj.0, Some(&home.0));
+        let summary = roles
+            .iter()
+            .find(|role| role.name == "visual-designer")
+            .expect("role summary");
+        assert_eq!(summary.skills, vec!["impeccable", "frontend-design"]);
+        assert_eq!(summary.default_soul.as_deref(), Some("mentor"));
+        assert_eq!(summary.permission, Some(RolePermissionProfile::ReadOnly));
+        let instructions =
+            load_role_instructions_with(&proj.0, Some(&home.0), "visual-designer").expect("inst");
+        assert!(instructions.contains("Design and polish UI"));
+        assert!(instructions.contains("impeccable, frontend-design"));
+
+        assert!(validate_known_role(&proj.0, "visual-designer").is_ok());
+        assert!(validate_known_role(&proj.0, "worker").is_ok());
+        assert!(matches!(
+            validate_known_role(&proj.0, "missing-role"),
+            Err(ConfigError::RoleNotFound(_))
+        ));
+
+        let mut edited = def.clone();
+        edited.description = "Updated visual role".to_owned();
+        edited.skills = vec!["frontend-design".to_owned()];
+        edited.permission = Some(RolePermissionProfile::Write);
+        edited.default_soul = Some("bold".to_owned());
+        write_role_definition_with(&proj.0, Some(&home.0), false, &edited)
+            .expect("edit role definition");
+        let reloaded = discover_roles_with(&proj.0, Some(&home.0));
+        let summary = reloaded
+            .iter()
+            .find(|role| role.name == "visual-designer")
+            .expect("edited role");
+        assert_eq!(summary.description, "Updated visual role");
+        assert_eq!(summary.skills, vec!["frontend-design"]);
+        assert_eq!(summary.permission, Some(RolePermissionProfile::Write));
+        assert_eq!(summary.default_soul.as_deref(), Some("bold"));
+
+        delete_role_with(&proj.0, Some(&home.0), false, "visual-designer").expect("delete role");
+        assert!(!path.exists());
+        assert!(matches!(
+            delete_role_with(&proj.0, Some(&home.0), false, "visual-designer"),
+            Err(ConfigError::RoleNotFound(_))
+        ));
+    }
+
+    #[test]
     fn parses_memory_and_docs_config_defaults_and_overrides() {
         let default_cfg = ProjectConfig::from_toml_str("").expect("parse empty config");
         assert!(default_cfg.memory.enabled);
@@ -1473,10 +2656,78 @@ http_read_secs = 180
         assert_eq!(context_window_for_model("codex-mini", 100_000), 200_000);
         assert_eq!(context_window_for_model("deepseek-r1", 100_000), 128_000);
         assert_eq!(
+            context_window_for_model("deepseek-v4-pro", 100_000),
+            1_000_000
+        );
+        assert_eq!(
             context_window_for_model("custom-local-model", 150_000),
             150_000
         );
         assert_eq!(context_window_for_model("   ", 150_000), 150_000);
+    }
+
+    #[test]
+    fn resolves_dynamic_context_windows_and_provider_default_models() {
+        let catalog = parse_models_dev_catalog(
+            r#"{
+                "opencode-go": {
+                    "models": {
+                        "deepseek-v4-pro": { "limit": { "context": 1000000, "output": 384000 } },
+                        "deepseek-v4.1-flash": { "limit": { "context": 1000000 } }
+                    }
+                },
+                "deepseek": {
+                    "models": {
+                        "deepseek-v4-pro": { "limit": { "context": 1048576 } }
+                    }
+                },
+                "third-party-proxy": {
+                    "models": {
+                        "deepseek-v4-pro": { "limit": { "context": 128000 } }
+                    }
+                }
+            }"#,
+        );
+        assert_eq!(
+            lookup_context_window_in_catalog("opencode-go/deepseek-v4-pro", &catalog),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            lookup_context_window_in_catalog("opencode-go/deepseek-v4-pro#high", &catalog),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            lookup_context_window_in_catalog("deepseek-v4-pro", &catalog),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            lookup_context_window_in_catalog("deepseek-v4.1-flash-abliterated-fast", &catalog),
+            Some(1_000_000)
+        );
+
+        let home = env::temp_dir().join(format!("dingo-model-def-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(home.join(".local/state/opencode")).expect("mkdir opencode state");
+        fs::write(
+            home.join(".local/state/opencode/model.json"),
+            r#"{"recent":[{"providerID":"opencode-go","modelID":"deepseek-v4-pro"}]}"#,
+        )
+        .expect("write model.json");
+        fs::create_dir_all(home.join(".codex")).expect("mkdir codex");
+        fs::write(
+            home.join(".codex/config.toml"),
+            "model = \"gpt-6.3-astra\" # active\n[projects.\"/tmp\"]\nmodel = \"ignored\"\n",
+        )
+        .expect("write codex config");
+
+        assert_eq!(
+            resolve_provider_default_model_with_home(CliKind::OpenCode, &home).as_deref(),
+            Some("opencode-go/deepseek-v4-pro")
+        );
+        assert_eq!(
+            resolve_provider_default_model_with_home(CliKind::Codex, &home).as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1487,5 +2738,174 @@ http_read_secs = 180
         assert_eq!(clamp_auto_compact_threshold_pct(80), 80);
         assert_eq!(clamp_auto_compact_threshold_pct(95), 95);
         assert_eq!(clamp_auto_compact_threshold_pct(100), 95);
+    }
+
+    fn write_opencode_models_cache(home: &Path) {
+        let dir = home.join(".cache/opencode");
+        fs::create_dir_all(&dir).expect("mkdir opencode cache");
+        fs::write(
+            dir.join("models.json"),
+            r#"{
+                "opencode-go": {
+                    "models": {
+                        "deepseek-v4.1-flash": {
+                            "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}],
+                            "canonical_model_id": "deepseek/deepseek-v4.1-flash-1017"
+                        },
+                        "mimo-v2.6-flash": {
+                            "reasoning_options": []
+                        }
+                    }
+                },
+                "opencode": {
+                    "models": {
+                        "test-model": {
+                            "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("write models cache");
+    }
+
+    #[test]
+    fn opencode_variant_falls_back_for_deepseek_medium() {
+        let home = env::temp_dir().join(format!("dingo-variant-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+
+        let resolved = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(resolved.model_arg, "opencode-go/deepseek-v4.1-flash#high");
+        assert_eq!(resolved.variant.as_deref(), Some("high"));
+        let warning = resolved.warning.expect("fallback warning");
+        assert!(warning.contains("medium"), "{warning}");
+        assert!(warning.contains("high"), "{warning}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_variant_supported_values_pass_through() {
+        let home = env::temp_dir().join(format!("dingo-variant-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+
+        let low = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::Low),
+        );
+        assert_eq!(low.model_arg, "opencode-go/deepseek-v4.1-flash#low");
+        assert_eq!(low.variant.as_deref(), Some("low"));
+        assert!(low.warning.is_none(), "{low:?}");
+
+        let high = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::High),
+        );
+        assert_eq!(high.model_arg, "opencode-go/deepseek-v4.1-flash#high");
+        assert!(high.warning.is_none(), "{high:?}");
+
+        let max = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::XHigh),
+        );
+        assert_eq!(max.model_arg, "opencode-go/deepseek-v4.1-flash#max");
+        assert!(max.warning.is_none(), "{max:?}");
+
+        let medium = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/test-model",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(medium.model_arg, "opencode-go/test-model#medium");
+        assert!(medium.warning.is_none(), "{medium:?}");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_variant_explicit_variant_is_preserved() {
+        let home = env::temp_dir().join(format!("dingo-variant-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+
+        let resolved = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash#low",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(resolved.model_arg, "opencode-go/deepseek-v4.1-flash#low");
+        assert_eq!(resolved.variant.as_deref(), Some("low"));
+        assert!(resolved.warning.is_none(), "{resolved:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_variant_missing_cache_falls_back_without_variant() {
+        let home = env::temp_dir().join(format!("dingo-variant-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).expect("mkdir empty home");
+
+        let resolved = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(resolved.model_arg, "opencode-go/deepseek-v4.1-flash");
+        assert_eq!(resolved.variant, None);
+        let warning = resolved.warning.expect("missing cache warning");
+        assert!(warning.contains("cached model metadata"), "{warning}");
+
+        let unknown = resolve_opencode_variant_with_home(
+            None,
+            "opencode-go/deepseek-v4.1-flash",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(unknown.model_arg, "opencode-go/deepseek-v4.1-flash");
+        assert!(unknown.warning.is_some());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn opencode_variant_resolves_provider_and_canonical_aliases() {
+        let home = env::temp_dir().join(format!("dingo-variant-{}", uuid::Uuid::new_v4()));
+        write_opencode_models_cache(&home);
+
+        let provider_alias = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode/deepseek-v4.1-flash",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(
+            provider_alias.model_arg,
+            "opencode/deepseek-v4.1-flash#high"
+        );
+        assert_eq!(provider_alias.variant.as_deref(), Some("high"));
+
+        let canonical_alias = resolve_opencode_variant_with_home(
+            Some(&home),
+            "deepseek/deepseek-v4.1-flash-1017",
+            Some(EffortLevel::Medium),
+        );
+        assert_eq!(
+            canonical_alias.model_arg,
+            "deepseek/deepseek-v4.1-flash-1017#high"
+        );
+
+        let unsupported = resolve_opencode_variant_with_home(
+            Some(&home),
+            "opencode-go/mimo-v2.6-flash",
+            Some(EffortLevel::High),
+        );
+        assert_eq!(unsupported.model_arg, "opencode-go/mimo-v2.6-flash");
+        assert!(unsupported.variant.is_none());
+        assert!(unsupported
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("no effort variants")));
+        let _ = fs::remove_dir_all(&home);
     }
 }

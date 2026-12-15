@@ -4,11 +4,13 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,11 +25,14 @@ pub use versions::{
 use crate::adapter::{adapter_for_with_model_effort, CliAdapter, CliKind};
 use crate::clock::now_ms;
 use crate::config::{
-    effort_for_role, load_role_instructions, user_home_dir, validate_role_name, ProjectConfig,
+    effort_for_role, load_persisted_role_overrides, load_role_instructions,
+    resolve_role_with_overrides, user_home_dir, validate_role_name, ProjectConfig, RoleModelConfig,
 };
 use crate::engine::{execute_run, parse_review_verdict, ReviewVerdict, RunOptions, RunStatus};
 use crate::permissions::{load_permission_policy, PermissionMode, PermissionPolicy};
-use crate::store::{NewWorkflowStep, RunRecord, SqliteStore};
+use crate::store::{
+    NewWorkflowStep, RunRecord, SqliteStore, WorkflowRunSnapshot, WorkflowStepSnapshot,
+};
 use crate::workspace::MergePolicy;
 
 /// Maximum UTF-8 bytes injected per upstream dependency output into downstream prompts.
@@ -91,6 +96,136 @@ pub struct WorkflowRunResult {
     pub workflow_name: String,
     pub steps: Vec<WorkflowStepOutcome>,
     pub succeeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+}
+
+/// Live authentication/availability result for one workflow backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAuthState {
+    pub provider: CliKind,
+    pub available: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl ProviderAuthState {
+    pub fn available(provider: CliKind, status: impl Into<String>) -> Self {
+        Self {
+            provider,
+            available: true,
+            status: status.into(),
+            hint: None,
+        }
+    }
+
+    pub fn unavailable(provider: CliKind, status: impl Into<String>, hint: Option<String>) -> Self {
+        Self {
+            provider,
+            available: false,
+            status: status.into(),
+            hint,
+        }
+    }
+}
+
+/// Preflight decision for a single workflow seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowSeatAction {
+    Run,
+    Substitute,
+    Skip,
+}
+
+/// Seat preview returned before a workflow starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSeatPreview {
+    pub step_id: String,
+    pub role: String,
+    pub requested_worker: CliKind,
+    pub worker: CliKind,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub available: bool,
+    pub action: WorkflowSeatAction,
+    #[serde(default)]
+    pub substituted_from: Option<CliKind>,
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Auth preflight report for a workflow: resolved seats, substitutions/skips, and warnings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPreflight {
+    pub workflow_name: String,
+    pub seats: Vec<WorkflowSeatPreview>,
+    pub warnings: Vec<String>,
+    pub runnable: bool,
+}
+
+impl WorkflowPreflight {
+    pub fn runnable_steps(&self) -> usize {
+        self.seats
+            .iter()
+            .filter(|seat| seat.action != WorkflowSeatAction::Skip)
+            .count()
+    }
+
+    pub fn skipped_steps(&self) -> usize {
+        self.seats
+            .iter()
+            .filter(|seat| seat.action == WorkflowSeatAction::Skip)
+            .count()
+    }
+
+    pub fn seat(&self, step_id: &str) -> Option<&WorkflowSeatPreview> {
+        self.seats.iter().find(|seat| seat.step_id == step_id)
+    }
+
+    /// Builds the execution policy applied by the workflow scheduler.
+    pub fn execution_policy(&self, fallback_workers: Vec<String>) -> WorkflowExecutionPolicy {
+        let mut policy = WorkflowExecutionPolicy {
+            fallback_workers,
+            ..WorkflowExecutionPolicy::default()
+        };
+        for seat in &self.seats {
+            match seat.action {
+                WorkflowSeatAction::Skip => {
+                    let reason = seat
+                        .warning
+                        .clone()
+                        .unwrap_or_else(|| "step skipped by preflight".to_owned());
+                    policy.skip_steps.insert(seat.step_id.clone(), reason);
+                }
+                WorkflowSeatAction::Run | WorkflowSeatAction::Substitute => {
+                    policy
+                        .step_workers
+                        .insert(seat.step_id.clone(), seat.worker);
+                    policy
+                        .step_models
+                        .insert(seat.step_id.clone(), seat.model.clone());
+                }
+            }
+        }
+        policy
+    }
+}
+
+/// Execution-time policy derived from preflight and `fallback_workers`.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowExecutionPolicy {
+    /// Ordered fallback workers tried when a step fails with an auth/expired-provider error.
+    pub fallback_workers: Vec<String>,
+    /// Effective worker per step (from routing and preflight substitutions).
+    pub step_workers: HashMap<String, CliKind>,
+    /// Effective model per step (including explicit `worker:model` fallback entries).
+    pub step_models: HashMap<String, Option<String>>,
+    /// Steps skipped before execution, mapped to their reason.
+    pub skip_steps: HashMap<String, String>,
 }
 
 /// Errors raised when validating, loading, persisting, or executing workflows.
@@ -270,12 +405,32 @@ fn best_of_n() -> WorkflowSpec {
     }
 }
 
+/// Parses one `fallback_workers` entry (`"worker"` or `"worker:model"`).
+fn parse_worker_spec(raw: &str) -> Option<(CliKind, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (worker, model) = match trimmed.split_once(':') {
+        Some((w, m)) => {
+            let m = m.trim();
+            (w.trim(), (!m.is_empty()).then(|| m.to_owned()))
+        }
+        None => (trimmed, None),
+    };
+    let kind = worker.parse::<CliKind>().ok()?;
+    Some((kind, model))
+}
+
 /// Distributes `council` seats (`a`/`b`/`c` and `vote_a`/`vote_b`/`vote_c`) across distinct
-/// configured backends when the step has no explicit `worker` override.
-pub fn resolve_council_step_worker(
+/// configured backends when the step has no explicit `worker` override, honoring role routing
+/// overrides (for example persisted `role-routing.json` entries) and role markdown files.
+pub fn resolve_council_step_worker_with_routing(
     spec_name: &str,
     step: &WorkflowStep,
     config: &ProjectConfig,
+    project_root: &Path,
+    role_overrides: &HashMap<String, RoleModelConfig>,
 ) -> Option<CliKind> {
     if step.worker.is_some() {
         return step.worker;
@@ -295,29 +450,479 @@ pub fn resolve_council_step_worker(
             pool.push(kind);
         }
     };
-    push_unique(config.resolve_role("planner").0);
+    push_unique(resolve_role_with_overrides(config, project_root, role_overrides, "planner").0);
     push_unique(config.defaults.worker);
     if let Some(reviewer) = config.defaults.reviewer {
         push_unique(reviewer);
     }
     for raw in &config.defaults.fallback_workers {
-        if let Ok(kind) = raw.parse::<CliKind>() {
+        if let Some((kind, _)) = parse_worker_spec(raw) {
             push_unique(kind);
         }
     }
-    let mut role_workers: Vec<(String, CliKind)> = config
-        .roles
-        .iter()
-        .filter_map(|(name, cfg)| cfg.worker.map(|w| (name.clone(), w)))
-        .collect();
-    role_workers.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, kind) in role_workers {
-        push_unique(kind);
+    let mut role_names: std::collections::BTreeSet<String> = config.roles.keys().cloned().collect();
+    role_names.extend(role_overrides.keys().map(|k| k.to_ascii_lowercase()));
+    for name in role_names {
+        push_unique(resolve_role_with_overrides(config, project_root, role_overrides, &name).0);
     }
     if pool.len() <= 1 {
         return None;
     }
     Some(pool[seat_idx % pool.len()])
+}
+
+/// Backwards-compatible council resolver for callers without project/override context.
+pub fn resolve_council_step_worker(
+    spec_name: &str,
+    step: &WorkflowStep,
+    config: &ProjectConfig,
+) -> Option<CliKind> {
+    resolve_council_step_worker_with_routing(
+        spec_name,
+        step,
+        config,
+        Path::new("."),
+        &HashMap::new(),
+    )
+}
+
+/// Resolves the effective `(worker, model)` for any workflow step, applying council seat
+/// distribution and role routing overrides.
+pub fn resolve_workflow_step_worker(
+    spec_name: &str,
+    step: &WorkflowStep,
+    config: &ProjectConfig,
+    project_root: &Path,
+    role_overrides: &HashMap<String, RoleModelConfig>,
+) -> (CliKind, Option<String>) {
+    let (role_worker, role_model) =
+        resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
+    if let Some(explicit) = step.worker {
+        return (
+            explicit,
+            (explicit == role_worker).then_some(role_model).flatten(),
+        );
+    }
+    if let Some(seat_worker) = resolve_council_step_worker_with_routing(
+        spec_name,
+        step,
+        config,
+        project_root,
+        role_overrides,
+    ) {
+        return (
+            seat_worker,
+            (seat_worker == role_worker).then_some(role_model).flatten(),
+        );
+    }
+    (role_worker, role_model)
+}
+
+fn cli_binary_on_path(name: &str) -> bool {
+    let resolved = crate::cli_shims::resolve_cli_binary(name);
+    resolved != Path::new(name)
+}
+
+fn env_or_keychain_present(env_var: &str, provider: &str) -> bool {
+    let in_env = std::env::var(env_var)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    in_env || crate::providers::read_provider_api_key(provider).is_some()
+}
+
+fn has_claude_credentials_file() -> bool {
+    user_home_dir()
+        .map(|home| home.join(".claude").join(".credentials.json").is_file())
+        .unwrap_or(false)
+}
+
+fn parse_claude_auth_status_logged_in(text: &str) -> Option<bool> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
+    value
+        .get("loggedIn")
+        .or_else(|| value.get("logged_in"))
+        .and_then(serde_json::Value::as_bool)
+}
+
+fn probe_claude_cli_auth() -> ProviderAuthState {
+    let kind = CliKind::Claude;
+    if !cli_binary_on_path("claude") {
+        return ProviderAuthState::unavailable(
+            kind,
+            "claude CLI not installed",
+            Some("install Claude Code CLI and run `claude auth login`".to_owned()),
+        );
+    }
+    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary("claude"));
+    cmd.args(["auth", "status"]);
+    cmd.env_remove("DINGO_RUN_ID");
+    let options = crate::process::RunCommandOptions {
+        wall_timeout: Some(Duration::from_secs(4)),
+        ..crate::process::RunCommandOptions::default()
+    };
+    if let Ok(out) = crate::process::run_command_capture(cmd, &options, None) {
+        let combined = format!("{}\n{}", out.stdout, out.stderr);
+        if let Some(logged_in) = parse_claude_auth_status_logged_in(&combined) {
+            return if logged_in {
+                ProviderAuthState::available(kind, "Claude CLI logged in")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "Claude CLI is not logged in (loggedIn:false)",
+                    Some("run `claude auth login` or configure a fallback worker".to_owned()),
+                )
+            };
+        }
+        let lower = combined.to_ascii_lowercase();
+        if lower.contains("not logged in")
+            || lower.contains("loggedin\":false")
+            || lower.contains("loggedin\": false")
+        {
+            return ProviderAuthState::unavailable(
+                kind,
+                "Claude CLI is not logged in",
+                Some("run `claude auth login` or configure a fallback worker".to_owned()),
+            );
+        }
+        if out.success() && lower.contains("logged in") {
+            return ProviderAuthState::available(kind, "Claude CLI logged in");
+        }
+    }
+    if has_claude_credentials_file() || env_or_keychain_present("ANTHROPIC_API_KEY", "anthropic") {
+        ProviderAuthState::available(kind, "Claude credentials found")
+    } else {
+        ProviderAuthState::unavailable(
+            kind,
+            "Claude CLI is not logged in",
+            Some("run `claude auth login` or configure a fallback worker".to_owned()),
+        )
+    }
+}
+
+/// Probes live provider authentication/availability for workflow preflight.
+pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
+    match kind {
+        CliKind::Claude => probe_claude_cli_auth(),
+        CliKind::ClaudeOauth => match crate::providers::resolve_claude_tokens() {
+            Ok(_) => ProviderAuthState::available(kind, "Claude OAuth token resolved"),
+            Err(err) => ProviderAuthState::unavailable(
+                kind,
+                format!("Claude OAuth not logged in or expired: {err}"),
+                Some("run `claude auth login` or configure a fallback worker".to_owned()),
+            ),
+        },
+        CliKind::Antigravity => match crate::providers::resolve_antigravity_token() {
+            Ok(_) => ProviderAuthState::available(kind, "Antigravity OAuth token resolved"),
+            Err(err) => ProviderAuthState::unavailable(
+                kind,
+                format!("Antigravity OAuth not logged in or expired: {err}"),
+                Some("run `agy auth login` or configure a fallback worker".to_owned()),
+            ),
+        },
+        CliKind::Agy => {
+            if !cli_binary_on_path("agy") {
+                return ProviderAuthState::unavailable(
+                    kind,
+                    "agy CLI not installed",
+                    Some("install Antigravity CLI and run `agy auth login`".to_owned()),
+                );
+            }
+            match crate::providers::resolve_antigravity_token() {
+                Ok(_) => ProviderAuthState::available(kind, "agy CLI and login ready"),
+                Err(err) => ProviderAuthState::unavailable(
+                    kind,
+                    format!("agy CLI is not logged in: {err}"),
+                    Some("run `agy auth login` or configure a fallback worker".to_owned()),
+                ),
+            }
+        }
+        CliKind::OpenCode => {
+            if cli_binary_on_path("opencode") {
+                ProviderAuthState::available(kind, "opencode CLI ready")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "opencode CLI not installed",
+                    Some("install opencode or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::Codex => {
+            if !cli_binary_on_path("codex") {
+                return ProviderAuthState::unavailable(
+                    kind,
+                    "codex CLI not installed",
+                    Some("install Codex CLI and log in, or configure a fallback worker".to_owned()),
+                );
+            }
+            let auth_file = user_home_dir()
+                .map(|home| home.join(".codex").join("auth.json").is_file())
+                .unwrap_or(false);
+            if auth_file || env_or_keychain_present("OPENAI_API_KEY", "openai") {
+                ProviderAuthState::available(kind, "codex CLI login found")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "codex CLI is not logged in",
+                    Some("run `codex login` or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::OpenAi => {
+            if env_or_keychain_present("OPENAI_API_KEY", "openai") {
+                ProviderAuthState::available(kind, "OpenAI API key configured")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "OPENAI_API_KEY is missing",
+                    Some("set OPENAI_API_KEY or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::OpenRouter => {
+            if env_or_keychain_present("OPENROUTER_API_KEY", "openrouter") {
+                ProviderAuthState::available(kind, "OpenRouter API key configured")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "OPENROUTER_API_KEY is missing",
+                    Some("set OPENROUTER_API_KEY or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::DeepSeek => {
+            if env_or_keychain_present("DEEPSEEK_API_KEY", "deepseek") {
+                ProviderAuthState::available(kind, "DeepSeek API key configured")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "DEEPSEEK_API_KEY is missing",
+                    Some("set DEEPSEEK_API_KEY or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::Anthropic => {
+            if env_or_keychain_present("ANTHROPIC_API_KEY", "anthropic") {
+                ProviderAuthState::available(kind, "Anthropic API key configured")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "ANTHROPIC_API_KEY is missing",
+                    Some("set ANTHROPIC_API_KEY or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::Refuseless => {
+            if env_or_keychain_present("REFUSELESS_API_KEY", "refuseless") {
+                ProviderAuthState::available(kind, "Refuseless API key configured")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "REFUSELESS_API_KEY is missing",
+                    Some("set REFUSELESS_API_KEY or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+        CliKind::Ollama => {
+            let up = TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], 11434)),
+                Duration::from_millis(120),
+            )
+            .is_ok();
+            if up {
+                ProviderAuthState::available(kind, "Ollama local server running")
+            } else {
+                ProviderAuthState::unavailable(
+                    kind,
+                    "Ollama local server not running",
+                    Some("start `ollama serve` or configure a fallback worker".to_owned()),
+                )
+            }
+        }
+    }
+}
+
+/// Plans seats for `spec` using live provider availability: unavailable providers are substituted
+/// with an available configured fallback worker, or skipped (with dependents blocked).
+pub fn preflight_workflow<F>(
+    config: &ProjectConfig,
+    project_root: &Path,
+    spec: &WorkflowSpec,
+    role_overrides: &HashMap<String, RoleModelConfig>,
+    probe: &F,
+) -> Result<WorkflowPreflight, WorkflowError>
+where
+    F: Fn(CliKind) -> ProviderAuthState,
+{
+    validate_workflow(spec)?;
+    let waves = topological_waves(&spec.steps)?;
+    let mut probe_cache: HashMap<CliKind, ProviderAuthState> = HashMap::new();
+    let mut probe_cached = |kind: CliKind| -> ProviderAuthState {
+        probe_cache
+            .entry(kind)
+            .or_insert_with(|| probe(kind))
+            .clone()
+    };
+
+    let mut seats: Vec<WorkflowSeatPreview> = Vec::with_capacity(spec.steps.len());
+    let mut warnings: Vec<String> = Vec::new();
+    for step in &spec.steps {
+        let (requested_worker, requested_model) =
+            resolve_workflow_step_worker(&spec.name, step, config, project_root, role_overrides);
+        let state = probe_cached(requested_worker);
+        if state.available {
+            seats.push(WorkflowSeatPreview {
+                step_id: step.id.clone(),
+                role: step.role.clone(),
+                requested_worker,
+                worker: requested_worker,
+                model: requested_model,
+                available: true,
+                action: WorkflowSeatAction::Run,
+                substituted_from: None,
+                blocked_by: Vec::new(),
+                warning: None,
+            });
+            continue;
+        }
+
+        let mut replacement: Option<(CliKind, Option<String>)> = None;
+        for raw in &config.defaults.fallback_workers {
+            let Some((kind, explicit_model)) = parse_worker_spec(raw) else {
+                continue;
+            };
+            if kind == requested_worker {
+                continue;
+            }
+            if probe_cached(kind).available {
+                replacement = Some((kind, explicit_model));
+                break;
+            }
+        }
+
+        let detail = match state.hint.as_deref() {
+            Some(hint) => format!("{} ({hint})", state.status),
+            None => state.status.clone(),
+        };
+        if let Some((fallback_worker, fallback_model)) = replacement {
+            let warning = format!(
+                "step '{}': {} is unavailable — {detail}; substituting fallback worker {}",
+                step.id, requested_worker, fallback_worker
+            );
+            warnings.push(warning.clone());
+            seats.push(WorkflowSeatPreview {
+                step_id: step.id.clone(),
+                role: step.role.clone(),
+                requested_worker,
+                worker: fallback_worker,
+                model: fallback_model,
+                available: true,
+                action: WorkflowSeatAction::Substitute,
+                substituted_from: Some(requested_worker),
+                blocked_by: Vec::new(),
+                warning: Some(warning),
+            });
+        } else {
+            let warning = format!(
+                "step '{}': {} is unavailable — {detail}; no configured fallback worker is available, step will be skipped",
+                step.id, requested_worker
+            );
+            warnings.push(warning.clone());
+            seats.push(WorkflowSeatPreview {
+                step_id: step.id.clone(),
+                role: step.role.clone(),
+                requested_worker,
+                worker: requested_worker,
+                model: requested_model,
+                available: false,
+                action: WorkflowSeatAction::Skip,
+                substituted_from: None,
+                blocked_by: Vec::new(),
+                warning: Some(warning),
+            });
+        }
+    }
+
+    let index_by_id: HashMap<String, usize> = seats
+        .iter()
+        .enumerate()
+        .map(|(idx, seat)| (seat.step_id.clone(), idx))
+        .collect();
+    for wave in &waves {
+        for step in wave {
+            let Some(&idx) = index_by_id.get(&step.id) else {
+                continue;
+            };
+            if seats[idx].action == WorkflowSeatAction::Skip {
+                continue;
+            }
+            let blocked: Vec<String> = step
+                .depends_on
+                .iter()
+                .filter(|dep| {
+                    index_by_id
+                        .get(*dep)
+                        .is_some_and(|&dep_idx| seats[dep_idx].action == WorkflowSeatAction::Skip)
+                })
+                .cloned()
+                .collect();
+            if blocked.is_empty() {
+                continue;
+            }
+            let warning = format!(
+                "step '{}' is blocked by skipped dependency: {}",
+                step.id,
+                blocked.join(", ")
+            );
+            warnings.push(warning.clone());
+            let seat = &mut seats[idx];
+            seat.available = false;
+            seat.action = WorkflowSeatAction::Skip;
+            seat.blocked_by = blocked;
+            seat.warning = Some(warning);
+        }
+    }
+
+    let runnable = seats
+        .iter()
+        .any(|seat| seat.action != WorkflowSeatAction::Skip);
+    Ok(WorkflowPreflight {
+        workflow_name: spec.name.clone(),
+        seats,
+        warnings,
+        runnable,
+    })
+}
+
+/// Live preflight for a named workflow using persisted `role-routing.json` overrides.
+pub fn preflight_workflow_live(
+    project_root: &Path,
+    data_dir: &Path,
+    workflow_name: Option<&str>,
+) -> Result<WorkflowPreflight, WorkflowError> {
+    let config = ProjectConfig::load_from_dir(project_root)
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
+        .unwrap_or_default();
+    let resolved_name = workflow_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.default_workflow_name())
+        .to_owned();
+    let spec = load_workflow(project_root, &resolved_name)
+        .ok_or_else(|| WorkflowError::NotFound(resolved_name.clone()))?;
+    let role_overrides = load_persisted_role_overrides(data_dir);
+    preflight_workflow(
+        &config,
+        project_root,
+        &spec,
+        &role_overrides,
+        &probe_provider_availability,
+    )
 }
 
 /// Returns built-in workflow presets.
@@ -1008,6 +1613,223 @@ where
     F: Fn(&WorkflowStep, String, Option<String>) -> Result<RunRecord, String> + Sync,
     H: Fn(WorkflowStepEvent) + Sync,
 {
+    execute_workflow_with_policy(
+        spec,
+        task,
+        root_parent_run_id,
+        cancel_flag,
+        &WorkflowExecutionPolicy::default(),
+        runner,
+        on_step_event,
+    )
+}
+
+/// Returns true when an error/message indicates an expired/unauthorized provider session that
+/// should trigger fallback rather than marking the workflow step permanently failed.
+pub fn is_auth_failure_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let direct_needles = [
+        "401",
+        "unauthorized",
+        "unauthenticated",
+        "invalid_grant",
+        "invalid_token",
+        "token_expired",
+        "authentication_error",
+        "authentication failed",
+        "authentication error",
+        "auth failed",
+        "auth error",
+        "not logged in",
+        "loggedin\":false",
+        "loggedin\": false",
+        "logged out",
+        "re-authenticate",
+        "auth login",
+        "please run /login",
+        "please log in",
+        "login required",
+        "session expired",
+        "session has expired",
+        "expired session",
+        "invalid api key",
+        "api key missing",
+        "api key expired",
+        "credentials missing",
+        "credentials not found",
+        "credentials expired",
+        "credentials have expired",
+        "credential expired",
+        "oauth expired",
+        "oauth token expired",
+        "oauth token has expired",
+        "oauth token is expired",
+        "oauth2 token expired",
+        "token expired",
+        "token has expired",
+        "token is expired",
+        "expired token",
+        "access token expired",
+        "access token has expired",
+        "refresh token expired",
+        "refresh token has expired",
+        "jwt expired",
+        "token refresh failed",
+        "oauth refresh failed",
+        "oauth token refresh failed",
+    ];
+    if direct_needles.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    let mentions_auth_subject = lower.contains("oauth")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("session")
+        || lower.contains("api key")
+        || lower.contains("api_key")
+        || lower.contains("authentication");
+    let mentions_auth_failure = lower.contains("expir")
+        || lower.contains("invalid")
+        || lower.contains("revoked")
+        || lower.contains("revok")
+        || lower.contains("denied")
+        || lower.contains("missing")
+        || lower.contains("not found")
+        || lower.contains("refresh failed")
+        || lower.contains("unauthorized");
+    mentions_auth_subject && mentions_auth_failure
+}
+
+fn auth_failure_text(record: &RunRecord) -> Option<String> {
+    if record.status != RunStatus::Failed {
+        return None;
+    }
+    record
+        .error
+        .as_deref()
+        .into_iter()
+        .chain(record.summary.as_deref())
+        .find(|text| is_auth_failure_message(text))
+        .map(str::to_owned)
+}
+
+fn next_auth_fallback_worker(
+    fallback_workers: &[String],
+    attempted: &HashSet<CliKind>,
+) -> Option<(CliKind, Option<String>)> {
+    for raw in fallback_workers {
+        let Some((kind, model)) = parse_worker_spec(raw) else {
+            continue;
+        };
+        if !attempted.contains(&kind) {
+            return Some((kind, model));
+        }
+    }
+    None
+}
+
+fn run_step_with_auth_fallback_model<F>(
+    step: &WorkflowStep,
+    model: Option<String>,
+    prompt: &str,
+    parent: Option<String>,
+    fallback_workers: &[String],
+    runner: &F,
+) -> Result<RunRecord, String>
+where
+    F: Fn(&WorkflowStep, Option<&str>, String, Option<String>) -> Result<RunRecord, String> + Sync,
+{
+    let mut attempted: HashSet<CliKind> = HashSet::new();
+    if let Some(kind) = step.worker {
+        attempted.insert(kind);
+    }
+    let mut active_step = step.clone();
+    let mut active_model = model;
+    loop {
+        let result = runner(
+            &active_step,
+            active_model.as_deref(),
+            prompt.to_owned(),
+            parent.clone(),
+        );
+        match result {
+            Ok(record) => {
+                if auth_failure_text(&record).is_some() {
+                    if let Some((next, next_model)) =
+                        next_auth_fallback_worker(fallback_workers, &attempted)
+                    {
+                        attempted.insert(next);
+                        active_step.worker = Some(next);
+                        active_model = next_model;
+                        continue;
+                    }
+                }
+                return Ok(record);
+            }
+            Err(err) => {
+                if is_auth_failure_message(&err) {
+                    if let Some((next, next_model)) =
+                        next_auth_fallback_worker(fallback_workers, &attempted)
+                    {
+                        attempted.insert(next);
+                        active_step.worker = Some(next);
+                        active_model = next_model;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Executes a workflow DAG wave-by-wave applying a preflight/fallback policy.
+///
+/// Independent steps continue when a seat fails; only transitive dependents of failed or
+/// preflight-skipped steps are skipped. Failed steps with auth/expired-provider errors are
+/// retried on configured `fallback_workers` before failing.
+pub fn execute_workflow_with_policy<F, H>(
+    spec: &WorkflowSpec,
+    task: &str,
+    root_parent_run_id: Option<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    policy: &WorkflowExecutionPolicy,
+    runner: &F,
+    on_step_event: &H,
+) -> Result<WorkflowRunResult, WorkflowError>
+where
+    F: Fn(&WorkflowStep, String, Option<String>) -> Result<RunRecord, String> + Sync,
+    H: Fn(WorkflowStepEvent) + Sync,
+{
+    let model_runner =
+        |step: &WorkflowStep, _model: Option<&str>, prompt: String, parent: Option<String>| {
+            runner(step, prompt, parent)
+        };
+    execute_workflow_with_policy_and_model(
+        spec,
+        task,
+        root_parent_run_id,
+        cancel_flag,
+        policy,
+        &model_runner,
+        on_step_event,
+    )
+}
+
+/// Like [`execute_workflow_with_policy`] but passes the resolved model override to the runner.
+pub fn execute_workflow_with_policy_and_model<F, H>(
+    spec: &WorkflowSpec,
+    task: &str,
+    root_parent_run_id: Option<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    policy: &WorkflowExecutionPolicy,
+    runner: &F,
+    on_step_event: &H,
+) -> Result<WorkflowRunResult, WorkflowError>
+where
+    F: Fn(&WorkflowStep, Option<&str>, String, Option<String>) -> Result<RunRecord, String> + Sync,
+    H: Fn(WorkflowStepEvent) + Sync,
+{
     validate_workflow(spec)?;
     let waves = topological_waves(&spec.steps)?;
 
@@ -1015,6 +1837,8 @@ where
     let mut dep_run_ids: HashMap<String, String> = HashMap::new();
     let mut dep_meta: HashMap<String, DepExecutionMeta> = HashMap::new();
     let mut outcomes = Vec::new();
+    let mut failed_steps: HashSet<String> = HashSet::new();
+    let mut blocked_steps: HashSet<String> = HashSet::new();
 
     for wave in waves {
         if cancel_flag
@@ -1025,48 +1849,82 @@ where
         }
 
         let is_parallel_wave = wave.len() > 1;
-        let prepared: Vec<(WorkflowStep, String, Option<String>)> = wave
-            .iter()
-            .map(|&step| {
-                let mut effective_step = step.clone();
-                if is_parallel_wave {
-                    effective_step.isolated = true;
-                }
+        let mut prepared: Vec<(WorkflowStep, Option<String>, String, Option<String>)> = Vec::new();
+        for &step in &wave {
+            if let Some(reason) = policy.skip_steps.get(&step.id) {
+                blocked_steps.insert(step.id.clone());
+                on_step_event(WorkflowStepEvent::Finished {
+                    step_id: step.id.clone(),
+                    run_id: None,
+                    status: "skipped".to_owned(),
+                    finished_at_ms: now_ms(),
+                    error: Some(reason.clone()),
+                });
+                continue;
+            }
+            if let Some(failed_dep) = step
+                .depends_on
+                .iter()
+                .find(|dep| failed_steps.contains(*dep) || blocked_steps.contains(*dep))
+            {
+                let reason = if failed_steps.contains(failed_dep) {
+                    format!("blocked by failed dependency '{failed_dep}'")
+                } else {
+                    format!("blocked by skipped dependency '{failed_dep}'")
+                };
+                blocked_steps.insert(step.id.clone());
+                on_step_event(WorkflowStepEvent::Finished {
+                    step_id: step.id.clone(),
+                    run_id: None,
+                    status: "skipped".to_owned(),
+                    finished_at_ms: now_ms(),
+                    error: Some(reason),
+                });
+                continue;
+            }
 
-                let deps: Vec<(String, String)> = effective_step
-                    .depends_on
-                    .iter()
-                    .map(|dep_id| {
-                        let txt = dep_outputs_map
-                            .get(dep_id)
-                            .cloned()
-                            .unwrap_or_else(|| "(no output)".to_owned());
-                        (dep_id.clone(), txt)
-                    })
-                    .collect();
-                let mut rendered = render_step_prompt(&effective_step.prompt_template, task, &deps);
-                if let Some(isolated_note) =
-                    collect_isolated_dependency_context(&effective_step, &dep_meta)
-                {
-                    rendered.push_str(&isolated_note);
-                }
-                if is_review_step(&effective_step)
-                    && !rendered.to_ascii_uppercase().contains("VERDICT:")
-                {
-                    rendered.push_str(
-                        "\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.",
-                    );
-                }
+            let mut effective_step = step.clone();
+            if let Some(worker) = policy.step_workers.get(&step.id) {
+                effective_step.worker = Some(*worker);
+            }
+            if is_parallel_wave {
+                effective_step.isolated = true;
+            }
+            let step_model = policy.step_models.get(&step.id).cloned().unwrap_or(None);
 
-                let step_parent = effective_step
-                    .depends_on
-                    .first()
-                    .and_then(|first_dep| dep_run_ids.get(first_dep))
-                    .cloned()
-                    .or_else(|| root_parent_run_id.clone());
-                (effective_step, rendered, step_parent)
-            })
-            .collect();
+            let deps: Vec<(String, String)> = effective_step
+                .depends_on
+                .iter()
+                .map(|dep_id| {
+                    let txt = dep_outputs_map
+                        .get(dep_id)
+                        .cloned()
+                        .unwrap_or_else(|| "(no output)".to_owned());
+                    (dep_id.clone(), txt)
+                })
+                .collect();
+            let mut rendered = render_step_prompt(&effective_step.prompt_template, task, &deps);
+            if let Some(isolated_note) =
+                collect_isolated_dependency_context(&effective_step, &dep_meta)
+            {
+                rendered.push_str(&isolated_note);
+            }
+            if is_review_step(&effective_step)
+                && !rendered.to_ascii_uppercase().contains("VERDICT:")
+            {
+                rendered.push_str(
+                    "\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.",
+                );
+            }
+
+            let step_parent = effective_step
+                .depends_on
+                .first()
+                .and_then(|first_dep| dep_run_ids.get(first_dep))
+                .cloned()
+                .or_else(|| root_parent_run_id.clone());
+            prepared.push((effective_step, step_model, rendered, step_parent));
+        }
 
         enum WaveStepExecution {
             Finished(WorkflowStep, Box<Result<RunRecord, String>>),
@@ -1077,14 +1935,21 @@ where
             thread::scope(|scope| {
                 let handles: Vec<_> = prepared
                     .into_iter()
-                    .map(|(step, prompt, parent)| {
+                    .map(|(step, model, prompt, parent)| {
                         let step_for_thread = step.clone();
                         let handle = scope.spawn(move || {
                             on_step_event(WorkflowStepEvent::Started {
                                 step_id: step_for_thread.id.clone(),
                                 started_at_ms: now_ms(),
                             });
-                            runner(&step_for_thread, prompt, parent)
+                            run_step_with_auth_fallback_model(
+                                &step_for_thread,
+                                model,
+                                &prompt,
+                                parent,
+                                &policy.fallback_workers,
+                                runner,
+                            )
                         });
                         (step, handle)
                     })
@@ -1102,18 +1967,24 @@ where
         } else {
             prepared
                 .into_iter()
-                .map(|(step, prompt, parent)| {
+                .map(|(step, model, prompt, parent)| {
                     on_step_event(WorkflowStepEvent::Started {
                         step_id: step.id.clone(),
                         started_at_ms: now_ms(),
                     });
-                    let res = runner(&step, prompt, parent);
+                    let res = run_step_with_auth_fallback_model(
+                        &step,
+                        model,
+                        &prompt,
+                        parent,
+                        &policy.fallback_workers,
+                        runner,
+                    );
                     WaveStepExecution::Finished(step, Box::new(res))
                 })
                 .collect()
         };
 
-        let mut wave_failed = false;
         let mut wave_cancelled = false;
         let mut first_panic: Option<(String, String)> = None;
 
@@ -1131,7 +2002,7 @@ where
                     if first_panic.is_none() {
                         first_panic = Some((step.id.clone(), message));
                     }
-                    wave_failed = true;
+                    failed_steps.insert(step.id.clone());
                 }
                 WaveStepExecution::Finished(step, boxed) => match *boxed {
                     Ok(record) => {
@@ -1183,14 +2054,14 @@ where
                         let mut final_error = record.error;
 
                         if final_status == RunStatus::Failed {
-                            wave_failed = true;
+                            failed_steps.insert(step.id.clone());
                         } else if is_review_step(&step) {
                             if let ReviewVerdict::Reject(reason) =
                                 parse_workflow_review_verdict(&text_output)
                             {
                                 final_status = RunStatus::Failed;
                                 final_error = Some(format!("review rejected: {reason}"));
-                                wave_failed = true;
+                                failed_steps.insert(step.id.clone());
                             }
                         }
 
@@ -1212,7 +2083,7 @@ where
                         });
                     }
                     Err(err) => {
-                        wave_failed = true;
+                        failed_steps.insert(step.id.clone());
                         on_step_event(WorkflowStepEvent::Finished {
                             step_id: step.id.clone(),
                             run_id: None,
@@ -1248,20 +2119,13 @@ where
         {
             return Err(WorkflowError::Cancelled);
         }
-
-        if wave_failed {
-            return Ok(WorkflowRunResult {
-                workflow_name: spec.name.clone(),
-                steps: outcomes,
-                succeeded: false,
-            });
-        }
     }
 
     Ok(WorkflowRunResult {
         workflow_name: spec.name.clone(),
         steps: outcomes,
-        succeeded: true,
+        succeeded: failed_steps.is_empty() && blocked_steps.is_empty(),
+        workflow_run_id: None,
     })
 }
 
@@ -1270,19 +2134,29 @@ fn build_workflow_step_run_options(
     project_root: &Path,
     data_dir: &Path,
     config: &ProjectConfig,
+    role_overrides: &HashMap<String, RoleModelConfig>,
     policy: &PermissionPolicy,
     step: &WorkflowStep,
+    model_override: Option<&str>,
     prompt: String,
     step_parent: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> (RunOptions, Option<String>, Option<Box<dyn CliAdapter>>) {
     let (mut active_worker, mut active_model) =
-        config.resolve_role_with_file(project_root, &step.role);
+        resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
     if let Some(override_w) = step.worker {
         if override_w != active_worker {
             active_model = None;
         }
         active_worker = override_w;
+    }
+    if let Some(model) = model_override {
+        let trimmed = model.trim();
+        active_model = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
     }
 
     let review_step = is_review_step(step);
@@ -1291,7 +2165,8 @@ fn build_workflow_step_run_options(
         step_policy.mode = PermissionMode::ReadOnly;
     }
 
-    let (rev_worker, rev_model) = config.resolve_role("reviewer");
+    let (rev_worker, rev_model) =
+        resolve_role_with_overrides(config, project_root, role_overrides, "reviewer");
     let skip_nested_review = review_step || step.no_review;
     let reviewer_adapter = if skip_nested_review {
         None
@@ -1373,24 +2248,63 @@ pub fn execute_workflow_direct_cancellable(
     let config = ProjectConfig::load_from_dir(project_root)
         .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
         .unwrap_or_default();
-    let policy = load_permission_policy(project_root);
+    let role_overrides = load_persisted_role_overrides(data_dir);
+    let preflight = preflight_workflow(
+        &config,
+        project_root,
+        &spec,
+        &role_overrides,
+        &probe_provider_availability,
+    )?;
+    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
+    let permission_policy = load_permission_policy(project_root);
+
+    let wf_run_id = uuid::Uuid::new_v4().to_string();
+    let planned_steps = planned_workflow_steps(&spec)?;
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        let _ = store.create_workflow_run(
+            &wf_run_id,
+            &spec.name,
+            task,
+            project_root,
+            parent_run_id.as_deref(),
+            &planned_steps,
+            now_ms(),
+        );
+    }
 
     let step_cancel = cancel_flag.clone();
-    execute_workflow_with_runner_cancellable(
+    let hook_data_dir = data_dir.to_path_buf();
+    let hook_wf_id = wf_run_id.clone();
+    let res = execute_workflow_with_policy_and_model(
         &spec,
         task,
         parent_run_id,
         cancel_flag,
-        &|step, prompt, step_parent| {
+        &execution_policy,
+        &|step, model, prompt, step_parent| {
             let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
             let mut effective_step = step.clone();
-            effective_step.worker = resolve_council_step_worker(&spec.name, step, &config);
+            if effective_step.worker.is_none() {
+                effective_step.worker = Some(
+                    resolve_workflow_step_worker(
+                        &spec.name,
+                        step,
+                        &config,
+                        project_root,
+                        &role_overrides,
+                    )
+                    .0,
+                );
+            }
             let (mut options, active_model, reviewer_adapter) = build_workflow_step_run_options(
                 project_root,
                 data_dir,
                 &config,
-                &policy,
+                &role_overrides,
+                &permission_policy,
                 &effective_step,
+                model,
                 prompt,
                 step_parent,
                 step_cancel.clone(),
@@ -1413,7 +2327,627 @@ pub fn execute_workflow_direct_cancellable(
             )
             .map_err(|e| e.to_string())
         },
+        &|event| {
+            if let Ok(store) = SqliteStore::open(&hook_data_dir.join("state.db")) {
+                match event {
+                    WorkflowStepEvent::Started {
+                        step_id,
+                        started_at_ms,
+                    } => {
+                        let _ = store.mark_workflow_step_started(
+                            &hook_wf_id,
+                            &step_id,
+                            None,
+                            started_at_ms,
+                        );
+                    }
+                    WorkflowStepEvent::Finished {
+                        step_id,
+                        run_id,
+                        status,
+                        finished_at_ms,
+                        error,
+                    } => {
+                        let _ = store.mark_workflow_step_finished(
+                            &hook_wf_id,
+                            &step_id,
+                            run_id.as_deref(),
+                            &status,
+                            finished_at_ms,
+                            error.as_deref(),
+                        );
+                    }
+                }
+            }
+        },
+    );
+
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        let final_status = match &res {
+            Ok(outcome) if outcome.succeeded => "completed",
+            Ok(_) => "failed",
+            Err(WorkflowError::Cancelled) => "cancelled",
+            Err(_) => "failed",
+        };
+        let _ = store.finish_workflow_run(&wf_run_id, final_status, now_ms());
+    }
+    res.map(|mut outcome| {
+        outcome.workflow_run_id = Some(wf_run_id);
+        outcome
+    })
+}
+
+/// Context needed to retry a single failed/skipped workflow step from persisted state.
+#[derive(Debug, Clone)]
+pub struct WorkflowRetryContext {
+    pub workflow_run_id: String,
+    pub workflow_name: String,
+    pub task: String,
+    pub project_root: PathBuf,
+    pub parent_run_id: Option<String>,
+    pub step: WorkflowStep,
+    pub completed_outputs: HashMap<String, String>,
+    pub completed_run_ids: HashMap<String, String>,
+}
+
+fn load_workflow_snapshot_by_id(
+    data_dir: &Path,
+    workflow_run_id: &str,
+) -> Option<WorkflowRunSnapshot> {
+    let conn = rusqlite::Connection::open(data_dir.join("state.db")).ok()?;
+    let (workflow_name, task, project_root_str, parent_run_id, status, created_at_ms, finished_at_ms): (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        Option<i64>,
+    ) = conn
+        .query_row(
+            r#"
+            SELECT workflow_name, task, project_root, parent_run_id, status, created_at_ms, finished_at_ms
+            FROM workflow_runs
+            WHERE id = ?1
+            "#,
+            rusqlite::params![workflow_run_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .ok()?;
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT step_id, role, depends_on_json, wave, ord, status, run_id,
+                   queued_at_ms, started_at_ms, finished_at_ms, error
+            FROM workflow_step_runs
+            WHERE workflow_run_id = ?1
+            ORDER BY wave ASC, ord ASC, step_id ASC
+            "#,
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![workflow_run_id], |row| {
+            let depends_on_json: String = row.get(2)?;
+            let depends_on: Vec<String> =
+                serde_json::from_str(&depends_on_json).unwrap_or_default();
+            let wave_i64: i64 = row.get(3)?;
+            let ord_i64: i64 = row.get(4)?;
+            Ok(WorkflowStepSnapshot {
+                step_id: row.get(0)?,
+                role: row.get(1)?,
+                depends_on,
+                wave: usize::try_from(wave_i64.max(0)).unwrap_or(0),
+                ord: usize::try_from(ord_i64.max(0)).unwrap_or(0),
+                status: row.get(5)?,
+                run_id: row.get(6)?,
+                queued_at_ms: row.get(7)?,
+                started_at_ms: row.get(8)?,
+                finished_at_ms: row.get(9)?,
+                error: row.get(10)?,
+            })
+        })
+        .ok()?;
+    let mut steps = Vec::new();
+    for row in rows {
+        steps.push(row.ok()?);
+    }
+    Some(WorkflowRunSnapshot {
+        id: workflow_run_id.to_owned(),
+        workflow_name,
+        task,
+        project_root: PathBuf::from(project_root_str),
+        parent_run_id,
+        status,
+        created_at_ms,
+        finished_at_ms,
+        steps,
+    })
+}
+
+/// Loads persisted workflow state for retrying `step_id` within the workflow associated with
+/// `run_id` (workflow run id, parent session run id, or one of its step run ids).
+pub fn load_workflow_retry_context(
+    data_dir: &Path,
+    run_id: &str,
+    step_id: &str,
+) -> Result<WorkflowRetryContext, WorkflowError> {
+    let store = SqliteStore::open(&data_dir.join("state.db"))
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?;
+    let snapshot_opt = store
+        .find_workflow_run_for_session(run_id)
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
+        .or_else(|| load_workflow_snapshot_by_id(data_dir, run_id));
+    let snapshot = snapshot_opt
+        .ok_or_else(|| WorkflowError::NotFound(format!("workflow run for '{run_id}' not found")))?;
+    let step_snapshot = snapshot
+        .steps
+        .iter()
+        .find(|step| step.step_id == step_id)
+        .ok_or_else(|| {
+            WorkflowError::InvalidStep(format!(
+                "step '{step_id}' not found in workflow '{}'",
+                snapshot.workflow_name
+            ))
+        })?;
+    if matches!(step_snapshot.status.as_str(), "pending" | "running") {
+        return Err(WorkflowError::ExecutionFailed(format!(
+            "step '{step_id}' is still {}; wait for it to finish before retrying",
+            step_snapshot.status
+        )));
+    }
+    if matches!(
+        step_snapshot.status.as_str(),
+        "completed" | "ready_for_merge"
+    ) {
+        return Err(WorkflowError::ExecutionFailed(format!(
+            "step '{step_id}' already completed; retry only applies to failed/skipped/cancelled steps"
+        )));
+    }
+    let spec = load_workflow(&snapshot.project_root, &snapshot.workflow_name)
+        .ok_or_else(|| WorkflowError::NotFound(snapshot.workflow_name.clone()))?;
+    let step = spec
+        .steps
+        .iter()
+        .find(|step| step.id == step_id)
+        .cloned()
+        .ok_or_else(|| {
+            WorkflowError::InvalidStep(format!(
+                "step '{step_id}' is not defined in workflow '{}'",
+                spec.name
+            ))
+        })?;
+    let mut completed_outputs = HashMap::new();
+    let mut completed_run_ids = HashMap::new();
+    for prior in &snapshot.steps {
+        if !matches!(prior.status.as_str(), "completed" | "ready_for_merge") {
+            continue;
+        }
+        let Some(prior_run_id) = prior.run_id.as_deref() else {
+            continue;
+        };
+        let output = store
+            .find_run_by_prefix(prior_run_id)
+            .ok()
+            .flatten()
+            .map(|record| record.summary.or(record.error).unwrap_or_default())
+            .unwrap_or_default();
+        completed_outputs.insert(prior.step_id.clone(), output);
+        completed_run_ids.insert(prior.step_id.clone(), prior_run_id.to_owned());
+    }
+    Ok(WorkflowRetryContext {
+        workflow_run_id: snapshot.id,
+        workflow_name: snapshot.workflow_name,
+        task: snapshot.task,
+        project_root: snapshot.project_root,
+        parent_run_id: snapshot.parent_run_id,
+        step,
+        completed_outputs,
+        completed_run_ids,
+    })
+}
+
+/// Retries a single workflow step using completed step outputs for dependency prompt rendering.
+#[allow(clippy::too_many_arguments)]
+pub fn retry_workflow_step_with_runner<F>(
+    spec: &WorkflowSpec,
+    task: &str,
+    root_parent_run_id: Option<String>,
+    completed_outputs: &HashMap<String, String>,
+    completed_run_ids: &HashMap<String, String>,
+    step_id: &str,
+    fallback_workers: &[String],
+    runner: &F,
+) -> Result<WorkflowRunResult, WorkflowError>
+where
+    F: Fn(&WorkflowStep, String, Option<String>) -> Result<RunRecord, String> + Sync,
+{
+    let policy = WorkflowExecutionPolicy {
+        fallback_workers: fallback_workers.to_vec(),
+        ..WorkflowExecutionPolicy::default()
+    };
+    retry_workflow_step_with_policy(
+        spec,
+        task,
+        root_parent_run_id,
+        completed_outputs,
+        completed_run_ids,
+        step_id,
+        &policy,
+        runner,
+        &|_| {},
     )
+}
+
+/// Retries one step of `spec` with a preflight/fallback policy and lifecycle hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn retry_workflow_step_with_policy<F, H>(
+    spec: &WorkflowSpec,
+    task: &str,
+    root_parent_run_id: Option<String>,
+    completed_outputs: &HashMap<String, String>,
+    completed_run_ids: &HashMap<String, String>,
+    step_id: &str,
+    policy: &WorkflowExecutionPolicy,
+    runner: &F,
+    on_step_event: &H,
+) -> Result<WorkflowRunResult, WorkflowError>
+where
+    F: Fn(&WorkflowStep, String, Option<String>) -> Result<RunRecord, String> + Sync,
+    H: Fn(WorkflowStepEvent) + Sync,
+{
+    let model_runner =
+        |step: &WorkflowStep, _model: Option<&str>, prompt: String, parent: Option<String>| {
+            runner(step, prompt, parent)
+        };
+    retry_workflow_step_with_policy_and_model(
+        spec,
+        task,
+        root_parent_run_id,
+        completed_outputs,
+        completed_run_ids,
+        step_id,
+        policy,
+        &model_runner,
+        on_step_event,
+    )
+}
+
+/// Like [`retry_workflow_step_with_policy`] but passes the resolved model override to the runner.
+#[allow(clippy::too_many_arguments)]
+pub fn retry_workflow_step_with_policy_and_model<F, H>(
+    spec: &WorkflowSpec,
+    task: &str,
+    root_parent_run_id: Option<String>,
+    completed_outputs: &HashMap<String, String>,
+    completed_run_ids: &HashMap<String, String>,
+    step_id: &str,
+    policy: &WorkflowExecutionPolicy,
+    runner: &F,
+    on_step_event: &H,
+) -> Result<WorkflowRunResult, WorkflowError>
+where
+    F: Fn(&WorkflowStep, Option<&str>, String, Option<String>) -> Result<RunRecord, String> + Sync,
+    H: Fn(WorkflowStepEvent) + Sync,
+{
+    validate_workflow(spec)?;
+    let step = spec
+        .steps
+        .iter()
+        .find(|step| step.id == step_id)
+        .cloned()
+        .ok_or_else(|| WorkflowError::InvalidStep(format!("unknown step '{step_id}'")))?;
+    if let Some(reason) = policy.skip_steps.get(step_id) {
+        return Err(WorkflowError::ExecutionFailed(format!(
+            "step '{step_id}' cannot run: {reason}"
+        )));
+    }
+    let mut effective_step = step;
+    if let Some(worker) = policy.step_workers.get(step_id) {
+        effective_step.worker = Some(*worker);
+    }
+    let step_model = policy.step_models.get(step_id).cloned().unwrap_or(None);
+    let deps: Vec<(String, String)> = effective_step
+        .depends_on
+        .iter()
+        .map(|dep_id| {
+            let text = completed_outputs
+                .get(dep_id)
+                .cloned()
+                .unwrap_or_else(|| "(no output)".to_owned());
+            (dep_id.clone(), text)
+        })
+        .collect();
+    let mut rendered = render_step_prompt(&effective_step.prompt_template, task, &deps);
+    if is_review_step(&effective_step) && !rendered.to_ascii_uppercase().contains("VERDICT:") {
+        rendered.push_str(
+            "\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.",
+        );
+    }
+    let step_parent = effective_step
+        .depends_on
+        .first()
+        .and_then(|dep| completed_run_ids.get(dep))
+        .cloned()
+        .or(root_parent_run_id);
+
+    on_step_event(WorkflowStepEvent::Started {
+        step_id: effective_step.id.clone(),
+        started_at_ms: now_ms(),
+    });
+    let result = run_step_with_auth_fallback_model(
+        &effective_step,
+        step_model,
+        &rendered,
+        step_parent,
+        &policy.fallback_workers,
+        runner,
+    );
+    let mut outcomes = Vec::with_capacity(1);
+    let succeeded = match result {
+        Ok(record) => {
+            let text_output = record
+                .summary
+                .clone()
+                .or_else(|| record.error.clone())
+                .unwrap_or_default();
+            let callsign = record.display_name();
+            let mut final_status = record.status;
+            let mut final_error = record.error;
+            if final_status == RunStatus::Cancelled {
+                on_step_event(WorkflowStepEvent::Finished {
+                    step_id: effective_step.id.clone(),
+                    run_id: Some(record.id.clone()),
+                    status: "cancelled".to_owned(),
+                    finished_at_ms: now_ms(),
+                    error: final_error.clone(),
+                });
+                outcomes.push(WorkflowStepOutcome {
+                    step_id: effective_step.id.clone(),
+                    role: effective_step.role.clone(),
+                    callsign,
+                    run_id: record.id,
+                    status: RunStatus::Cancelled,
+                    summary: record.summary,
+                    error: final_error,
+                });
+                return Ok(WorkflowRunResult {
+                    workflow_name: spec.name.clone(),
+                    steps: outcomes,
+                    succeeded: false,
+                    workflow_run_id: None,
+                });
+            }
+            if final_status != RunStatus::Failed && is_review_step(&effective_step) {
+                if let ReviewVerdict::Reject(reason) = parse_workflow_review_verdict(&text_output) {
+                    final_status = RunStatus::Failed;
+                    final_error = Some(format!("review rejected: {reason}"));
+                }
+            }
+            on_step_event(WorkflowStepEvent::Finished {
+                step_id: effective_step.id.clone(),
+                run_id: Some(record.id.clone()),
+                status: final_status.as_str().to_owned(),
+                finished_at_ms: now_ms(),
+                error: final_error.clone(),
+            });
+            outcomes.push(WorkflowStepOutcome {
+                step_id: effective_step.id.clone(),
+                role: effective_step.role.clone(),
+                callsign,
+                run_id: record.id,
+                status: final_status,
+                summary: record.summary,
+                error: final_error,
+            });
+            final_status != RunStatus::Failed
+        }
+        Err(err) => {
+            on_step_event(WorkflowStepEvent::Finished {
+                step_id: effective_step.id.clone(),
+                run_id: None,
+                status: "failed".to_owned(),
+                finished_at_ms: now_ms(),
+                error: Some(err.clone()),
+            });
+            outcomes.push(WorkflowStepOutcome {
+                step_id: effective_step.id.clone(),
+                role: effective_step.role.clone(),
+                run_id: String::new(),
+                callsign: effective_step.id.clone(),
+                status: RunStatus::Failed,
+                summary: None,
+                error: Some(err),
+            });
+            false
+        }
+    };
+    Ok(WorkflowRunResult {
+        workflow_name: spec.name.clone(),
+        steps: outcomes,
+        succeeded,
+        workflow_run_id: None,
+    })
+}
+
+/// Returns true when every step of `workflow_run_id` is completed/ready_for_merge.
+pub fn workflow_all_steps_completed(data_dir: &Path, workflow_run_id: &str) -> bool {
+    let db_path = data_dir.join("state.db");
+    let Ok(conn) = rusqlite::Connection::open(db_path) else {
+        return false;
+    };
+    let remaining: i64 = match conn.query_row(
+        "SELECT COUNT(*) FROM workflow_step_runs WHERE workflow_run_id = ?1 AND status NOT IN ('completed', 'ready_for_merge')",
+        rusqlite::params![workflow_run_id],
+        |row| row.get(0),
+    ) {
+        Ok(count) => count,
+        Err(_) => return false,
+    };
+    remaining == 0
+}
+
+/// Computes the persisted workflow status after a single-step retry, keyed by workflow run id
+/// (not by the caller-supplied session/step lookup id).
+pub fn workflow_retry_final_status(
+    data_dir: &Path,
+    workflow_run_id: &str,
+    succeeded: bool,
+) -> &'static str {
+    if succeeded && workflow_all_steps_completed(data_dir, workflow_run_id) {
+        "completed"
+    } else {
+        "failed"
+    }
+}
+
+/// Executes a single-step retry directly in-process (non-daemon CLI path).
+pub fn execute_retry_workflow_step_direct(
+    project_root: &Path,
+    data_dir: &Path,
+    run_id: &str,
+    step_id: &str,
+) -> Result<WorkflowRunResult, WorkflowError> {
+    let mut ctx = load_workflow_retry_context(data_dir, run_id, step_id)?;
+    if !ctx.project_root.as_os_str().is_empty() {
+        ctx.project_root = if ctx.project_root.is_dir() {
+            ctx.project_root
+        } else {
+            project_root.to_path_buf()
+        };
+    } else {
+        ctx.project_root = project_root.to_path_buf();
+    }
+    let spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
+        .ok_or_else(|| WorkflowError::NotFound(ctx.workflow_name.clone()))?;
+    let config = ProjectConfig::load_from_dir(&ctx.project_root)
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
+        .unwrap_or_default();
+    let role_overrides = load_persisted_role_overrides(data_dir);
+    let preflight = preflight_workflow(
+        &config,
+        &ctx.project_root,
+        &spec,
+        &role_overrides,
+        &probe_provider_availability,
+    )?;
+    if let Some(seat) = preflight.seat(step_id) {
+        if seat.action == WorkflowSeatAction::Skip {
+            return Err(WorkflowError::ExecutionFailed(
+                seat.warning
+                    .clone()
+                    .unwrap_or_else(|| format!("step '{step_id}' cannot run")),
+            ));
+        }
+    }
+    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
+    let permission_policy = load_permission_policy(&ctx.project_root);
+    let hook_data_dir = data_dir.to_path_buf();
+    let hook_workflow_id = ctx.workflow_run_id.clone();
+    let result = retry_workflow_step_with_policy_and_model(
+        &spec,
+        &ctx.task,
+        ctx.parent_run_id.clone(),
+        &ctx.completed_outputs,
+        &ctx.completed_run_ids,
+        step_id,
+        &execution_policy,
+        &|step, model, prompt, step_parent| {
+            let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+            let mut effective_step = step.clone();
+            if effective_step.worker.is_none() {
+                effective_step.worker = Some(
+                    resolve_workflow_step_worker(
+                        &spec.name,
+                        step,
+                        &config,
+                        &ctx.project_root,
+                        &role_overrides,
+                    )
+                    .0,
+                );
+            }
+            let (mut options, active_model, reviewer_adapter) = build_workflow_step_run_options(
+                &ctx.project_root,
+                data_dir,
+                &config,
+                &role_overrides,
+                &permission_policy,
+                &effective_step,
+                model,
+                prompt,
+                step_parent,
+                None,
+            );
+            if spec.name == "council" {
+                options.permission_policy.mode = PermissionMode::ReadOnly;
+                options.verify_commands.clear();
+            }
+            let worker_adapter = adapter_for_with_model_effort(
+                options.worker,
+                active_model.as_deref(),
+                effort_for_role(&options.project_root, &options.role_name),
+            );
+            execute_run(
+                &store,
+                worker_adapter.as_ref(),
+                reviewer_adapter.as_deref(),
+                &options,
+                &mut |_| {},
+            )
+            .map_err(|e| e.to_string())
+        },
+        &|event| {
+            if let Ok(store) = SqliteStore::open(&hook_data_dir.join("state.db")) {
+                match event {
+                    WorkflowStepEvent::Started {
+                        step_id,
+                        started_at_ms,
+                    } => {
+                        let _ = store.mark_workflow_step_started(
+                            &hook_workflow_id,
+                            &step_id,
+                            None,
+                            started_at_ms,
+                        );
+                    }
+                    WorkflowStepEvent::Finished {
+                        step_id,
+                        run_id,
+                        status,
+                        finished_at_ms,
+                        error,
+                    } => {
+                        let _ = store.mark_workflow_step_finished(
+                            &hook_workflow_id,
+                            &step_id,
+                            run_id.as_deref(),
+                            &status,
+                            finished_at_ms,
+                            error.as_deref(),
+                        );
+                    }
+                }
+            }
+        },
+    )?;
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        let final_status =
+            workflow_retry_final_status(data_dir, &hook_workflow_id, result.succeeded);
+        let _ = store.finish_workflow_run(&hook_workflow_id, final_status, now_ms());
+    }
+    let mut result = result;
+    result.workflow_run_id = Some(hook_workflow_id);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2075,8 +3609,10 @@ mod tests {
             &dir.0,
             &dir.0,
             &config,
+            &HashMap::new(),
             &policy,
             &reviewer_step,
+            None,
             "Audit".to_owned(),
             None,
             None,
@@ -2100,8 +3636,10 @@ mod tests {
             &dir.0,
             &dir.0,
             &config,
+            &HashMap::new(),
             &policy,
             &worker_step,
+            None,
             "Build".to_owned(),
             None,
             None,
@@ -2230,6 +3768,589 @@ mod tests {
         assert_eq!(
             resolve_council_step_worker("council", &pinned, &cfg),
             Some(CliKind::Agy)
+        );
+    }
+
+    #[test]
+    fn council_routing_honors_role_routing_overrides_and_models() {
+        let council = builtin_workflows()
+            .into_iter()
+            .find(|w| w.name == "council")
+            .expect("council");
+        let mut cfg = ProjectConfig::default();
+        cfg.defaults.worker = CliKind::Claude;
+        cfg.defaults.reviewer = Some(CliKind::Claude);
+
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "planner".to_owned(),
+            RoleModelConfig {
+                worker: Some(CliKind::OpenCode),
+                model: Some("planner-model".to_owned()),
+                effort: None,
+            },
+        );
+        overrides.insert(
+            "worker".to_owned(),
+            RoleModelConfig {
+                worker: Some(CliKind::Codex),
+                model: Some("worker-model".to_owned()),
+                effort: None,
+            },
+        );
+
+        let a = resolve_council_step_worker_with_routing(
+            "council",
+            &council.steps[0],
+            &cfg,
+            Path::new("."),
+            &overrides,
+        );
+        let b = resolve_council_step_worker_with_routing(
+            "council",
+            &council.steps[1],
+            &cfg,
+            Path::new("."),
+            &overrides,
+        );
+        let c = resolve_council_step_worker_with_routing(
+            "council",
+            &council.steps[2],
+            &cfg,
+            Path::new("."),
+            &overrides,
+        );
+        assert_eq!(a, Some(CliKind::OpenCode));
+        assert_eq!(b, Some(CliKind::Claude));
+        assert_eq!(c, Some(CliKind::Codex));
+
+        let (worker, model) = resolve_workflow_step_worker(
+            "egm",
+            &WorkflowStep {
+                id: "implement".to_owned(),
+                role: "worker".to_owned(),
+                prompt_template: "{task}".to_owned(),
+                depends_on: vec![],
+                worker: None,
+                no_review: true,
+                isolated: false,
+            },
+            &cfg,
+            Path::new("."),
+            &overrides,
+        );
+        assert_eq!(worker, CliKind::Codex);
+        assert_eq!(model.as_deref(), Some("worker-model"));
+    }
+
+    #[test]
+    fn preflight_substitutes_unavailable_provider_with_fallback_worker() {
+        let spec = WorkflowSpec {
+            name: "preflight-substitute".to_owned(),
+            description: "single".to_owned(),
+            steps: vec![WorkflowStep {
+                id: "plan".to_owned(),
+                role: "worker".to_owned(),
+                prompt_template: "{task}".to_owned(),
+                depends_on: vec![],
+                worker: None,
+                no_review: true,
+                isolated: false,
+            }],
+        };
+        let mut cfg = ProjectConfig::default();
+        cfg.defaults.worker = CliKind::Claude;
+        cfg.defaults.fallback_workers = vec!["opencode:fallback-model".to_owned()];
+        let probe = |kind: CliKind| match kind {
+            CliKind::Claude => ProviderAuthState::unavailable(
+                CliKind::Claude,
+                "Claude CLI is not logged in (loggedIn:false)",
+                Some("run `claude auth login`".to_owned()),
+            ),
+            CliKind::OpenCode => {
+                ProviderAuthState::available(CliKind::OpenCode, "opencode CLI ready")
+            }
+            other => ProviderAuthState::unavailable(other, "unavailable", None),
+        };
+        let preflight = preflight_workflow(&cfg, Path::new("."), &spec, &HashMap::new(), &probe)
+            .expect("preflight");
+        assert!(preflight.runnable);
+        assert_eq!(preflight.warnings.len(), 1);
+        let seat = preflight.seat("plan").expect("seat");
+        assert_eq!(seat.requested_worker, CliKind::Claude);
+        assert_eq!(seat.worker, CliKind::OpenCode);
+        assert_eq!(seat.model.as_deref(), Some("fallback-model"));
+        assert_eq!(seat.action, WorkflowSeatAction::Substitute);
+        assert_eq!(seat.substituted_from, Some(CliKind::Claude));
+        assert!(seat
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("loggedIn:false"));
+        let policy = preflight.execution_policy(cfg.defaults.fallback_workers.clone());
+        assert_eq!(policy.step_workers.get("plan"), Some(&CliKind::OpenCode));
+        assert_eq!(
+            policy.step_models.get("plan"),
+            Some(&Some("fallback-model".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preflight_skips_unavailable_provider_and_only_blocks_dependents() {
+        let spec = WorkflowSpec {
+            name: "preflight-skip".to_owned(),
+            description: "dependency skip".to_owned(),
+            steps: vec![
+                WorkflowStep {
+                    id: "a".to_owned(),
+                    role: "claude_role".to_owned(),
+                    prompt_template: "{task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+                WorkflowStep {
+                    id: "b".to_owned(),
+                    role: "opencode_role".to_owned(),
+                    prompt_template: "{task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+                WorkflowStep {
+                    id: "c".to_owned(),
+                    role: "opencode_role".to_owned(),
+                    prompt_template: "{dep.a}".to_owned(),
+                    depends_on: vec!["a".to_owned()],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+            ],
+        };
+        let mut cfg = ProjectConfig::default();
+        cfg.defaults.worker = CliKind::OpenCode;
+        cfg.roles.insert(
+            "claude_role".to_owned(),
+            RoleModelConfig {
+                worker: Some(CliKind::Claude),
+                model: None,
+                effort: None,
+            },
+        );
+        cfg.roles.insert(
+            "opencode_role".to_owned(),
+            RoleModelConfig {
+                worker: Some(CliKind::OpenCode),
+                model: None,
+                effort: None,
+            },
+        );
+        let probe = |kind: CliKind| match kind {
+            CliKind::Claude => ProviderAuthState::unavailable(
+                CliKind::Claude,
+                "Claude CLI is not logged in (loggedIn:false)",
+                None,
+            ),
+            _ => ProviderAuthState::available(kind, "ready"),
+        };
+        let preflight = preflight_workflow(&cfg, Path::new("."), &spec, &HashMap::new(), &probe)
+            .expect("preflight");
+        assert!(preflight.runnable);
+        assert_eq!(
+            preflight.seat("a").unwrap().action,
+            WorkflowSeatAction::Skip
+        );
+        assert_eq!(preflight.seat("b").unwrap().action, WorkflowSeatAction::Run);
+        let c = preflight.seat("c").unwrap();
+        assert_eq!(c.action, WorkflowSeatAction::Skip);
+        assert_eq!(c.blocked_by, vec!["a".to_owned()]);
+        assert!(c
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("blocked by skipped dependency"));
+        let policy = preflight.execution_policy(cfg.defaults.fallback_workers.clone());
+        assert!(policy.skip_steps.contains_key("a"));
+        assert!(policy.skip_steps.contains_key("c"));
+        assert!(!policy.skip_steps.contains_key("b"));
+        assert_eq!(policy.step_workers.get("b"), Some(&CliKind::OpenCode));
+    }
+
+    #[test]
+    fn failed_seat_does_not_skip_independent_council_steps() {
+        let council = builtin_workflows()
+            .into_iter()
+            .find(|w| w.name == "council")
+            .expect("council");
+        let executed = Mutex::new(Vec::<String>::new());
+        let events = Mutex::new(Vec::<WorkflowStepEvent>::new());
+        let result = execute_workflow_with_policy(
+            &council,
+            "task",
+            None,
+            None,
+            &WorkflowExecutionPolicy::default(),
+            &|step, prompt, parent| {
+                executed.lock().unwrap().push(step.id.clone());
+                let mut record = dummy_record(step, prompt, parent, format!("out-{}", step.id));
+                if step.id == "a" {
+                    record.status = RunStatus::Failed;
+                    record.error = Some("planner failed".to_owned());
+                }
+                Ok(record)
+            },
+            &|event| events.lock().unwrap().push(event),
+        )
+        .expect("council result");
+        assert!(!result.succeeded);
+        let executed = executed.into_inner().unwrap();
+        assert!(executed.contains(&"a".to_owned()));
+        assert!(executed.contains(&"vote_a".to_owned()));
+        assert!(!executed.contains(&"vote_b".to_owned()));
+        assert!(!executed.contains(&"vote_c".to_owned()));
+        assert!(!executed.contains(&"synthesis".to_owned()));
+        let skipped: HashSet<String> = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                WorkflowStepEvent::Finished {
+                    step_id, status, ..
+                } if status == "skipped" => Some(step_id),
+                _ => None,
+            })
+            .collect();
+        assert!(skipped.contains("vote_b"));
+        assert!(skipped.contains("vote_c"));
+        assert!(skipped.contains("synthesis"));
+        assert!(!skipped.contains("vote_a"));
+    }
+
+    #[test]
+    fn failed_vote_seat_does_not_skip_other_independent_votes() {
+        let council = builtin_workflows()
+            .into_iter()
+            .find(|w| w.name == "council")
+            .expect("council");
+        let executed = Mutex::new(Vec::<String>::new());
+        let result = execute_workflow_with_policy(
+            &council,
+            "task",
+            None,
+            None,
+            &WorkflowExecutionPolicy::default(),
+            &|step, prompt, parent| {
+                executed.lock().unwrap().push(step.id.clone());
+                let mut record = dummy_record(step, prompt, parent, format!("out-{}", step.id));
+                if step.id == "vote_a" {
+                    record.status = RunStatus::Failed;
+                    record.error = Some("vote seat failed".to_owned());
+                }
+                Ok(record)
+            },
+            &|_| {},
+        )
+        .expect("council result");
+        assert!(!result.succeeded);
+        let executed = executed.into_inner().unwrap();
+        assert!(executed.contains(&"vote_b".to_owned()));
+        assert!(executed.contains(&"vote_c".to_owned()));
+        assert!(!executed.contains(&"synthesis".to_owned()));
+    }
+
+    #[test]
+    fn auth_failure_falls_back_to_configured_fallback_workers() {
+        let spec = WorkflowSpec {
+            name: "auth-fallback".to_owned(),
+            description: "auth fallback".to_owned(),
+            steps: vec![WorkflowStep {
+                id: "plan".to_owned(),
+                role: "worker".to_owned(),
+                prompt_template: "{task}".to_owned(),
+                depends_on: vec![],
+                worker: Some(CliKind::Claude),
+                no_review: true,
+                isolated: false,
+            }],
+        };
+        let calls = Mutex::new(Vec::<Option<CliKind>>::new());
+        let result = execute_workflow_with_policy(
+            &spec,
+            "task",
+            None,
+            None,
+            &WorkflowExecutionPolicy {
+                fallback_workers: vec!["opencode".to_owned(), "codex".to_owned()],
+                ..WorkflowExecutionPolicy::default()
+            },
+            &|step, prompt, parent| {
+                calls.lock().unwrap().push(step.worker);
+                let mut record = dummy_record(step, prompt, parent, "done".to_owned());
+                if step.worker == Some(CliKind::Claude) {
+                    record.status = RunStatus::Failed;
+                    record.summary = None;
+                    record.error = Some("HTTP 401 Unauthorized: OAuth token expired".to_owned());
+                }
+                Ok(record)
+            },
+            &|_| {},
+        )
+        .expect("fallback result");
+        assert!(result.succeeded, "fallback should complete the step");
+        assert_eq!(
+            calls.into_inner().unwrap(),
+            vec![Some(CliKind::Claude), Some(CliKind::OpenCode)]
+        );
+        assert_eq!(result.steps.len(), 1);
+        assert_eq!(result.steps[0].status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn retry_single_step_uses_completed_outputs_without_rerunning_independents() {
+        let spec = WorkflowSpec {
+            name: "retry-one".to_owned(),
+            description: "plan -> build + independent".to_owned(),
+            steps: vec![
+                WorkflowStep {
+                    id: "plan".to_owned(),
+                    role: "planner".to_owned(),
+                    prompt_template: "plan {task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+                WorkflowStep {
+                    id: "build".to_owned(),
+                    role: "worker".to_owned(),
+                    prompt_template: "build {dep.plan} {task}".to_owned(),
+                    depends_on: vec!["plan".to_owned()],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+                WorkflowStep {
+                    id: "independent".to_owned(),
+                    role: "reviewer".to_owned(),
+                    prompt_template: "audit {task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+            ],
+        };
+        let mut completed_outputs = HashMap::new();
+        completed_outputs.insert("plan".to_owned(), "saved-plan-output".to_owned());
+        let mut completed_run_ids = HashMap::new();
+        completed_run_ids.insert("plan".to_owned(), "run-plan".to_owned());
+        let called = Mutex::new(Vec::<(String, String, Option<String>)>::new());
+        let result = retry_workflow_step_with_runner(
+            &spec,
+            "ship it",
+            Some("root-run".to_owned()),
+            &completed_outputs,
+            &completed_run_ids,
+            "build",
+            &[],
+            &|step, prompt, parent| {
+                called
+                    .lock()
+                    .unwrap()
+                    .push((step.id.clone(), prompt.clone(), parent.clone()));
+                Ok(dummy_record(step, prompt, parent, "recovered".to_owned()))
+            },
+        )
+        .expect("retry result");
+        assert!(result.succeeded);
+        assert_eq!(result.steps.len(), 1);
+        assert_eq!(result.steps[0].step_id, "build");
+        let calls = called.into_inner().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "build");
+        assert!(calls[0].1.contains("saved-plan-output"));
+        assert_eq!(calls[0].2.as_deref(), Some("run-plan"));
+    }
+
+    #[test]
+    fn detects_common_oauth_expiry_and_auth_failure_messages() {
+        let auth_errors = [
+            "OAuth token has expired",
+            "OAuth token is expired; please run `claude auth login`",
+            "authentication_error: OAuth token has expired",
+            "HTTP 401 Unauthorized",
+            "The provided access token has expired",
+            "token_expired",
+            "invalid_grant: refresh token is expired",
+            "Invalid API key · Please run /login",
+            "Not logged in · Please run /login",
+            "Your session has expired",
+            "credentials have expired",
+            "oauth2 token expired",
+            "Token refresh failed",
+        ];
+        for message in auth_errors {
+            assert!(
+                is_auth_failure_message(message),
+                "expected auth failure detection for: {message}"
+            );
+        }
+        for normal in [
+            "planner failed",
+            "verification failed: cargo test exited 1",
+            "review rejected: missing null check",
+        ] {
+            assert!(
+                !is_auth_failure_message(normal),
+                "unexpected auth failure detection for: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_final_status_uses_workflow_run_id_and_marks_completed_only_when_all_steps_done() {
+        let dir = TempDirGuard::new("dingo-wf-retry-status");
+        let store = SqliteStore::open(&dir.0.join("state.db")).expect("open store");
+        let spec = WorkflowSpec {
+            name: "retry-status".to_owned(),
+            description: "two steps".to_owned(),
+            steps: vec![
+                WorkflowStep {
+                    id: "first".to_owned(),
+                    role: "worker".to_owned(),
+                    prompt_template: "{task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+                WorkflowStep {
+                    id: "second".to_owned(),
+                    role: "worker".to_owned(),
+                    prompt_template: "{task}".to_owned(),
+                    depends_on: vec![],
+                    worker: None,
+                    no_review: true,
+                    isolated: false,
+                },
+            ],
+        };
+        create_workflow(&dir.0, false, &spec).expect("write workflow");
+        let planned = planned_workflow_steps(&spec).expect("planned steps");
+        store
+            .create_workflow_run(
+                "wf-retry", &spec.name, "task", &dir.0, None, &planned, 1_000,
+            )
+            .expect("create workflow run");
+        store
+            .mark_workflow_step_started("wf-retry", "first", Some("run-first"), 1_100)
+            .expect("start first");
+        store
+            .mark_workflow_step_finished(
+                "wf-retry",
+                "first",
+                Some("run-first"),
+                "completed",
+                1_200,
+                None,
+            )
+            .expect("finish first");
+        store
+            .mark_workflow_step_finished(
+                "wf-retry",
+                "second",
+                Some("run-second-old"),
+                "failed",
+                1_200,
+                Some("401"),
+            )
+            .expect("fail second");
+        assert!(!workflow_all_steps_completed(&dir.0, "wf-retry"));
+        assert_eq!(
+            workflow_retry_final_status(&dir.0, "wf-retry", true),
+            "failed"
+        );
+        let ctx = load_workflow_retry_context(&dir.0, "wf-retry", "second")
+            .expect("context resolves workflow run id directly");
+        assert_eq!(ctx.workflow_run_id, "wf-retry");
+        assert_eq!(ctx.project_root, dir.0);
+        assert!(ctx.completed_outputs.contains_key("first"));
+
+        store
+            .mark_workflow_step_started("wf-retry", "second", Some("run-second-new"), 1_300)
+            .expect("restart second");
+        store
+            .mark_workflow_step_finished(
+                "wf-retry",
+                "second",
+                Some("run-second-new"),
+                "completed",
+                1_400,
+                None,
+            )
+            .expect("complete second");
+        assert!(workflow_all_steps_completed(&dir.0, "wf-retry"));
+        assert_eq!(
+            workflow_retry_final_status(&dir.0, "wf-retry", true),
+            "completed"
+        );
+        assert_eq!(
+            workflow_retry_final_status(&dir.0, "wf-retry", false),
+            "failed"
+        );
+    }
+
+    #[test]
+    fn auth_fallback_uses_explicit_model_from_fallback_worker_spec() {
+        let spec = WorkflowSpec {
+            name: "auth-fallback-model".to_owned(),
+            description: "auth fallback model".to_owned(),
+            steps: vec![WorkflowStep {
+                id: "plan".to_owned(),
+                role: "worker".to_owned(),
+                prompt_template: "{task}".to_owned(),
+                depends_on: vec![],
+                worker: Some(CliKind::Claude),
+                no_review: true,
+                isolated: false,
+            }],
+        };
+        let calls = Mutex::new(Vec::<(Option<CliKind>, Option<String>)>::new());
+        let result = execute_workflow_with_policy_and_model(
+            &spec,
+            "task",
+            None,
+            None,
+            &WorkflowExecutionPolicy {
+                fallback_workers: vec!["opencode:fallback-model".to_owned()],
+                ..WorkflowExecutionPolicy::default()
+            },
+            &|step, model, prompt, parent| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((step.worker, model.map(str::to_owned)));
+                let mut record = dummy_record(step, prompt, parent, "done".to_owned());
+                if step.worker == Some(CliKind::Claude) {
+                    record.status = RunStatus::Failed;
+                    record.summary = None;
+                    record.error = Some("authentication_error: OAuth token has expired".to_owned());
+                }
+                Ok(record)
+            },
+            &|_| {},
+        )
+        .expect("fallback result");
+        assert!(result.succeeded, "fallback model should complete the step");
+        assert_eq!(
+            calls.into_inner().unwrap(),
+            vec![
+                (Some(CliKind::Claude), None),
+                (Some(CliKind::OpenCode), Some("fallback-model".to_owned())),
+            ]
         );
     }
 }

@@ -145,10 +145,11 @@ pub fn run_matches_query(run: &RunRecord, query: &str) -> bool {
         return true;
     }
     let haystack = format!(
-        "{} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {}",
         run.display_name(),
         run.id,
         run.role_name,
+        dingo_core::role_display_name(&run.role_name),
         run.worker,
         run.status.as_str(),
         run.branch_name.as_deref().unwrap_or(""),
@@ -383,7 +384,342 @@ pub fn collect_root_and_descendants(
     Some((root_idx, descendants))
 }
 
+/// Minimum card box width before connector depth is collapsed on narrow panes.
+const MIN_CARD_BOX_WIDTH: usize = 14;
+/// Width of a tree connector cell (`├─ ` / `│  `).
+const CONNECTOR_SEGMENT_WIDTH: usize = 3;
+/// Width of the selection/root marker column (`▶ ` / `◆ `).
+const CARD_MARKER_WIDTH: usize = 2;
+
+/// Role-based accent color used for card borders and role tags.
+pub fn role_accent(role: &str) -> Color {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => theme::accent(),
+        "planner" => Color::Cyan,
+        "reviewer" => Color::Magenta,
+        "worker" => Color::LightBlue,
+        "adviser" | "advisor" => Color::LightGreen,
+        _ => Color::LightCyan,
+    }
+}
+
+fn span_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+fn clip_with_ellipsis(text: &str, max_width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for grapheme in text.graphemes(true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        if used + width > budget {
+            break;
+        }
+        out.push_str(grapheme);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+/// Hard-clamps every span of a line to `max_width` display columns with a trailing ellipsis.
+fn clamp_line_width(line: Line<'static>, max_width: usize) -> Line<'static> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let total: usize = line
+        .spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    if total <= max_width {
+        return line;
+    }
+    if max_width == 0 {
+        return Line::from("");
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut used = 0usize;
+    let mut spans = Vec::new();
+    let mut clipped = false;
+    for span in line.spans {
+        if clipped {
+            break;
+        }
+        let mut text = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let width = UnicodeWidthStr::width(grapheme);
+            if used + width > budget {
+                clipped = true;
+                break;
+            }
+            text.push_str(grapheme);
+            used += width;
+        }
+        if !text.is_empty() {
+            spans.push(Span::styled(text, span.style));
+        }
+    }
+    spans.push(Span::styled(
+        "…".to_owned(),
+        Style::default().fg(Color::DarkGray),
+    ));
+    Line::from(spans)
+}
+
+fn card_edge(
+    prefix: &[Span<'static>],
+    left: char,
+    horiz: char,
+    right: char,
+    box_width: usize,
+    style: Style,
+) -> Line<'static> {
+    let fill = horiz.to_string().repeat(box_width.saturating_sub(2));
+    let mut spans = prefix.to_vec();
+    spans.push(Span::styled(format!("{left}{fill}{right}"), style));
+    Line::from(spans)
+}
+
+/// Builds a `│ <content padded to inner_width> │` row inside a card.
+fn card_row(
+    prefix: &[Span<'static>],
+    vertical: char,
+    content: Vec<Span<'static>>,
+    inner_width: usize,
+    border_style: Style,
+) -> Line<'static> {
+    let mut spans = prefix.to_vec();
+    spans.push(Span::styled(vertical.to_string(), border_style));
+    spans.push(Span::styled(" ".to_owned(), border_style));
+
+    let mut used = 0usize;
+    for span in content {
+        let remaining = inner_width.saturating_sub(used);
+        if remaining == 0 {
+            break;
+        }
+        let text = span.content.as_ref();
+        let width = span_width(text);
+        if width <= remaining {
+            used += width;
+            spans.push(span);
+        } else {
+            let clipped = clip_with_ellipsis(text, remaining);
+            used += span_width(&clipped);
+            if !clipped.is_empty() {
+                spans.push(Span::styled(clipped, span.style));
+            }
+            break;
+        }
+    }
+    if used < inner_width {
+        spans.push(Span::styled(" ".repeat(inner_width - used), border_style));
+    }
+    spans.push(Span::styled(" ".to_owned(), border_style));
+    spans.push(Span::styled(vertical.to_string(), border_style));
+    Line::from(spans)
+}
+
+fn task_summary(run: &RunRecord) -> String {
+    run.prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| run.display_name())
+}
+
+fn agent_meta_line(
+    run: &RunRecord,
+    active_run_ids: &HashSet<String>,
+    last_activity: &HashMap<String, String>,
+    inner_width: usize,
+) -> Vec<Span<'static>> {
+    let indent = if inner_width > 4 { "  " } else { "" };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if !indent.is_empty() {
+        spans.push(Span::raw(indent.to_owned()));
+    }
+
+    if active_run_ids.contains(&run.id) {
+        let activity = last_activity
+            .get(&run.id)
+            .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "running".to_owned());
+        spans.push(Span::styled(
+            format!("[{activity}]"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" ".to_owned()));
+    }
+
+    let worker = run
+        .routing
+        .as_ref()
+        .and_then(|r| r.worker)
+        .unwrap_or(run.worker);
+    let model = run
+        .routing
+        .as_ref()
+        .and_then(|r| r.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let worker_model = match model {
+        Some(model) => format!("{worker}/{model}"),
+        None => worker.to_string(),
+    };
+    spans.push(Span::styled(
+        worker_model,
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    if let Some(branch) = run
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|branch| !branch.is_empty())
+    {
+        spans.push(Span::styled(
+            format!(" · branch:{branch}"),
+            Style::default().fg(theme::accent()),
+        ));
+    }
+    spans
+}
+
+fn render_agent_card(
+    run: &RunRecord,
+    active_run_ids: &HashSet<String>,
+    last_activity: &HashMap<String, String>,
+    top_prefix: Vec<Span<'static>>,
+    body_prefix: Vec<Span<'static>>,
+    box_width: usize,
+    selected: bool,
+) -> Vec<Line<'static>> {
+    let border_style = if selected {
+        Style::default()
+            .fg(theme::accent())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(role_accent(&run.role_name))
+    };
+    let (tl, horiz, tr, vert, bl, br) = if selected {
+        ('┏', '━', '┓', '┃', '┗', '┛')
+    } else {
+        ('╭', '─', '╮', '│', '╰', '╯')
+    };
+    let inner_width = box_width.saturating_sub(4);
+
+    let (icon, status_color) = status_icon_and_color(run, active_run_ids);
+    let role_color = role_accent(&run.role_name);
+    let name = run.display_name();
+    let role_part = format!(" · {}", dingo_core::role_display_name(&run.role_name));
+    let title_budget = inner_width.saturating_sub(2); // status glyph + space
+    let role_width = span_width(&role_part);
+    let name_style = if selected {
+        Style::default()
+            .fg(theme::accent())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
+    let mut title = vec![Span::styled(
+        format!("{icon} "),
+        Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let name_budget = title_budget.saturating_sub(role_width);
+    if name_budget >= 3 {
+        title.push(Span::styled(truncate(&name, name_budget), name_style));
+        title.push(Span::styled(
+            role_part,
+            Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        title.push(Span::styled(
+            truncate(&format!("{name}{role_part}"), title_budget),
+            name_style,
+        ));
+    }
+
+    let indent = if inner_width > 4 { "  " } else { "" };
+    let prompt_budget = inner_width.saturating_sub(indent.len());
+    let prompt = vec![
+        Span::raw(indent.to_owned()),
+        Span::styled(
+            truncate(&task_summary(run), prompt_budget),
+            Style::default().fg(Color::Gray),
+        ),
+    ];
+    let meta = agent_meta_line(run, active_run_ids, last_activity, inner_width);
+
+    vec![
+        card_edge(&top_prefix, tl, horiz, tr, box_width, border_style),
+        card_row(&body_prefix, vert, title, inner_width, border_style),
+        card_row(&body_prefix, vert, prompt, inner_width, border_style),
+        card_row(&body_prefix, vert, meta, inner_width, border_style),
+        card_edge(&body_prefix, bl, horiz, br, box_width, border_style),
+    ]
+}
+
+struct ConnectorGlyphs {
+    top: String,
+    body: String,
+}
+
+fn connector_glyphs(
+    descendants: &[(usize, usize)],
+    pos: usize,
+    depth: usize,
+    max_segments: usize,
+) -> ConnectorGlyphs {
+    let mut ancestor = String::new();
+    let segments = depth.saturating_sub(1);
+    let drop_count = segments.saturating_sub(max_segments);
+    for level in (1 + drop_count)..depth {
+        let continues = descendants[pos + 1..]
+            .iter()
+            .any(|&(_, later_depth)| later_depth <= level);
+        ancestor.push_str(if continues { "│  " } else { "   " });
+    }
+    let later_sibling = descendants[pos + 1..]
+        .iter()
+        .find(|&&(_, later_depth)| later_depth <= depth)
+        .is_some_and(|&(_, later_depth)| later_depth == depth);
+    let (top_branch, body_lane) = if later_sibling {
+        ("├─ ", "│  ")
+    } else {
+        ("└─ ", "   ")
+    };
+    ConnectorGlyphs {
+        top: format!("{ancestor}{top_branch}"),
+        body: format!("{ancestor}{body_lane}"),
+    }
+}
+
 /// Renders a 2D live tree/flow map of the current root session and its child subagents.
+///
+/// Every line fits within `width` terminal columns. Wide panes show spacious rounded cards;
+/// narrow panes shrink the card and collapse outer connector levels so text is truncated with
+/// an ellipsis instead of wrapping.
+#[allow(clippy::too_many_arguments)]
 pub fn render_subagent_graph(
     runs: &[RunRecord],
     active_run_ids: &HashSet<String>,
@@ -392,15 +728,17 @@ pub fn render_subagent_graph(
     descendants: &[(usize, usize)],
     selected_descendant: usize,
     mascot_frame: u32,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let Some(root) = runs.get(root_idx) else {
         return lines;
     };
 
-    let has_active_subagent = descendants
-        .iter()
-        .any(|&(idx, _)| active_run_ids.contains(&runs[idx].id));
+    let has_active_subagent = descendants.iter().any(|&(idx, _)| {
+        runs.get(idx)
+            .is_some_and(|run| active_run_ids.contains(&run.id))
+    });
     if has_active_subagent {
         lines.extend(render_peeking_pup_lines(mascot_frame));
         lines.push(Line::from(""));
@@ -409,38 +747,53 @@ pub fn render_subagent_graph(
         lines.push(Line::from(""));
     }
 
-    let (root_icon, root_color) = status_icon_and_color(root, active_run_ids);
-    let mut root_spans = vec![
-        Span::styled(
-            format!("[{root_icon} {} · {}]", root.display_name(), root.role_name),
-            Style::default().fg(root_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" ({})", root.worker),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ];
-    if let Some(ref branch) = root.branch_name {
-        root_spans.push(Span::styled(
-            format!("  branch:{branch}"),
-            Style::default().fg(theme::accent()),
-        ));
-    }
-    lines.push(Line::from(root_spans));
+    // Root card: marker + full-width card.
+    let root_box_width = width.saturating_sub(CARD_MARKER_WIDTH);
+    let root_top_prefix = vec![Span::styled(
+        "◆ ".to_owned(),
+        Style::default()
+            .fg(theme::accent())
+            .add_modifier(Modifier::BOLD),
+    )];
+    let root_body_prefix = vec![Span::raw("  ".to_owned())];
+    lines.extend(render_agent_card(
+        root,
+        active_run_ids,
+        last_activity,
+        root_top_prefix,
+        root_body_prefix,
+        root_box_width,
+        false,
+    ));
 
     if descendants.is_empty() {
         lines.push(Line::from(""));
         lines.extend(render_sleeping_pup_lines(mascot_frame));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "  No subagents running — pup is napping.",
+            format!(
+                "  {}",
+                truncate(
+                    "No subagents running — pup is napping.",
+                    width.saturating_sub(2)
+                )
+            ),
             Style::default().fg(Color::DarkGray),
         )));
         lines.push(Line::from(Span::styled(
-            "  Use `/spawn <task>` or ask the orchestrator.",
+            format!(
+                "  {}",
+                truncate(
+                    "Use `/spawn <task>` or ask the orchestrator.",
+                    width.saturating_sub(2)
+                )
+            ),
             Style::default().fg(Color::DarkGray),
         )));
-        return lines;
+        return lines
+            .into_iter()
+            .map(|line| clamp_line_width(line, width))
+            .collect();
     }
 
     lines.push(Line::from(Span::styled(
@@ -448,66 +801,64 @@ pub fn render_subagent_graph(
         Style::default().fg(Color::DarkGray),
     )));
 
+    let max_segments = width
+        .saturating_sub(MIN_CARD_BOX_WIDTH + CARD_MARKER_WIDTH + CONNECTOR_SEGMENT_WIDTH)
+        / CONNECTOR_SEGMENT_WIDTH;
+
     for (pos, &(idx, depth)) in descendants.iter().enumerate() {
         let Some(child) = runs.get(idx) else {
             continue;
         };
-        let is_last_at_depth = descendants
-            .get(pos + 1)
-            .map_or(true, |&(_, next_depth)| next_depth < depth);
-        let branch_glyph = if is_last_at_depth {
-            "└─ "
-        } else {
-            "├─ "
-        };
-        let pad = "   ".repeat(depth.saturating_sub(1));
         let is_selected = pos == selected_descendant;
-        let marker = if is_selected { "▶ " } else { "  " };
-
-        let (icon, icon_color) = status_icon_and_color(child, active_run_ids);
-        let activity = if active_run_ids.contains(&child.id) {
-            last_activity
-                .get(&child.id)
-                .map(|a| format!(" [{a}]"))
-                .unwrap_or_else(|| " [running]".to_owned())
-        } else {
-            String::new()
-        };
-
-        let name_style = if is_selected {
+        let depth = depth.max(1);
+        let glyphs = connector_glyphs(descendants, pos, depth, max_segments);
+        let connector_style = Style::default().fg(Color::DarkGray);
+        let marker_style = if is_selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(theme::accent())
+                .fg(theme::accent())
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(Color::DarkGray)
         };
-
-        lines.push(Line::from(vec![
+        let top_prefix = vec![
+            Span::styled(glyphs.top, connector_style),
             Span::styled(
-                format!("{marker}{pad}{branch_glyph}"),
-                Style::default().fg(Color::DarkGray),
+                if is_selected { "▶ " } else { "  " }.to_owned(),
+                marker_style,
             ),
-            Span::styled(format!("{icon} "), Style::default().fg(icon_color)),
-            Span::styled(
-                format!("{} · {}", child.display_name(), child.role_name),
-                name_style,
-            ),
-            Span::styled(activity, Style::default().fg(Color::Yellow)),
-        ]));
-        let detail_indent = format!("{marker}{pad}│   ");
-        lines.push(Line::from(Span::styled(
-            format!("{detail_indent}{}", truncate(&child.prompt, 42)),
-            Style::default().fg(Color::DarkGray),
-        )));
+        ];
+        let body_prefix = vec![
+            Span::styled(glyphs.body, connector_style),
+            Span::raw("  ".to_owned()),
+        ];
+        let prefix_width = depth.saturating_sub(1).min(max_segments) * CONNECTOR_SEGMENT_WIDTH
+            + CONNECTOR_SEGMENT_WIDTH
+            + CARD_MARKER_WIDTH;
+        let box_width = width.saturating_sub(prefix_width);
+        lines.extend(render_agent_card(
+            child,
+            active_run_ids,
+            last_activity,
+            top_prefix,
+            body_prefix,
+            box_width,
+            is_selected,
+        ));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  Enter: open subagent chat  |  Esc: main chat",
+        format!(
+            "  {}",
+            truncate(
+                "Enter: open subagent chat  |  Esc: main chat",
+                width.saturating_sub(2)
+            )
+        ),
         Style::default().fg(Color::DarkGray),
     )));
     lines
+        .into_iter()
+        .map(|line| clamp_line_width(line, width))
+        .collect()
 }

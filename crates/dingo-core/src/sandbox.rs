@@ -176,6 +176,38 @@ pub fn extra_writable_paths(home: &Path, configured: &[String], mode: SandboxMod
     paths
 }
 
+/// Returns `CARGO_TARGET_DIR` from the current process environment when it is set and non-empty.
+fn env_cargo_target_dir() -> Option<PathBuf> {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Returns `extra_writable` plus the process `CARGO_TARGET_DIR` (when set), without duplicates.
+///
+/// Shared Cargo target directories usually live in the main project checkout rather than inside
+/// a worktree, so the sandbox must explicitly allow writes there.
+pub fn with_cargo_target_dir_writable(extra_writable: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = extra_writable.to_vec();
+    if let Some(target) = env_cargo_target_dir() {
+        if !paths.contains(&target) {
+            paths.push(target);
+        }
+    }
+    paths
+}
+
+/// Returns the `CARGO_TARGET_DIR` set on a command's environment, if any.
+fn command_env_cargo_target_dir(cmd: &std::process::Command) -> Option<PathBuf> {
+    cmd.get_envs().find_map(|(key, value)| {
+        if key == "CARGO_TARGET_DIR" {
+            value.filter(|val| !val.is_empty()).map(PathBuf::from)
+        } else {
+            None
+        }
+    })
+}
+
 /// Wraps `program args...` in `sandbox-exec` when sandboxing is available and `mode` is not
 /// [`SandboxMode::Off`]. Returns `(program, args)` unchanged otherwise.
 pub fn wrap_command(
@@ -314,8 +346,8 @@ pub fn build_profile_with_denied_exec(
 
     if mode == SandboxMode::WorkspaceWrite {
         push_subpath_allow(&mut out, workspace_root);
-        for path in extra_writable {
-            push_subpath_allow(&mut out, path);
+        for path in with_cargo_target_dir_writable(extra_writable) {
+            push_subpath_allow(&mut out, &path);
         }
     }
 
@@ -381,8 +413,8 @@ pub fn landlock_writable_paths(
     let mut paths = Vec::new();
     if mode == SandboxMode::WorkspaceWrite {
         paths.push(canonicalize(workspace_root));
-        for p in extra_writable {
-            paths.push(canonicalize(p));
+        for p in with_cargo_target_dir_writable(extra_writable) {
+            paths.push(canonicalize(&p));
         }
     }
     for dir in ["/tmp", "/var/tmp"] {
@@ -440,6 +472,11 @@ pub fn sandbox_external_cli_command(
     }
 
     let mut writable = cfg.extra_writable.clone();
+    if let Some(target) = command_env_cargo_target_dir(&cmd) {
+        if !writable.contains(&target) {
+            writable.push(target);
+        }
+    }
     if let Some(home) = crate::config::user_home_dir() {
         writable.extend(cli_state_writable_paths(&home, binary));
     }
@@ -905,5 +942,54 @@ mod tests {
         assert!(!ro.contains(&home.join(".cargo")));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    struct CargoTargetEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl CargoTargetEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os("CARGO_TARGET_DIR");
+            match value {
+                Some(val) => std::env::set_var("CARGO_TARGET_DIR", val),
+                None => std::env::remove_var("CARGO_TARGET_DIR"),
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for CargoTargetEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var("CARGO_TARGET_DIR", val),
+                None => std::env::remove_var("CARGO_TARGET_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_profile_allows_cargo_target_dir_when_set() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let target = std::env::temp_dir().join("dingo-shared-cargo-target-test");
+        let target_str = target.to_string_lossy().into_owned();
+        let _env = CargoTargetEnvGuard::set(Some(&target_str));
+
+        let profile = build_profile(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            Path::new("/ws"),
+            &[],
+        );
+        let expected = format!("(allow file-write* (subpath \"{target_str}\"))\n");
+        assert!(
+            profile.contains(&expected),
+            "profile should allow CARGO_TARGET_DIR, got:\n{profile}"
+        );
+
+        let landlock = landlock_writable_paths(SandboxMode::WorkspaceWrite, Path::new("/ws"), &[]);
+        assert!(landlock.contains(&target));
     }
 }
