@@ -1,7 +1,7 @@
 use super::super::*;
 
 pub(crate) const TRACK_USAGE: &str = "usage: /track <sembol|hata>";
-pub(crate) const PACK_USAGE: &str = "usage: /pack <görev>";
+pub(crate) const PACK_USAGE: &str = "usage: /pack <task>";
 pub(crate) const ADVISE_USAGE: &str = "usage: /advise [backend] <soru>";
 
 /// Deterministic, ordered catalogue of all known backends used to pick an
@@ -84,6 +84,29 @@ pub(crate) fn pack_prompt(task: &str) -> String {
          discovery, implementation, and review. Then `wait_subagent` / `read_subagent` to collect \
          their results and merge them into one final summary here in chat."
     )
+}
+
+/// `/learn [focus]` / `/learn explore` prompt. Writes via `learn_skill` unless explore.
+pub(crate) fn learn_prompt(focus: Option<&str>, explore: bool) -> String {
+    let focus_line = match focus.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) => format!("Focus: `{f}`."),
+        None => "Focus: the most reusable workflow in this session.".to_owned(),
+    };
+    if explore {
+        format!(
+            "Explore the current session and suggest reusable skill candidates.\n             {focus_line}\n             Review the conversation for repeatable steps, fixes, commands, and gotchas. Return 1-3 candidate skills, \
+             each with a slug name ([a-z0-9-_]), a one-line description (<=200 characters), when to use it, and the key \
+             steps or gotchas. Do not call `learn_skill` and do not write or edit any files. Recommend the best \
+             candidate and ask before saving it."
+        )
+    } else {
+        format!(
+            "Extract a reusable skill from the current session and save it with the `learn_skill` tool.\n             {focus_line}\n             Review the conversation for repeatable steps, fixes, commands, and gotchas. Pick a slug name \
+             ([a-z0-9-_]), a one-line description (<=200 characters), and a concise SKILL.md body (<=24000 \
+             characters, without frontmatter; learn_skill generates the frontmatter). Call `learn_skill` with \
+             overwrite=false unless updating an existing skill is clearly intended, then report the written path."
+        )
+    }
 }
 
 /// Read-only second-opinion prompt for `/advise`.

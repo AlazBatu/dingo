@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Ana Dingo penceresi için yerel istemci izinleri.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

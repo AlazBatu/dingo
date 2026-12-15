@@ -271,6 +271,12 @@ fn cli_discovery_options() -> RunCommandOptions {
     }
 }
 
+fn cli_discovery_command(name: &str) -> Command {
+    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary(name));
+    cmd.env_remove("DINGO_RUN_ID");
+    cmd
+}
+
 fn format_ureq_err(err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(status, resp) => {
@@ -480,7 +486,7 @@ pub fn parse_agy_models_output(text: &str) -> Vec<ModelQuotaInfo> {
 }
 
 fn fetch_agy_status(local_5h: LocalWindowStats, local_7d: LocalWindowStats) -> ProviderQuotaStatus {
-    let mut cmd = Command::new("agy");
+    let mut cmd = cli_discovery_command("agy");
     cmd.arg("models");
     let opts = cli_discovery_options();
     let (models, error) = match run_command_capture(cmd, &opts, None) {
@@ -518,11 +524,11 @@ fn fetch_opencode_status(
     local_7d: LocalWindowStats,
 ) -> ProviderQuotaStatus {
     let opts = cli_discovery_options();
-    let mut models_cmd = Command::new("opencode");
+    let mut models_cmd = cli_discovery_command("opencode");
     models_cmd.arg("models");
     let models_out = run_command_capture(models_cmd, &opts, None);
 
-    let mut stats_cmd = Command::new("opencode");
+    let mut stats_cmd = cli_discovery_command("opencode");
     stats_cmd.args(["stats", "--days", "7"]);
     let stats_out = run_command_capture(stats_cmd, &opts, None);
 
@@ -951,6 +957,71 @@ mod tests {
             summary,
             "sessions:25 | cost:$3.90 | in:2.8M | out:389.6K | cache:112.0M"
         );
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_discovery_command_skips_shim_dir() {
+        // Re-exec in a child process so PATH and DINGO_RUN_ID changes stay isolated.
+        if std::env::var_os("DINGO_TEST_QUOTA_SHIM_PATH").is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "dingo-quota-shim-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let shims = root.join("shims");
+            let real = root.join("real");
+            std::fs::create_dir_all(&shims).unwrap();
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(shims.join(".dingo-shims"), "test shim dir\n").unwrap();
+            write_executable(
+                &shims.join("opencode"),
+                "#!/bin/sh\necho blocked >&2\nexit 126\n",
+            );
+            write_executable(
+                &real.join("opencode"),
+                "#!/bin/sh\necho \"real-opencode ${DINGO_RUN_ID:-unset} $*\"\n",
+            );
+            let path = std::env::join_paths([shims.clone(), real.clone()]).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "quota::tests::cli_discovery_command_skips_shim_dir",
+                    "--nocapture",
+                ])
+                .env("PATH", &path)
+                .env("HOME", &root)
+                .env("DINGO_RUN_ID", "run-shim-test")
+                .env("DINGO_TEST_QUOTA_SHIM_PATH", &path)
+                .env("DINGO_TEST_QUOTA_REAL_BIN", real.join("opencode"))
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "child test failed: {status:?}");
+            return;
+        }
+
+        let real_bin =
+            std::path::PathBuf::from(std::env::var_os("DINGO_TEST_QUOTA_REAL_BIN").unwrap());
+        let mut cmd = cli_discovery_command("opencode");
+        assert_eq!(cmd.get_program(), real_bin.as_os_str());
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "DINGO_RUN_ID" && value.is_none()));
+        cmd.arg("models");
+        let out = run_command_capture(cmd, &cli_discovery_options(), None).unwrap();
+        assert!(out.success(), "stderr: {}", out.stderr);
+        assert_eq!(out.stdout.trim(), "real-opencode unset models");
     }
 
     #[test]

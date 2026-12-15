@@ -18,12 +18,12 @@ impl RoleFilter {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::All => "All",
-            Self::Worker => "Worker",
-            Self::Reviewer => "Reviewer",
-            Self::Verify => "Verify",
+            Self::All => "All".to_owned(),
+            Self::Worker => dingo_core::role_display_name("worker"),
+            Self::Reviewer => dingo_core::role_display_name("reviewer"),
+            Self::Verify => "Verify".to_owned(),
         }
     }
 
@@ -113,6 +113,9 @@ pub fn runs_match_project(run_root: &Path, active_root: &Path) -> bool {
     let right = fs::canonicalize(active_root).unwrap_or_else(|_| active_root.to_path_buf());
     left == right
 }
+
+/// How long a one-line banner stays visible before the event loop clears it.
+pub(crate) const BANNER_TTL: Duration = Duration::from_secs(8);
 
 /// Cached rendered transcript lines for one `(run_id, role_filter, version)` key.
 pub(crate) struct RenderCache {
@@ -257,6 +260,9 @@ pub(crate) struct AttachState {
     pub(crate) new_session_draft: bool,
     /// Preserved `(run_id, prompt, message_id)` for retrying a failed follow-up with the same receipt id.
     pub(crate) pending_follow_id: Option<(String, String, String)>,
+    /// Set by `Start`/`Spawn`/`RunGoal` when the daemon write fails so the caller can put the
+    /// typed prompt back into the composer instead of losing it.
+    pub(crate) prompt_send_failed: bool,
     /// `Ctrl+S` select mode: mouse capture is off so the terminal can select text.
     pub(crate) select_mode: bool,
     pub(crate) quota_snapshot: Option<QuotaSnapshot>,
@@ -302,10 +308,19 @@ pub(crate) struct AttachState {
     pub(crate) confirm_delete: Option<String>,
     /// Pending `/rewind` confirmation: `(run_id, steps)`.
     pub(crate) confirm_rewind: Option<(String, usize)>,
+    /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
+    pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
     pub(crate) permission_mode: PermissionMode,
     /// Chat prompt field; the cursor can sit anywhere, not just at the end.
     pub(crate) input_buf: TextInput,
+    /// Per-session prompt drafts keyed by the selected run id (`None` = the new-session draft).
+    /// Keeping them apart stops text typed for session A from being sent to session B.
+    pub(crate) session_drafts: HashMap<Option<String>, TextInput>,
+    /// Key [`Self::input_buf`] is currently bound to; see [`Self::draft_key_current`].
+    pub(crate) draft_key: Option<String>,
+    /// Last non-empty draft stashed by `Ctrl+N`, so no keystrokes are silently discarded.
+    pub(crate) last_stashed_draft: Option<String>,
     /// Draft message for the subagent chat column.
     pub(crate) subagent_input: TextInput,
     /// Sessions filter text (`/` in the Sessions pane); empty means no filter.
@@ -332,12 +347,20 @@ pub(crate) struct AttachState {
     pub(crate) prompt_history: Vec<String>,
     pub(crate) history_idx: Option<usize>,
     pub(crate) context_window_tokens: u64,
+    /// Cached `(run_id, role_name, transcript_version, used_tokens, window_tokens)` so the
+    /// header `ctx%` and `/context` share one estimate instead of re-reading role/MCP files.
+    pub(crate) context_usage_cache: Option<(String, String, u64, u64, u64)>,
     pub(crate) scroll: usize,
     pub(crate) last_max_scroll: usize,
     pub(crate) auto_scroll: bool,
     /// Passive updates arrived while the user was scrolled up (shown as a "new below" hint).
     pub(crate) unseen_below: bool,
     pub(crate) banner: Option<String>,
+    /// When the current banner was raised; drives the 8-second TTL.
+    pub(crate) banner_set_at: Option<Instant>,
+    /// Banner text already stamped in [`Self::banner_set_at`]; a direct `banner = Some(..)`
+    /// assignment is detected here and gets its own TTL window on the next tick.
+    pub(crate) banner_seen: Option<String>,
     pub(crate) status_msg: Option<String>,
     pub(crate) connected: bool,
     pub(crate) reconnecting: bool,
@@ -375,6 +398,7 @@ impl AttachState {
             slash_dismissed: false,
             new_session_draft: false,
             pending_follow_id: None,
+            prompt_send_failed: false,
             select_mode: false,
             quota_snapshot: None,
             quota_display_pending: false,
@@ -412,9 +436,13 @@ impl AttachState {
             confirm_merge: None,
             confirm_delete: None,
             confirm_rewind: None,
+            login: None,
             pending_approvals: ApprovalQueue::new(),
             permission_mode,
             input_buf: TextInput::new(),
+            session_drafts: HashMap::new(),
+            draft_key: None,
+            last_stashed_draft: None,
             subagent_input: TextInput::new(),
             session_query: TextInput::new(),
             session_event_hits: HashSet::new(),
@@ -430,11 +458,14 @@ impl AttachState {
             prompt_history: Vec::new(),
             history_idx: None,
             context_window_tokens,
+            context_usage_cache: None,
             scroll: 0,
             last_max_scroll: 0,
             auto_scroll: true,
             unseen_below: false,
             banner: None,
+            banner_set_at: None,
+            banner_seen: None,
             status_msg: None,
             connected: true,
             reconnecting: false,
@@ -450,6 +481,56 @@ impl AttachState {
         self.runs.get(self.selected_idx)
     }
 
+    /// Raises a banner and starts its [`BANNER_TTL`] window.
+    pub(crate) fn set_banner(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.banner = Some(msg.clone());
+        self.banner_seen = Some(msg);
+        self.banner_set_at = Some(Instant::now());
+        self.dirty = true;
+    }
+
+    /// Clears a banner older than [`BANNER_TTL`]. Call sites that assign
+    /// `banner = Some(..)` directly get their TTL stamped here on the next tick.
+    pub(crate) fn expire_banner_if_stale(&mut self, now: Instant) -> bool {
+        if self.banner_seen.as_deref() != self.banner.as_deref() {
+            self.banner_set_at = Some(now);
+            self.banner_seen = self.banner.clone();
+            return false;
+        }
+        let Some(set_at) = self.banner_set_at else {
+            return false;
+        };
+        if self.banner.is_none() || now.duration_since(set_at) < BANNER_TTL {
+            return false;
+        }
+        self.banner = None;
+        self.banner_seen = None;
+        self.banner_set_at = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Mirrors a daemon error into the active chat so it outlives the banner TTL.
+    pub(crate) fn push_error_entry(&mut self, message: &str) {
+        let text = if message.starts_with("goal ") {
+            message.to_owned()
+        } else {
+            format!("daemon error: {message}")
+        };
+        let entry = ChatEntry::Status {
+            tag: StatusTag::Error,
+            text,
+        };
+        match self.selected_run_id().filter(|_| !self.new_session_draft) {
+            Some(run_id) => {
+                self.buffers.entry(run_id).or_default().push(entry);
+            }
+            None => self.draft_entries.push(entry),
+        }
+        self.auto_scroll = true;
+    }
+
     /// Sends `req` to the daemon, surfacing failures in the UI instead of
     /// silently dropping them. A broken pipe flips the client into the
     /// reconnect state.
@@ -463,7 +544,7 @@ impl AttachState {
             }
             Err(failure) => {
                 self.status_msg = Some(failure.message.clone());
-                self.banner = Some(failure.message);
+                self.set_banner(failure.message);
                 if failure.broken {
                     self.connected = false;
                     self.reconnecting = true;
@@ -589,16 +670,79 @@ impl AttachState {
         }
     }
 
+    /// Draft key the composer should be bound to: the selected run, or `None` for a new session.
+    pub(crate) fn draft_key_current(&self) -> Option<String> {
+        if self.new_session_draft {
+            None
+        } else {
+            self.selected_run_id()
+        }
+    }
+
+    /// Adopts the current selection as the draft key without touching the typed text.
+    ///
+    /// Call before mutating `selected_idx` so the outgoing composer is filed under the run
+    /// the user was actually typing for.
+    pub(crate) fn bind_draft_key(&mut self) {
+        if self.draft_key.is_none() && !self.new_session_draft {
+            self.draft_key = self.selected_run_id();
+        }
+    }
+
+    /// Files the composer under its current key, then loads `next`'s draft (text + cursor).
+    pub(crate) fn switch_draft_key(&mut self, next: Option<String>) {
+        if self.draft_key == next {
+            return;
+        }
+        let prev = self.draft_key.take();
+        if self.input_buf.is_empty() {
+            self.session_drafts.remove(&prev);
+        } else {
+            self.session_drafts.insert(prev, self.input_buf.clone());
+        }
+        self.history_idx = None;
+        self.input_buf = self.session_drafts.get(&next).cloned().unwrap_or_default();
+        self.draft_key = next;
+        self.dirty = true;
+    }
+
+    /// Rebinds the composer to the current selection after a selection change.
+    pub(crate) fn sync_draft_key(&mut self) {
+        let next = self.draft_key_current();
+        self.switch_draft_key(next);
+    }
+
     /// Opens an empty new-session draft: commands still work, the first plain message starts it.
+    ///
+    /// Text typed for the selected session is stashed under its own key first, so `Ctrl+N`
+    /// never destroys a prompt; switching back restores text and cursor position.
     pub(crate) fn open_new_session_draft(&mut self) {
+        let has_text = !self.input_buf.is_empty();
+        if has_text {
+            let stashed = self.input_buf.as_str().to_owned();
+            self.session_drafts
+                .insert(self.draft_key.clone(), self.input_buf.clone());
+            self.last_stashed_draft = Some(stashed);
+            self.set_banner("Draft saved — press Ctrl+N again to clear");
+        } else {
+            self.banner = None;
+            self.banner_seen = None;
+            self.banner_set_at = None;
+        }
         self.new_session_draft = true;
         self.focus = FocusPane::Chat;
-        self.input_buf.clear();
         self.slash_selected_idx = 0;
         self.slash_dismissed = false;
         self.history_idx = None;
-        self.banner = None;
         self.draft_entries.clear();
+        if self.draft_key.is_some() {
+            self.switch_draft_key(None);
+        } else if has_text {
+            // Already composing the new-session draft: the text is stashed under `None`, so a
+            // second `Ctrl+N` hands back a clean field without losing it.
+            self.input_buf.clear();
+        }
+        self.dirty = true;
     }
 
     /// Backend and model the next new orchestrator session will use.
@@ -713,6 +857,7 @@ impl AttachState {
     }
 
     pub(crate) fn rebuild_visible_runs(&mut self, writer: &mut UnixStream) {
+        self.bind_draft_key();
         let prev_id = self
             .selected_run_id()
             .or_else(|| self.preferred_run_id.take());
@@ -761,6 +906,7 @@ impl AttachState {
         // A restored selection can point into a collapsed project group; reopen it so the
         // selection never lands on a hidden run.
         self.reveal_selected_project();
+        self.sync_draft_key();
         self.ensure_selected_loaded(writer);
     }
 
@@ -859,7 +1005,8 @@ impl AttachState {
                 let label = effort.map(|e| e.as_str()).unwrap_or("default");
                 match role {
                     Some(role) => {
-                        self.banner = Some(format!("Effort for {role} set to {label}"));
+                        let display = dingo_core::role_display_name(&role);
+                        self.banner = Some(format!("Effort for {display} set to {label}"));
                     }
                     None => {
                         self.effort = effort;
@@ -1024,6 +1171,7 @@ impl AttachState {
                 self.loaded_runs.remove(&run_id);
                 self.active_run_ids.remove(&run_id);
                 self.pending_approvals.remove_run(&run_id);
+                self.session_drafts.remove(&Some(run_id.clone()));
                 if self.confirm_delete.as_deref() == Some(run_id.as_str()) {
                     self.confirm_delete = None;
                 }
@@ -1088,7 +1236,8 @@ impl AttachState {
                     .map(|k| k.to_string())
                     .unwrap_or_else(|| "default".to_owned());
                 let m = model.as_deref().unwrap_or("default");
-                self.banner = Some(format!("Role '{role}' set to {w} ({m})"));
+                let display = dingo_core::role_display_name(&role);
+                self.banner = Some(format!("Role '{display}' set to {w} ({m})"));
             }
             ServerMessage::Forked {
                 source_run_id,
@@ -1107,6 +1256,7 @@ impl AttachState {
                 if let Some(pos) = self.runs.iter().position(|r| r.id == new_id) {
                     self.selected_idx = pos;
                 }
+                self.sync_draft_key();
                 self.auto_scroll = true;
                 self.banner = Some(format!(
                     "Forked {} -> {}",
@@ -1141,7 +1291,7 @@ impl AttachState {
                                 text: format!(
                                     "  {} [{} / {}] {}",
                                     r.display_name(),
-                                    r.role_name,
+                                    dingo_core::role_display_name(&r.role_name),
                                     r.status.as_str(),
                                     truncate(&r.prompt, 70)
                                 ),
@@ -1348,17 +1498,8 @@ impl AttachState {
             }
             ServerMessage::Usage { scope, rows } => push_usage_lines(self, scope, &rows),
             ServerMessage::Error { message } => {
-                self.banner = Some(format!("Error: {message}"));
-                if message.starts_with("goal ") {
-                    if let Some(selected_id) = self.selected_run_id() {
-                        let entries = self.buffers.entry(selected_id).or_default();
-                        entries.push(ChatEntry::Status {
-                            tag: StatusTag::Error,
-                            text: message,
-                        });
-                        self.auto_scroll = true;
-                    }
-                }
+                self.set_banner(format!("Error: {message}"));
+                self.push_error_entry(&message);
             }
         }
 
@@ -1439,6 +1580,7 @@ impl AttachState {
                             self.selected_idx = 0;
                         }
                     }
+                    self.sync_draft_key();
                 } else {
                     if let Some(run) = self.all_runs.iter_mut().find(|r| r.id == run_id) {
                         run.worker = *worker;

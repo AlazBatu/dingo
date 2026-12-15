@@ -263,6 +263,231 @@ pub fn discover_mcp_servers_with(
     merged
 }
 
+// ---------------------------------------------------------------------------
+// Project `.mcp.json` and global `~/.dingo/mcp.json` management helpers
+// ---------------------------------------------------------------------------
+
+fn validate_project_server_name(name: &str) -> Result<String, McpError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::Protocol(
+            "MCP server name cannot be empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > 128 {
+        return Err(McpError::Protocol(
+            "MCP server name is too long (max 128 bytes)".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(McpError::Protocol(
+            "MCP server name contains control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn project_mcp_config_path(project_root: &Path) -> PathBuf {
+    project_root.join(".mcp.json")
+}
+
+fn global_mcp_config_path() -> Result<PathBuf, McpError> {
+    let home = env::var_os("HOME").ok_or_else(|| {
+        McpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "HOME is not set; cannot resolve ~/.dingo/mcp.json",
+        ))
+    })?;
+    if home.is_empty() {
+        return Err(McpError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "HOME is empty; cannot resolve ~/.dingo/mcp.json",
+        )));
+    }
+    Ok(PathBuf::from(home).join(".dingo").join("mcp.json"))
+}
+
+fn load_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(McpConfigFile::default());
+            }
+            Ok(serde_json::from_str(&raw)?)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(McpConfigFile::default()),
+        Err(err) => Err(McpError::Io(err)),
+    }
+}
+
+fn write_config_file(path: &Path, file: &McpConfigFile, private: bool) -> Result<(), McpError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let content = serde_json::to_string_pretty(file)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mcp.json".to_owned());
+    let tmp_path = path.with_file_name(format!(
+        ".{tmp_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if private {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    }
+    {
+        let mut handle = opts.open(&tmp_path)?;
+        handle.write_all(content.as_bytes())?;
+        handle.write_all(b"\n")?;
+        let _ = handle.sync_all();
+    }
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn persistable_server_config(cfg: &McpServerConfig) -> McpServerConfig {
+    let mut out = cfg.clone();
+    out.from_repo = false;
+    out.repo_root = None;
+    out.server_name = None;
+    out
+}
+
+fn write_server_at(
+    path: &Path,
+    name: &str,
+    cfg: &McpServerConfig,
+    private: bool,
+) -> Result<(), McpError> {
+    let name = validate_project_server_name(name)?;
+    let mut file = load_config_file(path)?;
+    file.mcp_servers
+        .insert(name, persistable_server_config(cfg));
+    write_config_file(path, &file, private)
+}
+
+fn set_server_enabled_at(
+    path: &Path,
+    name: &str,
+    enabled: bool,
+    private: bool,
+) -> Result<(), McpError> {
+    let name = validate_project_server_name(name)?;
+    let mut file = load_config_file(path)?;
+    let Some(cfg) = file.mcp_servers.get_mut(&name) else {
+        return Err(McpError::ServerNotFound(name));
+    };
+    cfg.disabled = !enabled;
+    write_config_file(path, &file, private)
+}
+
+fn remove_server_at(path: &Path, name: &str, private: bool) -> Result<(), McpError> {
+    let name = validate_project_server_name(name)?;
+    let mut file = load_config_file(path)?;
+    if file.mcp_servers.remove(&name).is_none() {
+        return Err(McpError::ServerNotFound(name));
+    }
+    write_config_file(path, &file, private)
+}
+
+/// Lists all server entries stored directly in `<project_root>/.mcp.json`,
+/// including disabled entries. Returned configs are marked as repository-defined.
+pub fn list_project_servers(
+    project_root: &Path,
+) -> Result<BTreeMap<String, McpServerConfig>, McpError> {
+    let mut file = load_config_file(&project_mcp_config_path(project_root))?;
+    for (name, cfg) in file.mcp_servers.iter_mut() {
+        cfg.from_repo = true;
+        cfg.repo_root = Some(project_root.to_path_buf());
+        cfg.server_name = Some(name.clone());
+    }
+    Ok(file.mcp_servers)
+}
+
+/// Upserts a named server into `<project_root>/.mcp.json`, preserving other entries.
+pub fn write_project_server(
+    project_root: &Path,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> Result<(), McpError> {
+    write_server_at(&project_mcp_config_path(project_root), name, cfg, false)
+}
+
+/// Sets `disabled = !enabled` for a named server in `<project_root>/.mcp.json`.
+pub fn set_project_server_enabled(
+    project_root: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), McpError> {
+    set_server_enabled_at(&project_mcp_config_path(project_root), name, enabled, false)
+}
+
+/// Removes a named server from `<project_root>/.mcp.json`.
+pub fn remove_project_server(project_root: &Path, name: &str) -> Result<(), McpError> {
+    remove_server_at(&project_mcp_config_path(project_root), name, false)
+}
+
+/// Upserts a named server into `~/.dingo/mcp.json`, preserving other entries.
+/// The file is written atomically with owner-only (0600) permissions.
+pub fn write_global_server(name: &str, cfg: &McpServerConfig) -> Result<(), McpError> {
+    write_server_at(&global_mcp_config_path()?, name, cfg, true)
+}
+
+/// Sets `disabled = !enabled` for a named server in `~/.dingo/mcp.json`.
+pub fn set_global_server_enabled(name: &str, enabled: bool) -> Result<(), McpError> {
+    set_server_enabled_at(&global_mcp_config_path()?, name, enabled, true)
+}
+
+/// Removes a named server from `~/.dingo/mcp.json`.
+pub fn remove_global_server(name: &str) -> Result<(), McpError> {
+    remove_server_at(&global_mcp_config_path()?, name, true)
+}
+
+/// Connects to a configured server and returns its `tools/list` result with a bounded timeout.
+pub fn test_project_server(project_root: &Path, name: &str) -> Result<Vec<McpToolDef>, McpError> {
+    let name = validate_project_server_name(name)?;
+    let discovered = discover_mcp_servers(project_root);
+    let mut cfg = if let Some(cfg) = discovered.get(&name) {
+        cfg.clone()
+    } else {
+        let raw = list_project_servers(project_root)?;
+        raw.get(&name)
+            .cloned()
+            .ok_or_else(|| McpError::ServerNotFound(name.clone()))?
+    };
+    let secs = cfg
+        .timeout_secs
+        .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
+        .clamp(1, 10);
+    cfg.timeout_secs = Some(secs);
+    let timeout = Duration::from_secs(secs);
+    let options = McpConnectOptions {
+        timeout: Some(timeout),
+        cancel: None,
+        data_dir: resolve_data_dir().ok(),
+        project_root: Some(project_root.to_path_buf()),
+        server_name: Some(name),
+        allow_untrusted_repo: true,
+    };
+    let mut client = McpClient::connect_with_options(&cfg, project_root, options)?;
+    client.list_tools_with_options(Some(timeout), None)
+}
+
 /// Serializes discovered MCP servers into Claude Code's `--mcp-config` JSON payload.
 pub fn to_claude_mcp_config_json(servers: &BTreeMap<String, McpServerConfig>) -> String {
     let mut map = serde_json::Map::new();
@@ -2294,5 +2519,121 @@ for line in sys.stdin:
         assert!(matches!(err, McpError::Timeout { ref method, .. } if method == "tools/call"));
 
         server_handle.join().expect("mock json server finished");
+    }
+
+    #[test]
+    fn project_server_helpers_upsert_toggle_remove_and_preserve_entries() {
+        let home = TempDirGuard::new("dingo-mcp-proj-home");
+        let project = TempDirGuard::new("dingo-mcp-proj-edit");
+
+        let alpha = McpServerConfig {
+            command: "npx".to_owned(),
+            args: vec!["-y".to_owned(), "pkg-a".to_owned()],
+            transport: Some("stdio".to_owned()),
+            ..Default::default()
+        };
+        write_project_server(&project.0, "alpha", &alpha).expect("write alpha");
+
+        let mut beta = McpServerConfig {
+            transport: Some("http".to_owned()),
+            url: Some("https://mcp.example.com/rpc".to_owned()),
+            ..Default::default()
+        };
+        beta.headers
+            .insert("Authorization".to_owned(), "Bearer tok".to_owned());
+        write_project_server(&project.0, "beta", &beta).expect("write beta");
+
+        let raw = fs::read_to_string(project.0.join(".mcp.json")).expect("read .mcp.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse .mcp.json");
+        let servers = parsed["mcpServers"].as_object().expect("mcpServers object");
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers["alpha"]["command"], "npx");
+        assert_eq!(servers["alpha"]["disabled"], false);
+        assert_eq!(servers["beta"]["url"], "https://mcp.example.com/rpc");
+        assert_eq!(servers["beta"]["headers"]["Authorization"], "Bearer tok");
+        assert!(!raw.contains("from_repo"));
+        assert!(!raw.contains("repo_root"));
+        assert!(!raw.contains("server_name"));
+
+        let updated = McpServerConfig {
+            command: "uvx".to_owned(),
+            args: vec!["pkg-a".to_owned()],
+            ..Default::default()
+        };
+        write_project_server(&project.0, "alpha", &updated).expect("upsert alpha");
+        let raw = fs::read_to_string(project.0.join(".mcp.json")).expect("reread .mcp.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse updated");
+        assert_eq!(parsed["mcpServers"]["alpha"]["command"], "uvx");
+        assert_eq!(
+            parsed["mcpServers"]["beta"]["url"],
+            "https://mcp.example.com/rpc"
+        );
+
+        set_project_server_enabled(&project.0, "alpha", false).expect("disable alpha");
+        let raw = fs::read_to_string(project.0.join(".mcp.json")).expect("read disabled");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse disabled");
+        assert_eq!(parsed["mcpServers"]["alpha"]["disabled"], true);
+
+        let all = list_project_servers(&project.0).expect("list raw project servers");
+        assert_eq!(all.len(), 2);
+        assert!(all["alpha"].disabled);
+        assert!(all["alpha"].from_repo);
+        let discovered = discover_mcp_servers_with(Some(&home.0), &project.0);
+        assert!(!discovered.contains_key("alpha"));
+        assert!(discovered.contains_key("beta"));
+
+        set_project_server_enabled(&project.0, "alpha", true).expect("enable alpha");
+        let discovered = discover_mcp_servers_with(Some(&home.0), &project.0);
+        assert!(discovered.contains_key("alpha"));
+        assert!(!discovered["alpha"].disabled);
+
+        remove_project_server(&project.0, "beta").expect("remove beta");
+        let all = list_project_servers(&project.0).expect("list after remove");
+        assert_eq!(all.len(), 1);
+        assert!(all.contains_key("alpha"));
+
+        assert!(matches!(
+            remove_project_server(&project.0, "beta"),
+            Err(McpError::ServerNotFound(_))
+        ));
+        assert!(matches!(
+            set_project_server_enabled(&project.0, "missing", false),
+            Err(McpError::ServerNotFound(_))
+        ));
+        for invalid in ["", "   ", "bad\nname", &"x".repeat(129)] {
+            assert!(
+                matches!(
+                    write_project_server(&project.0, invalid, &updated),
+                    Err(McpError::Protocol(_))
+                ),
+                "invalid name must be rejected: {invalid:?}"
+            );
+            assert!(matches!(
+                set_project_server_enabled(&project.0, invalid, false),
+                Err(McpError::Protocol(_))
+            ));
+            assert!(matches!(
+                remove_project_server(&project.0, invalid),
+                Err(McpError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_project_server_reports_missing_and_connection_errors() {
+        let project = TempDirGuard::new("dingo-mcp-proj-test");
+        assert!(matches!(
+            test_project_server(&project.0, "does-not-exist"),
+            Err(McpError::ServerNotFound(_))
+        ));
+
+        let cfg = McpServerConfig {
+            command: "/definitely/not/a/real/dingo-mcp-binary".to_owned(),
+            ..Default::default()
+        };
+        write_project_server(&project.0, "broken", &cfg).expect("write broken server");
+        let err = test_project_server(&project.0, "broken")
+            .expect_err("missing binary must fail to connect");
+        assert!(!err.to_string().is_empty());
     }
 }

@@ -289,20 +289,24 @@ fn role_filter_cycles_and_matches_chat_entries() {
     assert!(f.matches(&worker_msg));
     assert!(f.matches(&reviewer_msg));
     assert!(f.matches(&verify_msg));
+    assert_eq!(f.label(), "All");
 
     let f = f.next();
     assert_eq!(f, RoleFilter::Worker);
+    assert_eq!(f.label(), "Hunter");
     assert!(f.matches(&worker_msg));
     assert!(!f.matches(&reviewer_msg));
     assert!(!f.matches(&verify_msg));
 
     let f = f.next();
     assert_eq!(f, RoleFilter::Reviewer);
+    assert_eq!(f.label(), "Watchdog");
     assert!(f.matches(&reviewer_msg));
     assert!(!f.matches(&worker_msg));
 
     let f = f.next();
     assert_eq!(f, RoleFilter::Verify);
+    assert_eq!(f.label(), "Verify");
     assert!(f.matches(&verify_msg));
     assert!(!f.matches(&worker_msg));
     assert_eq!(f.next(), RoleFilter::All);
@@ -385,52 +389,307 @@ fn parses_plan_and_cancel_commands() {
 }
 
 #[test]
-fn collects_and_renders_2d_subagent_graph_with_live_activity() {
-    fn mk(id: &str, name: &str, role: &str, parent: Option<&str>, status: RunStatus) -> RunRecord {
-        RunRecord {
-            routing: None,
-            id: id.to_owned(),
-            project_root: PathBuf::from("/tmp/repo"),
-            parent_run_id: parent.map(str::to_owned),
-            role_name: role.to_owned(),
-            prompt: format!("task for {name}"),
-            worker: CliKind::ClaudeOauth,
-            reviewer: None,
-            status,
-            merge_policy: dingo_core::workspace::MergePolicy::ManualApproval,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            session_id: None,
-            compacted_context: None,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-            summary: None,
-            error: None,
-            worktree_path: None,
-            branch_name: None,
-            base_branch: None,
-            name: Some(name.to_owned()),
+fn parses_mcp_management_commands_usage_and_suggestions() {
+    let root = Path::new("/tmp/repo");
+    assert_eq!(
+        parse_input_action("/mcp", Some("r1"), root, CliKind::Claude),
+        InputAction::ListMcp
+    );
+    assert_eq!(
+        parse_input_action("/mcp list", Some("r1"), root, CliKind::Claude),
+        InputAction::ListMcp
+    );
+    assert_eq!(
+        parse_input_action("/mcp enable docs", Some("r1"), root, CliKind::Claude),
+        InputAction::McpEnable {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        parse_input_action("/mcp disable docs", Some("r1"), root, CliKind::Claude),
+        InputAction::McpDisable {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        parse_input_action("/mcp test docs", Some("r1"), root, CliKind::Claude),
+        InputAction::McpTest {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        parse_input_action("/mcp remove docs", Some("r1"), root, CliKind::Claude),
+        InputAction::McpRemove {
+            name: "docs".to_owned()
+        }
+    );
+    assert_eq!(
+        parse_input_action(
+            "/mcp add docs npx -y @modelcontextprotocol/server-filesystem /tmp",
+            Some("r1"),
+            root,
+            CliKind::Claude
+        ),
+        InputAction::McpAdd {
+            name: "docs".to_owned(),
+            command: "npx".to_owned(),
+            args: vec![
+                "-y".to_owned(),
+                "@modelcontextprotocol/server-filesystem".to_owned(),
+                "/tmp".to_owned(),
+            ],
+        }
+    );
+
+    for bad in [
+        "/mcp enable",
+        "/mcp disable a b",
+        "/mcp test",
+        "/mcp remove",
+        "/mcp add docs",
+        "/mcp unknown",
+    ] {
+        match parse_input_action(bad, Some("r1"), root, CliKind::Claude) {
+            InputAction::Notice(msg) => {
+                assert!(msg.starts_with("MCP:"), "{bad}: {msg}");
+                assert!(msg.contains("usage"), "{bad}: {msg}");
+            }
+            other => panic!("{bad}: expected Notice, got {other:?}"),
         }
     }
 
+    let subs = compute_slash_suggestions("/mcp ");
+    for label in ["enable", "disable", "test", "add", "remove"] {
+        assert!(
+            subs.iter().any(|s| s.label == label),
+            "missing /mcp {label}: {subs:?}"
+        );
+    }
+    let filtered = compute_slash_suggestions("/mcp e");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].insert_text, "/mcp enable ");
+    assert!(compute_slash_suggestions("/mcp enable ").is_empty());
+}
+
+#[test]
+fn mcp_tui_commands_manage_project_config_and_report_errors() {
+    let dir = unique_temp_dir("mcp-tui");
+    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let run = |state: &mut AttachState, writer: &mut UnixStream, line: &str| -> Option<String> {
+        let action = parse_input_action(line, None, &dir, CliKind::Claude);
+        execute_input_action(action, state, writer);
+        state.banner.clone()
+    };
+
+    let banner = run(&mut state, &mut writer, "/mcp add docs npx -y pkg").expect("banner");
+    assert!(banner.starts_with("MCP:"), "{banner}");
+    let saved = dingo_core::mcp::list_project_servers(&dir).expect("project servers");
+    let docs = saved.get("docs").expect("docs saved");
+    assert_eq!(docs.command, "npx");
+    assert_eq!(docs.args, vec!["-y".to_owned(), "pkg".to_owned()]);
+    assert!(!docs.disabled);
+
+    // /mcp lists configured servers with transport/command/disabled state.
+    state.draft_entries.clear();
+    let banner = run(&mut state, &mut writer, "/mcp").expect("list banner");
+    assert!(banner.starts_with("MCP ("), "{banner}");
+    assert!(banner.contains("docs"), "{banner}");
+    let listed = state
+        .draft_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::Status { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        listed.contains("mcp docs: [stdio] enabled npx -y pkg"),
+        "{listed}"
+    );
+
+    // Disable, list again and ensure the disabled state is visible.
+    let banner = run(&mut state, &mut writer, "/mcp disable docs").expect("disable banner");
+    assert!(
+        banner.starts_with("MCP:") && banner.contains("disabled"),
+        "{banner}"
+    );
+    assert!(dingo_core::mcp::list_project_servers(&dir)
+        .expect("project servers")
+        .get("docs")
+        .is_some_and(|cfg| cfg.disabled));
+    state.draft_entries.clear();
+    run(&mut state, &mut writer, "/mcp");
+    let listed = state
+        .draft_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::Status { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(listed.contains("[stdio] disabled npx -y pkg"), "{listed}");
+
+    // Enable restores the server.
+    let banner = run(&mut state, &mut writer, "/mcp enable docs").expect("enable banner");
+    assert!(
+        banner.starts_with("MCP:") && banner.contains("enabled"),
+        "{banner}"
+    );
+    assert!(!dingo_core::mcp::list_project_servers(&dir)
+        .expect("project servers")
+        .get("docs")
+        .is_some_and(|cfg| cfg.disabled));
+
+    // Test success against a tiny stdio MCP server.
+    let script = r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "search_docs", "description": "Search docs", "inputSchema": {"type": "object"}},
+            {"name": "health", "inputSchema": {"type": "object"}}
+        ]}}), flush=True)
+"#;
+    let cfg = dingo_core::mcp::McpServerConfig {
+        command: "python3".to_owned(),
+        args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+        ..Default::default()
+    };
+    dingo_core::mcp::write_project_server(&dir, "mock", &cfg).expect("write mock server");
+    state.draft_entries.clear();
+    let banner = run(&mut state, &mut writer, "/mcp test mock").expect("test banner");
+    assert!(banner.contains("mock"), "{banner}");
+    assert!(banner.contains("2 tools"), "{banner}");
+    let entries = state
+        .draft_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChatEntry::Status { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        entries.contains("search_docs") && entries.contains("health"),
+        "{entries}"
+    );
+
+    // Test failure reports a clear MCP: error banner and error chat entry.
+    state.draft_entries.clear();
+    let banner = run(&mut state, &mut writer, "/mcp test missing").expect("error banner");
+    assert!(banner.starts_with("MCP:"), "{banner}");
+    assert!(banner.contains("missing"), "{banner}");
+    assert!(
+        state.draft_entries.iter().any(|entry| matches!(
+            entry,
+            ChatEntry::Status {
+                tag: StatusTag::Error,
+                text
+            } if text.starts_with("MCP:")
+        )),
+        "error chat entry: {:?}",
+        state.draft_entries
+    );
+
+    // Remove drops the server; repeating reports a clear error instead of panicking.
+    let banner = run(&mut state, &mut writer, "/mcp remove mock").expect("remove banner");
+    assert!(
+        banner.starts_with("MCP:") && banner.contains("removed"),
+        "{banner}"
+    );
+    assert!(!dingo_core::mcp::list_project_servers(&dir)
+        .expect("project servers")
+        .contains_key("mock"));
+    let banner = run(&mut state, &mut writer, "/mcp remove mock").expect("remove error banner");
+    assert!(
+        banner.starts_with("MCP:") && banner.contains("failed"),
+        "{banner}"
+    );
+    let banner = run(&mut state, &mut writer, "/mcp disable ghost").expect("disable error banner");
+    assert!(
+        banner.starts_with("MCP:") && banner.contains("failed"),
+        "{banner}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn graph_run(
+    id: &str,
+    name: &str,
+    role: &str,
+    parent: Option<&str>,
+    status: RunStatus,
+) -> RunRecord {
+    RunRecord {
+        routing: None,
+        id: id.to_owned(),
+        project_root: PathBuf::from("/tmp/repo"),
+        parent_run_id: parent.map(str::to_owned),
+        role_name: role.to_owned(),
+        prompt: format!("task for {name}"),
+        worker: CliKind::ClaudeOauth,
+        reviewer: None,
+        status,
+        merge_policy: dingo_core::workspace::MergePolicy::ManualApproval,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        session_id: None,
+        compacted_context: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        summary: None,
+        error: None,
+        worktree_path: None,
+        branch_name: None,
+        base_branch: None,
+        name: Some(name.to_owned()),
+    }
+}
+
+fn assert_lines_fit(lines: &[Line<'static>], width: usize) {
+    use unicode_width::UnicodeWidthStr;
+    for line in lines {
+        let text = line.to_string();
+        let actual = UnicodeWidthStr::width(text.as_str());
+        assert!(
+            actual <= width,
+            "line width {actual} exceeds {width}: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn collects_and_renders_2d_subagent_graph_with_live_activity() {
     let runs = vec![
-        mk(
+        graph_run(
             "root-1",
             "Atlas",
             "orchestrator",
             None,
             RunStatus::Completed,
         ),
-        mk(
+        graph_run(
             "child-1",
             "Kestrel",
             "planner",
             Some("root-1"),
             RunStatus::Completed,
         ),
-        mk(
+        graph_run(
             "child-2",
             "Zephyr",
             "worker",
@@ -444,14 +703,335 @@ fn collects_and_renders_2d_subagent_graph_with_live_activity() {
 
     let active = HashSet::from(["child-2".to_owned()]);
     let activity = HashMap::from([("child-2".to_owned(), "edit".to_owned())]);
-    let rendered = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 1, 0);
+    let rendered = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 1, 0, 80);
+    assert_lines_fit(&rendered, 80);
     let text: Vec<String> = rendered.iter().map(|l| l.to_string()).collect();
     let joined = text.join("\n");
-    assert!(joined.contains("Atlas · orchestrator"), "{joined}");
-    assert!(joined.contains("Kestrel · planner"), "{joined}");
+    assert!(joined.contains("Atlas"), "{joined}");
+    assert!(joined.contains(" · Alpha"), "{joined}");
+    assert!(joined.contains("Kestrel"), "{joined}");
+    assert!(joined.contains(" · Scout"), "{joined}");
+    assert!(joined.contains("Zephyr"), "{joined}");
+    assert!(joined.contains(" · Hunter"), "{joined}");
+    assert!(joined.contains("[edit]"), "{joined}");
+    assert!(joined.contains("task for Zephyr"), "{joined}");
+    assert!(joined.contains("claude-oauth"), "{joined}");
+    assert!(joined.contains("▶ "), "{joined}");
     assert!(
-        joined.contains("▶ ") && joined.contains("Zephyr · worker [edit]"),
-        "{joined}"
+        rendered
+            .iter()
+            .any(|line| line_text(line).contains("Zephyr") && line_text(line).contains('┃')),
+        "selected card must use the thick border"
+    );
+}
+
+#[test]
+fn agent_map_respects_narrow_and_wide_width_without_overflow() {
+    let mut root = graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running);
+    root.branch_name = Some("main/agent-map".to_owned());
+    let mut child = graph_run(
+        "child",
+        "LongSubagentCallsignName",
+        "worker",
+        Some("root"),
+        RunStatus::Running,
+    );
+    child.prompt =
+        "refactor the colored terminal agent map renderer so every card fits narrow panes cleanly"
+            .to_owned();
+    child.branch_name = Some("feature/agent-map".to_owned());
+    child.routing = Some(dingo_core::config::RoleModelConfig {
+        worker: Some(CliKind::OpenCode),
+        model: Some("deepseek-v4.1".to_owned()),
+        effort: None,
+    });
+    let mut sibling = graph_run(
+        "sibling",
+        "Kestrel",
+        "reviewer",
+        Some("root"),
+        RunStatus::Completed,
+    );
+    sibling.branch_name = Some("review/kestrel".to_owned());
+
+    let runs = vec![root, child, sibling];
+    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
+    let active = HashSet::from(["child".to_owned()]);
+    let activity = HashMap::from([("child".to_owned(), "read".to_owned())]);
+
+    for width in [28usize, 36, 40, 80] {
+        let rendered =
+            render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, width);
+        assert_lines_fit(&rendered, width);
+        assert!(!rendered.is_empty());
+    }
+    let narrow = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 28);
+    let narrow_text = narrow.iter().map(line_text).collect::<Vec<_>>().join("\n");
+    assert!(
+        narrow_text.contains('…') || narrow_text.contains("..."),
+        "narrow cards must truncate with an ellipsis: {narrow_text}"
+    );
+    let wide = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 80);
+    let wide_text = wide.iter().map(line_text).collect::<Vec<_>>().join("\n");
+    assert!(
+        wide_text.contains("feature/agent-map"),
+        "wide cards show the branch name: {wide_text}"
+    );
+    assert!(
+        wide_text.contains("opencode/deepseek-v4.1"),
+        "wide cards show the worker/model label: {wide_text}"
+    );
+}
+
+#[test]
+fn agent_map_selection_highlights_accent_border_and_marker() {
+    let runs = vec![
+        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
+        graph_run(
+            "c1",
+            "Kestrel",
+            "planner",
+            Some("root"),
+            RunStatus::Completed,
+        ),
+        graph_run("c2", "Zephyr", "worker", Some("root"), RunStatus::Running),
+    ];
+    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
+    let active = HashSet::from(["c2".to_owned()]);
+    let activity = HashMap::new();
+
+    let first = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 64);
+    let second = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 1, 0, 64);
+    assert_ne!(first, second, "changing selection must redraw the cards");
+
+    let title_idx = |lines: &[Line<'static>], name: &str| -> usize {
+        lines
+            .iter()
+            .position(|line| {
+                let text = line_text(line);
+                text.contains(name) && (text.contains('│') || text.contains('┃'))
+            })
+            .unwrap_or_else(|| panic!("missing card row for {name}"))
+    };
+
+    let kestrel_first_idx = title_idx(&first, "Kestrel");
+    let kestrel_second_idx = title_idx(&second, "Kestrel");
+    let kestrel_first_top = &first[kestrel_first_idx - 1];
+    let kestrel_second_top = &second[kestrel_second_idx - 1];
+    assert!(
+        line_text(kestrel_first_top).contains("▶ ")
+            && !line_text(kestrel_second_top).contains("▶ "),
+        "only the selected card carries the marker"
+    );
+    let zephyr_second_idx = title_idx(&second, "Zephyr");
+    assert!(line_text(&second[zephyr_second_idx - 1]).contains("▶ "));
+    assert!(
+        line_text(&first[kestrel_first_idx]).contains('┃')
+            && line_text(&second[kestrel_second_idx]).contains('│'),
+        "selected card switches to the thick border"
+    );
+    assert!(
+        first[kestrel_first_idx].spans.iter().any(|span| {
+            span.content.contains('┃')
+                && span.style.fg == Some(theme::accent())
+                && span.style.add_modifier.contains(Modifier::BOLD)
+        }),
+        "selected card border must use the accent color and bold"
+    );
+    let zephyr_first_idx = title_idx(&first, "Zephyr");
+    assert!(
+        line_text(kestrel_first_top).contains('┏')
+            && !line_text(&first[zephyr_first_idx - 1]).contains('┏'),
+        "first render highlights only Kestrel"
+    );
+    assert!(
+        line_text(kestrel_second_top).contains('╭')
+            && line_text(&second[zephyr_second_idx - 1]).contains('┏'),
+        "second render highlights only Zephyr"
+    );
+}
+
+#[test]
+fn agent_map_uses_role_accent_and_status_colors() {
+    let mut runs = vec![
+        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
+        graph_run(
+            "c1",
+            "Kestrel",
+            "planner",
+            Some("root"),
+            RunStatus::ReadyForMerge,
+        ),
+        graph_run("c2", "Zephyr", "worker", Some("root"), RunStatus::Failed),
+        graph_run("c3", "Watch", "reviewer", Some("root"), RunStatus::Running),
+    ];
+    runs[1].branch_name = Some("feature/plan".to_owned());
+    runs[3].routing = Some(dingo_core::config::RoleModelConfig {
+        worker: Some(CliKind::OpenCode),
+        model: Some("gpt-5".to_owned()),
+        effort: None,
+    });
+    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
+    let active = HashSet::from(["c3".to_owned()]);
+    let activity = HashMap::from([("c3".to_owned(), "review".to_owned())]);
+    let rendered = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 80);
+    assert_lines_fit(&rendered, 80);
+
+    let all_spans: Vec<&Span<'static>> = rendered.iter().flat_map(|line| &line.spans).collect();
+    let has_span = |needle: &str, color: Color, bold: bool| {
+        all_spans.iter().any(|span| {
+            span.content.contains(needle)
+                && span.style.fg == Some(color)
+                && span.style.add_modifier.contains(Modifier::BOLD) == bold
+        })
+    };
+    assert!(
+        has_span("✓ ", Color::Green, true),
+        "merge-ready status glyph"
+    );
+    assert!(has_span("✗ ", Color::Red, true), "failed status glyph");
+    assert!(has_span("● ", Color::Yellow, true), "active status glyph");
+    assert!(has_span("[review]", Color::Yellow, true), "activity badge");
+    assert!(
+        has_span(" · Scout", Color::Cyan, true),
+        "planner role display name and color"
+    );
+    assert!(
+        has_span(" · Hunter", Color::LightBlue, true),
+        "worker role display name and color"
+    );
+    assert!(
+        has_span(" · Watchdog", Color::Magenta, true),
+        "reviewer role display name and color"
+    );
+    assert!(
+        has_span(" · Alpha", role_accent("orchestrator"), true),
+        "orchestrator role display name and color"
+    );
+    assert!(
+        has_span("feature/plan", role_accent("planner"), false)
+            || all_spans
+                .iter()
+                .any(|span| span.content.contains("branch:feature/plan")),
+        "branch label is rendered"
+    );
+    let joined = rendered
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("opencode/gpt-5"), "{joined}");
+    assert!(joined.contains("branch:feature/plan"), "{joined}");
+}
+
+#[test]
+fn agent_map_empty_state_keeps_sleeping_pup_and_fits_narrow_width() {
+    let runs = vec![graph_run(
+        "root",
+        "Atlas",
+        "orchestrator",
+        None,
+        RunStatus::Completed,
+    )];
+    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root");
+    assert!(desc.is_empty());
+
+    for width in [28usize, 80] {
+        let rendered = render_subagent_graph(
+            &runs,
+            &HashSet::new(),
+            &HashMap::new(),
+            root_idx,
+            &desc,
+            0,
+            0,
+            width,
+        );
+        assert_lines_fit(&rendered, width);
+        let joined = rendered
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Atlas"), "{joined}");
+        assert!(joined.contains("No subagents running"), "{joined}");
+        assert!(joined.contains("/spawn"), "{joined}");
+        assert!(
+            joined.contains("⠤") || joined.contains('⡤'),
+            "sleeping pup mascot must be visible: {joined}"
+        );
+        assert!(!joined.contains('▶'), "no selectable node in empty state");
+    }
+    assert!(
+        render_subagent_graph(&[], &HashSet::new(), &HashMap::new(), 0, &[], 0, 0, 40).is_empty()
+    );
+}
+
+#[test]
+fn agent_map_draws_branch_connectors_for_descendant_depths() {
+    let runs = vec![
+        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
+        graph_run(
+            "c1",
+            "Kestrel",
+            "planner",
+            Some("root"),
+            RunStatus::Completed,
+        ),
+        graph_run("gc", "Griffin", "worker", Some("c1"), RunStatus::Running),
+        graph_run(
+            "c2",
+            "Zephyr",
+            "reviewer",
+            Some("root"),
+            RunStatus::Completed,
+        ),
+    ];
+    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
+    assert_eq!(desc, vec![(1, 1), (2, 2), (3, 1)]);
+    let active = HashSet::from(["gc".to_owned()]);
+    let rendered =
+        render_subagent_graph(&runs, &active, &HashMap::new(), root_idx, &desc, 0, 0, 64);
+    assert_lines_fit(&rendered, 64);
+    let joined = rendered
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("◆ "), "root marker: {joined}");
+    let title_idx = |name: &str| -> usize {
+        rendered
+            .iter()
+            .position(|line| {
+                let text = line_text(line);
+                text.contains(name) && (text.contains('│') || text.contains('┃'))
+            })
+            .unwrap_or_else(|| panic!("missing title row for {name}"))
+    };
+    let child_idx = title_idx("Kestrel");
+    let grandchild_idx = title_idx("Griffin");
+    let sibling_idx = title_idx("Zephyr");
+    let child_top = line_text(&rendered[child_idx - 1]);
+    let grandchild_top = line_text(&rendered[grandchild_idx - 1]);
+    let sibling_top = line_text(&rendered[sibling_idx - 1]);
+    assert!(
+        child_top.contains("├─ "),
+        "first child continues: {child_top}"
+    );
+    assert!(
+        grandchild_top.contains("│  └─ "),
+        "grandchild keeps ancestor lane and closes its branch: {grandchild_top}"
+    );
+    assert!(
+        sibling_top.contains("└─ "),
+        "last child closes: {sibling_top}"
+    );
+    assert!(
+        line_text(&rendered[grandchild_idx])
+            .find("Griffin")
+            .unwrap()
+            > line_text(&rendered[child_idx]).find("Kestrel").unwrap(),
+        "deeper depth is indented further right"
     );
 }
 
@@ -1774,7 +2354,80 @@ fn parses_copy_commands_and_extracts_borderless_transcript() {
     let full = extract_plain_transcript(&entries, false);
     assert!(full.contains("merhaba"));
     assert!(full.contains("son yanıt"));
+    assert!(full.contains("Hunter:\nson yanıt"));
     assert!(!full.contains('│'), "copied text must be borderless");
+}
+
+#[test]
+fn transcript_renders_role_display_names_with_custom_passthrough() {
+    let entries = vec![
+        ChatEntry::AgentText {
+            role: "orchestrator".to_owned(),
+            text: "plan".to_owned(),
+        },
+        ChatEntry::AgentText {
+            role: "planner".to_owned(),
+            text: "scope".to_owned(),
+        },
+        ChatEntry::AgentText {
+            role: "worker".to_owned(),
+            text: "build".to_owned(),
+        },
+        ChatEntry::AgentText {
+            role: "reviewer".to_owned(),
+            text: "audit".to_owned(),
+        },
+        ChatEntry::AgentText {
+            role: "designer".to_owned(),
+            text: "polish".to_owned(),
+        },
+    ];
+    let rendered = render_chat_entries(&entries, RoleFilter::All);
+    let text: Vec<String> = rendered.iter().map(line_text).collect();
+    let joined = text.join("\n");
+    for label in ["Alpha", "Scout", "Hunter", "Watchdog", "designer"] {
+        assert!(joined.contains(label), "missing {label}: {joined}");
+    }
+    for raw in ["orchestrator", "planner", "reviewer"] {
+        assert!(!joined.contains(raw), "raw role leaked {raw}: {joined}");
+    }
+}
+
+#[test]
+fn session_search_matches_display_role_names() {
+    let run = graph_run("r1", "Atlas", "worker", None, RunStatus::Running);
+    assert!(run_matches_query(&run, "worker"));
+    assert!(run_matches_query(&run, "Hunter"));
+    assert!(run_matches_query(&run, "hunter"));
+}
+
+#[test]
+fn role_change_banners_use_display_names() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    state.apply_server_message(
+        ServerMessage::RoleModelChanged {
+            role: "orchestrator".to_owned(),
+            worker: Some(CliKind::Codex),
+            model: Some("gpt-6".to_owned()),
+        },
+        &mut writer,
+    );
+    assert_eq!(
+        state.banner.as_deref(),
+        Some("Role 'Alpha' set to codex (gpt-6)")
+    );
+    state.apply_server_message(
+        ServerMessage::EffortChanged {
+            effort: Some(dingo_core::config::EffortLevel::High),
+            role: Some("reviewer".to_owned()),
+        },
+        &mut writer,
+    );
+    assert_eq!(
+        state.banner.as_deref(),
+        Some("Effort for Watchdog set to high")
+    );
 }
 
 #[test]
@@ -1835,6 +2488,113 @@ fn parses_skill_inspect_and_run_actions() {
             prompt: "review the settings view".to_owned(),
         }
     );
+}
+
+#[test]
+fn parses_learn_slash_commands_and_prompts() {
+    let root = Path::new("/tmp/repo");
+    match parse_input_action("/learn", Some("r1"), root, CliKind::Claude) {
+        InputAction::Follow {
+            run_id,
+            prompt,
+            draft,
+        } => {
+            assert_eq!(run_id, "r1");
+            assert_eq!(draft, FollowDraft::Chat);
+            assert!(prompt.contains("Extract a reusable skill"), "{prompt}");
+            assert!(prompt.contains("`learn_skill`"), "{prompt}");
+            assert!(prompt.contains("overwrite=false"), "{prompt}");
+        }
+        other => panic!("expected Follow, got {other:?}"),
+    }
+    match parse_input_action("/learn explore", Some("r1"), root, CliKind::Claude) {
+        InputAction::Follow { prompt, .. } => {
+            assert!(prompt.contains("Explore the current session"), "{prompt}");
+            assert!(prompt.contains("Do not call `learn_skill`"), "{prompt}");
+            assert!(
+                prompt.contains("do not write or edit any files"),
+                "{prompt}"
+            );
+        }
+        other => panic!("expected Follow for explore, got {other:?}"),
+    }
+    match parse_input_action(
+        "/learn explore auth flow",
+        Some("r1"),
+        root,
+        CliKind::Claude,
+    ) {
+        InputAction::Follow { prompt, .. } => {
+            assert!(prompt.contains("Focus: `auth flow`."), "{prompt}");
+            assert!(prompt.contains("Do not call `learn_skill`"), "{prompt}");
+        }
+        other => panic!("expected Follow for explore focus, got {other:?}"),
+    }
+    match parse_input_action(
+        "/learn release checklist",
+        Some("r1"),
+        root,
+        CliKind::Claude,
+    ) {
+        InputAction::Follow { prompt, .. } => {
+            assert!(prompt.contains("Focus: `release checklist`."), "{prompt}");
+            assert!(prompt.contains("`learn_skill`"), "{prompt}");
+            assert!(!prompt.contains("Do not call `learn_skill`"), "{prompt}");
+        }
+        other => panic!("expected Follow for focus, got {other:?}"),
+    }
+    assert!(matches!(
+        parse_input_action("/learn", None, root, CliKind::Claude),
+        InputAction::Notice(_)
+    ));
+    assert!(matches!(
+        parse_input_action("/learn explore", None, root, CliKind::Claude),
+        InputAction::Notice(_)
+    ));
+    let suggestions = compute_slash_suggestions("/le");
+    assert!(suggestions.iter().any(|s| s.insert_text == "/learn"));
+    assert!(suggestions
+        .iter()
+        .any(|s| s.insert_text == "/learn explore"));
+    let sub = compute_slash_suggestions("/learn ");
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].insert_text, "/learn explore");
+}
+
+#[test]
+fn learn_slash_exec_sends_prompt_to_selected_session() {
+    let dir = unique_temp_dir("learn-tui");
+    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    state.runs = vec![test_run_record("r1")];
+    state.selected_idx = 0;
+    let (mut writer, mut reader) = approval_pair();
+
+    let explore = parse_input_action(
+        "/learn explore auth flow",
+        Some("r1"),
+        &dir,
+        CliKind::Claude,
+    );
+    execute_input_action(explore, &mut state, &mut writer);
+    match read_sent_request(&mut reader) {
+        ClientRequest::FollowOnce { run_id, prompt, .. } => {
+            assert_eq!(run_id, "r1");
+            assert!(prompt.contains("Do not call `learn_skill`"), "{prompt}");
+            assert!(prompt.contains("auth flow"), "{prompt}");
+        }
+        other => panic!("expected FollowOnce, got {other:?}"),
+    }
+
+    let write = parse_input_action("/learn deploy checks", Some("r1"), &dir, CliKind::Claude);
+    execute_input_action(write, &mut state, &mut writer);
+    match read_sent_request(&mut reader) {
+        ClientRequest::FollowOnce { run_id, prompt, .. } => {
+            assert_eq!(run_id, "r1");
+            assert!(prompt.contains("`learn_skill`"), "{prompt}");
+            assert!(prompt.contains("deploy checks"), "{prompt}");
+        }
+        other => panic!("expected FollowOnce, got {other:?}"),
+    }
 }
 
 #[test]
@@ -2083,6 +2843,8 @@ fn signature_prompts_carry_their_intent() {
     assert!(track_prompt("f").contains("`f`"));
     assert!(pack_prompt("t").contains("spawn_subagent"));
     assert!(advise_prompt("q").contains("second opinion"));
+    assert!(learn_prompt(None, false).contains("learn_skill"));
+    assert!(learn_prompt(Some("x"), true).contains("Do not call `learn_skill`"));
 
     for (prefix, cmd) in [
         ("/hu", "/hunt"),
@@ -2090,6 +2852,7 @@ fn signature_prompts_carry_their_intent() {
         ("/tr", "/track"),
         ("/pa", "/pack"),
         ("/ad", "/advise"),
+        ("/le", "/learn"),
     ] {
         let suggestions = compute_slash_suggestions(prefix);
         assert!(
@@ -3118,6 +3881,159 @@ fn fit_hints_drops_middle_items_but_keeps_the_last() {
     assert!(!tight.contains("cccc"), "{tight}");
 }
 
+fn draw_sessions_at(state: &mut AttachState, width: u16, height: u16) -> String {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal
+        .draw(|frame| draw_attach_ui(frame, state))
+        .expect("draw");
+    screen_text(terminal.backend().buffer())
+}
+
+fn sessions_state_for_width() -> AttachState {
+    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
+    state.show_sidebar = true;
+    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
+    state.all_runs = state.runs.clone();
+    state.focus = FocusPane::Sessions;
+    state
+}
+
+#[test]
+fn narrow_sessions_tooltip_and_footer_keep_critical_hints_without_clipping() {
+    let mut state = sessions_state_for_width();
+    let screen = draw_sessions_at(&mut state, 40, 24);
+    let lines: Vec<&str> = screen.lines().collect();
+    let footer = lines
+        .iter()
+        .rev()
+        .find(|line| line.contains("^Q:quit"))
+        .unwrap_or_else(|| panic!("footer must keep ^Q:quit at width 40: {screen}"));
+    assert!(
+        footer.trim_end().ends_with("^Q:quit"),
+        "footer must not clip the quit hint: {footer:?}"
+    );
+    assert!(
+        !footer.contains("..."),
+        "footer must drop hints rather than clip them: {footer:?}"
+    );
+
+    let tooltip_allowed = [
+        "←/→/Space fold",
+        "fold",
+        "p: project",
+        "p",
+        "P/O: expand",
+        "P/O",
+        "/ search",
+        "/",
+        "wheel: scroll",
+        "wheel",
+        "click: select",
+        "click",
+    ];
+    let tooltip = lines
+        .iter()
+        .find(|line| line.contains("fold"))
+        .unwrap_or_else(|| panic!("tooltip must keep fold hint at width 40: {screen}"));
+    assert!(
+        !tooltip.contains("...") && !tooltip.contains("wheel: scr"),
+        "tooltip must not clip a hint mid-word: {tooltip:?}"
+    );
+    let tooltip_text = tooltip.trim_matches(|c: char| c == ' ' || c == '│');
+    for token in tooltip_text.split(" · ") {
+        assert!(
+            tooltip_allowed.contains(&token),
+            "tooltip only renders complete labels or short labels: {tooltip:?}"
+        );
+    }
+}
+
+#[test]
+fn moderate_sessions_footer_prioritizes_map_and_keeps_quit() {
+    let mut state = sessions_state_for_width();
+    let screen = draw_sessions_at(&mut state, 60, 24);
+    let footer = screen
+        .lines()
+        .rev()
+        .find(|line| line.contains("^Q:quit"))
+        .unwrap_or_else(|| panic!("footer must keep ^Q:quit at width 60: {screen}"));
+    assert!(
+        footer.contains("g:map"),
+        "important map hint survives before lower-priority hints: {footer:?}"
+    );
+    assert!(
+        footer.trim_end().ends_with("^Q:quit"),
+        "quit hint stays intact: {footer:?}"
+    );
+    assert!(
+        !footer.contains("..."),
+        "footer has no clipped label: {footer:?}"
+    );
+}
+
+#[test]
+fn narrow_footer_keeps_quit_hint_beside_a_long_banner() {
+    let mut state = sessions_state_for_width();
+    state.banner =
+        Some("a long status message that would otherwise crowd the shortcuts".to_owned());
+    let screen = draw_sessions_at(&mut state, 24, 24);
+    let footer = screen
+        .lines()
+        .rev()
+        .find(|line| line.contains("^Q:quit") || line.contains("a long"))
+        .unwrap_or_else(|| panic!("footer must keep quit hint at width 24: {screen}"));
+    assert!(
+        footer.trim_end().ends_with("^Q:quit"),
+        "critical quit shortcut survives the banner in a 24-column terminal: {footer:?}"
+    );
+}
+
+#[test]
+fn wide_sessions_hints_show_all_important_controls() {
+    let mut state = sessions_state_for_width();
+    let footer_screen = draw_sessions_at(&mut state, 240, 40);
+    let footer = footer_screen.lines().last().unwrap_or("");
+    for label in [
+        "↑/↓:select",
+        "←/→/Space:fold",
+        "/:search",
+        "m:merge",
+        "g:map",
+        "Tab:chat",
+        "^N:new",
+        "wheel:scroll",
+        "click:select",
+        "^Q:quit",
+    ] {
+        assert!(
+            footer.contains(label),
+            "wide footer shows {label}: {footer:?}"
+        );
+    }
+
+    let tooltip_screen = draw_sessions_at(&mut state, 400, 40);
+    let tooltip = tooltip_screen
+        .lines()
+        .find(|line| line.contains("Space fold"))
+        .unwrap_or_else(|| panic!("sessions tooltip missing: {tooltip_screen}"));
+    for label in [
+        "←/→/Space fold",
+        "p: project",
+        "P/O: expand",
+        "/ search",
+        "wheel: scroll",
+        "click: select",
+    ] {
+        assert!(
+            tooltip.contains(label),
+            "wide tooltip shows {label}: {tooltip:?}"
+        );
+    }
+}
+
 #[test]
 fn paths_use_tilde_and_keep_their_tail_when_shortened() {
     use super::text::{tilde_path, truncate_start};
@@ -3927,4 +4843,415 @@ fn wheel_in_graph_view_steps_node_selection_and_clamps() {
         &mut writer,
     );
     assert_eq!(state.graph_selected_idx, 0);
+}
+
+#[test]
+fn login_aliases_and_anthropic_key_parse() {
+    let root = Path::new("/tmp/repo");
+    for cmd in ["/login", "/auth", "/providers"] {
+        assert_eq!(
+            parse_input_action(cmd, None, root, CliKind::OpenCode),
+            InputAction::OpenLoginModal,
+            "{cmd} must open the Connections overlay"
+        );
+    }
+    assert_eq!(
+        parse_input_action(
+            "/key anthropic sk-ant-secret",
+            Some("r1"),
+            root,
+            CliKind::OpenCode
+        ),
+        InputAction::SetApiKey {
+            provider: "anthropic".to_owned(),
+            api_key: "sk-ant-secret".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_input_action("/key anthropic clear", Some("r1"), root, CliKind::OpenCode),
+        InputAction::ClearApiKey {
+            provider: "anthropic".to_owned(),
+        }
+    );
+    match parse_input_action("/key nope abc", Some("r1"), root, CliKind::OpenCode) {
+        InputAction::Notice(msg) => {
+            assert!(
+                msg.contains("anthropic"),
+                "error must list anthropic: {msg}"
+            );
+        }
+        other => panic!("expected Notice, got {other:?}"),
+    }
+    // `/login` appears in live autocomplete.
+    let suggestions = compute_input_suggestions("/lo", None, &[]);
+    assert!(
+        suggestions.iter().any(|s| s.label == "/login"),
+        "autocomplete must offer /login: {suggestions:?}"
+    );
+    // `/key ` lists anthropic alongside the other providers.
+    let providers = compute_input_suggestions("/key ", None, &[]);
+    assert!(
+        providers.iter().any(|s| s.label == "anthropic"),
+        "key provider list must include anthropic"
+    );
+}
+
+#[test]
+fn login_command_opens_modal_with_all_adapters_and_escape_closes() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+
+    execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
+    let login = state.login.as_ref().expect("modal must open");
+    let ids: Vec<&str> = login.providers.iter().map(|p| p.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "claude",
+            "claude-oauth",
+            "codex",
+            "opencode",
+            "agy",
+            "antigravity",
+            "anthropic",
+            "openai",
+            "openrouter",
+            "deepseek",
+            "refuseless",
+            "ollama",
+        ]
+    );
+    assert!(login.providers.iter().all(|p| !p.label.is_empty()));
+    for id in [
+        "anthropic",
+        "openai",
+        "openrouter",
+        "deepseek",
+        "refuseless",
+    ] {
+        let provider = login
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .expect("api-key provider");
+        assert!(provider.mode.is_api_key(), "{id} must use API-key entry");
+    }
+    for id in ["claude", "codex", "opencode", "agy", "ollama"] {
+        let provider = login
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .expect("cli provider");
+        assert!(
+            provider.mode.command().is_some(),
+            "{id} needs a login command"
+        );
+    }
+
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert!(state.login.is_none(), "Esc must close the overlay");
+    assert_eq!(
+        state.banner.as_deref(),
+        Some("Connections closed"),
+        "closing is announced in the banner"
+    );
+}
+
+#[test]
+fn login_modal_masks_api_key_and_escape_cancels_entry() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
+    let idx = state
+        .login
+        .as_ref()
+        .and_then(|login| login.index_of("anthropic"))
+        .expect("anthropic row");
+    state.login.as_mut().expect("open").selected = idx;
+
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(
+        state
+            .login
+            .as_ref()
+            .and_then(|login| login.key_input.as_ref())
+            .is_some(),
+        "Enter on an API-key provider opens masked entry"
+    );
+
+    let typed = "sk-ant-secret-42";
+    for ch in typed.chars() {
+        press(&mut state, &mut writer, KeyCode::Char(ch));
+    }
+    let masked = state
+        .login
+        .as_ref()
+        .and_then(|login| login.masked_key())
+        .expect("masked text");
+    assert_eq!(masked, "*".repeat(typed.chars().count()));
+
+    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
+    terminal
+        .draw(|frame| draw_attach_ui(frame, &mut state))
+        .expect("draw");
+    let screen = screen_text(terminal.backend().buffer());
+    assert!(screen.contains("Connections"), "overlay title");
+    assert!(screen.contains("Anthropic Messages API"), "adapter row");
+    assert!(screen.contains("↑/↓: select"), "footer keybindings");
+    assert!(screen.contains(&masked), "masked key is rendered");
+    assert!(
+        !screen.contains(typed),
+        "the raw API key must never reach the rendered buffer"
+    );
+
+    // Esc cancels the entry but keeps the overlay open.
+    press(&mut state, &mut writer, KeyCode::Esc);
+    let login = state.login.as_ref().expect("overlay stays open");
+    assert!(login.key_input.is_none(), "entry cancelled");
+    assert!(
+        login.status.contains("cancelled"),
+        "status explains the cancel: {}",
+        login.status
+    );
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert!(state.login.is_none(), "second Esc closes the overlay");
+}
+
+#[test]
+fn login_modal_navigates_and_refreshes_provider_status() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
+
+    press(&mut state, &mut writer, KeyCode::Char('j'));
+    assert_eq!(state.login.as_ref().expect("open").selected, 1);
+    press(&mut state, &mut writer, KeyCode::Down);
+    assert_eq!(state.login.as_ref().expect("open").selected, 2);
+    press(&mut state, &mut writer, KeyCode::Char('k'));
+    assert_eq!(state.login.as_ref().expect("open").selected, 1);
+
+    let before = state.login.as_ref().expect("open").providers.len();
+    press(&mut state, &mut writer, KeyCode::Char('r'));
+    let login = state.login.as_ref().expect("open");
+    assert_eq!(login.providers.len(), before, "refresh keeps every adapter");
+    assert!(
+        login.status.contains("Refreshed"),
+        "refresh reports live status: {}",
+        login.status
+    );
+
+    // The selection clamps instead of wrapping past the last adapter.
+    for _ in 0..20 {
+        press(&mut state, &mut writer, KeyCode::Down);
+    }
+    let login = state.login.as_ref().expect("open");
+    assert_eq!(login.selected, login.providers.len() - 1);
+}
+
+#[test]
+fn per_session_drafts_keep_text_and_cursor_with_each_run() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    state.runs = vec![test_run_record("r1"), test_run_record("r2")];
+    state.selected_idx = 0;
+    state.focus = FocusPane::Chat;
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+
+    for ch in "alpha".chars() {
+        press(&mut state, &mut writer, KeyCode::Char(ch));
+    }
+    press(&mut state, &mut writer, KeyCode::Left);
+    press(&mut state, &mut writer, KeyCode::Left);
+    let cursor_in_a = state.input_buf.cursor();
+    assert_eq!(cursor_in_a, 3, "cursor sits mid-draft");
+
+    // Switching to session B must not carry A's prompt along.
+    select_run_idx(&mut state, 1, &mut writer);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r2"));
+    assert!(
+        state.input_buf.as_str().is_empty(),
+        "session B starts with an empty composer"
+    );
+
+    for ch in "beta".chars() {
+        press(&mut state, &mut writer, KeyCode::Char(ch));
+    }
+
+    // Back to A: the draft and its cursor come back; B keeps its own text.
+    select_run_idx(&mut state, 0, &mut writer);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r1"));
+    assert_eq!(state.input_buf.as_str(), "alpha");
+    assert_eq!(state.input_buf.cursor(), cursor_in_a);
+    assert_eq!(
+        state
+            .session_drafts
+            .get(&Some("r2".to_owned()))
+            .map(|draft| draft.as_str()),
+        Some("beta")
+    );
+
+    select_run_idx(&mut state, 1, &mut writer);
+    assert_eq!(state.input_buf.as_str(), "beta");
+}
+
+#[test]
+fn failed_start_restores_the_typed_prompt_for_a_retry() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    state.focus = FocusPane::Chat;
+    let (mut dead, peer) = UnixStream::pair().expect("unix stream pair");
+    drop(peer);
+
+    for ch in "hello world".chars() {
+        press(&mut state, &mut dead, KeyCode::Char(ch));
+    }
+    press(&mut state, &mut dead, KeyCode::Enter);
+
+    assert_eq!(
+        state.input_buf.as_str(),
+        "hello world",
+        "a rejected Start must not eat the prompt"
+    );
+    assert_eq!(state.input_buf.cursor(), "hello world".len());
+    assert!(
+        state.reconnecting && !state.connected,
+        "the broken socket still flips into reconnect mode"
+    );
+    assert!(
+        state.banner.as_deref().is_some_and(|b| !b.is_empty()),
+        "the failure banner is shown so the user knows why"
+    );
+}
+
+#[test]
+fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    state.runs = vec![test_run_record("r1")];
+    state.selected_idx = 0;
+    state.focus = FocusPane::Chat;
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+
+    for ch in "keep me".chars() {
+        press(&mut state, &mut writer, KeyCode::Char(ch));
+    }
+    let quit = handle_key_event(
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        &mut state,
+        &mut writer,
+    );
+    assert!(!quit, "Ctrl+N must not quit");
+    assert!(state.new_session_draft);
+    assert!(state.input_buf.is_empty(), "the new draft opens clean");
+    assert_eq!(
+        state
+            .session_drafts
+            .get(&Some("r1".to_owned()))
+            .map(|draft| draft.as_str()),
+        Some("keep me"),
+        "the session draft is preserved"
+    );
+    assert_eq!(state.last_stashed_draft.as_deref(), Some("keep me"));
+    assert_eq!(
+        state.banner.as_deref(),
+        Some("Draft saved — press Ctrl+N again to clear")
+    );
+
+    // Esc leaves the draft: the session's text is restored, not lost.
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert!(!state.new_session_draft);
+    assert_eq!(state.input_buf.as_str(), "keep me");
+}
+
+#[test]
+fn daemon_errors_land_in_chat_and_banners_expire_after_eight_seconds() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    state.runs = vec![test_run_record("r1")];
+    state.selected_idx = 0;
+    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let start = Instant::now();
+
+    state.apply_server_message(
+        ServerMessage::Error {
+            message: "daemon rejected the follow-up".to_owned(),
+        },
+        &mut writer,
+    );
+
+    let entries = state.buffers.get("r1").expect("run buffer");
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry,
+            ChatEntry::Status { tag: StatusTag::Error, text }
+                if text.contains("daemon rejected the follow-up")
+        )),
+        "the daemon error must stay visible in the transcript: {entries:?}"
+    );
+    assert!(state
+        .banner
+        .as_deref()
+        .is_some_and(|b| b.contains("daemon rejected the follow-up")));
+
+    assert!(
+        !state.expire_banner_if_stale(start + Duration::from_secs(7)),
+        "a fresh banner is kept"
+    );
+    assert!(state.banner.is_some());
+    assert!(
+        state.expire_banner_if_stale(start + BANNER_TTL + Duration::from_millis(50)),
+        "the banner expires at the 8-second TTL"
+    );
+    assert!(state.banner.is_none());
+    assert!(
+        state
+            .buffers
+            .get("r1")
+            .is_some_and(|entries| entries.iter().any(|entry| matches!(
+                entry,
+                ChatEntry::Status {
+                    tag: StatusTag::Error,
+                    ..
+                }
+            ))),
+        "the transcript entry outlives the banner"
+    );
+}
+
+#[test]
+fn header_ctx_percentage_matches_the_context_command() {
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut run = test_run_record("r1");
+    // Cumulative billing counters must not drive the window estimate any more.
+    run.cache_read_tokens = 9_999_999;
+    run.input_tokens = 9_999_999;
+    state.runs = vec![run.clone()];
+    state.selected_idx = 0;
+    state.buffers.insert(
+        "r1".to_owned(),
+        vec![
+            ChatEntry::User("hello world".to_owned()),
+            ChatEntry::Tool {
+                role: "worker".to_owned(),
+                summary: "read: server.rs".to_owned(),
+                is_error: false,
+            },
+        ],
+    );
+
+    let (used, window) = context_usage(&state, &run);
+    let expected = context_pct(used, window);
+    assert_ne!(expected, "100%", "cache reads must not saturate the bar");
+
+    let header = context_pct_label(&mut state, &run);
+    assert_eq!(header, expected, "the header uses the shared estimate");
+
+    let lines = format_context_lines(&context_inputs(&state, &run));
+    assert!(
+        lines.get(1).is_some_and(|line| line.contains(&expected)),
+        "/context reports the same percentage: {lines:?}"
+    );
+
+    // The memoized value must stay stable across redraws.
+    assert_eq!(context_pct_label(&mut state, &run), expected);
+    assert_eq!(context_usage(&state, &run), (used, window));
 }

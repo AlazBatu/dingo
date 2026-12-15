@@ -475,6 +475,11 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
+        "learn_skill" => input
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
         "create_workflow" => input
             .get("name")
             .and_then(Value::as_str)

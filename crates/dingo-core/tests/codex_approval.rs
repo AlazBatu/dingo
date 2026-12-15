@@ -74,6 +74,7 @@ fn run_mock(
         cancel_flag: Some(cancel),
         permission_policy: Default::default(),
         approval_handler: Some(Arc::new(handler)),
+        delegate_only: false,
     });
     let mut events = Vec::new();
     let result = adapter.run_with_session(

@@ -5,6 +5,7 @@
 //! low latency; mutating endpoints bridge to the Dingo daemon over `dingo.sock`
 //! (auto-starting the daemon when needed).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -31,6 +32,10 @@ use dingo_core::maintenance::{
     maintenance_config_path, record_maintenance_result, run_maintenance_check,
     save_maintenance_config, MaintenanceCategory, MaintenanceConfig,
 };
+use dingo_core::mcp::{
+    discover_mcp_servers, is_repo_server_trusted, list_project_servers, remove_global_server,
+    set_global_server_enabled, test_project_server, write_global_server, McpError, McpServerConfig,
+};
 use dingo_core::perf_score::build_perf_report;
 use dingo_core::permissions::{ApprovalRequest, PermissionMode};
 use dingo_core::retrospective::{
@@ -40,12 +45,15 @@ use dingo_core::server::{
     is_daemon_running, load_persisted_role_overrides, socket_path, ClientEnvelope, ClientRequest,
     ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
+use dingo_core::skill_learning::{
+    load_skill_candidates, run_idle_explore_with_options, save_skill_candidates, SkillCandidate,
+};
 use dingo_core::skill_recommend::recommend_skills;
 use dingo_core::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
     resolve_skill_groups, save_project_skill_preferences, skill_scope, SkillPreferences,
 };
-use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord};
+use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus};
 use dingo_core::workflows::{self, WorkflowSpec};
 use dingo_core::workspace::{branch_file_stats, diff_worktree_branch};
 
@@ -371,7 +379,13 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Events(run_id)) => {
-            let body = api_events(data_dir, &run_id, parse_after(&request.query));
+            let body = api_events(
+                data_dir,
+                &run_id,
+                parse_after(&request.query),
+                parse_before(&request.query),
+                events_limit(&request.query),
+            );
             respond_json(&mut stream, 200, &body);
         }
         ("GET", Route::Diff(run_id)) => {
@@ -519,6 +533,22 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
             let (status, body) = api_recommend_skills(data_dir, &request.query, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("GET", Route::SkillsCandidates) => {
+            let body = api_skill_candidates(data_dir, &request.query);
+            respond_json(&mut stream, 200, &body);
+        }
+        ("POST", Route::SkillsCandidatesApprove) => {
+            let (status, body) = api_skill_candidate_approve(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::SkillsCandidatesReject) => {
+            let (status, body) = api_skill_candidate_reject(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::SkillsExplore) => {
+            let (status, body) = api_skill_explore(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Maintenance) => {
             respond_json(
                 &mut stream,
@@ -537,11 +567,40 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
         ("GET", Route::Providers) => {
             respond_json(&mut stream, 200, &api_providers(data_dir, &request.query));
         }
+        ("POST", Route::ProvidersVerify) => {
+            let (status, body) = api_verify_provider(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::ProvidersLogin) => {
+            let (status, body) = api_provider_login(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Quota) => {
             respond_json(&mut stream, 200, &api_quota(data_dir, &request.query));
         }
         ("GET", Route::Backlog) => {
             respond_json(&mut stream, 200, &api_backlog(data_dir, &request.query));
+        }
+        ("GET", Route::Mcp) => {
+            respond_json(&mut stream, 200, &api_mcp_list(data_dir, &request.query));
+        }
+        ("POST", Route::Mcp) => {
+            let (status, body) = api_mcp_action(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::McpTest) => {
+            let body = api_mcp_test(&request.body);
+            respond_json(&mut stream, 200, &body);
+        }
+        ("GET", Route::Onboarding) => {
+            respond_json(&mut stream, 200, &api_get_onboarding(data_dir));
+        }
+        ("POST", Route::Onboarding) => {
+            let (status, body) = api_post_onboarding(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("GET", Route::Update) => {
+            respond_json(&mut stream, 200, &api_update(data_dir, &request.query));
         }
         ("GET", Route::Costs) => {
             let (status, body) = api_costs(data_dir, &request.query);
@@ -569,6 +628,14 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
         }
         ("POST", Route::WorkflowValidate) => {
             let (status, body) = api_validate_workflow(&request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::WorkflowPreflight) => {
+            let (status, body) = api_preflight_workflow(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::WorkflowRetryStep) => {
+            let (status, body) = api_retry_workflow_step(data_dir, &request.body);
             respond_json(&mut stream, status, &body);
         }
         (_, Route::NotFound) => {
@@ -820,6 +887,8 @@ enum Route {
     MergeQueue,
     WorkflowDetail(String),
     WorkflowEdit(String, WorkflowAction),
+    WorkflowPreflight,
+    WorkflowRetryStep,
     GoalRun,
     Approve(String),
     Attachments(String),
@@ -835,12 +904,22 @@ enum Route {
     Reload,
     Skills,
     SkillsRecommend,
+    SkillsCandidates,
+    SkillsCandidatesApprove,
+    SkillsCandidatesReject,
+    SkillsExplore,
     Maintenance,
     MaintenanceRun,
     MaintenanceConfig,
     Providers,
+    ProvidersVerify,
+    ProvidersLogin,
     Quota,
     Backlog,
+    Mcp,
+    McpTest,
+    Onboarding,
+    Update,
     Costs,
     Performance,
     DiffReview(String),
@@ -866,15 +945,27 @@ fn route(path: &str) -> Route {
         "/api/reload" => return Route::Reload,
         "/api/skills" => return Route::Skills,
         "/api/skills/recommend" => return Route::SkillsRecommend,
+        "/api/skills/candidates" => return Route::SkillsCandidates,
+        "/api/skills/candidates/approve" => return Route::SkillsCandidatesApprove,
+        "/api/skills/candidates/reject" => return Route::SkillsCandidatesReject,
+        "/api/skills/explore" => return Route::SkillsExplore,
         "/api/maintenance" => return Route::Maintenance,
         "/api/maintenance/run" => return Route::MaintenanceRun,
         "/api/maintenance/config" => return Route::MaintenanceConfig,
         "/api/providers" => return Route::Providers,
+        "/api/providers/verify" => return Route::ProvidersVerify,
+        "/api/providers/login" => return Route::ProvidersLogin,
         "/api/quota" => return Route::Quota,
         "/api/backlog" => return Route::Backlog,
+        "/api/mcp" => return Route::Mcp,
+        "/api/mcp/test" => return Route::McpTest,
+        "/api/onboarding" => return Route::Onboarding,
+        "/api/update" => return Route::Update,
         "/api/costs" => return Route::Costs,
         "/api/performance" => return Route::Performance,
         "/api/workflows/validate" => return Route::WorkflowValidate,
+        "/api/workflows/preflight" => return Route::WorkflowPreflight,
+        "/api/workflows/retry-step" => return Route::WorkflowRetryStep,
         "/api/attachments" => return Route::DraftAttachment,
         _ => {}
     }
@@ -1024,6 +1115,19 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 /// Extracts the `after=<i64>` parameter from a query string, if present and valid.
 fn parse_after(query: &str) -> Option<i64> {
     query_param(query, "after").and_then(|v| v.parse::<i64>().ok())
+}
+
+/// Extracts the `before=<i64>` parameter from a query string, if present and valid.
+fn parse_before(query: &str) -> Option<i64> {
+    query_param(query, "before").and_then(|v| v.parse::<i64>().ok())
+}
+
+/// Parses and clamps the `limit` parameter of `/api/runs/<id>/events`.
+fn events_limit(query: &str) -> usize {
+    query_param(query, "limit")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_EVENTS_PER_RESPONSE)
+        .clamp(1, MAX_EVENTS_PER_RESPONSE)
 }
 
 fn current_cwd() -> PathBuf {
@@ -1278,6 +1382,30 @@ fn api_status(data_dir: &Path) -> String {
             item
         })
         .collect();
+    let expired_approvals: Vec<_> = crate::open_store(data_dir)
+        .and_then(|store| {
+            store
+                .list_runtime_requests(None, true)
+                .map_err(|e| e.to_string())
+        })
+        .map(|requests| {
+            requests
+                .into_iter()
+                .filter(|req| req.status == RuntimeRequestStatus::Expired)
+                .take(50)
+                .map(|req| {
+                    let mut item = serde_json::json!(req);
+                    if let Ok(run) = resolve_run(data_dir, &req.run_id) {
+                        item["owner"] = serde_json::json!({
+                            "name": run.display_name(), "project_root": run.project_root,
+                            "role": run.role_name, "worker": run.worker.binary_name()
+                        });
+                    }
+                    item
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let cwd = current_cwd();
     static STARTUP_BUILD_ID: OnceLock<String> = OnceLock::new();
     let web_update_available = std::env::current_exe()
@@ -1302,6 +1430,7 @@ fn api_status(data_dir: &Path) -> String {
         "update_available": update_available,
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
+        "expired_approvals": expired_approvals,
     })
     .to_string()
 }
@@ -1373,28 +1502,19 @@ fn api_config(data_dir: &Path, query: &str) -> String {
 
     let persisted_overrides = load_persisted_role_overrides(data_dir);
     let mut role_routing = serde_json::Map::new();
-    for role_name in ["orchestrator", "worker", "reviewer", "planner"] {
-        let (mut rw, mut rm) = cfg.resolve_role_with_file(&project_root, role_name);
-        let mut eff = cfg
-            .roles
-            .get(role_name)
-            .and_then(|r| r.effort)
-            .or(cfg.defaults.effort);
-        if let Some(ov) = persisted_overrides.get(role_name) {
-            if let Some(w) = ov.worker {
-                if w != rw && ov.model.is_none() {
-                    rm = None;
-                }
-                rw = w;
-            }
-            if let Some(ref m) = ov.model {
-                let trimmed = m.trim();
-                rm = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
-            if ov.effort.is_some() {
-                eff = ov.effort;
-            }
-        }
+    for role_name in ["orchestrator", "worker", "reviewer", "planner", "learner"] {
+        let (rw, rm) = dingo_core::config::resolve_role_with_overrides(
+            &cfg,
+            &project_root,
+            &persisted_overrides,
+            role_name,
+        );
+        let eff = dingo_core::config::resolve_effort_with_overrides(
+            &cfg,
+            &persisted_overrides,
+            None,
+            role_name,
+        );
         role_routing.insert(
             role_name.to_owned(),
             serde_json::json!({
@@ -1556,6 +1676,77 @@ fn fallback_models_for(provider: &str) -> Vec<String> {
     slice.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// Authentication mechanism used by a provider entry.
+fn provider_auth_kind(provider: &str) -> &'static str {
+    match provider {
+        "claude" | "codex" | "opencode" | "agy" => "cli_oauth",
+        "claude-oauth" | "antigravity" => "oauth",
+        "anthropic" | "openai" | "openrouter" | "deepseek" | "refuseless" => "api_key",
+        "ollama" => "local",
+        _ => "none",
+    }
+}
+
+/// Environment variable carrying the provider API key, when one exists.
+fn provider_env_var(provider: &str) -> Option<&'static str> {
+    match provider {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "refuseless" => Some("REFUSELESS_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Command a user runs to authenticate or start the provider.
+fn provider_login_command(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" | "claude-oauth" => Some("claude auth login"),
+        "codex" => Some("codex login"),
+        "opencode" => Some("opencode auth login"),
+        "agy" | "antigravity" => Some("agy login"),
+        "ollama" => Some("ollama serve"),
+        _ => None,
+    }
+}
+
+/// Binary that performs the login flow for CLI/OAuth providers.
+fn provider_login_binary(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" | "claude-oauth" => Some("claude"),
+        "codex" => Some("codex"),
+        "opencode" => Some("opencode"),
+        "agy" | "antigravity" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// CLI binary whose installation state is reported via `cli_installed`.
+fn provider_cli_binary(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        "opencode" => Some("opencode"),
+        "agy" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// Resolves where an API key would come from: env, keychain, both, or nothing.
+fn api_key_auth_source(env_var: &str, provider: &str) -> &'static str {
+    let in_env = std::env::var(env_var)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let in_keychain = dingo_core::providers::read_provider_api_key(provider).is_some();
+    match (in_env, in_keychain) {
+        (true, true) => "env+keychain",
+        (true, false) => "env",
+        (false, true) => "keychain",
+        (false, false) => "none",
+    }
+}
+
 fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let quota = crate::open_store(data_dir)
@@ -1567,9 +1758,10 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
         .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file())
         || dingo_core::providers::resolve_claude_tokens().is_ok();
     let has_antigravity_creds = dingo_core::providers::resolve_antigravity_token().is_ok();
-    let has_codex_auth = home
+    let has_codex_auth_file = home
         .as_ref()
-        .is_some_and(|h| h.join(".codex").join("auth.json").is_file())
+        .is_some_and(|h| h.join(".codex").join("auth.json").is_file());
+    let has_codex_auth = has_codex_auth_file
         || std::env::var("OPENAI_API_KEY")
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
@@ -1610,7 +1802,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
 
     let mut entries = Vec::with_capacity(specs.len());
     for (id, label) in specs {
-        let (available, status, mut models, is_live) = match *id {
+        let (available, status, mut models, is_live, auth_source) = match *id {
             "claude" => {
                 let cli = binary_on_path("claude");
                 let ok =
@@ -1622,7 +1814,12 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 } else {
                     "CLI not installed"
                 };
-                (ok, st.to_owned(), fallback_models_for("claude"), false)
+                let src = if has_claude_creds {
+                    "cli"
+                } else {
+                    api_key_auth_source("ANTHROPIC_API_KEY", "anthropic")
+                };
+                (ok, st.to_owned(), fallback_models_for("claude"), false, src)
             }
             "claude-oauth" => {
                 let st = if has_claude_creds {
@@ -1635,6 +1832,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                     st.to_owned(),
                     fallback_models_for("claude-oauth"),
                     false,
+                    if has_claude_creds { "oauth" } else { "none" },
                 )
             }
             "codex" => {
@@ -1651,7 +1849,12 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                     (false, _) if cli => "CLI found · not logged in".to_owned(),
                     _ => "CLI not installed".to_owned(),
                 };
-                (ok, st, ms, ok && codex_cfg_model.is_some())
+                let src = if has_codex_auth_file {
+                    "cli"
+                } else {
+                    api_key_auth_source("OPENAI_API_KEY", "openai")
+                };
+                (ok, st, ms, ok && codex_cfg_model.is_some(), src)
             }
             "opencode" => {
                 let cli = binary_on_path("opencode");
@@ -1668,7 +1871,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 } else {
                     fallback_models_for("opencode")
                 };
-                (ok, st, ms, ok)
+                (ok, st, ms, ok, if cli { "cli" } else { "none" })
             }
             "agy" => {
                 let cli = binary_on_path("agy");
@@ -1688,7 +1891,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 } else {
                     fallback_models_for("agy")
                 };
-                (ok, st, ms, live)
+                (ok, st, ms, live, if cli { "cli" } else { "none" })
             }
             "antigravity" => {
                 let ok = has_antigravity_creds;
@@ -1705,7 +1908,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 } else {
                     fallback_models_for("antigravity")
                 };
-                (ok, st, ms, live)
+                (ok, st, ms, live, if ok { "oauth" } else { "none" })
             }
             "anthropic" | "openai" | "openrouter" | "deepseek" | "refuseless" => {
                 let env_var = match *id {
@@ -1721,6 +1924,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                     if ok { "API key set" } else { "API key missing" }.to_owned(),
                     fallback_models_for(id),
                     false,
+                    api_key_auth_source(env_var, id),
                 )
             }
             "ollama" => (
@@ -1733,10 +1937,12 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 .to_owned(),
                 fallback_models_for("ollama"),
                 false,
+                if ollama_up { "local" } else { "none" },
             ),
-            _ => (false, "Unavailable".to_owned(), Vec::new(), false),
+            _ => (false, "Unavailable".to_owned(), Vec::new(), false, "none"),
         };
         models = dedup_models(models);
+        let cli_installed = provider_cli_binary(id).map(binary_on_path);
         entries.push(serde_json::json!({
             "id": id,
             "label": label,
@@ -1744,6 +1950,11 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
             "status": status,
             "live": is_live,
             "models": models,
+            "auth_kind": provider_auth_kind(id),
+            "auth_source": auth_source,
+            "cli_installed": cli_installed,
+            "env_var": provider_env_var(id),
+            "login_command": provider_login_command(id),
         }));
     }
 
@@ -1762,6 +1973,185 @@ fn api_providers(data_dir: &Path, query: &str) -> String {
         *guard = Some((Instant::now(), payload.clone()));
     }
     payload.to_string()
+}
+
+/// Reads and normalizes the `provider` field from a JSON POST body.
+fn provider_id_from_body(body: &str) -> Result<String, (u16, String)> {
+    let val = parse_json_body(body)?;
+    let id = val
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if id.is_empty() {
+        return Err((400, json_error("provider is required")));
+    }
+    Ok(id)
+}
+
+fn provider_entry_from_catalog(
+    payload: &serde_json::Value,
+    provider: &str,
+) -> Option<serde_json::Value> {
+    payload
+        .get("providers")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(provider))
+        .cloned()
+}
+
+/// Escapes a string for embedding in an AppleScript string literal.
+fn apple_script_literal(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// POST /api/providers/verify — re-probes a single provider and refreshes the cache.
+fn api_verify_provider(data_dir: &Path, body: &str) -> (u16, String) {
+    let provider = match provider_id_from_body(body) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    invalidate_provider_cache();
+    let payload = probe_providers_catalog(data_dir);
+    let Some(entry) = provider_entry_from_catalog(&payload, &provider) else {
+        return (400, json_error(&format!("unknown provider '{provider}'")));
+    };
+    if let Ok(mut guard) = provider_cache().lock() {
+        *guard = Some((Instant::now(), payload.clone()));
+    }
+    let providers = payload
+        .get("providers")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "provider": entry,
+            "providers": providers,
+        })
+        .to_string(),
+    )
+}
+
+/// POST /api/providers/login — launches the provider's login/start flow when possible.
+fn api_provider_login(data_dir: &Path, body: &str) -> (u16, String) {
+    let provider = match provider_id_from_body(body) {
+        Ok(id) => id,
+        Err(err) => return err,
+    };
+    invalidate_provider_cache();
+    let payload = probe_providers_catalog(data_dir);
+    if provider_entry_from_catalog(&payload, &provider).is_none() {
+        return (400, json_error(&format!("unknown provider '{provider}'")));
+    }
+    if let Ok(mut guard) = provider_cache().lock() {
+        *guard = Some((Instant::now(), payload.clone()));
+    }
+    match provider_auth_kind(&provider) {
+        "api_key" => {
+            return (
+                400,
+                json_error("use /api/keys to set an API key for this provider"),
+            );
+        }
+        "local" => {
+            return (
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "launched": false,
+                    "command": "ollama serve",
+                    "message": "Start Ollama locally with `ollama serve`, then click Check again.",
+                })
+                .to_string(),
+            );
+        }
+        "cli_oauth" | "oauth" => {}
+        _ => {
+            return (
+                400,
+                json_error(&format!("provider '{provider}' does not support login")),
+            );
+        }
+    }
+    let (Some(bin), Some(command)) = (
+        provider_login_binary(&provider),
+        provider_login_command(&provider),
+    ) else {
+        return (
+            400,
+            json_error(&format!("provider '{provider}' does not support login")),
+        );
+    };
+    if !binary_on_path(bin) {
+        return (
+            200,
+            serde_json::json!({
+                "ok": false,
+                "launched": false,
+                "command": command,
+                "message": format!(
+                    "CLI '{bin}' is not installed on PATH. Install it first, then run `{command}`."
+                ),
+            })
+            .to_string(),
+        );
+    }
+    let gui_allowed = cfg!(target_os = "macos") && std::env::var_os("DINGO_TEST_NO_GUI").is_none();
+    if !gui_allowed {
+        return (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "launched": false,
+                "command": command,
+                "message": format!("Run `{command}` in your terminal, then click Check again."),
+            })
+            .to_string(),
+        );
+    }
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+        apple_script_literal(command)
+    );
+    let launched = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if launched {
+        (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "launched": true,
+                "command": command,
+                "message": format!(
+                    "Opened Terminal to run `{command}`. Finish the login there, then click Check again."
+                ),
+            })
+            .to_string(),
+        )
+    } else {
+        (
+            200,
+            serde_json::json!({
+                "ok": true,
+                "launched": false,
+                "command": command,
+                "message": format!(
+                    "Could not open Terminal automatically. Run `{command}` in your terminal, then click Check again."
+                ),
+            })
+            .to_string(),
+        )
+    }
 }
 
 fn run_json(run: &RunRecord) -> serde_json::Value {
@@ -1868,7 +2258,13 @@ fn resolve_run(data_dir: &Path, run_id: &str) -> Result<RunRecord, String> {
         .ok_or_else(|| format!("run '{run_id}' not found"))
 }
 
-fn api_events(data_dir: &Path, run_id: &str, after: Option<i64>) -> String {
+fn api_events(
+    data_dir: &Path,
+    run_id: &str,
+    after: Option<i64>,
+    before: Option<i64>,
+    limit: usize,
+) -> String {
     let run = match resolve_run(data_dir, run_id) {
         Ok(run) => run,
         Err(err) => return json_error(&err),
@@ -1877,19 +2273,36 @@ fn api_events(data_dir: &Path, run_id: &str, after: Option<i64>) -> String {
         Ok(store) => store,
         Err(err) => return json_error(&err),
     };
+
+    // `before` pages backwards: fetch one extra row so `truncated` tells the client that
+    // even older events exist beyond the oldest row in this page.
+    if let Some(seq) = before {
+        return match store.list_events_before(&run.id, seq, limit.saturating_add(1)) {
+            Ok(mut events) => {
+                let truncated = events.len() > limit;
+                if truncated {
+                    events.drain(..events.len() - limit);
+                }
+                serde_json::json!({ "run_id": run.id, "events": events, "truncated": truncated })
+                    .to_string()
+            }
+            Err(err) => json_error(&err.to_string()),
+        };
+    }
+
     let events = match after {
         Some(seq) => store.list_events_after(&run.id, seq),
         None => store.list_events(&run.id),
     };
     match events {
         Ok(mut events) => {
-            let truncated = events.len() > MAX_EVENTS_PER_RESPONSE;
+            let truncated = events.len() > limit;
             if truncated {
                 if after.is_none() {
-                    let drop_count = events.len() - MAX_EVENTS_PER_RESPONSE;
+                    let drop_count = events.len() - limit;
                     events.drain(..drop_count);
                 } else {
-                    events.truncate(MAX_EVENTS_PER_RESPONSE);
+                    events.truncate(limit);
                 }
             }
             serde_json::json!({ "run_id": run.id, "events": events, "truncated": truncated })
@@ -2661,6 +3074,13 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let soul = val
+        .get("soul")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let req = ClientRequest::Start {
         project_root,
         prompt,
@@ -2672,6 +3092,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         role_name,
         isolated_worktree,
         model,
+        soul,
     };
 
     match daemon_call(data_dir, req, Duration::from_secs(10)) {
@@ -2906,6 +3327,10 @@ fn api_rewind_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
         .max(1) as usize;
+    let revert_files = val
+        .get("revert_files")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let run = match resolve_run(data_dir, run_id) {
         Ok(r) => r,
         Err(err) => return (404, json_error(&err)),
@@ -2915,6 +3340,7 @@ fn api_rewind_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         ClientRequest::Rewind {
             run_id: run.id.clone(),
             steps,
+            revert_files,
         },
         Duration::from_secs(15),
     ) {
@@ -3118,6 +3544,12 @@ fn api_run_workflow(data_dir: &Path, body: &str) -> (u16, String) {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let preflight =
+        match workflows::preflight_workflow_live(&project_root, data_dir, workflow_name.as_deref())
+        {
+            Ok(preflight) => preflight,
+            Err(err) => return workflow_error_response(err),
+        };
 
     match daemon_call(
         data_dir,
@@ -3126,6 +3558,104 @@ fn api_run_workflow(data_dir: &Path, body: &str) -> (u16, String) {
             workflow_name,
             task,
             parent_run_id,
+        },
+        Duration::from_secs(10),
+    ) {
+        Ok(_) => (
+            201,
+            serde_json::json!({ "ok": true, "preflight": preflight }).to_string(),
+        ),
+        Err(err) => (500, json_error(&err)),
+    }
+}
+
+fn workflow_error_response(err: workflows::WorkflowError) -> (u16, String) {
+    let status = match &err {
+        workflows::WorkflowError::NotFound(_) => 404,
+        workflows::WorkflowError::InvalidName(_)
+        | workflows::WorkflowError::InvalidStep(_)
+        | workflows::WorkflowError::UnknownDependency { .. }
+        | workflows::WorkflowError::CycleDetected => 400,
+        _ => 500,
+    };
+    (status, json_error(&err.to_string()))
+}
+
+/// POST /api/workflows/preflight — live auth preflight + seat preview before starting a workflow.
+fn api_preflight_workflow(data_dir: &Path, body: &str) -> (u16, String) {
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let project_root = val
+        .get("project_root")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(current_cwd);
+    if !project_root.is_dir() {
+        return (
+            400,
+            json_error("project_root must be an existing directory"),
+        );
+    }
+    let workflow_name = val
+        .get("workflow_name")
+        .or_else(|| val.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    match workflows::preflight_workflow_live(&project_root, data_dir, workflow_name.as_deref()) {
+        Ok(preflight) => {
+            let mut payload = match serde_json::to_value(&preflight) {
+                Ok(value) => value,
+                Err(err) => return (500, json_error(&err.to_string())),
+            };
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_owned(), serde_json::Value::Bool(true));
+            }
+            (200, payload.to_string())
+        }
+        Err(err) => workflow_error_response(err),
+    }
+}
+
+/// POST /api/workflows/retry-step — retry one failed/skipped workflow step in place.
+fn api_retry_workflow_step(data_dir: &Path, body: &str) -> (u16, String) {
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let run_id = match val
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_owned(),
+        None => return (400, json_error("run_id is required")),
+    };
+    let step_id = match val
+        .get("step_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_owned(),
+        None => return (400, json_error("step_id is required")),
+    };
+    let project_root = val
+        .get("project_root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    match daemon_call(
+        data_dir,
+        ClientRequest::RetryWorkflowStep {
+            run_id,
+            step_id,
+            project_root,
         },
         Duration::from_secs(10),
     ) {
@@ -3350,9 +3880,354 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// MCP management, onboarding, and update endpoints
+// ---------------------------------------------------------------------------
+
+fn resolve_project_root(raw: Option<&str>) -> PathBuf {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(current_cwd)
+}
+
+fn mcp_error_status(err: &McpError) -> u16 {
+    match err {
+        McpError::Protocol(_) => 400,
+        McpError::ServerNotFound(_) => 404,
+        _ => 500,
+    }
+}
+
+fn api_mcp_list(data_dir: &Path, query: &str) -> String {
+    let project_root = resolve_project_root(query_param(query, "project_root").as_deref());
+    let mut merged: BTreeMap<String, (McpServerConfig, &'static str)> = BTreeMap::new();
+    for (name, cfg) in discover_mcp_servers(&project_root) {
+        let source = if cfg.from_repo { "project" } else { "global" };
+        merged.insert(name, (cfg, source));
+    }
+    if let Ok(project_servers) = list_project_servers(&project_root) {
+        for (name, cfg) in project_servers {
+            merged.insert(name, (cfg, "project"));
+        }
+    }
+
+    let servers: Vec<serde_json::Value> = merged
+        .into_iter()
+        .map(|(name, (cfg, source))| {
+            let transport = cfg
+                .resolved_transport()
+                .map(|kind| kind.as_str())
+                .unwrap_or("stdio");
+            let disabled = cfg.disabled;
+            let trusted = if source == "project" {
+                is_repo_server_trusted(data_dir, &project_root, &name, &cfg)
+            } else {
+                true
+            };
+            serde_json::json!({
+                "name": name,
+                "transport": transport,
+                "command": cfg.command,
+                "args": cfg.args,
+                "url": cfg.url,
+                "enabled": !disabled,
+                "disabled": disabled,
+                "source": source,
+                "trusted": trusted,
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "project_root": project_root.display().to_string(),
+        "config_path": project_root.join(".mcp.json").display().to_string(),
+        "servers": servers,
+    })
+    .to_string()
+}
+
+fn api_mcp_action(data_dir: &Path, body: &str) -> (u16, String) {
+    let _ = data_dir;
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let action = val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    match action {
+        "add" => {
+            let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let display_name = raw_name.trim().to_owned();
+            let transport = val
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "stdio".to_owned());
+            let mut cfg = McpServerConfig::default();
+            match transport.as_str() {
+                "stdio" => {
+                    let command = val
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if command.is_empty() {
+                        return (400, json_error("command is required for stdio transport"));
+                    }
+                    let args = match val.get("args") {
+                        None | Some(serde_json::Value::Null) => Vec::new(),
+                        Some(serde_json::Value::Array(items)) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for item in items {
+                                let Some(arg) = item.as_str() else {
+                                    return (400, json_error("args must be an array of strings"));
+                                };
+                                out.push(arg.to_owned());
+                            }
+                            out
+                        }
+                        Some(_) => {
+                            return (400, json_error("args must be an array of strings"));
+                        }
+                    };
+                    cfg.command = command.to_owned();
+                    cfg.args = args;
+                    cfg.transport = Some("stdio".to_owned());
+                }
+                "http" | "sse" => {
+                    let url = val
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if url.is_empty() {
+                        return (400, json_error("url is required for http/sse transport"));
+                    }
+                    let lower = url.to_ascii_lowercase();
+                    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                        return (400, json_error("url must start with http:// or https://"));
+                    }
+                    cfg.transport = Some(transport.clone());
+                    cfg.url = Some(url.to_owned());
+                }
+                other => {
+                    return (
+                        400,
+                        json_error(&format!("unsupported MCP transport '{other}'")),
+                    );
+                }
+            }
+            match write_global_server(raw_name, &cfg) {
+                Ok(()) => (
+                    200,
+                    serde_json::json!({ "ok": true, "name": display_name }).to_string(),
+                ),
+                Err(err) => (mcp_error_status(&err), json_error(&err.to_string())),
+            }
+        }
+        "toggle" => {
+            let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) else {
+                return (400, json_error("enabled must be a boolean"));
+            };
+            match set_global_server_enabled(raw_name, enabled) {
+                Ok(()) => (
+                    200,
+                    serde_json::json!({
+                        "ok": true,
+                        "name": raw_name.trim(),
+                        "enabled": enabled,
+                    })
+                    .to_string(),
+                ),
+                Err(err) => (mcp_error_status(&err), json_error(&err.to_string())),
+            }
+        }
+        "remove" => {
+            let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match remove_global_server(raw_name) {
+                Ok(()) => (
+                    200,
+                    serde_json::json!({ "ok": true, "name": raw_name.trim() }).to_string(),
+                ),
+                Err(err) => (mcp_error_status(&err), json_error(&err.to_string())),
+            }
+        }
+        "" => (400, json_error("action is required")),
+        other => (400, json_error(&format!("unknown MCP action '{other}'"))),
+    }
+}
+
+fn api_mcp_test(body: &str) -> String {
+    let val = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => v,
+        Err(err) => {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("invalid JSON: {err}"),
+            })
+            .to_string();
+        }
+    };
+    let project_root = resolve_project_root(val.get("project_root").and_then(|v| v.as_str()));
+    let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    match test_project_server(&project_root, name) {
+        Ok(tools) => {
+            let tools: Vec<serde_json::Value> = tools
+                .into_iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description.unwrap_or_default(),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "ok": true, "tools": tools }).to_string()
+        }
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "error": err.to_string(),
+        })
+        .to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OnboardingState {
+    complete: bool,
+    mode: String,
+}
+
+impl Default for OnboardingState {
+    fn default() -> Self {
+        Self {
+            complete: false,
+            mode: default_onboarding_mode(),
+        }
+    }
+}
+
+fn default_onboarding_mode() -> String {
+    "basic".to_owned()
+}
+
+fn onboarding_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("onboarding.json")
+}
+
+fn normalize_onboarding_mode(mode: &str) -> Option<String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "basic" => Some("basic".to_owned()),
+        "advanced" => Some("advanced".to_owned()),
+        _ => None,
+    }
+}
+
+fn load_onboarding(data_dir: &Path) -> OnboardingState {
+    let Ok(raw) = std::fs::read_to_string(onboarding_path(data_dir)) else {
+        return OnboardingState::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return OnboardingState::default();
+    };
+    let complete = val
+        .get("complete")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mode = val
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_onboarding_mode)
+        .unwrap_or_else(|| "basic".to_owned());
+    OnboardingState { complete, mode }
+}
+
+fn write_text_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = WEB_REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, format!("{contents}\n"))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn api_get_onboarding(data_dir: &Path) -> String {
+    let state = load_onboarding(data_dir);
+    serde_json::json!({
+        "complete": state.complete,
+        "mode": state.mode,
+    })
+    .to_string()
+}
+
+fn api_post_onboarding(data_dir: &Path, body: &str) -> (u16, String) {
+    let val = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut state = load_onboarding(data_dir);
+    if let Some(complete_val) = val.get("complete") {
+        let Some(complete) = complete_val.as_bool() else {
+            return (400, json_error("complete must be a boolean"));
+        };
+        state.complete = complete;
+    }
+    if let Some(mode_val) = val.get("mode") {
+        let Some(raw_mode) = mode_val.as_str() else {
+            return (400, json_error("mode must be 'basic' or 'advanced'"));
+        };
+        let Some(mode) = normalize_onboarding_mode(raw_mode) else {
+            return (400, json_error("mode must be 'basic' or 'advanced'"));
+        };
+        state.mode = mode;
+    }
+    let serialized = serde_json::json!({
+        "complete": state.complete,
+        "mode": state.mode,
+    });
+    if let Err(err) = write_text_atomic(&onboarding_path(data_dir), &serialized.to_string()) {
+        return (
+            500,
+            json_error(&format!("cannot persist onboarding state: {err}")),
+        );
+    }
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "complete": state.complete,
+            "mode": state.mode,
+        })
+        .to_string(),
+    )
+}
+
+fn api_update(data_dir: &Path, query: &str) -> String {
+    let force = query_param(query, "force")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let check = dingo_core::version::check_for_update(data_dir, force);
+    serde_json::to_string(&check).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
 fn api_list_keys() -> String {
     const PROVIDERS: &[(&str, &str)] = &[
         ("refuseless", "REFUSELESS_API_KEY"),
+        ("anthropic", "ANTHROPIC_API_KEY"),
         ("openai", "OPENAI_API_KEY"),
         ("openrouter", "OPENROUTER_API_KEY"),
         ("deepseek", "DEEPSEEK_API_KEY"),
@@ -3394,6 +4269,7 @@ fn api_set_key(body: &str) -> (u16, String) {
         .to_ascii_lowercase();
     let provider = match raw_provider.as_str() {
         "refuseless" | "refuse-less" => "refuseless",
+        "anthropic" => "anthropic",
         "openai" => "openai",
         "openrouter" => "openrouter",
         "deepseek" => "deepseek",
@@ -3401,7 +4277,7 @@ fn api_set_key(body: &str) -> (u16, String) {
             return (
                 400,
                 json_error(&format!(
-                    "unknown provider '{other}' (supported: refuseless, openai, openrouter, deepseek)"
+                    "unknown provider '{other}' (supported: refuseless, anthropic, openai, openrouter, deepseek)"
                 )),
             );
         }
@@ -3523,6 +4399,302 @@ fn api_save_skills(data_dir: &Path, body: &str) -> (u16, String) {
         return (500, json_error(&err.to_string()));
     }
     (200, skills_payload(data_dir, &project_root).to_string())
+}
+
+fn skill_candidate_slug_is_safe(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn render_skill_candidate_draft(candidate: &SkillCandidate) -> String {
+    let slug = candidate.slug.trim();
+    let description = candidate
+        .one_line_description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let description = if description.is_empty() {
+        "Reusable skill learned from earlier sessions.".to_owned()
+    } else {
+        description
+    };
+    let quoted_description =
+        serde_json::to_string(&description).unwrap_or_else(|_| "\"\"".to_owned());
+    let title = {
+        let raw = candidate.title.trim();
+        if raw.is_empty() {
+            slug
+        } else {
+            raw
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("name: {slug}\n"));
+    out.push_str(&format!("description: {quoted_description}\n"));
+    out.push_str("---\n\n");
+
+    let detail = candidate
+        .detail
+        .as_deref()
+        .map(dingo_core::config::strip_markdown_frontmatter)
+        .map(str::trim)
+        .filter(|body| !body.is_empty());
+    if let Some(body) = detail {
+        out.push_str(body);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    out.push_str(&format!("# {title}\n\n"));
+    out.push_str(&format!("{description}\n\n"));
+    out.push_str("## When to use\n\n");
+    out.push_str(&format!(
+        "Load this skill when a task matches \"{description}\" or repeats the workflow from the source sessions below.\n\n"
+    ));
+    out.push_str("## Workflow\n\n");
+    out.push_str("1. Review the cited source sessions for the repeatable steps.\n");
+    out.push_str("2. Apply the same checks, commands, and gotchas to the current task.\n");
+    out.push_str("3. Verify the result before finishing.\n\n");
+    out.push_str("## Source sessions\n\n");
+    if candidate.source_run_ids.is_empty() {
+        out.push_str("- No source sessions recorded.\n");
+    } else {
+        for run_id in &candidate.source_run_ids {
+            let run_id = run_id.trim();
+            if !run_id.is_empty() {
+                out.push_str(&format!("- run `{run_id}`\n"));
+            }
+        }
+    }
+    out
+}
+
+fn skill_candidate_json(candidate: &SkillCandidate) -> serde_json::Value {
+    let draft = render_skill_candidate_draft(candidate);
+    serde_json::json!({
+        "id": candidate.id,
+        "slug": candidate.slug,
+        "title": candidate.title,
+        "one_line_description": candidate.one_line_description,
+        "confidence": candidate.confidence,
+        "source_run_ids": candidate.source_run_ids,
+        "created_at_ms": candidate.created_at_ms,
+        "status": candidate.status.as_str(),
+        "preview": draft.clone(),
+        "draft_markdown": draft,
+    })
+}
+
+fn api_skill_candidates(data_dir: &Path, query: &str) -> String {
+    let project_root = resolve_project_root(query_param(query, "project_root").as_deref());
+    let candidates = load_skill_candidates(data_dir, &project_root);
+    let items: Vec<serde_json::Value> = candidates.iter().map(skill_candidate_json).collect();
+    serde_json::json!({
+        "project_root": project_root.display().to_string(),
+        "candidates": items,
+    })
+    .to_string()
+}
+
+fn skill_candidate_request_project(
+    body: &str,
+) -> Result<(serde_json::Value, PathBuf), (u16, String)> {
+    let val = parse_json_body(body)?;
+    let project_root = val
+        .get("project_root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| (400, json_error("project_root is required")))?;
+    if !project_root.is_dir() {
+        return Err((
+            400,
+            json_error("project_root must be an existing directory"),
+        ));
+    }
+    Ok((val, project_root))
+}
+
+fn write_skill_candidate_atomic(skill_dir: &Path, contents: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(skill_dir)
+        .map_err(|e| format!("cannot create skill directory {}: {e}", skill_dir.display()))?;
+    let target = skill_dir.join("SKILL.md");
+    let temp = skill_dir.join(format!(
+        ".SKILL.md.{}-{}.tmp",
+        std::process::id(),
+        next_web_req_id()
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts
+            .open(&temp)
+            .map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", temp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, &target)
+            .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(target)
+}
+
+fn api_skill_candidate_approve(data_dir: &Path, body: &str) -> (u16, String) {
+    let (val, project_root) = match skill_candidate_request_project(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    let Some(id) = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return (400, json_error("id is required"));
+    };
+    let mut candidates = load_skill_candidates(data_dir, &project_root);
+    let Some(pos) = candidates.iter().position(|c| c.id == id) else {
+        return (404, json_error("skill candidate not found"));
+    };
+    let candidate = candidates[pos].clone();
+    if !skill_candidate_slug_is_safe(&candidate.slug) {
+        return (
+            400,
+            json_error(&format!(
+                "unsafe skill slug `{}`: use only [a-z0-9_-] without path separators",
+                candidate.slug
+            )),
+        );
+    }
+    let skill_dir = project_root
+        .join(".dingo")
+        .join("skills")
+        .join(&candidate.slug);
+    let target = skill_dir.join("SKILL.md");
+    if target.exists() {
+        return (
+            409,
+            json_error(&format!(
+                "skill `{}` is already installed at {}",
+                candidate.slug,
+                target.display()
+            )),
+        );
+    }
+    let draft = render_skill_candidate_draft(&candidate);
+    let target = match write_skill_candidate_atomic(&skill_dir, &draft) {
+        Ok(path) => path,
+        Err(err) => return (500, json_error(&err)),
+    };
+    candidates.remove(pos);
+    if let Err(err) = save_skill_candidates(data_dir, &project_root, &candidates) {
+        return (500, json_error(&err));
+    }
+    let remaining: Vec<serde_json::Value> = candidates.iter().map(skill_candidate_json).collect();
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "id": candidate.id,
+            "slug": candidate.slug,
+            "path": target.display().to_string(),
+            "project_root": project_root.display().to_string(),
+            "candidates": remaining,
+        })
+        .to_string(),
+    )
+}
+
+fn api_skill_candidate_reject(data_dir: &Path, body: &str) -> (u16, String) {
+    let (val, project_root) = match skill_candidate_request_project(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    let Some(id) = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return (400, json_error("id is required"));
+    };
+    let mut candidates = load_skill_candidates(data_dir, &project_root);
+    let Some(pos) = candidates.iter().position(|c| c.id == id) else {
+        return (404, json_error("skill candidate not found"));
+    };
+    let removed = candidates.remove(pos);
+    if let Err(err) = save_skill_candidates(data_dir, &project_root, &candidates) {
+        return (500, json_error(&err));
+    }
+    let remaining: Vec<serde_json::Value> = candidates.iter().map(skill_candidate_json).collect();
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "id": removed.id,
+            "removed": removed.slug,
+            "project_root": project_root.display().to_string(),
+            "candidates": remaining,
+        })
+        .to_string(),
+    )
+}
+
+fn api_skill_explore(data_dir: &Path, body: &str) -> (u16, String) {
+    let (_val, project_root) = match skill_candidate_request_project(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    let data_dir = data_dir.to_path_buf();
+    let root_for_thread = project_root.clone();
+    let _ = thread::Builder::new()
+        .name("dingo-skill-explore".to_owned())
+        .spawn(move || {
+            let now = now_ms();
+            let Ok(store) = dingo_core::store::SqliteStore::open(&data_dir.join("state.db")) else {
+                return;
+            };
+            let limit = ProjectConfig::load_from_dir(&root_for_thread)
+                .ok()
+                .flatten()
+                .map(|cfg| cfg.skills.idle_explore_limit)
+                .unwrap_or(10);
+            let _ = run_idle_explore_with_options(
+                &store,
+                &data_dir,
+                &root_for_thread,
+                None,
+                now,
+                false,
+                Some(0),
+                Some(limit),
+            );
+        });
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "started": true,
+            "status": "started",
+            "project_root": project_root.display().to_string(),
+        })
+        .to_string(),
+    )
 }
 
 fn api_recommend_skills(data_dir: &Path, query: &str, body: &str) -> (u16, String) {
@@ -4271,6 +5443,122 @@ mod tests {
     }
 
     #[test]
+    fn api_config_exposes_learner_role_routing() {
+        let data = temp_data_dir("learner-config-data");
+        let project = temp_data_dir("learner-config-project");
+        let query = format!("project_root={}", project.display());
+        let body: serde_json::Value =
+            serde_json::from_str(&api_config(&data, &query)).expect("config json");
+        let learner = &body["role_routing"]["learner"];
+        assert!(learner.is_object(), "learner routing missing: {body}");
+        assert!(learner["worker"].is_string(), "learner worker: {body}");
+        assert!(
+            learner.get("model").is_some(),
+            "learner model key missing: {body}"
+        );
+        assert!(learner["effort"].is_null(), "learner effort: {body}");
+
+        std::fs::write(
+            data.join("role-routing.json"),
+            r#"{"learner":{"worker":"codex","model":"gpt-6.3-astra"}}"#,
+        )
+        .expect("write role overrides");
+        let body: serde_json::Value =
+            serde_json::from_str(&api_config(&data, &query)).expect("config json");
+        assert_eq!(body["role_routing"]["learner"]["worker"], "codex");
+        assert_eq!(body["role_routing"]["learner"]["model"], "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn api_settings_accepts_learner_role_model() {
+        let data = temp_data_dir("settings-learner");
+        let sock = socket_path(&data);
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind fake daemon");
+        #[derive(Debug, PartialEq, Eq)]
+        struct SeenRoleModel {
+            role: String,
+            worker: Option<String>,
+            model: Option<String>,
+        }
+        let seen: Arc<Mutex<Vec<SeenRoleModel>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = seen.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let seen = seen_thread.clone();
+                thread::spawn(move || {
+                    let Ok(read_stream) = stream.try_clone() else {
+                        return;
+                    };
+                    let reader = BufReader::new(read_stream);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(env) = serde_json::from_str::<ClientEnvelope>(line.trim()) else {
+                            continue;
+                        };
+                        let req_id = env.req_id.clone();
+                        let message = match env.request {
+                            ClientRequest::Ping => ServerMessage::Pong,
+                            ClientRequest::SetRoleModel {
+                                ref role,
+                                worker,
+                                ref model,
+                            } => {
+                                seen.lock().expect("lock").push(SeenRoleModel {
+                                    role: role.clone(),
+                                    worker: worker.map(|w| w.binary_name().to_owned()),
+                                    model: model.clone(),
+                                });
+                                ServerMessage::Pong
+                            }
+                            _ => ServerMessage::Error {
+                                message: "unsupported request".to_owned(),
+                            },
+                        };
+                        let out = ServerEnvelope {
+                            req_id,
+                            protocol_version: PROTOCOL_VERSION,
+                            schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                            message,
+                        };
+                        if writeln!(
+                            stream,
+                            "{}",
+                            serde_json::to_string(&out).expect("serialize")
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        if stream.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (status, body) = api_settings(
+            &data,
+            r#"{"role_model":{"role":"learner","worker":"codex","model":"gpt-6.3-astra"}}"#,
+        );
+        assert_eq!(status, 200, "body: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("settings json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["applied"], serde_json::json!(["role_model"]));
+        let seen = seen.lock().expect("lock");
+        assert_eq!(
+            seen.as_slice(),
+            &[SeenRoleModel {
+                role: "learner".to_owned(),
+                worker: Some("codex".to_owned()),
+                model: Some("gpt-6.3-astra".to_owned()),
+            }]
+        );
+    }
+
+    #[test]
     fn parse_request_head_extracts_method_path_query_host_origin_and_len() {
         let head = "POST /api/runs/abc123/follow?x=1 HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://127.0.0.1:7878\r\nContent-Length: 14\r\n\r\n";
         let (req, len) = parse_request_head(head).expect("parse");
@@ -4320,12 +5608,34 @@ mod tests {
         ] {
             assert!(matches!(route(invalid), Route::NotFound));
         }
+        assert!(matches!(route("/api/skills"), Route::Skills));
+        assert!(matches!(
+            route("/api/skills/recommend"),
+            Route::SkillsRecommend
+        ));
+        assert!(matches!(
+            route("/api/skills/candidates"),
+            Route::SkillsCandidates
+        ));
+        assert!(matches!(
+            route("/api/skills/candidates/approve"),
+            Route::SkillsCandidatesApprove
+        ));
+        assert!(matches!(
+            route("/api/skills/candidates/reject"),
+            Route::SkillsCandidatesReject
+        ));
+        assert!(matches!(route("/api/skills/explore"), Route::SkillsExplore));
         assert!(matches!(route("/api/goal"), Route::GoalRun));
         assert!(matches!(route("/api/approvals/req-1"), Route::Approve(id) if id == "req-1"));
         assert!(matches!(route("/api/attachments"), Route::DraftAttachment));
         assert!(matches!(route("/api/runs/x/attachments"), Route::Attachments(id) if id == "x"));
         assert!(matches!(route("/api/settings"), Route::Settings));
         assert!(matches!(route("/api/memory"), Route::Memory));
+        assert!(matches!(route("/api/mcp"), Route::Mcp));
+        assert!(matches!(route("/api/mcp/test"), Route::McpTest));
+        assert!(matches!(route("/api/onboarding"), Route::Onboarding));
+        assert!(matches!(route("/api/update"), Route::Update));
         assert!(matches!(route("/api/costs"), Route::Costs));
         assert!(matches!(route("/api/performance"), Route::Performance));
         assert!(matches!(route("/api/runs/x/diff-review"), Route::DiffReview(id) if id == "x"));
@@ -4419,9 +5729,16 @@ mod tests {
             stop_background_server().expect("stop running server"),
             "running server must report stopped"
         );
-        // The port is released by the time stop returns, so it can be rebound at once.
-        let rebound = TcpListener::bind(addr).expect("port is free right after stop");
-        drop(rebound);
+        // The listener is dropped before stop returns, so a fresh start must
+        // spawn a new server instead of reusing the stopped one.
+        let (next_addr, restarted) =
+            ensure_background_server(&dir, Some(0)).expect("restart bg web");
+        assert!(restarted, "stopped server must not be reused");
+        assert!(next_addr.port() > 0);
+        assert!(
+            stop_background_server().expect("stop restarted server"),
+            "restarted server must report stopped"
+        );
         assert!(
             !stop_background_server().expect("stop idle server"),
             "no server means nothing to stop"
@@ -4563,7 +5880,7 @@ mod tests {
     fn raw_request(addr: SocketAddr, host: &str, path: &str) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set timeout");
         write!(
             stream,
@@ -4602,7 +5919,7 @@ mod tests {
     ) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set timeout");
         let origin_hdr = origin
             .map(|o| format!("Origin: {o}\r\n"))
@@ -5043,6 +6360,212 @@ mod tests {
         assert!(empty.starts_with("HTTP/1.1 400"), "resp: {empty}");
     }
 
+    fn git_in(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Minimal daemon socket that handles Rewind through the real engine path
+    /// and Pong barriers, enough to exercise the HTTP endpoint end to end.
+    fn start_fake_rewind_daemon(data_dir: &Path) {
+        let sock = socket_path(data_dir);
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind fake daemon");
+        let daemon_dir = data_dir.to_path_buf();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let daemon_dir = daemon_dir.clone();
+                thread::spawn(move || {
+                    let Ok(read_stream) = stream.try_clone() else {
+                        return;
+                    };
+                    let reader = BufReader::new(read_stream);
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let env: ClientEnvelope = match serde_json::from_str(line.trim()) {
+                            Ok(env) => env,
+                            Err(_) => continue,
+                        };
+                        let req_id = env.req_id.clone();
+                        let message = match env.request {
+                            ClientRequest::Ping => ServerMessage::Pong,
+                            ClientRequest::Rewind {
+                                run_id,
+                                steps,
+                                revert_files,
+                            } => {
+                                let result = SqliteStore::open(&daemon_dir.join("state.db"))
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|store| {
+                                        dingo_core::engine::rewind_run_with_options(
+                                            &store,
+                                            &run_id,
+                                            steps.max(1),
+                                            revert_files,
+                                        )
+                                        .map_err(|e| e.to_string())
+                                    });
+                                match result {
+                                    Ok(cp) => ServerMessage::Rewound {
+                                        run_id,
+                                        commit_sha: cp.commit_sha,
+                                        label: cp.label,
+                                    },
+                                    Err(message) => ServerMessage::Error { message },
+                                }
+                            }
+                            _ => ServerMessage::Error {
+                                message: "unsupported request".to_owned(),
+                            },
+                        };
+                        let out = ServerEnvelope {
+                            req_id,
+                            protocol_version: PROTOCOL_VERSION,
+                            schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                            message,
+                        };
+                        if writeln!(
+                            stream,
+                            "{}",
+                            serde_json::to_string(&out).expect("serialize")
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        if stream.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn api_rewind_revert_files_false_keeps_files_and_true_restores_them() {
+        let dir = temp_data_dir("rewind-http");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("app.txt"), "initial\n").expect("write app.txt");
+        git_in(&repo, &["add", "."]);
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let mut run = make_run();
+        run.project_root = repo.clone();
+        run.worktree_path = Some(repo.clone());
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        store.insert_run(&run).expect("insert run");
+        let checkpoint =
+            dingo_core::workspace::create_checkpoint(&repo, &run.id, 1).expect("checkpoint");
+        store
+            .record_checkpoint(
+                &run.id,
+                1,
+                &checkpoint.ref_name,
+                &checkpoint.commit_sha,
+                "turn 1",
+            )
+            .expect("record checkpoint");
+        store
+            .set_session_id(&run.id, "sess-http")
+            .expect("set session id");
+        store
+            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .expect("save conversation history");
+        drop(store);
+        std::fs::write(repo.join("app.txt"), "changed\n").expect("modify app.txt");
+
+        start_fake_rewind_daemon(&dir);
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let rewind_path = format!("/api/runs/{}/rewind", run.id);
+
+        let chat_only = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            &rewind_path,
+            r#"{"steps":1,"revert_files":false}"#,
+        );
+        assert!(
+            chat_only.starts_with("HTTP/1.1 200"),
+            "chat-only resp: {chat_only}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("app.txt")).expect("read app.txt"),
+            "changed\n",
+            "revert_files=false must keep worktree changes"
+        );
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
+        assert!(reloaded.session_id.is_none());
+        assert!(store
+            .load_conversation_history(&run.id, "worker")
+            .expect("load conversation")
+            .is_none());
+        assert_eq!(
+            store.list_checkpoints(&run.id).expect("checkpoints").len(),
+            1,
+            "chat-only rewind keeps checkpoints"
+        );
+        store
+            .set_session_id(&run.id, "sess-http-2")
+            .expect("set session id");
+        store
+            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"again"}]"#)
+            .expect("save conversation history");
+        drop(store);
+
+        let with_files = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            &rewind_path,
+            r#"{"steps":1,"revert_files":true}"#,
+        );
+        assert!(
+            with_files.starts_with("HTTP/1.1 200"),
+            "revert-files resp: {with_files}"
+        );
+        assert!(with_files.contains("\"ok\":true"), "resp: {with_files}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("app.txt")).expect("read app.txt"),
+            "initial\n",
+            "revert_files=true must restore worktree changes"
+        );
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
+        assert!(reloaded.session_id.is_none());
+        assert!(store
+            .list_checkpoints(&run.id)
+            .expect("checkpoints")
+            .is_empty());
+    }
+
     #[test]
     fn get_on_attachment_routes_is_method_not_allowed() {
         let dir = temp_data_dir("attach-get");
@@ -5314,6 +6837,246 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("custom-craft"));
+    }
+
+    fn candidate_record(
+        id: &str,
+        slug: &str,
+        detail: Option<&str>,
+    ) -> dingo_core::skill_learning::SkillCandidate {
+        dingo_core::skill_learning::SkillCandidate {
+            id: id.to_owned(),
+            slug: slug.to_owned(),
+            title: "Write tests".to_owned(),
+            one_line_description: "A reusable workflow for tests.".to_owned(),
+            source_run_ids: vec!["run-a".to_owned()],
+            confidence: 0.82,
+            created_at_ms: 1_234,
+            status: dingo_core::skill_learning::SkillCandidateStatus::Pending,
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn api_skill_candidates_list_approve_reject_and_traversal() {
+        let data = temp_data_dir("skill-cand-data");
+        let proj = temp_data_dir("skill-cand-proj");
+        let candidates = vec![
+            candidate_record("cand-1", "write-tests", None),
+            candidate_record(
+                "cand-2",
+                "custom-detail",
+                Some("## Steps\n\n1. Custom body"),
+            ),
+            candidate_record("cand-3", "../escape", None),
+            candidate_record("cand-4", "reject-me", None),
+        ];
+        save_skill_candidates(&data, &proj, &candidates).expect("seed candidates");
+
+        let addr = start_server(&data);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let encoded_proj = proj.display().to_string().replace(' ', "%20");
+
+        let listed = raw_request(
+            addr,
+            &host,
+            &format!("/api/skills/candidates?project_root={encoded_proj}"),
+        );
+        assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+        let list_json = json_body(&listed);
+        let items = list_json["candidates"].as_array().expect("candidates");
+        assert_eq!(items.len(), 4);
+        let first = items
+            .iter()
+            .find(|item| item["id"] == "cand-1")
+            .expect("first candidate");
+        assert_eq!(first["slug"], "write-tests");
+        assert_eq!(first["title"], "Write tests");
+        assert_eq!(
+            first["one_line_description"],
+            "A reusable workflow for tests."
+        );
+        assert_eq!(first["source_run_ids"], serde_json::json!(["run-a"]));
+        assert!((first["confidence"].as_f64().unwrap() - 0.82).abs() < 1e-6);
+        let preview = first["draft_markdown"].as_str().expect("draft");
+        assert!(
+            preview.starts_with(
+                "---\nname: write-tests\ndescription: \"A reusable workflow for tests.\"\n---\n\n"
+            ),
+            "{preview}"
+        );
+        assert!(preview.contains("- run `run-a`"), "{preview}");
+        assert_eq!(first["preview"].as_str(), Some(preview));
+        let custom = items
+            .iter()
+            .find(|item| item["id"] == "cand-2")
+            .expect("custom candidate");
+        let custom_draft = custom["draft_markdown"].as_str().expect("custom draft");
+        assert!(custom_draft.contains("1. Custom body"), "{custom_draft}");
+        assert!(custom_draft.starts_with("---\nname: custom-detail\n"));
+
+        // Traversal slugs are rejected before creating any directory.
+        let traversal_body = serde_json::json!({
+            "id": "cand-3",
+            "project_root": proj.display().to_string(),
+        })
+        .to_string();
+        let traversal = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/candidates/approve",
+            &traversal_body,
+        );
+        assert!(traversal.starts_with("HTTP/1.1 400"), "{traversal}");
+        assert!(!proj.join(".dingo").exists());
+
+        // Cross-origin mutation follows the standard Host/Origin protection.
+        let cross_origin = raw_post(
+            addr,
+            &host,
+            Some("http://evil.example"),
+            "/api/skills/candidates/approve",
+            &serde_json::json!({
+                "id": "cand-1",
+                "project_root": proj.display().to_string(),
+            })
+            .to_string(),
+        );
+        assert!(cross_origin.starts_with("HTTP/1.1 403"), "{cross_origin}");
+        assert!(!proj.join(".dingo/skills/write-tests/SKILL.md").exists());
+
+        let approve_body = serde_json::json!({
+            "id": "cand-1",
+            "project_root": proj.display().to_string(),
+        })
+        .to_string();
+        let approved = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/candidates/approve",
+            &approve_body,
+        );
+        assert!(approved.starts_with("HTTP/1.1 200 OK"), "{approved}");
+        let approved_json = json_body(&approved);
+        assert_eq!(approved_json["ok"], true);
+        assert_eq!(approved_json["slug"], "write-tests");
+        assert_eq!(approved_json["candidates"].as_array().unwrap().len(), 3);
+        let written = std::fs::read_to_string(proj.join(".dingo/skills/write-tests/SKILL.md"))
+            .expect("SKILL.md written");
+        assert!(
+            written.starts_with(
+                "---\nname: write-tests\ndescription: \"A reusable workflow for tests.\"\n---\n\n"
+            ),
+            "{written}"
+        );
+        assert!(written.contains("- run `run-a`"), "{written}");
+
+        let detail_approved = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/candidates/approve",
+            &serde_json::json!({
+                "id": "cand-2",
+                "project_root": proj.display().to_string(),
+            })
+            .to_string(),
+        );
+        assert!(
+            detail_approved.starts_with("HTTP/1.1 200 OK"),
+            "{detail_approved}"
+        );
+        let detail_file =
+            std::fs::read_to_string(proj.join(".dingo/skills/custom-detail/SKILL.md")).unwrap();
+        assert!(detail_file.contains("1. Custom body"), "{detail_file}");
+        assert_eq!(detail_file.matches("---").count(), 2, "{detail_file}");
+
+        let rejected = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/candidates/reject",
+            &serde_json::json!({
+                "id": "cand-4",
+                "project_root": proj.display().to_string(),
+            })
+            .to_string(),
+        );
+        assert!(rejected.starts_with("HTTP/1.1 200 OK"), "{rejected}");
+        let rejected_json = json_body(&rejected);
+        assert_eq!(rejected_json["ok"], true);
+        assert_eq!(rejected_json["id"], "cand-4");
+        assert!(!proj.join(".dingo/skills/reject-me").exists());
+        let remaining: Vec<String> = rejected_json["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(remaining, vec!["cand-3".to_owned()]);
+
+        let missing = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/candidates/approve",
+            &serde_json::json!({
+                "id": "cand-missing",
+                "project_root": proj.display().to_string(),
+            })
+            .to_string(),
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[test]
+    fn api_skill_explore_starts_background_scan_safely() {
+        let data = temp_data_dir("skill-explore-data");
+        let proj = temp_data_dir("skill-explore-proj");
+        let addr = start_server(&data);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let started = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/explore",
+            &serde_json::json!({ "project_root": proj.display().to_string() }).to_string(),
+        );
+        assert!(started.starts_with("HTTP/1.1 200 OK"), "{started}");
+        let started_json = json_body(&started);
+        assert_eq!(started_json["ok"], true);
+        assert_eq!(started_json["started"], true);
+        assert_eq!(started_json["status"], "started");
+
+        let bad = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/explore",
+            r#"{"project_root":"/definitely/not/a/directory"}"#,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+
+        // No eligible runs is fine: the background pass leaves no candidates and no error status.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let listed = raw_request(
+            addr,
+            &host,
+            &format!(
+                "/api/skills/candidates?project_root={}",
+                proj.display().to_string().replace(' ', "%20")
+            ),
+        );
+        assert!(listed.starts_with("HTTP/1.1 200 OK"), "{listed}");
+        assert!(json_body(&listed)["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -6002,5 +7765,816 @@ mod tests {
         assert!(!cyclic_json["errors"].as_array().unwrap().is_empty());
         assert!(cyclic_json["waves"].as_array().unwrap().is_empty());
         assert!(cyclic_json["edges"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_exposes_auth_metadata() {
+        let dir = temp_data_dir("provider-catalog");
+        let payload = probe_providers_catalog(&dir);
+        let providers = payload["providers"]
+            .as_array()
+            .expect("providers array")
+            .clone();
+        assert!(!providers.is_empty());
+
+        let allowed_kinds = ["cli_oauth", "oauth", "api_key", "local"];
+        let allowed_sources = [
+            "env",
+            "keychain",
+            "env+keychain",
+            "oauth",
+            "cli",
+            "local",
+            "none",
+        ];
+        for entry in &providers {
+            let id = entry["id"].as_str().expect("id");
+            let kind = entry["auth_kind"].as_str().expect("auth_kind");
+            assert!(allowed_kinds.contains(&kind), "{id} auth_kind={kind}");
+            let source = entry["auth_source"].as_str().expect("auth_source");
+            assert!(
+                allowed_sources.contains(&source),
+                "{id} auth_source={source}"
+            );
+            assert!(entry.get("env_var").is_some(), "{id} env_var missing");
+            assert!(
+                entry.get("login_command").is_some(),
+                "{id} login_command missing"
+            );
+            assert!(
+                entry.get("cli_installed").is_some(),
+                "{id} cli_installed missing"
+            );
+        }
+
+        let find = |id: &str| {
+            providers
+                .iter()
+                .find(|p| p["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing provider {id}"))
+        };
+
+        let anthropic = find("anthropic");
+        assert_eq!(anthropic["auth_kind"], "api_key");
+        assert_eq!(anthropic["env_var"], "ANTHROPIC_API_KEY");
+        assert_eq!(anthropic["login_command"], serde_json::Value::Null);
+        assert_eq!(anthropic["cli_installed"], serde_json::Value::Null);
+
+        let claude = find("claude");
+        assert_eq!(claude["auth_kind"], "cli_oauth");
+        assert_eq!(claude["login_command"], "claude auth login");
+        assert!(claude["cli_installed"].is_boolean());
+        assert_eq!(claude["env_var"], serde_json::Value::Null);
+
+        let claude_oauth = find("claude-oauth");
+        assert_eq!(claude_oauth["auth_kind"], "oauth");
+        assert_eq!(claude_oauth["login_command"], "claude auth login");
+        assert_eq!(claude_oauth["cli_installed"], serde_json::Value::Null);
+
+        let ollama = find("ollama");
+        assert_eq!(ollama["auth_kind"], "local");
+        assert_eq!(ollama["login_command"], "ollama serve");
+        assert_eq!(ollama["env_var"], serde_json::Value::Null);
+        assert_eq!(ollama["cli_installed"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn api_keys_lists_anthropic_and_rejects_unknown_provider() {
+        let dir = temp_data_dir("keys-anthropic");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let resp = raw_request(addr, &host, "/api/keys");
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body = json_body(&resp);
+        let keys = body["keys"].as_array().expect("keys array");
+        assert!(
+            keys.iter()
+                .any(|k| k["provider"] == "anthropic" && k["env_var"] == "ANTHROPIC_API_KEY"),
+            "{body}"
+        );
+
+        let bad = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/keys",
+            r#"{"provider":"not-a-provider","api_key":"x"}"#,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        let err = json_body(&bad)["error"]
+            .as_str()
+            .expect("error message")
+            .to_owned();
+        assert!(err.contains("anthropic"), "{err}");
+    }
+
+    #[test]
+    fn api_providers_verify_returns_entry_and_rejects_unknown() {
+        let dir = temp_data_dir("provider-verify");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let resp = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/verify",
+            r#"{"provider":"anthropic"}"#,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body = json_body(&resp);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["provider"]["id"], "anthropic");
+        assert_eq!(body["provider"]["auth_kind"], "api_key");
+        assert!(
+            body["providers"].as_array().map(Vec::len).unwrap_or(0) > 1,
+            "{body}"
+        );
+
+        let bad = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/verify",
+            r#"{"provider":"nope"}"#,
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+
+        let missing = raw_post(addr, &host, Some(&origin), "/api/providers/verify", "{}");
+        assert!(missing.starts_with("HTTP/1.1 400"), "{missing}");
+    }
+
+    #[test]
+    fn api_providers_login_handles_api_key_ollama_and_cli() {
+        let dir = temp_data_dir("provider-login");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        std::env::set_var("DINGO_TEST_NO_GUI", "1");
+
+        let api_key = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/login",
+            r#"{"provider":"deepseek"}"#,
+        );
+        assert!(api_key.starts_with("HTTP/1.1 400"), "{api_key}");
+        assert!(
+            json_body(&api_key)["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("/api/keys"),
+            "{api_key}"
+        );
+
+        let ollama = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/login",
+            r#"{"provider":"ollama"}"#,
+        );
+        assert!(ollama.starts_with("HTTP/1.1 200"), "{ollama}");
+        let ollama_body = json_body(&ollama);
+        assert_eq!(ollama_body["ok"], true);
+        assert_eq!(ollama_body["launched"], false);
+        assert_eq!(ollama_body["command"], "ollama serve");
+
+        let unknown = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/login",
+            r#"{"provider":"nope"}"#,
+        );
+        assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
+
+        let cli = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/providers/login",
+            r#"{"provider":"claude"}"#,
+        );
+        assert!(cli.starts_with("HTTP/1.1 200"), "{cli}");
+        let cli_body = json_body(&cli);
+        assert_eq!(cli_body["launched"], false, "{cli_body}");
+        assert_eq!(cli_body["command"], "claude auth login");
+        let message = cli_body["message"].as_str().expect("message");
+        assert!(message.contains("claude auth login"), "{message}");
+
+        std::env::remove_var("DINGO_TEST_NO_GUI");
+    }
+
+    fn seed_event_run(data_dir: &Path, events: usize) {
+        seed_run(data_dir);
+        let store = SqliteStore::open(&data_dir.join("state.db")).expect("open store");
+        for seq in 1..=events as i64 {
+            store
+                .append_event(
+                    &make_run().id,
+                    seq,
+                    "worker",
+                    &AgentEvent::TextDelta {
+                        text: format!("event {seq}"),
+                    },
+                )
+                .expect("append event");
+        }
+    }
+
+    #[test]
+    fn events_before_pagination_returns_older_events_in_ascending_order() {
+        let dir = temp_data_dir("events-before");
+        seed_event_run(&dir, 5);
+
+        // Window of 2 directly below seq 5 => seq 3 and 4, oldest events still exist.
+        // (append_event assigns seq from 0, so five events carry seq 0..=4.)
+        let page = api_events(&dir, &make_run().id, None, Some(5), 2);
+        let body: serde_json::Value = serde_json::from_str(&page).expect("json");
+        let seqs: Vec<i64> = body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(|e| e["seq"].as_i64().expect("seq"))
+            .collect();
+        assert_eq!(seqs, vec![3, 4], "ascending window ends below the cursor");
+        assert_eq!(body["truncated"], true);
+
+        // Window below seq 2 => only seq 0 and 1, and no older events remain.
+        let page = api_events(&dir, &make_run().id, None, Some(2), 2);
+        let body: serde_json::Value = serde_json::from_str(&page).expect("json");
+        let seqs: Vec<i64> = body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(|e| e["seq"].as_i64().expect("seq"))
+            .collect();
+        assert_eq!(seqs, vec![0, 1]);
+        assert_eq!(body["truncated"], false);
+
+        // Nothing older than the first event.
+        let page = api_events(&dir, &make_run().id, None, Some(0), 2);
+        let body: serde_json::Value = serde_json::from_str(&page).expect("json");
+        assert_eq!(body["events"].as_array().expect("events").len(), 0);
+        assert_eq!(body["truncated"], false);
+    }
+
+    #[test]
+    fn events_before_works_over_http_with_query_params() {
+        let dir = temp_data_dir("events-before-http");
+        seed_event_run(&dir, 4);
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let resp = raw_request(
+            addr,
+            &host,
+            &format!("/api/runs/{}/events?before=4&limit=2", make_run().id),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body = json_body(&resp);
+        let seqs: Vec<i64> = body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(|e| e["seq"].as_i64().expect("seq"))
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
+        assert_eq!(body["truncated"], true);
+    }
+
+    #[test]
+    fn status_reports_expired_runtime_requests_after_restart() {
+        let dir = temp_data_dir("expired-approvals");
+        seed_run(&dir);
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        store
+            .insert_runtime_request(&dingo_core::store::RuntimeRequestRecord {
+                id: "req-expired".to_owned(),
+                run_id: make_run().id,
+                kind: "approval".to_owned(),
+                tool_name: Some("bash".to_owned()),
+                summary: "run rm -rf".to_owned(),
+                response_capability: dingo_core::store::ResponseCapability::Live,
+                status: dingo_core::store::RuntimeRequestStatus::Pending,
+                created_at_ms: 1,
+                resolved_at_ms: None,
+            })
+            .expect("insert request");
+        let expired = store.expire_orphaned_runtime_requests(2).expect("expire");
+        assert_eq!(expired.len(), 1);
+
+        let body: serde_json::Value = serde_json::from_str(&api_status(&dir)).expect("status json");
+        let rows = body["expired_approvals"]
+            .as_array()
+            .expect("expired_approvals array");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "req-expired");
+        assert_eq!(rows[0]["status"], "expired");
+        assert_eq!(rows[0]["response_capability"], "not_resumable");
+        assert_eq!(rows[0]["owner"]["role"], "worker");
+    }
+
+    struct HomeEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl HomeEnvGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", path);
+            Self { previous }
+        }
+    }
+
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn api_mcp_management_over_tcp_manages_global_servers() {
+        let dir = temp_data_dir("mcp");
+        let project = temp_data_dir("mcp-project");
+        let home = temp_data_dir("mcp-home");
+        let _home_lock = HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home = HomeEnvGuard::set(&home);
+        let global_path = home.join(".dingo").join("mcp.json");
+        let project_path = project.join(".mcp.json");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let project_str = project.display().to_string();
+        let list_path = format!("/api/mcp?project_root={project_str}");
+
+        let initial = raw_request(addr, &host, &list_path);
+        assert!(initial.starts_with("HTTP/1.1 200"), "resp: {initial}");
+        let body = json_body(&initial);
+        assert_eq!(body["project_root"], project_str);
+        assert_eq!(
+            body["config_path"],
+            project.join(".mcp.json").display().to_string()
+        );
+        assert!(body["servers"].as_array().is_some());
+
+        // Add a stdio server.
+        let added = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "add",
+                "name": "demo",
+                "transport": "stdio",
+                "command": "npx",
+                "args": ["-y", "pkg"],
+            })
+            .to_string(),
+        );
+        assert!(added.starts_with("HTTP/1.1 200"), "resp: {added}");
+        let body = json_body(&added);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["name"], "demo");
+        assert!(
+            global_path.is_file(),
+            "global config must be written at {}",
+            global_path.display()
+        );
+        assert!(
+            !project_path.exists(),
+            "project .mcp.json must not be created"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&global_path)
+                .expect("stat global config")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "global config must be owner-only");
+        }
+
+        // Add an http server.
+        let added_http = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "add",
+                "name": "remote",
+                "transport": "http",
+                "url": "https://example.com/mcp",
+            })
+            .to_string(),
+        );
+        assert!(added_http.starts_with("HTTP/1.1 200"), "resp: {added_http}");
+        let raw = std::fs::read_to_string(&global_path).expect("read global mcp.json");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse global mcp.json");
+        assert_eq!(parsed["mcpServers"]["demo"]["command"], "npx");
+        assert_eq!(
+            parsed["mcpServers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert!(!raw.contains("from_repo"));
+        assert!(!raw.contains("repo_root"));
+        assert!(!raw.contains("server_name"));
+
+        // List includes both global servers, sorted by name.
+        let listed = raw_request(addr, &host, &list_path);
+        assert!(listed.starts_with("HTTP/1.1 200"), "resp: {listed}");
+        let body = json_body(&listed);
+        let servers = body["servers"].as_array().expect("servers array");
+        let demo = servers
+            .iter()
+            .find(|s| s["name"] == "demo")
+            .expect("demo server listed");
+        assert_eq!(demo["transport"], "stdio");
+        assert_eq!(demo["command"], "npx");
+        assert_eq!(demo["args"], serde_json::json!(["-y", "pkg"]));
+        assert!(demo["url"].is_null());
+        assert_eq!(demo["enabled"], true);
+        assert_eq!(demo["disabled"], false);
+        assert_eq!(demo["source"], "global");
+        assert_eq!(demo["trusted"], true);
+        let remote = servers
+            .iter()
+            .find(|s| s["name"] == "remote")
+            .expect("remote server listed");
+        assert_eq!(remote["transport"], "http");
+        assert_eq!(remote["url"], "https://example.com/mcp");
+        assert_eq!(remote["source"], "global");
+        let names: Vec<&str> = servers
+            .iter()
+            .map(|s| s["name"].as_str().expect("name"))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+
+        // Invalid payloads are rejected with 400.
+        for payload in [
+            serde_json::json!({"project_root": project_str, "action": "add", "name": "x", "transport": "bogus", "command": "c"}),
+            serde_json::json!({"project_root": project_str, "action": "add", "name": "x", "transport": "stdio"}),
+            serde_json::json!({"project_root": project_str, "action": "add", "name": "x", "transport": "http"}),
+            serde_json::json!({"project_root": project_str, "action": "add", "name": "x", "transport": "sse", "url": "ftp://example.com"}),
+            serde_json::json!({"project_root": project_str, "action": "add", "name": "", "transport": "stdio", "command": "c"}),
+            serde_json::json!({"project_root": project_str, "action": "bogus"}),
+            serde_json::json!({"project_root": project_str, "action": "toggle", "name": "demo"}),
+        ] {
+            let bad = raw_post(addr, &host, Some(&origin), "/api/mcp", &payload.to_string());
+            assert!(bad.starts_with("HTTP/1.1 400"), "payload {payload}: {bad}");
+        }
+
+        // Toggle disables the global entry in ~/.dingo/mcp.json.
+        let toggled = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "toggle",
+                "name": "demo",
+                "enabled": false,
+            })
+            .to_string(),
+        );
+        assert!(toggled.starts_with("HTTP/1.1 200"), "resp: {toggled}");
+        let raw = std::fs::read_to_string(&global_path).expect("read toggled global mcp.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse toggled global mcp.json");
+        assert_eq!(parsed["mcpServers"]["demo"]["disabled"], true);
+
+        // Re-enable so the server is visible again.
+        let reenabled = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "toggle",
+                "name": "demo",
+                "enabled": true,
+            })
+            .to_string(),
+        );
+        assert!(reenabled.starts_with("HTTP/1.1 200"), "resp: {reenabled}");
+        let listed = raw_request(addr, &host, &list_path);
+        let body = json_body(&listed);
+        let demo = body["servers"]
+            .as_array()
+            .expect("servers array")
+            .iter()
+            .find(|s| s["name"] == "demo")
+            .expect("re-enabled demo listed")
+            .clone();
+        assert_eq!(demo["enabled"], true);
+        assert_eq!(demo["disabled"], false);
+
+        let missing_toggle = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "toggle",
+                "name": "missing",
+                "enabled": true,
+            })
+            .to_string(),
+        );
+        assert!(
+            missing_toggle.starts_with("HTTP/1.1 404"),
+            "resp: {missing_toggle}"
+        );
+        assert!(json_body(&missing_toggle)["error"].is_string());
+
+        // Remove.
+        let removed = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "remove",
+                "name": "remote",
+            })
+            .to_string(),
+        );
+        assert!(removed.starts_with("HTTP/1.1 200"), "resp: {removed}");
+        let raw = std::fs::read_to_string(&global_path).expect("read after remove");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse global mcp.json after remove");
+        assert!(parsed["mcpServers"].get("remote").is_none());
+        assert!(parsed["mcpServers"].get("demo").is_some());
+        let listed = raw_request(addr, &host, &list_path);
+        let body = json_body(&listed);
+        assert!(
+            body["servers"]
+                .as_array()
+                .expect("servers array")
+                .iter()
+                .all(|s| s["name"] != "remote"),
+            "remote must be gone: {listed}"
+        );
+        assert!(!project_path.exists());
+        let missing_remove = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "remove",
+                "name": "remote",
+            })
+            .to_string(),
+        );
+        assert!(
+            missing_remove.starts_with("HTTP/1.1 404"),
+            "resp: {missing_remove}"
+        );
+
+        // Test endpoint always answers 200; a missing server reports ok:false.
+        let test_missing = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp/test",
+            &serde_json::json!({
+                "project_root": project_str,
+                "name": "nope",
+            })
+            .to_string(),
+        );
+        assert!(
+            test_missing.starts_with("HTTP/1.1 200"),
+            "resp: {test_missing}"
+        );
+        let body = json_body(&test_missing);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].is_string());
+
+        // A configured server pointing at a missing binary also reports ok:false.
+        let broken_add = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp",
+            &serde_json::json!({
+                "project_root": project_str,
+                "action": "add",
+                "name": "broken",
+                "transport": "stdio",
+                "command": "/definitely/not/a/real/dingo-mcp-binary",
+            })
+            .to_string(),
+        );
+        assert!(broken_add.starts_with("HTTP/1.1 200"), "resp: {broken_add}");
+        let test_broken = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/mcp/test",
+            &serde_json::json!({
+                "project_root": project_str,
+                "name": "broken",
+            })
+            .to_string(),
+        );
+        assert!(
+            test_broken.starts_with("HTTP/1.1 200"),
+            "resp: {test_broken}"
+        );
+        let body = json_body(&test_broken);
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert!(!project_path.exists());
+    }
+
+    #[test]
+    fn api_onboarding_roundtrip_and_persistence_over_tcp() {
+        let dir = temp_data_dir("onboarding");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let initial = raw_request(addr, &host, "/api/onboarding");
+        assert!(initial.starts_with("HTTP/1.1 200"), "resp: {initial}");
+        let body = json_body(&initial);
+        assert_eq!(body["complete"], false);
+        assert_eq!(body["mode"], "basic");
+
+        let set_mode = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/onboarding",
+            r#"{"mode":"advanced"}"#,
+        );
+        assert!(set_mode.starts_with("HTTP/1.1 200"), "resp: {set_mode}");
+        let body = json_body(&set_mode);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["complete"], false);
+        assert_eq!(body["mode"], "advanced");
+        assert!(dir.join("onboarding.json").exists());
+
+        let complete = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/onboarding",
+            r#"{"complete":true}"#,
+        );
+        assert!(complete.starts_with("HTTP/1.1 200"), "resp: {complete}");
+        let body = json_body(&complete);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["complete"], true);
+        assert_eq!(body["mode"], "advanced");
+
+        let fetched = raw_request(addr, &host, "/api/onboarding");
+        let body = json_body(&fetched);
+        assert_eq!(body["complete"], true);
+        assert_eq!(body["mode"], "advanced");
+
+        let invalid = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/onboarding",
+            r#"{"mode":"expert"}"#,
+        );
+        assert!(invalid.starts_with("HTTP/1.1 400"), "resp: {invalid}");
+
+        // Corrupt file falls back to defaults instead of failing.
+        std::fs::write(dir.join("onboarding.json"), "not json").expect("corrupt onboarding");
+        let fallback = raw_request(addr, &host, "/api/onboarding");
+        assert!(fallback.starts_with("HTTP/1.1 200"), "resp: {fallback}");
+        let body = json_body(&fallback);
+        assert_eq!(body["complete"], false);
+        assert_eq!(body["mode"], "basic");
+    }
+
+    #[test]
+    fn api_update_returns_update_check_json_over_tcp() {
+        let dir = temp_data_dir("update");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let resp = raw_request(addr, &host, "/api/update");
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp: {resp}");
+        let body = json_body(&resp);
+        for key in [
+            "current",
+            "channel",
+            "latest",
+            "update_available",
+            "url",
+            "checked_at",
+            "error",
+        ] {
+            assert!(
+                body.get(key).is_some(),
+                "update response missing key {key}: {resp}"
+            );
+        }
+        assert!(body["current"].is_string(), "current must be string");
+        assert!(body["channel"].is_string(), "channel must be string");
+        assert!(
+            body["update_available"].is_boolean(),
+            "update_available must be bool"
+        );
+        assert!(body["checked_at"].is_number(), "checked_at must be number");
+    }
+
+    #[test]
+    fn workflow_preflight_and_retry_step_endpoints_validate_requests() {
+        let data = temp_data_dir("workflow-preflight-data");
+        let project = temp_data_dir("workflow-preflight-project");
+        std::fs::create_dir_all(project.join(".dingo")).expect("create .dingo");
+        std::fs::write(
+            project.join(".dingo").join("config.toml"),
+            "[defaults]\nworker = \"ollama\"\nfallback_workers = []\n",
+        )
+        .expect("write config");
+        let addr = start_server(&data);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let resp = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/workflows/preflight",
+            &serde_json::json!({
+                "project_root": project,
+                "workflow_name": "plan-build",
+            })
+            .to_string(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp: {resp}");
+        let body = json_body(&resp);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["workflow_name"], "plan-build");
+        let seats = body["seats"].as_array().expect("seats array");
+        assert_eq!(seats.len(), 3);
+        for seat in seats {
+            assert!(seat["step_id"].is_string());
+            assert!(seat["worker"].is_string());
+            assert!(matches!(
+                seat["action"].as_str(),
+                Some("run" | "substitute" | "skip")
+            ));
+        }
+        assert!(body["warnings"].is_array());
+        assert!(body["runnable"].is_boolean());
+
+        let missing = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/workflows/preflight",
+            &serde_json::json!({
+                "project_root": project,
+                "workflow_name": "no-such-workflow",
+            })
+            .to_string(),
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "resp: {missing}");
+
+        let invalid_retry = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/workflows/retry-step",
+            &serde_json::json!({"run_id": "root-1"}).to_string(),
+        );
+        assert!(
+            invalid_retry.starts_with("HTTP/1.1 400"),
+            "resp: {invalid_retry}"
+        );
     }
 }

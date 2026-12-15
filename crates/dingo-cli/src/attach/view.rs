@@ -43,7 +43,7 @@ fn render_welcome_lines(state: &AttachState) -> Vec<Line<'static>> {
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::from(Span::styled(
-        "  Commands: /model  /effort  /goal  /spawn  /skills  /skill  /commits  /diff  /help",
+        "  Commands: /login  /model  /effort  /goal  /spawn  /skills  /learn  /commits  /diff  /help",
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::from(Span::styled(
@@ -340,8 +340,30 @@ fn input_content(state: &AttachState, selected_id: Option<&str>) -> InputContent
     }
 }
 
+/// Priority tier of a hint: higher tiers are kept first when space is tight.
+const HINT_OPTIONAL: u8 = 0;
+const HINT_NORMAL: u8 = 1;
+const HINT_IMPORTANT: u8 = 2;
+const HINT_CRITICAL: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Hint<'a> {
+    label: &'a str,
+    /// Compact fallback shown when the full label does not fit.
+    short: &'a str,
+    priority: u8,
+}
+
+const fn hint<'a>(label: &'a str, short: &'a str, priority: u8) -> Hint<'a> {
+    Hint {
+        label,
+        short,
+        priority,
+    }
+}
+
 /// One-line contextual tip shown right above the message box.
-fn focus_tooltip(state: &AttachState) -> Option<&'static str> {
+fn focus_tooltip(state: &AttachState) -> Option<Vec<Hint<'static>>> {
     if !state.pending_approvals.is_empty()
         || state.confirm_merge.is_some()
         || state.confirm_rewind.is_some()
@@ -351,64 +373,165 @@ fn focus_tooltip(state: &AttachState) -> Option<&'static str> {
         return None;
     }
     Some(match state.focus {
-        FocusPane::Sessions if state.session_search_editing => {
-            "type to filter · ←/→ edit · Enter keep · Esc clear · wheel: scroll"
-        }
-        FocusPane::Sessions if !state.session_query.is_empty() => {
-            "filter on · / edit · Esc clear · wheel: scroll"
-        }
-        FocusPane::Sessions => {
-            "←/→/Space fold · p: project · P/O: expand · / search · wheel: scroll · click: select"
-        }
-        FocusPane::Chat if state.new_session_draft => "Enter start · Esc cancel",
-        FocusPane::Chat if state.input_buf.starts_with('/') => {
-            "Tab complete · ↑/↓ choose · ←/→ edit"
-        }
+        FocusPane::Sessions if state.session_search_editing => vec![
+            hint("type to filter", "filter", HINT_IMPORTANT),
+            hint("←/→ edit", "←/→", HINT_NORMAL),
+            hint("Enter keep", "Enter", HINT_IMPORTANT),
+            hint("Esc clear", "Esc", HINT_IMPORTANT),
+            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
+        ],
+        FocusPane::Sessions if !state.session_query.is_empty() => vec![
+            hint("filter on", "filter", HINT_IMPORTANT),
+            hint("/ edit", "/", HINT_IMPORTANT),
+            hint("Esc clear", "Esc", HINT_IMPORTANT),
+            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
+        ],
+        FocusPane::Sessions => vec![
+            hint("←/→/Space fold", "fold", HINT_IMPORTANT),
+            hint("p: project", "p", HINT_NORMAL),
+            hint("P/O: expand", "P/O", HINT_NORMAL),
+            hint("/ search", "/", HINT_IMPORTANT),
+            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
+            hint("click: select", "click", HINT_OPTIONAL),
+        ],
+        FocusPane::Chat if state.new_session_draft => vec![
+            hint("Enter start", "Enter", HINT_IMPORTANT),
+            hint("Esc cancel", "Esc", HINT_IMPORTANT),
+        ],
+        FocusPane::Chat if state.input_buf.starts_with('/') => vec![
+            hint("Tab complete", "Tab", HINT_IMPORTANT),
+            hint("↑/↓ choose", "↑/↓", HINT_IMPORTANT),
+            hint("←/→ edit", "←/→", HINT_NORMAL),
+        ],
         FocusPane::Chat => {
             if state.input_buf.is_empty() {
-                "End: live · wheel: scroll · /help"
+                vec![
+                    hint("End: live", "End", HINT_IMPORTANT),
+                    hint("wheel: scroll", "wheel", HINT_OPTIONAL),
+                    hint("/help", "/help", HINT_IMPORTANT),
+                ]
             } else {
-                "Enter send · End: line end · Ctrl+V:image · ←/→ edit · /help"
+                vec![
+                    hint("Enter send", "Enter", HINT_IMPORTANT),
+                    hint("End: line end", "End", HINT_IMPORTANT),
+                    hint("Ctrl+V:image", "paste", HINT_NORMAL),
+                    hint("←/→ edit", "←/→", HINT_NORMAL),
+                    hint("/help", "/help", HINT_NORMAL),
+                ]
             }
         }
         FocusPane::Subagent => match state.subagent_view {
-            SubagentViewMode::Graph => "↑/↓ node · Enter open chat",
-            SubagentViewMode::Chat(_) if state.subagent_input.is_empty() => {
-                "Enter send · Ctrl+V:image · End: live · ↑/↓ or wheel: scroll · Esc back"
-            }
-            SubagentViewMode::Chat(_) => {
-                "Enter send · Ctrl+V:image · End: line end · ↑/↓ or wheel: scroll · Esc back"
-            }
+            SubagentViewMode::Graph => vec![
+                hint("↑/↓ node", "↑/↓", HINT_IMPORTANT),
+                hint("Enter open chat", "Enter", HINT_IMPORTANT),
+            ],
+            SubagentViewMode::Chat(_) if state.subagent_input.is_empty() => vec![
+                hint("Enter send", "Enter", HINT_IMPORTANT),
+                hint("Ctrl+V:image", "paste", HINT_NORMAL),
+                hint("End: live", "End", HINT_IMPORTANT),
+                hint("↑/↓ or wheel: scroll", "↑/↓", HINT_OPTIONAL),
+                hint("Esc back", "Esc", HINT_IMPORTANT),
+            ],
+            SubagentViewMode::Chat(_) => vec![
+                hint("Enter send", "Enter", HINT_IMPORTANT),
+                hint("Ctrl+V:image", "paste", HINT_NORMAL),
+                hint("End: line end", "End", HINT_IMPORTANT),
+                hint("↑/↓ or wheel: scroll", "↑/↓", HINT_OPTIONAL),
+                hint("Esc back", "Esc", HINT_IMPORTANT),
+            ],
         },
     })
 }
 
-/// Joins `items` after `lead`, dropping items from the end (keeping the final one) so the
-/// line fits `width` columns.
-pub(crate) fn fit_hints(lead: &str, items: &[&str], width: usize) -> String {
+/// Fits ranked hints after `lead`, joining them with `sep` and staying within `width` columns.
+///
+/// Higher-priority hints are placed first; each tries its full label, then its short label.
+/// Hints that still do not fit are skipped, so the line never ends in a clipped word.
+pub(crate) fn fit_hint_items(lead: &str, items: &[Hint<'_>], width: usize, sep: &str) -> String {
     use unicode_width::UnicodeWidthStr;
-    let join = |list: &[&str]| {
+    let sep_width = UnicodeWidthStr::width(sep);
+    let join = |chosen: &[Option<&str>], lead: &str| {
         let mut out = String::from(lead);
-        for (i, item) in list.iter().enumerate() {
-            if i > 0 || !lead.is_empty() {
-                out.push_str("  ");
+        for (count, item) in chosen.iter().flatten().enumerate() {
+            if count > 0 || !lead.is_empty() {
+                out.push_str(sep);
             }
             out.push_str(item);
         }
         out
     };
-    let Some((last, head)) = items.split_last() else {
-        return lead.to_owned();
+
+    let critical_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.priority >= HINT_CRITICAL)
+        .map(|(index, _)| index)
+        .collect();
+    let critical_min = if critical_indices.is_empty() {
+        0
+    } else {
+        critical_indices
+            .iter()
+            .map(|&index| UnicodeWidthStr::width(items[index].label))
+            .sum::<usize>()
+            + sep_width * (critical_indices.len() - 1)
+            + sep_width * usize::from(!lead.is_empty())
     };
-    for keep in (0..=head.len()).rev() {
-        let mut list: Vec<&str> = head[..keep].to_vec();
-        list.push(last);
-        let line = join(&list);
-        if UnicodeWidthStr::width(line.as_str()) <= width {
-            return line;
+    let max_lead = width.saturating_sub(critical_min);
+    let lead = if UnicodeWidthStr::width(lead) > max_lead {
+        if max_lead == 0 {
+            String::new()
+        } else {
+            truncate(lead.trim_end(), max_lead)
+        }
+    } else {
+        lead.to_owned()
+    };
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(items[index].priority));
+    let mut chosen: Vec<Option<&str>> = vec![None; items.len()];
+    for index in order {
+        let item = &items[index];
+        let candidates = [Some(item.label), Some(item.short)];
+        for candidate in candidates.into_iter().flatten() {
+            chosen[index] = Some(candidate);
+            if UnicodeWidthStr::width(join(&chosen, &lead).as_str()) <= width {
+                break;
+            }
+            chosen[index] = None;
         }
     }
-    truncate(&join(&[last]), width)
+
+    let line = join(&chosen, &lead);
+    if UnicodeWidthStr::width(line.as_str()) <= width {
+        return line;
+    }
+    if let Some(item) = items
+        .iter()
+        .max_by_key(|item| item.priority)
+        .map(|item| item.short)
+    {
+        return truncate(item, width);
+    }
+    String::new()
+}
+
+/// Fits plain hints after `lead`, keeping the final item as the critical shortcut.
+pub(crate) fn fit_hints(lead: &str, items: &[&str], width: usize) -> String {
+    let hints: Vec<Hint<'_>> = items
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let priority = if index + 1 == items.len() {
+                HINT_CRITICAL
+            } else {
+                HINT_NORMAL
+            };
+            hint(label, label, priority)
+        })
+        .collect();
+    fit_hint_items(lead, &hints, width, "  ")
 }
 
 /// Height of the message box (borders included) for `text` wrapped to `width`.
@@ -472,7 +595,8 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
         .effort
         .map(|e| format!(" · effort: {}", e.as_str()))
         .unwrap_or_default();
-    let header_line = match state.selected_run() {
+    let selected_run = state.selected_run().cloned();
+    let header_line = match selected_run {
         Some(run) => {
             let route = run.routing.as_ref();
             let worker = route.and_then(|r| r.worker).unwrap_or(run.worker);
@@ -486,17 +610,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
             )
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "-".to_owned());
-            let used_ctx_tokens = run
-                .input_tokens
-                .saturating_add(run.cache_read_tokens)
-                .saturating_add(run.cache_write_tokens);
-            let ctx_pct = if used_ctx_tokens == 0 || state.context_window_tokens == 0 {
-                "-".to_owned()
-            } else {
-                let pct = ((used_ctx_tokens.saturating_mul(100)) / state.context_window_tokens)
-                    .min(100);
-                format!("{pct}%")
-            };
+            let ctx_pct = context_pct_label(state, &run);
             let quota_suffix = state
                 .quota_snapshot
                 .as_ref()
@@ -1027,6 +1141,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
                                 &desc,
                                 state.graph_selected_idx,
                                 state.mascot_frame,
+                                sub_area.width.saturating_sub(PANE_INSET).max(1) as usize,
                             );
                             (rendered, len)
                         } else {
@@ -1125,8 +1240,9 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
         }
     }
 
-    if let Some(text) = tip {
-        let line = Paragraph::new(truncate(text, tip_rect.width.saturating_sub(2) as usize))
+    if let Some(items) = tip {
+        let text = fit_hint_items("", &items, tip_rect.width.saturating_sub(2) as usize, " · ");
+        let line = Paragraph::new(text)
             .style(Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC));
         frame.render_widget(
             line,
@@ -1196,6 +1312,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
 
     if state.focus == FocusPane::Chat
         && !state.slash_dismissed
+        && state.login.is_none()
         && state.pending_approvals.is_empty()
         && state.confirm_merge.is_none()
         && state.confirm_delete.is_none()
@@ -1262,98 +1379,116 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
 
     let width = root_chunks[2].width as usize;
     let help_line = if state.reconnecting {
-        " Reconnecting to daemon...  |  Ctrl+Q: quit".to_owned()
+        fit_hints(" Reconnecting to daemon...", &["Ctrl+Q: quit"], width)
     } else {
-        let mut hints: &[&str] = match state.focus {
-            FocusPane::Sessions if state.session_search_editing => &[
-                "←/→:edit",
-                "Home/End",
-                "^W/^U:del",
-                "↑/↓:select",
-                "Enter:keep",
-                "Esc:clear",
-                "Tab:chat",
-                "^Q:quit",
+        let mut hints: Vec<Hint<'_>> = match state.focus {
+            FocusPane::Sessions if state.session_search_editing => vec![
+                hint("←/→:edit", "←/→", HINT_IMPORTANT),
+                hint("Home/End", "Home", HINT_NORMAL),
+                hint("^W/^U:del", "^W", HINT_NORMAL),
+                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
+                hint("Enter:keep", "Enter", HINT_IMPORTANT),
+                hint("Esc:clear", "Esc", HINT_IMPORTANT),
+                hint("Tab:chat", "Tab", HINT_NORMAL),
+                hint("^Q:quit", "^Q", HINT_CRITICAL),
             ],
-            FocusPane::Sessions => &[
-                "↑/↓:select",
-                "←/→/Space:fold",
-                "/:search",
-                "a:all/cwd",
-                "x:del",
-                "d:diff",
-                "m:merge",
-                "g:map",
-                "Tab:chat",
-                "^N:new",
-                "wheel:scroll",
-                "click:select",
-                "^S:select",
-                "^C:cancel",
-                "^Q:quit",
+            FocusPane::Sessions => vec![
+                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
+                hint("←/→/Space:fold", "fold", HINT_IMPORTANT),
+                hint("/:search", "/", HINT_IMPORTANT),
+                hint("a:all/cwd", "a", HINT_NORMAL),
+                hint("x:del", "x", HINT_NORMAL),
+                hint("d:diff", "d", HINT_NORMAL),
+                hint("m:merge", "m", HINT_NORMAL),
+                hint("g:map", "g", HINT_IMPORTANT),
+                hint("Tab:chat", "Tab", HINT_IMPORTANT),
+                hint("^N:new", "^N", HINT_IMPORTANT),
+                hint("wheel:scroll", "wheel", HINT_OPTIONAL),
+                hint("click:select", "click", HINT_OPTIONAL),
+                hint("^S:select", "^S", HINT_NORMAL),
+                hint("^C:cancel", "^C", HINT_NORMAL),
+                hint("^Q:quit", "^Q", HINT_CRITICAL),
             ],
-            FocusPane::Chat => &[
-                "Enter:send",
-                "←/→:edit",
+            FocusPane::Chat => vec![
+                hint("Enter:send", "Enter", HINT_IMPORTANT),
+                hint("←/→:edit", "←/→", HINT_NORMAL),
                 if state.input_buf.is_empty() {
-                    "End:live"
+                    hint("End:live", "End", HINT_IMPORTANT)
                 } else {
-                    "End:line end"
+                    hint("End:line end", "End", HINT_IMPORTANT)
                 },
-                "Alt+←/→:word",
-                "Del",
-                "^W/^U:del",
-                "↑/↓:history",
-                "wheel:scroll",
-                "Tab:pane",
-                "^N:new",
-                "^S:select",
-                "^C:cancel",
-                "^G:map",
-                "/help",
-                "^Q:quit",
+                hint("Alt+←/→:word", "Alt+←/→", HINT_NORMAL),
+                hint("Del", "Del", HINT_NORMAL),
+                hint("^W/^U:del", "^W", HINT_NORMAL),
+                hint("↑/↓:history", "↑/↓", HINT_NORMAL),
+                hint("wheel:scroll", "wheel", HINT_OPTIONAL),
+                hint("Tab:pane", "Tab", HINT_IMPORTANT),
+                hint("^N:new", "^N", HINT_IMPORTANT),
+                hint("^S:select", "^S", HINT_NORMAL),
+                hint("^C:cancel", "^C", HINT_NORMAL),
+                hint("^G:map", "^G", HINT_NORMAL),
+                hint("/help", "/help", HINT_NORMAL),
+                hint("^Q:quit", "^Q", HINT_CRITICAL),
             ],
             FocusPane::Subagent => match state.subagent_view {
-                SubagentViewMode::Graph => &[
-                    "↑/↓:node",
-                    "Enter:chat",
-                    "Tab:pane",
-                    "g/^G:hide",
-                    "Esc:main chat",
-                    "^Q:quit",
+                SubagentViewMode::Graph => vec![
+                    hint("↑/↓:node", "↑/↓", HINT_IMPORTANT),
+                    hint("Enter:chat", "Enter", HINT_IMPORTANT),
+                    hint("Tab:pane", "Tab", HINT_IMPORTANT),
+                    hint("g/^G:hide", "g/^G", HINT_NORMAL),
+                    hint("Esc:main chat", "Esc", HINT_IMPORTANT),
+                    hint("^Q:quit", "^Q", HINT_CRITICAL),
                 ],
-                SubagentViewMode::Chat(_) => &[
-                    "Enter:send",
-                    "←/→:edit",
+                SubagentViewMode::Chat(_) => vec![
+                    hint("Enter:send", "Enter", HINT_IMPORTANT),
+                    hint("←/→:edit", "←/→", HINT_NORMAL),
                     if state.subagent_input.is_empty() {
-                        "End:live"
+                        hint("End:live", "End", HINT_IMPORTANT)
                     } else {
-                        "End:line end"
+                        hint("End:line end", "End", HINT_IMPORTANT)
                     },
-                    "^W/^U:del",
-                    "↑/↓:scroll",
-                    "wheel:scroll",
-                    "Esc:back",
-                    "Tab:pane",
-                    "^G:hide",
-                    "^Q:quit",
+                    hint("^W/^U:del", "^W", HINT_NORMAL),
+                    hint("↑/↓:scroll", "↑/↓", HINT_NORMAL),
+                    hint("wheel:scroll", "wheel", HINT_OPTIONAL),
+                    hint("Esc:back", "Esc", HINT_IMPORTANT),
+                    hint("Tab:pane", "Tab", HINT_IMPORTANT),
+                    hint("^G:hide", "^G", HINT_NORMAL),
+                    hint("^Q:quit", "^Q", HINT_CRITICAL),
                 ],
             },
         };
-        if !state.pending_approvals.is_empty() {
+        if state.login.is_some() {
+            hints = vec![
+                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
+                hint("j/k:select", "j/k", HINT_NORMAL),
+                hint("Enter:sign in / set key", "Enter", HINT_IMPORTANT),
+                hint("x:remove key", "x", HINT_NORMAL),
+                hint("c:copy cmd", "c", HINT_NORMAL),
+                hint("r:refresh", "r", HINT_NORMAL),
+                hint("Esc:close", "Esc", HINT_CRITICAL),
+            ];
+        } else if !state.pending_approvals.is_empty() {
             // One modal at a time: advertise the queue advance, not the pane keys.
-            hints = &["y:allow", "n/Esc:deny", "^C:deny front", "then next queued"];
+            hints = vec![
+                hint("y:allow", "y", HINT_CRITICAL),
+                hint("n/Esc:deny", "n", HINT_CRITICAL),
+                hint("^C:deny front", "^C", HINT_IMPORTANT),
+                hint("then next queued", "next", HINT_OPTIONAL),
+            ];
         }
         match state.banner.as_ref().or(state.status_msg.as_ref()) {
             Some(msg) => {
                 // Keep the message readable and the focus hints available beside it.
                 let msg_budget = (width / 2).max(20);
                 let lead = format!(" {}  |", truncate(msg, msg_budget));
-                fit_hints(&lead, hints, width)
+                fit_hint_items(&lead, &hints, width, "  ")
             }
-            None => fit_hints(" ", hints, width),
+            None => fit_hint_items(" ", &hints, width, "  "),
         }
     };
     let help = Paragraph::new(help_line).style(Style::default().add_modifier(Modifier::DIM));
     frame.render_widget(help, root_chunks[2]);
+
+    // The Connections overlay is drawn last so it covers panes and popups.
+    draw_login_modal(frame, state);
 }

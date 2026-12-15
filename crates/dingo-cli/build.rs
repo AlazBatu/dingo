@@ -17,9 +17,36 @@ fn git_path(spec: &str) -> Option<PathBuf> {
     Some(Path::new(&raw).to_path_buf())
 }
 
+fn is_release_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn main() {
     let git_hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=DINGO_GIT_HASH={git_hash}");
+
+    println!("cargo:rerun-if-env-changed=DINGO_RELEASE");
+    let release_env = std::env::var("DINGO_RELEASE").ok();
+    let forced_release = release_env.as_deref().map(str::trim) == Some("1");
+    let release_tag =
+        git(&["describe", "--tags", "--exact-match"]).is_some_and(|tag| is_release_tag(tag.trim()));
+    let channel = if forced_release || release_tag {
+        "release"
+    } else {
+        "dev"
+    };
+    println!("cargo:rustc-env=DINGO_VERSION_CHANNEL={channel}");
 
     // `HEAD` alone never changes when commits land on a branch: it is a symbolic ref.
     // Watch the file it points at (plus `packed-refs`) so the hash cannot go stale.

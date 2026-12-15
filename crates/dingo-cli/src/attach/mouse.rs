@@ -94,6 +94,7 @@ pub(crate) fn handle_mouse_event(
     writer: &mut UnixStream,
 ) {
     if state.select_mode
+        || state.login.is_some()
         || !state.pending_approvals.is_empty()
         || state.confirm_merge.is_some()
         || state.confirm_delete.is_some()

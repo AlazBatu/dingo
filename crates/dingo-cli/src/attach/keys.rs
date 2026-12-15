@@ -181,12 +181,24 @@ pub(crate) fn handle_key_event(
         return false;
     }
     state.dirty = true;
+    // Bind the composer to the selected session before any key can change the selection.
+    state.bind_draft_key();
 
     // Ctrl+C cancels/dismisses; it must be handled before modals so they cannot trap it.
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
-        handle_ctrl_c(state, writer);
+        if state.login.is_some() {
+            handle_login_ctrl_c(state);
+        } else {
+            handle_ctrl_c(state, writer);
+        }
+        return false;
+    }
+
+    // The Connections overlay is topmost: it owns every key while open.
+    if state.login.is_some() {
+        handle_login_key(key, state);
         return false;
     }
 
@@ -246,6 +258,7 @@ pub(crate) fn handle_key_event(
                 &ClientRequest::Rewind {
                     run_id: run_id.clone(),
                     steps,
+                    revert_files: true,
                 },
             ) {
                 state.banner = Some(format!(
@@ -426,7 +439,7 @@ pub(crate) fn handle_key_event(
                         state.slash_dismissed = true;
                     } else if state.new_session_draft {
                         state.new_session_draft = false;
-                        state.input_buf.clear();
+                        state.sync_draft_key();
                         state.banner = Some("New session draft cancelled".to_owned());
                     } else if state.show_sidebar {
                         state.focus = FocusPane::Sessions;
@@ -529,6 +542,7 @@ pub(crate) fn handle_key_event(
                     let raw = state.input_buf.take();
                     state.record_prompt_history(&raw);
                     let segments = split_chained_commands(&raw);
+                    let mut restore_after_failure = false;
                     for segment in segments {
                         let trimmed = segment.trim();
                         if trimmed.is_empty() {
@@ -546,12 +560,22 @@ pub(crate) fn handle_key_event(
                             state.default_worker,
                         );
                         let is_error = matches!(action, InputAction::Notice(_));
+                        state.prompt_send_failed = false;
                         if execute_input_action(action, state, writer) {
                             return true;
+                        }
+                        if state.prompt_send_failed {
+                            restore_after_failure = true;
+                            break;
                         }
                         if is_error {
                             break;
                         }
+                    }
+                    if restore_after_failure && !raw.trim().is_empty() {
+                        // A dead socket or daemon reject must not eat the typed prompt: put it
+                        // back with the cursor at the end so Enter retries it verbatim.
+                        state.input_buf.set_text(raw);
                     }
                 }
                 KeyCode::End if state.input_buf.is_empty() => {
@@ -849,9 +873,12 @@ pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &m
     if run_idx == state.selected_idx || run_idx >= state.runs.len() {
         return;
     }
+    // File the outgoing composer under the run the user was typing for.
+    state.bind_draft_key();
     let prev_root = collect_root_and_descendants(&state.runs, state.selected_idx).map(|(r, _)| r);
     state.selected_idx = run_idx;
     state.new_session_draft = false;
+    state.sync_draft_key();
     let next_root = collect_root_and_descendants(&state.runs, state.selected_idx).map(|(r, _)| r);
     if prev_root != next_root {
         state.graph_selected_idx = 0;

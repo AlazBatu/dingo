@@ -109,6 +109,8 @@ pub enum InputAction {
     PasteImage,
     /// `/key`: show API key status for supported providers.
     ShowApiKeys,
+    /// `/login` (aliases `/auth`, `/providers`): interactive Connections overlay.
+    OpenLoginModal,
     /// `/key <provider> <api-key>`: store API key in macOS Keychain.
     SetApiKey {
         provider: String,
@@ -153,6 +155,23 @@ pub enum InputAction {
         worker: CliKind,
     },
     ListMcp,
+    McpEnable {
+        name: String,
+    },
+    McpDisable {
+        name: String,
+    },
+    McpTest {
+        name: String,
+    },
+    McpAdd {
+        name: String,
+        command: String,
+        args: Vec<String>,
+    },
+    McpRemove {
+        name: String,
+    },
     Follow {
         run_id: String,
         prompt: String,
@@ -245,6 +264,9 @@ pub fn parse_input_action(
         "/roles" => return InputAction::ListRoles,
         "/workflows" => return InputAction::ListWorkflows,
         "/mcp" => return InputAction::ListMcp,
+        _ if trimmed.starts_with("/mcp ") => {
+            return parse_mcp_command(trimmed);
+        }
         "/map" => return InputAction::ToggleSubagentPane,
         "/sidebar" => return InputAction::ToggleSidebar,
         "/all" => return InputAction::ToggleAllProjects,
@@ -290,6 +312,7 @@ pub fn parse_input_action(
         "/copy" => return InputAction::Copy { all: false },
         "/copy all" => return InputAction::Copy { all: true },
         "/paste" => return InputAction::PasteImage,
+        "/login" | "/auth" | "/providers" => return InputAction::OpenLoginModal,
         "/key" => return InputAction::ShowApiKeys,
         _ => {}
     }
@@ -304,9 +327,10 @@ pub fn parse_input_action(
             "openai" => "openai",
             "openrouter" => "openrouter",
             "deepseek" => "deepseek",
+            "anthropic" | "claude-api" => "anthropic",
             other => {
                 return InputAction::Notice(format!(
-                    "unknown API key provider '{other}' (supported: refuseless, openai, openrouter, deepseek)"
+                    "unknown API key provider '{other}' (supported: refuseless, openai, openrouter, deepseek, anthropic)"
                 ));
             }
         };
@@ -778,6 +802,36 @@ pub fn parse_input_action(
         };
     }
 
+    if trimmed == "/learn" {
+        return match selected_run_id {
+            Some(run_id) => InputAction::Follow {
+                run_id: run_id.to_owned(),
+                prompt: learn_prompt(None, false),
+                draft: FollowDraft::Chat,
+            },
+            None => InputAction::Notice("select a session to /learn".to_owned()),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("/learn ") {
+        let rest = rest.trim();
+        let (explore, focus) = if rest == "explore" {
+            (true, None)
+        } else if let Some(tail) = rest.strip_prefix("explore ") {
+            let tail = tail.trim();
+            (true, (!tail.is_empty()).then(|| tail.to_owned()))
+        } else {
+            (false, (!rest.is_empty()).then(|| rest.to_owned()))
+        };
+        return match selected_run_id {
+            Some(run_id) => InputAction::Follow {
+                run_id: run_id.to_owned(),
+                prompt: learn_prompt(focus.as_deref(), explore),
+                draft: FollowDraft::Chat,
+            },
+            None => InputAction::Notice("select a session to /learn".to_owned()),
+        };
+    }
+
     if trimmed == "/hunt" {
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
@@ -871,6 +925,63 @@ pub fn parse_input_action(
             role_name: "orchestrator".to_owned(),
             no_review: true,
         },
+    }
+}
+
+const MCP_USAGE: &str = "MCP: usage: /mcp [list | enable <name> | disable <name> | test <name> | remove <name> | add <name> <command> [args...]]";
+
+fn parse_mcp_command(trimmed: &str) -> InputAction {
+    let rest = trimmed.strip_prefix("/mcp").unwrap_or("").trim_start();
+    let mut parts = rest.split_whitespace();
+    let Some(subcommand) = parts.next() else {
+        return InputAction::ListMcp;
+    };
+    match subcommand.to_ascii_lowercase().as_str() {
+        "list" | "ls" => {
+            if parts.next().is_some() {
+                InputAction::Notice(MCP_USAGE.to_owned())
+            } else {
+                InputAction::ListMcp
+            }
+        }
+        "enable" => match parts.next() {
+            Some(name) if parts.next().is_none() => InputAction::McpEnable {
+                name: name.to_owned(),
+            },
+            _ => InputAction::Notice(MCP_USAGE.to_owned()),
+        },
+        "disable" => match parts.next() {
+            Some(name) if parts.next().is_none() => InputAction::McpDisable {
+                name: name.to_owned(),
+            },
+            _ => InputAction::Notice(MCP_USAGE.to_owned()),
+        },
+        "test" => match parts.next() {
+            Some(name) if parts.next().is_none() => InputAction::McpTest {
+                name: name.to_owned(),
+            },
+            _ => InputAction::Notice(MCP_USAGE.to_owned()),
+        },
+        "remove" | "rm" | "delete" => match parts.next() {
+            Some(name) if parts.next().is_none() => InputAction::McpRemove {
+                name: name.to_owned(),
+            },
+            _ => InputAction::Notice(MCP_USAGE.to_owned()),
+        },
+        "add" => {
+            let Some(name) = parts.next() else {
+                return InputAction::Notice(MCP_USAGE.to_owned());
+            };
+            let Some(command) = parts.next() else {
+                return InputAction::Notice(MCP_USAGE.to_owned());
+            };
+            InputAction::McpAdd {
+                name: name.to_owned(),
+                command: command.to_owned(),
+                args: parts.map(ToOwned::to_owned).collect(),
+            }
+        }
+        _ => InputAction::Notice(MCP_USAGE.to_owned()),
     }
 }
 

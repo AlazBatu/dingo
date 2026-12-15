@@ -26,6 +26,21 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "Set/clear provider API key in macOS Keychain (<provider> <key|clear>)",
     ),
     (
+        "/login",
+        "/login",
+        "Connections: adapter status, sign in, API keys (aliases /auth, /providers)",
+    ),
+    (
+        "/auth",
+        "/auth",
+        "Alias of /login (adapter sign-in overlay)",
+    ),
+    (
+        "/providers",
+        "/providers",
+        "Alias of /login (adapter status overlay)",
+    ),
+    (
         "/worker",
         "/worker ",
         "Set default backend (antigravity/gemini, agy, claude-oauth, claude, opencode)",
@@ -239,7 +254,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/skill ",
         "Inspect or run a SKILL.md (<name> [prompt])",
     ),
-    ("/mcp", "/mcp", "List configured MCP servers"),
+    (
+        "/mcp",
+        "/mcp",
+        "Manage MCP servers (list, enable, disable, test, add, remove)",
+    ),
     ("/map", "/map", "Toggle 2D subagent tree pane"),
     ("/sidebar", "/sidebar", "Toggle Sessions sidebar"),
     (
@@ -254,6 +273,16 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "Delete selected session (with confirmation)",
     ),
     ("/cancel", "/cancel", "Cancel running session"),
+    (
+        "/learn",
+        "/learn",
+        "Extract a reusable skill from this session (learn_skill)",
+    ),
+    (
+        "/learn explore",
+        "/learn explore",
+        "Suggest candidate skills from this session without writing",
+    ),
     ("/help", "/help", "Print slash command & shortcut guide"),
     ("/quit", "/quit", "Disconnect and exit TUI"),
 ];
@@ -582,6 +611,7 @@ pub fn compute_input_suggestions(
 
     if let Some(after) = input.strip_prefix("/key ") {
         const KEY_PROVIDERS: &[(&str, &str)] = &[
+            ("anthropic", "Anthropic API (ANTHROPIC_API_KEY)"),
             ("refuseless", "Refuseless gateway (REFUSELESS_API_KEY)"),
             ("openai", "OpenAI API (OPENAI_API_KEY)"),
             ("openrouter", "OpenRouter API (OPENROUTER_API_KEY)"),
@@ -623,6 +653,66 @@ pub fn compute_input_suggestions(
                 label: "clear".to_owned(),
                 insert_text: format!("/key {provider} clear"),
                 description: format!("Remove stored {provider} API key from Keychain"),
+            }];
+        }
+        return Vec::new();
+    }
+
+    if let Some(after) = input.strip_prefix("/mcp ") {
+        const MCP_SUBCOMMANDS: &[(&str, &str, &str)] = &[
+            (
+                "enable",
+                "/mcp enable ",
+                "Enable an MCP server in .mcp.json",
+            ),
+            (
+                "disable",
+                "/mcp disable ",
+                "Disable an MCP server in .mcp.json",
+            ),
+            (
+                "test",
+                "/mcp test ",
+                "Connect to an MCP server and list its tools",
+            ),
+            (
+                "add",
+                "/mcp add ",
+                "Add/update a stdio MCP server (<name> <command> [args...])",
+            ),
+            (
+                "remove",
+                "/mcp remove ",
+                "Remove an MCP server from .mcp.json",
+            ),
+        ];
+        let trailing_space = after.ends_with(char::is_whitespace);
+        let parts: Vec<&str> = after.split_whitespace().collect();
+        let query = if parts.is_empty() {
+            String::new()
+        } else if parts.len() == 1 && !trailing_space {
+            parts[0].to_ascii_lowercase()
+        } else {
+            return Vec::new();
+        };
+        return MCP_SUBCOMMANDS
+            .iter()
+            .filter(|(sub, _, _)| query.is_empty() || sub.starts_with(&query))
+            .map(|(sub, insert, desc)| SlashSuggestion {
+                label: (*sub).to_owned(),
+                insert_text: (*insert).to_owned(),
+                description: (*desc).to_owned(),
+            })
+            .collect();
+    }
+
+    if let Some(after) = input.strip_prefix("/learn ") {
+        let after = after.trim();
+        if after.is_empty() || "explore".starts_with(&after.to_ascii_lowercase()) {
+            return vec![SlashSuggestion {
+                label: "explore".to_owned(),
+                insert_text: "/learn explore".to_owned(),
+                description: "Suggest candidate skills without writing files".to_owned(),
             }];
         }
         return Vec::new();

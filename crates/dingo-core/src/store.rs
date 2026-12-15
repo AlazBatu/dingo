@@ -16,7 +16,7 @@ use crate::adapter::{AgentEvent, CliKind};
 use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
-const CURRENT_SCHEMA_VERSION: i32 = 7;
+const CURRENT_SCHEMA_VERSION: i32 = 8;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -153,6 +153,21 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs (
 
 CREATE INDEX IF NOT EXISTS idx_workflow_step_runs_run
     ON workflow_step_runs(run_id);
+
+CREATE TABLE IF NOT EXISTS runtime_requests (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    tool_name TEXT,
+    summary TEXT NOT NULL,
+    response_capability TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
+    ON runtime_requests(run_id, created_at_ms DESC);
 "#;
 
 const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json";
@@ -388,6 +403,116 @@ pub struct MemoryEntry {
     pub updated_at_ms: i64,
 }
 
+/// Whether a persisted runtime request can still be answered by a client.
+///
+/// `Live` requests are wired to a blocked daemon callback and die with the process.
+/// `Message` requests only need a queued reply, so they survive a reconnect, and
+/// `NotResumable` records are historical after a daemon restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCapability {
+    Live,
+    Message,
+    NotResumable,
+}
+
+impl ResponseCapability {
+    /// Returns the canonical snake_case storage string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Message => "message",
+            Self::NotResumable => "not_resumable",
+        }
+    }
+}
+
+impl fmt::Display for ResponseCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResponseCapability {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "live" => Ok(Self::Live),
+            "message" => Ok(Self::Message),
+            "not_resumable" => Ok(Self::NotResumable),
+            other => Err(format!(
+                "unknown response capability '{other}' (expected live|message|not_resumable)"
+            )),
+        }
+    }
+}
+
+/// Lifecycle state of a persisted runtime request (approval prompt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeRequestStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+impl RuntimeRequestStatus {
+    /// Returns the canonical snake_case storage string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// Returns `true` once no client decision can change the request any more.
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+impl fmt::Display for RuntimeRequestStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RuntimeRequestStatus {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "denied" => Ok(Self::Denied),
+            "expired" => Ok(Self::Expired),
+            other => Err(format!(
+                "unknown runtime request status '{other}' (expected pending|approved|denied|expired)"
+            )),
+        }
+    }
+}
+
+/// Persistent record of one runtime request (tool approval prompt) bound to a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeRequestRecord {
+    pub id: String,
+    pub run_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    pub summary: String,
+    pub response_capability: ResponseCapability,
+    pub status: RuntimeRequestStatus,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub resolved_at_ms: Option<i64>,
+}
+
 /// Aggregated local token usage per backend CLI since a cutoff timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerUsageRollup {
@@ -465,6 +590,7 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -531,7 +657,13 @@ impl SqliteStore {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            data_dir: path.parent().map(Path::to_path_buf),
         })
+    }
+
+    /// Returns the directory containing `state.db`, when backed by a file.
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
     /// Opens an isolated in-memory SQLite store for tests.
@@ -543,6 +675,7 @@ impl SqliteStore {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            data_dir: None,
         })
     }
 
@@ -1156,6 +1289,24 @@ impl SqliteStore {
         Ok(runs)
     }
 
+    /// Lists all runs for a project, newest `updated_at_ms` first.
+    pub fn list_runs_for_project(&self, project_root: &Path) -> Result<Vec<RunRecord>, StoreError> {
+        let target = canonical_project_key(project_root);
+        let conn = self.lock_conn()?;
+        let sql =
+            format!("SELECT {RUN_SELECT_COLS} FROM runs ORDER BY updated_at_ms DESC, rowid DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let run = row?;
+            if canonical_project_key(&run.project_root) == target {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+
     /// Lists direct child subagent runs belonging to `parent_run_id`.
     pub fn list_children(&self, parent_run_id: &str) -> Result<Vec<RunRecord>, StoreError> {
         let conn = self.lock_conn()?;
@@ -1213,6 +1364,247 @@ impl SqliteStore {
             });
         }
         Ok(events)
+    }
+
+    /// Lists up to `limit` events older than `before_seq`, ordered by `seq ASC, id ASC`.
+    ///
+    /// The `limit` window is taken from the newest side of the range so a "load older"
+    /// page always ends right below the caller's cursor.
+    pub fn list_events_before(
+        &self,
+        run_id: &str,
+        before_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT seq, role, payload_json, created_at_ms
+            FROM events
+            WHERE run_id = ?1 AND seq < ?2
+            ORDER BY seq DESC, id DESC
+            LIMIT ?3
+            "#,
+        )?;
+
+        let rows = stmt.query_map(params![run_id, before_seq, limit as i64], |row| {
+            let seq: i64 = row.get(0)?;
+            let role: String = row.get(1)?;
+            let payload_json: String = row.get(2)?;
+            let created_at_ms: i64 = row.get(3)?;
+            Ok((seq, role, payload_json, created_at_ms))
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, role, payload_json, created_at_ms) = row?;
+            let event: AgentEvent = serde_json::from_str(&payload_json)?;
+            events.push(StoredEvent {
+                seq,
+                role,
+                event,
+                created_at_ms,
+            });
+        }
+        events.reverse();
+        Ok(events)
+    }
+
+    /// Inserts or refreshes a persisted runtime request.
+    ///
+    /// A repeated id keeps the original status when it is already terminal, so a late
+    /// replay of the same approval prompt cannot resurrect a resolved request.
+    pub fn insert_runtime_request(&self, req: &RuntimeRequestRecord) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            r#"
+            INSERT INTO runtime_requests (
+                id, run_id, kind, tool_name, summary, response_capability, status,
+                created_at_ms, resolved_at_ms
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(id) DO UPDATE SET
+                response_capability = excluded.response_capability,
+                summary = excluded.summary,
+                tool_name = excluded.tool_name
+            WHERE runtime_requests.status = 'pending'
+            "#,
+            params![
+                req.id,
+                req.run_id,
+                req.kind,
+                req.tool_name,
+                req.summary,
+                req.response_capability.as_str(),
+                req.status.as_str(),
+                req.created_at_ms,
+                req.resolved_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Sets the terminal status of a persisted runtime request.
+    pub fn resolve_runtime_request(
+        &self,
+        id: &str,
+        status: RuntimeRequestStatus,
+        resolved_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if !status.is_terminal() {
+            return Err(StoreError::InvalidData(format!(
+                "runtime request '{id}' cannot be resolved to '{}'",
+                status.as_str()
+            )));
+        }
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            r#"
+            UPDATE runtime_requests
+            SET status = ?2, resolved_at_ms = ?3
+            WHERE id = ?1
+            "#,
+            params![id, status.as_str(), resolved_at_ms],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::InvalidData(format!(
+                "runtime request '{id}' not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lists persisted runtime requests, newest first.
+    ///
+    /// `run_id` scopes to one run when provided, and `include_resolved = false` keeps
+    /// only still-pending requests.
+    pub fn list_runtime_requests(
+        &self,
+        run_id: Option<&str>,
+        include_resolved: bool,
+    ) -> Result<Vec<RuntimeRequestRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut sql = String::from(
+            r#"
+            SELECT id, run_id, kind, tool_name, summary, response_capability, status,
+                   created_at_ms, resolved_at_ms
+            FROM runtime_requests
+            WHERE 1 = 1
+            "#,
+        );
+        if run_id.is_some() {
+            sql.push_str(" AND run_id = ?1");
+        }
+        if !include_resolved {
+            sql.push_str(" AND status = 'pending'");
+        }
+        sql.push_str(" ORDER BY created_at_ms DESC, id DESC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RuntimeRequestRecord> {
+            let capability_raw: String = row.get(5)?;
+            let status_raw: String = row.get(6)?;
+            let capability = ResponseCapability::from_str(&capability_raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                )
+            })?;
+            let status = RuntimeRequestStatus::from_str(&status_raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                )
+            })?;
+            Ok(RuntimeRequestRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                kind: row.get(2)?,
+                tool_name: row.get(3)?,
+                summary: row.get(4)?,
+                response_capability: capability,
+                status,
+                created_at_ms: row.get(7)?,
+                resolved_at_ms: row.get(8)?,
+            })
+        };
+
+        let rows = match run_id {
+            Some(id) => stmt.query_map(params![id], map_row)?,
+            None => stmt.query_map([], map_row)?,
+        };
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row?);
+        }
+        Ok(requests)
+    }
+
+    /// Expires every still-pending `live` request orphaned by a daemon restart.
+    ///
+    /// The blocked callback behind a `live` request died with the old process, so the
+    /// prompt can never be answered again. Expired records flip to `not_resumable` and
+    /// are returned so the daemon can surface them in the run history.
+    pub fn expire_orphaned_runtime_requests(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<RuntimeRequestRecord>, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let orphans = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT id, run_id, kind, tool_name, summary, created_at_ms
+                FROM runtime_requests
+                WHERE status = 'pending' AND response_capability = 'live'
+                ORDER BY created_at_ms ASC, id ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            items
+        };
+
+        let mut expired = Vec::with_capacity(orphans.len());
+        for (id, run_id, kind, tool_name, summary, created_at_ms) in orphans {
+            tx.execute(
+                r#"
+                UPDATE runtime_requests
+                SET status = 'expired',
+                    response_capability = 'not_resumable',
+                    resolved_at_ms = ?2
+                WHERE id = ?1
+                "#,
+                params![id, now_ms],
+            )?;
+            expired.push(RuntimeRequestRecord {
+                id,
+                run_id,
+                kind,
+                tool_name,
+                summary,
+                response_capability: ResponseCapability::NotResumable,
+                status: RuntimeRequestStatus::Expired,
+                created_at_ms,
+                resolved_at_ms: Some(now_ms),
+            });
+        }
+        tx.commit()?;
+        Ok(expired)
     }
 
     /// Lists all verification results recorded for a run.
@@ -3041,6 +3433,28 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         set_user_version(&tx, 7)?;
     }
+    // Persists runtime requests (approval prompts) so the Web UI can still show them
+    // after a daemon restart instead of an approval silently hanging.
+    if version < 8 {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS runtime_requests (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                tool_name TEXT,
+                summary TEXT NOT NULL,
+                response_capability TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                resolved_at_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
+                ON runtime_requests(run_id, created_at_ms DESC);
+            "#,
+        )?;
+        set_user_version(&tx, 8)?;
+    }
 
     tx.commit()?;
     Ok(())
@@ -4397,5 +4811,124 @@ mod tests {
         assert_eq!(done.status, "failed");
         assert_eq!(done.finished_at_ms, Some(3_000));
         assert_eq!(done.steps[3].status, "skipped");
+    }
+
+    fn sample_runtime_request(
+        id: &str,
+        run_id: &str,
+        capability: ResponseCapability,
+        status: RuntimeRequestStatus,
+        created_at_ms: i64,
+    ) -> RuntimeRequestRecord {
+        RuntimeRequestRecord {
+            id: id.to_owned(),
+            run_id: run_id.to_owned(),
+            kind: "approval".to_owned(),
+            tool_name: Some("bash".to_owned()),
+            summary: format!("approve {id}"),
+            response_capability: capability,
+            status,
+            created_at_ms,
+            resolved_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn runtime_requests_migrate_and_roundtrip_insert_resolve_expire() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), 8);
+        db.insert_run(&sample_run("run-rt", 1)).unwrap();
+
+        // A legacy v7 database gains the table without losing data.
+        {
+            let mut conn = db.lock_conn().unwrap();
+            conn.execute_batch("DROP TABLE runtime_requests").unwrap();
+            conn.execute_batch("PRAGMA user_version = 7").unwrap();
+            migrate_schema(&mut conn).unwrap();
+        }
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        db.insert_runtime_request(&sample_runtime_request(
+            "live-1",
+            "run-rt",
+            ResponseCapability::Live,
+            RuntimeRequestStatus::Pending,
+            10,
+        ))
+        .unwrap();
+        db.insert_runtime_request(&sample_runtime_request(
+            "msg-1",
+            "run-rt",
+            ResponseCapability::Message,
+            RuntimeRequestStatus::Pending,
+            20,
+        ))
+        .unwrap();
+
+        let pending = db.list_runtime_requests(Some("run-rt"), false).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, "msg-1", "newest request first");
+        assert_eq!(pending[1].response_capability, ResponseCapability::Live);
+
+        db.resolve_runtime_request("msg-1", RuntimeRequestStatus::Approved, 30)
+            .unwrap();
+        let approved = db.list_runtime_requests(Some("run-rt"), true).unwrap();
+        let msg = approved.iter().find(|r| r.id == "msg-1").unwrap();
+        assert_eq!(msg.status, RuntimeRequestStatus::Approved);
+        assert_eq!(msg.resolved_at_ms, Some(30));
+        assert_eq!(
+            db.list_runtime_requests(Some("run-rt"), false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Only live requests are orphaned by a restart; message requests survive.
+        let expired = db.expire_orphaned_runtime_requests(99).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, "live-1");
+        assert_eq!(expired[0].status, RuntimeRequestStatus::Expired);
+        assert_eq!(
+            expired[0].response_capability,
+            ResponseCapability::NotResumable
+        );
+        assert_eq!(expired[0].created_at_ms, 10, "original timestamp preserved");
+        assert_eq!(expired[0].resolved_at_ms, Some(99));
+
+        let reloaded = db.list_runtime_requests(Some("run-rt"), true).unwrap();
+        let live = reloaded.iter().find(|r| r.id == "live-1").unwrap();
+        assert_eq!(live.status, RuntimeRequestStatus::Expired);
+        assert_eq!(live.response_capability, ResponseCapability::NotResumable);
+        assert_eq!(
+            db.list_runtime_requests(Some("run-rt"), false)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(db.expire_orphaned_runtime_requests(100).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn runtime_request_resolution_rejects_non_terminal_and_unknown_ids() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        assert!(db
+            .resolve_runtime_request("missing", RuntimeRequestStatus::Denied, 1)
+            .is_err());
+        db.insert_runtime_request(&sample_runtime_request(
+            "r1",
+            "run-x",
+            ResponseCapability::Live,
+            RuntimeRequestStatus::Pending,
+            1,
+        ))
+        .unwrap();
+        assert!(db
+            .resolve_runtime_request("r1", RuntimeRequestStatus::Pending, 2)
+            .is_err());
+        // Repeated resolution of an existing request is idempotent.
+        db.resolve_runtime_request("r1", RuntimeRequestStatus::Denied, 3)
+            .unwrap();
+        db.resolve_runtime_request("r1", RuntimeRequestStatus::Denied, 4)
+            .unwrap();
     }
 }

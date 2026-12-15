@@ -8,6 +8,7 @@ mod session_tools;
 mod tui;
 mod web;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -18,14 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use dingo_core::adapter::{
     adapter_for_with_model_effort, AgentEvent, CliKind, EVENT_SCHEMA_VERSION,
 };
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
-    discover_roles, init_project, load_role_instructions, resolve_data_dir,
-    resolve_profile_data_dir, ProjectConfig,
+    delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
+    resolve_data_dir, resolve_profile_data_dir, validate_known_role, validate_role_name,
+    write_role_definition, ProjectConfig, RoleDefinition, RolePermissionProfile,
+    BUILTIN_ROLE_NAMES,
 };
 use dingo_core::docs::{
     check_project_docs, evaluate_and_record_docs_gate, init_project_docs,
@@ -52,14 +55,24 @@ use dingo_core::replay::{
 };
 use dingo_core::selfdev;
 use dingo_core::server::{
-    compute_cache_hit_pct, current_build_id, is_daemon_running, run_server, socket_path,
-    ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    compute_cache_hit_pct, current_build_id, is_daemon_running, merge_run_git_state,
+    reconcile_stale_merge_runs, run_server, socket_path, ClientEnvelope, ClientRequest,
+    ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
+use dingo_core::skill_learning::run_idle_explore_with_options;
 use dingo_core::skills::discover_skills;
+use dingo_core::souls::{
+    apply_soul_to_instructions, create_soul, discover_souls, resolve_soul_selection, SoulDraft,
+    SoulRisk,
+};
 use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
 use dingo_core::trust::{self, TrustKind, TrustScope};
-use dingo_core::workflows::{discover_workflows, execute_workflow_direct};
+use dingo_core::version;
+use dingo_core::workflows::{
+    discover_workflows, execute_retry_workflow_step_direct, execute_workflow_direct,
+    preflight_workflow_live,
+};
 use dingo_core::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
     MergeQueueItem, MergeQueueStatus, VerificationResult,
@@ -339,9 +352,12 @@ enum Commands {
         /// Model name override for the dispatched run.
         #[arg(long)]
         model: Option<String>,
-        /// Role name for the dispatched run (worker, orchestrator, etc.).
+        /// Role name for the dispatched run (worker, orchestrator, custom role, etc.).
         #[arg(long)]
         role: Option<String>,
+        /// Soul/persona name for the dispatched run (built-in or `.dingo/souls/<name>.md`).
+        #[arg(long)]
+        soul: Option<String>,
         /// Skip the reviewer step after verification.
         #[arg(long)]
         no_review: bool,
@@ -360,6 +376,11 @@ enum Commands {
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
+    },
+    /// Explore idle completed sessions for reusable skill candidates.
+    Learn {
+        #[command(subcommand)]
+        action: LearnAction,
     },
     /// Steer a live run by enqueuing a message on the steer lane.
     Steer {
@@ -390,8 +411,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List built-in and custom agent roles (.dingo/roles/*.md and $HOME/.dingo/roles/*.md).
+    /// List, create, edit, or delete agent roles (.dingo/roles/*.md and $HOME/.dingo/roles/*.md).
     Roles {
+        #[command(subcommand)]
+        command: Option<RolesCommand>,
+        /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or create souls/personas (.dingo/souls/*.md and $HOME/.dingo/souls/*.md).
+    Souls {
+        #[command(subcommand)]
+        command: Option<SoulsCommand>,
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -471,6 +502,21 @@ enum Commands {
         /// Optional parent session ID or callsign.
         #[arg(long)]
         parent: Option<String>,
+        /// Run live auth preflight and print seat preview/warnings without starting the workflow.
+        #[arg(long)]
+        preflight: bool,
+        /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry one failed/skipped step of a workflow run without rerunning completed steps.
+    WorkflowRetryStep {
+        /// Session/run ID (or prefix/callsign) linked to the workflow run.
+        #[arg(long)]
+        run: String,
+        /// Step ID to retry (for example `vote_b` or `build`).
+        #[arg(long)]
+        step: String,
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -546,9 +592,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Show self-verifying version, git commit hash, build ID, and protocol version.
+    /// Show version, release channel, git commit, build ID, and protocol version.
+    ///
+    /// Prints a one-line notice when the cached update check has a newer release
+    /// (populated by `dingo update` or daemon/web startup).
     Version {
         /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for a newer published Dingo release and report it (detection only).
+    ///
+    /// Uses `DINGO_UPDATE_URL`, `DINGO_UPDATE_REPO=owner/name`, or the git `origin`
+    /// GitHub remote. Results cache in `<data_dir>/update-check.json` for 24h.
+    /// Default forces a fresh check; `--check` reuses the cache. Never downloads or
+    /// replaces binaries.
+    Update {
+        /// Use the cached 24h result instead of forcing a fresh check.
+        #[arg(long)]
+        check: bool,
+        /// Emit the update check result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -610,6 +673,113 @@ enum SkillsCommand {
         /// Total character budget across all skill entries.
         #[arg(long, default_value_t = 4000)]
         budget: usize,
+        /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LearnAction {
+    /// Scan idle completed root runs for pending skill candidates.
+    Idle {
+        /// Ignore the idle_after_hours wait and idle_learn toggle.
+        #[arg(long)]
+        force: bool,
+        /// Print eligible runs and prompt without calling the model or writing files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RoleMutationArgs {
+    /// Role name (writes `.dingo/roles/<name>.md`).
+    name: String,
+    /// One-line role description.
+    #[arg(long)]
+    description: Option<String>,
+    /// Role instructions markdown (written to the role body).
+    #[arg(long)]
+    instructions: Option<String>,
+    /// Optional worker backend override for this role.
+    #[arg(long)]
+    worker: Option<CliKind>,
+    /// Optional model override for this role.
+    #[arg(long)]
+    model: Option<String>,
+    /// Already-installed skill names to prioritize (comma-separated or repeated).
+    #[arg(long, value_delimiter = ',')]
+    skills: Vec<String>,
+    /// Default soul/persona name for this role (`--soul ""` clears on edit).
+    #[arg(long, alias = "default-soul", alias = "default_soul")]
+    soul: Option<String>,
+    /// Permission profile: read-only or write (`--permission ""` is invalid; omit to keep).
+    #[arg(long, alias = "permission-profile")]
+    permission: Option<RolePermissionProfile>,
+    /// Write to `$HOME/.dingo/roles` instead of the project.
+    #[arg(long)]
+    global: bool,
+    /// Overwrite an existing role on create.
+    #[arg(long)]
+    force: bool,
+    /// Emit a machine-readable JSON object.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum RolesCommand {
+    /// Create a role markdown file.
+    Create(RoleMutationArgs),
+    /// Edit an existing role markdown file; only passed options change.
+    Edit(RoleMutationArgs),
+    /// Delete a role markdown file.
+    Delete {
+        /// Role name.
+        name: String,
+        /// Delete from `$HOME/.dingo/roles` instead of the project.
+        #[arg(long)]
+        global: bool,
+        /// Emit a machine-readable JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SoulsCommand {
+    /// Create a soul markdown file under `.dingo/souls/<name>.md`.
+    Create {
+        /// Soul name (written lowercase).
+        name: String,
+        /// Display label (defaults to title-cased name).
+        #[arg(long)]
+        label: Option<String>,
+        /// Short tagline describing the working style.
+        #[arg(long)]
+        tagline: Option<String>,
+        /// Prompt trigger phrases (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',')]
+        triggers: Vec<String>,
+        /// Optional effort hint (low, medium, high, xhigh).
+        #[arg(long)]
+        effort: Option<String>,
+        /// Risk profile: conservative, balanced, or bold.
+        #[arg(long)]
+        risk: Option<String>,
+        /// Soul instructions markdown.
+        #[arg(long)]
+        instructions: Option<String>,
+        /// Write to `$HOME/.dingo/souls` instead of the project.
+        #[arg(long)]
+        global: bool,
+        /// Overwrite an existing soul file.
+        #[arg(long)]
+        force: bool,
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -951,6 +1121,7 @@ fn run_cli() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Serve) => {
+            spawn_background_update_check(&data_dir);
             run_server(&data_dir).map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
@@ -1015,13 +1186,15 @@ fn run_cli() -> Result<ExitCode, String> {
             worker,
             model,
             role,
+            soul,
             no_review,
             wait,
             json,
-        }) => handle_dispatch(
-            &cwd, &data_dir, prompt, parent, worker, model, role, no_review, wait, json,
+        }) => handle_dispatch_with_soul(
+            &cwd, &data_dir, prompt, parent, worker, model, role, soul, no_review, wait, json,
         ),
         Some(Commands::Skills { command, json }) => handle_skills(&cwd, command, json),
+        Some(Commands::Learn { action }) => handle_learn(&cwd, &data_dir, action),
         Some(Commands::Steer {
             run_id,
             message,
@@ -1030,7 +1203,8 @@ fn run_cli() -> Result<ExitCode, String> {
         }) => handle_steer(&data_dir, &run_id, &message, wake_on_restart, json),
         Some(Commands::Mcp { server, json }) => handle_mcp(&cwd, server.as_deref(), json),
         Some(Commands::Compact { run_id, json }) => handle_compact(&data_dir, &run_id, json),
-        Some(Commands::Roles { json }) => handle_roles(&cwd, json),
+        Some(Commands::Roles { command, json }) => handle_roles(&cwd, command, json),
+        Some(Commands::Souls { command, json }) => handle_souls(&cwd, command, json),
         Some(Commands::Logs {
             run_id,
             json,
@@ -1056,8 +1230,12 @@ fn run_cli() -> Result<ExitCode, String> {
             task,
             name,
             parent,
+            preflight,
             json,
-        }) => handle_workflow(&cwd, &data_dir, task, name, parent, json),
+        }) => handle_workflow(&cwd, &data_dir, task, name, parent, preflight, json),
+        Some(Commands::WorkflowRetryStep { run, step, json }) => {
+            handle_workflow_retry_step(&cwd, &data_dir, run, step, json)
+        }
         Some(Commands::Goal {
             goal,
             verify,
@@ -1090,8 +1268,10 @@ fn run_cli() -> Result<ExitCode, String> {
             format,
             json,
         }) => handle_replay(&data_dir, &run_id, export, format.as_deref(), json),
-        Some(Commands::Version { json }) => handle_version(json),
+        Some(Commands::Version { json }) => handle_version(&data_dir, json),
+        Some(Commands::Update { check, json }) => handle_update(&data_dir, check, json),
         Some(Commands::Web { port }) => {
+            spawn_background_update_check(&data_dir);
             if is_daemon_running(&data_dir) {
                 let _ = ensure_current_daemon(&data_dir);
             }
@@ -2011,6 +2191,7 @@ fn handle_merge_queue(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
+    let _ = reconcile_stale_merge_runs(&store, &HashSet::new());
     let mut runs = store.list_runs(100).map_err(|e| e.to_string())?;
     runs.reverse();
     let queued: Vec<RunRecord> = runs
@@ -2020,6 +2201,7 @@ fn handle_merge_queue(
                 && r.branch_name.is_some()
                 && r.base_branch.is_some()
                 && r.worktree_path.is_some()
+                && merge_run_git_state(r).is_mergeable()
         })
         .collect();
 
@@ -2314,6 +2496,35 @@ fn handle_dispatch(
     wait: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
+    handle_dispatch_with_soul(
+        cwd,
+        data_dir,
+        prompt,
+        parent,
+        worker,
+        model,
+        role,
+        None,
+        no_review,
+        wait,
+        json_output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_dispatch_with_soul(
+    cwd: &Path,
+    data_dir: &Path,
+    prompt: String,
+    parent: Option<String>,
+    worker: Option<CliKind>,
+    model: Option<String>,
+    role: Option<String>,
+    soul: Option<String>,
+    no_review: bool,
+    wait: bool,
+    json_output: bool,
+) -> Result<ExitCode, String> {
     let raw_parent = parent.or_else(|| {
         env::var("DINGO_RUN_ID")
             .ok()
@@ -2321,14 +2532,26 @@ fn handle_dispatch(
             .filter(|s| !s.is_empty())
     });
 
-    let active_role = role
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())
+    let requested_role = role.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    let active_role = requested_role
+        .clone()
         .unwrap_or_else(|| "worker".to_owned());
+    if requested_role.is_some() {
+        validate_known_role(cwd, &active_role).map_err(|e| e.to_string())?;
+    }
 
     let config = ProjectConfig::load_from_dir(cwd)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    let role_summary = load_role_summary(cwd, &active_role);
+    let selected_soul = resolve_soul_selection(
+        cwd,
+        soul.as_deref(),
+        role_summary
+            .as_ref()
+            .and_then(|summary| summary.default_soul.as_deref()),
+    )?;
+    let selected_soul_name = selected_soul.as_ref().map(|soul| soul.name.clone());
     let (role_worker, mut role_model) = config.resolve_role_with_file(cwd, &active_role);
     let worker_effort = config.resolve_effort(&active_role);
     let reviewer_effort = config.resolve_effort("reviewer");
@@ -2370,6 +2593,7 @@ fn handle_dispatch(
             role_name: Some(active_role.clone()),
             isolated_worktree: false,
             model: explicit_model,
+            soul: selected_soul_name.clone(),
         };
         send_client_request(&mut stream, &req_id, request)
             .map_err(|e| format!("failed to write dispatch request: {e}"))?;
@@ -2486,6 +2710,14 @@ fn handle_dispatch(
     } else {
         config.defaults.reviewer.map(|_| rev_worker)
     };
+    let role_instructions = apply_soul_to_instructions(
+        load_role_instructions(cwd, &active_role),
+        selected_soul.as_ref(),
+    );
+    let mut permission_policy = load_permission_policy(cwd);
+    if let Some(profile) = role_summary.as_ref().and_then(|summary| summary.permission) {
+        permission_policy.mode = profile.permission_mode();
+    }
     let options = RunOptions {
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
@@ -2497,12 +2729,12 @@ fn handle_dispatch(
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
         verify_commands: config.verify.commands,
-        role_instructions: load_role_instructions(cwd, &active_role),
+        role_instructions,
         reviewer_instructions: load_role_instructions(cwd, "reviewer"),
         parent_run_id: resolved_parent,
         role_name: active_role,
         cancel_flag: None,
-        permission_policy: load_permission_policy(cwd),
+        permission_policy,
         approval_handler: None,
     };
 
@@ -2561,6 +2793,106 @@ fn handle_skills(
         }) => handle_skills_cost(cwd, max_desc_chars, budget, json_output || json),
         None => handle_skills_list(cwd, json_output),
     }
+}
+
+fn handle_learn(cwd: &Path, data_dir: &Path, action: LearnAction) -> Result<ExitCode, String> {
+    match action {
+        LearnAction::Idle {
+            force,
+            dry_run,
+            json,
+        } => handle_learn_idle(cwd, data_dir, force, dry_run, json),
+    }
+}
+
+fn handle_learn_idle(
+    cwd: &Path,
+    data_dir: &Path,
+    force: bool,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let config = ProjectConfig::load_from_dir(cwd)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if !config.skills.idle_learn && !force {
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "enabled": false,
+                    "reason": "idle_learn is disabled in [skills]",
+                    "scanned_runs": 0,
+                    "scanned_run_ids": [],
+                    "new_candidates": [],
+                    "merged_candidates": 0,
+                    "skipped": 0,
+                    "dry_run": dry_run,
+                })
+            );
+        } else {
+            println!("Idle learning is disabled ([skills].idle_learn = false). Pass --force to run once.");
+        }
+        return Ok(exit_code(EXIT_OK));
+    }
+
+    let store = open_store(data_dir)?;
+    let idle_after_hours = if force {
+        Some(0)
+    } else {
+        Some(config.skills.idle_after_hours)
+    };
+    let result = run_idle_explore_with_options(
+        &store,
+        data_dir,
+        cwd,
+        None,
+        now_ms(),
+        dry_run,
+        idle_after_hours,
+        Some(config.skills.idle_explore_limit),
+    )?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else if dry_run {
+        println!(
+            "Dry run: {} idle run(s) would be scanned ({} new candidates written).",
+            result.scanned_runs,
+            result.scanned_run_ids.len()
+        );
+        for run_id in &result.scanned_run_ids {
+            println!("  - {run_id}");
+        }
+        if let Some(prompt) = &result.prompt {
+            println!(
+                "
+Learner prompt:
+{prompt}"
+            );
+        }
+    } else {
+        println!(
+            "Idle explore scanned {} run(s): {} new candidate(s), {} merged, {} skipped.",
+            result.scanned_runs,
+            result.new_candidates.len(),
+            result.merged_candidates,
+            result.skipped
+        );
+        for candidate in &result.new_candidates {
+            println!(
+                "  + {} ({}) — {} [confidence {:.2}]",
+                candidate.slug,
+                candidate.title,
+                candidate.one_line_description,
+                candidate.confidence
+            );
+        }
+    }
+    Ok(exit_code(EXIT_OK))
 }
 
 fn handle_skills_cost(
@@ -2809,7 +3141,28 @@ fn resolve_prompt_input(prompt_arg: Option<String>) -> Result<String, String> {
     Err("prompt is required (pass <PROMPT> or pipe input via stdin)".to_owned())
 }
 
-fn handle_roles(cwd: &Path, json_output: bool) -> Result<ExitCode, String> {
+fn handle_roles(
+    cwd: &Path,
+    command: Option<RolesCommand>,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    match command {
+        None => handle_roles_list(cwd, json_output),
+        Some(RolesCommand::Create(mut args)) => {
+            args.json = args.json || json_output;
+            handle_role_create(cwd, args)
+        }
+        Some(RolesCommand::Edit(mut args)) => {
+            args.json = args.json || json_output;
+            handle_role_edit(cwd, args)
+        }
+        Some(RolesCommand::Delete { name, global, json }) => {
+            handle_role_delete(cwd, &name, global, json_output || json)
+        }
+    }
+}
+
+fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> {
     let roles = discover_roles(cwd);
     if json_output {
         let items: Vec<_> = roles
@@ -2821,20 +3174,23 @@ fn handle_roles(cwd: &Path, json_output: bool) -> Result<ExitCode, String> {
                     "model": role.model,
                     "path": role.path.display().to_string(),
                     "description": role.description,
+                    "skills": role.skills,
+                    "default_soul": role.default_soul,
+                    "permission": role.permission,
                 })
             })
             .collect();
         println!(
             "{}",
             serde_json::json!({
-                "builtin": ["orchestrator", "worker", "reviewer", "planner"],
+                "builtin": BUILTIN_ROLE_NAMES,
                 "custom": items,
             })
         );
         return Ok(exit_code(EXIT_OK));
     }
 
-    println!("Built-in roles: orchestrator, worker, reviewer, planner");
+    println!("Built-in roles: {}", BUILTIN_ROLE_NAMES.join(", "));
     if roles.is_empty() {
         println!("No custom role markdown files found (.dingo/roles/*.md or ~/.dingo/roles/*.md).");
         return Ok(exit_code(EXIT_OK));
@@ -2855,6 +3211,241 @@ fn handle_roles(cwd: &Path, json_output: bool) -> Result<ExitCode, String> {
             worker_label,
             role.path.display(),
             truncate_single_line(&role.description, 48)
+        );
+    }
+    Ok(exit_code(EXIT_OK))
+}
+
+fn role_target_path(cwd: &Path, global: bool, valid_name: &str) -> PathBuf {
+    if global {
+        env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(".dingo")
+            .join("roles")
+            .join(format!("{valid_name}.md"))
+    } else {
+        cwd.join(".dingo")
+            .join("roles")
+            .join(format!("{valid_name}.md"))
+    }
+}
+
+fn role_output_json(status: &str, def: &RoleDefinition, path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "status": status,
+        "name": def.name,
+        "path": path.display().to_string(),
+        "description": def.description,
+        "worker": def.worker,
+        "model": def.model,
+        "skills": def.skills,
+        "default_soul": def.default_soul,
+        "permission": def.permission,
+        "instructions": def.instructions,
+    })
+}
+
+fn handle_role_create(cwd: &Path, args: RoleMutationArgs) -> Result<ExitCode, String> {
+    let valid_name = validate_role_name(&args.name).map_err(|e| e.to_string())?;
+    let target = role_target_path(cwd, args.global, &valid_name);
+    if target.exists() && !args.force {
+        return Err(format!(
+            "role '{valid_name}' already exists at {}; use `dingo roles edit {valid_name}` or --force",
+            target.display()
+        ));
+    }
+    let def = RoleDefinition {
+        name: valid_name.clone(),
+        description: args
+            .description
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| format!("Custom {valid_name} role")),
+        instructions: args
+            .instructions
+            .filter(|i| !i.trim().is_empty())
+            .unwrap_or_else(|| format!("Act as the {valid_name} role.")),
+        worker: args.worker,
+        model: args.model,
+        skills: args.skills,
+        default_soul: args.soul,
+        permission: args.permission,
+    };
+    let path = write_role_definition(cwd, args.global, &def).map_err(|e| e.to_string())?;
+    if args.json {
+        println!("{}", role_output_json("created", &def, &path));
+    } else {
+        println!("Created role '{valid_name}' at {}", path.display());
+    }
+    Ok(exit_code(EXIT_OK))
+}
+
+fn handle_role_edit(cwd: &Path, args: RoleMutationArgs) -> Result<ExitCode, String> {
+    let valid_name = validate_role_name(&args.name).map_err(|e| e.to_string())?;
+    let mut def = RoleDefinition::load(cwd, &valid_name)
+        .ok_or_else(|| format!("role '{valid_name}' not found"))?;
+    if let Some(description) = args.description {
+        def.description = description;
+    }
+    if let Some(instructions) = args.instructions {
+        def.instructions = instructions;
+    }
+    if args.worker.is_some() {
+        def.worker = args.worker;
+    }
+    if let Some(model) = args.model {
+        def.model = Some(model)
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+    }
+    if !args.skills.is_empty() {
+        def.skills = args.skills;
+    }
+    if let Some(soul) = args.soul {
+        def.default_soul = Some(soul)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+    }
+    if let Some(permission) = args.permission {
+        def.permission = Some(permission);
+    }
+    let path = write_role_definition(cwd, args.global, &def).map_err(|e| e.to_string())?;
+    if args.json {
+        println!("{}", role_output_json("updated", &def, &path));
+    } else {
+        println!("Updated role '{valid_name}' at {}", path.display());
+    }
+    Ok(exit_code(EXIT_OK))
+}
+
+fn handle_role_delete(
+    cwd: &Path,
+    name: &str,
+    global: bool,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    let valid = validate_role_name(name).map_err(|e| e.to_string())?;
+    let path = delete_role(cwd, global, &valid).map_err(|e| e.to_string())?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "deleted",
+                "name": valid,
+                "path": path.display().to_string(),
+            })
+        );
+    } else {
+        println!("Deleted role '{valid}' ({})", path.display());
+    }
+    Ok(exit_code(EXIT_OK))
+}
+
+fn handle_souls(
+    cwd: &Path,
+    command: Option<SoulsCommand>,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    match command {
+        None => handle_souls_list(cwd, json_output),
+        Some(SoulsCommand::Create {
+            name,
+            label,
+            tagline,
+            triggers,
+            effort,
+            risk,
+            instructions,
+            global,
+            force,
+            json,
+        }) => {
+            let normalized_name = name.trim().to_ascii_lowercase();
+            if validate_role_name(&normalized_name).is_err() {
+                return Err(format!(
+                    "invalid soul name '{name}': use ASCII letters, digits, '-' or '_'"
+                ));
+            }
+            let target = if global {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join(".dingo")
+                    .join("souls")
+                    .join(format!("{normalized_name}.md"))
+            } else {
+                cwd.join(".dingo")
+                    .join("souls")
+                    .join(format!("{normalized_name}.md"))
+            };
+            if target.exists() && !force {
+                return Err(format!(
+                    "soul '{normalized_name}' already exists at {}; pass --force to overwrite",
+                    target.display()
+                ));
+            }
+            let parsed_risk = risk.as_deref().unwrap_or("balanced").parse::<SoulRisk>()?;
+            let normalized_effort = match effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(value) => Some(value.parse::<EffortLevel>()?.to_string()),
+                None => None,
+            };
+            let draft = SoulDraft {
+                name: normalized_name.clone(),
+                label,
+                tagline: tagline.unwrap_or_default(),
+                triggers,
+                effort: normalized_effort,
+                risk: parsed_risk,
+                instructions: instructions.unwrap_or_default(),
+            };
+            let path = create_soul(cwd, global, &draft).map_err(|e| e.to_string())?;
+            if json || json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "created",
+                        "name": normalized_name,
+                        "path": path.display().to_string(),
+                        "label": draft.label.unwrap_or_else(|| normalized_name.clone()),
+                        "tagline": draft.tagline,
+                        "triggers": draft.triggers,
+                        "effort": draft.effort,
+                        "risk": draft.risk,
+                    })
+                );
+            } else {
+                println!("Created soul '{normalized_name}' at {}", path.display());
+            }
+            Ok(exit_code(EXIT_OK))
+        }
+    }
+}
+
+fn handle_souls_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> {
+    let souls = discover_souls(cwd);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "count": souls.len(),
+                "souls": souls,
+            })
+        );
+        return Ok(exit_code(EXIT_OK));
+    }
+    println!("{:<16} {:<10} {:<14} TAGLINE", "SOUL", "SOURCE", "RISK");
+    for soul in souls {
+        println!(
+            "{:<16} {:<10} {:<14} {}",
+            soul.name,
+            soul.source,
+            soul.risk.as_str(),
+            truncate_single_line(&soul.tagline, 60)
         );
     }
     Ok(exit_code(EXIT_OK))
@@ -3498,12 +4089,14 @@ fn workflow_exit_code(succeeded: bool) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_workflow(
     cwd: &Path,
     data_dir: &Path,
     task: String,
     name: Option<String>,
     parent: Option<String>,
+    preflight_only: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let cfg = ProjectConfig::load_from_dir(cwd)
@@ -3515,6 +4108,49 @@ fn handle_workflow(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| cfg.default_workflow_name())
         .to_owned();
+
+    if preflight_only {
+        let preflight =
+            preflight_workflow_live(cwd, data_dir, Some(&wf_name)).map_err(|e| e.to_string())?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&preflight).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Workflow '{}' preflight (runnable={}, skipped={}):",
+                preflight.workflow_name,
+                preflight.runnable_steps(),
+                preflight.skipped_steps()
+            );
+            for seat in &preflight.seats {
+                let action = match seat.action {
+                    dingo_core::workflows::WorkflowSeatAction::Run => "run",
+                    dingo_core::workflows::WorkflowSeatAction::Substitute => "substitute",
+                    dingo_core::workflows::WorkflowSeatAction::Skip => "skip",
+                };
+                let warning = seat
+                    .warning
+                    .as_deref()
+                    .map(|w| format!(" — {w}"))
+                    .unwrap_or_default();
+                println!(
+                    "- {} [{}] worker={} model={} action={}{}",
+                    seat.step_id,
+                    seat.role,
+                    seat.worker,
+                    seat.model.as_deref().unwrap_or("-"),
+                    action,
+                    warning
+                );
+            }
+            for warning in &preflight.warnings {
+                println!("warning: {warning}");
+            }
+        }
+        return Ok(exit_code(EXIT_OK));
+    }
 
     let _ = open_store(data_dir)?;
     let resolved_parent = match parent {
@@ -3602,6 +4238,89 @@ fn handle_workflow(
                 step.callsign,
                 step.role,
                 step.status.as_str()
+            );
+        }
+    }
+    Ok(exit_code(workflow_exit_code(result.succeeded)))
+}
+
+fn handle_workflow_retry_step(
+    cwd: &Path,
+    data_dir: &Path,
+    run: String,
+    step: String,
+    json_output: bool,
+) -> Result<ExitCode, String> {
+    if is_daemon_running(data_dir) {
+        ensure_current_daemon(data_dir)?;
+        let mut stream = UnixStream::connect(socket_path(data_dir))
+            .map_err(|e| format!("cannot connect to Dingo daemon: {e}"))?;
+        let req_id = next_req_id();
+        send_client_request(
+            &mut stream,
+            &req_id,
+            ClientRequest::RetryWorkflowStep {
+                run_id: run.clone(),
+                step_id: step.clone(),
+                project_root: Some(cwd.to_path_buf()),
+            },
+        )
+        .map_err(|e| format!("write error: {e}"))?;
+        let reader = BufReader::new(stream);
+        for line_res in reader.lines() {
+            let line = line_res.map_err(|e| format!("read error: {e}"))?;
+            let Some((rid, msg)) = parse_server_line(&line) else {
+                continue;
+            };
+            if let Some(rid) = rid {
+                if rid != req_id {
+                    continue;
+                }
+            }
+            match msg {
+                ServerMessage::WorkflowCompleted {
+                    workflow_name,
+                    succeeded,
+                    summary,
+                } if summary.contains(&format!("step '{step}'")) => {
+                    if json_output {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "type": "workflow_retry_result",
+                                "workflow": workflow_name,
+                                "run_id": run,
+                                "step_id": step,
+                                "succeeded": succeeded,
+                                "summary": summary,
+                            })
+                        );
+                    } else {
+                        println!("{summary}");
+                    }
+                    return Ok(exit_code(workflow_exit_code(succeeded)));
+                }
+                ServerMessage::Error { message } => return Err(message),
+                _ => {}
+            }
+        }
+    }
+
+    let result = execute_retry_workflow_step_direct(cwd, data_dir, &run, &step)
+        .map_err(|e| e.to_string())?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        for outcome in &result.steps {
+            println!(
+                "[{}] {} ({}) -> {}",
+                outcome.step_id,
+                outcome.callsign,
+                outcome.role,
+                outcome.status.as_str()
             );
         }
     }
@@ -4294,27 +5013,128 @@ fn handle_models(
     Ok(exit_code(EXIT_OK))
 }
 
-fn handle_version(json_output: bool) -> Result<ExitCode, String> {
-    let version = env!("CARGO_PKG_VERSION");
+fn version_human_line(label: &str, channel: &str, git_hash: &str, build_id: &str) -> String {
+    let channel_tag = if channel == "release" {
+        "release"
+    } else {
+        "canary"
+    };
+    format!(
+        "dingo {label} ({channel_tag}, git {git_hash}, protocol v{PROTOCOL_VERSION}, build {build_id})"
+    )
+}
+
+fn version_payload(
+    label: &str,
+    channel: &str,
+    git_hash: &str,
+    build_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "version": label,
+        "channel": channel,
+        "git_hash": git_hash,
+        "protocol_version": PROTOCOL_VERSION,
+        "build_id": build_id,
+    })
+}
+
+fn update_notice(check: &version::UpdateCheck) -> Option<String> {
+    if !check.update_available {
+        return None;
+    }
+    let latest = check.latest.as_deref()?;
+    Some(format!(
+        "Update available: {latest} (current {}); run `dingo update` to inspect.",
+        check.current
+    ))
+}
+
+fn cached_update_notice(data_dir: &Path) -> Option<String> {
+    version::cached_update(data_dir)
+        .as_ref()
+        .and_then(update_notice)
+}
+
+/// Runs a non-blocking, best-effort update check on daemon/web startup.
+fn spawn_background_update_check(data_dir: &Path) {
+    let dir = data_dir.to_path_buf();
+    let _ = thread::Builder::new()
+        .name("dingo-update-check".to_owned())
+        .spawn(move || {
+            let _ = version::check_for_update(&dir, false);
+        });
+}
+
+fn handle_version(data_dir: &Path, json_output: bool) -> Result<ExitCode, String> {
+    let label = version::version_label();
+    let channel = version::channel();
     let git_hash = env!("DINGO_GIT_HASH");
     let build_id = current_build_id();
     if json_output {
-        let payload = serde_json::json!({
-            "version": version,
-            "git_hash": git_hash,
-            "protocol_version": PROTOCOL_VERSION,
-            "build_id": build_id,
-        });
+        let payload = version_payload(&label, channel, git_hash, &build_id);
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
         );
     } else {
         println!(
-            "dingo {version} (git {git_hash}, protocol v{PROTOCOL_VERSION}, build {build_id})"
+            "{}",
+            version_human_line(&label, channel, git_hash, &build_id)
         );
     }
+    if let Some(notice) = cached_update_notice(data_dir) {
+        if json_output {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
     Ok(exit_code(EXIT_OK))
+}
+
+fn handle_update(data_dir: &Path, check: bool, json_output: bool) -> Result<ExitCode, String> {
+    let result = version::check_for_update(data_dir, !check);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("current: {} ({})", result.current, result.channel);
+        match result.latest.as_deref() {
+            Some(latest) => println!("latest: {latest}"),
+            None if result.error.is_some() => println!("latest: unknown"),
+            None => println!("latest: not configured"),
+        }
+        if result.update_available {
+            let latest = result.latest.as_deref().unwrap_or("newer release");
+            match result.url.as_deref() {
+                Some(url) => {
+                    println!(
+                        "Update available: {latest} (current {}) — {url}",
+                        result.current
+                    )
+                }
+                None => println!("Update available: {latest} (current {})", result.current),
+            }
+        } else if result.error.is_none() {
+            println!("up to date");
+        }
+        if let Some(error) = result.error.as_deref() {
+            println!("error: {error}");
+        }
+        if result.error.is_none() && result.latest.is_none() {
+            println!(
+                "No update source configured. Set DINGO_UPDATE_URL or DINGO_UPDATE_REPO (owner/name)."
+            );
+        }
+    }
+    Ok(exit_code(if result.error.is_some() {
+        EXIT_ERROR
+    } else {
+        EXIT_OK
+    }))
 }
 
 fn handle_doctor(cwd: &Path, data_dir: &Path, json_output: bool) -> Result<ExitCode, String> {
@@ -5209,6 +6029,339 @@ mod tests {
 
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parses_role_soul_and_dispatch_soul_cli_args() {
+        let cli = Cli::try_parse_from([
+            "dingo",
+            "roles",
+            "create",
+            "visual-designer",
+            "--description",
+            "Visual UI specialist",
+            "--instructions",
+            "Polish the interface.",
+            "--model",
+            "claude-sonnet-5-5",
+            "--skills",
+            "impeccable,frontend-design",
+            "--soul",
+            "mentor",
+            "--permission",
+            "read-only",
+        ])
+        .expect("parse roles create");
+        match cli.command {
+            Some(Commands::Roles {
+                command: Some(RolesCommand::Create(args)),
+                ..
+            }) => {
+                assert_eq!(args.name, "visual-designer");
+                assert_eq!(args.model.as_deref(), Some("claude-sonnet-5-5"));
+                assert_eq!(args.skills, vec!["impeccable", "frontend-design"]);
+                assert_eq!(args.soul.as_deref(), Some("mentor"));
+                assert_eq!(args.permission, Some(RolePermissionProfile::ReadOnly));
+                assert_eq!(args.instructions.as_deref(), Some("Polish the interface."));
+            }
+            other => panic!("unexpected roles create parse: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "dingo",
+            "roles",
+            "edit",
+            "visual-designer",
+            "--soul",
+            "bold",
+            "--permission",
+            "write",
+        ])
+        .expect("parse roles edit");
+        match cli.command {
+            Some(Commands::Roles {
+                command: Some(RolesCommand::Edit(args)),
+                ..
+            }) => {
+                assert_eq!(args.name, "visual-designer");
+                assert_eq!(args.soul.as_deref(), Some("bold"));
+                assert_eq!(args.permission, Some(RolePermissionProfile::Write));
+            }
+            other => panic!("unexpected roles edit parse: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["dingo", "roles", "delete", "visual-designer"])
+            .expect("parse roles delete");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Roles {
+                command: Some(RolesCommand::Delete { ref name, .. }),
+                ..
+            }) if name == "visual-designer"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "dingo",
+            "souls",
+            "create",
+            "visual-designer",
+            "--label",
+            "Visual Designer",
+            "--tagline",
+            "Pixel-tight UI",
+            "--triggers",
+            "ui polish,tasarım cila",
+            "--effort",
+            "medium",
+            "--risk",
+            "bold",
+            "--instructions",
+            "Polish layout and contrast.",
+        ])
+        .expect("parse souls create");
+        match cli.command {
+            Some(Commands::Souls {
+                command: Some(SoulsCommand::Create { name, triggers, .. }),
+                ..
+            }) => {
+                assert_eq!(name, "visual-designer");
+                assert_eq!(triggers, vec!["ui polish", "tasarım cila"]);
+            }
+            other => panic!("unexpected souls create parse: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "dingo",
+            "dispatch",
+            "--role",
+            "visual-designer",
+            "--soul",
+            "mentor",
+            "--wait",
+            "polish the UI",
+        ])
+        .expect("parse dispatch soul");
+        match cli.command {
+            Some(Commands::Dispatch {
+                prompt,
+                role,
+                soul,
+                wait,
+                ..
+            }) => {
+                assert_eq!(prompt, "polish the UI");
+                assert_eq!(role.as_deref(), Some("visual-designer"));
+                assert_eq!(soul.as_deref(), Some("mentor"));
+                assert!(wait);
+            }
+            other => panic!("unexpected dispatch parse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn roles_and_souls_cli_commands_create_edit_delete_and_validate() {
+        let dir = TestDir::new("dingo-cli-role-soul");
+        let cwd = dir.0.as_path();
+
+        let _ = handle_roles(
+            cwd,
+            Some(RolesCommand::Create(RoleMutationArgs {
+                name: "visual-designer".into(),
+                description: Some("Visual UI specialist".into()),
+                instructions: Some("Polish layout and contrast.".into()),
+                worker: None,
+                model: Some("claude-sonnet-5-5".into()),
+                skills: vec!["impeccable".into(), "frontend-design".into()],
+                soul: Some("mentor".into()),
+                permission: Some(RolePermissionProfile::ReadOnly),
+                global: false,
+                force: false,
+                json: false,
+            })),
+            false,
+        )
+        .expect("create role");
+        let role_path = cwd.join(".dingo/roles/visual-designer.md");
+        let raw = fs::read_to_string(&role_path).expect("role markdown");
+        assert!(raw.contains("skills: [impeccable, frontend-design]"));
+        assert!(raw.contains("default_soul: mentor"));
+        assert!(raw.contains("permission: read-only"));
+
+        let duplicate = RoleMutationArgs {
+            name: "visual-designer".into(),
+            description: None,
+            instructions: None,
+            worker: None,
+            model: None,
+            skills: vec![],
+            soul: None,
+            permission: None,
+            global: false,
+            force: false,
+            json: false,
+        };
+        let err = handle_roles(cwd, Some(RolesCommand::Create(duplicate)), false)
+            .expect_err("duplicate create must fail");
+        assert!(err.contains("already exists"));
+
+        let _ = handle_roles(
+            cwd,
+            Some(RolesCommand::Edit(RoleMutationArgs {
+                name: "visual-designer".into(),
+                description: Some("Updated visual role".into()),
+                instructions: None,
+                worker: None,
+                model: None,
+                skills: vec![],
+                soul: Some("bold".into()),
+                permission: Some(RolePermissionProfile::Write),
+                global: false,
+                force: false,
+                json: false,
+            })),
+            false,
+        )
+        .expect("edit role");
+        let raw = fs::read_to_string(&role_path).expect("edited role markdown");
+        assert!(raw.contains("description: Updated visual role"));
+        assert!(raw.contains("Polish layout and contrast."));
+        assert!(raw.contains("skills: [impeccable, frontend-design]"));
+        assert!(raw.contains("default_soul: bold"));
+        assert!(raw.contains("permission: write"));
+
+        let _ = handle_roles(
+            cwd,
+            Some(RolesCommand::Delete {
+                name: "visual-designer".into(),
+                global: false,
+                json: false,
+            }),
+            false,
+        )
+        .expect("delete role");
+        assert!(!role_path.exists());
+        assert!(handle_roles(
+            cwd,
+            Some(RolesCommand::Delete {
+                name: "visual-designer".into(),
+                global: false,
+                json: false,
+            }),
+            false,
+        )
+        .is_err());
+
+        let _ = handle_souls(
+            cwd,
+            Some(SoulsCommand::Create {
+                name: "visual-designer".into(),
+                label: Some("Visual Designer".into()),
+                tagline: Some("Pixel-tight UI".into()),
+                triggers: vec!["ui polish".into(), "tasarım cila".into()],
+                effort: Some("medium".into()),
+                risk: Some("bold".into()),
+                instructions: Some("Polish layout and contrast.".into()),
+                global: false,
+                force: false,
+                json: false,
+            }),
+            false,
+        )
+        .expect("create soul");
+        let soul_path = cwd.join(".dingo/souls/visual-designer.md");
+        let raw = fs::read_to_string(&soul_path).expect("soul markdown");
+        assert!(raw.contains("label: Visual Designer"));
+        assert!(raw.contains("risk: bold"));
+        let souls = discover_souls(cwd);
+        let soul = souls
+            .iter()
+            .find(|soul| soul.name == "visual-designer")
+            .expect("soul discovered");
+        assert_eq!(soul.source, "project");
+        assert_eq!(soul.risk, SoulRisk::Bold);
+    }
+
+    #[test]
+    fn dispatch_rejects_missing_role_and_soul_names() {
+        let dir = TestDir::new("dingo-cli-dispatch-validate");
+        let cwd = dir.0.as_path();
+        let data_dir = cwd.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let err = handle_dispatch_with_soul(
+            cwd,
+            &data_dir,
+            "do work".into(),
+            None,
+            None,
+            None,
+            Some("missing-role".into()),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect_err("missing role must fail");
+        assert!(err.contains("role 'missing-role' not found"));
+
+        let err = handle_dispatch_with_soul(
+            cwd,
+            &data_dir,
+            "do work".into(),
+            None,
+            None,
+            None,
+            Some("worker".into()),
+            Some("missing-soul".into()),
+            false,
+            false,
+            false,
+        )
+        .expect_err("missing soul must fail");
+        assert!(err.contains("soul 'missing-soul' not found"));
+
+        let roles_dir = cwd.join(".dingo/roles");
+        fs::create_dir_all(&roles_dir).unwrap();
+        fs::write(
+            roles_dir.join("designer.md"),
+            "---\nname: designer\ndescription: UI\ndefault_soul: ghost\n---\nPolish UI.\n",
+        )
+        .unwrap();
+        let err = handle_dispatch_with_soul(
+            cwd,
+            &data_dir,
+            "do work".into(),
+            None,
+            None,
+            None,
+            Some("designer".into()),
+            None,
+            false,
+            false,
+            false,
+        )
+        .expect_err("missing default soul must fail");
+        assert!(err.contains("soul 'ghost' not found"));
+    }
+
     #[test]
     fn parses_phase4e_cli_subcommands() {
         let cli = Cli::try_parse_from(["dingo", "roles"]).expect("parse roles");
@@ -5890,5 +7043,147 @@ mod tests {
         assert_eq!(config.telegram.allowed_user_ids, vec![5]);
 
         assert!(add_allowed_user_id("[telegram]\nallowed_user_ids = [\n1,\n]\n", 2).is_err());
+    }
+
+    #[test]
+    fn parses_update_subcommand_flags() {
+        let cli = Cli::try_parse_from(["dingo", "update"]).expect("update");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: false,
+                json: false
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["dingo", "update", "--check"]).expect("update check");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: true,
+                json: false
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["dingo", "update", "--check", "--json"])
+            .expect("update check json");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                check: true,
+                json: true
+            })
+        ));
+    }
+
+    #[test]
+    fn version_label_and_json_include_channel() {
+        let label = version::version_label();
+        let channel = version::channel();
+        assert!(channel == "release" || channel == "dev");
+        assert!(label.starts_with('v'));
+        if channel == "dev" {
+            assert!(label.ends_with("-dev"));
+        } else {
+            assert!(!label.ends_with("-dev"));
+        }
+
+        let payload = version_payload(&label, channel, "abc1234", "build-1");
+        assert_eq!(payload["version"], label.as_str());
+        assert_eq!(payload["channel"], channel);
+        assert_eq!(payload["git_hash"], "abc1234");
+        assert_eq!(payload["protocol_version"], PROTOCOL_VERSION);
+        assert_eq!(payload["build_id"], "build-1");
+
+        let dev_line = version_human_line("v0.1.0-dev", "dev", "abc1234", "build-1");
+        assert!(dev_line.starts_with("dingo v0.1.0-dev (canary, git abc1234, protocol v"));
+        let release_line = version_human_line("v0.1.0", "release", "abc1234", "build-1");
+        assert!(release_line.starts_with("dingo v0.1.0 (release, git abc1234, protocol v"));
+    }
+
+    #[test]
+    fn update_notice_only_mentions_available_releases() {
+        let available = version::UpdateCheck {
+            current: "v0.1.0-dev".to_owned(),
+            channel: "dev".to_owned(),
+            latest: Some("v0.2.0".to_owned()),
+            update_available: true,
+            url: None,
+            checked_at: 10,
+            error: None,
+        };
+        assert_eq!(
+            update_notice(&available).as_deref(),
+            Some("Update available: v0.2.0 (current v0.1.0-dev); run `dingo update` to inspect.")
+        );
+
+        let current = version::UpdateCheck {
+            update_available: false,
+            ..available
+        };
+        assert_eq!(update_notice(&current), None);
+    }
+
+    #[test]
+    fn parses_learn_idle_flags() {
+        let cli = Cli::try_parse_from(["dingo", "learn", "idle", "--force", "--dry-run", "--json"])
+            .expect("parse learn idle");
+        match cli.command {
+            Some(Commands::Learn {
+                action:
+                    LearnAction::Idle {
+                        force,
+                        dry_run,
+                        json,
+                    },
+            }) => {
+                assert!(force);
+                assert!(dry_run);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["dingo", "learn", "idle"]).expect("parse defaults");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Learn {
+                action: LearnAction::Idle {
+                    force: false,
+                    dry_run: false,
+                    json: false,
+                },
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_workflow_preflight_and_retry_step_commands() {
+        let cli = Cli::try_parse_from(["dingo", "workflow", "--preflight", "add auth"])
+            .expect("parse workflow preflight");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workflow {
+                preflight: true,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "dingo",
+            "workflow-retry-step",
+            "--run",
+            "root-1",
+            "--step",
+            "vote_b",
+            "--json",
+        ])
+        .expect("parse workflow retry step");
+        match cli.command {
+            Some(Commands::WorkflowRetryStep { run, step, json }) => {
+                assert_eq!(run, "root-1");
+                assert_eq!(step, "vote_b");
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

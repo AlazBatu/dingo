@@ -66,6 +66,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"nvm-test"}'
         cancel_flag: None,
         permission_policy: Default::default(),
         approval_handler: None,
+        delegate_only: false,
     });
     let request = AdapterRequest {
         prompt: "ping".into(),
