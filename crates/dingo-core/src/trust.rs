@@ -662,6 +662,34 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_approvals_and_revocations_are_all_kept() {
+        let dir = TempDir::new("concurrent");
+        let approve = |name: &str| {
+            approve_trust(dir.path(), TrustKind::Mcp, None, name, b"x", None, 1).expect("approve");
+        };
+        for i in 0..8 {
+            approve(&format!("old-{i}"));
+        }
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                scope.spawn(move || approve(&format!("new-{i}")));
+                let root = dir.path();
+                scope.spawn(move || {
+                    revoke_trust(root, TrustKind::Mcp, None, &format!("old-{i}")).expect("revoke")
+                });
+            }
+        });
+        let mut left: Vec<String> = load_trust_entries(dir.path())
+            .expect("load")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        left.sort();
+        let expected: Vec<String> = (0..8).map(|i| format!("new-{i}")).collect();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
     fn kinds_projects_and_paths_are_namespaced() {
         let dir = TempDir::new("namespaced");
         let other = TempDir::new("namespaced-other");
