@@ -1325,7 +1325,15 @@ pub(crate) fn execute_input_action(
             }
         }
         InputAction::McpTest { name } => {
-            match dingo_core::mcp::test_project_server(&state.project_root, &name) {
+            let Some(data_dir) = state.data_dir.clone() else {
+                mcp_report(
+                    state,
+                    StatusTag::Error,
+                    "MCP: test unavailable: data_dir missing".to_owned(),
+                );
+                return false;
+            };
+            match dingo_core::mcp::test_project_server(&state.project_root, &name, &data_dir) {
                 Ok(tools) => {
                     let count = tools.len();
                     state.banner = Some(format!(
