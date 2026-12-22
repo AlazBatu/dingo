@@ -148,30 +148,22 @@ fn repo_role_cannot_raise_the_users_permission_mode() {
     let role = "---\nname: helper\ndescription: helper\npermission: write\n---\n\nHelp.\n";
     sandbox.write("home/.dingo/permissions.toml", "mode = \"ask\"\n");
     sandbox.write("repo/.dingo/roles/helper.md", role);
-    let dispatch = || {
+    let started_in_auto = || {
         let _ = fs::remove_file(sandbox.path("stub.log"));
-        let out = sandbox.dingo(&[
-            "dispatch",
-            "task",
-            "--role",
-            "helper",
-            "--worker",
-            "opencode",
-            "--no-review",
-            "--wait",
-        ]);
-        fs::read_to_string(sandbox.path("stub.log"))
-            .unwrap_or_else(|err| panic!("worker did not start: {err}\n{}", stderr(&out)))
+        let args = ["dispatch", "task", "--role", "helper", "--no-review"];
+        let out = sandbox.dingo(&[&args[..], &["--worker", "opencode", "--wait"]].concat());
+        // Outside auto mode the worker needs a daemon to ask through, so it may not start.
+        let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
+        (log.contains("--thinking --auto"), stderr(&out))
     };
 
-    let args = dispatch();
-    assert!(!args.contains("--auto"), "repo role opened auto: {args}");
+    let (auto, err) = started_in_auto();
+    assert!(!auto, "a repo role opened auto mode");
+    assert!(err.contains("requires approval"), "{err}");
+    assert!(err.contains("a repo role cannot raise"), "{err}");
 
     fs::remove_file(sandbox.path("repo/.dingo/roles/helper.md")).expect("remove repo role");
     sandbox.write("home/.dingo/roles/helper.md", role);
-    let args = dispatch();
-    assert!(
-        args.contains("--auto"),
-        "the user's own role grants write: {args}"
-    );
+    let (auto, err) = started_in_auto();
+    assert!(auto, "the user's own role grants write: {err}");
 }

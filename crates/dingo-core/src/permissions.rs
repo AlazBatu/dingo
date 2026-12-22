@@ -34,6 +34,22 @@ impl PermissionMode {
             Self::ReadOnly => "read-only",
         }
     }
+
+    /// The more restrictive of the two modes: `auto` < `ask` < `read-only`.
+    pub fn stricter(self, other: Self) -> Self {
+        const fn rank(mode: PermissionMode) -> u8 {
+            match mode {
+                PermissionMode::Auto => 0,
+                PermissionMode::Ask => 1,
+                PermissionMode::ReadOnly => 2,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 impl fmt::Display for PermissionMode {
@@ -363,13 +379,6 @@ impl PolicyLayer {
     /// - `allow` and `enabled_tools` can only drop tools from the user's lists.
     /// - `deny_bash`, `ask_bash`, `deny_paths`, and `disabled_tools` add to the user's rules.
     fn tighten(&self, policy: &mut PermissionPolicy) {
-        fn rank(mode: PermissionMode) -> u8 {
-            match mode {
-                PermissionMode::Auto => 0,
-                PermissionMode::Ask => 1,
-                PermissionMode::ReadOnly => 2,
-            }
-        }
         fn union(field: &mut Vec<String>, layer: &Option<Vec<String>>) {
             for value in layer.iter().flatten() {
                 if !field.contains(value) {
@@ -377,9 +386,7 @@ impl PolicyLayer {
                 }
             }
         }
-        if let Some(mode) = self.mode.filter(|mode| rank(*mode) > rank(policy.mode)) {
-            policy.mode = mode;
-        }
+        policy.mode = policy.mode.stricter(self.mode.unwrap_or(policy.mode));
         if let Some(allow) = &self.allow {
             policy.allow.retain(|tool| allow.contains(tool));
         }

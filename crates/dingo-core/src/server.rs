@@ -15,8 +15,8 @@ use thiserror::Error;
 use crate::actor::ActorContext;
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
-    load_role_instructions, load_role_summary, resolve_effort_with_overrides, DefaultsConfig,
-    EffortLevel, ProjectConfig, RoleModelConfig,
+    load_role_instructions, load_role_summary, resolve_effort_with_overrides, role_permission_mode,
+    DefaultsConfig, EffortLevel, ProjectConfig, RoleModelConfig,
 };
 use crate::engine::{
     compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
@@ -2557,9 +2557,7 @@ fn prepare_start_run_options(
             .and_then(|role| role.default_soul.as_deref()),
     )?;
     let mut policy = load_permission_policy(&project_root, data_dir);
-    if let Some(profile) = role_summary.as_ref().and_then(|role| role.permission) {
-        policy.mode = profile.permission_mode();
-    }
+    policy.mode = role_permission_mode(&project_root, &active_role, policy.mode);
     let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
         b.apply_policy(&mut policy);
         (b.role_overrides.clone(), b.reviewer_disabled)
