@@ -5560,17 +5560,8 @@ mod tests {
 
     /// Approves `<dir>/.dingo/hooks.toml` in the trust store `test_run_context` points at.
     fn approve_project_hooks(dir: &Path) {
-        let content = fs::read(dir.join(crate::hooks::PROJECT_HOOKS_REL_PATH)).expect("read hooks");
-        crate::trust::approve_trust(
-            dir,
-            crate::trust::TrustKind::Hook,
-            crate::hooks::PROJECT_HOOKS_REL_PATH,
-            &content,
-            crate::trust::TrustScope::Project,
-            None,
-            1_700_000_000_000,
-        )
-        .expect("approve project hooks");
+        crate::hooks::approve_project_hooks(dir, dir, None, 1_700_000_000_000)
+            .expect("approve project hooks");
     }
 
     #[test]
@@ -5767,7 +5758,7 @@ for line in sys.stdin:
         .expect("write mcp.json");
         let discovered = crate::mcp::discover_mcp_servers(&dir.0);
         let mock_cfg = discovered.get("mock").expect("discover mock mcp server");
-        crate::mcp::trust_repo_server(&dir.0, &dir.0, "mock", mock_cfg)
+        crate::mcp::trust_repo_server(&dir.0, &dir.0, "mock", mock_cfg, None)
             .expect("trust mock repo mcp server");
 
         let _guard = enter_run_context(ToolRunContext {

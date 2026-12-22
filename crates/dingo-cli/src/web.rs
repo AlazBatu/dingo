@@ -9577,7 +9577,7 @@ mod tests {
         );
 
         let repo_cfg = list_project_servers(&project).expect("list")["repo_cmd"].clone();
-        dingo_core::mcp::trust_repo_server(&dir, &project, "repo_cmd", &repo_cfg)
+        dingo_core::mcp::trust_repo_server(&dir, &project, "repo_cmd", &repo_cfg, None)
             .expect("trust server");
         let resp = raw_post(addr, &host, Some(&origin), "/api/mcp/test", &request);
         let body = json_body(&resp);

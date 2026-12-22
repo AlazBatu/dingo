@@ -633,7 +633,7 @@ for line in sys.stdin:
 
     let mock =
         dingo_core::mcp::list_project_servers(&dir).expect("project servers")["mock"].clone();
-    dingo_core::mcp::trust_repo_server(&data_dir, &dir, "mock", &mock).expect("trust mock");
+    dingo_core::mcp::trust_repo_server(&data_dir, &dir, "mock", &mock, None).expect("trust mock");
     state.draft_entries.clear();
     let banner = run(&mut state, &mut writer, "/mcp test mock").expect("test banner");
     assert!(banner.contains("mock"), "{banner}");

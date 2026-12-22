@@ -1,13 +1,16 @@
 //! Content-addressed trust store for hooks, MCP server definitions, and skills.
 //!
-//! Every trusted artifact is recorded by `(kind, path)` together with the
-//! SHA-256 of the exact bytes the user approved. Re-reading the artifact and
-//! comparing hashes yields a three-way [`TrustDecision`]: never seen, still
-//! matching the approved bytes, or modified since approval.
+//! Every trusted artifact is recorded by `(kind, project, path)` together with
+//! the SHA-256 of the exact bytes the user approved. `project` is the
+//! canonicalized absolute root of the repository the artifact belongs to, so an
+//! approval never carries over to a byte-identical copy in another repository.
+//! Re-reading the artifact and comparing hashes yields a three-way
+//! [`TrustDecision`]: never seen, still matching the approved bytes, or
+//! modified since approval.
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -24,24 +27,34 @@ pub enum TrustKind {
     Skill,
 }
 
-/// Where an approval came from: the current project's config, or the user's
-/// global config.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustScope {
-    Project,
-    Global,
-}
-
 /// One recorded approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustEntry {
     pub kind: TrustKind,
+    /// Canonical absolute root of the repository the artifact belongs to;
+    /// `None` for artifacts that are not tied to one repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Artifact path (relative to `project` when set) or name.
     pub path: String,
     pub sha256: String,
     pub confirmed_at_ms: i64,
-    pub scope: TrustScope,
     pub label: Option<String>,
+}
+
+impl TrustEntry {
+    fn is_key(&self, kind: TrustKind, project: Option<&str>, path: &str) -> bool {
+        self.kind == kind && self.project.as_deref() == project && self.path == path
+    }
+}
+
+/// Canonical form of a project root used in trust keys. Falls back to the
+/// path as given when it cannot be canonicalized (e.g. it does not exist).
+fn canonical_project(root: &Path) -> String {
+    fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Result of comparing on-disk content against the recorded approval.
@@ -229,7 +242,7 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn trust_path(data_dir: &Path) -> std::path::PathBuf {
+fn trust_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TRUST_FILE)
 }
 
@@ -258,8 +271,14 @@ pub fn load_trust_entries(data_dir: &Path) -> io::Result<Vec<TrustEntry>> {
 /// Replaces the trust store atomically (temp file + fsync + rename).
 pub fn save_trust_entries(data_dir: &Path, entries: &[TrustEntry]) -> io::Result<()> {
     let mut sorted = entries.to_vec();
-    sorted.sort_by(|a, b| (a.kind, a.path.as_str()).cmp(&(b.kind, b.path.as_str())));
-    sorted.dedup_by(|a, b| a.kind == b.kind && a.path == b.path);
+    sorted.sort_by(|a, b| {
+        (a.kind, a.project.as_deref(), a.path.as_str()).cmp(&(
+            b.kind,
+            b.project.as_deref(),
+            b.path.as_str(),
+        ))
+    });
+    sorted.dedup_by(|a, b| a.is_key(b.kind, b.project.as_deref(), &b.path));
 
     let doc = TrustDocument {
         version: TRUST_SCHEMA_VERSION,
@@ -322,27 +341,30 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn find_entry<'a>(
     entries: &'a [TrustEntry],
     kind: TrustKind,
+    project: Option<&str>,
     path: &str,
 ) -> Option<&'a TrustEntry> {
     entries
         .iter()
-        .find(|entry| entry.kind == kind && entry.path == path)
+        .find(|entry| entry.is_key(kind, project, path))
 }
 
 // ---------------------------------------------------------------------------
 // Trust checks
 // ---------------------------------------------------------------------------
 
-/// Compares `content` against the approved hash for `(kind, path)`.
+/// Compares `content` against the approved hash for `(kind, project, path)`.
 pub fn check_trust(
     data_dir: &Path,
     kind: TrustKind,
+    project: Option<&Path>,
     path: &str,
     content: &[u8],
 ) -> io::Result<TrustDecision> {
     let current_sha256 = sha256_hex(content);
+    let project = project.map(canonical_project);
     let entries = load_trust_entries(data_dir)?;
-    Ok(match find_entry(&entries, kind, path) {
+    Ok(match find_entry(&entries, kind, project.as_deref(), path) {
         None => TrustDecision::Untrusted { current_sha256 },
         Some(entry) if entry.sha256 == current_sha256 => TrustDecision::Trusted,
         Some(entry) => TrustDecision::Changed {
@@ -352,37 +374,43 @@ pub fn check_trust(
     })
 }
 
-/// Records (or refreshes) approval for `(kind, path)` at the current content hash.
+/// Records (or refreshes) approval for `(kind, project, path)` at the current content hash.
 pub fn approve_trust(
     data_dir: &Path,
     kind: TrustKind,
+    project: Option<&Path>,
     path: &str,
     content: &[u8],
-    scope: TrustScope,
     label: Option<String>,
     now_ms: i64,
 ) -> io::Result<TrustEntry> {
     let entry = TrustEntry {
         kind,
+        project: project.map(canonical_project),
         path: path.to_string(),
         sha256: sha256_hex(content),
         confirmed_at_ms: now_ms,
-        scope,
         label,
     };
 
     let mut entries = load_trust_entries(data_dir)?;
-    entries.retain(|existing| !(existing.kind == kind && existing.path == path));
+    entries.retain(|existing| !existing.is_key(kind, entry.project.as_deref(), path));
     entries.push(entry.clone());
     save_trust_entries(data_dir, &entries)?;
     Ok(entry)
 }
 
-/// Removes approval for `(kind, path)`. Returns `true` when something was removed.
-pub fn revoke_trust(data_dir: &Path, kind: TrustKind, path: &str) -> io::Result<bool> {
+/// Removes approval for `(kind, project, path)`. Returns `true` when something was removed.
+pub fn revoke_trust(
+    data_dir: &Path,
+    kind: TrustKind,
+    project: Option<&Path>,
+    path: &str,
+) -> io::Result<bool> {
+    let project = project.map(canonical_project);
     let mut entries = load_trust_entries(data_dir)?;
     let before = entries.len();
-    entries.retain(|entry| !(entry.kind == kind && entry.path == path));
+    entries.retain(|entry| !entry.is_key(kind, project.as_deref(), path));
     if entries.len() == before {
         return Ok(false);
     }
@@ -456,10 +484,12 @@ mod tests {
     #[test]
     fn untrusted_approve_trusted_change_revoke_lifecycle() {
         let dir = TempDir::new("lifecycle");
+        let project = Some(dir.path());
         let path = ".dingo/hooks/guard.sh";
         let original = b"#!/bin/sh\necho ok\n";
 
-        let decision = check_trust(dir.path(), TrustKind::Hook, path, original).expect("check");
+        let decision =
+            check_trust(dir.path(), TrustKind::Hook, project, path, original).expect("check");
         assert_eq!(
             decision,
             TrustDecision::Untrusted {
@@ -470,67 +500,132 @@ mod tests {
         let entry = approve_trust(
             dir.path(),
             TrustKind::Hook,
+            project,
             path,
             original,
-            TrustScope::Project,
             Some("guard".to_string()),
             1_700_000_000_000,
         )
         .expect("approve");
         assert_eq!(entry.kind, TrustKind::Hook);
+        assert_eq!(entry.project, Some(canonical_project(dir.path())));
         assert_eq!(entry.path, path);
         assert_eq!(entry.sha256, sha256_hex(original));
-        assert_eq!(entry.scope, TrustScope::Project);
         assert_eq!(entry.label.as_deref(), Some("guard"));
 
         assert_eq!(
-            check_trust(dir.path(), TrustKind::Hook, path, original).expect("check"),
+            check_trust(dir.path(), TrustKind::Hook, project, path, original).expect("check"),
             TrustDecision::Trusted
         );
 
         let mut tampered = original.to_vec();
         tampered[2] ^= 0x01;
         assert_eq!(
-            check_trust(dir.path(), TrustKind::Hook, path, &tampered).expect("check"),
+            check_trust(dir.path(), TrustKind::Hook, project, path, &tampered).expect("check"),
             TrustDecision::Changed {
                 previous_sha256: sha256_hex(original),
                 current_sha256: sha256_hex(&tampered),
             }
         );
 
-        assert!(revoke_trust(dir.path(), TrustKind::Hook, path).expect("revoke"));
+        assert!(revoke_trust(dir.path(), TrustKind::Hook, project, path).expect("revoke"));
         assert_eq!(
-            check_trust(dir.path(), TrustKind::Hook, path, original).expect("check"),
+            check_trust(dir.path(), TrustKind::Hook, project, path, original).expect("check"),
             TrustDecision::Untrusted {
                 current_sha256: sha256_hex(original)
             }
         );
-        assert!(!revoke_trust(dir.path(), TrustKind::Hook, path).expect("revoke again"));
+        assert!(!revoke_trust(dir.path(), TrustKind::Hook, project, path).expect("revoke again"));
     }
 
     #[test]
-    fn kinds_and_paths_are_namespaced() {
+    fn kinds_projects_and_paths_are_namespaced() {
         let dir = TempDir::new("namespaced");
+        let other = TempDir::new("namespaced-other");
         let path = "shared/name";
         let body = b"same bytes";
 
         approve_trust(
             dir.path(),
             TrustKind::Skill,
+            Some(dir.path()),
             path,
             body,
-            TrustScope::Global,
             None,
             1,
         )
         .expect("approve skill");
 
+        let untrusted = TrustDecision::Untrusted {
+            current_sha256: sha256_hex(body),
+        };
         assert_eq!(
-            check_trust(dir.path(), TrustKind::Skill, path, body).expect("check skill"),
+            check_trust(dir.path(), TrustKind::Skill, Some(dir.path()), path, body)
+                .expect("check skill"),
             TrustDecision::Trusted
         );
         assert_eq!(
-            check_trust(dir.path(), TrustKind::Mcp, path, body).expect("check mcp"),
+            check_trust(dir.path(), TrustKind::Mcp, Some(dir.path()), path, body)
+                .expect("check mcp"),
+            untrusted
+        );
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Skill, Some(other.path()), path, body)
+                .expect("check other project"),
+            untrusted
+        );
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Skill, None, path, body).expect("check no project"),
+            untrusted
+        );
+    }
+
+    #[test]
+    fn project_roots_are_canonicalized() {
+        let dir = TempDir::new("canonical");
+        let project = dir.path().join("repo");
+        fs::create_dir_all(project.join("sub")).expect("create project");
+        let spelled_differently = project.join("sub").join("..");
+
+        approve_trust(
+            dir.path(),
+            TrustKind::Hook,
+            Some(&spelled_differently),
+            "f",
+            b"x",
+            None,
+            1,
+        )
+        .expect("approve");
+        assert_eq!(
+            check_trust(dir.path(), TrustKind::Hook, Some(&project), "f", b"x").expect("check"),
+            TrustDecision::Trusted
+        );
+    }
+
+    #[test]
+    fn legacy_entries_without_a_project_do_not_match_project_keys() {
+        let dir = TempDir::new("legacy");
+        let body = b"[[hooks]]\n";
+        fs::write(
+            dir.path().join(TRUST_FILE),
+            format!(
+                r#"{{"version":1,"entries":[{{"kind":"hook","path":".dingo/hooks.toml","sha256":"{}","confirmed_at_ms":1,"scope":"project","label":null}}]}}"#,
+                sha256_hex(body)
+            ),
+        )
+        .expect("write legacy store");
+
+        assert_eq!(load_trust_entries(dir.path()).expect("load").len(), 1);
+        assert_eq!(
+            check_trust(
+                dir.path(),
+                TrustKind::Hook,
+                Some(dir.path()),
+                ".dingo/hooks.toml",
+                body
+            )
+            .expect("check"),
             TrustDecision::Untrusted {
                 current_sha256: sha256_hex(body)
             }
@@ -542,18 +637,18 @@ mod tests {
         let dir = TempDir::new("persistence");
         let hook = TrustEntry {
             kind: TrustKind::Hook,
+            project: Some("/repo".to_string()),
             path: ".dingo/hooks/a.sh".to_string(),
             sha256: sha256_hex(b"a"),
             confirmed_at_ms: 10,
-            scope: TrustScope::Project,
             label: None,
         };
         let skill = TrustEntry {
             kind: TrustKind::Skill,
+            project: None,
             path: "~/.config/dingo/skills/b".to_string(),
             sha256: sha256_hex(b"b"),
             confirmed_at_ms: 20,
-            scope: TrustScope::Global,
             label: Some("b".to_string()),
         };
 
@@ -561,13 +656,13 @@ mod tests {
         let loaded = load_trust_entries(dir.path()).expect("load");
         assert_eq!(loaded, vec![hook.clone(), skill.clone()]);
 
-        // Approving the same (kind, path) replaces instead of duplicating.
+        // Approving the same (kind, project, path) replaces instead of duplicating.
         approve_trust(
             dir.path(),
             TrustKind::Hook,
+            Some(Path::new("/repo")),
             &hook.path,
             b"updated",
-            TrustScope::Global,
             Some("renamed".to_string()),
             30,
         )
@@ -575,7 +670,8 @@ mod tests {
 
         let loaded = load_trust_entries(dir.path()).expect("load");
         assert_eq!(loaded.len(), 2);
-        let updated = find_entry(&loaded, TrustKind::Hook, &hook.path).expect("hook entry");
+        let updated =
+            find_entry(&loaded, TrustKind::Hook, Some("/repo"), &hook.path).expect("hook entry");
         assert_eq!(updated.sha256, sha256_hex(b"updated"));
         assert_eq!(updated.confirmed_at_ms, 30);
         assert_eq!(updated.label.as_deref(), Some("renamed"));
@@ -619,8 +715,5 @@ mod tests {
         .expect("serialize");
         assert_eq!(json["status"], "changed");
         assert_eq!(json["previous_sha256"], "aa");
-
-        let kind = serde_json::to_value(TrustScope::Global).expect("serialize");
-        assert_eq!(kind, serde_json::json!("global"));
     }
 }
