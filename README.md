@@ -13,11 +13,13 @@ Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1f2937?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563eb?style=flat-square)](LICENSE-MIT)
 
-[Install](#install) · [Features](#features) · [Voice & Meetings](#private-on-device-voice--meetings) · [Backends](#supported-backends) · [Architecture](#architecture) · [Build from Source](#build-from-source)
+[Tour](#visual-tour) · [Install](#install) · [Features](#features) · [Voice & Meetings](#private-on-device-voice--meetings) · [Backends](#supported-backends) · [Architecture](#architecture)
 
 <br />
 
-<img src="assets/readme/workspace.png" alt="Dingo Workspace" width="960" />
+<img src="assets/readme/dingo-tour.gif" alt="Dingo Feature Tour — Chat, Pack Graph, Bots, Rooms, Live Meetings, and Summary Chat" width="960" />
+
+<sub><i>Active Chat · Live Pack Graph · Dedicated Bots · Multi-Agent Rooms · Live Meetings · Meeting Summary Chat</i></sub>
 
 </div>
 
@@ -28,10 +30,53 @@ Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel
 Most coding agent tools are single-threaded terminals. **Dingo** is a single local Rust daemon (`dingo`) backed by SQLite that coordinates a whole pack of specialized agents on your machine:
 
 - **Parallel worktrees with real gates.** Every coding task runs in its own git worktree with per-turn checkpoints. Your project's test and lint commands must exit `0` before a branch enters review or merge.
-- **One workspace, many backends.** Mix external agent CLIs (`claude`, `codex`, `opencode`, `agy`) and direct API / local models (`anthropic`, `openai`, `openrouter`, `deepseek`, `ollama`, `vllm`, `lm studio`, `groq`, `gemini`) behind a single event stream and role-routing table.
+- **One workspace, many backends.** Auto-detects installed agent CLIs (`claude`, `codex`, `opencode`, `agy`) on first launch and mixes them with direct API / local models (`anthropic`, `openai`, `openrouter`, `deepseek`, `ollama`, `vllm`, `lm studio`, `groq`, `gemini`) behind a single event stream and role-routing table.
 - **Rooms, Board & Routines.** Chat 1-on-1 with dedicated bots, pull multiple bots into shared **Rooms** with `@mention` routing, track project notes on a shared **Board**, and automate recurring work with **Routines**.
 - **Optional on-device Voice & Meetings.** Dictate into chats or Rooms and transcribe dual-channel meetings (Mic + System audio) completely offline across **75 languages** — zero per-minute cloud voice API fees, and nothing downloads unless you opt in.
 - **Local-first and private.** State lives in `~/.local/share/dingo/state.db`. The web server binds strictly to `127.0.0.1`, enforces `Host`/`Origin` + per-session editor tokens, renders dynamic text without `innerHTML`, and supports OS sandboxing (macOS Seatbelt / Linux Landlock).
+
+---
+
+## Visual Tour
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>1. Active Chat &amp; Parallel Worktrees</strong><br />
+      <sub>Run coding tasks across isolated worktrees with tool traces, per-turn checkpoints, and <code>@</code> / <code>/</code> composer actions.</sub><br /><br />
+      <img src="assets/readme/01-chat.png" alt="Active Chat and Parallel Worktrees" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>2. Live Pack Graph</strong><br />
+      <sub>Watch your lead agent branch implementation, research, and review work across parallel agents in real time.</sub><br /><br />
+      <img src="assets/readme/02-pack-graph.png" alt="Live Pack Graph" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>3. Dedicated Bots</strong><br />
+      <sub>Configure specialized personas (<code>Alpha</code>, <code>Hunter</code>, <code>Scout</code>, <code>Watchdog</code>, or custom bots) with scoped memory and provider routing.</sub><br /><br />
+      <img src="assets/readme/03-bots.png" alt="Dedicated Bots" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>4. Multi-Agent Rooms</strong><br />
+      <sub>Pull multiple bots into a shared room with <code>@bot</code> / <code>@everyone</code> routing, shared context, and voice dictation.</sub><br /><br />
+      <img src="assets/readme/04-rooms.png" alt="Multi-Agent Rooms" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>5. Live Meeting Assistant (macOS)</strong><br />
+      <sub>Dual-channel Mic + System capture across 75 offline languages with live level meters, speaker labels, custom words, and bookmarks.</sub><br /><br />
+      <img src="assets/readme/05-meetings-live.png" alt="Live Meeting Assistant" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>6. Meeting Note &rarr; Summary Chat</strong><br />
+      <sub>One-click summarize into a clean isolated bot chat — or attach any saved meeting note into any session with <code>@</code>.</sub><br /><br />
+      <img src="assets/readme/06-meeting-chat.png" alt="Meeting Note Summary Chat" />
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -117,12 +162,6 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 ## Private On-Device Voice & Meetings
 
 Core Dingo stays lightweight — **zero voice models are bundled or downloaded until you opt in** under **Settings → Voice**.
-
-<div align="center">
-  <img src="assets/readme/meetings.png" alt="Dingo Meeting Assistant" width="960" />
-</div>
-
-<br />
 
 <div align="center">
   <img src="assets/readme/voice-packs.png" alt="Dingo Modular Voice Packs" width="960" />
