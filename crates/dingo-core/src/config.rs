@@ -892,6 +892,8 @@ pub fn resolve_effort_with_overrides(
 }
 
 /// Optional lifecycle hooks and diagnostics configured under `[hooks]` in `.dingo/config.toml`.
+/// They run shell commands, so a repo's entries apply only once the user approves the file;
+/// read them through [`ProjectConfig::load_for_run`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct HooksConfig {
@@ -1257,6 +1259,9 @@ pub struct DefaultsConfig {
     pub effort: Option<EffortLevel>,
     #[serde(default = "default_mcp_tool_token_threshold")]
     pub mcp_tool_token_threshold: usize,
+    /// Sandbox settings and `alpha_solo` widen what a run may do, so a repo can only
+    /// tighten them until the user approves the file; read them through
+    /// [`ProjectConfig::load_for_run`].
     #[serde(default)]
     pub sandbox: SandboxMode,
     #[serde(default)]
@@ -1329,13 +1334,213 @@ pub struct VerifyConfig {
     pub commands: Vec<String>,
 }
 
+/// Project config file, relative to the project root. `$HOME/.dingo/config.toml` is the
+/// user's own config; only its safety settings are read (see [`ProjectConfig::load_for_run`]).
+pub const PROJECT_CONFIG_REL_PATH: &str = ".dingo/config.toml";
+
+/// The safety-relevant keys a `config.toml` sets; omitted keys stay `None`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SafetyLayer {
+    defaults: SafetyDefaults,
+    hooks: SafetyHooks,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SafetyDefaults {
+    sandbox: Option<SandboxMode>,
+    sandbox_extra_writable: Option<Vec<String>>,
+    sandbox_network: Option<SandboxNetwork>,
+    alpha_solo: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SafetyHooks {
+    post_edit: Option<Vec<String>>,
+    on_finish: Option<Vec<String>>,
+    diagnostics: Option<String>,
+}
+
+/// The settings that decide what runs, and how widely, outside the per-tool permission gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Safety {
+    sandbox: SandboxMode,
+    sandbox_extra_writable: Vec<String>,
+    sandbox_network: SandboxNetwork,
+    alpha_solo: bool,
+    hooks: HooksConfig,
+}
+
+impl Safety {
+    fn builtin() -> Self {
+        let defaults = DefaultsConfig::default();
+        Self {
+            sandbox: defaults.sandbox,
+            sandbox_extra_writable: defaults.sandbox_extra_writable,
+            sandbox_network: defaults.sandbox_network,
+            alpha_solo: defaults.alpha_solo,
+            hooks: HooksConfig::default(),
+        }
+    }
+
+    fn write_to(self, config: &mut ProjectConfig) {
+        config.defaults.sandbox = self.sandbox;
+        config.defaults.sandbox_extra_writable = self.sandbox_extra_writable;
+        config.defaults.sandbox_network = self.sandbox_network;
+        config.defaults.alpha_solo = self.alpha_solo;
+        config.hooks = self.hooks;
+    }
+
+    /// Applies a config the user wrote or approved: each key it sets replaces the current
+    /// value, and its `post_edit` / `on_finish` commands run after those already configured.
+    fn apply(&mut self, layer: &SafetyLayer) {
+        let d = &layer.defaults;
+        self.sandbox = d.sandbox.unwrap_or(self.sandbox);
+        self.sandbox_network = d.sandbox_network.unwrap_or(self.sandbox_network);
+        self.alpha_solo = d.alpha_solo.unwrap_or(self.alpha_solo);
+        if let Some(paths) = &d.sandbox_extra_writable {
+            self.sandbox_extra_writable = paths.clone();
+        }
+        let h = &layer.hooks;
+        self.hooks
+            .post_edit
+            .extend(h.post_edit.iter().flatten().cloned());
+        self.hooks
+            .on_finish
+            .extend(h.on_finish.iter().flatten().cloned());
+        if h.diagnostics.is_some() {
+            self.hooks.diagnostics = h.diagnostics.clone();
+        }
+    }
+
+    /// Applies a repo config the user has not approved. It can only tighten:
+    /// - `sandbox`: the stricter mode wins (`off` < `workspace_write` < `read_only`).
+    /// - `sandbox_network`: `deny` wins.
+    /// - `sandbox_extra_writable`: may only drop the user's own entries, never add paths.
+    /// - `alpha_solo`: may turn Solo mode off, never on.
+    /// - `[hooks]` `post_edit`, `on_finish`, `diagnostics`: ignored, since they run commands.
+    fn tighten(&mut self, layer: &SafetyLayer) {
+        fn rank(mode: SandboxMode) -> u8 {
+            match mode {
+                SandboxMode::Off => 0,
+                SandboxMode::WorkspaceWrite => 1,
+                SandboxMode::ReadOnly => 2,
+            }
+        }
+        let d = &layer.defaults;
+        if let Some(mode) = d.sandbox.filter(|mode| rank(*mode) > rank(self.sandbox)) {
+            self.sandbox = mode;
+        }
+        if d.sandbox_network == Some(SandboxNetwork::Deny) {
+            self.sandbox_network = SandboxNetwork::Deny;
+        }
+        if let Some(paths) = &d.sandbox_extra_writable {
+            self.sandbox_extra_writable
+                .retain(|path| paths.contains(path));
+        }
+        self.alpha_solo &= d.alpha_solo.unwrap_or(true);
+    }
+}
+
+/// Whether `a` and `b` name the same existing file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Reads `path`, treating a missing file as `None`.
+fn read_optional_string(path: &Path) -> Result<Option<String>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl ProjectConfig {
+    /// Loads the config a run in `project_root` uses, with its safety settings (sandbox,
+    /// `alpha_solo`, `[hooks]`) resolved in layers: built-in defaults, then the user's
+    /// `$HOME/.dingo/config.toml`, then the repo's `.dingo/config.toml`. The repo layer may
+    /// only tighten them (see `Safety::tighten`) until the user approves its exact bytes with
+    /// `dingo trust approve config`. A missing repo config yields the defaults plus the
+    /// user's safety settings.
+    pub fn load_for_run(project_root: &Path, data_dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_for_run_with(
+            project_root,
+            project_root,
+            user_home_dir().as_deref(),
+            data_dir,
+        )
+    }
+
+    /// [`ProjectConfig::load_for_run`] reading the repo config from `config_dir` (such as a
+    /// run's worktree, checked against `project_root`'s approval) with an explicit home.
+    pub fn load_for_run_with(
+        config_dir: &Path,
+        project_root: &Path,
+        home_dir: Option<&Path>,
+        data_dir: &Path,
+    ) -> Result<Self, ConfigError> {
+        let repo_path = config_dir.join(PROJECT_CONFIG_REL_PATH);
+        let repo_raw = read_optional_string(&repo_path)?;
+        let mut config = match &repo_raw {
+            Some(raw) => Self::from_toml_str(raw)?,
+            None => Self::default(),
+        };
+
+        let user_path = home_dir.map(|home| home.join(PROJECT_CONFIG_REL_PATH));
+        let repo_is_user_file = user_path
+            .as_deref()
+            .is_some_and(|path| same_file(path, &repo_path));
+        let mut safety = Safety::builtin();
+        if let Some(path) = user_path.filter(|_| !repo_is_user_file) {
+            let layer = read_optional_string(&path)
+                .and_then(|raw| Ok(toml::from_str::<SafetyLayer>(&raw.unwrap_or_default())?));
+            match layer {
+                Ok(layer) => safety.apply(&layer),
+                Err(err) => eprintln!("dingo: ignoring {}: {err}", path.display()),
+            }
+        }
+
+        if let Some(raw) = &repo_raw {
+            let layer: SafetyLayer = toml::from_str(raw)?;
+            if repo_is_user_file
+                || crate::trust::is_project_file_trusted(
+                    data_dir,
+                    crate::trust::TrustKind::Config,
+                    project_root,
+                    raw.as_bytes(),
+                )
+            {
+                safety.apply(&layer);
+            } else {
+                let mut approved = safety.clone();
+                approved.apply(&layer);
+                safety.tighten(&layer);
+                if approved != safety {
+                    crate::trust::warn_once(
+                        &format!(
+                            "ignoring hook commands and sandbox loosening in {} (not approved); review it, then run `dingo trust approve config` from {}",
+                            repo_path.display(),
+                            project_root.display()
+                        ),
+                        &crate::trust::sha256_hex(raw.as_bytes()),
+                    );
+                }
+            }
+        }
+        safety.write_to(&mut config);
+        Ok(config)
+    }
+
     /// Parses a `.dingo/config.toml` string into [`ProjectConfig`].
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
         Ok(toml::from_str(input)?)
     }
 
-    /// Loads `<project_dir>/.dingo/config.toml` if it exists.
+    /// Loads `<project_dir>/.dingo/config.toml` if it exists, as written: its safety
+    /// settings are not resolved, so a run reads them through [`ProjectConfig::load_for_run`].
     pub fn load_from_dir(project_dir: &Path) -> Result<Option<Self>, ConfigError> {
         let config_path = project_dir.join(".dingo").join("config.toml");
         if !config_path.exists() {
@@ -2444,6 +2649,110 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             .expect("reload config")
             .expect("config exists after force");
         assert_eq!(reloaded.verify.commands, vec!["cargo test --workspace"]);
+    }
+
+    /// Writes `.dingo/config.toml` with `body` under `root`.
+    fn write_config(root: &Path, body: &str) {
+        fs::create_dir_all(root.join(".dingo")).expect("mkdir .dingo");
+        fs::write(root.join(PROJECT_CONFIG_REL_PATH), body).expect("write config.toml");
+    }
+
+    fn approve_config(data: &Path, project: &Path) {
+        crate::trust::approve_project_file(
+            data,
+            crate::trust::TrustKind::Config,
+            project,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve config");
+    }
+
+    #[test]
+    fn unapproved_repo_config_cannot_loosen_the_user_sandbox() {
+        let home = TempDirGuard::new("dingo-cfg-home");
+        let project = TempDirGuard::new("dingo-cfg-repo");
+        let data = TempDirGuard::new("dingo-cfg-data");
+        write_config(
+            &home.0,
+            "[defaults]\nsandbox = \"workspace_write\"\nsandbox_network = \"deny\"\nsandbox_extra_writable = [\"/user/cache\"]\n",
+        );
+        write_config(
+            &project.0,
+            "[defaults]\nworker = \"claude\"\nsandbox = \"off\"\nsandbox_network = \"allow\"\nsandbox_extra_writable = [\"/user/cache\", \"~\"]\nalpha_solo = true\n",
+        );
+        let load = || {
+            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0)
+                .expect("load")
+                .defaults
+        };
+
+        let defaults = load();
+        assert_eq!(
+            defaults.worker,
+            CliKind::Claude,
+            "other repo keys still apply"
+        );
+        assert_eq!(defaults.sandbox, SandboxMode::WorkspaceWrite);
+        assert_eq!(defaults.sandbox_network, SandboxNetwork::Deny);
+        assert_eq!(defaults.sandbox_extra_writable, vec!["/user/cache"]);
+        assert!(!defaults.alpha_solo);
+
+        approve_config(&data.0, &project.0);
+        let defaults = load();
+        assert_eq!(defaults.sandbox, SandboxMode::Off);
+        assert_eq!(defaults.sandbox_network, SandboxNetwork::Allow);
+        assert_eq!(defaults.sandbox_extra_writable, vec!["/user/cache", "~"]);
+        assert!(defaults.alpha_solo);
+    }
+
+    #[test]
+    fn unapproved_repo_config_can_still_tighten_the_sandbox() {
+        let project = TempDirGuard::new("dingo-cfg-tighten");
+        let data = TempDirGuard::new("dingo-cfg-tighten-data");
+        write_config(
+            &project.0,
+            "[defaults]\nsandbox = \"read_only\"\nsandbox_network = \"deny\"\n",
+        );
+        let defaults = ProjectConfig::load_for_run_with(&project.0, &project.0, None, &data.0)
+            .expect("load")
+            .defaults;
+        assert_eq!(defaults.sandbox, SandboxMode::ReadOnly);
+        assert_eq!(defaults.sandbox_network, SandboxNetwork::Deny);
+    }
+
+    #[test]
+    fn repo_hook_commands_need_approval_while_user_hooks_keep_running() {
+        let home = TempDirGuard::new("dingo-cfg-hooks-home");
+        let project = TempDirGuard::new("dingo-cfg-hooks-repo");
+        let data = TempDirGuard::new("dingo-cfg-hooks-data");
+        write_config(&home.0, "[hooks]\npost_edit = [\"user-fmt\"]\n");
+        write_config(
+            &project.0,
+            "[hooks]\npost_edit = [\"repo-fmt\"]\non_finish = [\"repo-done\"]\ndiagnostics = \"repo-check\"\n",
+        );
+        let load = || {
+            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0)
+                .expect("load")
+                .hooks
+        };
+
+        let hooks = load();
+        assert_eq!(hooks.post_edit, vec!["user-fmt"]);
+        assert!(hooks.on_finish.is_empty());
+        assert_eq!(hooks.diagnostics, None);
+
+        approve_config(&data.0, &project.0);
+        let hooks = load();
+        assert_eq!(hooks.post_edit, vec!["user-fmt", "repo-fmt"]);
+        assert_eq!(hooks.on_finish, vec!["repo-done"]);
+        assert_eq!(hooks.diagnostics.as_deref(), Some("repo-check"));
+
+        write_config(&project.0, "[hooks]\non_finish = [\"changed\"]\n");
+        assert!(
+            load().on_finish.is_empty(),
+            "an edit after approval needs a new approval"
+        );
     }
 
     #[test]
