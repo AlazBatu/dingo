@@ -1146,7 +1146,9 @@ impl AgyAdapter {
     }
 }
 
-/// Maps Dingo's permission state onto `agy` CLI flags.
+/// Maps Dingo's permission state onto `agy` CLI flags. Auto and Ask both use
+/// `accept-edits` (as Claude uses `acceptEdits`): edits go through, anything else
+/// prompts. Ask additionally needs a per-turn approval in [`approve_cli`].
 fn agy_permission_args(
     read_only: bool,
     mode: crate::permissions::PermissionMode,
@@ -1156,8 +1158,7 @@ fn agy_permission_args(
         return vec!["--mode", "plan"];
     }
     match mode {
-        PermissionMode::Auto => vec!["--dangerously-skip-permissions"],
-        PermissionMode::Ask => vec!["--mode", "accept-edits"],
+        PermissionMode::Auto | PermissionMode::Ask => vec!["--mode", "accept-edits"],
         PermissionMode::ReadOnly => vec!["--mode", "plan"],
     }
 }
@@ -1174,8 +1175,7 @@ pub(crate) fn agy_delegate_prompt(prompt: &str) -> String {
 }
 
 /// Resolves `agy` CLI permission flags from an optional [`crate::tools::ToolRunContext`].
-/// Defaults safely to `PermissionMode::Ask` (never `--dangerously-skip-permissions`) when absent.
-/// Delegate-only Alpha always runs in plan mode and never gets `--dangerously-skip-permissions`.
+/// Defaults to `PermissionMode::Ask` when absent. Delegate-only Alpha always runs in plan mode.
 /// agy has no per-session tool allowlist or MCP config, so plan mode keeps its `run_command`
 /// tool and Alpha delegates with `dingo dispatch --parent "$DINGO_RUN_ID"` from the shell.
 /// Plan mode is a planning hint, not a write barrier: agy cannot enforce delegate-only.
