@@ -853,7 +853,7 @@ pub fn execute_goal_direct_cancellable(
         options.allow_no_verify,
     )?;
 
-    let policy = load_permission_policy(project_root);
+    let policy = load_permission_policy(project_root, data_dir);
     let store_path = data_dir.join("state.db");
     let store = SqliteStore::open(&store_path).map_err(|e| e.to_string())?;
     let parent_run = match parent_run_id.as_deref() {

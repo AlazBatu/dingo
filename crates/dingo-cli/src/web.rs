@@ -1890,7 +1890,7 @@ fn api_status(data_dir: &Path) -> String {
     serde_json::json!({
         "daemon_running": daemon_running,
         "daemon_stale": daemon_stale,
-        "permission_mode": active_mode.unwrap_or_else(||dingo_core::permissions::load_permission_policy(&cwd).mode),
+        "permission_mode": active_mode.unwrap_or_else(||dingo_core::permissions::load_permission_policy(&cwd, data_dir).mode),
         "cwd": cwd,
         "git_hash": env!("DINGO_GIT_HASH"),
         "update_available": update_available,

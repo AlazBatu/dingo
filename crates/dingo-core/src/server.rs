@@ -2556,7 +2556,7 @@ fn prepare_start_run_options(
             .as_ref()
             .and_then(|role| role.default_soul.as_deref()),
     )?;
-    let mut policy = load_permission_policy(&project_root);
+    let mut policy = load_permission_policy(&project_root, data_dir);
     if let Some(profile) = role_summary.as_ref().and_then(|role| role.permission) {
         policy.mode = profile.permission_mode();
     }
@@ -3877,7 +3877,7 @@ fn spawn_follow_run(
         ));
     }
 
-    let mut policy = load_permission_policy(&run.project_root);
+    let mut policy = load_permission_policy(&run.project_root, data_dir);
     let (role_overrides, compact_override, live_effort) = {
         let b = broker
             .lock()
@@ -4834,7 +4834,7 @@ impl ApprovalScope {
         );
         Self {
             actor,
-            base_policy: load_permission_policy(&run.project_root),
+            base_policy: load_permission_policy(&run.project_root, data_dir),
             workspace: run
                 .worktree_path
                 .clone()

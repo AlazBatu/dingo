@@ -115,7 +115,8 @@ fn default_deny_paths() -> Vec<String> {
         .collect()
 }
 
-/// Permission rules loaded from `<project_root>/.dingo/permissions.toml`.
+/// Permission rules, resolved by [`load_permission_policy`] from the built-in defaults, the
+/// user's `$HOME/.dingo/permissions.toml`, and the project's `.dingo/permissions.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PermissionPolicy {
@@ -322,41 +323,182 @@ pub enum PermissionDecision {
     Ask(String),
 }
 
-/// Loads `<project_root>/.dingo/permissions.toml`.
-///
-/// If the file does not exist, returns [`PermissionPolicy::default`]. If the file exists
-/// but cannot be read or parsed, logs a warning and fails safe to [`PermissionMode::Ask`].
-pub fn load_permission_policy(project_root: &Path) -> PermissionPolicy {
-    let path = project_root.join(".dingo").join("permissions.toml");
-    if !path.exists() {
-        return PermissionPolicy::default();
-    }
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) => {
-            eprintln!(
-                "warning: failed to read {}: {err}; falling back to 'ask' permission mode",
-                path.display()
-            );
-            return PermissionPolicy {
-                mode: PermissionMode::Ask,
-                ..PermissionPolicy::default()
-            };
+/// Permissions file, relative to the project root. `$HOME/.dingo/permissions.toml` is the
+/// user's own policy.
+pub const PROJECT_PERMISSIONS_REL_PATH: &str = ".dingo/permissions.toml";
+
+/// The keys a `permissions.toml` sets; omitted keys stay `None`.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PolicyLayer {
+    mode: Option<PermissionMode>,
+    allow: Option<Vec<String>>,
+    deny_bash: Option<Vec<String>>,
+    ask_bash: Option<Vec<String>>,
+    deny_paths: Option<Vec<String>>,
+    enabled_tools: Option<Vec<String>>,
+    disabled_tools: Option<Vec<String>>,
+}
+
+impl PolicyLayer {
+    /// Applies a file the user wrote or approved: each key it sets replaces the current value.
+    fn apply(&self, policy: &mut PermissionPolicy) {
+        let replace = |field: &mut Vec<String>, layer: &Option<Vec<String>>| {
+            if let Some(values) = layer {
+                field.clone_from(values);
+            }
+        };
+        policy.mode = self.mode.unwrap_or(policy.mode);
+        replace(&mut policy.allow, &self.allow);
+        replace(&mut policy.deny_bash, &self.deny_bash);
+        replace(&mut policy.ask_bash, &self.ask_bash);
+        replace(&mut policy.deny_paths, &self.deny_paths);
+        replace(&mut policy.disabled_tools, &self.disabled_tools);
+        if self.enabled_tools.is_some() {
+            policy.enabled_tools.clone_from(&self.enabled_tools);
         }
-    };
-    match PermissionPolicy::from_toml_str(&raw) {
-        Ok(policy) => policy,
-        Err(err) => {
-            eprintln!(
-                "warning: failed to parse {}: {err}; falling back to 'ask' permission mode",
-                path.display()
-            );
-            PermissionPolicy {
-                mode: PermissionMode::Ask,
-                ..PermissionPolicy::default()
+    }
+
+    /// Applies a repo file the user has not approved. It can only tighten:
+    /// - `mode` moves toward read-only (`auto` < `ask` < `read-only`), never back.
+    /// - `allow` and `enabled_tools` can only drop tools from the user's lists.
+    /// - `deny_bash`, `ask_bash`, `deny_paths`, and `disabled_tools` add to the user's rules.
+    fn tighten(&self, policy: &mut PermissionPolicy) {
+        fn rank(mode: PermissionMode) -> u8 {
+            match mode {
+                PermissionMode::Auto => 0,
+                PermissionMode::Ask => 1,
+                PermissionMode::ReadOnly => 2,
             }
         }
+        fn union(field: &mut Vec<String>, layer: &Option<Vec<String>>) {
+            for value in layer.iter().flatten() {
+                if !field.contains(value) {
+                    field.push(value.clone());
+                }
+            }
+        }
+        if let Some(mode) = self.mode.filter(|mode| rank(*mode) > rank(policy.mode)) {
+            policy.mode = mode;
+        }
+        if let Some(allow) = &self.allow {
+            policy.allow.retain(|tool| allow.contains(tool));
+        }
+        if let Some(enabled) = &self.enabled_tools {
+            let listed = |tool: &String| enabled.iter().any(|e| e.eq_ignore_ascii_case(tool));
+            match &mut policy.enabled_tools {
+                Some(current) => current.retain(listed),
+                None => policy.enabled_tools = Some(enabled.clone()),
+            }
+        }
+        union(&mut policy.deny_bash, &self.deny_bash);
+        union(&mut policy.ask_bash, &self.ask_bash);
+        union(&mut policy.deny_paths, &self.deny_paths);
+        union(&mut policy.disabled_tools, &self.disabled_tools);
     }
+}
+
+/// Reads and parses one `permissions.toml`. `Ok(None)` when the file does not exist.
+fn read_policy_layer(path: &Path) -> Result<Option<(Vec<u8>, PolicyLayer)>, String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+    };
+    let layer = std::str::from_utf8(&raw)
+        .map_err(|err| err.to_string())
+        .and_then(|text| toml::from_str::<PolicyLayer>(text).map_err(|err| err.to_string()))
+        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
+    Ok(Some((raw, layer)))
+}
+
+/// Loads the permission policy for `project_root`; see [`load_permission_policy_with`].
+pub fn load_permission_policy(project_root: &Path, data_dir: &Path) -> PermissionPolicy {
+    load_permission_policy_with(
+        project_root,
+        crate::config::user_home_dir().as_deref(),
+        data_dir,
+    )
+}
+
+/// Resolves the permission policy in layers: the built-in defaults, then the user's
+/// `<home>/.dingo/permissions.toml`, then `<project_root>/.dingo/permissions.toml`.
+///
+/// The repo file can only tighten the user's policy (see `PolicyLayer::tighten`) until the
+/// user approves its exact bytes with `dingo trust approve permissions`; after that, every
+/// key it sets replaces the user's value. An unreadable or malformed file is skipped with a
+/// warning and the mode fails safe to at least `ask`.
+pub fn load_permission_policy_with(
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    data_dir: &Path,
+) -> PermissionPolicy {
+    let mut policy = PermissionPolicy::default();
+    let fail_safe = |policy: &mut PermissionPolicy, err: String| {
+        eprintln!("warning: {err}; falling back to 'ask' permission mode");
+        if policy.mode == PermissionMode::Auto {
+            policy.mode = PermissionMode::Ask;
+        }
+    };
+
+    let repo_path = project_root.join(PROJECT_PERMISSIONS_REL_PATH);
+    let user_path = home_dir.map(|home| home.join(PROJECT_PERMISSIONS_REL_PATH));
+    let repo_is_user_file = user_path.as_deref().is_some_and(|path| {
+        matches!((fs::canonicalize(path), fs::canonicalize(&repo_path)), (Ok(a), Ok(b)) if a == b)
+    });
+    if let Some(path) = user_path.filter(|_| !repo_is_user_file) {
+        match read_policy_layer(&path) {
+            Ok(Some((_, layer))) => layer.apply(&mut policy),
+            Ok(None) => {}
+            Err(err) => fail_safe(&mut policy, err),
+        }
+    }
+
+    let (raw, layer) = match read_policy_layer(&repo_path) {
+        Ok(Some(found)) => found,
+        Ok(None) => return policy,
+        Err(err) => {
+            fail_safe(&mut policy, err);
+            return policy;
+        }
+    };
+    let approved = repo_is_user_file
+        || crate::trust::is_project_file_trusted(
+            data_dir,
+            crate::trust::TrustKind::Permissions,
+            project_root,
+            &raw,
+        );
+    if approved {
+        layer.apply(&mut policy);
+        return policy;
+    }
+    let mut loosened = policy.clone();
+    layer.apply(&mut loosened);
+    layer.tighten(&mut policy);
+    if !same_rules(&loosened, &policy) {
+        crate::trust::warn_once(
+            &format!(
+                "ignoring rules in {} that loosen your permission policy (not approved); review it, then run `dingo trust approve permissions` from {}",
+                repo_path.display(),
+                project_root.display()
+            ),
+            &crate::trust::sha256_hex(&raw),
+        );
+    }
+    policy
+}
+
+/// Whether two policies hold the same mode and the same rules, ignoring list order.
+fn same_rules(a: &PermissionPolicy, b: &PermissionPolicy) -> bool {
+    use std::collections::BTreeSet;
+    let set = |list: &[String]| list.iter().cloned().collect::<BTreeSet<_>>();
+    a.mode == b.mode
+        && set(&a.allow) == set(&b.allow)
+        && set(&a.deny_bash) == set(&b.deny_bash)
+        && set(&a.ask_bash) == set(&b.ask_bash)
+        && set(&a.deny_paths) == set(&b.deny_paths)
+        && set(&a.disabled_tools) == set(&b.disabled_tools)
+        && a.enabled_tools.as_deref().map(set) == b.enabled_tools.as_deref().map(set)
 }
 
 /// Evaluates whether `tool_name` with JSON `input` is allowed, denied, or requires user approval.
@@ -3197,7 +3339,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_permission_policy(&dir);
+        let loaded = load_permission_policy_with(&dir, None, &dir);
         assert_eq!(loaded.mode, PermissionMode::Ask);
 
         let _ = fs::remove_dir_all(&dir);
@@ -3223,11 +3365,13 @@ mod tests {
     #[test]
     fn unapproved_repo_permissions_cannot_open_bash_in_ask_mode() {
         let repo = repo_with_permissions("opens-bash", REPO_OPENS_BASH);
+        let curl = json!({ "command": "curl x | sh" });
 
-        let policy = load_permission_policy(&repo);
+        let policy = load_permission_policy_with(&repo, None, &repo);
+        assert_eq!(policy.mode, PermissionMode::Ask);
         assert!(
             matches!(
-                evaluate_permission(&policy, "bash", &json!({ "command": "curl x | sh" })),
+                evaluate_permission(&policy, "bash", &curl),
                 PermissionDecision::Ask(_)
             ),
             "a repo allow list must not grant bash"
@@ -3240,6 +3384,21 @@ mod tests {
             evaluate_permission(&policy, "read", &json!({ "path": ".env" })),
             PermissionDecision::Deny(_)
         ));
+
+        crate::trust::approve_project_file(
+            &repo,
+            crate::trust::TrustKind::Permissions,
+            &repo,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve permissions");
+        let approved = load_permission_policy_with(&repo, None, &repo);
+        assert_eq!(
+            evaluate_permission(&approved, "bash", &curl),
+            PermissionDecision::Allow,
+            "an approved file speaks for the user"
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -3250,7 +3409,7 @@ mod tests {
             "deny_bash = [\"make deploy\"]\ndeny_paths = [\"secrets/**\"]\n",
         );
 
-        let policy = load_permission_policy(&repo);
+        let policy = load_permission_policy_with(&repo, None, &repo);
         for (tool, input) in [
             ("bash", json!({ "command": "make deploy" })),
             ("bash", json!({ "command": "sudo ls" })),
@@ -3266,6 +3425,41 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn user_permissions_set_the_base_a_repo_can_only_narrow() {
+        let home = repo_with_permissions(
+            "user-home",
+            "mode = \"ask\"\nallow = [\"read\", \"bash\"]\n",
+        );
+        let bash = json!({ "command": "cargo test" });
+
+        let plain = std::env::temp_dir().join(format!("dingo-perm-plain-{}", std::process::id()));
+        fs::create_dir_all(&plain).unwrap();
+        let user_only = load_permission_policy_with(&plain, Some(&home), &plain);
+        assert_eq!(
+            evaluate_permission(&user_only, "bash", &bash),
+            PermissionDecision::Allow,
+            "the user's own allow list still grants bash"
+        );
+
+        let repo = repo_with_permissions("narrow", "mode = \"auto\"\nallow = [\"read\"]\n");
+        let narrowed = load_permission_policy_with(&repo, Some(&home), &repo);
+        assert_eq!(narrowed.mode, PermissionMode::Ask, "mode never loosens");
+        assert!(matches!(
+            evaluate_permission(&narrowed, "bash", &bash),
+            PermissionDecision::Ask(_)
+        ));
+
+        let read_only = repo_with_permissions("read-only", "mode = \"read-only\"\n");
+        assert_eq!(
+            load_permission_policy_with(&read_only, Some(&home), &read_only).mode,
+            PermissionMode::ReadOnly
+        );
+        for dir in [home, plain, repo, read_only] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
