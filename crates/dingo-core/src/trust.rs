@@ -390,21 +390,6 @@ pub fn revoke_trust(data_dir: &Path, kind: TrustKind, path: &str) -> io::Result<
     Ok(true)
 }
 
-/// Like [`check_trust`], but `bypass` short-circuits to [`TrustDecision::Trusted`]
-/// (the explicit user opt-out, e.g. `--trust-all`).
-pub fn check_trust_with_bypass(
-    data_dir: &Path,
-    kind: TrustKind,
-    path: &str,
-    content: &[u8],
-    bypass: bool,
-) -> io::Result<TrustDecision> {
-    if bypass {
-        return Ok(TrustDecision::Trusted);
-    }
-    check_trust(data_dir, kind, path, content)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,25 +533,6 @@ mod tests {
             check_trust(dir.path(), TrustKind::Mcp, path, body).expect("check mcp"),
             TrustDecision::Untrusted {
                 current_sha256: sha256_hex(body)
-            }
-        );
-    }
-
-    #[test]
-    fn bypass_returns_trusted_without_touching_store() {
-        let dir = TempDir::new("bypass");
-        let path = "mcp/evil.json";
-
-        let decision =
-            check_trust_with_bypass(dir.path(), TrustKind::Mcp, path, b"{}", true).expect("bypass");
-        assert_eq!(decision, TrustDecision::Trusted);
-        assert!(load_trust_entries(dir.path()).expect("load").is_empty());
-        assert!(!dir.path().join(TRUST_FILE).exists());
-
-        assert_eq!(
-            check_trust_with_bypass(dir.path(), TrustKind::Mcp, path, b"{}", false).expect("check"),
-            TrustDecision::Untrusted {
-                current_sha256: sha256_hex(b"{}")
             }
         );
     }

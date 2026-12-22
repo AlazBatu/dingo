@@ -25,14 +25,17 @@
 //! ```
 //!
 //! Global hooks load first, project hooks second, and both run in declaration order.
+//! Project hooks load only while their exact content matches an approval recorded with
+//! `dingo trust approve hook .dingo/hooks.toml`; otherwise they are skipped with a warning.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,7 +44,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::process::{configure_process_group, spawn_command, ChildProcessGroupGuard};
-use crate::trust::{check_trust_with_bypass, TrustDecision, TrustKind};
+use crate::trust::{check_trust, TrustDecision, TrustKind};
 
 /// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
@@ -214,6 +217,42 @@ pub enum HooksConfigError {
         #[source]
         source: Box<toml::de::Error>,
     },
+
+    #[error("failed to check trust for project hooks {path}: {source}")]
+    Trust {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Project hooks left out of a load because their content is not approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedProjectHooks {
+    pub project_dir: PathBuf,
+    pub decision: TrustDecision,
+}
+
+impl fmt::Display for SkippedProjectHooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = match self.decision {
+            TrustDecision::Changed { .. } => "changed since it was approved",
+            _ => "not approved",
+        };
+        write!(
+            f,
+            "skipping project hooks {} ({why}); review it, then run `dingo trust approve hook {PROJECT_HOOKS_REL_PATH}` from {}",
+            self.project_dir.join(PROJECT_HOOKS_REL_PATH).display(),
+            self.project_dir.display()
+        )
+    }
+}
+
+/// Result of [`HooksConfig::load`]: the rules allowed to run, plus any skipped project hooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedHooks {
+    pub config: HooksConfig,
+    pub skipped: Option<SkippedProjectHooks>,
 }
 
 /// Hook entries loaded from the global and project `hooks.toml` files.
@@ -231,26 +270,58 @@ impl HooksConfig {
         toml::from_str(input)
     }
 
-    /// Loads `$HOME/.dingo/hooks.toml` then `<project_dir>/.dingo/hooks.toml`.
+    /// Loads `$HOME/.dingo/hooks.toml`, then `<project_dir>/.dingo/hooks.toml` when its content
+    /// matches the approval recorded in the trust store under `data_dir`.
     ///
     /// Missing files yield an empty config; unreadable or malformed files are errors.
-    pub fn load(project_dir: &Path) -> Result<Self, HooksConfigError> {
-        Self::load_with(project_dir, crate::config::user_home_dir().as_deref())
+    pub fn load(project_dir: &Path, data_dir: &Path) -> Result<LoadedHooks, HooksConfigError> {
+        Self::load_with(
+            project_dir,
+            crate::config::user_home_dir().as_deref(),
+            data_dir,
+        )
     }
 
     /// Same as [`HooksConfig::load`] with an explicit home directory for deterministic testing.
     pub fn load_with(
         project_dir: &Path,
         home_dir: Option<&Path>,
-    ) -> Result<Self, HooksConfigError> {
-        let mut merged = Self::default();
+        data_dir: &Path,
+    ) -> Result<LoadedHooks, HooksConfigError> {
+        let mut config = Self::default();
         if let Some(home) = home_dir {
-            merged.merge(Self::load_file(&home.join(".dingo").join("hooks.toml"))?);
+            let path = home.join(PROJECT_HOOKS_REL_PATH);
+            if let Some(raw) = read_optional(&path)? {
+                config.merge(Self::parse_file(&path, raw)?);
+            }
         }
-        merged.merge(Self::load_file(
-            &project_dir.join(".dingo").join("hooks.toml"),
-        )?);
-        Ok(merged)
+
+        let path = project_dir.join(PROJECT_HOOKS_REL_PATH);
+        let Some(raw) = read_optional(&path)? else {
+            return Ok(LoadedHooks {
+                config,
+                skipped: None,
+            });
+        };
+        let decision = check_trust(data_dir, TrustKind::Hook, PROJECT_HOOKS_REL_PATH, &raw)
+            .map_err(|source| HooksConfigError::Trust {
+                path: path.clone(),
+                source,
+            })?;
+        if !decision.is_trusted() {
+            return Ok(LoadedHooks {
+                config,
+                skipped: Some(SkippedProjectHooks {
+                    project_dir: project_dir.to_path_buf(),
+                    decision,
+                }),
+            });
+        }
+        config.merge(Self::parse_file(&path, raw)?);
+        Ok(LoadedHooks {
+            config,
+            skipped: None,
+        })
     }
 
     /// Appends `other`'s rules after this config's rules.
@@ -275,22 +346,60 @@ impl HooksConfig {
             .collect()
     }
 
-    fn load_file(path: &Path) -> Result<Self, HooksConfigError> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(HooksConfigError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })
-            }
-        };
+    fn parse_file(path: &Path, raw: Vec<u8>) -> Result<Self, HooksConfigError> {
+        let raw = String::from_utf8(raw).map_err(|err| HooksConfigError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })?;
         Self::from_toml_str(&raw).map_err(|source| HooksConfigError::Parse {
             path: path.to_path_buf(),
             source: Box::new(source),
         })
     }
+}
+
+/// Reads `path`, treating a missing file as `None`.
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, HooksConfigError> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(HooksConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Loads the hooks a run may execute, reporting problems on stderr.
+///
+/// Returns `None` when no hooks apply or the config cannot be loaded. Skipped project hooks are
+/// reported once per process for each distinct file content, so per-tool-call loads stay quiet.
+pub fn load_for_run(project_dir: &Path, data_dir: &Path) -> Option<HooksConfig> {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    let loaded = match HooksConfig::load(project_dir, data_dir) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("dingo: ignoring hooks config: {err}");
+            return None;
+        }
+    };
+    if let Some(skipped) = &loaded.skipped {
+        let message = skipped.to_string();
+        let current_sha = match &skipped.decision {
+            TrustDecision::Untrusted { current_sha256 }
+            | TrustDecision::Changed { current_sha256, .. } => current_sha256.as_str(),
+            TrustDecision::Trusted => "",
+        };
+        let first = WARNED
+            .lock()
+            .map(|mut warned| warned.insert(format!("{message}\0{current_sha}")))
+            .unwrap_or(true);
+        if first {
+            eprintln!("dingo: {message}");
+        }
+    }
+    (!loaded.config.is_empty()).then_some(loaded.config)
 }
 
 /// Outcome of running the matching hooks for one event.
@@ -418,68 +527,6 @@ pub fn run_hooks_with_cargo_target_dir(
     }
 
     HookDecision::Allow
-}
-
-/// Checks whether `<project_dir>/.dingo/hooks.toml` matches its recorded approval.
-///
-/// A missing project hooks file needs no approval and is reported as trusted.
-pub fn check_project_hooks_trust(
-    project_dir: &Path,
-    data_dir: &Path,
-    bypass: bool,
-) -> Result<TrustDecision, String> {
-    let path = project_dir.join(PROJECT_HOOKS_REL_PATH);
-    let content = match fs::read(&path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(TrustDecision::Trusted),
-        Err(err) => {
-            return Err(format!(
-                "failed to read project hooks {} for trust check: {err}",
-                path.display()
-            ))
-        }
-    };
-    check_trust_with_bypass(
-        data_dir,
-        TrustKind::Hook,
-        PROJECT_HOOKS_REL_PATH,
-        &content,
-        bypass,
-    )
-    .map_err(|err| format!("failed to check project hooks trust: {err}"))
-}
-
-/// Runs hooks only when the project hooks file is trusted (or trust checking is disabled).
-///
-/// `data_dir` selects the trust store; `None` skips the check. `bypass_trust` is the explicit
-/// opt-out (`--bypass-hook-trust`). Untrusted or modified project hooks yield
-/// [`HookDecision::Block`] instead of executing anything.
-pub fn run_hooks_checked(
-    project_dir: &Path,
-    data_dir: Option<&Path>,
-    bypass_trust: bool,
-    config: &HooksConfig,
-    event: HookEvent,
-    tool_name: Option<&str>,
-    input: &serde_json::Value,
-) -> HookDecision {
-    if let Some(data_dir) = data_dir {
-        match check_project_hooks_trust(project_dir, data_dir, bypass_trust) {
-            Ok(TrustDecision::Trusted) => {}
-            Ok(_) => {
-                let path = project_dir.join(PROJECT_HOOKS_REL_PATH);
-                return HookDecision::Block {
-                    reason: format!(
-                        "project hooks untrusted/changed: run `dingo trust approve hook {}` or pass --bypass-hook-trust",
-                        path.display()
-                    ),
-                    command: PROJECT_HOOKS_REL_PATH.to_owned(),
-                };
-            }
-            Err(err) => return HookDecision::Error(err),
-        }
-    }
-    run_hooks(config, event, tool_name, &input.to_string(), project_dir)
 }
 
 /// Result of a single hook invocation.
@@ -827,40 +874,128 @@ command = "   "
         );
     }
 
+    fn approve_project_hooks(data_dir: &Path, body: &str) {
+        crate::trust::approve_trust(
+            data_dir,
+            TrustKind::Hook,
+            PROJECT_HOOKS_REL_PATH,
+            body.as_bytes(),
+            crate::trust::TrustScope::Project,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve project hooks");
+    }
+
+    fn commands(cfg: &HooksConfig) -> Vec<&str> {
+        cfg.hooks.iter().map(|rule| rule.command.as_str()).collect()
+    }
+
     #[test]
-    fn loads_global_then_project_hooks() {
+    fn loads_global_then_trusted_project_hooks() {
         let project = TempDirGuard::new("dingo-hooks-project");
         let home = TempDirGuard::new("dingo-hooks-home");
-
+        let data = TempDirGuard::new("dingo-hooks-data");
+        let project_body = "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"local\"\n";
         write_hooks_file(
             &home.0,
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"global\"\n",
         );
-        write_hooks_file(
-            &project.0,
-            "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"local\"\n",
-        );
+        write_hooks_file(&project.0, project_body);
+        approve_project_hooks(&data.0, project_body);
 
-        let cfg = HooksConfig::load_with(&project.0, Some(&home.0)).expect("load hooks");
-        assert_eq!(
-            cfg.hooks
-                .iter()
-                .map(|rule| rule.command.as_str())
-                .collect::<Vec<_>>(),
-            vec!["global", "local"]
-        );
+        let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["global", "local"]);
+        assert_eq!(loaded.skipped, None);
 
         let empty = TempDirGuard::new("dingo-hooks-empty");
-        let loaded = HooksConfig::load_with(&empty.0, Some(&empty.0)).expect("load empty hooks");
-        assert!(loaded.is_empty());
+        let loaded = HooksConfig::load_with(&empty.0, Some(&empty.0), &data.0).expect("load");
+        assert!(loaded.config.is_empty());
+        assert_eq!(loaded.skipped, None);
+    }
+
+    #[test]
+    fn untrusted_or_changed_project_hooks_are_skipped_but_global_hooks_load() {
+        let project = TempDirGuard::new("dingo-hooks-untrusted");
+        let home = TempDirGuard::new("dingo-hooks-untrusted-home");
+        let data = TempDirGuard::new("dingo-hooks-untrusted-data");
+        let project_body = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"local\"\n";
+        write_hooks_file(
+            &home.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"global\"\n",
+        );
+        write_hooks_file(&project.0, project_body);
+
+        let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["global"]);
+        let skipped = loaded
+            .skipped
+            .expect("untrusted project hooks are reported");
+        assert!(matches!(skipped.decision, TrustDecision::Untrusted { .. }));
+        let message = skipped.to_string();
+        assert!(message.contains("not approved"), "{message}");
+        assert!(
+            message.contains("dingo trust approve hook .dingo/hooks.toml"),
+            "{message}"
+        );
+
+        approve_project_hooks(&data.0, project_body);
+        write_hooks_file(
+            &project.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swapped\"\n",
+        );
+        let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["global"]);
+        let skipped = loaded.skipped.expect("changed project hooks are reported");
+        assert!(matches!(skipped.decision, TrustDecision::Changed { .. }));
+        assert!(skipped
+            .to_string()
+            .contains("changed since it was approved"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_session_start_hook_runs_while_project_hook_is_untrusted() {
+        let project = TempDirGuard::new("dingo-hooks-run-untrusted");
+        let home = TempDirGuard::new("dingo-hooks-run-untrusted-home");
+        let data = TempDirGuard::new("dingo-hooks-run-untrusted-data");
+        write_hooks_file(
+            &home.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch global-ran\"\n",
+        );
+        write_hooks_file(
+            &project.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch project-ran\"\n",
+        );
+
+        let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
+        let decision = run_hooks(
+            &loaded.config,
+            HookEvent::SessionStart,
+            None,
+            "{}",
+            &project.0,
+        );
+
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(
+            project.0.join("global-ran").exists(),
+            "global hook must run"
+        );
+        assert!(
+            !project.0.join("project-ran").exists(),
+            "untrusted project hook must not run"
+        );
     }
 
     #[test]
     fn malformed_hooks_file_is_reported() {
-        let dir = TempDirGuard::new("dingo-hooks-malformed");
-        write_hooks_file(&dir.0, "this is not valid toml");
+        let home = TempDirGuard::new("dingo-hooks-malformed");
+        let project = TempDirGuard::new("dingo-hooks-malformed-project");
+        write_hooks_file(&home.0, "this is not valid toml");
 
-        let err = HooksConfig::load_with(&dir.0, None).expect_err("malformed config must fail");
+        let err = HooksConfig::load_with(&project.0, Some(&home.0), &project.0)
+            .expect_err("malformed config must fail");
         assert!(matches!(err, HooksConfigError::Parse { .. }));
     }
 
@@ -1018,119 +1153,5 @@ command = "touch skipped.txt"
             !dir.0.join("skipped.txt").exists(),
             "non-matching hooks must not run"
         );
-    }
-
-    #[test]
-    fn missing_project_hooks_file_is_trusted() {
-        let project = TempDirGuard::new("dingo-hooks-trust-absent");
-        let data = TempDirGuard::new("dingo-hooks-trust-absent-data");
-
-        assert_eq!(
-            check_project_hooks_trust(&project.0, &data.0, false).expect("check"),
-            crate::trust::TrustDecision::Trusted
-        );
-        assert!(!data.0.join("trust.json").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn modified_project_hooks_block_until_reapproved_or_bypassed() {
-        use crate::trust::{approve_trust, TrustScope};
-
-        let project = TempDirGuard::new("dingo-hooks-trust-project");
-        let data = TempDirGuard::new("dingo-hooks-trust-data");
-        let body = "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"touch ran.txt\"\n";
-        write_hooks_file(&project.0, body);
-
-        approve_trust(
-            &data.0,
-            crate::trust::TrustKind::Hook,
-            PROJECT_HOOKS_REL_PATH,
-            body.as_bytes(),
-            TrustScope::Project,
-            Some("project hooks".to_owned()),
-            1_700_000_000_000,
-        )
-        .expect("approve project hooks");
-
-        let cfg = HooksConfig::load_with(&project.0, None).expect("load hooks");
-        let payload = serde_json::json!({"tool_name": "Bash"});
-
-        let decision = run_hooks_checked(
-            &project.0,
-            Some(&data.0),
-            false,
-            &cfg,
-            HookEvent::PreToolUse,
-            Some("Bash"),
-            &payload,
-        );
-        assert_eq!(decision, HookDecision::Allow, "approved hooks must run");
-        assert!(project.0.join("ran.txt").exists());
-
-        fs::remove_file(project.0.join("ran.txt")).expect("reset marker");
-        let mut tampered = body.as_bytes().to_vec();
-        tampered[0] ^= 0x01;
-        fs::write(project.0.join(".dingo").join("hooks.toml"), &tampered).expect("tamper hooks");
-
-        let decision = run_hooks_checked(
-            &project.0,
-            Some(&data.0),
-            false,
-            &cfg,
-            HookEvent::PreToolUse,
-            Some("Bash"),
-            &payload,
-        );
-        match &decision {
-            HookDecision::Block { reason, .. } => {
-                assert!(
-                    reason.contains("untrusted/changed"),
-                    "reason must explain trust failure: {reason}"
-                );
-                assert!(
-                    reason.contains("dingo trust approve hook"),
-                    "reason must name the fix: {reason}"
-                );
-            }
-            other => panic!("expected trust block, got {other:?}"),
-        }
-        assert!(
-            !project.0.join("ran.txt").exists(),
-            "untrusted hooks must not execute"
-        );
-
-        let decision = run_hooks_checked(
-            &project.0,
-            Some(&data.0),
-            true,
-            &cfg,
-            HookEvent::PreToolUse,
-            Some("Bash"),
-            &payload,
-        );
-        assert_eq!(decision, HookDecision::Allow, "bypass must run hooks");
-        assert!(project.0.join("ran.txt").exists());
-
-        approve_trust(
-            &data.0,
-            crate::trust::TrustKind::Hook,
-            PROJECT_HOOKS_REL_PATH,
-            &tampered,
-            TrustScope::Project,
-            None,
-            1_700_000_000_001,
-        )
-        .expect("re-approve");
-        let decision = run_hooks_checked(
-            &project.0,
-            Some(&data.0),
-            false,
-            &cfg,
-            HookEvent::PreToolUse,
-            Some("Bash"),
-            &payload,
-        );
-        assert_eq!(decision, HookDecision::Allow, "re-approved hooks must run");
     }
 }

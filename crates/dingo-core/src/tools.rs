@@ -27,7 +27,9 @@ use crate::config::{
 };
 use crate::conflicts::WriteConflictRegistry;
 use crate::engine::{RunOptions, RunProgress, RunStatus};
-use crate::hooks::{run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig};
+use crate::hooks::{
+    load_for_run, run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig,
+};
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
     actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy,
@@ -907,11 +909,10 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
     out
 }
 
-/// Loads lifecycle hooks for `project_dir`; `None` when none are configured or loading fails.
+/// Loads lifecycle hooks for `project_dir`; `None` when none apply or loading fails.
 fn load_tool_hooks(project_dir: &Path) -> Option<HooksConfig> {
-    match HooksConfig::load(project_dir) {
-        Ok(cfg) if !cfg.is_empty() => Some(cfg),
-        Ok(_) => None,
+    match resolve_data_dir_for_tool() {
+        Ok(data_dir) => load_for_run(project_dir, &data_dir),
         Err(err) => {
             eprintln!("dingo: ignoring hooks config: {err}");
             None
@@ -5557,6 +5558,21 @@ mod tests {
         }
     }
 
+    /// Approves `<dir>/.dingo/hooks.toml` in the trust store `test_run_context` points at.
+    fn approve_project_hooks(dir: &Path) {
+        let content = fs::read(dir.join(crate::hooks::PROJECT_HOOKS_REL_PATH)).expect("read hooks");
+        crate::trust::approve_trust(
+            dir,
+            crate::trust::TrustKind::Hook,
+            crate::hooks::PROJECT_HOOKS_REL_PATH,
+            &content,
+            crate::trust::TrustScope::Project,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve project hooks");
+    }
+
     #[test]
     #[cfg(unix)]
     fn pre_tool_use_hook_blocks_tool_and_post_hook_runs() {
@@ -5568,6 +5584,7 @@ mod tests {
              [[hooks]]\nevent = \"PostToolUse\"\nmatcher = \"read\"\ncommand = \"touch post-ran\"\n",
         )
         .expect("write hooks");
+        approve_project_hooks(&dir.0);
         fs::write(dir.0.join("a.txt"), "hi").expect("seed");
         let _guard = enter_run_context(test_run_context(&dir.0, "hook-run"));
 

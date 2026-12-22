@@ -26,7 +26,7 @@ use crate::config::{
     RoleModelConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::hooks::{run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
+use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
 use crate::mcp::{discover_mcp_servers, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
@@ -532,20 +532,18 @@ struct RunLifecycleGuard {
 }
 
 impl RunLifecycleGuard {
-    fn start(run_id: &str, agent_name: Option<&str>, project_root: &Path, exec_dir: &Path) -> Self {
+    fn start(
+        run_id: &str,
+        agent_name: Option<&str>,
+        project_root: &Path,
+        exec_dir: &Path,
+        data_dir: &Path,
+    ) -> Self {
         let registry = WriteConflictRegistry::global();
         registry.register_run_label(run_id, agent_name.unwrap_or(run_id));
-        let hooks = match HooksConfig::load(project_root) {
-            Ok(cfg) if !cfg.is_empty() => Some(cfg),
-            Ok(_) => None,
-            Err(err) => {
-                eprintln!("dingo: ignoring hooks config: {err}");
-                None
-            }
-        };
         let guard = Self {
             run_id: run_id.to_owned(),
-            hooks,
+            hooks: load_for_run(project_root, data_dir),
             project_root: project_root.to_path_buf(),
             exec_dir: exec_dir.to_path_buf(),
         };
@@ -3041,8 +3039,13 @@ pub fn execute_queued_run_with_routing(
         eprintln!("dingo: failed to record exec dir for {run_id}: {err}");
     }
 
-    let _lifecycle_guard =
-        RunLifecycleGuard::start(&run_id, Some(&run_name), &options.project_root, &exec_dir);
+    let _lifecycle_guard = RunLifecycleGuard::start(
+        &run_id,
+        Some(&run_name),
+        &options.project_root,
+        &exec_dir,
+        &options.data_dir,
+    );
 
     on_progress(RunProgress::RunStarted {
         run_id: run_id.clone(),
@@ -3554,8 +3557,13 @@ pub fn continue_run(
         eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
     }
     let owns_worktree = !is_direct_mode && worktree_handle.is_some() && run.worktree_path.is_some();
-    let _lifecycle_guard =
-        RunLifecycleGuard::start(&run.id, run.name.as_deref(), &run.project_root, &exec_dir);
+    let _lifecycle_guard = RunLifecycleGuard::start(
+        &run.id,
+        run.name.as_deref(),
+        &run.project_root,
+        &exec_dir,
+        &options.data_dir,
+    );
 
     let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
     if !read_only && !options.follow_up_prompt.trim().is_empty() {
@@ -7758,25 +7766,43 @@ EOF
 
     #[cfg(unix)]
     #[test]
-    fn untrusted_project_session_start_hook_does_not_run() {
+    fn project_session_start_hook_runs_only_after_trust_approval() {
         let project = TempDirGuard::new("dingo-eng-hook-trust");
+        let data = TempDirGuard::new("dingo-eng-hook-trust-data");
+        let hooks = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch session-hook-ran\"\n";
         fs::create_dir_all(project.0.join(".dingo")).expect("mkdir .dingo");
-        fs::write(
-            project.0.join(".dingo/hooks.toml"),
-            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch session-hook-ran\"\n",
-        )
-        .expect("write project hooks");
+        fs::write(project.0.join(".dingo/hooks.toml"), hooks).expect("write project hooks");
+        let marker = project.0.join("session-hook-ran");
+        let start_run = || {
+            drop(RunLifecycleGuard::start(
+                "hook-trust-run",
+                None,
+                &project.0,
+                &project.0,
+                &data.0,
+            ));
+        };
 
-        drop(RunLifecycleGuard::start(
-            "hook-trust-run",
-            None,
-            &project.0,
-            &project.0,
-        ));
-
+        start_run();
         assert!(
-            !project.0.join("session-hook-ran").exists(),
+            !marker.exists(),
             "an unapproved project SessionStart hook must not execute"
+        );
+
+        crate::trust::approve_trust(
+            &data.0,
+            crate::trust::TrustKind::Hook,
+            crate::hooks::PROJECT_HOOKS_REL_PATH,
+            hooks.as_bytes(),
+            crate::trust::TrustScope::Project,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve project hooks");
+        start_run();
+        assert!(
+            marker.exists(),
+            "an approved project SessionStart hook must run"
         );
     }
 }
