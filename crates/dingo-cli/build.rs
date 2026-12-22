@@ -33,6 +33,14 @@ fn is_release_tag(tag: &str) -> bool {
 }
 
 fn main() {
+    // Windows defaults to a 1 MiB main-thread stack (vs 8 MiB on macOS/Linux);
+    // give the CLI binary an 8 MiB stack so debug/clap frames never hit STATUS_STACK_OVERFLOW.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
+
     let git_hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=DINGO_GIT_HASH={git_hash}");
 
