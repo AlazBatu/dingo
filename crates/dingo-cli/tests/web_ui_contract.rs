@@ -7,16 +7,22 @@
 
 const UI: &str = include_str!("../src/web/index.html");
 
-fn script() -> &'static str {
-    let start = UI.find("<script>").expect("inline script start") + "<script>".len();
-    let end = UI[start..].find("</script>").expect("inline script end") + start;
-    &UI[start..end]
+fn ui_lf() -> String {
+    UI.replace("\r\n", "\n")
 }
 
-fn assignment_line(name: &str) -> &'static str {
+fn script() -> String {
+    let ui = ui_lf();
+    let start = ui.find("<script>").expect("inline script start") + "<script>".len();
+    let end = ui[start..].find("</script>").expect("inline script end") + start;
+    ui[start..end].to_owned()
+}
+
+fn assignment_line(name: &str) -> String {
     script()
         .lines()
         .find(|line| line.trim_start().starts_with(&format!("var {name} =")))
+        .map(str::to_owned)
         .unwrap_or_else(|| panic!("{name} assignment"))
 }
 
@@ -216,10 +222,11 @@ fn settings_page_has_left_nav_and_all_sections() {
     assert!(span.contains("function renderAboutPane("));
     assert!(span.contains("aria-selected"));
     assert!(span.contains("aria-current"));
-    assert!(UI.contains("scrollbar-width: thin"));
-    let media = UI
+    let ui = ui_lf();
+    assert!(ui.contains("scrollbar-width: thin"));
+    let media = ui
         .find("@media (max-width: 720px) {\n      .settings-backdrop")
-        .or_else(|| UI.find(".settings-nav {\n        flex-direction: row"))
+        .or_else(|| ui.find(".settings-nav {\n        flex-direction: row"))
         .expect("responsive settings nav collapse");
     assert!(media > 0);
 }
