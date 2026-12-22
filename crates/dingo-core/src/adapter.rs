@@ -3210,7 +3210,8 @@ mod tests {
         use crate::permissions::PermissionMode;
         assert_eq!(
             agy_permission_args(false, PermissionMode::Auto),
-            vec!["--dangerously-skip-permissions"]
+            vec!["--mode", "accept-edits"],
+            "Auto must gate agy like the other CLIs, never skip its permission prompts"
         );
         assert_eq!(
             agy_permission_args(true, PermissionMode::Auto),
@@ -3475,7 +3476,7 @@ mod tests {
         let alpha = resolve_agy_permission_args(Some(&ctx(crate::actor::ActorContext::alpha())));
         assert_eq!(alpha, vec!["--mode", "plan"]);
         let user = resolve_agy_permission_args(Some(&ctx(crate::actor::ActorContext::user())));
-        assert_eq!(user, vec!["--dangerously-skip-permissions"]);
+        assert_eq!(user, vec!["--mode", "accept-edits"]);
     }
 
     fn delegate_ctx(handler: bool) -> crate::tools::ToolRunContext {
