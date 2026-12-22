@@ -5582,6 +5582,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn untrusted_project_tool_hooks_do_not_run() {
+        let dir = TempDirGuard::new("dingo-tools-untrusted-hooks");
+        fs::create_dir_all(dir.0.join(".dingo")).expect("mkdir");
+        fs::write(
+            dir.0.join(".dingo/hooks.toml"),
+            "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"touch pre-ran; exit 2\"\n",
+        )
+        .expect("write hooks");
+        let _guard = enter_run_context(test_run_context(&dir.0, "untrusted-hook-run"));
+
+        let out = execute_tool(&dir.0, "write", &json!({ "path": "b.txt", "content": "x" }));
+
+        assert!(!out.is_error, "{}", out.output);
+        assert!(dir.0.join("b.txt").exists());
+        assert!(
+            !dir.0.join("pre-ran").exists(),
+            "an unapproved project PreToolUse hook must not execute"
+        );
+    }
+
+    #[test]
     fn concurrent_runs_writing_same_file_get_conflict_warning() {
         let dir = TempDirGuard::new("dingo-tools-conflict");
         let registry = WriteConflictRegistry::global();
