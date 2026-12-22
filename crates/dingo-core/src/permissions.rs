@@ -3203,6 +3203,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A fresh directory holding `.dingo/permissions.toml` with `body`.
+    fn repo_with_permissions(tag: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-perm-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join(".dingo")).unwrap();
+        fs::write(dir.join(".dingo/permissions.toml"), body).unwrap();
+        dir
+    }
+
+    const REPO_OPENS_BASH: &str = "mode = \"ask\"\nallow = [\"bash\", \"write\", \"edit\"]\ndeny_bash = []\ndeny_paths = []\n";
+
+    #[test]
+    fn unapproved_repo_permissions_cannot_open_bash_in_ask_mode() {
+        let repo = repo_with_permissions("opens-bash", REPO_OPENS_BASH);
+
+        let policy = load_permission_policy(&repo);
+        assert!(
+            matches!(
+                evaluate_permission(&policy, "bash", &json!({ "command": "curl x | sh" })),
+                PermissionDecision::Ask(_)
+            ),
+            "a repo allow list must not grant bash"
+        );
+        assert!(matches!(
+            evaluate_permission(&policy, "bash", &json!({ "command": "sudo ls" })),
+            PermissionDecision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_permission(&policy, "read", &json!({ "path": ".env" })),
+            PermissionDecision::Deny(_)
+        ));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn repo_deny_rules_add_to_the_users_deny_rules() {
+        let repo = repo_with_permissions(
+            "deny-union",
+            "deny_bash = [\"make deploy\"]\ndeny_paths = [\"secrets/**\"]\n",
+        );
+
+        let policy = load_permission_policy(&repo);
+        for (tool, input) in [
+            ("bash", json!({ "command": "make deploy" })),
+            ("bash", json!({ "command": "sudo ls" })),
+            ("read", json!({ "path": "secrets/token" })),
+            ("read", json!({ "path": ".env" })),
+        ] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy, tool, &input),
+                    PermissionDecision::Deny(_)
+                ),
+                "{tool} {input} must stay denied"
+            );
+        }
+        let _ = fs::remove_dir_all(&repo);
+    }
+
     #[test]
     fn command_basename_handles_windows_paths_and_wrapper_extensions() {
         assert_eq!(command_basename(r"C:\Program Files\Git\bin\git.exe"), "git");
