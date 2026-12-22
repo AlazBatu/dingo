@@ -72,6 +72,10 @@ pub mod workspace;
 pub use role_names::{legacy_role_alias, role_display_name, role_id_for_name};
 pub use workspace::shared_cargo_target_dir;
 
+#[cfg(test)]
+#[path = "../tests/common/isolated_home.rs"]
+mod isolated_home;
+
 /// Serializes tests that mutate the process-global `CARGO_TARGET_DIR` environment variable.
 #[cfg(test)]
 pub(crate) static CARGO_TARGET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

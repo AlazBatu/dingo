@@ -2,6 +2,9 @@
 
 mod attach;
 mod eval_cmd;
+#[cfg(test)]
+#[path = "../../dingo-core/tests/common/isolated_home.rs"]
+mod isolated_home;
 mod pr_cmd;
 mod schedule_cmd;
 mod session_tools;

@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "common/isolated_home.rs"]
+mod isolated_home;
+
 // Script a bidirectional app-server. Commands in the transcript are data only.
 const SERVER: &str = r#"#!/bin/sh
 set -eu
