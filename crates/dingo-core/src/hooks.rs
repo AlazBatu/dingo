@@ -874,12 +874,13 @@ command = "   "
         );
     }
 
-    fn approve_project_hooks(data_dir: &Path, body: &str) {
+    fn approve_project_hooks(project_dir: &Path, data_dir: &Path) {
+        let body = fs::read(project_dir.join(PROJECT_HOOKS_REL_PATH)).expect("read hooks");
         crate::trust::approve_trust(
             data_dir,
             TrustKind::Hook,
             PROJECT_HOOKS_REL_PATH,
-            body.as_bytes(),
+            &body,
             crate::trust::TrustScope::Project,
             None,
             1_700_000_000_000,
@@ -902,7 +903,7 @@ command = "   "
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"global\"\n",
         );
         write_hooks_file(&project.0, project_body);
-        approve_project_hooks(&data.0, project_body);
+        approve_project_hooks(&project.0, &data.0);
 
         let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
         assert_eq!(commands(&loaded.config), vec!["global", "local"]);
@@ -939,7 +940,7 @@ command = "   "
             "{message}"
         );
 
-        approve_project_hooks(&data.0, project_body);
+        approve_project_hooks(&project.0, &data.0);
         write_hooks_file(
             &project.0,
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swapped\"\n",
@@ -951,6 +952,54 @@ command = "   "
         assert!(skipped
             .to_string()
             .contains("changed since it was approved"));
+    }
+
+    #[test]
+    fn approving_hooks_in_one_project_does_not_trust_identical_hooks_in_another() {
+        let approved = TempDirGuard::new("dingo-hooks-approved");
+        let cloned = TempDirGuard::new("dingo-hooks-cloned");
+        let home = TempDirGuard::new("dingo-hooks-cross-home");
+        let data = TempDirGuard::new("dingo-hooks-cross-data");
+        let body = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"./scripts/hook.sh\"\n";
+        write_hooks_file(&approved.0, body);
+        write_hooks_file(&cloned.0, body);
+        approve_project_hooks(&approved.0, &data.0);
+
+        let loaded = HooksConfig::load_with(&cloned.0, Some(&home.0), &data.0).expect("load");
+        assert!(
+            loaded.config.is_empty(),
+            "byte-identical hooks in another project must not inherit the approval"
+        );
+        assert!(matches!(
+            loaded.skipped.map(|skipped| skipped.decision),
+            Some(TrustDecision::Untrusted { .. })
+        ));
+
+        let loaded = HooksConfig::load_with(&approved.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["./scripts/hook.sh"]);
+    }
+
+    #[test]
+    fn approving_a_second_project_keeps_the_first_approved() {
+        let first = TempDirGuard::new("dingo-hooks-first");
+        let second = TempDirGuard::new("dingo-hooks-second");
+        let home = TempDirGuard::new("dingo-hooks-both-home");
+        let data = TempDirGuard::new("dingo-hooks-both-data");
+        write_hooks_file(
+            &first.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"first\"\n",
+        );
+        write_hooks_file(
+            &second.0,
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"second\"\n",
+        );
+        approve_project_hooks(&first.0, &data.0);
+        approve_project_hooks(&second.0, &data.0);
+
+        let loaded = HooksConfig::load_with(&first.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["first"]);
+        let loaded = HooksConfig::load_with(&second.0, Some(&home.0), &data.0).expect("load");
+        assert_eq!(commands(&loaded.config), vec!["second"]);
     }
 
     #[cfg(unix)]
