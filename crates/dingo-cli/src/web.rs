@@ -7391,6 +7391,23 @@ mod tests {
     }
 
     #[test]
+    fn another_local_user_cannot_read_or_start_runs() {
+        let dir = temp_data_dir("no-key");
+        seed_run(&dir);
+        let addr = start_server(&dir);
+        let host = addr.to_string();
+        for path in ["/api/status", "/api/runs", "/api/runs/run12345/events"] {
+            let resp = raw_request(addr, &host, path);
+            assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp}");
+            assert!(!resp.contains("test prompt"), "{path}: {resp}");
+        }
+        for path in ["/api/runs", "/api/mcp", "/api/approvals/request"] {
+            let resp = raw_post(addr, &host, None, path, "{}");
+            assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp}");
+        }
+    }
+
+    #[test]
     fn bot_api_preserves_history_and_rejects_stale_updates() {
         let dir = temp_data_dir("profile-edit");
         let create = r#"{"action":"save","id":"atlas","profile":{"name":"Atlas","role":"Hunter","skills":["rust"]}}"#;
