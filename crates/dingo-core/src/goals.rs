@@ -43,7 +43,7 @@ impl Default for GoalOptions {
             allow_no_verify: false,
             max_iterations: 8,
             max_no_progress: 2,
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             worker: None,
             model: None,
         }
@@ -147,7 +147,10 @@ pub fn resolve_goal_backend(
         } else {
             None
         };
-        if let Some(ov) = role_overrides.get(&parent.role_name.to_ascii_lowercase()) {
+        let parent_canonical = crate::role_id_for_name(&parent.role_name).to_ascii_lowercase();
+        if let Some(ov) = role_overrides.get(&parent_canonical).or_else(|| {
+            crate::legacy_role_alias(&parent_canonical).and_then(|alias| role_overrides.get(alias))
+        }) {
             if let Some(ov_w) = ov.worker {
                 if ov_w != w && ov.model.is_none() {
                     m = None;
@@ -164,10 +167,19 @@ pub fn resolve_goal_backend(
             }
         }
         (w, m)
-    } else if let Some(ov) = role_overrides.get(&goal_role.to_ascii_lowercase()) {
+    } else if let Some(ov) = role_overrides
+        .get(&crate::role_id_for_name(goal_role).to_ascii_lowercase())
+        .or_else(|| {
+            let c = crate::role_id_for_name(goal_role).to_ascii_lowercase();
+            crate::legacy_role_alias(&c).and_then(|alias| role_overrides.get(alias))
+        })
+    {
         resolve_role_with_override(config, ov, goal_role)
-    } else if let Some(ov) = role_overrides.get("orchestrator") {
-        resolve_role_with_override(config, ov, "orchestrator")
+    } else if let Some(ov) = role_overrides
+        .get("alpha")
+        .or_else(|| role_overrides.get("orchestrator"))
+    {
+        resolve_role_with_override(config, ov, "alpha")
     } else {
         config.resolve_role(goal_role)
     };
@@ -777,8 +789,8 @@ pub fn verify_goal_record_cancellable(
             if flag.load(Ordering::Relaxed) {
                 return Err("verification cancelled by user".to_owned());
             }
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(command).current_dir(&exec_dir);
+            let mut cmd = crate::process::shell_command(command);
+            cmd.current_dir(&exec_dir);
             let output =
                 run_command_capture(cmd, &cmd_opts, Some(flag)).map_err(|e| e.to_string())?;
             if output.cancelled {
@@ -883,6 +895,7 @@ pub fn execute_goal_direct_cancellable(
         &|_iter, prompt, iter_parent| {
             let store = SqliteStore::open(&store_path).map_err(|e| e.to_string())?;
             let run_opts = RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: project_root.to_path_buf(),
                 data_dir: data_dir.to_path_buf(),
                 parent_run_id: iter_parent,
@@ -951,6 +964,10 @@ mod tests {
     fn insert_dummy_run(store: &SqliteStore, id: &str, parent: Option<&str>) -> RunRecord {
         let r = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(str::to_owned),
             role_name: "worker".to_owned(),
@@ -966,6 +983,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: Some(format!("done {id}")),
@@ -1008,7 +1026,7 @@ mod tests {
             verify_command: None,
             max_iterations: 5,
             max_no_progress: 2,
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             worker: None,
             ..GoalOptions::default()
         };
@@ -1310,9 +1328,10 @@ mod tests {
         root2.id = "root-git-real".to_owned();
         store2.insert_run(&root2).expect("insert git root");
 
+        let verify_ok = if cfg!(windows) { "exit 0" } else { "true" };
         let opts = GoalOptions {
             goal: "Edit README".to_owned(),
-            verify_command: Some("true".to_owned()),
+            verify_command: Some(verify_ok.to_owned()),
             max_iterations: 3,
             max_no_progress: 2,
             ..GoalOptions::default()
@@ -1332,7 +1351,7 @@ mod tests {
                 rec.worktree_path = Some(repo.clone());
                 Ok(rec)
             },
-            &|rec| verify_goal_record(&db_path, &repo, rec, Some("true"), &[], false),
+            &|rec| verify_goal_record(&db_path, &repo, rec, Some(verify_ok), &[], false),
         )
         .expect("goal run");
 
@@ -1532,11 +1551,16 @@ mod tests {
             trigger.store(true, Ordering::Relaxed);
         });
 
+        let slow_command = if cfg!(windows) {
+            "ping -n 11 127.0.0.1 > nul"
+        } else {
+            "sleep 10"
+        };
         let err = verify_goal_record_cancellable(
             &db_path,
             &dir.0,
             &rec,
-            Some("sleep 10"),
+            Some(slow_command),
             &[],
             false,
             Some(&cancel_flag),

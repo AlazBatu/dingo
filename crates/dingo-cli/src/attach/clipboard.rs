@@ -55,8 +55,8 @@ fn pipe_into(command: &mut Command, text: &str) -> Result<(), String> {
 
 /// Copies `text` to the system clipboard without any TUI borders.
 ///
-/// Returns the backend that handled the copy (`"pbcopy"`, `"wl-copy"`,
-/// `"xclip"`, `"xsel"`, or `"OSC 52"`).
+/// Returns the backend that handled the copy (`"pbcopy"`, `"clip"`,
+/// `"wl-copy"`, `"xclip"`, `"xsel"`, or `"OSC 52"`).
 pub(crate) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     #[cfg(target_os = "macos")]
     {
@@ -65,7 +65,14 @@ pub(crate) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if pipe_into(&mut Command::new("clip"), text).is_ok() {
+            return Ok("clip");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let attempts: [(&'static str, &[&str]); 3] = [
             ("wl-copy", &[]),

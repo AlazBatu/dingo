@@ -85,7 +85,7 @@ pub struct RunRow {
 }
 
 pub(crate) fn project_label(root: &Path) -> String {
-    let home = std::env::var("HOME").ok();
+    let home = crate::home_dir().and_then(|p| p.to_str().map(str::to_owned));
     super::text::tilde_path(&root.display().to_string(), home.as_deref())
 }
 
@@ -393,11 +393,14 @@ const CARD_MARKER_WIDTH: usize = 2;
 
 /// Role-based accent color used for card borders and role tags.
 pub fn role_accent(role: &str) -> Color {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => theme::accent(),
-        "planner" => Color::Cyan,
-        "reviewer" => Color::Magenta,
-        "worker" => Color::LightBlue,
+    match dingo_core::role_id_for_name(role)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "alpha" => theme::accent(),
+        "scout" => Color::Cyan,
+        "watchdog" => Color::Magenta,
+        "hunter" => Color::LightBlue,
         "adviser" | "advisor" => Color::LightGreen,
         _ => Color::LightCyan,
     }
@@ -783,10 +786,7 @@ pub fn render_subagent_graph(
         lines.push(Line::from(Span::styled(
             format!(
                 "  {}",
-                truncate(
-                    "Use `/spawn <task>` or ask the orchestrator.",
-                    width.saturating_sub(2)
-                )
+                truncate("Use `/spawn <task>` or ask Alpha.", width.saturating_sub(2))
             ),
             Style::default().fg(Color::DarkGray),
         )));

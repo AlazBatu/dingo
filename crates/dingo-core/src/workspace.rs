@@ -256,6 +256,82 @@ pub fn worktree_changed_paths(handle: &WorktreeHandle) -> Result<Vec<String>, Wo
     Ok(paths)
 }
 
+/// The base a run's branch is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffBase {
+    pub name: String,
+    /// The recorded base branch, when it no longer exists and `name` stands in for it.
+    pub missing: Option<String>,
+}
+
+/// Why a run's changes cannot be shown.
+#[derive(Debug, Error)]
+pub enum DiffBaseError {
+    #[error("The branch '{0}' no longer exists, so its changes cannot be shown.")]
+    BranchMissing(String),
+    #[error("The base branch '{0}' no longer exists, and this repository has no default branch to compare with.")]
+    BaseMissing(String),
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+}
+
+/// Picks the base to diff `branch` against. Base branches are often merged and deleted while
+/// the run stays, so a missing one falls back to the repository's default branch.
+pub fn resolve_diff_base(
+    repo_root: &Path,
+    recorded: &str,
+    branch: &str,
+) -> Result<DiffBase, DiffBaseError> {
+    let resolves = |name: &str| {
+        let commit = format!("{name}^{{commit}}");
+        run_git(
+            repo_root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit,
+            ],
+        )
+        .is_ok()
+    };
+    if !resolves(branch) {
+        // A deleted project folder must not be reported as a deleted branch.
+        run_git(repo_root, &["rev-parse", "--git-dir"])?;
+        return Err(DiffBaseError::BranchMissing(branch.to_owned()));
+    }
+    if resolves(recorded) {
+        return Ok(DiffBase {
+            name: recorded.to_owned(),
+            missing: None,
+        });
+    }
+    // Runs merge into local branches, which may be far ahead of `origin`, so the local copy of
+    // the default branch gives the smaller, true diff.
+    let remote_default = run_git(
+        repo_root,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .unwrap_or_else(|_| "main".to_owned());
+    let local_default = remote_default.strip_prefix("origin/").unwrap_or("main");
+    let stand_in = [local_default, &remote_default, "main", "master"]
+        .into_iter()
+        .find(|name| resolves(name));
+    match stand_in {
+        Some(name) => Ok(DiffBase {
+            name: name.to_owned(),
+            missing: Some(recorded.to_owned()),
+        }),
+        None => Err(DiffBaseError::BaseMissing(recorded.to_owned())),
+    }
+}
+
 /// Returns the `git diff` (or `--stat`) between `base_ref` and `branch_name`.
 pub fn diff_worktree_branch(
     repo_root: &Path,
@@ -351,8 +427,48 @@ fn summarize_porcelain(porcelain: &str) -> String {
     out
 }
 
+// Keep locks outside tracked files. Linked worktrees have distinct git dirs and
+// share one common dir. Closing the file releases the OS lock even after a crash.
+fn git_lock(dir: &Path, flag: &str, name: &str) -> Result<fs::File, WorkspaceError> {
+    let git_dir = run_git(dir, &["rev-parse", flag])?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(git_dir).join(name))?;
+    crate::process::lock_file_exclusive(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn lock_writer(path: &Path) -> Result<fs::File, WorkspaceError> {
+    git_lock(path, "--absolute-git-dir", "dingo-writer.lock")
+}
+
+fn merge_locks(
+    repo: &Path,
+    wt: Option<&Path>,
+) -> Result<(Option<fs::File>, fs::File), WorkspaceError> {
+    let writer = wt.filter(|p| p.exists()).map(lock_writer).transpose()?;
+    Ok((
+        writer,
+        git_lock(repo, "--git-common-dir", "dingo-merge.lock")?,
+    ))
+}
+
 /// Merges `branch_name` into `base_branch` (optionally squashing commits), then cleans up worktree and branch.
 pub fn merge_worktree_branch_with_options(
+    repo_root: &Path,
+    worktree_path: Option<&Path>,
+    branch_name: &str,
+    base_branch: &str,
+    squash: bool,
+) -> Result<(), WorkspaceError> {
+    let _locks = merge_locks(repo_root, worktree_path)?;
+    merge_locked(repo_root, worktree_path, branch_name, base_branch, squash)
+}
+
+fn merge_locked(
     repo_root: &Path,
     worktree_path: Option<&Path>,
     branch_name: &str,
@@ -574,6 +690,17 @@ pub fn process_merge_queue(
 ) -> Vec<MergeQueueOutcome> {
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
+        let _locks = match merge_locks(repo_root, Some(&item.worktree_path)) {
+            Ok(locks) => locks,
+            Err(err) => {
+                outcomes.push(MergeQueueOutcome {
+                    run_id: item.run_id.clone(),
+                    branch_name: item.branch_name.clone(),
+                    status: MergeQueueStatus::Error(err.to_string()),
+                });
+                continue;
+            }
+        };
         if item.worktree_path.exists() {
             if let Err(err) = run_git(&item.worktree_path, &["rebase", &item.base_branch]) {
                 let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
@@ -608,7 +735,7 @@ pub fn process_merge_queue(
         } else {
             None
         };
-        match merge_worktree_branch_with_options(
+        match merge_locked(
             repo_root,
             wt_opt,
             &item.branch_name,
@@ -916,17 +1043,30 @@ pub fn run_verification_commands_with_options_in_project(
                 extra_writable.push(target.clone());
             }
         }
-        let (shell, shell_args) = crate::sandbox::wrap_shell_command(
+        let (shell_program, shell_command_args) = crate::process::shell_program_and_args(command);
+        let (shell, shell_args) = match crate::sandbox::wrap_shell_command(
             sandbox_cfg.mode,
             sandbox_cfg.network,
             dir,
             &extra_writable,
-            "sh",
-            &["-c".to_owned(), command.clone()],
-        );
+            &shell_program,
+            &shell_command_args,
+        ) {
+            Ok(wrapped) => wrapped,
+            Err(err) => {
+                results.push(VerificationResult {
+                    command: command.clone(),
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: format!("cannot run sandboxed verification command: {err}"),
+                    passed: false,
+                });
+                break;
+            }
+        };
 
-        let mut cmd = Command::new(shell);
-        cmd.args(shell_args).current_dir(dir);
+        let mut cmd = crate::process::command_from_shell_parts(&shell, &shell_args);
+        cmd.current_dir(dir);
         if let Some(target) = &shared_target {
             cmd.env("CARGO_TARGET_DIR", target);
         }
@@ -1108,6 +1248,7 @@ mod tests {
         assert_eq!(MergePolicy::default(), MergePolicy::ManualApproval);
     }
 
+    #[cfg(unix)]
     #[test]
     fn runs_passing_and_failing_verification_commands() {
         let dir = env::temp_dir();
@@ -1123,6 +1264,25 @@ mod tests {
         assert!(!results[1].passed);
         assert_eq!(results[1].exit_code, 1);
         assert_eq!(results[1].stderr.trim(), "oops");
+    }
+
+    #[test]
+    fn second_writer_waits_until_first_releases_the_worktree() {
+        let repo = TempDirGuard::new("dingo-writer");
+        run_git(&repo.0, &["init", "-b", "main"]).unwrap();
+        let first = lock_writer(&repo.0).unwrap();
+        let dir = repo.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            tx.send(false).unwrap();
+            let _guard = lock_writer(&dir).unwrap();
+            tx.send(true).unwrap();
+        });
+        assert!(!rx.recv().unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(first);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        second.join().unwrap();
     }
 
     #[test]
@@ -1624,6 +1784,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn verification_with_options_times_out_and_kills_process_group() {
         let dir = env::temp_dir();
@@ -1650,6 +1811,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn verification_with_options_cancels_and_kills_process_group() {
         let dir = env::temp_dir();
@@ -1705,5 +1867,60 @@ mod tests {
         );
 
         assert_eq!(summarize_porcelain("\n"), "no paths reported");
+    }
+
+    #[test]
+    fn diff_base_falls_back_when_the_recorded_branch_was_deleted() {
+        let repo = TempDirGuard::new("dingo-diff-base");
+        let git = |args: &[&str]| run_git(&repo.0, args).expect("git");
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Dingo Test"]);
+        git(&["commit", "--allow-empty", "-m", "initial"]);
+        git(&["branch", "phase-3"]);
+        git(&["branch", "dingo/run"]);
+        let base = |name: &str, missing: Option<&str>| DiffBase {
+            name: name.to_owned(),
+            missing: missing.map(str::to_owned),
+        };
+        let resolve = |recorded: &str| resolve_diff_base(&repo.0, recorded, "dingo/run");
+
+        assert_eq!(resolve("phase-3").unwrap(), base("phase-3", None));
+        git(&["branch", "-D", "phase-3"]);
+        let refs = git(&["for-each-ref"]);
+        assert_eq!(resolve("phase-3").unwrap(), base("main", Some("phase-3")));
+
+        git(&["update-ref", "refs/remotes/origin/trunk", "main"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
+        assert_eq!(
+            resolve("phase-3").unwrap(),
+            base("origin/trunk", Some("phase-3"))
+        );
+        git(&["branch", "trunk", "main"]);
+        assert_eq!(resolve("phase-3").unwrap(), base("trunk", Some("phase-3")));
+        git(&["branch", "-D", "trunk"]);
+        // A default that points nowhere is skipped, not reported.
+        git(&["update-ref", "-d", "refs/remotes/origin/trunk"]);
+        assert_eq!(resolve("phase-3").unwrap(), base("main", Some("phase-3")));
+        git(&["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+        assert_eq!(git(&["for-each-ref"]), refs, "refs must stay untouched");
+
+        git(&["branch", "-m", "main", "trunk"]);
+        assert!(matches!(
+            resolve("phase-3"),
+            Err(DiffBaseError::BaseMissing(name)) if name == "phase-3"
+        ));
+        assert!(matches!(
+            resolve_diff_base(&repo.0, "trunk", "dingo/gone"),
+            Err(DiffBaseError::BranchMissing(name)) if name == "dingo/gone"
+        ));
+        assert!(matches!(
+            resolve_diff_base(&repo.0.join("missing"), "trunk", "dingo/run"),
+            Err(DiffBaseError::Workspace(_))
+        ));
     }
 }

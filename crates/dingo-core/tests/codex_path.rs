@@ -1,3 +1,5 @@
+// Genuine Unix-only case: the fixture CLIs are POSIX shell scripts and the test
+// assumes POSIX executable permissions and `/usr/bin:/bin` layout.
 #![cfg(unix)]
 
 use std::fs;
@@ -66,7 +68,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"nvm-test"}'
         cancel_flag: None,
         permission_policy: Default::default(),
         approval_handler: None,
-        delegate_only: false,
+        actor: dingo_core::actor::ActorContext::user(),
     });
     let request = AdapterRequest {
         prompt: "ping".into(),

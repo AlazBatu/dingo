@@ -294,6 +294,8 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+ "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -316,7 +318,9 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "ureq",
+ "url",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

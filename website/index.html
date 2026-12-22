@@ -242,7 +242,8 @@
             <h2 id="install-title">One line, then you are local.</h2>
             <p class="section-lead">
               The install script detects macOS or Linux on arm64 or x86_64, downloads the matching
-              release tarball, and writes the binary atomically to <code>~/.cargo/bin</code> or
+              unsigned CLI archive (<code>dingo-cli-&lt;version&gt;-&lt;platform&gt;-&lt;arch&gt;-unsigned.tar.gz</code>),
+              and writes the binary atomically to <code>~/.cargo/bin</code> or
               <code>/usr/local/bin</code>.
             </p>
           </div>
@@ -256,9 +257,10 @@
           <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
 
           <p class="install-note">
-            Release tarballs are not published yet. Until they are, build from a checkout with
-            <code>./scripts/install-local.sh</code>. The script also accepts <code>DINGO_VERSION</code>,
-            <code>DINGO_TARBALL_URL</code>, and <code>DINGO_INSTALL_DIR</code>.
+            Release archives are not published yet, so the download URLs return 404 until they are
+            uploaded. Until then, build from a checkout with <code>./scripts/install-local.sh</code>.
+            The script also accepts <code>DINGO_VERSION</code>, <code>DINGO_TARBALL_URL</code>, and
+            <code>DINGO_INSTALL_DIR</code>.
           </p>
         </div>
       </div>

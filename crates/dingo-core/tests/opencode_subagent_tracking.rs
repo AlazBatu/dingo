@@ -1,7 +1,9 @@
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use common::offline_opencode_stub;
 use dingo_core::adapter::{AdapterRequest, AgentEvent, CliAdapter, CliKind, OpenCodeAdapter};
 use dingo_core::engine::RunStatus;
 use dingo_core::store::{RunRecord, SqliteStore};
@@ -32,6 +34,10 @@ fn make_run(
 ) -> RunRecord {
     RunRecord {
         routing: None,
+        bot_id: None,
+        bot_revision_id: None,
+        project_id: None,
+        trigger: None,
         id: id.to_owned(),
         parent_run_id: parent.map(str::to_owned),
         role_name: role.to_owned(),
@@ -47,6 +53,7 @@ fn make_run(
         cache_write_tokens: 0,
         session_id: None,
         compacted_context: None,
+        context_used: None,
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_000_000,
         summary: None,
@@ -75,17 +82,11 @@ fn opencode_orchestrator_denies_native_subagent_and_tracks_parent_child_run() {
         ))
         .expect("insert parent run");
 
-    // Fake `opencode` binary that captures OPENCODE_CONFIG_CONTENT and emits valid JSON lines.
+    // Portable fake `opencode` binary that captures OPENCODE_CONFIG_CONTENT and emits JSON lines.
     let cfg_dump = tmp.0.join("opencode_cfg.json");
-    let fake_bin = tmp.0.join("fake-opencode");
-    let script = format!(
-        "#!/bin/sh\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > \"{}\"\nprintf '{{\"type\":\"text\",\"part\":{{\"text\":\"delegating via dingo dispatch --parent\"}}}}\\n'\n",
-        cfg_dump.display()
-    );
-    fs::write(&fake_bin, script).expect("write fake opencode");
-    let mut perms = fs::metadata(&fake_bin).expect("meta").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_bin, perms).expect("chmod");
+    let fake_bin = offline_opencode_stub().to_path_buf();
+    std::env::set_var("DINGO_STUB_CFG_DUMP", &cfg_dump);
+    std::env::set_var("DINGO_STUB_TEXT", "delegating via dingo dispatch --parent");
 
     let adapter = OpenCodeAdapter::with_binary(fake_bin);
     let req = AdapterRequest {
@@ -95,13 +96,14 @@ fn opencode_orchestrator_denies_native_subagent_and_tracks_parent_child_run() {
     };
 
     let mut seen_text = String::new();
-    adapter
-        .run(&req, &mut |ev| {
-            if let AgentEvent::TextDelta { text } = ev {
-                seen_text.push_str(&text);
-            }
-        })
-        .expect("fake opencode adapter run");
+    let run_result = adapter.run(&req, &mut |ev| {
+        if let AgentEvent::TextDelta { text } = ev {
+            seen_text.push_str(&text);
+        }
+    });
+    std::env::remove_var("DINGO_STUB_CFG_DUMP");
+    std::env::remove_var("DINGO_STUB_TEXT");
+    run_result.expect("fake opencode adapter run");
     assert!(seen_text.contains("dingo dispatch --parent"));
 
     // Verify OpenCode received config denying native `subagent` and `task` tools.
@@ -109,6 +111,9 @@ fn opencode_orchestrator_denies_native_subagent_and_tracks_parent_child_run() {
     let parsed: serde_json::Value = serde_json::from_str(&raw_cfg).expect("parse config json");
     assert_eq!(parsed["permission"]["subagent"], "deny");
     assert_eq!(parsed["permission"]["task"], "deny");
+    if let Some(mcp) = parsed.get("mcp") {
+        assert!(mcp.is_object(), "mcp key must be an object when present");
+    }
 
     // Simulate `dingo dispatch --parent <parent_id>` child creation and verify tracking + cancel.
     let child_id = "child-opencode-run-001";

@@ -2,14 +2,17 @@
 //!
 //! Aggregates [`RunRecord`] slices into per-(task_kind, worker, model) and per-(worker, model)
 //! performance entries, computing success/failure/cancellation rates, mean and median duration,
-//! token usage, self-contained USD cost estimates, and a weighted 0–100 composite score.
+//! token usage, USD cost estimates from [`crate::cost`], and a weighted 0–100 composite score.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::user_home_dir;
+use crate::cost::estimate_run_cost_with_home;
 use crate::engine::RunStatus;
-use crate::routing::{classify_task_kind, default_candidates, TaskKind};
+use crate::routing::{classify_task_kind, TaskKind};
 use crate::store::RunRecord;
 
 const WEIGHT_SUCCESS: f64 = 0.60;
@@ -54,6 +57,10 @@ pub struct AgentPerfReport {
 
 /// Builds a deterministic [`AgentPerfReport`] from historical `runs`.
 pub fn build_perf_report(runs: &[RunRecord]) -> AgentPerfReport {
+    build_perf_report_with_home(user_home_dir().as_deref(), runs)
+}
+
+fn build_perf_report_with_home(home: Option<&Path>, runs: &[RunRecord]) -> AgentPerfReport {
     if runs.is_empty() {
         return AgentPerfReport::default();
     }
@@ -66,7 +73,7 @@ pub fn build_perf_report(runs: &[RunRecord]) -> AgentPerfReport {
         let task_kind: TaskKind = classify_task_kind(&run.prompt);
         let duration_ms = run.updated_at_ms.saturating_sub(run.created_at_ms).max(0) as u64;
         let tokens = total_run_tokens(run);
-        let estimated_usd = estimate_run_usd(&worker, &model, run);
+        let estimated_usd = estimate_run_cost_with_home(home, run).estimated_usd;
 
         let task_label = task_kind.as_str();
         let task_agent_key = format!("{task_label}:{worker}:{model}");
@@ -243,69 +250,6 @@ fn sort_entries(entries: &mut [AgentPerfEntry]) {
     });
 }
 
-fn estimate_run_usd(worker: &str, model: &str, run: &RunRecord) -> f64 {
-    let (input_rate, output_rate) = model_rates_per_mtok(worker, model);
-    let cache_read_rate = input_rate * 0.10;
-    let cache_write_rate = input_rate * 1.25;
-    (run.input_tokens as f64 * input_rate
-        + run.output_tokens as f64 * output_rate
-        + run.cache_read_tokens as f64 * cache_read_rate
-        + run.cache_write_tokens as f64 * cache_write_rate)
-        / 1_000_000.0
-}
-
-/// Self-contained token pricing (USD per 1M input/output tokens) without relying on `crate::cost`.
-fn model_rates_per_mtok(worker: &str, model: &str) -> (f64, f64) {
-    let worker_norm = worker.trim().to_ascii_lowercase();
-    let model_norm = model.trim().to_ascii_lowercase();
-
-    if worker_norm == "ollama" || model_norm.contains("ollama") || model_norm.contains("local") {
-        return (0.0, 0.0);
-    }
-
-    if model_norm != FALLBACK_MODEL {
-        if let Some(candidate) = default_candidates().into_iter().find(|c| {
-            let cand_model = c.model.to_ascii_lowercase();
-            cand_model == model_norm
-                || cand_model.contains(&model_norm)
-                || model_norm.contains(&cand_model)
-        }) {
-            return (
-                candidate.input_cost_per_mtok,
-                candidate.output_cost_per_mtok,
-            );
-        }
-    }
-
-    if model_norm.contains("opus") {
-        (15.0, 75.0)
-    } else if model_norm.contains("sonnet") {
-        (3.0, 15.0)
-    } else if model_norm.contains("haiku") {
-        (0.80, 4.0)
-    } else if model_norm.contains("flash") {
-        (0.30, 2.50)
-    } else if model_norm.contains("gemini") {
-        (1.25, 10.0)
-    } else if model_norm.contains("deepseek") {
-        (0.10, 0.40)
-    } else if model_norm.contains("codex")
-        || model_norm.contains("gpt-")
-        || model_norm.contains("o3")
-        || model_norm.contains("o4")
-    {
-        (2.50, 10.0)
-    } else {
-        match worker_norm.as_str() {
-            "antigravity" | "agy" => (1.25, 10.0),
-            "codex" | "openai" => (2.50, 10.0),
-            "deepseek" | "opencode" => (0.20, 0.80),
-            "claude" | "claude-oauth" | "anthropic" => (3.0, 15.0),
-            _ => (3.0, 15.0),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -315,6 +259,11 @@ mod tests {
     use crate::workspace::MergePolicy;
 
     use super::*;
+
+    /// Scores with built-in prices only, so no test reads this machine's model cache.
+    fn build_perf_report(runs: &[RunRecord]) -> AgentPerfReport {
+        build_perf_report_with_home(None, runs)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn make_run(
@@ -329,6 +278,10 @@ mod tests {
         output_tokens: u64,
     ) -> RunRecord {
         RunRecord {
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             routing: model.map(|m| RoleModelConfig {
                 worker: Some(worker),
                 model: Some(m.to_owned()),
@@ -349,6 +302,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms,
             updated_at_ms,
             summary: None,

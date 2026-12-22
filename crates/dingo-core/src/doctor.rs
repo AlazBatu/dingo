@@ -66,7 +66,9 @@ fn is_shim_block(inside_run: bool, shimmed: bool, exit_code: Option<i32>) -> boo
 fn probe_cli_version(binary: &str, args: &[&str]) -> DoctorCheck {
     let inside_run = std::env::var_os("DINGO_RUN_ID").is_some();
     let shimmed = crate::cli_shims::SHIMMED_CLIS.contains(&binary);
-    match Command::new(binary).args(args).output() {
+    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary(binary));
+    cmd.args(args);
+    match crate::process::command_output(cmd) {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -282,7 +284,7 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
             name: "config.toml".to_owned(),
             status: DoctorStatus::Ok,
             detail: format!(
-                "worker={}, verify_commands={}, auto_compact={}%",
+                "backend={}, verify_commands={}, auto_compact={}%",
                 cfg.defaults.worker,
                 cfg.verify.commands.len(),
                 cfg.defaults.auto_compact_threshold_pct

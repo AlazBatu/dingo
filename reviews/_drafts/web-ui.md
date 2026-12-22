@@ -95,7 +95,7 @@
 
 | Bulgu | Sorun ve kullanıcıya etkisi | Öneri ve kabul testi |
 |---|---|---|
-| WEB-27 · Kod · `index.html:5578-5588`, `5210-5214`, `5507-5509`, `5937-5941` | Aynı rol iki adla: API'de `worker/planner/reviewer/orchestrator`, UI'da `Hunter/Scout/Watchdog/Alpha`. Kullanıcı `--role worker` yazınca "Hunter" görüyor; arama, rozet ve onay metinleri karışık. "Session / run / agent / subagent" de aynı nesne için dönüşümlü kullanılıyor. | Tek sözlük: "Oturum" + rol kimliği; takma adı parantezle göster. Kabul: aynı nesne her yerde aynı adla; "worker" araması "Hunter" rozetli oturumu da bulmalı. |
+| WEB-27 · Kod · `index.html:5578-5588`, `5210-5214`, `5507-5509`, `5937-5941` | API rol kimlikleriyle arayüzdeki `Hunter/Scout/Watchdog/Alpha` adları farklı. Kullanıcı `--role worker` yazınca "Hunter" görüyor; arama, rozet ve onay metinleri karışık. "Session / run / agent / subagent" de aynı nesne için dönüşümlü kullanılıyor. | Tek sözlük: "Oturum" + rol kimliği; takma adı parantezle göster. Kabul: aynı nesne her yerde aynı adla; "worker" araması "Hunter" rozetli oturumu da bulmalı. |
 | WEB-28 · Kod · `index.html:10619-10631`, `6358`, `13316` | Kısayol yardımı "⌘K = Find a message" diyor; gerçekte ⌘K Command Palette açıyor. Find düğmesinin tooltip'i de (`6358`) ⌘K vaat ediyor. Yardım listesinde Esc, Shift+Tab ve ok tuşları yok. | Tek kaynak kısayol tablosu; Find için ⌘F ata; modal ve tooltip aynı tablodan üretilsin. Kabul: ⌘K palette açmalı ve yardımda öyle yazmalı; ⌘F bul'u açmalı. |
 
 ---

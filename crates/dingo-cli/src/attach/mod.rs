@@ -1,9 +1,9 @@
 //! Multi-session, multi-subagent interactive TUI client (`dingo` / `dingo attach`).
 
+pub(crate) use dingo_core::transport::LocalStream;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -75,7 +75,7 @@ fn reconnect_backoff(attempt: u32) -> Duration {
 }
 
 /// Spawns a reader thread that forwards decoded daemon messages over `tx`.
-fn spawn_reader(stream: UnixStream, tx: mpsc::Sender<ReaderMsg>) {
+fn spawn_reader(stream: LocalStream, tx: mpsc::Sender<ReaderMsg>) {
     thread::spawn(move || {
         let reader = BufReader::new(stream);
         for line in reader.lines() {
@@ -106,7 +106,7 @@ fn spawn_reader(stream: UnixStream, tx: mpsc::Sender<ReaderMsg>) {
 /// Connects to the running Dingo daemon and launches the interactive multi-subagent TUI.
 pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let sock = socket_path(data_dir);
-    let stream = UnixStream::connect(&sock)
+    let stream = LocalStream::connect(&sock)
         .map_err(|e| format!("cannot connect to daemon at {}: {e}", sock.display()))?;
     configure_write_timeout(&stream)?;
     let mut writer = stream
@@ -183,7 +183,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
             let now = Instant::now();
             let due = next_reconnect_at.map(|at| now >= at).unwrap_or(true);
             if due {
-                match UnixStream::connect(&sock) {
+                match LocalStream::connect(&sock) {
                     Ok(stream) => {
                         let _ = configure_write_timeout(&stream);
                         match stream.try_clone() {

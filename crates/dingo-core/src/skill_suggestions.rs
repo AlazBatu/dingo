@@ -469,6 +469,8 @@ mod tests {
         updated_at_ms: i64,
     ) -> MemoryRecord {
         MemoryRecord {
+            bot_id: None,
+            source: "human".to_owned(),
             id,
             project_root: PathBuf::from("/tmp/project"),
             run_id: run_id.map(str::to_owned),

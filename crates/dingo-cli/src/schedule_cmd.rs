@@ -53,7 +53,7 @@ fn schedule_list(cwd: &Path, json: bool) -> Result<ExitCode, String> {
     println!("{:<24} {:<16} {:<16} NEXT RUN", "NAME", "CRON", "ROLE");
     for job in &jobs {
         let next = next_run_label(&job.cron, now);
-        let role = job.role.as_deref().unwrap_or("worker");
+        let role = dingo_core::role_display_name(job.role.as_deref().unwrap_or("hunter"));
         println!("{:<24} {:<16} {:<16} {}", job.name, job.cron, role, next);
     }
     Ok(exit_code(EXIT_OK))
@@ -118,7 +118,7 @@ fn dispatch_job(cwd: &Path, data_dir: &Path, job: &Job) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<CliKind>())
         .transpose()
-        .map_err(|e| format!("job '{}' has invalid worker: {e}", job.name))?;
+        .map_err(|e| format!("job '{}' has invalid backend: {e}", job.name))?;
 
     let _ = handle_dispatch(
         cwd,

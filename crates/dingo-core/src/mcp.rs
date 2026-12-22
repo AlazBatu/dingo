@@ -2,12 +2,11 @@
 //! and JSON-RPC 2.0 client supporting stdio and HTTP/SSE transports.
 
 use std::collections::{BTreeMap, HashMap};
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -19,7 +18,7 @@ use thiserror::Error;
 
 use crate::config::resolve_data_dir;
 use crate::process::{
-    configure_process_group, kill_process_group_immediate, terminate_process_group,
+    configure_process_group, kill_process_group_immediate, spawn_command, ChildProcessGroupGuard,
 };
 use crate::tools::ToolOutput;
 
@@ -143,6 +142,20 @@ pub struct McpToolDef {
     pub description: Option<String>,
     #[serde(default, alias = "inputSchema")]
     pub input_schema: Value,
+    /// MCP tool annotations (`readOnlyHint`, `destructiveHint`, ...), when the server sends them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+}
+
+impl McpToolDef {
+    /// `true` only when the server explicitly marks the tool `readOnlyHint: true`.
+    pub fn is_read_only(&self) -> bool {
+        self.annotations
+            .as_ref()
+            .and_then(|a| a.get("readOnlyHint"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
 }
 
 /// Individual MCP tool definition ready for direct schema registration with an LLM.
@@ -222,7 +235,7 @@ pub enum McpError {
 /// `$HOME/.dingo/mcp.json`, `<project>/.mcp.json`, and `<project>/.dingo/mcp.json`
 /// (later overrides earlier).
 pub fn discover_mcp_servers(project_root: &Path) -> BTreeMap<String, McpServerConfig> {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::user_home_dir();
     discover_mcp_servers_with(home.as_deref(), project_root)
 }
 
@@ -292,19 +305,19 @@ fn project_mcp_config_path(project_root: &Path) -> PathBuf {
 }
 
 fn global_mcp_config_path() -> Result<PathBuf, McpError> {
-    let home = env::var_os("HOME").ok_or_else(|| {
+    let home = crate::config::user_home_dir().ok_or_else(|| {
         McpError::Io(io::Error::new(
             io::ErrorKind::NotFound,
-            "HOME is not set; cannot resolve ~/.dingo/mcp.json",
+            "user home directory is not set; cannot resolve ~/.dingo/mcp.json",
         ))
     })?;
-    if home.is_empty() {
+    if home.as_os_str().is_empty() {
         return Err(McpError::Io(io::Error::new(
             io::ErrorKind::NotFound,
-            "HOME is empty; cannot resolve ~/.dingo/mcp.json",
+            "user home directory is empty; cannot resolve ~/.dingo/mcp.json",
         )));
     }
-    Ok(PathBuf::from(home).join(".dingo").join("mcp.json"))
+    Ok(home.join(".dingo").join("mcp.json"))
 }
 
 fn load_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
@@ -832,7 +845,7 @@ fn normalize_input_schema(schema: Value) -> Value {
 // ---------------------------------------------------------------------------
 
 struct StdioTransport {
-    child: Option<Child>,
+    child: Option<ChildProcessGroupGuard>,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout_rx: mpsc::Receiver<io::Result<String>>,
     kill_grace: Duration,
@@ -841,26 +854,25 @@ struct StdioTransport {
 impl StdioTransport {
     fn spawn(cfg: &McpServerConfig, working_dir: &Path) -> Result<Self, McpError> {
         let mut cmd = Command::new(&cfg.command);
-        cmd.args(&cfg.args)
-            .envs(&cfg.env)
-            .current_dir(working_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args(&cfg.args).envs(&cfg.env).current_dir(working_dir);
         configure_process_group(&mut cmd);
 
-        let mut child = cmd.spawn()?;
-        let stdin = child
-            .stdin
-            .take()
+        let child = spawn_command(cmd, Stdio::piped(), Stdio::piped(), Stdio::null())?;
+        let mut guard = ChildProcessGroupGuard::try_new(child)?;
+        let stdin = guard
+            .child_mut()
+            .and_then(|child| child.stdin.take())
             .ok_or_else(|| McpError::Protocol("MCP child process missing stdin pipe".to_owned()))?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            McpError::Protocol("MCP child process missing stdout pipe".to_owned())
-        })?;
+        let stdout = guard
+            .child_mut()
+            .and_then(|child| child.stdout.take())
+            .ok_or_else(|| {
+                McpError::Protocol("MCP child process missing stdout pipe".to_owned())
+            })?;
         let stdout_rx = spawn_stdout_reader(stdout);
 
         Ok(Self {
-            child: Some(child),
+            child: Some(guard),
             stdin: Some(BufWriter::new(stdin)),
             stdout_rx,
             kill_grace: STDIO_KILL_GRACE,
@@ -881,11 +893,10 @@ impl StdioTransport {
     fn terminate(&mut self) {
         // Drop stdin first so any child blocked on reading stdin receives EOF.
         let _ = self.stdin.take();
-        if let Some(mut child) = self.child.take() {
-            let pid = child.id();
-            terminate_process_group(pid, self.kill_grace);
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(guard) = self.child.take() {
+            let mut guard = guard.with_grace(self.kill_grace);
+            let pid = guard.id().unwrap_or(0);
+            guard.terminate_and_wait();
             kill_process_group_immediate(pid);
         }
     }
@@ -1707,6 +1718,14 @@ impl McpSessionPool {
         expanded
     }
 
+    /// `true` when `server` advertises `tool` with `readOnlyHint: true`.
+    pub fn tool_is_read_only(&mut self, server: &str, tool: &str) -> Result<bool, McpError> {
+        let tools = self.client_for(server)?.list_tools()?;
+        Ok(tools
+            .iter()
+            .any(|def| def.name == tool && def.is_read_only()))
+    }
+
     /// Calls `tool` on `server` with `arguments`, connecting lazily on first invocation.
     pub fn call_tool(
         &mut self,
@@ -1837,7 +1856,7 @@ mod tests {
 
     impl TempDirGuard {
         fn new(prefix: &str) -> Self {
-            let dir = env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)
         }
@@ -1849,6 +1868,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn python_stdio_config(script: &str) -> McpServerConfig {
         McpServerConfig {
             command: "python3".to_owned(),
@@ -1923,6 +1943,7 @@ mod tests {
         assert!(catalog.contains("- remote: [http] https://mcp.example.com/rpc"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_mcp_client_handshake_list_and_call_against_mock_server() {
         let dir = TempDirGuard::new("dingo-mcp-client");
@@ -1959,6 +1980,7 @@ for line in sys.stdin:
         assert_eq!(out.output, "echo:hello mcp");
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdio_timeout_and_cancel_kill_hanging_server_quickly() {
         let dir = TempDirGuard::new("dingo-mcp-timeout");
@@ -2022,6 +2044,7 @@ for line in sys.stdin:
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn responds_to_server_initiated_ping_and_unknown_methods_without_deadlock() {
         let dir = TempDirGuard::new("dingo-mcp-server-req");
@@ -2071,6 +2094,7 @@ while True:
         assert_eq!(parsed["unknown"]["error"]["message"], "Method not found");
     }
 
+    #[cfg(unix)]
     #[test]
     fn repo_server_trust_gating_and_fingerprint_invalidation() {
         let data_dir = TempDirGuard::new("dingo-mcp-trust-data");
@@ -2205,6 +2229,7 @@ for line in sys.stdin:
             .is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn expanded_tool_names_roundtrip_and_pool_schemas() {
         assert_eq!(

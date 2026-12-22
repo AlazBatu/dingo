@@ -10,16 +10,55 @@ from playwright.sync_api import sync_playwright, expect
 
 HTML = Path(__file__).resolve().parents[1] / "src/web/index.html"
 NOW = int(time.time() * 1000)
+RAW_ALPHA = re.compile(r"orchestrator|orkestrat", re.IGNORECASE)
+
+
+def test_public_role_names():
+    root = Path(__file__).resolve().parents[3]
+    files = [
+        HTML, root / "preview.html", root / "desktop/README.md",
+        *root.glob("*.md"), *root.glob("reviews/**/*.md"),
+        *root.glob("website/*.*"), *HTML.parents[1].rglob("*.rs"),
+    ]
+    # Only these JS contexts use the wire ID as data. Keep labels, titles,
+    # placeholders and even single-word strings in rendering calls in scope.
+    internal = re.compile(
+        r"^\s*orchestrator:\s*(?='Alpha'|'alpha')"
+    )
+    leaks = []
+    for path in files:
+        if path.suffix not in (".md", ".html", ".js", ".css", ".rs") or path.name == "tests.rs":
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not RAW_ALPHA.search(line):
+                continue
+            if path == HTML:
+                line = internal.sub("", line)
+            elif path.suffix == ".rs":
+                line = line.replace('"orchestrator"', "")
+            if RAW_ALPHA.search(line):
+                leaks.append(f"{path.relative_to(root)}:{n} {line.strip()[:120]}")
+    assert not leaks, "\n".join(leaks)
+
+
+def check_visible_role_names(page):
+    lines = page.locator("body").inner_text().splitlines()
+    lines.extend(page.locator("body :is([title], [aria-label], [placeholder], input):visible").evaluate_all(
+        """els => els.flatMap(el => [el.title, el.getAttribute('aria-label'), el.placeholder,
+            el.matches('input[type=text]') && el.value]).filter(Boolean)"""
+    ))
+    leaks = [line for line in lines if RAW_ALPHA.search(line)]
+    assert not leaks, leaks
 
 
 def session(name, prompt, status="completed", parent=None, project="dingo"):
     return dict(
-        id=name.lower(), name=name, prompt=prompt, project_root="/work/" + project,
-        status=status, worker="codex", role="worker" if parent else "orchestrator",
+        id=name.lower(), name=name, generated_name=False, prompt=prompt, project_root="/work/" + project,
+        status=status, worker="codex", role="hunter" if parent else "alpha",
         parent_run_id=parent, branch="dingo/" + name.lower(), base_branch="main",
         routing=dict(worker="codex", model="gpt-6.3-astra", effort="high"),
         created_at_ms=NOW-480000, updated_at_ms=NOW-60000,
-        tokens={"in": 17328, "out": 2403},
+        tokens={"in": 17328, "out": 2403}, context=dict(used=54400, window=272000), cost_usd=1.42,
     )
 
 
@@ -79,7 +118,7 @@ history = [
     dict(type="text_delta", text="Inline ```` ``` ```` stays text and [web.rs](file:///work/dingo/web.rs) stays clean:\n```bash\necho ok\n```"),
 ]
 events = [
-    dict(seq=i, role="user" if e.get("user") else "orchestrator",
+    dict(seq=i, role="user" if e.get("user") else "alpha",
          event=e, created_at_ms=NOW-(len(history)-i)*12000)
     for i, e in enumerate(history, 1)
 ]
@@ -114,10 +153,12 @@ mcp_state = dict(
 )
 providers_state = [
     dict(id="codex", label="Codex CLI", available=True, status="Logged in · gpt-6.3-astra", live=True,
-         models=["gpt-6.3-astra", "gpt-6-luna"], auth_kind="cli_oauth", auth_source="cli",
+         models=["gpt-6.3-astra", "gpt-6-luna"],
+         model_info={"gpt-6.3-astra": dict(name="GPT-6.3-Astra", context=272000, input=1.25, output=10,
+                                           default_effort="medium", efforts=["low", "medium", "high", "max"])}, auth_kind="cli_oauth", auth_source="cli",
          cli_installed=True, env_var="", login_command="codex login"),
     dict(id="claude", label="Claude CLI", available=True, status="Logged in · CLI ready", live=False,
-         models=["claude-opus-5-5", "claude-sonnet-5-5"], auth_kind="cli_oauth", auth_source="oauth",
+         models=["claude-opus-5-6", "claude-sonnet-5-6"], auth_kind="cli_oauth", auth_source="oauth",
          cli_installed=True, env_var="", login_command="claude login"),
     dict(id="opencode", label="OpenCode CLI", available=True, status="Live · 2 models", live=True,
          models=["opencode-go/gpt-6-luna", "opencode-go/gemini-4-argon"], auth_kind="oauth", auth_source="oauth",
@@ -270,7 +311,7 @@ def validate_workflow_spec(spec):
 
 retrospective_saved = []
 template = dict(name="sample", description="Plan then build", steps=[
-    dict(id="plan", role="planner", prompt_template="Plan {task}", depends_on=[],
+    dict(id="plan", role="scout", prompt_template="Plan {task}", depends_on=[],
          worker=None, no_review=True, isolated=False),
     dict(id="build", role="worker", prompt_template="Use {dep.plan}", depends_on=["plan"],
          worker="codex", no_review=False, isolated=True),
@@ -286,6 +327,7 @@ skills_state = dict(
         dict(name="poteto-mode", description="Playbook runner", path="/Users/dev/.agents/skills/poteto-mode/SKILL.md", scope="global", group=None, pinned=False, priority=None, disabled=False),
         dict(name="tdd", description="Test-driven development", path="/Users/dev/.agents/skills/tdd/SKILL.md", scope="global", group="mattpocock-skills", pinned=False, priority=None, disabled=False),
         dict(name="grilling", description="Plan stress test", path="/Users/dev/.agents/skills/grilling/SKILL.md", scope="global", group="mattpocock-skills", pinned=False, priority=None, disabled=False),
+        dict(name="project-craft", description="Project craft rules", path="/work/dingo/.dingo/skills/project-craft/SKILL.md", scope="project", group=None, pinned=False, priority=None, disabled=False),
     ],
 )
 def skill_candidate(cid, slug, title, description):
@@ -318,6 +360,10 @@ skill_candidates_state = dict(
             "cand-2", "diff-review-flow", "Diff review flow",
             "Review file and hunk decisions before merge.",
         )],
+        [skill_candidate(
+            "cand-3", "release-notes", "Release notes draft",
+            "Draft release notes from merged changes.",
+        )],
     ],
     approved=[],
     rejected=[],
@@ -330,12 +376,12 @@ memories_state = [
         kind="decision",
         title="Reconnect safety rule",
         body="Always keep message_id stable across retries.",
-        tags=["queue"],
+        tags=["queue", "role:alpha"],
         files=["crates/dingo-cli/src/web.rs"],
         pinned=True,
         created_at_ms=NOW - 60_000,
         updated_at_ms=NOW - 30_000,
-        source_run=dict(id="zephyr", name="Zephyr", role="orchestrator", status="completed", prompt_preview="Reconnect"),
+        source_run=dict(id="zephyr", name="Zephyr", role="alpha", status="completed", prompt_preview="Reconnect"),
     )
 ]
 maintenance_state = [
@@ -356,11 +402,123 @@ maintenance_state = [
 ]
 
 
+bots_state = [
+    dict(id=1, bot_id="alpha", version=1, author="user", status="active", created_at_ms=NOW,
+         profile=dict(name="Alpha", role="alpha", avatar="none", color="#f2b43c", instructions="Coordinates the pack.", soul="", skills=[], routing={}, ask=False, read_only=False, projects=[], archived=False)),
+    dict(id=2, bot_id="hunter", version=1, author="user", status="active", created_at_ms=NOW,
+         profile=dict(name="Hunter", role="hunter", avatar="visor", color="#4a9eff", instructions="Ships code slices.", soul="", skills=[], routing={}, ask=False, read_only=False, projects=[], archived=False)),
+    dict(id=3, bot_id="scout", version=1, author="user", status="active", created_at_ms=NOW,
+         profile=dict(name="Scout", role="scout", avatar="cap", color="#a876ff", instructions="Maps specs.", soul="", skills=[], routing={}, ask=False, read_only=True, projects=[], archived=False)),
+    dict(id=4, bot_id="watchdog", version=1, author="user", status="active", created_at_ms=NOW,
+         profile=dict(name="Watchdog", role="watchdog", avatar="glasses", color="#2eb8a6", instructions="Reviews diffs.", soul="", skills=[], routing={}, ask=False, read_only=True, projects=[], archived=False)),
+]
+
+
 def respond(route):
     request = route.request
     url = request.url
     path = url.split("?")[0]
     data = {}
+    if path.endswith("/api/dictation"):
+        return route.fulfill(json={"available": False})
+    if path.endswith("/api/caffeinate"):
+        return route.fulfill(json={"active": False, "supported": True, "elapsed_secs": 0, "remaining_secs": None})
+    if path.endswith("/api/tts"):
+        return route.fulfill(json={"available": False, "voices": ["F1", "M1"]})
+    if path.endswith("/api/voice-packs"):
+        return route.fulfill(
+            json={
+                "default_language": "en",
+                "system_language": "en",
+                "models_dir": "/tmp/dingo-models",
+                "total_stt_packs": 38,
+                "packs": [
+                    {
+                        "id": "tinyasr-en",
+                        "name": "English · Spanish · Italian · Portuguese",
+                        "category": "stt",
+                        "kind": "STT · Default language",
+                        "description": "English, Spanish, Italian, Portuguese.",
+                        "languages": ["en", "es", "it", "pt"],
+                        "license": "GPL-3.0-or-later",
+                        "size": "32 MB",
+                        "version": 1,
+                        "schema_version": 1,
+                        "installed_version": 1,
+                        "default_suggested": True,
+                        "status": "installed",
+                        "error": None,
+                    },
+                    {
+                        "id": "tinyasr-fr-de",
+                        "name": "French · German",
+                        "category": "stt",
+                        "kind": "STT · Language pack",
+                        "description": "French, German.",
+                        "languages": ["fr", "de"],
+                        "license": "GPL-3.0-or-later",
+                        "size": "32 MB",
+                        "version": 1,
+                        "schema_version": 1,
+                        "installed_version": None,
+                        "default_suggested": False,
+                        "status": "not_installed",
+                        "error": None,
+                    },
+                    {
+                        "id": "speaker-id",
+                        "name": "Identify different speakers",
+                        "category": "feature",
+                        "kind": "Meetings · Optional",
+                        "description": "Label each remote speaker separately in meeting notes (Speaker 1, Speaker 2…).",
+                        "languages": [],
+                        "license": "Apache-2.0",
+                        "size": "25 MB",
+                        "version": 1,
+                        "schema_version": 1,
+                        "installed_version": None,
+                        "default_suggested": False,
+                        "status": "not_installed",
+                        "error": None,
+                    },
+                ],
+            }
+        )
+    if path.endswith("/api/meetings"):
+        return route.fulfill(
+            json={
+                "available": True,
+                "missing": [],
+                "output_dir": "/tmp/dingo-meetings",
+                "lang": "en",
+                "bot_id": None,
+                "installed_languages": [
+                    {"code": "en", "label": "English (en)"},
+                    {"code": "es", "label": "Spanish (es)"},
+                ],
+                "active": None,
+                "last_file": None,
+                "last_error": None,
+                "recent_files": [
+                    {
+                        "name": "meeting-1_sync.md",
+                        "title": "Weekly Sync",
+                        "path": "/tmp/dingo-meetings/meeting-1_sync.md",
+                        "modified": 1700000000,
+                        "size": 120,
+                    }
+                ],
+            }
+        )
+    if path.endswith("/api/meetings/file"):
+        return route.fulfill(
+            json={
+                "name": "meeting-1_sync.md",
+                "title": "Weekly Sync",
+                "path": "/tmp/dingo-meetings/meeting-1_sync.md",
+                "content": "# Weekly Sync\n\n- **[00:04] Mic:** Ship the voice catalog.\n",
+            }
+        )
     if path.endswith("/"):
         return route.fulfill(path=HTML, content_type="text/html")
     if "/api/attachments/zephyr/" in path and path.endswith((".png", ".jpg", ".jpeg")):
@@ -374,6 +532,35 @@ def respond(route):
         name = f"upload{len(uploads)}.png"
         saved_path = f"/Users/me/.local/share/dingo/attachments/zephyr/{name}"
         return route.fulfill(json=dict(path=saved_path, reference=f"[image: {saved_path}] "))
+    if path.endswith("/api/board"):
+        assert request.headers.get("x-dingo-editor") == "12345678-1234-4321-8123-123456789abc"
+        if request.method == "POST":
+            assert request.post_data_json == {"body":"Hello team"}
+            return route.fulfill(json=dict(id=2))
+        return route.fulfill(json=dict(project="/work/dingo",bots=["alpha","hunter"],more=False,
+            entries=[dict(id=1,sender="alpha",recipient="hunter",status="accepted",
+                          body="<b>review</b>",answer="OK",created_ms=1234)]))
+    if request.method == "GET" and path.endswith("/api/bots"):
+        return route.fulfill(json=dict(bots=bots_state))
+    if request.method == "POST" and path.endswith("/api/bots"):
+        payload = request.post_data_json or {}
+        action = payload.get("action")
+        if action == "save":
+            bid = payload.get("id") or "custom"
+            prof = payload.get("profile") or {}
+            existing = next((b for b in bots_state if b["bot_id"] == bid), None)
+            if existing:
+                existing["version"] += 1
+                existing["id"] += 10
+                existing["profile"] = prof
+                return route.fulfill(json=dict(revision=existing))
+            rev = dict(id=100 + len(bots_state), bot_id=bid, version=1, author="user", status="active", created_at_ms=NOW, profile=prof)
+            bots_state.append(rev)
+            return route.fulfill(json=dict(revision=rev))
+        if action == "delete":
+            bid = payload.get("id")
+            bots_state[:] = [b for b in bots_state if b["bot_id"] != bid]
+            return route.fulfill(json=dict(revision=dict(bot_id=bid, status="deleted")))
     if request.method == "POST":
         payload = request.post_data_json
         if path.endswith("/workflows/validate"):
@@ -454,6 +641,8 @@ def respond(route):
                 data = dict(ok=True)
             else:
                 return route.fulfill(status=400, json=dict(error="unknown mcp action"))
+        if path.endswith("/api/endpoints"):
+            data = dict(profiles=[dict(id=payload["id"], base_url=payload["base_url"], model=payload["model"])])
         if path.endswith("/api/keys"):
             prov = (payload or {}).get("provider")
             if (payload or {}).get("clear"):
@@ -529,7 +718,9 @@ def respond(route):
             )
         if path.endswith("/settings"):
             rm = payload.get("role_model") or {}
-            if rm.get("role") in (None, "orchestrator"):
+            if payload.get("run_id") and "effort" in payload:
+                runs[1]["routing"]["effort"] = payload["effort"]
+            if rm.get("role") in (None, "alpha", "orchestrator"):
                 runs[1]["routing"]["model"] = rm.get("model")
                 if rm.get("worker"):
                     runs[1]["routing"]["worker"] = rm.get("worker")
@@ -544,6 +735,40 @@ def respond(route):
                 s["disabled"] = s["name"] in disabled
             skills_state["prompt_preview"] = "Priority skills for this project:\n" + "\n".join(f"- {n}" for n in pinned)
             data = skills_state
+        if path.endswith("/api/skills/delete"):
+            name = str((payload or {}).get("name") or "")
+            found = next(
+                (s for s in skills_state["skills"] if s["name"].lower() == name.lower()),
+                None,
+            )
+            if found is None:
+                return route.fulfill(status=404, json=dict(error="skill not found"))
+            skills_state["skills"] = [s for s in skills_state["skills"] if s is not found]
+            lower = found["name"].lower()
+            skills_state["pinned"] = [
+                n for n in skills_state["pinned"] if n.lower() != lower
+            ]
+            skills_state["disabled"] = [
+                n for n in skills_state["disabled"] if n.lower() != lower
+            ]
+            pinned_lower = [n.lower() for n in skills_state["pinned"]]
+            disabled_lower = [n.lower() for n in skills_state["disabled"]]
+            for s in skills_state["skills"]:
+                key = s["name"].lower()
+                s["pinned"] = key in pinned_lower
+                s["priority"] = (pinned_lower.index(key) + 1) if s["pinned"] else None
+                s["disabled"] = key in disabled_lower
+            skills_state["prompt_preview"] = "Priority skills for this project:\n" + "\n".join(
+                f"- {n}" for n in skills_state["pinned"]
+            )
+            deleted_dir = "/work/dingo/.dingo/skills/" + found["name"]
+            data = dict(skills_state)
+            data.update(
+                ok=True,
+                deleted=found["name"],
+                path=deleted_dir,
+                project_root=skills_state["project_root"],
+            )
         if path.endswith("/api/skills/explore"):
             if skill_candidates_state["explore_batches"]:
                 skill_candidates_state["items"].extend(skill_candidates_state["explore_batches"].pop(0))
@@ -669,6 +894,8 @@ def respond(route):
         data = skills_state
     elif path.endswith("/files"):
         data = dict(files=["crates/dingo-cli/src/web.rs", "crates/dingo-core/src/hooks.rs", "docs/backlog.md"])
+    elif path.endswith("/endpoints"):
+        data = dict(profiles=[])
     elif path.endswith("/quota"):
         data = dict(
             fetched_at_ms=NOW,
@@ -680,6 +907,15 @@ def respond(route):
                     summary=None,
                     local_5h=dict(runs=3, input_tokens=12000, output_tokens=3400, cache_read_tokens=4000),
                     local_7d=dict(runs=18, input_tokens=92000, output_tokens=21000, cache_read_tokens=30000),
+                    error=None,
+                ),
+                dict(
+                    provider="opencode",
+                    windows=[dict(label="month", used_pct=57, remaining_pct=43, reset_at="Jan 9")],
+                    models=[],
+                    summary=None,
+                    local_5h=dict(runs=0, input_tokens=0, output_tokens=0, cache_read_tokens=0),
+                    local_7d=dict(runs=0, input_tokens=0, output_tokens=0, cache_read_tokens=0),
                     error=None,
                 ),
                 dict(
@@ -717,10 +953,10 @@ def respond(route):
                                           for s in workflow["spec"]["steps"]])],
             workers=["codex", "claude", "opencode", "ollama"],
             role_routing=dict(
-                orchestrator=dict(worker="codex", model="gpt-6.3-astra"),
-                worker=dict(worker="codex", model=None),
-                reviewer=dict(worker="claude", model=None),
-                planner=dict(worker="codex", model=None),
+                alpha=dict(worker="codex", model="gpt-6.3-astra"),
+                hunter=dict(worker="codex", model=None),
+                watchdog=dict(worker="claude", model=None),
+                scout=dict(worker="codex", model=None),
                 learner=dict(worker="codex", model=None),
             ),
             souls=[
@@ -845,7 +1081,7 @@ def respond(route):
                 issues=[dict(kind="tool_retry", detail="read retried twice on src/server.rs", tool_name="read", seq=4)],
                 resolution="Queue deduplicated by message_id.",
                 lessons=["Keep message_id idempotent across daemon restarts."],
-                suggested_tags=["retrospective", "reconnect"],
+                suggested_tags=["retrospective", "reconnect", "role:alpha"],
                 worth_saving=True,
             ),
             markdown="## Retry storm during reconnect\n",
@@ -868,13 +1104,13 @@ def respond(route):
                 dict(key="gpt-6.3-astra", label="gpt-6.3-astra", runs=2 if is_proj else 5, input_tokens=45_000, output_tokens=12_000, cache_read_tokens=8_000, cache_write_tokens=1_500, total_tokens=66_500, estimated_usd=1.42 if is_proj else 3.85),
             ],
             by_agent=[
-                dict(key="orchestrator", label="orchestrator", runs=1, input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, total_tokens=44_000, estimated_usd=0.95),
+                dict(key="alpha", label="alpha", runs=1, input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, total_tokens=44_000, estimated_usd=0.95),
             ],
             by_worker=[
                 dict(key="codex", label="codex", runs=2 if is_proj else 5, input_tokens=45_000, output_tokens=12_000, cache_read_tokens=8_000, cache_write_tokens=1_500, total_tokens=66_500, estimated_usd=1.42 if is_proj else 3.85),
             ],
             top_runs=[
-                dict(run_id="zephyr", display_name="Zephyr", project_root="/work/dingo", worker="codex", model="gpt-6.3-astra", role_name="orchestrator", input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, estimated_usd=0.95, pricing_source="model_match"),
+                dict(run_id="zephyr", display_name="Zephyr", project_root="/work/dingo", worker="codex", model="gpt-6.3-astra", role_name="alpha", input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, estimated_usd=0.95, pricing_source="model_match"),
             ],
         )
     elif path.endswith("/performance"):
@@ -897,6 +1133,27 @@ def respond(route):
     route.fulfill(json=data)
 
 
+def refresh(page):
+    """The R shortcut and the service menu both end here; it works from any page."""
+    page.evaluate("document.getElementById('refresh-btn').click()")
+
+
+def open_settings(page):
+    """Settings sits at the foot of the sidebar, which narrow windows fold away."""
+    if not page.locator("#settings-btn").is_visible():
+        page.click("#show-left-btn")
+    page.click("#settings-btn")
+
+
+def to_chat(page):
+    """Back to the open session: its Chat tab, or its row in the list when a page is open."""
+    if page.locator("#pane-chat").is_visible():
+        return
+    tab = page.locator("#tab-chat")
+    (tab if tab.is_visible() else page.locator(".run-row.selected")).click()
+    expect(page.locator("#pane-chat")).to_be_visible()
+
+
 def last_post(suffix):
     for path, payload in reversed(posts):
         if path.endswith(suffix):
@@ -906,8 +1163,9 @@ def last_post(suffix):
 
 def check_auth_modal(page):
     get = page.locator
+    saved_providers = [dict(p) for p in providers_state]
     # Settings page owns providers/logins and carries the live ready-count badge.
-    page.click("#settings-btn")
+    open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     expect(get("#auth-badge")).to_be_visible()
     expect(get("#auth-badge")).to_have_text("3")
@@ -915,12 +1173,26 @@ def check_auth_modal(page):
     expect(get("#settings-pane-providers")).to_be_visible()
     expect(get("#auth-modal")).to_be_visible()
     expect(get("#auth-modal .auth-card")).to_have_count(6)
+    page.click("#endpoint-profiles summary")
+    get("#endpoint-preset").select_option("groq")
+    expect(get("#endpoint-url")).to_have_value("https://api.groq.com/openai/v1")
+    expect(get("#endpoint-env")).to_contain_text("DINGO_GROQ_API_KEY")
+    get("#endpoint-model").fill("vendor/code")
+    get("#endpoint-form button").click()
+    expect(get("#toast-host")).to_contain_text("Profile saved")
+    assert last_post("/api/endpoints")[1]["model"] == "vendor/code"
+    page.click("#endpoint-profiles summary")
+
+    # Ready providers come first and offer no sign-in of their own.
+    expect(get("#auth-list .auth-group")).to_have_text(["Connected", "Not connected"])
+    expect(get('[data-auth-provider="codex"]').get_by_role("button")).to_have_text(["Manage"])
 
     # API key providers: masked input, show/hide, save to Keychain, remove.
-    get('[data-auth-filter="api_key"]').click()
-    expect(get("#auth-modal .auth-card")).to_have_count(1)
     card = get('[data-auth-provider="anthropic"]')
     expect(card).to_contain_text("API key missing")
+    expect(card.locator(".auth-key-input")).to_have_count(0)
+    card.get_by_role("button", name="Add key").click()
+    expect(card.locator(".auth-key-input")).to_be_focused()
     key_input = card.locator(".auth-key-input")
     expect(key_input).to_have_attribute("type", "password")
     card.get_by_role("button", name="Show", exact=True).click()
@@ -937,8 +1209,6 @@ def check_auth_modal(page):
     assert last_post("/api/keys")[1] == {"provider": "anthropic", "clear": True}
 
     # CLI & OAuth providers: launch sign-in, then re-check availability.
-    get('[data-auth-filter="cli_oauth"]').click()
-    expect(get("#auth-modal .auth-card")).to_have_count(4)
     cli = get('[data-auth-provider="antigravity"]')
     expect(cli).to_contain_text("Not logged in")
     cli.get_by_role("button", name="Sign in").click()
@@ -950,24 +1220,22 @@ def check_auth_modal(page):
     assert "antigravity" in verify_calls
 
     # Local providers offer the serve command instead of a broken sign-in.
-    get('[data-auth-filter="local"]').click()
     ollama = get('[data-auth-provider="ollama"]')
+    ollama.locator(".auth-toggle").click()
     expect(ollama.get_by_role("button", name="Copy serve command")).to_be_visible()
     expect(ollama.get_by_role("button", name="Sign in")).to_have_count(0)
     expect(get("#auth-badge")).to_have_text("4")
     page.keyboard.press("Escape")
     expect(get("#auth-modal")).to_be_hidden()
 
-    # Selecting an unavailable provider in the Pack Drawer offers the exact fix.
-    page.click("#recipient")
-    expect(get("#pack-drawer")).to_be_visible()
-    get("#pack-drawer .pack-chip", has_text="unavailable").click()
-    get("#pack-drawer .pack-chip", has_text="anthropic").click()
-    expect(get("#pack-deadend")).to_contain_text("API key missing for Anthropic API")
-    get("#pack-deadend-action").click()
-    expect(get("#pack-drawer")).to_be_hidden()
+    # A provider that is not connected leads straight to its own setup.
+    page.click("#pick-pack")
+    get('.pack-table [data-pack-role="hunter"] [data-cell="provider"]').click()
+    get('.pop [data-provider="anthropic"]').click()
+    expect(get(".pop:not(.bye)")).to_have_count(0)
     expect(get("#auth-modal")).to_be_visible()
     expect(get('[data-auth-provider="anthropic"]')).to_have_class(re.compile(r"is-focus"))
+    expect(get('[data-auth-provider="anthropic"] .auth-key-input')).to_be_visible()
     page.keyboard.press("Escape")
     expect(get("#auth-modal")).to_be_hidden()
 
@@ -983,10 +1251,9 @@ def check_auth_modal(page):
     page.fill("#cmd-palette-input", "> Manage logins & API keys")
     page.press("#cmd-palette-input", "Enter")
     expect(get("#auth-modal")).to_be_visible()
-    get('[data-auth-filter="api_key"]').click()
-    expect(get("#auth-modal .auth-card")).to_have_count(1)
     page.keyboard.press("Escape")
     expect(get("#auth-modal")).to_be_hidden()
+    providers_state[:] = saved_providers
     posts.clear()
 
 
@@ -1023,9 +1290,11 @@ def check_workflow(page):
     page.get_by_label("Step 1 role").fill("sonnet-worker")
     expect(page.locator(".wf-role-hint").first).to_have_text("")
     page.get_by_label("Step 1 role").fill("reviewer")
-    assert page.locator('#wf-role-options option[value="orchestrator"]').get_attribute("label") == "Alpha"
+    expect(page.locator('#wf-role-options option[value="Alpha"]')).to_have_count(1)
+    expect(page.locator('#wf-role-options option[value="orchestrator"]')).to_have_count(0)
     expect(page.get_by_label("Step 2 prompt template")).to_have_value("Use {dep.prepare}")
     page.get_by_test_id("workflow-add-step").click()
+    page.get_by_label("Step 3 role").fill("Alpha")
     page.get_by_label("Step 3 prompt template").fill("Review {prev_outputs}")
     page.get_by_label("Step 3 dependencies").select_option(["prepare", "build"])
     save_preflights = len(preflight_calls)
@@ -1037,17 +1306,20 @@ def check_workflow(page):
     path, saved = posts.pop()
     assert path.endswith("/workflows/sample/save")
     steps = saved["spec"]["steps"]
-    assert steps[0]["role"] == "reviewer"
+    assert steps[0]["role"] == "watchdog"
     assert steps[1]["depends_on"] == ["prepare"] and steps[1]["isolated"]
     assert steps[1]["worker"] == "codex" and not steps[1]["no_review"]
     assert steps[2]["depends_on"] == ["prepare", "build"]
+    assert steps[2]["role"] == "alpha"
+    expect(page.get_by_label("Step 3 role")).to_have_value("Alpha")
+    check_visible_role_names(page)
     page.click("#wf-tab-run")
     expect(page.locator("#wf-task")).to_have_value("Prepare release")
     expect(page.locator("#wf-preview")).to_contain_text("After prepare, build")
     page.click("#wf-tab-edit")
     page.get_by_test_id("workflow-restore-1").click()
     page.get_by_test_id("workflow-cancel-restore").click()
-    assert not posts
+    assert not posts, posts
     page.get_by_test_id("workflow-restore-1").click()
     revert_preflights = len(preflight_calls)
     page.get_by_test_id("workflow-confirm-restore").click()
@@ -1089,8 +1361,8 @@ def check_workflow_preflight_and_retry(page):
         workflow_name="sample",
         runnable=True,
         warnings=[
-            "step 'build': codex is unavailable (not logged in); substituting fallback worker claude",
-            "step 'review': claude is unavailable (logged out); no configured fallback worker is available, step will be skipped",
+            "step 'build': codex is unavailable (not logged in); substituting fallback backend claude",
+            "step 'review': claude is unavailable (logged out); no configured fallback backend is available, step will be skipped",
         ],
         seats=[
             dict(step_id="plan", role="planner", requested_worker="codex", worker="codex",
@@ -1099,10 +1371,10 @@ def check_workflow_preflight_and_retry(page):
             dict(step_id="build", role="worker", requested_worker="codex", worker="claude",
                  model="claude-sonnet-5-5", available=True, action="substitute",
                  substituted_from="codex", blocked_by=[],
-                 warning="step 'build': codex is unavailable (not logged in); substituting fallback worker claude"),
+                 warning="step 'build': codex is unavailable (not logged in); substituting fallback backend claude"),
             dict(step_id="review", role="reviewer", requested_worker="claude", worker="claude",
                  model=None, available=False, action="skip", substituted_from=None,
-                 blocked_by=[], warning="step 'review': claude is unavailable (logged out); no configured fallback worker is available, step will be skipped"),
+                 blocked_by=[], warning="step 'review': claude is unavailable (logged out); no configured fallback backend is available, step will be skipped"),
         ],
     )
     try:
@@ -1115,8 +1387,8 @@ def check_workflow_preflight_and_retry(page):
         expect(get("#wf-preflight")).to_contain_text("1 skipped")
         warnings = get('[data-testid="workflow-preflight-warning"]')
         expect(warnings).to_have_count(2)
-        expect(warnings.nth(0)).to_contain_text("substituting fallback worker claude")
-        expect(get("#wf-preflight")).to_contain_text("no configured fallback worker")
+        expect(warnings.nth(0)).to_contain_text("substituting fallback backend claude")
+        expect(get("#wf-preflight")).to_contain_text("no configured fallback backend")
         plan = get('[data-testid="workflow-preflight-seat-plan"]')
         build = get('[data-testid="workflow-preflight-seat-build"]')
         review = get('[data-testid="workflow-preflight-seat-review"]')
@@ -1150,7 +1422,7 @@ def check_workflow_preflight_and_retry(page):
     retry_workflow_state.update(on=True, retried=False)
     try:
         with page.expect_response(lambda r: "/api/runs/zephyr/workflow" in r.url):
-            page.click("#map-mode-graph")
+            page.click("#tab-map")
         page.click("#map-source-workflow")
         audit = get('.map-node[data-wf-step="audit"]')
         expect(audit).to_be_visible()
@@ -1178,7 +1450,7 @@ def check_workflow_preflight_and_retry(page):
         expect(get('.map-node[data-wf-step="plan"]')).to_contain_text("completed")
     finally:
         retry_workflow_state.update(on=False, retried=False, pending_graphs=0)
-        page.click("#map-mode-list")
+        to_chat(page)
         retry_step_calls.clear()
 
 
@@ -1249,7 +1521,7 @@ def check_workflow_retry_session_switch(browser):
         page.goto("http://localhost/")
         expect(get(".run-title")).to_have_text("Zephyr")
         with page.expect_response(lambda r: "/api/runs/zephyr/workflow" in r.url):
-            page.click("#map-mode-graph")
+            page.click("#tab-map")
         page.click("#map-source-workflow")
         expect(get('.map-node[data-wf-step="audit"]')).to_contain_text("provider session expired")
 
@@ -1337,7 +1609,7 @@ def check_workflow_graph_resilience(page):
             step("old_merge", ["old_plan"], 1, 1, "skipped", 0, started=False),
         ])
         payload["body"] = {"workflow": failed_wf}
-        page.click("#map-mode-graph")
+        page.click("#tab-map")
         expect(get("#map-source-bar")).to_be_visible()
         expect(get("#map-source-agents")).to_have_attribute("aria-pressed", "true")
         expect(get("#map-source-workflow")).to_have_attribute("aria-pressed", "false")
@@ -1370,7 +1642,7 @@ def check_workflow_graph_resilience(page):
             step("v2_step", [], 0, 0, "completed", 4_000),
         ])
         payload["body"] = {"workflow": past_two, "workflows": [past_two, past_one, current_wf]}
-        page.click("#map-mode-graph")
+        page.click("#tab-map")
         page.click("#map-source-workflow")
         expect(get("#map-workflow-select")).to_be_visible()
         page.select_option("#map-workflow-select", "wf-v1")
@@ -1387,7 +1659,7 @@ def check_workflow_graph_resilience(page):
         ]
         tall_wf = workflow("wf-tall", "mirage-3", "failed", NOW - 10_000, tall_steps)
         payload["body"] = {"workflow": tall_wf}
-        page.click("#map-mode-graph")
+        page.click("#tab-map")
         page.select_option("#map-workflow-select", "wf-tall")
         expect(get('.map-node[data-wf-step="err"]')).to_be_visible()
         geometry = page.evaluate("""() => {
@@ -1410,7 +1682,7 @@ def check_workflow_graph_resilience(page):
         assert geometry["laterRun"] == "run 4s", geometry
     finally:
         page.unroute("**/api/runs/zephyr/workflow", graph_response)
-        page.click("#map-mode-list")
+        to_chat(page)
 
 
 def check_approval_badge(page):
@@ -1420,28 +1692,31 @@ def check_approval_badge(page):
                                   summary="Allow this Codex command outside its sandbox once?",
                                   input_preview='{"command":"docker ps","cwd":"/work/dingo"}'))
     page.keyboard.press("r")
-    # Terra sits under collapsed Zephyr: the badge rolls up onto the parent row.
+    # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
+    zephyr.locator(".twist-btn").click()
     expect(zephyr).to_have_attribute("data-pending-approvals", "1")
-    expect(zephyr.locator(".session-approval-badge")).to_have_text("\u26a0 Approval")
+    expect(zephyr.locator(".session-approval-badge")).to_have_text("Needs you")
     expect(page.locator('.run-row[data-run-id="terra"]')).to_have_count(0)
     pending_approvals.append(dict(request_id="req-2", run_id="atlas", tool_name="write",
                                   summary="edit file"))
     page.keyboard.press("r")
     expect(zephyr).to_have_attribute("data-pending-approvals", "2")
-    expect(zephyr.locator(".session-approval-badge")).to_have_text("\u26a0 Approval (2)")
+    expect(zephyr.locator(".session-approval-badge")).to_have_text("Needs you (2)")
     # Expanded, each badge moves onto the row that owns the request.
     zephyr.locator(".twist-btn").click()
     expect(zephyr.locator(".session-approval-badge")).to_have_count(0)
     expect(page.locator('.run-row[data-run-id="terra"] .session-approval-badge')).to_have_count(1)
     expect(page.locator('.run-row[data-run-id="atlas"]')).to_have_attribute("data-pending-approvals", "1")
-    zephyr.locator(".twist-btn").click()
+    # A waiting agent shows it on its face too.
+    expect(page.locator('.run-row[data-run-id="atlas"] .dg-av')).to_have_attribute("data-mood", "wait")
     bar = page.locator("#approvals-bar")
-    expect(bar.locator("pre")).to_contain_text("docker ps")
-    for request_id, label in [("req-1", "Approve"), ("req-2", "Deny")]:
+    expect(bar.locator("pre")).to_have_text(["docker ps", "edit file"])
+    expect(bar).to_contain_text("outside its sandbox")
+    for request_id, label in [("req-1", "Allow once"), ("req-2", "Deny")]:
         with page.expect_response(lambda response: response.url.endswith("/approvals/" + request_id)):
             bar.get_by_role("button", name=label, exact=True).first.click()
-        assert posts.pop() == ("http://localhost/api/approvals/" + request_id, {"approved": label == "Approve"})
+        assert posts.pop() == ("http://localhost/api/approvals/" + request_id, {"approved": label != "Deny"})
         pending_approvals.pop(0)
         page.keyboard.press("r")
         expect(bar.locator(".approval-item")).to_have_count(len(pending_approvals))
@@ -1577,17 +1852,19 @@ def check_chat_restore(page):
         for i in range(1, 2001)
     ]
     page.route(path, lambda r: r.fulfill(json={"events": [] if "after=" in r.request.url else long_chat}))
-    page.click("#refresh-btn")
+    refresh(page)
     last = get("#timeline .msg").last
     expect(last).to_contain_text("Message 2000")
     expect(last).to_be_in_viewport()
-    page.click('[data-evfilter="errors"]')
-    expect(get("#timeline")).to_contain_text("No results for this filter.")
+    page.click('#run-actions [aria-label="More actions"]')
+    page.click('#run-actions [data-evfilter="errors"]')
+    expect(get("#timeline")).to_contain_text("Nothing here for this filter.")
+    expect(get("#chat-subbar")).to_contain_text("Only errors")
     page.click("#new-session-btn")
     page.unroute(path)
     page.route(path, offline)
     page.click('[data-run-id="vega"]')
-    expect(get('[data-evfilter="all"]')).to_have_attribute("aria-pressed", "true")
+    expect(get("#chat-subbar")).to_be_hidden()
     expect(last).to_contain_text("Message 2000")
     expect(last).to_be_in_viewport()
     page.unroute(path)
@@ -1652,7 +1929,7 @@ def check_session_switch_race(page):
         expect(get("#timeline .chat-loading")).to_be_visible()
         orion["status"] = "running"
         with page.expect_response(lambda r: "/api/runs?" in r.url):
-            page.click("#refresh-btn")
+            refresh(page)
         expect(get("#timeline .chat-loading")).to_be_visible()
         take_held("orion").fulfill(json={"events": orion_events, "truncated": False})
         expect(get("#timeline")).to_contain_text("Orion race message")
@@ -1682,8 +1959,8 @@ def check_danger_modal(page):
     # The delete path must not reach for the native dialog (which would block
     # automation and cannot show session details).
     assert "window.confirm('Delete session" not in HTML.read_text()
-    get('#run-header button[aria-label="More actions"]').click()
-    get("#run-header .menu-item", has_text="Delete session").click()
+    get('#run-actions button[aria-label="More actions"]').click()
+    get("#run-actions .menu-item", has_text="Delete session").click()
     modal = get("#danger-confirm-modal")
     expect(modal).to_be_visible()
     expect(modal).to_contain_text("Zephyr")
@@ -1711,6 +1988,7 @@ def check_error_states(page):
     expect(get("#memory-list")).not_to_contain_text("Failed to load memories")
     # Maintenance: same contract on the Checks tab.
     fail_maintenance["on"] = True
+    to_chat(page)
     page.click("#tab-checks")
     maint = get("#maintenance-card")
     expect(maint).to_contain_text("Failed to load maintenance checks")
@@ -1733,10 +2011,9 @@ def check_large_tool_output(page):
                        event=dict(type="tool_result", name="bash", output=big, is_error=False),
                        created_at_ms=NOW))
     page.reload()
-    activity = page.locator("#timeline .activity").last
-    activity.locator(".activity-head").click()
-    step = activity.locator(".step", has_text="bash")
-    step.locator(".step-head").click()
+    step = page.locator('#timeline .step[data-tool="bash"]').last
+    expect(step).to_contain_text("cat huge.log")
+    step.locator(".row-head").click()
     output = step.locator("pre.io-pre.out")
     expect(output).to_contain_text("[truncated")
     toggle = step.locator(".tool-output-toggle")
@@ -1775,15 +2052,20 @@ def check_learn_command(page):
     assert "`learn_skill`" in normal["prompt"]
     assert "overwrite=false" in normal["prompt"]
 
+    posts.clear()
     inp.fill("/learn explore")
     expect(get("#slash-popup")).to_be_visible()
-    with page.expect_response(lambda r: r.url.endswith("/api/runs") and r.request.method == "POST"):
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/skills/explore") and r.request.method == "POST"
+    ):
         inp.press("Enter")
     expect(inp).to_have_value("")
-    _path, explore = last_post("/api/runs")
-    assert "Explore the current session" in explore["prompt"]
-    assert "Do not call `learn_skill`" in explore["prompt"]
-    assert "do not write or edit any files" in explore["prompt"]
+    assert last_post("/api/skills/explore")[1] == {"project_root": "/work/dingo"}
+    assert not any(p.endswith("/api/runs") for p, _ in posts), posts
+    card = get("#skill-candidate-card")
+    expect(card).to_be_visible()
+    expect(card).to_contain_text("Suggested skill")
+    expect(card).to_contain_text("Reconnect queue idempotency")
 
     inp.fill("/learn explore auth flow")
     inp.press("Enter")
@@ -1808,24 +2090,51 @@ def check_learn_command(page):
     posts.clear()
 
 
+def check_reload_command(page):
+    get = page.locator
+    posts.clear()
+    inp = get("#main-input")
+    inp.fill("/reload")
+    expect(get("#slash-popup")).to_be_visible()
+    expect(get("#slash-popup")).to_contain_text("/reload")
+    expect(get("#slash-popup")).to_contain_text(
+        "Reload project config, roles, skills, and MCP servers"
+    )
+    seen = []
+    def record(req):
+        seen.append(req.url)
+    page.on("request", record)
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/config") and r.request.method == "GET"
+    ):
+        inp.press("Enter")
+    expect(inp).to_have_value("")
+    expect(get("#toast-host")).to_contain_text("Reloaded")
+    expect(get("#timeline")).to_contain_text(
+        "Project config, roles, skills, and MCP servers refreshed."
+    )
+    expect(get("#timeline")).not_to_contain_text("Unknown Command")
+    page.remove_listener("request", record)
+    assert any(url.split("?")[0].endswith("/api/mcp") for url in seen), seen
+    assert any(url.endswith("/api/status") for url in seen), seen
+    assert any(url.split("?")[0].endswith("/api/runs") for url in seen), seen
+    assert posts == [], posts
+
+    inp.fill("/reload extra")
+    inp.press("Enter")
+    expect(get("#timeline")).to_contain_text("Usage")
+    expect(get("#timeline")).not_to_contain_text("Unknown Command")
+    expect(inp).to_have_value("/reload extra")
+    assert posts == [], posts
+    inp.fill("")
+    posts.clear()
 def check_skill_candidate_card(page):
     get = page.locator
-    page.click("#tab-chat")
-    expect(get("#skill-candidate-card")).to_be_hidden()
-
-    # Skills tab button starts the background scan; the card appears automatically.
-    page.click("#tab-skills")
-    expect(get("#skills-scan-btn")).to_be_visible()
-    with page.expect_response(
-        lambda r: r.url.endswith("/api/skills/explore") and r.request.method == "POST"
-    ):
-        page.click("#skills-scan-btn")
-    assert last_post("/api/skills/explore")[1] == {"project_root": "/work/dingo"}
-
-    page.click("#tab-chat")
+    # Bare `/learn explore` from check_learn_command opened the card via the explore pipeline.
+    to_chat(page)
     card = get("#skill-candidate-card")
     expect(card).to_be_visible()
-    expect(card).to_contain_text("skill önerisi")
+    expect(card).to_contain_text("Suggested skill")
     expect(card).to_contain_text("Reconnect queue idempotency")
     expect(card).to_contain_text("Keep queued messages idempotent across daemon restarts.")
     expect(card).to_contain_text("85")
@@ -1838,11 +2147,11 @@ def check_skill_candidate_card(page):
     assert box["y"] + box["height"] <= 844.5, box
     page.set_viewport_size({"width": 1440, "height": 900})
 
-    # "detay gör" opens a focus-trapped modal with the full draft and both actions.
+    # "Review" opens a focus-trapped modal with the full draft and both actions.
     get("#skill-candidate-open-btn").click()
     modal = get("#skill-candidate-modal")
     expect(modal).to_be_visible()
-    expect(get("#modal-title")).to_contain_text("skill önerisi")
+    expect(get("#modal-title")).to_contain_text("Suggested skill")
     expect(get("#skill-candidate-modal-body")).to_contain_text("name: reconnect-queue")
     expect(get("#skill-candidate-modal-body")).to_contain_text("run `zephyr`")
     expect(get("#skill-candidate-approve-btn")).to_be_visible()
@@ -1870,13 +2179,15 @@ def check_skill_candidate_card(page):
         "/work/dingo/.dingo/skills/reconnect-queue/SKILL.md"
     )
 
-    # A second scan yields the next candidate; dismiss/reject removes it without writing.
+    # "Scan sessions" on the Skills page starts the background scan; the card appears automatically.
     page.click("#tab-skills")
+    expect(get("#skills-scan-btn")).to_be_visible()
     with page.expect_response(
         lambda r: r.url.endswith("/api/skills/explore") and r.request.method == "POST"
     ):
         page.click("#skills-scan-btn")
-    page.click("#tab-chat")
+    assert last_post("/api/skills/explore")[1] == {"project_root": "/work/dingo"}
+    # The result shows where the scan was started, not only in the chat.
     expect(card).to_be_visible()
     expect(card).to_contain_text("Diff review flow")
     get("#skill-candidate-open-btn").click()
@@ -1893,64 +2204,24 @@ def check_skill_candidate_card(page):
     assert len(skill_candidates_state["approved"]) == 1
     assert skill_candidates_state["rejected"] == ["cand-2"]
 
-
-def check_composer_tips(browser):
-    errors = []
-    page = browser.new_page(viewport={"width": 1440, "height": 900})
-    page.set_default_timeout(4000)
-    page.on("pageerror", lambda e: errors.append(str(e)))
-    page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
-    page.route("**/*", respond)
-    get = page.locator
-    try:
-        page.goto("http://localhost/")
-        page.evaluate("localStorage.removeItem('dingo.composerTips.dismissed')")
-        page.reload()
-        expect(get(".run-title")).to_have_text("Zephyr")
-        tips = get("#composer-tips")
-        # An existing session with chat events still shows the tip strip while the composer is empty.
-        expect(get("#timeline")).to_contain_text("trace how the browser")
-        expect(tips).to_be_visible()
-        # No session selected: empty chat also shows the tip strip above the composer.
-        page.click("#new-session-btn")
-        expect(get("#welcome-view")).to_be_visible()
-        expect(tips).to_be_visible()
-        expect(tips).to_have_attribute("aria-live", "polite")
-        expect(get("#composer-tip-text")).to_contain_text("/learn explore")
-        # Typing hides the strip immediately; clearing the composer brings it back.
-        page.fill("#main-input", "draft prompt")
-        expect(tips).to_be_hidden()
-        page.fill("#main-input", "")
-        expect(tips).to_be_visible()
-        # Selecting an existing session with events keeps the tip strip visible.
-        page.click('[data-run-id="zephyr"]')
-        expect(get(".run-title")).to_have_text("Zephyr")
-        expect(get("#timeline")).to_contain_text("trace how the browser")
-        expect(tips).to_be_visible()
-        # Dismissal is stored and survives a reload.
-        page.click("#composer-tip-dismiss")
-        expect(tips).to_be_hidden()
-        assert page.evaluate("localStorage.getItem('dingo.composerTips.dismissed')") == "1"
-        page.reload()
-        page.evaluate("document.getElementById('new-session-btn').click()")
-        expect(get("#welcome-view")).to_be_visible()
-        expect(get("#composer-tips")).to_be_hidden()
-        # Narrow screens keep the single-line strip inside the viewport.
-        page.evaluate("localStorage.removeItem('dingo.composerTips.dismissed')")
-        page.set_viewport_size({"width": 360, "height": 720})
-        page.reload()
-        page.evaluate("document.getElementById('new-session-btn').click()")
-        expect(get("#composer-tips")).to_be_visible()
-        strip_overflow = page.evaluate(
-            "document.getElementById('composer-tips').scrollWidth - document.getElementById('composer-tips').clientWidth"
-        )
-        doc_overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
-        assert strip_overflow <= 1, strip_overflow
-        assert doc_overflow <= 1, doc_overflow
-        assert not errors, errors
-    finally:
-        page.unroute("**/*", respond)
-        page.close()
+    page.click("#new-session-btn")
+    expect(get("#pane-chat")).to_be_visible()
+    # With the slash popup dismissed, Enter still reaches sendMainMessage's /learn dispatch.
+    posts.clear()
+    inp = get("#main-input")
+    inp.fill("/learn explore")
+    expect(get("#slash-popup")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(get("#slash-popup")).to_be_hidden()
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/skills/explore") and r.request.method == "POST"
+    ):
+        inp.press("Enter")
+    expect(inp).to_have_value("")
+    assert last_post("/api/skills/explore")[1] == {"project_root": "/work/dingo"}
+    assert not any(p.endswith("/api/runs") for p, _ in posts), posts
+    expect(card).to_be_visible()
+    expect(card).to_contain_text("Release notes draft")
 
 
 def check_prompt_history(page):
@@ -1974,7 +2245,8 @@ def check_prompt_history(page):
 
 def check_modal_dirty_guard(page):
     get = page.locator
-    opener = get("#welcome-new-session")
+    page.click("#tab-memory")
+    opener = get("#memory-add-open-btn")
     opener.click()
     expect(get("#modal-box textarea")).to_be_visible()
     page.fill("#modal-box textarea", "unsaved change")
@@ -1995,12 +2267,14 @@ def check_modal_dirty_guard(page):
     page.fill("#modal-box textarea", "escape discard")
     page.keyboard.press("Escape")
     expect(get("#modal-box")).to_be_hidden()
+    page.click("#new-session-btn")
 
 
 def check_merge_queue_scroll(page):
     get = page.locator
     page.set_viewport_size({"width": 390, "height": 560})
-    page.click("#settings-btn")
+    expect(get("#sidebar")).to_be_hidden()
+    open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     page.click("#merge-queue-btn")
     expect(get("#settings-pane-merge")).to_be_visible()
@@ -2100,60 +2374,91 @@ def check_merge_queue_scroll(page):
     page.set_viewport_size({"width": 1440, "height": 900})
 
 
-def check_run_dingo_indicator(page):
+def check_agent_faces(page):
+    """The face says what the run is doing; the words next to it say the same."""
     get = page.locator
-    pet = get("#run-header .run-dingo")
-    expect(get("#run-header .status-pill")).to_have_count(0)
-    expect(pet).to_be_visible()
-    expect(pet).to_have_attribute("role", "img")
-    expect(pet).to_have_attribute("aria-label", "running")
-    expect(pet).to_have_attribute("title", "running")
-    expect(pet).to_have_attribute("data-state", "active")
-    expect(pet.locator(".run-dingo-frame")).to_have_count(6)
-    running_texts = [f.inner_text() for f in pet.locator(".run-dingo-frame").all()]
-    assert all(any(0x2800 <= ord(ch) <= 0x28FF for ch in text) for text in running_texts), running_texts
-    assert all("\u2022" not in text and "\u1d25" not in text for text in running_texts), running_texts
-    anim = pet.locator(".run-dingo-frame").first.evaluate("el => getComputedStyle(el).animationName")
-    assert anim == "dingo-run-frame", anim
-    page.emulate_media(reduced_motion="reduce")
-    assert pet.locator(".run-dingo-frame").first.evaluate(
-        "el => getComputedStyle(el).animationName"
-    ) == "none"
-    page.emulate_media(reduced_motion="no-preference")
-
-    poses = {}
-    for status, state, label in [
-        ("completed", "waiting", "completed"),
-        ("ready_for_merge", "waiting", "Merge ready"),
-        ("failed", "failed", "failed"),
-        ("cancelled", "cancelled", "cancelled"),
+    row = get('.run-row[data-run-id="zephyr"]')
+    face = row.locator(".dg-av")
+    lead = get("#timeline .turn .dg-av").last
+    expect(face.locator("svg .dg-tile")).to_have_count(1)
+    for status, mood, label in [
+        ("failed", "fail", "Failed"),
+        ("ready_for_merge", "idle", "Ready to merge"),
+        ("running", None, None),
     ]:
         runs[1]["status"] = status
-        page.click("#refresh-btn")
-        expect(pet).to_have_attribute("data-state", state)
-        expect(pet).to_have_attribute("aria-label", label)
-        expect(pet).to_have_attribute("title", label)
-        if state == "waiting":
-            expect(pet.locator(".run-dingo-frame")).to_have_count(2)
-            idle_texts = [f.inner_text() for f in pet.locator(".run-dingo-frame").all()]
-            assert idle_texts[0] != idle_texts[1], "idle tail-wag frames must differ"
-            assert all(any(0x2800 <= ord(ch) <= 0x28FF for ch in text) for text in idle_texts)
-            expect(pet.locator(".run-dingo-frame").first).to_have_css("animation-name", "dingo-wag-frame")
-            page.emulate_media(reduced_motion="reduce")
-            assert pet.locator(".run-dingo-frame").first.evaluate(
-                "el => getComputedStyle(el).animationName"
-            ) == "none"
-            page.emulate_media(reduced_motion="no-preference")
-        else:
-            expect(pet.locator(".run-dingo-frame")).to_have_count(1)
-            pose_text = pet.locator(".run-dingo-frame").first.inner_text()
-            assert any(0x2800 <= ord(ch) <= 0x28FF for ch in pose_text), pose_text
-        poses[state] = pet.locator(".run-dingo-frame").first.inner_text()
-    assert len({poses.get("waiting"), poses.get("failed"), poses.get("cancelled")}) == 3, poses
-    runs[1]["status"] = "running"
-    page.click("#refresh-btn")
-    expect(pet).to_have_attribute("data-state", "active")
-    expect(pet).to_have_attribute("aria-label", "running")
+        refresh(page)
+        if label:
+            expect(row.locator(".run-state")).to_have_text(label)
+            expect(face).to_have_attribute("data-mood", mood)
+            expect(lead).to_have_attribute("data-mood", mood)
+    # The last event is text, so the open session is writing.
+    expect(row.locator(".run-state")).to_have_text("Writing")
+    expect(face).to_have_attribute("data-mood", "type")
+    expect(lead).to_have_attribute("data-mood", "type")
+
+    # Faces move while motion is welcome and hold still when it is not.
+    moving = """async el => {
+        const parts = () => [...el.querySelectorAll('[transform]')].map(n => n.getAttribute('transform')).join();
+        const before = parts();
+        await new Promise(r => setTimeout(r, 700));
+        return parts() !== before;
+    }"""
+    assert lead.evaluate(moving)
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_timeout(100)
+    assert not lead.evaluate(moving)
+    page.emulate_media(reduced_motion="no-preference")
+
+
+def check_bots_and_simple_mode(page):
+    get = page.locator
+    # Projects | Bots switch inside Advanced sidebar
+    page.click("#sb-mode-bots")
+    expect(get("#bot-list-wrap")).to_be_visible()
+    expect(get("#bot-list .bot-row")).to_have_count(4)
+    expect(get("#bot-list")).to_contain_text("Alpha")
+    expect(get("#bot-list")).to_contain_text("Hunter")
+    expect(get("#bot-list")).to_contain_text("Scout")
+    expect(get("#bot-list")).to_contain_text("Watchdog")
+    assert page.url == "http://localhost/"
+    # Simulate Alpha saving a profile while the user stays in the same chat.
+    get("#bot-list .bot-row[data-bot-id='alpha']").click()
+    expect(get("#bot-chat-empty")).to_contain_text("Alpha")
+    designer = dict(bots_state[1], id=99, bot_id="designer", author="alpha",
+                    profile=dict(bots_state[1]["profile"], name="Designer"))
+    bots_state.append(designer)
+    try:
+        row = get("#bot-list .bot-row[data-bot-id='designer']")
+        expect(row).to_contain_text("Designer", timeout=6500)
+        expect(get("#bot-chat-empty")).to_contain_text("Alpha")
+    finally:
+        bots_state.remove(designer)
+    expect(row).to_have_count(0, timeout=6500)
+    hunter = get("#bot-list .bot-row[data-bot-id='hunter']")
+    hunter.hover()
+    hunter.locator(".bot-row-edit").click()
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/bots")) as write:
+        page.get_by_role("button", name="Save", exact=True).click()
+    assert write.value.headers["x-dingo-editor"] == "12345678-1234-4321-8123-123456789abc"
+    # Selecting a bot opens its dedicated direct bot chat (separate from project sessions)
+    get("#bot-list .bot-row[data-bot-id='hunter']").click()
+    expect(get("#bot-chat-empty")).to_be_visible()
+    expect(get("#bot-chat-empty")).to_contain_text("Hunter")
+    # Toggle Simple Mode from Settings -> General and back to Advanced
+    open_settings(page)
+    expect(get("#ui-mode-simple-btn")).to_be_visible()
+    page.click("#ui-mode-simple-btn")
+    expect(get("body")).to_have_attribute("data-ui-mode", "simple")
+    page.click("#ui-mode-advanced-btn")
+    expect(get("body")).to_have_attribute("data-ui-mode", "advanced")
+    page.keyboard.press("Escape")
+    expect(get("#settings-page")).to_be_hidden()
+    # Return to Projects view and Zephyr run for remaining checks
+    page.click("#sb-mode-projects")
+    expect(get("#run-list")).to_be_visible()
+    get("#run-list .run-row[data-run-id='zephyr']").click()
+    expect(get(".run-title")).to_have_text("Zephyr")
 
 
 PNG_BYTES = bytes.fromhex(
@@ -2166,13 +2471,13 @@ def check_undo_message(page):
     get = page.locator
     undo_buttons = get("#timeline .msg-user .undo-text")
     expect(undo_buttons).to_have_count(4)
-    expect(undo_buttons.first).to_have_text("↶")
+    expect(undo_buttons.first).to_have_text("Undo")
     expect(undo_buttons.first).to_have_attribute("aria-label", "Undo to this point")
-    # Zephyr user turn 2 maps to checkpoint turn_seq=2, which is step 3 from newest.
+    # Zephyr user turn 2 is event 6 and has checkpoint 2.
     undo_buttons.nth(1).click()
     modal = get("#undo-confirm-modal")
     expect(modal).to_be_visible()
-    expect(get("#modal-title")).to_have_text("Confirm Undo")
+    expect(get("#modal-title")).to_have_text("Undo to this point")
     checkbox = get("#undo-revert-files")
     expect(checkbox).to_be_checked()
     expect(modal).to_contain_text("Revert file changes")
@@ -2183,7 +2488,9 @@ def check_undo_message(page):
     expect(modal).to_be_hidden()
     path, payload = last_post("/rewind")
     assert path.endswith("/zephyr/rewind")
-    assert payload == {"steps": 3, "revert_files": False}, payload
+    # The mock removed its compaction event after the browser already received it.
+    assert payload.pop("last_seq") in (events[-1]["seq"], events[-1]["seq"] + 1)
+    assert payload == {"before_seq": 6, "revert_files": False}, payload
     posts.pop()
 
     expect(get("#timeline .msg-user .undo-text")).to_have_count(4)
@@ -2194,7 +2501,7 @@ def check_undo_message(page):
         get("#undo-confirm-btn").click()
     expect(get("#undo-confirm-modal")).to_be_hidden()
     path, payload = last_post("/rewind")
-    assert payload == {"steps": 3, "revert_files": True}, payload
+    assert payload == {"before_seq": 6, "last_seq": events[-1]["seq"], "checkpoint_id": 2, "revert_files": True}, payload
     posts.pop()
 
     # Cancel path closes without posting.
@@ -2202,7 +2509,58 @@ def check_undo_message(page):
     expect(get("#undo-confirm-modal")).to_be_visible()
     page.keyboard.press("Escape")
     expect(get("#undo-confirm-modal")).to_be_hidden()
-    assert not posts
+    assert not posts, posts
+
+
+def check_edit_message(browser):
+    page = browser.new_page(viewport={"width": 1280, "height": 860})
+    page.set_default_timeout(5000)
+    messages = list(events)
+    sent = []
+    def intercept(route):
+        path = route.request.url.split("?")[0]
+        if path.endswith("/zephyr/events"):
+            return route.fulfill(json=dict(events=messages, truncated=False))
+        if path.endswith("/zephyr/rewind"):
+            body = route.request.post_data_json
+            sent.append(("undo", body))
+            if len(sent) == 1:
+                return route.fulfill(json=dict(error="Conversation changed"))
+            assert body == dict(before_seq=6, last_seq=events[-1]["seq"], revert_files=False)
+            messages.append(dict(seq=messages[-1]["seq"]+1, role="system", created_at_ms=NOW,
+                                 event=dict(type="completed", summary="[rewound before message 6; files kept]")))
+            return route.fulfill(json=dict(ok=True, run_id="zephyr"))
+        if path.endswith("/zephyr/follow"):
+            body = route.request.post_data_json
+            sent.append(("send", body))
+            messages.append(dict(seq=messages[-1]["seq"]+1, role="user", created_at_ms=NOW,
+                                 event=dict(type="text_delta", text=body["prompt"])))
+            return route.fulfill(json=dict(ok=True))
+        return respond(route)
+
+    page.route("**/*", intercept)
+    page.goto("http://localhost/")
+    get = page.locator
+    get("#main-input").fill("Unrelated draft")
+    get("#timeline .edit-text").nth(1).click()
+    editor = get("#message-edit-input")
+    expect(editor).to_have_value("What happens if the daemon restarts?")
+    editor.fill("Try a clean restart")
+    get("#undo-confirm-btn").click()
+    expect(get(".rewind-error")).to_have_text("Conversation changed")
+    assert [step for step, _ in sent] == ["undo"]
+    expect(editor).to_have_value("Try a clean restart")
+    get("#undo-confirm-btn").click()
+    expect(get("#timeline .rewind-marker")).to_contain_text("Files kept")
+    expect(get("#timeline .msg-user")).to_have_count(2)
+    expect(get("#timeline .msg-user").last).to_contain_text("Try a clean restart")
+    expect(get("#timeline")).not_to_contain_text("What happens if the daemon restarts?")
+    expect(get("#main-input")).to_have_value("Unrelated draft")
+    assert [step for step, _ in sent] == ["undo", "undo", "send"]
+    page.reload()
+    expect(get("#timeline .rewind-marker")).to_contain_text("Rewound here")
+    expect(get("#timeline .msg-user")).to_have_count(2)
+    page.close()
 
 
 def check_image_attachments(page):
@@ -2248,7 +2606,7 @@ def check_image_attachments(page):
 
     runs[1]["status"] = "completed"
     with page.expect_response(lambda r: r.request.method == "GET" and r.url.split("?")[0].endswith("/api/runs")):
-        page.click("#refresh-btn")
+        refresh(page)
     expect(get("#main-send-btn")).to_have_attribute("data-mode", "send")
     with page.expect_response(lambda r: r.request.method == "POST" and "/follow" in r.url):
         page.click("#main-send-btn")
@@ -2267,18 +2625,39 @@ def check_image_attachments(page):
 
 def check_settings_and_mcp(page):
     get = page.locator
-    page.click("#settings-btn")
+    open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "true")
     expect(get("#settings-nav-general")).to_have_attribute("aria-current", "page")
     expect(get("#settings-nav-general")).to_be_visible()
-    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(9)
+    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(11)
+    get("#settings-nav-voice").click()
+    expect(get("#settings-pane-voice")).to_be_visible()
+    page.evaluate("sessionStorage.setItem('dingo.botEditor', '11111111-1111-1111-1111-111111111111')")
+    get("#settings-nav-voice").click()
+    expect(get("#settings-voice-host")).to_contain_text("Identify different speakers")
+    expect(get("#voice-words-manage-btn")).to_be_visible()
+    expect(get("#voice-add-lang-btn")).to_be_visible()
+    get("#voice-add-lang-btn").click()
+    expect(get("#voice-pack-search")).to_be_visible()
+    get("#voice-pack-search").fill("German")
+    expect(get("#settings-voice-host")).to_contain_text("French · German")
+    get("#voice-pack-search").fill("")
+    get("#voice-add-lang-btn").click()
+    get("#settings-nav-general").click()
     expect(get("#settings-pane-general")).to_be_visible()
-    expect(get("#settings-pane-general")).to_contain_text("Watchdog worker")
-    expect(get("#settings-pane-general")).not_to_contain_text("Reviewer worker")
     expect(get("#perm-mode-select")).to_be_visible()
-    expect(get("#effort-select")).to_be_visible()
     expect(get("#accent-select")).to_be_visible()
+    # Model, provider and effort have one home.
+    expect(get("#settings-pane-general")).not_to_contain_text("Effort")
+    get("#settings-nav-pack").click()
+    table = get("#settings-pack-host .pack-table")
+    expect(table.locator("[data-pack-role]")).to_have_count(4)
+    table.locator('[data-pack-role="scout"] [data-cell="effort"]').click()
+    page.click('.pop [data-effort="high"]')
+    expect(table.locator('[data-pack-role="scout"] [data-cell="effort"]')).to_contain_text("High")
+    saved = last_post("/api/settings")[1]
+    assert saved["effort"] == "high" and saved["effort_role"] == "scout" and "run_id" not in saved, saved
 
     # Left menu switches sections and maintains selected/current state.
     get("#settings-nav-notifications").click()
@@ -2388,12 +2767,31 @@ def check_settings_and_mcp(page):
 
     page.keyboard.press("Escape")
     expect(get("#settings-page")).to_be_hidden()
+
+    # In-app Meetings tab reads saved Markdown transcripts, exposes native folder picker,
+    # and hands off to a dedicated Meetings session with the transcript as a quote chip.
+    get("#tab-meetings").click()
+    expect(get("#pane-meetings")).to_be_visible()
+    expect(get("#meetings-list")).to_contain_text("Weekly Sync")
+    expect(get("#meetings-reader")).to_contain_text("Ship the voice catalog.")
+    expect(get("#meeting-lang-select option")).to_have_count(2)
+    expect(get("#meeting-folder-pick")).to_be_visible()
+    get("#meeting-summarize-btn").click()
+    expect(get("#welcome-project-name")).to_have_text("dingo-meetings")
+    expect(get("#timeline [data-seq]")).to_have_count(0)
+    expect(get("#composer-quotes")).to_be_visible()
+    expect(get("#composer-quotes")).to_contain_text("Meeting: Weekly Sync")
+    expect(get("#main-input")).to_have_value(re.compile(r"Summarize this meeting"))
+    get("#composer-quotes .composer-quote-remove").click()
+    get("#main-input").fill("")
+    page.evaluate("sessionStorage.removeItem('dingo.botEditor')")
+
     errors[:] = [e for e in errors if "400 (Bad Request)" not in e]
 
 
 def check_learning_settings(page):
     get = page.locator
-    page.click("#settings-btn")
+    open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     get("#settings-nav-learning").click()
     expect(get("#settings-pane-learning")).to_be_visible()
@@ -2402,7 +2800,7 @@ def check_learning_settings(page):
     expect(get("#learning-worker-select")).to_be_visible()
     expect(get("#learning-worker-select")).to_have_value("codex")
     expect(get("#learning-model-select")).to_be_visible()
-    expect(get("#learning-model-select option[value='']")).to_have_text("Use worker model")
+    expect(get("#learning-model-select option[value='']")).to_have_text("Use default model")
     expect(get("#learning-model-select")).to_have_value("")
     expect(get("#learning-save-btn")).to_be_visible()
 
@@ -2459,11 +2857,22 @@ def check_onboarding_wizard(page):
     expect(get("#onboarding-backdrop")).to_be_visible()
     expect(get("#onboarding-dialog")).to_contain_text("Basic")
     expect(get("#onboarding-dialog")).to_contain_text("Advanced")
+    # Primary workflow first: choose project and agent, then start from a task.
+    expect(get("#onboarding-start-title")).to_have_text("Start a session")
+    expect(get("#onboarding-project")).to_have_value("/work/dingo")
+    expect(get("#onboarding-agent option[value='codex']")).to_have_count(1)
+    expect(get('#onboarding-dialog .onboarding-scenario-btn')).to_have_count(3)
+    # Missing prerequisite is visible: Gemini needs setup, so connections open.
+    expect(get("#onboarding-connections")).to_be_visible()
+    assert page.eval_on_selector("#onboarding-connections", "el => el.open") is True
+    expect(get("#onboarding-connections-status")).to_contain_text("2 of 3 ready")
+    expect(get("#onboarding-connections-status")).to_contain_text("Gemini needs setup")
     for adapter in ("claude", "codex", "gemini"):
         expect(get(f'[data-onboarding-adapter="{adapter}"]')).to_be_visible()
-    expect(get('#onboarding-dialog .onboarding-scenario-btn')).to_have_count(3)
+    expect(get('[data-onboarding-adapter="gemini"]')).to_have_class(re.compile(r"needs-setup"))
 
-    # Basic provider setup: API key flow for Claude, login + verify for Gemini.
+    # Advanced provider controls stay reachable inside the disclosure:
+    # API key flow for Claude, login + verify for Gemini.
     get('[data-onboarding-key-toggle="claude"]').click()
     get('[data-onboarding-key-input="claude"]').fill("sk-ant-wizard")
     get('[data-onboarding-key-save="claude"]').click()
@@ -2474,29 +2883,42 @@ def check_onboarding_wizard(page):
     assert last_post("/api/providers/login")[1] == {"provider": "antigravity"}
     get('[data-onboarding-verify="gemini"]').click()
     expect(get('[data-onboarding-adapter="gemini"]')).to_contain_text("Connected · OAuth")
+    expect(get("#onboarding-connections-status")).to_contain_text("3 of 3 ready")
     assert "antigravity" in verify_calls
 
-    # Wizard cannot be dismissed with Escape; scenario click completes Basic and starts a draft.
+    # Wizard cannot be dismissed with Escape; choosing project/agent plus a
+    # scenario completes setup and carries both choices into the draft.
     page.keyboard.press("Escape")
     expect(get("#onboarding-backdrop")).to_be_visible()
+    get("#onboarding-project").fill("/work/infra")
+    get("#onboarding-agent").select_option("claude")
     get('[data-onboarding-scenario="0"]').click()
     expect(get("#onboarding-backdrop")).to_be_hidden()
+    expect(get("#welcome-view")).to_be_visible()
+    expect(get("#welcome-project-name")).to_have_text("infra")
+    expect(get("#pick-model")).to_have_attribute("title", re.compile("Claude"))
     expect(get("#main-input")).to_have_value(re.compile("failing tests", re.I))
     assert last_post("/api/onboarding")[1] == {"complete": True, "mode": "basic"}
 
-    # Reopen from Settings > General, then Skip also marks complete.
-    page.click("#settings-btn")
+    # Reopen from Settings > General: all providers ready collapses provider
+    # setup behind the summary until the user expands it.
+    open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     get("#settings-setup-wizard-btn").click()
     expect(get("#onboarding-backdrop")).to_be_visible()
     expect(get("#settings-page")).to_be_hidden()
     assert last_post("/api/onboarding")[1] == {"complete": False, "mode": "basic"}
+    assert page.eval_on_selector("#onboarding-connections", "el => el.open") is False
+    expect(get("#onboarding-connections-status")).to_contain_text("3 of 3 ready")
+    expect(get('[data-onboarding-adapter="gemini"]')).to_be_hidden()
+    get("#onboarding-connections summary").click()
+    expect(get('[data-onboarding-adapter="gemini"]')).to_be_visible()
     get("#onboarding-skip-btn").click()
     expect(get("#onboarding-backdrop")).to_be_hidden()
     assert last_post("/api/onboarding")[1] == {"complete": True, "mode": "basic"}
 
     # Reopen again; Advanced closes immediately into the workspace.
-    page.click("#settings-btn")
+    open_settings(page)
     get("#settings-setup-wizard-btn").click()
     expect(get("#onboarding-backdrop")).to_be_visible()
     get("#onboarding-advanced-btn").click()
@@ -2506,28 +2928,538 @@ def check_onboarding_wizard(page):
     onboarding_state.update(complete=True, mode="basic")
 
 
+def check_desktop_welcome_and_composer(page):
+    get = page.locator
+    page.fill("#main-input", "")
+    assert page.eval_on_selector("#welcome-view", "el => getComputedStyle(el).display") != "none"
+    expect(get("#welcome-view")).to_be_visible()
+    expect(get(".run-list-empty")).to_contain_text("No sessions yet")
+    expect(get("#welcome-view h1")).to_have_text("What should the pack work on?")
+    expect(get("#welcome-view [data-welcome-scenario]")).to_have_count(3)
+    # The project is picked by name; a folder path that is new works too.
+    expect(get("#welcome-project-name")).to_have_text("infra")
+    page.click("#welcome-project-btn")
+    expect(get("#welcome-project")).to_be_focused()
+    page.fill("#welcome-project", "/work/dingo")
+    page.press("#welcome-project", "Enter")
+    expect(get("#welcome-project-name")).to_have_text("dingo")
+    # Model and effort chosen before the first message travel with it.
+    page.click("#pick-model")
+    page.click('.pop [data-model="claude-opus-5-6"]')
+    expect(get("#pick-model")).to_contain_text("Opus 5.6")
+    page.click("#pick-effort")
+    page.click('.pop [data-effort="high"]')
+    page.fill("#main-input", "try it")
+    with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
+        page.press("#main-input", "Enter")
+    body = started.value.post_data_json
+    assert (body["worker"], body["model"], body["effort"], body["no_review"]) == (
+        "claude", "claude-opus-5-6", "high", False), body
+    # A suggestion fills the composer and focuses it for immediate editing/send.
+    get('[data-welcome-scenario="0"]').click()
+    expect(get("#main-input")).to_be_focused()
+    expect(get("#main-input")).to_have_value(re.compile("failing tests", re.I))
+    page.fill("#main-input", "")
+
+    # Images, plan mode and persona sit behind +; Escape gives the focus back.
+    add = get("#composer-add-btn")
+    expect(add).to_have_attribute("aria-expanded", "false")
+    add.click()
+    expect(add).to_have_attribute("aria-expanded", "true")
+    expect(get("#attach-btn")).to_be_visible()
+    get("#plan-mode-btn").click()
+    expect(get("#plan-tag")).to_be_visible()
+    get("#plan-tag button").click()
+    expect(get("#plan-tag")).to_have_count(0)
+    add.click()
+    page.keyboard.press("Escape")
+    expect(get(".pop:not(.bye)")).to_have_count(0)
+    expect(add).to_be_focused()
+
+    # Desktop window sizes and both themes keep the start flow inside the viewport.
+    for width, height in ((1440, 900), (1024, 768), (800, 600)):
+        page.set_viewport_size({"width": width, "height": height})
+        expect(get("#welcome-view")).to_be_visible()
+        expect(get("#welcome-project-btn")).to_be_visible()
+        expect(get("#main-send-btn")).to_be_in_viewport()
+        metrics = page.evaluate("""() => {
+          const shell = document.querySelector('.welcome-box');
+          return {
+            docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            shellOverflow: shell ? shell.scrollWidth - shell.clientWidth : 0,
+          };
+        }""")
+        assert metrics["docOverflow"] <= 1, (width, metrics)
+        assert metrics["shellOverflow"] <= 1, (width, metrics)
+    for theme in ("light", "dark"):
+        if page.eval_on_selector("html", "el => el.dataset.theme") != theme:
+            open_settings(page)
+            page.click("#theme-btn")
+            page.keyboard.press("Escape")
+        assert page.eval_on_selector("html", "el => el.dataset.theme") == theme
+        expect(get("#welcome-view")).to_be_visible()
+        expect(get("#welcome-view h1")).to_be_visible()
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    # With no connected provider, the workspace surface names the missing
+    # prerequisite and opens setup directly instead of letting a session fail.
+    saved_providers = [dict(p) for p in providers_state]
+    for p in providers_state:
+        p.update(
+            available=False,
+            live=False,
+            status="API key missing" if p["auth_kind"] == "api_key" else "Not logged in",
+            auth_source="none",
+        )
+    page.reload()
+    expect(get("#welcome-view")).to_be_visible()
+    callout = get("#welcome-setup-callout")
+    expect(callout).to_be_visible()
+    expect(callout).to_contain_text("No agent is connected yet")
+    get("#welcome-setup-btn").click()
+    expect(get("#onboarding-backdrop")).to_be_visible()
+    expect(get("#onboarding-connections-status")).to_contain_text("0 of 3 ready")
+    get("#onboarding-skip-btn").click()
+    expect(get("#onboarding-backdrop")).to_be_hidden()
+    providers_state[:] = saved_providers
+    page.reload()
+    expect(get("#welcome-view")).to_be_visible()
+    expect(get("#welcome-setup-callout")).to_be_hidden()
+
+    # Reopening setup while a session is active must keep that session.
+    runs.append(session("Zephyr", "Keep active session", "running"))
+    try:
+        page.reload()
+        expect(get(".run-title")).to_have_text("Zephyr")
+        open_settings(page)
+        expect(get("#settings-page")).to_be_visible()
+        get("#settings-setup-wizard-btn").click()
+        expect(get("#onboarding-backdrop")).to_be_visible()
+        get("#onboarding-finish-btn").click()
+        expect(get("#onboarding-backdrop")).to_be_hidden()
+        expect(get(".run-title")).to_have_text("Zephyr")
+        expect(get("#welcome-view")).to_be_hidden()
+    finally:
+        runs.pop()
+    page.reload()
+    expect(get("#welcome-view")).to_be_visible()
+
+
+def check_maintenance_scope(page):
+    def maintenance(route):
+        def item(cid, output):
+            return dict(check=dict(id=cid, name=cid, category="dependencies", command=cid, schedule="0 3 * * *"),
+                        last_result=dict(check_id=cid, passed=False, exit_code=1, duration_ms=42, output_tail=output))
+        route.fulfill(json=dict(is_home=True,has_config=False,items=[
+            item("npm-audit", "11 vulnerabilities (3 moderate, 8 high)"),
+            item("npm-outdated", "Package Current Wanted Latest Location"),
+            item("npm-test", "npm error missing script")]))
+    page.route("**/api/maintenance?*",maintenance)
+    page.click("#tab-checks")
+    card=page.locator("#maintenance-card")
+    expect(card).to_contain_text("Select a project")
+    expect(page.locator("#maint-run-all-btn")).to_be_disabled()
+    card.locator("select").select_option("/work/dingo")
+    expect(card).to_contain_text("security findings")
+    expect(card).to_contain_text("11 vulnerabilities")
+    expect(card).to_contain_text("updates available")
+    expect(card.locator(".status-pill").filter(has_text="failed")).to_have_count(1)
+    page.unroute("**/api/maintenance?*",maintenance)
+    to_chat(page)
+
+
+def check_routines(page):
+    def respond_routines(route):
+        req=route.request
+        assert req.headers.get("x-dingo-editor")
+        if req.method=="GET":
+            return route.fulfill(json=dict(routines=[]))
+        data=req.post_data_json
+        assert data["action"]=="save" and data["spec"]["cron"]=="15 8 * * 1-5"
+        return route.fulfill(json=dict(routines=[dict(**data["spec"],id="one",enabled=True,next=NOW//1000,history=[])]))
+    page.route("**/api/routines",respond_routines)
+    page.click("#routines-btn")
+    expect(page.locator("#routine-list")).to_contain_text("No routines")
+    page.click("#routine-new")
+    page.fill("#routine-name","Review")
+    page.select_option("#routine-pattern","weekdays")
+    page.fill("#routine-time","08:15")
+    page.fill("#routine-prompt","Check updates")
+    page.click("#routine-save")
+    expect(page.locator("#routine-list")).to_contain_text("Review")
+    page.click("#routine-close")
+    page.unroute("**/api/routines",respond_routines)
+
+
+def check_room(page):
+    room = dict(id="review", name="Review", status="idle", turn=0, revision=0, members={"alpha":"Alpha","hunter":"Hunter"},
+                queue=[], participants=[], approvals=[], objections={}, messages=[], notes=[])
+
+    def respond_room(route):
+        req = route.request
+        assert req.headers.get("x-dingo-editor")
+        if req.method == "POST":
+            data = req.post_data_json
+            if data["action"] == "create":
+                assert sorted(data["members"]) == ["alpha", "hunter"]
+            else:
+                assert data["text"] == "@hunter check"
+                room.update(revision=1, status="agreed", turn=2, participants=["alpha","hunter"],
+                            approvals=["hunter","alpha"], proposal="Ship", notes=["Handshake · Ship"],
+                            messages=[dict(sender="hunter",body="<b>Ship</b>",at=NOW)])
+            return route.fulfill(json=dict(room=room))
+        selected = "id=review" in req.url
+        return route.fulfill(json=dict(rooms=[room] if selected else [],room=room if selected else None))
+
+    page.route("**/api/rooms*",respond_room)
+    page.click("#sb-mode-rooms")
+    page.fill("#room-name","Review")
+    page.check("#room-choices input[value=hunter]")
+    page.click("#room-create-btn")
+    editor=page.locator("#room-text")
+    editor.fill("hello @")
+    expect(page.locator("#room-mentions [role=option]")).to_have_count(3)
+    editor.press("ArrowDown")
+    editor.press("Tab")
+    expect(editor).to_have_value("hello @hunter ")
+    editor.fill("test@example.com")
+    expect(page.locator("#room-mentions")).to_be_hidden()
+    editor.fill("@ev")
+    page.click("#room-mentions [role=option]")
+    expect(editor).to_have_value("@everyone ")
+    editor.fill("@hu")
+    editor.press("Escape")
+    expect(page.locator("#room-mentions")).to_be_hidden()
+    editor.fill("@hun")
+    editor.press("Enter")
+    expect(editor).to_have_value("@hunter ")
+    page.locator("#room-text").press_sequentially("check")
+    page.click("#room-send")
+    expect(page.locator("#room-state")).to_contain_text("Handshake")
+    expect(page.locator("#room-log")).to_contain_text("<b>Ship</b>")
+    expect(page.locator("#room-log b")).to_have_count(0)
+    page.click("#room-notes")
+    expect(page.locator("#room-log")).to_contain_text("Handshake · Ship")
+    page.click("#sb-mode-projects")
+    expect(page.locator("#room-panel")).to_be_hidden()
+    page.unroute("**/api/rooms*",respond_room)
+
+
+def check_dictation(browser):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    page.route("**/*", respond)
+    # Worklet fetches bypass Playwright routing in Chromium.
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    class MicHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/mic.js":
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.end_headers()
+            self.wfile.write(HTML.with_name("mic.js").read_bytes())
+
+    with HTTPServer(("127.0.0.1", 0), MicHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            check_dictation_draft(page, server.server_port)
+        finally:
+            server.shutdown()
+            thread.join()
+            page.close()
+
+
+def check_dictation_draft(page, port):
+    recordings = []
+
+    def voice(route):
+        request = route.request
+        assert request.headers.get("x-dingo-editor") == "12345678-1234-4321-8123-123456789abc"
+        if request.method == "GET":
+            return route.fulfill(json={"available": True})
+        recordings.append(request.post_data_buffer)
+        return route.fulfill(json={"text": "Hello Alpha"})
+
+    page.route("**/api/dictation", voice)
+    page.add_init_script("""
+    navigator.mediaDevices.getUserMedia = async () => {
+        const ctx = new AudioContext();
+        const out = ctx.createMediaStreamDestination();
+        const tone = ctx.createOscillator();
+        tone.connect(out);
+        tone.start();
+        window.testTone = tone;
+        window.testTrack = out.stream.getAudioTracks()[0];
+        return out.stream;
+    }""")
+    page.goto(f"http://127.0.0.1:{port}/#bot-editor=12345678-1234-4321-8123-123456789abc")
+    expect(page.locator(".run-title")).to_have_text("Zephyr")
+    box = page.locator("#main-input")
+    mic = page.locator("#dictate-btn")
+    box.fill("Draft")
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Escape")
+    expect(mic).to_have_attribute("aria-pressed", "false")
+    assert page.evaluate("window.testTrack.readyState") == "ended"
+    expect(box).to_have_value("Draft")
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    mic.click()
+    expect(box).to_have_value("Draft Hello Alpha")
+    assert len(recordings) == 1 and 3200 <= len(recordings[0]) <= 960000
+    assert page.evaluate("window.testTrack.readyState") == "ended"
+
+    # Dictation also works inside Rooms composer without auto-sending.
+    room = {
+        "id": "r-voice",
+        "name": "Voice Room",
+        "project": None,
+        "members": {"alpha": "Alpha", "hunter": "Hunter"},
+        "participants": ["alpha", "hunter"],
+        "status": "idle",
+        "turn": 0,
+        "queue": [],
+        "proposal": None,
+        "approvals": [],
+        "objections": {},
+        "error": None,
+        "notes": [],
+        "messages": [],
+        "revision": 1,
+    }
+    page.route(
+        "**/api/rooms*",
+        lambda route: route.fulfill(
+            json={
+                "rooms": [
+                    {"id": room["id"], "name": room["name"], "status": "idle", "members": room["members"]}
+                ],
+                "room": room,
+            }
+        ),
+    )
+    page.click("#sb-mode-rooms")
+    room_box = page.locator("#room-text")
+    room_mic = page.locator("#room-dictate-btn")
+    expect(room_mic).to_be_visible()
+    room_box.fill("@hunter")
+    room_mic.click()
+    expect(room_mic).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Escape")
+    expect(room_mic).to_have_attribute("aria-pressed", "false")
+    expect(room_box).to_have_value("@hunter")
+    room_mic.click()
+    expect(room_mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    room_mic.click()
+    expect(room_box).to_have_value("@hunter Hello @alpha")
+    assert len(recordings) == 2 and 3200 <= len(recordings[1]) <= 960000
+    assert page.evaluate("window.testTrack.readyState") == "ended"
+    # Verify spoken Turkish/English voice addressing without typing '@'
+    page.unroute("**/api/dictation")
+    page.route(
+        "**/api/dictation",
+        lambda route: route.fulfill(
+            json=(
+                {"available": True, "engine": "tinyasr"}
+                if route.request.method == "GET"
+                else {"text": "Merhaba Alfa, et hunter'a sor bakalım"}
+            )
+        ),
+    )
+    room_box.fill("")
+    room_mic.click()
+    expect(room_mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    room_mic.click()
+    expect(room_box).to_have_value("Merhaba @alpha, @hunter'a sor bakalım")
+    page.unroute("**/api/dictation")
+    page.route(
+        "**/api/dictation",
+        lambda route: route.fulfill(
+            json=(
+                {"available": True, "engine": "tinyasr"}
+                if route.request.method == "GET"
+                else {"text": "Herkes baksın şuna"}
+            )
+        ),
+    )
+    room_box.fill("")
+    room_mic.click()
+    expect(room_mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    room_mic.click()
+    expect(room_box).to_have_value("@everyone baksın şuna")
+
+
+def check_pack_menu(page):
+    """One table for provider, model and effort. Every cell opens its own list."""
+    get = page.locator
+    page.click("#pick-pack")
+    table = get(".pop .pack-table")
+    expect(table.locator(".pack-bot strong")).to_have_text(["Alpha", "Hunter", "Watchdog", "Scout"])
+    check_visible_role_names(page)
+    hunter = table.locator('[data-pack-role="hunter"]')
+    # The provider cell lists providers, not models.
+    hunter.locator('[data-cell="provider"]').click()
+    expect(get(".pop [data-provider]")).to_have_count(6)
+    expect(get(".pop [data-model]")).to_have_count(0)
+    expect(get('.pop [data-provider="anthropic"]')).to_contain_text("Connect")
+    page.click('.pop [data-provider="opencode"]')
+    expect(hunter.locator('[data-cell="provider"]')).to_contain_text("OpenCode")
+    saved = last_post("/api/settings")[1]
+    assert saved["role_model"] == {"role": "hunter", "worker": "opencode", "model": None}, saved
+    assert "run_id" not in saved, saved
+    # The model cell stays inside that provider.
+    hunter.locator('[data-cell="model"]').click()
+    expect(get(".pop [data-model]")).to_have_count(2)
+    page.click('.pop [data-model="opencode-go/gpt-6-luna"]')
+    expect(hunter.locator('[data-cell="model"]')).to_contain_text("gpt-6-luna")
+    # The lead's row belongs to this session, like the pickers in the message box.
+    table.locator('[data-pack-role="alpha"] [data-cell="effort"]').click()
+    expect(get(".pop [data-effort]")).to_have_count(4)
+    expect(get('.pop [data-effort="medium"]')).to_contain_text("model default")
+    page.click('.pop [data-effort="low"]')
+    saved = last_post("/api/settings")[1]
+    assert saved["run_id"] == "zephyr" and saved["effort"] == "low", saved
+    page.keyboard.press("Escape")
+    expect(get(".pop:not(.bye)")).to_have_count(0)
+    expect(get("#pick-effort")).to_contain_text("Low")
+    # An id the catalog does not know is still usable.
+    page.click("#pick-model")
+    page.keyboard.type("next-model")
+    page.keyboard.press("Enter")
+    expect(get("#pick-model")).to_contain_text("next-model")
+    assert last_post("/api/settings")[1]["role_model"]["model"] == "next-model"
+    posts.clear()
+
+
+def check_thinking_and_titles(page):
+    """Thinking streams, folds to one line, and says so when a provider keeps it private."""
+    get = page.locator
+    run = session("Rift-3", "[SOUL: Bold (bold)]\nBe bold.\n[/SOUL]\n\nRefresh expired sessions once", "running")
+    run["generated_name"] = True
+    helper = session("Lyra-9", "Find the 401 handler", "running", "rift-3")
+    helper.update(role="scout", created_at_ms=NOW - 54500)
+    saved_events = list(events)
+    at = NOW - 60000
+
+    def put(kind, ms, role="alpha", **fields):
+        events.append(dict(seq=len(events) + 1, role=role, event=dict(type=kind, **fields), created_at_ms=at + ms))
+
+    runs.append(run)
+    events.clear()
+    put("thinking", 4000, text="**Tracing the refresh path**\n\nThe session is read from many places.")
+    try:
+        page.reload()
+        # A generated name gives way to the task; the persona wrapper never shows.
+        expect(get(".run-title")).to_have_text("Refresh expired sessions once")
+        live = get("#timeline .thinking.live")
+        expect(live).to_contain_text("read from many places")
+        runs.append(helper)
+        put("text_delta", 5000, text="I will share one promise.")
+        put("tool_call", 6000, name="read", input=dict(path="/work/dingo/src/a.rs"))
+        put("tool_result", 6500, name="read", output="ok")
+        put("tool_call", 7000, name="edit", input=dict(path="/work/dingo/src/a.rs", oldString="a\nb", newString="a\nc\nd"))
+        put("tool_result", 7500, name="edit", output="ok")
+        put("tool_call", 7600, name="execute", input=dict(code='const r = await tools.dingo_session.read_subagent({}); return r'))
+        put("tool_result", 7700, name="execute", output="{}")
+        put("tool_call", 7800, name="execute", input=dict(code='const r = await tools.plane.workitem({action: "list"}); return r'))
+        put("tool_result", 7900, name="execute", output="{}")
+        put("thinking", 9000, text="")
+        put("text_delta", 9500, role="system", text="[subagent notification] Lyra-9 (0a1b2c3d) finished with status completed.\nRun: x\nRole: Scout\nSummary: Found it.\nReview its result with read_subagent")
+        put("text_delta", 10000, text="Done.")
+        refresh(page)
+        expect(get("#timeline .thinking.live")).to_have_count(0)
+        done = get("#timeline .thinking").first
+        expect(done).to_contain_text("Thought for")
+        expect(done).to_contain_text("Tracing the refresh path")
+        expect(done.locator(".fold")).to_have_js_property("inert", True)
+        done.locator(".row-head").click()
+        expect(done.locator(".think")).to_contain_text("read from many places")
+        # Steps between two messages are one line that says what happened.
+        work = get("#timeline .activity")
+        expect(work).to_contain_text("Explored 1 file, edited a.rs, used plane workitem")
+        expect(work.locator(".end")).to_have_text("+2 −1")
+        expect(get("#timeline .thinking").last).to_contain_text("does not share the text")
+        note = get("#timeline .note")
+        expect(note).to_contain_text("Lyra-9 finished")
+        expect(note).not_to_contain_text("read_subagent")
+        crew = get("#timeline .crew-row")
+        expect(crew).to_contain_text("Find the 401 handler")
+        crew.click()
+        expect(get("#subagent-chat-head")).to_contain_text("Lyra-9")
+        page.click("#close-right-btn")
+        # Stopping the lead leaves its agent working, and the button says exactly that.
+        run["status"] = "cancelled"
+        refresh(page)
+        expect(get("#main-stop-btn")).to_contain_text("Stop Lyra-9")
+        with page.expect_request(lambda q: q.url.endswith("/api/runs/lyra-9/cancel")):
+            page.click("#main-stop-btn")
+        expect(get("#main-stop-btn")).to_contain_text("Stopping")
+    finally:
+        runs.clear()
+        events[:] = saved_events
+        posts.clear()
+
+
 def test_workspace():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
+        check_dictation(browser)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(4000)
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
         page.route("**/*", respond)
-        page.goto("http://localhost/")
+        page.goto("http://localhost/#bot-editor=12345678-1234-4321-8123-123456789abc")
         get = page.locator
         expect(get(".run-title")).to_have_text("Zephyr")
+        # The side panel stays closed until somebody asks for it.
+        expect(get("#right-pane")).to_be_hidden()
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-details")
         expect(get(".file-link")).to_have_count(2)
-        check_run_dingo_indicator(page)
+        page.click("#close-right-btn")
+        expect(get("#right-pane")).to_be_hidden()
+        page.click("#tab-board")
+        expect(get("#board-feed")).to_contain_text("<b>review</b>")
+        expect(get("#board-feed b")).to_have_count(0)
+        expect(get("#board-feed .accepted")).to_have_text("accepted")
+        get("#board-note").fill("Hello team")
+        with page.expect_request(lambda r: r.method == "POST" and "/api/board?" in r.url):
+            page.click("#board-submit")
+        expect(get("#board-note")).to_have_value("")
+        to_chat(page)
+        check_maintenance_scope(page)
+        check_room(page)
+        check_routines(page)
+        check_visible_role_names(page)
+        check_agent_faces(page)
+        check_bots_and_simple_mode(page)
         check_danger_modal(page)
         check_merge_queue_scroll(page)
+        # The strip under the message box: spend, context, and the tightest limit.
+        strip = get("#usage-summary")
+        expect(strip).to_contain_text("19.7k tokens · $1.42")
+        expect(strip).to_contain_text("Context 20%")
+        strip.click()
+        expect(get(".pop")).to_contain_text("54.4k of 272k")
+        expect(get(".pop")).to_contain_text("18% left")
+        expect(get(".pop")).to_contain_text("OpenCode Go, month43% left")
+        page.keyboard.press("Escape")
         # Quota & Usage section surfaces per-provider remaining % and local token usage.
-        page.click("#settings-btn")
+        open_settings(page)
         expect(get("#settings-page")).to_be_visible()
         page.click("#quota-btn")
         expect(get("#settings-pane-quota")).to_be_visible()
         expect(get("#settings-page")).to_contain_text("18% left")
-        expect(get("#settings-page")).to_contain_text("Gemini 4 Hydrogen · 80%")
         page.keyboard.press("Escape")
         expect(get("#settings-page")).to_be_hidden()
         # Left Backlog rail supports multi-select into composer; right Floating Todo tracks update_steps.
@@ -2546,18 +3478,22 @@ def test_workspace():
         get("#backlog-rail .rail-toggle").filter(has_text="Clear").click()
         expect(get("#main-input")).to_have_value("")
         page.set_viewport_size({"width": 1440, "height": 900})
-        # Top header has no redundant Cancel button; Stop lives in the composer.
-        expect(get("#run-header .action-btn.danger")).to_have_count(0)
-        # Active run with empty composer shares the icon-only send/queue button as Stop; typing switches to Queue.
-        expect(get("#main-send-btn")).to_have_attribute("data-mode", "stop")
-        expect(get("#main-send-btn")).to_have_text("")
-        expect(get("#main-send-btn")).to_have_attribute("aria-label", "Cancel active run")
+        # Stop is its own button with a clock; Send appears next to it once there is text to queue.
+        stop, send = get("#main-stop-btn"), get("#main-send-btn")
+        expect(stop).to_be_visible()
+        expect(stop).to_contain_text("Stop")
+        expect(stop.locator(".clock")).to_have_text(re.compile(r"^\d+:\d\d"))
+        expect(send).to_be_hidden()
         get("#main-input").fill("next step")
-        expect(get("#main-send-btn")).to_have_attribute("data-mode", "queue")
-        expect(get("#main-send-btn")).to_have_text("")
-        expect(get("#main-send-btn")).to_have_attribute("aria-label", "Queue message")
+        expect(send).to_be_visible()
+        expect(send).to_have_attribute("data-mode", "queue")
+        expect(send).to_have_attribute("aria-label", "Queue message")
+        expect(stop).to_be_visible()
+        # Esc never stops a run while there is a draft to lose.
+        page.press("#main-input", "Escape")
+        assert not [p for p in posts if p[0].endswith("/cancel")], posts
         get("#main-input").fill("")
-        expect(get("#main-send-btn")).to_have_attribute("data-mode", "stop")
+        expect(send).to_be_hidden()
         # Quoted text inside user bubbles renders as a distinct blockquote, and interrupted renders compactly.
         expect(get("#timeline .msg-user blockquote.msg-quote")).to_have_text("Quoted summary line")
         expect(get("#timeline .tl-meta.tl-interrupted")).to_contain_text("Interrupted")
@@ -2569,25 +3505,22 @@ def test_workspace():
             event=dict(type="completed", summary="[compacting context at 160000/200000 tokens]"),
             created_at_ms=NOW,
         ))
-        page.click("#refresh-btn")
-        expect(get("#timeline .tl-meta.tl-compacting")).to_contain_text("compacting context")
+        refresh(page)
+        expect(get("#timeline .tl-compacting")).to_contain_text("Compacting context")
         events.pop()
-        page.click("#refresh-btn")
+        refresh(page)
         check_workflow(page)
         check_workflow_preflight_and_retry(page)
         check_workflow_retry_session_switch(browser)
-        check_composer_tips(browser)
         check_approval_badge(page)
         check_quotes(page)
         # A hyphenated name links only itself; a shorter agent name must not leak in.
         hyphen = get("#timeline .msg").filter(has_text="Aegis-2 finished the audit")
-        expect(hyphen.locator(".agent-chip")).to_have_count(1)
-        expect(hyphen.locator(".agent-chip")).to_have_text("Aegis-2 ↗")
+        expect(hyphen.locator(".agent-ref")).to_have_text(["Aegis-2"])
         # Turkish possessive suffix and an exact mention each link their own agent.
         suffix = get("#timeline .msg").filter(has_text="Aegis'in notu hazır")
-        expect(suffix.locator(".agent-chip")).to_have_count(2)
-        expect(suffix.locator(".agent-chip").filter(has_text="Aegis")).to_have_text("Aegis ↗")
-        expect(suffix.locator(".agent-chip").filter(has_text="Terra")).to_contain_text("Terra")
+        expect(suffix.locator(".agent-ref")).to_have_text(["Aegis", "Terra"])
+        expect(suffix).to_contain_text("Aegis'in notu hazır: Terra tekrar denemeli.")
         page.keyboard.press("Control+k")
         page.fill("#modal-box input", "daemon restarts")
         page.press("#modal-box input", "Enter")
@@ -2596,13 +3529,13 @@ def test_workspace():
         page.keyboard.press("ArrowDown")
         expect(get(".run-title")).to_have_text("Zephyr")
         assert not patches
-        expect(get("#team .member")).to_have_count(5)
-        get(".team-more").click()
-        expect(get("#team .member")).to_have_count(6)
-        page.click('.member[data-run="atlas"]')
-        expect(get("#subagent-chat-head")).to_contain_text("Atlas")
+        # The open session carries its agents in the list, and one click opens them beside it.
+        expect(get(".run-group.on .run-row.child")).to_have_count(5)
+        suffix.locator(".agent-ref").first.click()
+        expect(get("#subagent-chat-head")).to_contain_text("Aegis")
         expect(get(".run-title")).to_have_text("Zephyr")
-        expect(get("#conn-hash")).to_have_text("· 629a8a8")
+        page.click("#close-right-btn")
+        expect(get("#conn-hash")).to_have_text("629a8a8")
         # Inline backticks must not break real fenced code blocks; file links render cleanly.
         expect(get("#timeline .code-block")).to_have_count(1)
         expect(get("#timeline .code-block .code-lang")).to_have_text("bash")
@@ -2614,10 +3547,13 @@ def test_workspace():
         expect(get("#modal-box .img-preview-full")).to_be_visible()
         page.keyboard.press("Escape")
         expect(get("#modal-box")).to_be_hidden()
-        # User message Reuse fills composer without sending.
-        get('.msg-user .reuse-text').first.click()
-        expect(get("#main-input")).to_have_value("Make queued messages survive a reconnect.")
+        expect(get(".reuse-text")).to_have_count(0)
+        get(".msg-user .edit-text").first.click()
+        expect(get("#message-edit-input")).to_have_value("Make queued messages survive a reconnect.")
+        expect(get("#undo-confirm-btn")).to_be_disabled()
+        get("#undo-cancel-btn").click()
         check_undo_message(page)
+        check_edit_message(browser)
         check_image_attachments(page)
         # @file autocomplete lists project files and inserts @path.
         get("#main-input").fill("@hooks")
@@ -2636,19 +3572,18 @@ def test_workspace():
         get("#composer-soul-bar .soul-pill-dismiss").click()
         expect(get("#composer-soul-bar")).to_be_hidden()
         get("#main-input").fill("")
-        page.click("#map-mode-graph")
-        expect(get("#map-hide-failed-btn")).to_be_visible()
-        expect(get("#map-hide-failed-btn")).to_have_text("Show failed")
-        get("#map-hide-failed-btn").click()
+        page.click("#tab-map")
+        # A small pack shows everyone; folding is a choice.
         expect(get("#map-hide-failed-btn")).to_have_text("Hide failed")
         get("#map-hide-failed-btn").click()
         expect(get("#map-hide-failed-btn")).to_have_text("Show failed")
+        get("#map-hide-failed-btn").click()
         expect(get("#map-nodes .wf-wave-lane")).to_have_count(3)
         expect(get('.wf-wave-lane[data-wf-wave="2"] .wf-wave-head')).to_contain_text("2 parallel")
         expect(get("#map-nodes .scent-territory")).to_have_count(2)
-        expect(get('.map-node[data-wf-step="audit_a"] .scent-role')).to_have_text("WATCHDOG")
-        expect(get('.map-node[data-wf-step="plan"] .scent-role')).to_have_text("SCOUT")
-        expect(get('.map-node[data-wf-step="merge"] .scent-role')).to_have_text("HUNTER")
+        expect(get('.map-node[data-wf-step="audit_a"] .scent-role')).to_have_text("Watchdog")
+        expect(get('.map-node[data-wf-step="plan"] .scent-role')).to_have_text("Scout")
+        expect(get('.map-node[data-wf-step="merge"] .scent-role')).to_have_text("Hunter")
         expect(get("#map-nodes")).not_to_contain_text("ORCHESTRATOR")
         expect(get("#map-nodes .map-node[data-wf-step]")).to_have_count(4)
         expect(get("#map-edges path[data-from][data-to]")).to_have_count(4)
@@ -2659,7 +3594,7 @@ def test_workspace():
         expect(get('.map-node[data-wf-step="plan"] .wf-timing-pill.is-run')).to_contain_text("run 2s")
         expect(get('.map-node[data-wf-step="audit_b"] .wf-timing-pill.is-run')).to_contain_text("run 7.5s")
         expect(get('.map-node[data-wf-step="merge"] .wf-timing-pill.is-run')).to_have_text("run —")
-        page.click("#map-mode-timeline")
+        page.click("#tab-timeline")
         expect(get(".wf-timeline-legend")).to_contain_text("council")
         expect(get("#swimlane-wrap .swimlane-row[data-wf-step]")).to_have_count(4)
         expect(get('.swimlane-row[data-wf-step="audit_a"] [data-segment="wait"]')).to_have_count(1)
@@ -2667,7 +3602,9 @@ def test_workspace():
         expect(get('.swimlane-row[data-wf-step="merge"] [data-segment="wait"]')).to_have_count(1)
         expect(get('.swimlane-row[data-wf-step="merge"] [data-segment="run"]')).to_have_count(0)
         check_workflow_graph_resilience(page)
-        page.click("#map-mode-list")
+        to_chat(page)
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-details")
         get(".file-link").last.click()
         expect(get(".diff-file-head:focus")).to_contain_text("docs/web-ui.md")
         assert patches and all(path.endswith("/zephyr/diff") for path in patches)
@@ -2676,9 +3613,10 @@ def test_workspace():
         expect(get(".run-title")).to_have_text("Zephyr")
         # Idle refresh while on Diff tab must not redundantly re-fetch full patch.
         patch_count = len(patches)
-        page.click("#refresh-btn")
+        refresh(page)
         assert len(patches) == patch_count, f"unexpected redundant diff fetch: {patches}"
-        page.click("#tab-chat")
+        page.click("#close-right-btn")
+        to_chat(page)
         page.click("#tab-skills")
         expect(get("#skills-shell")).to_contain_text("impeccable")
         pack = get('#skills-shell .skill-pack[data-pack="mattpocock-skills"]')
@@ -2704,66 +3642,62 @@ def test_workspace():
         expect(get("#skills-prompt-preview")).to_be_visible()
         expect(get("#skills-prompt-preview")).to_contain_text("poteto-mode")
         posts.pop()
-        page.click("#tab-chat")
+        # Project-scope skills can be deleted after modal confirmation; global skills cannot.
+        expect(
+            get("#skills-shell .skill-row", has_text="impeccable").get_by_role("button", name="Delete")
+        ).to_have_count(0)
+        project_row = get("#skills-shell .skill-row", has_text="project-craft")
+        project_row.get_by_role("button", name="Delete").click()
+        expect(get("#modal-box")).to_contain_text(
+            'Delete "project-craft" and its skill folder permanently?'
+        )
+        with page.expect_response(
+            lambda r: r.url.endswith("/api/skills/delete") and r.request.method == "POST"
+        ):
+            page.click("#confirm-skill-delete-btn")
+        assert last_post("/api/skills/delete")[1] == {
+            "project_root": "/work/dingo",
+            "name": "project-craft",
+        }
+        expect(get("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(get("#skills-shell")).not_to_contain_text("project-craft")
+        posts.pop()
+        to_chat(page)
         page.fill("#main-input", "draft")
         page.click("#new-session-btn")
         expect(get("#main-input")).to_be_focused()
         expect(get("#main-input")).to_have_value("")
         page.fill("#main-input", "new draft")
         with page.expect_response(lambda r: "/api/runs?" in r.url):
-            page.click("#refresh-btn")
+            refresh(page)
         expect(get("#welcome-view")).to_be_visible()
         expect(get("#main-input")).to_have_value("new draft")
-        assert not posts
+        assert not posts, posts
         page.click('[data-run-id="zephyr"]')
         expect(get("#main-input")).to_have_value("draft")
         page.click('[data-run-id="vega"]')
         expect(get("#main-input")).to_have_value("")
         page.click('[data-run-id="zephyr"]')
         expect(get("#main-input")).to_have_value("draft")
-        expect(get("#timeline .msg-assistant .msg-meta .who.agent").first).to_have_text("Alpha")
-        expect(get("#timeline")).to_contain_text("Alpha · codex / gpt-6.3-astra")
+        expect(get("#timeline .turn-head strong").first).to_have_text("Alpha")
         expect(get("#timeline")).not_to_contain_text("Orchestrator")
-        page.click("#recipient")
-        expect(get("#pack-drawer")).to_be_visible()
-        expect(get("#modal-box")).to_be_hidden()
-        packDrawer = get("#pack-drawer")
-        expect(packDrawer.locator('[data-pack-role="orchestrator"] .pack-role-name')).to_have_text("Alpha")
-        expect(packDrawer.locator('[data-pack-role="worker"] .pack-role-name')).to_have_text("Hunter")
-        expect(packDrawer.locator('[data-pack-role="planner"] .pack-role-name')).to_have_text("Scout")
-        expect(packDrawer.locator('[data-pack-role="reviewer"] .pack-role-name')).to_have_text("Watchdog")
-        expect(packDrawer).not_to_contain_text("Orchestrator")
-        expect(get("#pack-drawer .pack-chip.is-available")).to_have_count(3)
-        expect(get("#pack-drawer")).to_contain_text("+3 unavailable")
-        get('#pack-drawer .pack-role-card[data-pack-role="worker"]').click()
-        get("#pack-drawer .pack-chip", has_text="opencode").click()
-        expect(get('#pack-drawer .pack-role-card[data-pack-role="worker"]')).to_contain_text("Modified")
-        get('#pack-drawer .pack-role-card[data-pack-role="orchestrator"]').click()
-        expect(get('#pack-drawer .pack-role-card[data-pack-role="worker"]')).to_contain_text("opencode")
-        page.fill("#pack-model-input", "next-model")
-        expect(get("#pack-apply-btn")).to_contain_text("Apply 2 changes")
-        page.click("#pack-apply-btn")
-        expect(get("#pack-drawer")).to_be_hidden()
-        expect(get("#recipient")).to_contain_text("next-model")
-        saved_batch = [posts.pop(), posts.pop()]
-        assert {p[1]["role_model"]["role"] for p in saved_batch} == {"orchestrator", "worker"}
-        assert all(p[1]["run_id"] == "zephyr" for p in saved_batch)
+        check_pack_menu(page)
+        check_visible_role_names(page)
         check_auth_modal(page)
-        expect(get("#pack-mascot")).to_contain_text("Pack active")
         for text in ("first", "second", "third"):
             page.fill("#main-input", text)
             page.click("#main-send-btn")
         get("#composer-queue-list li").nth(1).get_by_text("Remove").click()
         page.reload()
         expect(get("#composer-queue-list li")).to_have_count(2)
-        assert not posts
+        assert not posts, posts
         send_now = get("#composer-queue-list li").last.get_by_text("Send now")
         send_now.click()
         expect(get("#composer-queue-list li").first).to_contain_text("third")
         assert posts.pop()[0].endswith("/zephyr/cancel")
         for remaining in (1, 0):
             runs[1]["status"] = "completed"
-            page.click("#refresh-btn")
+            refresh(page)
             expect(get("#composer-queue-list li:visible")).to_have_count(remaining)
         assert [p["prompt"] for _, p in posts] == ["third", "first"]
         assert posts[0][1]["message_id"] != posts[1][1]["message_id"]
@@ -2779,22 +3713,25 @@ def test_workspace():
         more.click()
         for status in ("completed", "running", "completed"):
             runs[1]["status"] = status
-            page.click("#refresh-btn")
-            expect(get("#run-header .run-dingo")).to_have_attribute("aria-label", status)
-            expect(get("#run-header .run-dingo")).to_have_attribute("title", status)
+            refresh(page)
+            # The control always names who is still working.
+            expect(get("#main-stop-btn")).to_have_attribute("aria-label", "Stop Alpha" if status == "running" else "Stop Atlas")
             expect(more).to_have_text("Show less")
         more.click()
         expect(more).to_have_text("Show more")
+        open_settings(page)
         page.click("#theme-btn")
+        page.keyboard.press("Escape")
         for width in (1024, 768, 390, 320):
             page.set_viewport_size({"width": width, "height": 775})
             page.reload()
             expect(get(".run-title")).to_have_text("Zephyr")
-            for selector in ("#main-input", "#main-send-btn", "#tab-checks"):
+            for selector in ("#main-input", "#main-send-btn", "#tab-checks", "#pick-model", "#pick-pack"):
                 get(selector).click(trial=True)
+            assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 0, width
             page.click("#toggle-right-btn")
-            expect(get("#spawn-subagent-btn")).to_be_in_viewport()
-            page.click("#toggle-right-btn")
+            expect(get("#right-pane")).to_be_in_viewport()
+            page.click("#close-right-btn")
         runs[1]["prompt"] = original_prompt
         # A cancellation before the first agent event leaves the follow-up at seq 0.
         page.set_viewport_size({"width": 1440, "height": 900})
@@ -2819,10 +3756,14 @@ def test_workspace():
         page.click("#tab-memory")
         expect(get("#memory-list")).to_contain_text("Source: Zephyr · Alpha")
         expect(get("#memory-list")).not_to_contain_text("orchestrator")
+        expect(get("#memory-list")).to_contain_text("#role:Alpha")
+        check_visible_role_names(page)
         page.click('[data-memory-edit="1"]')
+        expect(page.get_by_label("Tags (comma-separated)")).to_have_value("queue, role:Alpha")
         page.fill("#edit-mem-title", "Updated reconnect rule")
         page.click("#edit-mem-save-btn")
         expect(get("#memory-list")).to_contain_text("Updated reconnect rule")
+        assert memories_state[0]["tags"] == ["queue", "role:alpha"]
         page.click('[data-memory-delete="1"]')
         page.click("#confirm-mem-delete-btn")
         expect(get("#memory-list")).to_contain_text("No memories found")
@@ -2833,12 +3774,15 @@ def test_workspace():
         page.click("#skill-recommend-btn")
         expect(get("#skill-recommend-results")).to_contain_text("Name matches: tdd")
 
-        # Proactive Maintenance: scheduled checks & run action + Retrospective
+        # Scheduled checks & run action + Retrospective
+        to_chat(page)
         page.click("#tab-checks")
         expect(get("#maintenance-card")).to_contain_text("Cargo tests")
         page.click('[data-maint-run="cargo-test"]')
         expect(get("#maintenance-card")).to_contain_text("passed")
         expect(get("#retrospective-card")).to_contain_text("Retry storm during reconnect")
+        expect(get("#retrospective-card")).to_contain_text("role:Alpha")
+        check_visible_role_names(page)
         expect(get("#retrospective-card")).to_contain_text("read retried twice on src/server.rs")
         expect(get("#retrospective-card")).to_contain_text("Queue deduplicated by message_id.")
         expect(get("#retrospective-card")).to_contain_text("Keep message_id idempotent across daemon restarts.")
@@ -2855,7 +3799,7 @@ def test_workspace():
         expect(get("#diff-review-summary")).to_contain_text("1 pending")
         expect(first_hunk).to_have_class(re.compile(r"is-approved"))
         # Switch away and back to verify persistence from /diff-review API
-        page.click("#tab-chat")
+        to_chat(page)
         page.click("#tab-diff")
         expect(get("#diff-review-summary")).to_contain_text("1 approved")
         second_file_head = get('.diff-file[data-path="docs/web-ui.md"] .diff-file-head')
@@ -2866,15 +3810,15 @@ def test_workspace():
 
         # Costs & Agent Performance tab + keyboard navigation
         page.click("#tab-skills")
-        page.locator("#tab-skills").focus()
-        page.keyboard.press("ArrowRight")
-        expect(get("#tab-costs")).to_have_attribute("aria-selected", "true")
+        page.click("#tab-costs")
+        expect(get("#tab-costs")).to_have_attribute("aria-current", "page")
         expect(get("#pane-costs")).to_contain_text("$1.42")
         expect(get("#pane-costs")).to_contain_text("By Model")
-        expect(get("#pane-costs")).to_contain_text("By Worker")
+        expect(get("#pane-costs")).to_contain_text("By Backend")
         expect(get("#pane-costs")).to_contain_text("Top Runs")
         expect(get("#pane-costs")).to_contain_text("Alpha")
         expect(get("#pane-costs")).not_to_contain_text("orchestrator")
+        check_visible_role_names(page)
         page.click("#costs-scope-all")
         expect(get("#pane-costs")).to_contain_text("$3.85")
         page.click("#costs-subtab-performance")
@@ -2883,7 +3827,7 @@ def test_workspace():
         expect(get("#pane-costs")).to_contain_text("80%")
         page.click("#costs-scope-project")
         expect(get("#pane-costs")).to_contain_text("100%")
-        page.click("#tab-chat")
+        to_chat(page)
         # Identical prompts can be deliberate, separate turns.
         events[0]["event"]["text"] = runs[1]["prompt"]
         page.reload()
@@ -2896,7 +3840,7 @@ def test_workspace():
         check_truncated_events_banner(page)
         # A stale daemon with active runs explains why Reload cannot restart it yet.
         status_state.update(daemon_stale=True, active_runs=3, update_available=True)
-        page.click("#refresh-btn")
+        refresh(page)
         reload_btn = get("#reload-build-btn")
         expect(reload_btn).to_be_visible()
         expect(reload_btn).to_have_attribute("title", re.compile(r"3 active run"))
@@ -2909,17 +3853,19 @@ def test_workspace():
         expect(get("#welcome-view")).to_be_visible()
         check_prompt_history(page)
         check_learn_command(page)
+        check_reload_command(page)
         check_skill_candidate_card(page)
         check_modal_dirty_guard(page)
         check_settings_and_mcp(page)
         check_learning_settings(page)
         check_update_banner(page)
         check_onboarding_wizard(page)
-        page.click("#welcome-new-session")
-        expect(get("#modal-box textarea")).to_be_visible()
+        check_desktop_welcome_and_composer(page)
+        check_thinking_and_titles(page)
         assert not errors, errors
         browser.close()
 
 
 if __name__ == "__main__":
+    test_public_role_names()
     test_workspace()

@@ -2,7 +2,8 @@
 //! cancellation, bounded head+tail output capture, and PID liveness checks.
 
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -56,8 +57,12 @@ impl Default for RunCommandOptions {
     }
 }
 
-/// Configures a `Command` so that on Unix it starts in its own process group (`setpgid(0, 0)`).
-/// This guarantees that grandchildren spawned by shells/CLIs can be terminated together.
+/// Configures a `Command` so that it starts in its own process group/tree.
+///
+/// On Unix the child runs in a new process group (`setpgid(0, 0)`); on Windows it gets
+/// `CREATE_NEW_PROCESS_GROUP` and is attached to a Job Object after spawn
+/// ([`ChildProcessGroupGuard::try_new`]). This guarantees that grandchildren spawned by
+/// shells/CLIs can be terminated together.
 pub fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
@@ -72,13 +77,20 @@ pub fn configure_process_group(cmd: &mut Command) {
             });
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
     }
 }
 
-/// Sends SIGTERM to the entire process group (`-pid`), waits up to `grace`, then escalates to SIGKILL.
+/// Sends a graceful termination request to the process tree, waits up to `grace`, then
+/// escalates to a hard kill. On Windows the tree is killed through the Job Object when one
+/// was registered for `pid`, falling back to `TerminateProcess` for the single pid.
 pub fn terminate_process_group(pid: u32, grace: Duration) {
     #[cfg(unix)]
     {
@@ -102,13 +114,17 @@ pub fn terminate_process_group(pid: u32, grace: Duration) {
             libc::kill(raw_pid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_job::terminate_tree(pid, grace);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, grace);
     }
 }
 
-/// Sends SIGKILL immediately to the entire process group (`-pid`) and pid.
+/// Kills the entire process group/tree immediately.
 pub fn kill_process_group_immediate(pid: u32) {
     #[cfg(unix)]
     {
@@ -120,7 +136,11 @@ pub fn kill_process_group_immediate(pid: u32) {
             libc::kill(raw_pid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_job::kill_tree_immediate(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
     }
@@ -143,10 +163,96 @@ pub fn is_process_alive(pid: u32) -> bool {
             Some(code) if code == libc::EPERM
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_job::is_process_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
+    }
+}
+
+/// Acquires an exclusive, blocking cross-process lock on an open file.
+///
+/// Uses `flock(LOCK_EX)` on Unix and `LockFileEx` on Windows. Other platforms return an
+/// explicit "unsupported" error instead of silently running without mutual exclusion.
+pub fn lock_file_exclusive(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` owns a valid fd for the duration of the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        // SAFETY: OVERLAPPED is a plain C struct and zero is a valid value.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: valid file handle and initialized OVERLAPPED; blocks until the lock is free.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cross-process file locking is not supported on this platform",
+        ))
+    }
+}
+
+/// Releases a lock acquired with [`lock_file_exclusive`].
+pub fn unlock_file(file: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` owns a valid fd for the duration of the call.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        // SAFETY: OVERLAPPED is a plain C struct and zero is a valid value.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        // SAFETY: valid file handle; same byte range (0..=u64::MAX) as the lock call.
+        unsafe {
+            UnlockFileEx(
+                file.as_raw_handle() as _,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            );
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
     }
 }
 
@@ -164,18 +270,376 @@ fn is_process_group_alive(pid: u32) -> bool {
     matches!(io::Error::last_os_error().raw_os_error(), Some(code) if code == libc::EPERM)
 }
 
-/// Guard that ensures a spawned `Child` process group is terminated and reaped on drop
+/// Returns the shell invocation `(program, args)` that runs `command` with the platform shell.
+///
+/// Unix uses `sh -c <command>`; Windows uses `cmd.exe /D /C <command>` (with `ComSpec` or
+/// `%SystemRoot%\System32\cmd.exe` resolved explicitly).
+pub fn shell_program_and_args(command: &str) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        (
+            windows_shell_exe(),
+            vec!["/D".to_owned(), "/C".to_owned(), command.to_owned()],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        ("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()])
+    }
+}
+
+/// Builds a `Command` from a shell program/argument pair returned by [`shell_program_and_args`].
+///
+/// On Windows, `cmd.exe /C` must receive its payload through `CommandExt::raw_arg`: the
+/// standard CRT argument quoting escapes embedded `"` as `\"`, which `cmd.exe` does not
+/// understand and which corrupts every command string containing quotes. The payload is
+/// wrapped in one extra outer quote pair as required by `cmd /C`.
+pub fn command_from_shell_parts(program: &str, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let is_cmd_payload = args.len() == 3
+            && args[0].eq_ignore_ascii_case("/D")
+            && args[1].eq_ignore_ascii_case("/C")
+            && Path::new(program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+                });
+        if is_cmd_payload {
+            let mut cmd = Command::new(program);
+            cmd.arg("/D").arg("/C").raw_arg(format!("\"{}\"", args[2]));
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd
+}
+
+/// Builds a `Command` that runs `command` with the platform shell.
+pub fn shell_command(command: &str) -> Command {
+    let (program, args) = shell_program_and_args(command);
+    command_from_shell_parts(&program, &args)
+}
+
+/// Quotes a value for interpolation into a shell command string.
+///
+/// Unix single-quotes the value; Windows references the `DINGO_EDITED_FILE` environment
+/// variable so paths with spaces, `%`, or `&` are not reparsed by `cmd.exe`.
+pub fn shell_quote_file_ref(set_value: &str) -> String {
+    #[cfg(windows)]
+    {
+        let _ = set_value;
+        "\"%DINGO_EDITED_FILE%\"".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", set_value.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(windows)]
+fn windows_shell_exe() -> String {
+    let comspec = std::env::var("COMSPEC")
+        .ok()
+        .map(|s| s.trim().trim_matches('"').to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(comspec) = comspec {
+        return comspec;
+    }
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let candidate = Path::new(&root).join("System32").join("cmd.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "cmd.exe".to_owned()
+}
+
+/// Returns executable filename candidates for `name` on Windows in explicit preference
+/// order: native `.exe` and `.com` before script wrappers `.cmd` and `.bat`.
+pub fn windows_name_candidates(name: &str) -> Vec<String> {
+    if Path::new(name).extension().is_some() {
+        return vec![name.to_owned()];
+    }
+    ["exe", "com", "cmd", "bat"]
+        .iter()
+        .map(|ext| format!("{name}.{ext}"))
+        .collect()
+}
+
+#[cfg(windows)]
+fn has_path_separator(program: &str) -> bool {
+    program.contains('/') || program.contains('\\')
+}
+
+#[cfg(windows)]
+fn is_windows_batch_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Resolves `program` to an explicit executable path using Windows `PATHEXT`-style lookup
+/// (`.exe` before `.cmd`). On non-Windows this returns the input unchanged.
+pub fn resolve_program_path(program: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let given = Path::new(program);
+        if given.extension().is_some() && (given.is_absolute() || has_path_separator(program)) {
+            return given.to_path_buf();
+        }
+        let names = windows_name_candidates(program);
+        if has_path_separator(program) {
+            for name in &names {
+                let candidate = if let Some(parent) = given.parent() {
+                    parent.join(name)
+                } else {
+                    PathBuf::from(name)
+                };
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+            return given.to_path_buf();
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                if dir.as_os_str().is_empty() {
+                    continue;
+                }
+                for name in &names {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        given.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(program)
+    }
+}
+
+/// Escapes cmd.exe metacharacters with `^` (matches the cross-spawn algorithm).
+pub fn escape_windows_cmd_meta(input: &str) -> String {
+    const META: &[char] = &[
+        '(', ')', ']', '[', '%', '!', '^', '"', '`', '<', '>', '&', '|', ';', ',', ' ', '*', '?',
+    ];
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if META.contains(&ch) {
+            out.push('^');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Quotes a single opaque argument for a `cmd.exe /C` command line invoking a `.cmd`/`.bat`.
+///
+/// Follows the CRT quoting rules first, then escapes cmd metacharacters. Control characters
+/// that can break out of the command string (`\r`, `\n`, NUL) are rejected instead of being
+/// silently dropped, so callers fail closed rather than run a mutated command line.
+pub fn quote_windows_cmd_arg(arg: &str) -> io::Result<String> {
+    if arg.chars().any(|ch| ch == '\0' || ch == '\r' || ch == '\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "argument contains a control character that cannot be passed safely through cmd.exe",
+        ));
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                quoted.push('\\');
+            }
+            backslashes = 0;
+            quoted.push('"');
+        } else {
+            for _ in 0..backslashes {
+                quoted.push('\\');
+            }
+            backslashes = 0;
+            quoted.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    let wrapped = format!("\"{quoted}\"");
+    Ok(escape_windows_cmd_meta(&wrapped))
+}
+
+/// True for npm `cmd-shim` wrappers under `node_modules/.bin`, which need a second meta
+/// escape because the shim re-expands `%*` when proxying to Node.
+#[cfg(any(test, windows))]
+fn is_node_modules_cmd_shim(program: &str) -> bool {
+    let normalized = program.replace('/', "\\").to_ascii_lowercase();
+    normalized.contains("node_modules\\.bin\\")
+}
+
+#[cfg(any(test, windows))]
+fn windows_batch_arg(arg: &str, double_escape: bool) -> io::Result<String> {
+    let quoted = quote_windows_cmd_arg(arg)?;
+    if double_escape {
+        Ok(escape_windows_cmd_meta(&quoted))
+    } else {
+        Ok(quoted)
+    }
+}
+
+/// Spawns a command with explicit stdio configuration, resolving `.exe` vs `.cmd` on
+/// Windows. `.cmd`/`.bat` wrappers are launched through `cmd.exe /D /V:OFF /S /C` with every
+/// argument safely quoted; native executables and all Unix commands spawn directly.
+pub fn spawn_command(
+    mut cmd: Command,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> io::Result<Child> {
+    #[cfg(windows)]
+    {
+        if let Some(mut wrapped) = windows_prepare_batch_command(&cmd)? {
+            wrapped.stdin(stdin).stdout(stdout).stderr(stderr);
+            return wrapped.spawn();
+        }
+        cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+        cmd.spawn()
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+        cmd.spawn()
+    }
+}
+
+/// Runs a command to completion with null stdin and captured stdout/stderr, like
+/// [`Command::output`], but handles `.cmd`/`.bat` wrappers on Windows.
+pub fn command_output(cmd: Command) -> io::Result<Output> {
+    let child = spawn_command(cmd, Stdio::null(), Stdio::piped(), Stdio::piped())?;
+    child.wait_with_output()
+}
+
+#[cfg(windows)]
+fn windows_prepare_batch_command(cmd: &Command) -> io::Result<Option<Command>> {
+    use std::os::windows::process::CommandExt;
+
+    let raw_program = cmd
+        .get_program()
+        .to_str()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "batch program path is not valid Unicode",
+            )
+        })?
+        .to_owned();
+    let resolved = resolve_program_path(&raw_program);
+    if !is_windows_batch_file(&resolved) {
+        return Ok(None);
+    }
+    let program = resolved.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch program path is not valid Unicode",
+        )
+    })?;
+    if program
+        .chars()
+        .any(|ch| ch == '\0' || ch == '\r' || ch == '\n')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch program path contains a control character",
+        ));
+    }
+    let double_escape = is_node_modules_cmd_shim(program);
+    let mut command_line = escape_windows_cmd_meta(program);
+    for arg in cmd.get_args() {
+        let arg = arg.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "argument is not valid Unicode for cmd.exe batch invocation",
+            )
+        })?;
+        command_line.push(' ');
+        command_line.push_str(&windows_batch_arg(arg, double_escape)?);
+    }
+    let mut wrapped = Command::new(windows_shell_exe());
+    wrapped
+        .args(["/D", "/V:OFF", "/S", "/C"])
+        .raw_arg(format!("\"{command_line}\""));
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(val) => {
+                wrapped.env(key, val);
+            }
+            None => {
+                wrapped.env_remove(key);
+            }
+        }
+    }
+    wrapped.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    Ok(Some(wrapped))
+}
+
+/// Guard that ensures a spawned `Child` process group/tree is terminated and reaped on drop
 /// if not explicitly waited to completion.
 pub struct ChildProcessGroupGuard {
     child: Option<Child>,
     grace: Duration,
+    #[cfg(windows)]
+    job: Option<Arc<windows_job::WindowsJob>>,
+    #[cfg(windows)]
+    pid: Option<u32>,
 }
 
 impl ChildProcessGroupGuard {
-    pub fn new(child: Child) -> Self {
-        Self {
-            child: Some(child),
-            grace: DEFAULT_KILL_GRACE,
+    /// Attaches the spawned child to a fresh process group/tree. On Windows this creates a
+    /// Job Object with `KILL_ON_JOB_CLOSE` and assigns the child; if the Job Object cannot be
+    /// created or assigned the child is terminated and an error is returned (fail closed).
+    pub fn try_new(child: Child) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let pid = child.id();
+            match windows_job::WindowsJob::attach(pid) {
+                Ok(job) => {
+                    let job = Arc::new(job);
+                    windows_job::register(pid, Arc::clone(&job));
+                    Ok(Self {
+                        child: Some(child),
+                        grace: DEFAULT_KILL_GRACE,
+                        job: Some(job),
+                        pid: Some(pid),
+                    })
+                }
+                Err(err) => {
+                    let mut child = child;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &child;
+            Ok(Self {
+                child: Some(child),
+                grace: DEFAULT_KILL_GRACE,
+            })
         }
     }
 
@@ -227,6 +691,228 @@ impl ChildProcessGroupGuard {
 impl Drop for ChildProcessGroupGuard {
     fn drop(&mut self) {
         let _ = self.terminate_and_wait();
+        #[cfg(windows)]
+        {
+            if let Some(pid) = self.pid.take() {
+                windows_job::unregister(pid);
+            }
+            // Dropping the last Arc closes the Job Object; KILL_ON_JOB_CLOSE cleans up any
+            // remaining descendants that were spawned after the direct child exited.
+            self.job.take();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+    use std::ptr;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// Owns a Job Object handle. `KILL_ON_JOB_CLOSE` guarantees descendants die when the last
+    /// handle closes, even if the parent process exits/crashes.
+    pub(super) struct WindowsJob {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Job Object handles are kernel objects with no thread affinity; the Win32 APIs
+    // used here accept them from any thread and are internally synchronized.
+    unsafe impl Send for WindowsJob {}
+    unsafe impl Sync for WindowsJob {}
+
+    impl WindowsJob {
+        fn create() -> io::Result<Self> {
+            // The Job is unnamed and has default security attributes (owner-only access).
+            // SAFETY: passing null attributes/name is documented and returns a new handle.
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a valid, initialized structure of the declared length.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: closing the freshly created handle exactly once.
+                unsafe { CloseHandle(handle) };
+                return Err(err);
+            }
+            Ok(Self { handle })
+        }
+
+        pub(super) fn attach(pid: u32) -> io::Result<Self> {
+            let job = Self::create()?;
+            // SAFETY: `pid` is a live child process owned by this process; access flags match
+            // the documented requirements for AssignProcessToJobObject.
+            let process = unsafe {
+                OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if process.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: both handles are valid; the process handle is closed after assignment.
+            let ok = unsafe { AssignProcessToJobObject(job.handle, process) };
+            let assign_err = if ok == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            // SAFETY: closing the temporary process handle exactly once.
+            unsafe { CloseHandle(process) };
+            if let Some(err) = assign_err {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("failed to assign child process {pid} to Job Object: {err}"),
+                ));
+            }
+            Ok(job)
+        }
+
+        fn active_processes(&self) -> Option<u32> {
+            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `accounting` is a valid initialized structure of the declared length.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAccountingInformation,
+                    &mut accounting as *mut _ as *mut c_void,
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(accounting.ActiveProcesses)
+        }
+
+        fn terminate(&self, exit_code: u32) -> bool {
+            // SAFETY: `self.handle` is a valid Job Object handle for its lifetime.
+            unsafe { TerminateJobObject(self.handle, exit_code) != 0 }
+        }
+    }
+
+    impl Drop for WindowsJob {
+        fn drop(&mut self) {
+            // SAFETY: closing the owned handle exactly once; KILL_ON_JOB_CLOSE kills leftover
+            // descendants.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    fn registry() -> &'static Mutex<HashMap<u32, Arc<WindowsJob>>> {
+        static JOBS: OnceLock<Mutex<HashMap<u32, Arc<WindowsJob>>>> = OnceLock::new();
+        JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn register(pid: u32, job: Arc<WindowsJob>) {
+        if let Ok(mut map) = registry().lock() {
+            map.insert(pid, job);
+        }
+    }
+
+    pub(super) fn unregister(pid: u32) {
+        if let Ok(mut map) = registry().lock() {
+            map.remove(&pid);
+        }
+    }
+
+    fn lookup(pid: u32) -> Option<Arc<WindowsJob>> {
+        registry()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&pid).cloned())
+    }
+
+    fn terminate_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        // SAFETY: opening the known child pid with terminate-only rights and terminating it.
+        let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !process.is_null() {
+            unsafe {
+                TerminateProcess(process, 1);
+                CloseHandle(process);
+            }
+        }
+    }
+
+    pub(super) fn terminate_tree(pid: u32, grace: Duration) {
+        let Some(job) = lookup(pid) else {
+            terminate_pid(pid);
+            return;
+        };
+        // Best-effort console break for children attached to the same console; if it is not
+        // delivered (e.g. detached/daemon child) we escalate to TerminateJobObject.
+        // SAFETY: sending CTRL_BREAK_EVENT to the child's process group; failure is harmless.
+        unsafe {
+            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            // Query failure must not look like an empty job; fall through to terminate.
+            if job.active_processes() == Some(0) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        job.terminate(1);
+    }
+
+    pub(super) fn kill_tree_immediate(pid: u32) {
+        if let Some(job) = lookup(pid) {
+            job.terminate(1);
+        } else {
+            terminate_pid(pid);
+        }
+    }
+
+    pub(super) fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: query-only access to a known pid; the handle is closed before returning.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            // SAFETY: GetLastError has no preconditions.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        // SAFETY: valid process handle and out-pointer.
+        let ok = unsafe { GetExitCodeProcess(process, &mut code) };
+        // SAFETY: closing the temporary handle exactly once.
+        unsafe { CloseHandle(process) };
+        ok != 0 && code == STILL_ACTIVE as u32
     }
 }
 
@@ -349,7 +1035,7 @@ pub fn run_command_capture(
         .stderr(Stdio::piped());
     configure_process_group(&mut cmd);
 
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_command(cmd, Stdio::null(), Stdio::piped(), Stdio::piped())?;
     let pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -360,7 +1046,7 @@ pub fn run_command_capture(
     let stderr_handle = stderr_pipe
         .map(|r| spawn_bounded_reader(r, options.max_output_bytes, Arc::clone(&last_activity_ms)));
 
-    let mut guard = ChildProcessGroupGuard::new(child).with_grace(options.kill_grace);
+    let mut guard = ChildProcessGroupGuard::try_new(child)?.with_grace(options.kill_grace);
     let exit_status: Option<ExitStatus>;
     let mut timed_out = false;
     let mut idle_timed_out = false;
@@ -433,10 +1119,24 @@ pub fn run_command_capture(
 mod tests {
     use super::*;
 
+    fn sleep_command() -> Command {
+        #[cfg(windows)]
+        {
+            shell_command("ping -n 31 127.0.0.1 > nul")
+        }
+        #[cfg(not(windows))]
+        {
+            shell_command("sleep 30")
+        }
+    }
+
     #[test]
     fn wall_timeout_kills_process_group_with_background_grandchild() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let cmd = if cfg!(windows) {
+            shell_command("start /B ping -n 31 127.0.0.1 > nul & ping -n 31 127.0.0.1 > nul")
+        } else {
+            shell_command("sleep 30 & sleep 30")
+        };
         let opts = RunCommandOptions {
             wall_timeout: Some(Duration::from_millis(200)),
             idle_timeout: None,
@@ -452,8 +1152,11 @@ mod tests {
 
     #[test]
     fn idle_timeout_triggers_when_no_output() {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "echo hi; sleep 10"]);
+        let cmd = if cfg!(windows) {
+            shell_command("echo hi & ping -n 11 127.0.0.1 > nul")
+        } else {
+            shell_command("echo hi; sleep 10")
+        };
         let opts = RunCommandOptions {
             wall_timeout: Some(Duration::from_secs(10)),
             idle_timeout: Some(Duration::from_millis(250)),
@@ -463,7 +1166,11 @@ mod tests {
         };
         let out = run_command_capture(cmd, &opts, None).expect("run command");
         assert!(out.idle_timed_out);
-        assert!(out.stdout.contains("hi"));
+        assert!(
+            out.stdout.to_ascii_lowercase().contains("hi"),
+            "stdout={:?}",
+            out.stdout
+        );
         assert!(out.duration < Duration::from_secs(3));
     }
 
@@ -475,8 +1182,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
             flag_clone.store(true, Ordering::Relaxed);
         });
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30"]);
+        let cmd = sleep_command();
         let opts = RunCommandOptions {
             wall_timeout: Some(Duration::from_secs(10)),
             idle_timeout: None,
@@ -490,12 +1196,41 @@ mod tests {
     }
 
     #[test]
+    fn shell_command_preserves_quoted_and_meta_arguments() {
+        let out = command_output(shell_command("echo \"hello world\"")).expect("run shell echo");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if cfg!(windows) {
+            // cmd.exe preserves the literal quotes and `&` is not split outside quotes.
+            assert!(stdout.contains("\"hello world\""), "stdout={stdout:?}");
+        } else {
+            assert!(stdout.contains("hello world"), "stdout={stdout:?}");
+        }
+        let out = command_output(shell_command("echo \"a & b\"")).expect("run shell echo");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("a & b"), "stdout={stdout:?}");
+        assert!(!stdout.contains("'b'"), "stdout={stdout:?}");
+    }
+
+    #[test]
+    fn plain_command_output_is_captured() {
+        let cmd = shell_command("echo marker-ok");
+        let opts = RunCommandOptions {
+            wall_timeout: Some(Duration::from_secs(5)),
+            ..RunCommandOptions::default()
+        };
+        let out = run_command_capture(cmd, &opts, None).expect("run command");
+        assert!(out.success(), "{out:?}");
+        assert!(out.stdout.contains("marker-ok"), "stdout={:?}", out.stdout);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn bounded_output_keeps_head_and_tail() {
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
+        let cmd = shell_command(
             "printf 'START_MARKER\\n'; i=0; while [ $i -lt 500 ]; do printf 'line-%04d\\n' $i; i=$((i+1)); done; printf 'END_MARKER\\n'",
-        ]);
+        );
         let opts = RunCommandOptions {
             wall_timeout: Some(Duration::from_secs(5)),
             idle_timeout: None,
@@ -514,5 +1249,128 @@ mod tests {
     fn is_process_alive_detects_current_pid() {
         assert!(is_process_alive(std::process::id()));
         assert!(!is_process_alive(0));
+    }
+
+    #[test]
+    fn windows_name_candidates_prefer_native_executables() {
+        assert_eq!(
+            windows_name_candidates("claude"),
+            vec!["claude.exe", "claude.com", "claude.cmd", "claude.bat"]
+        );
+        assert_eq!(windows_name_candidates("claude.cmd"), vec!["claude.cmd"]);
+    }
+
+    #[test]
+    fn quote_windows_cmd_arg_preserves_opaque_arguments() {
+        assert_eq!(quote_windows_cmd_arg("plain").unwrap(), "^\"plain^\"");
+        let spaced = quote_windows_cmd_arg("hello world").unwrap();
+        assert_eq!(spaced, "^\"hello^ world^\"");
+        let meta = quote_windows_cmd_arg("a&b|c<d>e").unwrap();
+        assert!(meta.starts_with("^\""));
+        assert!(meta.ends_with("^\""));
+        assert!(meta.contains("^&"));
+        assert!(meta.contains("^|"));
+        assert!(meta.contains("^<"));
+        assert!(meta.contains("^>"));
+        // Embedded quote and trailing backslash follow CRT doubling rules.
+        let quoted = quote_windows_cmd_arg("say \"hi\"\\").unwrap();
+        assert!(quoted.contains("\\^\"hi"), "{quoted}");
+        assert!(ends_with_escaped_backslash_quote(&quoted), "{quoted}");
+        let embedded = quote_windows_cmd_arg("a\\\"b").unwrap();
+        assert!(embedded.contains("a\\\\\\^\"b"), "{embedded}");
+        let trailing_two = quote_windows_cmd_arg("tail\\\\").unwrap();
+        assert_eq!(trailing_two, "^\"tail\\\\\\\\^\"");
+    }
+
+    fn ends_with_escaped_backslash_quote(value: &str) -> bool {
+        value.ends_with("\\\\^\"")
+    }
+
+    #[test]
+    fn quote_windows_cmd_arg_rejects_control_characters() {
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            let err = quote_windows_cmd_arg(bad).expect_err("control char must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(quote_windows_cmd_arg("100% ^ & | ( )").is_ok());
+    }
+
+    #[test]
+    fn cmd_shim_detection_and_double_escape_preserve_prompt_data() {
+        assert!(is_node_modules_cmd_shim(
+            r"C:\work\node_modules\.bin\claude.cmd"
+        ));
+        assert!(is_node_modules_cmd_shim(
+            "C:/Work/NODE_MODULES/.BIN/opencode.CMD"
+        ));
+        assert!(!is_node_modules_cmd_shim(r"C:\tools\claude.cmd"));
+
+        let prompt = "literal 100% & \"quoted\" path\\file ^ prompt";
+        let once = windows_batch_arg(prompt, false).unwrap();
+        let twice = windows_batch_arg(prompt, true).unwrap();
+        assert!(once.starts_with("^\"") && once.ends_with("^\""));
+        assert!(once.contains('^'), "{once}");
+        assert!(
+            twice.matches('^').count() > once.matches('^').count(),
+            "double-escaped shim arg must add one escape layer: once={once} twice={twice}"
+        );
+        for literal in ["100", "quoted", "path", "prompt"] {
+            assert!(twice.contains(literal), "missing {literal} in {twice}");
+        }
+    }
+
+    #[test]
+    fn shell_program_and_args_matches_platform() {
+        let (program, args) = shell_program_and_args("echo ok");
+        if cfg!(windows) {
+            assert!(program.to_ascii_lowercase().ends_with("cmd.exe"));
+            assert_eq!(args, vec!["/D", "/C", "echo ok"]);
+        } else {
+            assert_eq!(program, "sh");
+            assert_eq!(args, vec!["-c", "echo ok"]);
+        }
+    }
+
+    #[test]
+    fn shell_quote_file_ref_is_platform_appropriate() {
+        let quoted = shell_quote_file_ref("/tmp/a b'c");
+        if cfg!(windows) {
+            assert_eq!(quoted, "\"%DINGO_EDITED_FILE%\"");
+        } else {
+            assert_eq!(quoted, "'/tmp/a b'\\''c'");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_guard_terminates_child_tree_and_reaps() {
+        let mut cmd = shell_command("ping -n 31 127.0.0.1 > nul");
+        configure_process_group(&mut cmd);
+        let child =
+            spawn_command(cmd, Stdio::null(), Stdio::piped(), Stdio::piped()).expect("spawn");
+        let mut guard = ChildProcessGroupGuard::try_new(child).expect("attach job");
+        assert!(guard.id().is_some());
+        let status = guard.terminate_and_wait();
+        assert!(status.is_some(), "terminated child must be reaped");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_output_runs_cmd_batch_with_quoted_args() {
+        let dir = std::env::temp_dir().join(format!("dingo-process-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("echo args.cmd");
+        std::fs::write(&script, "@echo off\r\necho %~1\r\n").expect("write batch");
+        let mut cmd = Command::new(&script);
+        cmd.arg("hello world");
+        let out = command_output(cmd).expect("run batch");
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("hello world"),
+            "stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

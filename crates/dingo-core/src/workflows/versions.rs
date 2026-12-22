@@ -678,31 +678,16 @@ impl FileLock {
             .create(true)
             .truncate(false)
             .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(EditError::Internal(format!(
-                    "failed to lock '{}': {}",
-                    path.display(),
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
+        crate::process::lock_file_exclusive(&file).map_err(|err| {
+            EditError::Internal(format!("failed to lock '{}': {err}", path.display()))
+        })?;
         Ok(Self { _file: file })
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        crate::process::unlock_file(&self._file);
     }
 }
 

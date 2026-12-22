@@ -651,7 +651,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
             ),
             conn_dot,
             Span::raw(format!(
-                "{conn_label}{spinner} · mode: {} · worker: {}{effort_suffix}{} · type a task below and press Enter",
+                "{conn_label}{spinner} · mode: {} · backend: {}{effort_suffix}{} · type a task below and press Enter",
                 state.permission_mode,
                 state.default_worker,
                 state
@@ -808,12 +808,13 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
                     };
                     let prefix_chars = indent.chars().count();
                     let prompt_width = session_inner_width.saturating_sub(2 + prefix_chars).max(10);
-                    let role_tag = if run.role_name == "orchestrator" {
-                        " · orch".to_owned()
-                    } else if run.role_name == "planner" {
-                        " · plan".to_owned()
-                    } else if run.role_name != "worker" {
-                        format!(" · {}", run.role_name)
+                    let canonical_role = dingo_core::role_id_for_name(&run.role_name);
+                    let role_tag = if canonical_role == "alpha" {
+                        " · Alpha".to_owned()
+                    } else if canonical_role == "scout" {
+                        " · Scout".to_owned()
+                    } else if canonical_role != "hunter" {
+                        format!(" · {}", dingo_core::role_display_name(&canonical_role))
                     } else {
                         String::new()
                     };

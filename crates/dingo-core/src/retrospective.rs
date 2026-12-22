@@ -139,7 +139,10 @@ pub fn generate_retrospective(run: &RunRecord, events: &[StoredEvent]) -> Retros
                 };
                 failed_events.push((ev.seq, detail));
             }
-            AgentEvent::Started { .. } | AgentEvent::Usage { .. } | AgentEvent::Unknown => {}
+            AgentEvent::Started { .. }
+            | AgentEvent::Thinking { .. }
+            | AgentEvent::Usage { .. }
+            | AgentEvent::Unknown => {}
         }
     }
     flush_text_segment(&mut active_text_seq, &mut active_text, &mut text_segments);
@@ -179,7 +182,10 @@ pub fn generate_retrospective(run: &RunRecord, events: &[StoredEvent]) -> Retros
     let last_seq = ordered.last().map_or(0, |ev| ev.seq);
     if let Some(raw_err) = run.error.as_deref() {
         let clean_err = collapse_whitespace(raw_err);
-        if !clean_err.is_empty() && !recorded_failure_texts.contains(&clean_err) {
+        let is_user_cancel = run.status == RunStatus::Cancelled
+            && clean_err.to_ascii_lowercase().contains("cancelled by user");
+        if !clean_err.is_empty() && !is_user_cancel && !recorded_failure_texts.contains(&clean_err)
+        {
             issues.push(RetrospectiveIssue {
                 kind: "run_error".to_owned(),
                 detail: clip_text(&clean_err, MAX_DETAIL_CHARS),
@@ -263,7 +269,7 @@ pub fn format_retrospective_memory(proposal: &RetrospectiveProposal) -> String {
     let tags_line = if proposal.suggested_tags.is_empty() {
         "none".to_owned()
     } else {
-        proposal.suggested_tags.join(", ")
+        crate::role_names::display_tags(&proposal.suggested_tags)
     };
     let _ = writeln!(out, "- **Tags:** {tags_line}");
 
@@ -461,10 +467,11 @@ fn build_summary(
     is_succeeded: bool,
     best_summary: Option<&str>,
 ) -> String {
+    let role = crate::role_display_name(&run.role_name);
     if is_succeeded && issues.is_empty() {
         let base = format!(
             "Run {display_name} ({}, {}) completed cleanly with zero errors or repeated tool calls.",
-            run.role_name, run.worker
+            role, run.worker
         );
         return match best_summary {
             Some(s) => clip_text(&format!("{base} Outcome: {s}"), MAX_SUMMARY_CHARS),
@@ -480,7 +487,7 @@ fn build_summary(
             .count();
         let raw = format!(
             "Run {display_name} ({}, {}) succeeded after resolving {} issue(s) ({} tool failure(s), {} retry loop(s)).",
-            run.role_name,
+            role,
             run.worker,
             issues.len(),
             failure_count,
@@ -493,7 +500,7 @@ fn build_summary(
         primary_failure_cause(run, issues).unwrap_or_else(|| "unspecified error".to_owned());
     let raw = format!(
         "Run {display_name} ({}, {}) ended with status '{}' and {} issue(s). Root cause: {cause}",
-        run.role_name,
+        role,
         run.worker,
         run.status.as_str(),
         issues.len()
@@ -773,6 +780,10 @@ mod tests {
     ) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -788,6 +799,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1_000,
             updated_at_ms: 5_000,
             summary: summary.map(str::to_owned),
@@ -1220,5 +1232,31 @@ mod tests {
         assert!(md.contains("- **Worth Saving:** no"));
         assert!(md.contains("## Issues Observed\n- None."));
         assert!(md.contains("## Lessons Learned\n- None."));
+    }
+
+    #[test]
+    fn user_cancellation_is_not_saved_as_auto_lesson() {
+        let run = sample_run(
+            "run-user-cancel",
+            RunStatus::Cancelled,
+            None,
+            Some("cancelled by user"),
+        );
+        let proposal = generate_retrospective(&run, &[]);
+        assert!(!proposal.worth_saving);
+        assert!(proposal.issues.is_empty());
+        assert!(proposal.lessons.is_empty());
+    }
+
+    #[test]
+    fn retrospective_never_quotes_thinking() {
+        let run = sample_run("run-think", RunStatus::Failed, None, Some("exit 101"));
+        let thinking = AgentEvent::Thinking {
+            text: "private reasoning".to_owned(),
+        };
+        let proposal = generate_retrospective(&run, &[ev(1, thinking)]);
+        assert!(proposal.worth_saving);
+        let markdown = format_retrospective_memory(&proposal);
+        assert!(!markdown.contains("private reasoning"), "{markdown}");
     }
 }

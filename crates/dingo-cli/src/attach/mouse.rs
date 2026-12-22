@@ -91,7 +91,7 @@ fn hit(area: Option<Rect>, mouse: &MouseEvent) -> bool {
 pub(crate) fn handle_mouse_event(
     state: &mut AttachState,
     mouse: MouseEvent,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) {
     if state.select_mode
         || state.login.is_some()
@@ -116,7 +116,7 @@ fn handle_wheel(
     state: &mut AttachState,
     mouse: &MouseEvent,
     delta: isize,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) {
     if hit(state.last_sessions_area, mouse) {
         step_tree_selection(state, delta, writer);
@@ -148,7 +148,7 @@ fn handle_wheel(
 
 /// Left click: a Sessions row selects (or a heading folds its group), the message box takes
 /// focus, everything else is ignored.
-fn handle_left_click(state: &mut AttachState, mouse: &MouseEvent, writer: &mut UnixStream) {
+fn handle_left_click(state: &mut AttachState, mouse: &MouseEvent, writer: &mut LocalStream) {
     if hit(state.last_sessions_area, mouse) {
         state.focus = FocusPane::Sessions;
         click_sessions_row(state, mouse, writer);
@@ -165,7 +165,7 @@ fn handle_left_click(state: &mut AttachState, mouse: &MouseEvent, writer: &mut U
 }
 
 /// Resolves the clicked Sessions row: select a run, or fold/unfold a project heading.
-fn click_sessions_row(state: &mut AttachState, mouse: &MouseEvent, writer: &mut UnixStream) {
+fn click_sessions_row(state: &mut AttachState, mouse: &MouseEvent, writer: &mut LocalStream) {
     let Some(area) = state.last_sessions_area else {
         return;
     };

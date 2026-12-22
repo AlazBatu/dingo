@@ -25,16 +25,49 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
+    // Windows shell/runtime essentials (absent on Unix, so they are simply skipped there).
+    "SystemRoot",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERNAME",
+    "TEMP",
+    "TMP",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
 ];
 
 const ALLOWED_ENV_PREFIXES: &[&str] = &["LC_", "XDG_", "DINGO_"];
 
 /// Returns `true` when `key` is permitted in the agent `bash` tool environment.
+///
+/// Windows environment variable names are case-insensitive (`Path` vs `PATH`), so matching
+/// is ASCII case-insensitive there; Unix keeps its historical case-sensitive matching.
 pub fn is_allowed_bash_env_key(key: &str) -> bool {
-    ALLOWED_ENV_EXACT.contains(&key)
-        || ALLOWED_ENV_PREFIXES
+    if cfg!(windows) {
+        ALLOWED_ENV_EXACT
             .iter()
-            .any(|prefix| key.starts_with(prefix))
+            .any(|allowed| allowed.eq_ignore_ascii_case(key))
+            || ALLOWED_ENV_PREFIXES.iter().any(|prefix| {
+                key.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+            })
+    } else {
+        ALLOWED_ENV_EXACT.contains(&key)
+            || ALLOWED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+    }
 }
 
 /// Collects only allowlisted environment variables from the current process for `bash` tool runs.
@@ -418,6 +451,38 @@ mod tests {
     }
 
     #[test]
+    fn bash_env_allowlist_includes_windows_shell_essentials() {
+        for key in [
+            "SystemRoot",
+            "COMSPEC",
+            "SystemDrive",
+            "PATHEXT",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "ProgramFiles",
+        ] {
+            assert!(is_allowed_bash_env_key(key), "{key}");
+        }
+        if cfg!(windows) {
+            assert!(is_allowed_bash_env_key("Path"));
+            assert!(is_allowed_bash_env_key("ComSpec"));
+        } else {
+            assert!(!is_allowed_bash_env_key("Path"));
+        }
+        assert!(!is_allowed_bash_env_key("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn allowlist_rejects_unicode_keys_without_panicking_on_prefix_boundaries() {
+        for key in ["L€_X", "X€_SECRET", "DING€_SECRET"] {
+            assert!(!is_allowed_bash_env_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn allowlist_blocks_secret_env_keys_and_allows_standard_keys() {
         assert!(is_allowed_bash_env_key("PATH"));
         assert!(is_allowed_bash_env_key("CARGO_HOME"));
@@ -426,6 +491,19 @@ mod tests {
         assert!(!is_allowed_bash_env_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!is_allowed_bash_env_key("ANTHROPIC_API_KEY"));
         assert!(!is_allowed_bash_env_key("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn bash_env_allowlist_handles_non_ascii_names_without_panicking() {
+        // Byte-slicing at prefix boundaries must not panic when a multibyte character spans
+        // the boundary (`DINGOé`: prefix length 6 lands inside `é`; `LCé`: prefix length 3).
+        for key in ["DINGO\u{00e9}", "LC\u{00e9}", "L\u{00e9}x", "\u{20ac}XDG_"] {
+            assert!(!is_allowed_bash_env_key(key), "{key}");
+        }
+        // Allowed ASCII prefix followed by non-ASCII suffix stays allowed on both platforms.
+        assert!(is_allowed_bash_env_key("DINGO_\u{00e9}"));
+        assert!(is_allowed_bash_env_key("LC_\u{00e9}"));
+        assert!(is_allowed_bash_env_key("XDG_\u{00e9}"));
     }
 
     #[test]

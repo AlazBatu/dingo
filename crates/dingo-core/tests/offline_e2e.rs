@@ -114,6 +114,7 @@ impl CliAdapter for Scripted {
             output_tokens: 3,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
+            cumulative: false,
         });
         on_event(AgentEvent::Completed { summary: None });
         Ok(())
@@ -182,6 +183,7 @@ fn options(
     cancel: Option<Arc<AtomicBool>>,
 ) -> RunOptions {
     RunOptions {
+        actor: dingo_core::actor::ActorContext::user(),
         project_root: repo.0.clone(),
         data_dir: data.0.clone(),
         parent_run_id: None,
@@ -213,7 +215,14 @@ fn success_path_reaches_ready_for_merge_with_passing_verification() {
         &store,
         &worker,
         None,
-        &options(&repo, &data, &["test -f feature.txt"], true, None),
+        // Single cross-platform git commands avoid Unix-only `test`/`true` shell builtins.
+        &options(
+            &repo,
+            &data,
+            &["git grep --untracked -q hello -- feature.txt"],
+            true,
+            None,
+        ),
         &mut |_| {},
     )
     .expect("execute run");
@@ -250,7 +259,13 @@ fn success_path_without_isolation_completes() {
         &store,
         &worker,
         None,
-        &options(&repo, &data, &["test -f README.md"], false, None),
+        &options(
+            &repo,
+            &data,
+            &["git grep -q repo -- README.md"],
+            false,
+            None,
+        ),
         &mut |_| {},
     )
     .expect("execute run");
@@ -272,7 +287,13 @@ fn failing_verification_marks_run_failed_and_persists_result() {
         &store,
         &worker,
         None,
-        &options(&repo, &data, &["test -f never-created.txt"], true, None),
+        &options(
+            &repo,
+            &data,
+            &["git ls-files --error-unmatch never-created.txt"],
+            true,
+            None,
+        ),
         &mut |_| {},
     )
     .expect("execute run");
@@ -300,7 +321,13 @@ fn cancelled_run_ends_cancelled_and_skips_verification() {
         &store,
         &worker,
         None,
-        &options(&repo, &data, &["true"], true, Some(flag)),
+        &options(
+            &repo,
+            &data,
+            &["git rev-parse --is-inside-work-tree"],
+            true,
+            Some(flag),
+        ),
         &mut |_| {},
     )
     .expect("execute run");
@@ -532,7 +559,7 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
     assert_eq!(dirty_res.status, RunStatus::Failed);
     let err = dirty_res.error.as_deref().unwrap_or("");
     assert!(
-        err.contains("worktree-less worker modified project_root directly")
+        err.contains("worktree-less run modified project_root directly")
             && err.contains("stray.txt"),
         "unexpected error: {err}"
     );

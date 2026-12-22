@@ -1,7 +1,6 @@
 //! `SKILL.md` discovery, precedence resolution, and compact prompt catalog formatting.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,7 +144,7 @@ pub fn resolve_skill_groups(
     skills: &[SkillSummary],
     project_root: &Path,
 ) -> HashMap<String, String> {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::user_home_dir();
     resolve_skill_groups_with(skills, project_root, home.as_deref())
 }
 
@@ -503,7 +502,7 @@ pub struct Skill {
 
 /// Discovers `SKILL.md` files across user and repository locations in ascending priority.
 pub fn discover_skills(project_root: &Path) -> Vec<SkillSummary> {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::user_home_dir();
     discover_skills_with(project_root, home.as_deref())
 }
 
@@ -555,7 +554,7 @@ pub fn discover_skills_with(project_root: &Path, home_dir: Option<&Path>) -> Vec
 
 /// Loads the highest-priority skill matching `name` (case-insensitive).
 pub fn load_skill(project_root: &Path, name: &str) -> Option<Skill> {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = crate::config::user_home_dir();
     load_skill_with(project_root, home.as_deref(), name)
 }
 
@@ -700,7 +699,7 @@ mod tests {
 
     impl TempDirGuard {
         fn new(prefix: &str) -> Self {
-            let dir = env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
             fs::create_dir_all(&dir).expect("create temp dir");
             Self(dir)
         }

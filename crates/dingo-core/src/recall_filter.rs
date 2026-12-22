@@ -1,5 +1,4 @@
-//! Recall-blindness filtering: keeps machine-generated automation noise out of project-memory
-//! recall while preserving curated knowledge and meaningful interactive handoffs.
+//! Project memory recall excludes handoffs and automated lessons by default.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +10,7 @@ use crate::store::{MemoryEntry, MemoryKind};
 pub enum MemorySourceClass {
     /// Curated knowledge written for humans and future agents.
     Curated,
-    /// A meaningful handoff produced by an interactive session.
+    /// Legacy serialized class. New handoffs are always automation noise.
     InteractiveHandoff,
     /// Machine-generated run bookkeeping that stays out of recall by default.
     AutomationNoise,
@@ -45,53 +44,12 @@ pub struct RecallFilterResult {
     pub hidden_automation_count: usize,
 }
 
-/// Handoff tags that mark an entry as machine-generated automation noise.
-const AUTOMATION_TAGS: &[&str] = &[
-    "role:worker",
-    "role:planner",
-    "role:reviewer",
-    "status:failed",
-    "status:cancelled",
-    "cron",
-    "schedule",
-    "kanban",
-    "subagent",
-    "compaction",
-];
-
-/// Handoff tags that mark an entry as a failed handoff.
-const FAILED_HANDOFF_TAGS: &[&str] = &["status:failed"];
-
-fn has_any_tag(entry: &MemoryEntry, patterns: &[&str]) -> bool {
-    entry.tags.iter().any(|tag| {
-        let tag = tag.trim();
-        patterns
-            .iter()
-            .any(|pattern| tag.eq_ignore_ascii_case(pattern))
-    })
-}
-
-fn is_failed_handoff(entry: &MemoryEntry) -> bool {
-    entry.kind == MemoryKind::Handoff && has_any_tag(entry, FAILED_HANDOFF_TAGS)
-}
-
-/// Classifies an entry as curated, an interactive handoff, or automation noise.
-///
-/// Only handoffs can be automation noise: every other kind is durable curated knowledge.
-/// A handoff is noise when any of its tags matches [`AUTOMATION_TAGS`].
+/// Roles and tags do not determine whether an entry is curated.
 pub fn classify_memory_entry(entry: &MemoryEntry) -> MemorySourceClass {
-    match entry.kind {
-        MemoryKind::Handoff => {
-            if has_any_tag(entry, AUTOMATION_TAGS) {
-                MemorySourceClass::AutomationNoise
-            } else {
-                MemorySourceClass::InteractiveHandoff
-            }
-        }
-        MemoryKind::Observation
-        | MemoryKind::Decision
-        | MemoryKind::Gotcha
-        | MemoryKind::Preference => MemorySourceClass::Curated,
+    if entry.kind == MemoryKind::Handoff || entry.source == "auto_lesson" {
+        MemorySourceClass::AutomationNoise
+    } else {
+        MemorySourceClass::Curated
     }
 }
 
@@ -106,9 +64,8 @@ fn recall_tier(class: MemorySourceClass, pinned: bool) -> u8 {
 
 /// Filters out automation noise, then ranks the remaining entries for recall.
 ///
-/// Ranking order is pinned curated, curated, interactive handoffs, and finally automation noise
-/// (only reachable when explicitly included). Each tier keeps newest-first by `updated_at_ms`,
-/// falling back to newest `id` so the output is deterministic.
+/// Pinned curated entries come first, followed by other curated entries and opted-in
+/// automation. Within a tier the most recently updated entry comes first.
 pub fn filter_memories_for_recall(
     entries: Vec<MemoryEntry>,
     opts: RecallFilterOptions,
@@ -118,13 +75,15 @@ pub fn filter_memories_for_recall(
 
     for entry in entries {
         let class = classify_memory_entry(&entry);
-        let keep = match class {
-            MemorySourceClass::Curated | MemorySourceClass::InteractiveHandoff => true,
-            MemorySourceClass::AutomationNoise => {
-                opts.include_automation
-                    || (opts.include_failed_handoffs && is_failed_handoff(&entry))
-            }
-        };
+        let keep = class == MemorySourceClass::Curated
+            || opts.include_automation
+            || (opts.include_failed_handoffs
+                && entry.kind == MemoryKind::Handoff
+                && entry.source != "auto_lesson"
+                && entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.trim().eq_ignore_ascii_case("status:failed")));
 
         if keep {
             kept.push((recall_tier(class, entry.pinned), entry));
@@ -164,6 +123,8 @@ mod tests {
         updated_at_ms: i64,
     ) -> MemoryEntry {
         MemoryEntry {
+            bot_id: None,
+            source: "human".to_owned(),
             id,
             project_root: PathBuf::from("/tmp/dingo-recall-project"),
             run_id: None,
@@ -208,52 +169,41 @@ mod tests {
     }
 
     #[test]
-    fn completed_orchestrator_handoff_is_interactive() {
-        let memory = entry(
-            1,
-            MemoryKind::Handoff,
+    fn all_handoffs_are_hidden_regardless_of_role_or_source() {
+        for tags in [
+            &[][..],
             &["role:orchestrator", "status:completed"],
-            false,
-            1,
-        );
-        assert_eq!(
-            classify_memory_entry(&memory),
-            MemorySourceClass::InteractiveHandoff
-        );
-    }
-
-    #[test]
-    fn automation_tagged_handoffs_are_noise() {
-        let cases: &[&[&str]] = &[
             &["role:worker"],
-            &["role:planner"],
-            &["role:reviewer"],
-            &["status:failed"],
-            &["status:cancelled"],
-            &["cron"],
-            &["schedule"],
-            &["kanban"],
-            &["subagent"],
-            &["compaction"],
-        ];
-
-        for tags in cases {
+        ] {
             let memory = entry(1, MemoryKind::Handoff, tags, false, 1);
             assert_eq!(
                 classify_memory_entry(&memory),
-                MemorySourceClass::AutomationNoise,
-                "tags {tags:?} must classify as automation noise"
+                MemorySourceClass::AutomationNoise
+            );
+            assert!(
+                filter_memories_for_recall(vec![memory], RecallFilterOptions::default())
+                    .entries
+                    .is_empty()
             );
         }
     }
 
     #[test]
-    fn automation_tag_matching_is_case_and_whitespace_insensitive() {
-        let memory = entry(1, MemoryKind::Handoff, &["  ROLE:Worker "], false, 1);
-        assert_eq!(
-            classify_memory_entry(&memory),
-            MemorySourceClass::AutomationNoise
+    fn auto_lessons_require_automation_opt_in_even_when_pinned() {
+        let mut lesson = entry(1, MemoryKind::Gotcha, &[], true, 1);
+        lesson.source = "auto_lesson".to_owned();
+        let hidden =
+            filter_memories_for_recall(vec![lesson.clone()], RecallFilterOptions::default());
+        assert!(hidden.entries.is_empty());
+        assert_eq!(hidden.hidden_automation_count, 1);
+        let shown = filter_memories_for_recall(
+            vec![lesson],
+            RecallFilterOptions {
+                include_automation: true,
+                ..Default::default()
+            },
         );
+        assert_eq!(ids(&shown), vec![1]);
     }
 
     #[test]
@@ -370,7 +320,10 @@ mod tests {
 
         let result = filter_memories_for_recall(
             vec![handoff, fresh_curated, pinned_old],
-            RecallFilterOptions::default(),
+            RecallFilterOptions {
+                include_automation: true,
+                ..Default::default()
+            },
         );
 
         assert_eq!(ids(&result), vec![1, 2, 3]);
@@ -383,7 +336,10 @@ mod tests {
 
         let result = filter_memories_for_recall(
             vec![pinned_handoff, curated],
-            RecallFilterOptions::default(),
+            RecallFilterOptions {
+                include_automation: true,
+                ..Default::default()
+            },
         );
 
         assert_eq!(ids(&result), vec![1, 2]);
@@ -398,7 +354,13 @@ mod tests {
             entry(4, MemoryKind::Handoff, &["role:orchestrator"], false, 60),
         ];
 
-        let result = filter_memories_for_recall(entries, RecallFilterOptions::default());
+        let result = filter_memories_for_recall(
+            entries,
+            RecallFilterOptions {
+                include_automation: true,
+                ..Default::default()
+            },
+        );
 
         assert_eq!(ids(&result), vec![2, 1, 4, 3]);
     }

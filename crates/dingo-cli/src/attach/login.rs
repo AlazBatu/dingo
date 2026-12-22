@@ -561,19 +561,11 @@ fn binary_exists(name: &str) -> bool {
 }
 
 fn dingo_home() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("DINGO_HOME") {
-        return Some(PathBuf::from(custom));
-    }
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("dingo")
-    })
+    dingo_core::config::resolve_data_dir().ok()
 }
 
 fn home_path(relative: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(relative))
+    crate::home_dir().map(|home| home.join(relative))
 }
 
 /// Claude subscription credentials from the CLI keychain file or dingo's token cache.

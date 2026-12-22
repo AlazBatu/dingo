@@ -91,6 +91,7 @@ impl ClipboardCommandRunner for SystemCommandRunner {
 pub(crate) enum Platform {
     MacOs,
     Linux,
+    Windows,
     Other,
 }
 
@@ -103,7 +104,11 @@ fn current_platform() -> Platform {
     {
         Platform::Linux
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        Platform::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Platform::Other
     }
@@ -128,13 +133,27 @@ fn paste_image_for(
     let raw = match platform {
         Platform::MacOs => read_macos(runner)?,
         Platform::Linux => read_linux(runner)?,
+        Platform::Windows => read_windows(runner)?,
         Platform::Other => {
             return Err(PasteImageError::Unsupported(
-                "clipboard image paste is supported on macOS and Linux only".to_owned(),
+                "clipboard image paste is not supported on this platform".to_owned(),
             ))
         }
     };
     decode_image(raw)
+}
+
+fn read_windows(runner: &dyn ClipboardCommandRunner) -> Result<Vec<u8>, PasteImageError> {
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $bytes = $ms.ToArray(); $out = [Console]::OpenStandardOutput(); $out.Write($bytes, 0, $bytes.Length); $out.Flush() }";
+    if let Ok(out) = runner.run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT],
+    ) {
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(PasteImageError::Empty)
 }
 
 fn read_macos(runner: &dyn ClipboardCommandRunner) -> Result<Vec<u8>, PasteImageError> {
@@ -630,6 +649,14 @@ mod tests {
         let runner = FakeRunner::new(vec![("wl-paste", Ok(PNG.to_vec()))]);
         let image = paste_image_for(Platform::Linux, &runner).expect("wl-paste png");
         assert_eq!(image.format, ImageFormat::Png);
+    }
+
+    #[test]
+    fn paste_reads_png_from_windows_clipboard() {
+        let runner = FakeRunner::new(vec![("powershell", Ok(PNG.to_vec()))]);
+        let image = paste_image_for(Platform::Windows, &runner).expect("powershell png");
+        assert_eq!(image.format, ImageFormat::Png);
+        assert_eq!(image.bytes, PNG);
     }
 
     #[test]

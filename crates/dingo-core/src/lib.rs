@@ -1,7 +1,9 @@
 //! Core orchestration domain models, configuration, and adapter contracts for Dingo.
 
+pub mod actor;
 pub mod adapter;
 pub mod antigravity_client;
+pub mod bots;
 pub mod capabilities;
 pub mod cli_shims;
 pub mod clock;
@@ -25,6 +27,7 @@ pub mod lsp;
 pub mod maintenance;
 pub mod mcp;
 pub mod memory;
+pub mod model_catalog;
 pub mod notify;
 pub mod openai_compat;
 pub mod output_spill;
@@ -59,13 +62,14 @@ pub mod store;
 pub mod task_deps;
 pub mod tool_catalog;
 pub mod tools;
+pub mod transport;
 pub mod trust;
 pub mod version;
 pub mod workflow_learning;
 pub mod workflows;
 pub mod workspace;
 
-pub use role_names::role_display_name;
+pub use role_names::{legacy_role_alias, role_display_name, role_id_for_name};
 pub use workspace::shared_cargo_target_dir;
 
 /// Serializes tests that mutate the process-global `CARGO_TARGET_DIR` environment variable.

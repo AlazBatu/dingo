@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use serde_json::{json, Value};
 
 use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
-use crate::antigravity_client::{http_agent, DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS};
+use crate::antigravity_client::{DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS};
 use crate::config::EffortLevel;
 use crate::providers::MAX_TOOL_OUTPUT_BYTES;
 use crate::tools::{anthropic_tool_schemas, execute_tool};
@@ -215,16 +215,42 @@ impl OpenAiCompatAdapter {
     }
 
     fn call_api(&self, messages: &[Value], tools: &[Value]) -> Result<Value, AdapterError> {
-        let api_key = self.resolve_api_key()?;
-        let url = format!("{}/chat/completions", self.resolve_base_url());
+        let custom = self.kind == CliKind::OpenAi && self.model.starts_with('@');
+        let (api_key, base, model) = if custom {
+            let fail = |message: String| AdapterError::ProcessFailed {
+                binary: "openai".into(),
+                exit_code: None,
+                stderr: message,
+            };
+            let data = match crate::tools::current_run_context() {
+                Some(ctx) => ctx.data_dir,
+                None => crate::config::resolve_data_dir().map_err(|e| fail(e.to_string()))?,
+            };
+            let ep = crate::store::SqliteStore::open(&data.join("state.db"))
+                .and_then(|db| db.endpoint_for(&self.model))
+                .map_err(|e| fail(e.to_string()))?;
+            ep.validate().map_err(|e| fail(e.to_string()))?;
+            let key = ep.key();
+            if key.is_none() && ep.base_url.starts_with("https://") {
+                return Err(fail(format!("missing profile key: {}", ep.env_name())));
+            }
+            (key, ep.base_url, ep.model)
+        } else {
+            (
+                self.resolve_api_key()?,
+                self.resolve_base_url(),
+                self.model.clone(),
+            )
+        };
+        let url = format!("{base}/chat/completions");
         let preset = preset_for(self.kind);
 
         let mut body = json!({
-            "model": self.model,
+            "model": model,
             "messages": messages,
             "tools": tools,
         });
-        if preset.supports_reasoning_effort {
+        if !custom && preset.supports_reasoning_effort {
             if let Some(effort) = self.effort {
                 let level = match effort {
                     EffortLevel::Low => "low",
@@ -235,7 +261,12 @@ impl OpenAiCompatAdapter {
             }
         }
 
-        let agent = http_agent(self.http_connect_secs, self.http_read_secs);
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(std::time::Duration::from_secs(self.http_connect_secs))
+            .timeout_read(std::time::Duration::from_secs(self.http_read_secs))
+            .timeout_write(std::time::Duration::from_secs(30))
+            .build();
         let mut req = agent
             .post(&url)
             .set("content-type", "application/json")
@@ -273,6 +304,9 @@ fn map_http_error(kind: CliKind, err: ureq::Error) -> AdapterError {
                 },
             }
         }
+        ureq::Error::Status(status @ (408 | 500 | 502 | 503 | 504), _) => {
+            AdapterError::Transient(format!("{} HTTP {status}", kind.binary_name()))
+        }
         ureq::Error::Status(status, resp) => {
             let body = resp.into_string().unwrap_or_default();
             AdapterError::ProcessFailed {
@@ -281,11 +315,9 @@ fn map_http_error(kind: CliKind, err: ureq::Error) -> AdapterError {
                 stderr: format!("HTTP {status}: {body}"),
             }
         }
-        ureq::Error::Transport(t) => AdapterError::ProcessFailed {
-            binary: kind.binary_name().to_owned(),
-            exit_code: None,
-            stderr: format!("transport error: {t}"),
-        },
+        ureq::Error::Transport(t) => {
+            AdapterError::Transient(format!("{} transport error: {t}", kind.binary_name()))
+        }
     }
 }
 
@@ -365,10 +397,12 @@ impl CliAdapter for OpenAiCompatAdapter {
                     .unwrap_or(0);
                 if input_tokens > 0 || output_tokens > 0 || cache_read_tokens > 0 {
                     on_event(AgentEvent::Usage {
-                        input_tokens,
+                        // prompt_tokens includes cache hits. Dingo tracks them separately.
+                        input_tokens: input_tokens.saturating_sub(cache_read_tokens),
                         output_tokens,
                         cache_read_tokens,
                         cache_write_tokens: 0,
+                        cumulative: false,
                     });
                 }
             }
@@ -380,6 +414,20 @@ impl CliAdapter for OpenAiCompatAdapter {
                     stderr: format!("missing choices[0].message in response: {resp}"),
                 }
             })?;
+
+            let reasoning = message["reasoning_content"]
+                .as_str()
+                .or_else(|| message["reasoning"].as_str())
+                .map_or("", str::trim);
+            let reasoning_tokens = resp
+                .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if !reasoning.is_empty() || reasoning_tokens > 0 {
+                on_event(AgentEvent::Thinking {
+                    text: reasoning.to_owned(),
+                });
+            }
 
             if let Some(text) = message
                 .get("content")
@@ -461,10 +509,13 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    fn spawn_mock_openai_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<()>) {
+    fn spawn_mock_openai_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("local addr");
         let handle = thread::spawn(move || {
+            let mut received = String::new();
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -497,6 +548,7 @@ mod tests {
                         }
                     }
                 }
+                received.push_str(&String::from_utf8_lossy(&raw));
                 let header = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -505,8 +557,49 @@ mod tests {
                 let _ = stream.write_all(body.as_bytes());
                 let _ = stream.flush();
             }
+            received
         });
         (format!("http://{addr}/v1"), handle)
+    }
+
+    #[test]
+    fn local_profile_sends_only_the_configured_model_without_default_credentials() {
+        let dir = std::env::temp_dir().join(format!("dingo-profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base_url, server) = spawn_mock_openai_server(vec![(200, "{}".into())]);
+        let ep = crate::store::endpoints::Endpoint {
+            id: format!("test_{}", uuid::Uuid::new_v4().simple()),
+            base_url,
+            model: "vendor/tool-model".to_owned(),
+        };
+        crate::store::SqliteStore::open(&dir.join("state.db"))
+            .unwrap()
+            .save_endpoint(&ep)
+            .unwrap();
+        let _guard = crate::tools::enter_run_context(crate::tools::ToolRunContext {
+            run_id: "profile".into(),
+            data_dir: dir.clone(),
+            project_root: dir.clone(),
+            read_only: true,
+            actor: crate::actor::ActorContext::user(),
+            max_tool_calls: 1,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler: None,
+        });
+        let adapter = OpenAiCompatAdapter::with_test_setup(
+            CliKind::OpenAi,
+            "http://127.0.0.1:1".into(),
+            Some("default-secret".into()),
+            ep.route(),
+        );
+        adapter.call_api(&[], &[]).unwrap();
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /v1/chat/completions "));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], ep.model);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -608,5 +701,67 @@ mod tests {
     fn refuseless_default_model_uses_live_model_id() {
         let adapter = OpenAiCompatAdapter::for_kind(CliKind::Refuseless, None);
         assert_eq!(adapter.model, "deepseek-v4.1-flash-abliterated-fast");
+    }
+
+    #[test]
+    fn openai_compat_separates_reasoning_and_cached_tokens() {
+        let reply = |message: Value| {
+            json!({
+                "choices": [{ "message": message }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 9,
+                    "prompt_tokens_details": { "cached_tokens": 60 },
+                    "completion_tokens_details": { "reasoning_tokens": 7 },
+                },
+            })
+            .to_string()
+        };
+        for (message, expected) in [
+            (
+                json!({ "content": "Yes.", "reasoning_content": "Compare both." }),
+                "Compare both.",
+            ),
+            (
+                json!({ "content": "Yes.", "reasoning": "Compare both." }),
+                "Compare both.",
+            ),
+            (json!({ "content": "Yes." }), ""),
+        ] {
+            let (base_url, server) = spawn_mock_openai_server(vec![(200, reply(message))]);
+            let mut events = Vec::new();
+            OpenAiCompatAdapter::with_test_setup(CliKind::Ollama, base_url, None, "m".to_owned())
+                .run(
+                    &AdapterRequest {
+                        prompt: "which?".to_owned(),
+                        working_dir: std::env::temp_dir(),
+                        role_instructions: None,
+                    },
+                    &mut |e| events.push(e),
+                )
+                .expect("adapter run");
+            server.join().expect("server thread");
+            assert_eq!(
+                events[1..],
+                [
+                    AgentEvent::Usage {
+                        input_tokens: 40,
+                        output_tokens: 9,
+                        cache_read_tokens: 60,
+                        cache_write_tokens: 0,
+                        cumulative: false,
+                    },
+                    AgentEvent::Thinking {
+                        text: expected.to_owned()
+                    },
+                    AgentEvent::TextDelta {
+                        text: "Yes.".to_owned()
+                    },
+                    AgentEvent::Completed {
+                        summary: Some("Yes.".to_owned())
+                    },
+                ]
+            );
+        }
     }
 }

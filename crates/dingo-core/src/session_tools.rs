@@ -30,13 +30,20 @@ impl Drop for Registration {
 }
 
 pub(crate) fn register(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
-    if ctx.read_only
-        || ctx.permission_policy.mode == PermissionMode::ReadOnly
-        || ctx.approval_handler.is_none()
-    {
+    if ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly {
         return None;
     }
-    let id = uuid::Uuid::new_v4().to_string();
+    register_scoped(ctx, cwd, false)
+}
+
+pub(crate) fn register_board(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
+    ctx.actor.bot_id.as_ref()?;
+    register_scoped(ctx, cwd, true)
+}
+
+fn register_scoped(ctx: &ToolRunContext, cwd: &Path, board_only: bool) -> Option<Registration> {
+    let prefix = if board_only { "board-" } else { "" };
+    let id = format!("{prefix}{}", uuid::Uuid::new_v4());
     sessions().lock().ok()?.insert(
         id.clone(),
         Arc::new(Session {
@@ -50,38 +57,150 @@ pub(crate) fn register(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration>
 }
 
 pub fn schemas() -> Value {
-    json!([
-        {"name":"spawn_subagent","description":"Delegate a task to a tracked Dingo child. Returns the child ID immediately. Use read_subagent to check progress.",
-         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["worker","reviewer","planner"]},"worker":{"type":"string","description":"Optional override. Omit to use Dingo's configured Pack Routing for the chosen role."}},"required":["prompt"],"additionalProperties":false}},
-        {"name":"read_subagent","description":"List the current Dingo session's children and their results.",
+    let mut schemas = json!([
+        {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately. Use read_subagent to check progress.",
+         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]}},"required":["prompt"],"additionalProperties":false}},
+        {"name":"read_subagent","description":"List the current Dingo session's child subagents and their results.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"list_bots","description":"List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active revision versions.",
+         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"delete_bot","description":tools::DELETE_BOT_DESCRIPTION,
+         "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},
+        {"name":"save_bot","description":"Create or update a persistent Dingo bot definition. Alpha may create/edit other bots directly; editing Alpha's own instructions creates a pending revision awaiting user approval.",
+         "inputSchema":{"type":"object","properties":{
+           "id":{"type":"string","description":"Lowercase bot id ([a-z0-9_-])."},
+           "name":{"type":"string"},
+           "role":{"type":"string","description":"Pack role: Hunter, Scout, Watchdog (or a custom role name)."},
+           "instructions":{"type":"string"},
+           "color":{"type":"string"},
+           "avatar":{"type":"string"},
+           "soul":{"type":"string"},
+           "skills":{"type":"array","items":{"type":"string"}},
+           "read_only":{"type":"boolean"},
+           "ask":{"type":"boolean"}
+         },"required":["id"],"additionalProperties":false}},
+        {"name":"list_runs","description":"List active or recent Dingo sessions (root sessions by default, including legacy Alpha sessions) without touching the filesystem.",
+         "inputSchema":{"type":"object","properties":{
+           "status":{"type":"string","description":"Optional: 'active', 'all', or a status like 'completed', 'running', 'failed'."},
+           "bot_id":{"type":"string"},
+           "include_subagents":{"type":"boolean"},
+           "limit":{"type":"integer"}
+         },"additionalProperties":false}},
+        {"name":"read_run_logs","description":"Read metadata and recent event logs for a Dingo session by ID or prefix.",
+         "inputSchema":{"type":"object","properties":{
+           "run_id":{"type":"string"},
+           "limit":{"type":"integer"}
+         },"required":["run_id"],"additionalProperties":false}},
+        {"name":"memory_search","description":"Search persistent Dingo memory entries.",
+         "inputSchema":{"type":"object","properties":{
+           "query":{"type":"string"},
+           "kind":{"type":"string"},
+           "limit":{"type":"integer"}
+         },"required":["query"],"additionalProperties":false}},
+        {"name":"memory_get","description":"Fetch full details of a persistent Dingo memory entry by ID.",
+         "inputSchema":{"type":"object","properties":{
+           "id":{"type":"integer"}
+         },"required":["id"],"additionalProperties":false}},
         {"name":"project_tests","description":"Run the project's locked offline Cargo workspace tests under Dingo permission checks. Includes local TCP and sandbox tests.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
-    ])
+    ]);
+    schemas
+        .as_array_mut()
+        .unwrap()
+        .extend(crate::store::board::schemas("inputSchema"));
+    schemas
+        .as_array_mut()
+        .unwrap()
+        .push(crate::store::routines::schema("inputSchema"));
+    schemas
 }
 
 fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> {
     let fields = args.as_object().ok_or("expected a JSON object")?;
+    if let Some(&tool) = crate::store::board::TOOLS.iter().find(|&&t| t == name) {
+        return Ok((tool, args.clone()));
+    }
     match name {
+        "create_routine" => Ok(("create_routine", args.clone())),
         "spawn_subagent"
             if fields
                 .keys()
-                .all(|k| matches!(k.as_str(), "prompt" | "role" | "worker")) =>
+                .all(|k| matches!(k.as_str(), "prompt" | "role")) =>
         {
             let prompt = args["prompt"]
                 .as_str()
                 .filter(|p| !p.trim().is_empty())
                 .ok_or("missing prompt")?;
-            let role = args["role"].as_str().unwrap_or("worker");
-            if !matches!(role, "worker" | "reviewer" | "planner") {
+            let role = crate::role_id_for_name(args["role"].as_str().unwrap_or("hunter"));
+            if !matches!(role.as_str(), "hunter" | "watchdog" | "scout") {
                 return Err("unsupported child role".into());
             }
             Ok((
                 "spawn_subagent",
-                json!({"prompt":prompt,"worker":args["worker"],"role":role,"wait":false}),
+                json!({"prompt":prompt,"role":role,"wait":false}),
             ))
         }
         "read_subagent" if fields.is_empty() => Ok(("read_subagent", json!({}))),
+        "list_bots" if fields.is_empty() => Ok(("list_bots", json!({}))),
+        "delete_bot"
+            if fields.len() == 1 && args["id"].as_str().is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            Ok(("delete_bot", args.clone()))
+        }
+        "save_bot"
+            if fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "id" | "name"
+                        | "role"
+                        | "instructions"
+                        | "color"
+                        | "avatar"
+                        | "soul"
+                        | "skills"
+                        | "read_only"
+                        | "ask"
+                )
+            }) =>
+        {
+            if args["id"].as_str().map_or(true, |s| s.trim().is_empty()) {
+                return Err("missing id".into());
+            }
+            Ok(("save_bot", args.clone()))
+        }
+        "list_runs"
+            if fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "status" | "bot_id" | "include_subagents" | "limit"
+                )
+            }) =>
+        {
+            Ok(("list_runs", args.clone()))
+        }
+        "read_run_logs"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "run_id" | "limit")) =>
+        {
+            if args["run_id"]
+                .as_str()
+                .map_or(true, |s| s.trim().is_empty())
+            {
+                return Err("missing run_id".into());
+            }
+            Ok(("read_run_logs", args.clone()))
+        }
+        "memory_search"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "query" | "kind" | "limit")) =>
+        {
+            Ok(("memory_search", args.clone()))
+        }
+        "memory_get" if fields.keys().all(|k| k == "id") && args.get("id").is_some() => {
+            Ok(("memory_get", args.clone()))
+        }
         "project_tests" if fields.is_empty() => Ok((
             "bash",
             json!({"command":"cargo test --locked --offline --workspace","timeout_secs":600}),
@@ -120,9 +239,12 @@ pub(crate) fn call(
         return Err("Dingo tool budget exhausted".into());
     }
     let (tool, input) = operation(name, args)?;
-    if live.mode == Some(PermissionMode::ReadOnly)
-        || ctx.read_only
-        || ctx.permission_policy.mode == PermissionMode::ReadOnly
+    let board = crate::store::board::TOOLS.contains(&tool);
+    if id.starts_with("board-") && !board {
+        return Err("Board tools only".into());
+    }
+    if (live.mode == Some(PermissionMode::ReadOnly) && tool != "read_board")
+        || ((ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly) && !board)
     {
         return Err("Dingo is read-only".into());
     }
@@ -166,6 +288,90 @@ pub(crate) fn call(
     }
 }
 
+/// Without a daemon the scoped session registry is unreachable over the socket, so a
+/// delegate-only Alpha gets this endpoint instead: `spawn_subagent` runs a tracked
+/// `dingo dispatch --parent <run>` and `read_subagent` lists that run's children.
+/// Offered only when Dingo's own gate would allow `spawn_subagent` without a prompt.
+pub(crate) fn dispatch_allowed(ctx: &ToolRunContext) -> bool {
+    !ctx.read_only
+        && ctx.actor.has(crate::actor::Capability::Spawn)
+        && crate::permissions::evaluate_permission(
+            &ctx.permission_policy,
+            "spawn_subagent",
+            &json!({}),
+        ) == crate::permissions::PermissionDecision::Allow
+}
+
+/// Tools served by the daemon-less dispatch endpoint.
+pub fn dispatch_schemas() -> Value {
+    Value::Array(
+        schemas()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| {
+                matches!(
+                    tool["name"].as_str(),
+                    Some("spawn_subagent" | "read_subagent")
+                )
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Runs one daemon-less delegation tool call for `parent` with the `dingo` binary `exe`.
+pub fn dispatch_call(
+    exe: &Path,
+    data_dir: &Path,
+    parent: &str,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let (tool, input) = operation(name, args)?;
+    match tool {
+        "spawn_subagent" => {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["dispatch", "--parent", parent, "--role"])
+                .arg(input["role"].as_str().unwrap_or("hunter"));
+            let output = cmd
+                .arg("--json")
+                .arg("--")
+                .arg(input["prompt"].as_str().unwrap_or_default())
+                .env("DINGO_RUN_ID", parent)
+                .env("DINGO_DATA_DIR", data_dir)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("cannot run dingo dispatch: {e}"))?;
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if output.status.success() {
+                Ok(stdout)
+            } else {
+                Err(if stderr.is_empty() { stdout } else { stderr })
+            }
+        }
+        "read_subagent" => {
+            let store = crate::store::SqliteStore::open(&data_dir.join("state.db"))
+                .map_err(|e| e.to_string())?;
+            let children = store.list_children(parent).map_err(|e| e.to_string())?;
+            let terminal_ids: Vec<String> = children
+                .iter()
+                .filter(|c| crate::parent_notify::is_child_completion_status(c.status))
+                .map(|c| c.id.clone())
+                .collect();
+            if !terminal_ids.is_empty() {
+                let _ =
+                    crate::inbox::acknowledge_child_completions(data_dir, parent, &terminal_ids);
+            }
+            let inspected: Vec<Value> = children.iter().map(tools::format_run_inspection).collect();
+            serde_json::to_string_pretty(&json!({"parent_run_id": parent, "children": inspected}))
+                .map_err(|e| e.to_string())
+        }
+        _ => Err("unsupported Dingo tool or arguments".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,7 +385,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: Default::default(),
             approval_handler: Some(Arc::new(|_| false)),
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         }
     }
 
@@ -213,6 +419,22 @@ mod tests {
         ctx.read_only = false;
         ctx.permission_policy.mode = PermissionMode::ReadOnly;
         assert!(register(&ctx, cwd).is_none());
+    }
+
+    #[test]
+    fn register_exposes_delegation_tools_without_approval_handler() {
+        let mut ctx = context();
+        ctx.approval_handler = None;
+        ctx.permission_policy.mode = PermissionMode::Auto;
+        let scope = register(&ctx, Path::new("."))
+            .expect("Auto delegate endpoint must register without a daemon approval handler");
+        assert!(dispatch_allowed(&ctx));
+        drop(scope);
+
+        ctx.permission_policy.mode = PermissionMode::Ask;
+        let scope = register(&ctx, Path::new(".")).expect("Ask registration still exposes tools");
+        let err = call(&scope.0, "project_tests", &json!({}), &live_mode(None)).unwrap_err();
+        assert!(err.contains("approval required"), "{err}");
     }
 
     #[test]
@@ -279,6 +501,268 @@ mod tests {
                 .1["wait"],
             false
         );
+        for (alias, expected) in [
+            ("Hunter", "hunter"),
+            ("Scout", "scout"),
+            ("Watchdog", "watchdog"),
+            ("worker", "hunter"),
+            ("planner", "scout"),
+            ("reviewer", "watchdog"),
+        ] {
+            let (_, spawn) = operation("spawn_subagent", &json!({"prompt":"work","role":alias}))
+                .expect("pack role name must be accepted");
+            assert_eq!(spawn["role"], expected);
+        }
+        let schema_str = schemas().to_string().to_ascii_lowercase();
+        for forbidden in [
+            "\"orchestrator\"",
+            "\"worker\"",
+            "\"planner\"",
+            "\"reviewer\"",
+        ] {
+            assert!(
+                !schema_str.contains(forbidden),
+                "session_tools schema leaked legacy role {forbidden}: {schema_str}"
+            );
+        }
         assert!(call("expired", "project_tests", &json!({}), &live_mode(None)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_endpoint_spawns_tracked_child_and_lists_children() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dingo-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fake-dingo");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\nprintf '%s|' \"$@\"; printf 'run=%s data=%s' \"$DINGO_RUN_ID\" \"$DINGO_DATA_DIR\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(operation(
+            "spawn_subagent",
+            &json!({"prompt":"fix it","role":"Hunter","worker":"codex"})
+        )
+        .is_err());
+        let out = dispatch_call(
+            &exe,
+            &dir,
+            "parent-1",
+            "spawn_subagent",
+            &json!({"prompt":"fix it","role":"Hunter"}),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "dispatch|--parent|parent-1|--role|hunter|--json|--|fix it|run=parent-1 data={}",
+                dir.display()
+            )
+        );
+        assert!(dispatch_call(
+            &exe,
+            &dir,
+            "p",
+            "spawn_subagent",
+            &json!({"prompt":"x","role":"orchestrator"})
+        )
+        .is_err());
+        assert!(dispatch_call(&exe, &dir, "p", "project_tests", &json!({})).is_err());
+
+        let listed = dispatch_call(&exe, &dir, "parent-1", "read_subagent", &json!({})).unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["parent_run_id"], "parent-1");
+        assert_eq!(listed["children"], json!([]));
+
+        let names: Vec<_> = dispatch_schemas()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["spawn_subagent", "read_subagent"]);
+
+        let mut ctx = context();
+        ctx.approval_handler = None;
+        ctx.actor = crate::actor::ActorContext::alpha();
+        assert!(dispatch_allowed(&ctx));
+        ctx.permission_policy.mode = PermissionMode::Ask;
+        assert!(!dispatch_allowed(&ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_and_session_inspection_tools_work_via_session_tools() {
+        let dir = std::env::temp_dir().join(format!("dingo-st-bots-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::SqliteStore::open(&dir.join("state.db")).unwrap();
+        let mut run = crate::store::RunRecord {
+            routing: None,
+            bot_id: Some("alpha".into()),
+            bot_revision_id: None,
+            project_id: None,
+            trigger: Some("bot_chat".into()),
+            id: "alpha-parent".into(),
+            parent_run_id: None,
+            role_name: "orchestrator".into(),
+            project_root: dir.clone(),
+            prompt: "check bots".into(),
+            worker: crate::adapter::CliKind::OpenCode,
+            reviewer: None,
+            status: crate::engine::RunStatus::Completed,
+            merge_policy: crate::workspace::MergePolicy::ManualApproval,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            session_id: None,
+            compacted_context: None,
+            context_used: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            summary: Some("ok".into()),
+            error: None,
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            name: Some("Alpha-Test".into()),
+        };
+        store.pin_identity(&mut run).unwrap();
+        store.insert_run(&run).unwrap();
+        store
+            .append_event(
+                "alpha-parent",
+                1,
+                "assistant",
+                &crate::adapter::AgentEvent::TextDelta {
+                    text: "hello from alpha".into(),
+                },
+            )
+            .unwrap();
+        store
+            .append_event(
+                "alpha-parent",
+                2,
+                "assistant",
+                &crate::adapter::AgentEvent::Thinking {
+                    text: "private reasoning".into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        let mut ctx = context();
+        ctx.data_dir = dir.clone();
+        ctx.project_root = dir.clone();
+        ctx.run_id = "alpha-parent".into();
+        ctx.actor = crate::actor::ActorContext::alpha();
+        ctx.max_tool_calls = 16;
+        let scope = register(&ctx, &dir).unwrap();
+
+        let scoped = register_board(&ctx, &dir).unwrap();
+        assert!(call(&scoped.0, "list_runs", &json!({}), &live_mode(None)).is_err());
+        let dm = json!({"body":"hello","recipient":"hunter"});
+        assert!(call(
+            &scoped.0,
+            "send_bot_message",
+            &dm,
+            &live_mode(Some(PermissionMode::ReadOnly))
+        )
+        .is_err());
+        call(&scoped.0, "send_bot_message", &dm, &live_mode(None)).unwrap();
+        let page = call(&scoped.0, "read_board", &json!({}), &live_mode(None)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&page).unwrap()["entries"][0]["body"],
+            "hello"
+        );
+
+        let listed: Value = serde_json::from_str(
+            &call(&scope.0, "list_bots", &json!({}), &live_mode(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed["bots"].as_array().unwrap().len(), 4);
+
+        let created: Value = serde_json::from_str(
+            &call(
+                &scope.0,
+                "save_bot",
+                &json!({"id":"ops","name":"Ops","role":"worker","instructions":"Handles ops."}),
+                &live_mode(None),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["status"], "active");
+
+        let delete = json!({"id":"ops"});
+        assert!(operation("delete_bot", &json!({"id":"ops","force":true})).is_err());
+        assert!(call(&scope.0, "delete_bot", &delete, &live_mode(None)).is_err());
+        ctx.approval_handler = Some(Arc::new(|req| req.tool_name == "delete_bot"));
+        let approved = register(&ctx, &dir).unwrap();
+        assert!(call(
+            &approved.0,
+            "delete_bot",
+            &delete,
+            &live_mode(Some(PermissionMode::ReadOnly))
+        )
+        .is_err());
+        assert!(call(
+            &approved.0,
+            "delete_bot",
+            &json!({"id":"Alpha"}),
+            &live_mode(None)
+        )
+        .is_err());
+        let deleted: Value = serde_json::from_str(
+            &call(&approved.0, "delete_bot", &delete, &live_mode(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(deleted, json!({"bot_id":"ops","status":"deleted"}));
+        let remaining: Value = serde_json::from_str(
+            &call(&scope.0, "list_bots", &json!({}), &live_mode(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remaining["bots"].as_array().unwrap().len(), 4);
+
+        let pending_self: Value = serde_json::from_str(
+            &call(
+                &scope.0,
+                "save_bot",
+                &json!({"id":"alpha","instructions":"updated prompt"}),
+                &live_mode(None),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pending_self["status"], "pending");
+
+        let runs: Value = serde_json::from_str(
+            &call(&scope.0, "list_runs", &json!({}), &live_mode(None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+
+        let logs: Value = serde_json::from_str(
+            &call(
+                &scope.0,
+                "read_run_logs",
+                &json!({"run_id":"alpha-par"}),
+                &live_mode(None),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // The run also holds a thinking event, which another model must not see.
+        assert_eq!(logs["events_total"], 1);
+        assert!(logs["events"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello from alpha"));
+
+        drop(scope);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

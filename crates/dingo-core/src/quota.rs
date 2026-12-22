@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -12,11 +13,13 @@ use serde_json::Value;
 
 use crate::adapter::CliKind;
 use crate::antigravity_client;
+use crate::config::user_home_dir;
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::providers::{resolve_antigravity_token, resolve_claude_tokens};
-use crate::store::{now_ms, SqliteStore, WorkerUsageRollup};
+use crate::store::{now_ms, SqliteStore};
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 const FIVE_HOURS_MS: i64 = 5 * 3_600 * 1_000;
 const SEVEN_DAYS_MS: i64 = 7 * 86_400 * 1_000;
 const CLI_DISCOVERY_WALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -46,15 +49,6 @@ pub struct LocalWindowStats {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
-}
-
-impl LocalWindowStats {
-    fn add_rollup(&mut self, r: &WorkerUsageRollup) {
-        self.runs = self.runs.saturating_add(r.runs);
-        self.input_tokens = self.input_tokens.saturating_add(r.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(r.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(r.cache_read_tokens);
-    }
 }
 
 /// Aggregated live quota, model catalog, and local token rollup for a single provider.
@@ -225,6 +219,49 @@ pub fn parse_claude_usage_payload(payload: &Value) -> (Vec<QuotaWindow>, Option<
         });
 
     (windows, extra_summary)
+}
+
+/// Parses the OpenCode Go usage meters: `rolling` (5 hours), `weekly` and `monthly`.
+pub fn parse_opencode_go_usage(payload: &Value) -> Vec<QuotaWindow> {
+    [("rolling", "5h"), ("weekly", "7d"), ("monthly", "month")]
+        .into_iter()
+        .filter_map(|(field, label)| {
+            let meter = payload.get("usage")?.get(field)?;
+            let used_pct = pct_from_utilization(meter.get("percent")?.as_f64()?);
+            Some(QuotaWindow {
+                label: label.to_owned(),
+                used_pct,
+                remaining_pct: 100 - used_pct,
+                reset_at: meter
+                    .get("resetsAt")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// The OpenCode Go key the CLI saved at login; `None` when Go is not connected.
+fn opencode_go_key(home: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(home.join(".local/share/opencode/auth.json")).ok()?;
+    let auth: Value = serde_json::from_str(&raw).ok()?;
+    let key = auth.get("opencode-go")?.get("key")?.as_str()?.trim();
+    (!key.is_empty()).then(|| key.to_owned())
+}
+
+fn fetch_opencode_go_windows() -> Result<Vec<QuotaWindow>, String> {
+    let Some(key) = user_home_dir().as_deref().and_then(opencode_go_key) else {
+        return Ok(Vec::new());
+    };
+    let payload: Value = quota_http_agent()
+        .get(OPENCODE_GO_USAGE_URL)
+        .set("authorization", &format!("Bearer {key}"))
+        .set("accept", "application/json")
+        .call()
+        .map_err(format_ureq_err)?
+        .into_json()
+        .map_err(|err| format!("invalid JSON: {err}"))?;
+    Ok(parse_opencode_go_usage(&payload))
 }
 
 /// Parses the Unicode box output from `opencode stats --days 7` into a compact 1-line summary.
@@ -571,10 +608,14 @@ fn fetch_opencode_status(
         .ok()
         .filter(|o| o.success())
         .and_then(|o| parse_opencode_stats_output(&o.stdout));
+    let windows = fetch_opencode_go_windows().unwrap_or_else(|err| {
+        error.get_or_insert(err);
+        Vec::new()
+    });
 
     ProviderQuotaStatus {
         provider: "opencode".to_owned(),
-        windows: Vec::new(),
+        windows,
         models,
         summary,
         local_5h,
@@ -651,40 +692,56 @@ pub fn select_available_worker(
         .find(|&cli| !is_worker_exhausted(snapshot, cli))
 }
 
-fn bucket_rollups(rollups: Vec<WorkerUsageRollup>) -> HashMap<&'static str, LocalWindowStats> {
-    let mut map: HashMap<&'static str, LocalWindowStats> = HashMap::new();
-    for r in rollups {
-        let key = match r.worker {
-            CliKind::Antigravity => "antigravity",
-            CliKind::Claude | CliKind::ClaudeOauth => "claude",
-            CliKind::OpenCode => "opencode",
-            CliKind::Agy => "agy",
-            CliKind::OpenAi => "openai",
-            CliKind::OpenRouter => "openrouter",
-            CliKind::DeepSeek => "deepseek",
-            CliKind::Ollama => "ollama",
-            CliKind::Anthropic => "anthropic",
-            CliKind::Refuseless => "refuseless",
-            CliKind::Codex => "codex",
-        };
-        map.entry(key).or_default().add_rollup(&r);
-    }
-    map
+pub fn local_snapshot(store: &SqliteStore) -> Result<QuotaSnapshot, crate::store::StoreError> {
+    let now = now_ms();
+    let five: HashMap<_, _> = store
+        .local_usage(now - FIVE_HOURS_MS)?
+        .into_iter()
+        .collect();
+    let providers = store
+        .local_usage(now - SEVEN_DAYS_MS)?
+        .into_iter()
+        .map(|(provider, local_7d)| ProviderQuotaStatus {
+            local_5h: five.get(&provider).cloned().unwrap_or_default(),
+            provider,
+            local_7d,
+            summary: None,
+            models: Vec::new(),
+            windows: Vec::new(),
+            error: None,
+        })
+        .collect();
+    Ok(QuotaSnapshot {
+        fetched_at_ms: now,
+        providers,
+    })
 }
 
-/// Fetches live model catalogs and quota windows across Antigravity, Claude OAuth, and OpenCode,
-/// combined with local 5h/7d Dingo run & token rollups from `state.db`.
+/// Fetch live windows where supported. Keep local totals even without a quota API.
 pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
     let now = now_ms();
-    let local_5h_map = store
-        .usage_by_worker_since(now.saturating_sub(FIVE_HOURS_MS))
-        .map(bucket_rollups)
-        .unwrap_or_default();
-    let local_7d_map = store
-        .usage_by_worker_since(now.saturating_sub(SEVEN_DAYS_MS))
-        .map(bucket_rollups)
-        .unwrap_or_default();
-
+    let local = local_snapshot(store).unwrap_or_else(|e| QuotaSnapshot {
+        fetched_at_ms: now,
+        providers: vec![ProviderQuotaStatus {
+            provider: "Local usage".into(),
+            error: Some(e.to_string()),
+            local_5h: Default::default(),
+            local_7d: Default::default(),
+            windows: vec![],
+            models: vec![],
+            summary: None,
+        }],
+    });
+    let local_5h_map: HashMap<_, _> = local
+        .providers
+        .iter()
+        .map(|p| (p.provider.as_str(), p.local_5h.clone()))
+        .collect();
+    let local_7d_map: HashMap<_, _> = local
+        .providers
+        .iter()
+        .map(|p| (p.provider.as_str(), p.local_7d.clone()))
+        .collect();
     let ag_5h = local_5h_map.get("antigravity").cloned().unwrap_or_default();
     let ag_7d = local_7d_map.get("antigravity").cloned().unwrap_or_default();
     let cl_5h = local_5h_map.get("claude").cloned().unwrap_or_default();
@@ -699,7 +756,7 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
     let agy_7d = local_7d_map.get("agy").cloned().unwrap_or_default();
     let agy_handle = thread::spawn(move || fetch_agy_status(agy_5h, agy_7d));
 
-    let providers = vec![
+    let mut providers = vec![
         ag_handle.join().unwrap_or_else(|_| ProviderQuotaStatus {
             provider: "antigravity".to_owned(),
             windows: Vec::new(),
@@ -738,6 +795,14 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
         }),
     ];
 
+    for entry in local.providers {
+        if let Some(live) = providers.iter_mut().find(|p| p.provider == entry.provider) {
+            live.local_5h = entry.local_5h;
+            live.local_7d = entry.local_7d;
+        } else {
+            providers.push(entry);
+        }
+    }
     QuotaSnapshot {
         fetched_at_ms: now,
         providers,
@@ -934,6 +999,41 @@ mod tests {
         assert_eq!(windows[1].label, "7d");
         assert_eq!(windows[1].used_pct, 26);
         assert_eq!(extra.as_deref(), Some("extra_usage: 4.50/50.00"));
+    }
+
+    #[test]
+    fn parses_opencode_go_meters_and_skips_missing_ones() {
+        let windows = parse_opencode_go_usage(&json!({
+            "usage": {
+                "rolling": { "status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z" },
+                "weekly": { "status": "rate-limited", "percent": 100, "resetsAt": "2026-11-23T00:00:00.000Z" }
+            }
+        }));
+        let seen: Vec<_> = windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.remaining_pct))
+            .collect();
+        assert_eq!(seen, [("5h", 70), ("7d", 0)]);
+        assert_eq!(
+            windows[0].reset_at.as_deref(),
+            Some("2026-11-21T15:00:00.000Z")
+        );
+        assert!(parse_opencode_go_usage(&json!({ "error": {} })).is_empty());
+    }
+
+    #[test]
+    fn opencode_go_key_is_read_only_from_its_own_entry() {
+        let home = std::env::temp_dir().join(format!("dingo-go-key-{}", std::process::id()));
+        let dir = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&dir).expect("create auth dir");
+        assert_eq!(opencode_go_key(&home), None);
+        let auth = dir.join("auth.json");
+        std::fs::write(&auth, r#"{"other":{"type":"api","key":"no"}}"#).expect("write auth");
+        assert_eq!(opencode_go_key(&home), None);
+        std::fs::write(&auth, r#"{"opencode-go":{"type":"api","key":" go "}}"#)
+            .expect("write auth");
+        assert_eq!(opencode_go_key(&home).as_deref(), Some("go"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

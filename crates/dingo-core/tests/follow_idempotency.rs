@@ -1,11 +1,17 @@
 //! Offline end-to-end tests for `ClientRequest::FollowOnce` delivery idempotency
 //! backed by SQLite `follow_receipts` (`claim_follow` / `finish_follow`).
 //! No network, no sleeps.
+//!
+//! Genuine Unix-only case: the daemon transport exposes only `UnixStream` /
+//! `UnixListener` sockets (`std::os::unix::net`).
+
+#![cfg(unix)]
+
+mod common;
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::offline_opencode_stub;
 use dingo_core::adapter::{AgentEvent, CliKind};
 use dingo_core::engine::RunStatus;
 use dingo_core::server::{
@@ -43,31 +50,39 @@ impl Drop for TempDir {
 
 struct PathGuard {
     _lock: MutexGuard<'static, ()>,
-    previous: Option<OsString>,
+    previous_path: Option<OsString>,
+    previous_stub_log: Option<OsString>,
 }
 
 impl PathGuard {
-    fn prepend(bin_dir: &Path) -> Self {
+    fn prepend(bin_dir: &Path, invocations_log: &Path) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = std::env::var_os("PATH");
+        let previous_path = std::env::var_os("PATH");
         let mut dirs = vec![bin_dir.to_path_buf()];
-        if let Some(ref existing) = previous {
+        if let Some(ref existing) = previous_path {
             dirs.extend(std::env::split_paths(existing));
         }
         let joined = std::env::join_paths(dirs).expect("join PATH");
         std::env::set_var("PATH", joined);
+        let previous_stub_log = std::env::var_os("DINGO_STUB_LOG");
+        std::env::set_var("DINGO_STUB_LOG", invocations_log);
         Self {
             _lock: lock,
-            previous,
+            previous_path,
+            previous_stub_log,
         }
     }
 }
 
 impl Drop for PathGuard {
     fn drop(&mut self) {
-        match &self.previous {
+        match &self.previous_path {
             Some(prev) => std::env::set_var("PATH", prev),
             None => std::env::remove_var("PATH"),
+        }
+        match &self.previous_stub_log {
+            Some(prev) => std::env::set_var("DINGO_STUB_LOG", prev),
+            None => std::env::remove_var("DINGO_STUB_LOG"),
         }
     }
 }
@@ -103,22 +118,6 @@ fn init_repo(dir: &Path) {
     );
 }
 
-fn write_fake_opencode(bin_dir: &Path, invocations_log: &Path) {
-    let escaped_log = invocations_log.to_string_lossy().replace('\'', "'\\''");
-    let script = format!(
-        "#!/bin/sh\n\
-         printf 'invoked\\n' >> '{escaped_log}'\n\
-         printf '{{\"type\":\"step_start\",\"sessionID\":\"oc-fake-1\"}}\\n'\n\
-         printf '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"follow-up ok\"}}}}\\n'\n\
-         printf '{{\"type\":\"step_finish\",\"part\":{{\"reason\":\"stop\"}}}}\\n'\n"
-    );
-    let bin_path = bin_dir.join("opencode");
-    fs::write(&bin_path, script).expect("write fake opencode");
-    let mut perms = fs::metadata(&bin_path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&bin_path, perms).expect("chmod fake opencode");
-}
-
 fn invocation_count(invocations_log: &Path) -> usize {
     match fs::read_to_string(invocations_log) {
         Ok(content) => content.lines().filter(|l| !l.trim().is_empty()).count(),
@@ -130,6 +129,10 @@ fn invocation_count(invocations_log: &Path) -> usize {
 fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatus) {
     let record = RunRecord {
         routing: None,
+        bot_id: None,
+        bot_revision_id: None,
+        project_id: None,
+        trigger: None,
         id: id.to_owned(),
         parent_run_id: None,
         role_name: "orchestrator".to_owned(),
@@ -145,6 +148,7 @@ fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatu
         cache_write_tokens: 0,
         session_id: None,
         compacted_context: None,
+        context_used: None,
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_000_000,
         summary: None,
@@ -250,12 +254,12 @@ fn start_harness(prefix: &str, seed: Option<(&str, RunStatus)>) -> TestHarness {
     let repo = TempDir::new(&format!("{prefix}-repo"));
     init_repo(&repo.0);
     let data = TempDir::new(&format!("{prefix}-data"));
-    let bin_dir = data.0.join("bin");
-    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
     let invocations_log = data.0.join("invocations.log");
-    write_fake_opencode(&bin_dir, &invocations_log);
+    let stub_dir = offline_opencode_stub()
+        .parent()
+        .expect("offline opencode stub has parent dir");
 
-    let path_guard = PathGuard::prepend(&bin_dir);
+    let path_guard = PathGuard::prepend(stub_dir, &invocations_log);
 
     if let Some((run_id, status)) = seed {
         let store = SqliteStore::open(&data.0.join("state.db")).expect("open store");

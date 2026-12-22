@@ -13,7 +13,7 @@ use crate::workspace::VerificationResult;
 const MAX_MEMORY_INDEX_BYTES: usize = 2_500;
 const MAX_NOW_MD_SECTIONS: usize = 20;
 
-/// Budget status for curated (non-handoff) project memories.
+/// Budget status for curated project memories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CuratedMemoryBudget {
     pub used_chars: usize,
@@ -25,7 +25,7 @@ fn memory_char_len(title: &str, body: &str) -> usize {
     title.trim().chars().count() + body.trim().chars().count()
 }
 
-/// Checks whether saving a curated (non-handoff) memory entry fits within `budget_chars`.
+/// Checks whether saving a curated memory entry fits within `budget_chars`.
 ///
 /// When `budget_chars == 0`, the cap is disabled. Otherwise, overflowing returns an actionable
 /// error listing the largest curated entries so the agent consolidates or deletes stale notes
@@ -39,28 +39,18 @@ pub fn check_curated_memory_budget(
     replacing_id: Option<i64>,
 ) -> Result<CuratedMemoryBudget, String> {
     let incoming_chars = memory_char_len(incoming_title, incoming_body);
-    let entries = store
-        .list_memories(project_root, None, 500)
+    let current_used = store
+        .curated_memory_chars(project_root, replacing_id)
         .map_err(|e| e.to_string())?;
-
-    let mut curated: Vec<(&MemoryEntry, usize)> = entries
-        .iter()
-        .filter(|e| e.kind != MemoryKind::Handoff && Some(e.id) != replacing_id)
-        .map(|e| (e, memory_char_len(&e.title, &e.body)))
-        .collect();
-
-    let current_used: usize = curated.iter().map(|(_, n)| *n).sum();
     let projected = current_used.saturating_add(incoming_chars);
 
     if budget_chars > 0 && projected > budget_chars {
-        curated.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| a.0.updated_at_ms.cmp(&b.0.updated_at_ms))
-        });
-        let top_list: Vec<String> = curated
+        let top_list: Vec<String> = store
+            .largest_curated_memories(project_root, replacing_id)
+            .map_err(|e| e.to_string())?
             .iter()
-            .take(5)
-            .map(|(e, len)| {
+            .map(|e| {
+                let len = memory_char_len(&e.title, &e.body);
                 format!(
                     "#{} [{}] \"{}\" ({} chars)",
                     e.id,
@@ -108,39 +98,19 @@ pub fn format_memory_index(
     project_root: &Path,
     limit: usize,
 ) -> Option<String> {
-    let effective_limit = limit.max(1);
-    // Over-fetch so hidden automation rows cannot starve the index of curated entries.
-    let fetch_limit = effective_limit.saturating_mul(4).max(effective_limit);
-    let candidates = store
-        .list_memories(project_root, None, fetch_limit)
-        .unwrap_or_default();
-    let recall = crate::recall_filter::filter_memories_for_recall(
-        candidates,
-        crate::recall_filter::RecallFilterOptions {
-            include_automation: false,
-            include_failed_handoffs: false,
-            limit: effective_limit,
-        },
-    );
-    let entries = recall.entries;
-    let hidden_automation_count = recall.hidden_automation_count;
+    format_scoped_index(store, project_root, limit, None)
+}
 
-    let now_path = project_root.join(".remember").join("now.md");
-    let now_tail: Vec<String> = fs::read_to_string(&now_path)
-        .ok()
-        .map(|raw| {
-            let lines: Vec<String> = raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            let start = lines.len().saturating_sub(6);
-            lines[start..].to_vec()
-        })
-        .unwrap_or_default();
-
-    if entries.is_empty() && now_tail.is_empty() {
+pub(crate) fn format_scoped_index(
+    store: &SqliteStore,
+    project_root: &Path,
+    limit: usize,
+    bot: Option<&str>,
+) -> Option<String> {
+    let entries = store
+        .recall(project_root, bot, "", None, limit.clamp(1, 12), true)
+        .ok()?;
+    if entries.is_empty() {
         return None;
     }
 
@@ -152,7 +122,7 @@ pub fn format_memory_index(
         let tags = if entry.tags.is_empty() {
             String::new()
         } else {
-            format!(" ({})", entry.tags.join(", "))
+            format!(" ({})", crate::role_names::display_tags(&entry.tags))
         };
         let _ = writeln!(
             out,
@@ -164,20 +134,6 @@ pub fn format_memory_index(
             clip_str(&entry.title, 100),
             crate::clock::format_timestamp_with_relative(entry.updated_at_ms)
         );
-    }
-
-    if hidden_automation_count > 0 {
-        let _ = writeln!(
-            out,
-            "({hidden_automation_count} automation/subagent handoffs hidden; use memory_search to inspect)"
-        );
-    }
-
-    if !now_tail.is_empty() {
-        out.push_str("\nRecent .remember/now.md handoff:\n");
-        for line in now_tail {
-            let _ = writeln!(out, "{line}");
-        }
     }
 
     let trimmed = out.trim();
@@ -250,9 +206,9 @@ pub fn capture_run_handoff(
     let _ = writeln!(body, "Prompt: {}", clip_str(&run.prompt, 240));
     let _ = writeln!(
         body,
-        "Status: {} | Role: {} | Worker: {}",
+        "Status: {} | Role: {} | Backend: {}",
         run.status.as_str(),
-        run.role_name,
+        crate::role_display_name(&run.role_name),
         run.worker
     );
     let _ = writeln!(
@@ -336,15 +292,12 @@ pub fn capture_compaction_memory(
         clip_str(&run.prompt, 64)
     );
     let entry = store
-        .add_memory(
-            &run.project_root,
-            Some(&run.id),
+        .add_captured_memory(
+            &run,
             MemoryKind::Handoff,
             &title,
             trimmed_digest,
             &["compaction".to_owned()],
-            &[],
-            false,
         )
         .map_err(|e| e.to_string())?;
     Ok(Some(entry))
@@ -374,15 +327,12 @@ pub fn capture_merge_memory(
     let body = format!("Merged branch `{branch}` into `{base}`.\n{summary_part}");
 
     let entry = store
-        .add_memory(
-            &run.project_root,
-            Some(&run.id),
+        .add_captured_memory(
+            run,
             MemoryKind::Decision,
             &title,
             &body,
             &["merge".to_owned()],
-            &[],
-            false,
         )
         .map_err(|e| e.to_string())?;
 
@@ -547,6 +497,10 @@ mod tests {
     ) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "orchestrator".to_owned(),
@@ -562,6 +516,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             summary: summary.map(str::to_owned),
@@ -598,67 +553,68 @@ mod tests {
     }
 
     #[test]
-    fn curated_entries_beat_failed_worker_handoffs_in_memory_index() {
+    fn recall_finds_curated_memory_behind_48_handoffs_and_auto_lessons() {
         let dir = TempDirGuard::new("dingo-mem-idx-recall");
-        let store = SqliteStore::open_in_memory().expect("open store");
-        store
-            .add_memory(
-                &dir.0,
-                Some("run-worker-1"),
-                MemoryKind::Handoff,
-                "Worker failed on flaky test",
-                "Automation bookkeeping detail.",
-                &["role:worker".to_owned(), "status:failed".to_owned()],
-                &[],
-                false,
-            )
-            .expect("add failed worker handoff");
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run = mk_run("run-1", &dir.0, RunStatus::Completed, None);
         store
             .add_memory(
                 &dir.0,
                 None,
                 MemoryKind::Decision,
                 "Keep recall curated",
-                "Curated decisions must outrank automation.",
-                &["recall".to_owned()],
+                "Details",
+                &["role:orchestrator".to_owned()],
                 &[],
                 false,
             )
-            .expect("add decision");
-        store
-            .add_memory(
-                &dir.0,
-                Some("run-orch-1"),
-                MemoryKind::Handoff,
-                "Orchestrator wrapped the release",
-                "Interactive handoff detail.",
-                &[
-                    "role:orchestrator".to_owned(),
-                    "status:completed".to_owned(),
-                ],
-                &[],
-                false,
-            )
-            .expect("add orchestrator handoff");
+            .unwrap();
+        for n in 0..48 {
+            store
+                .upsert_run_handoff(
+                    &dir.0,
+                    &format!("run-{n}"),
+                    "Finished work",
+                    "Done",
+                    &["role:orchestrator".to_owned()],
+                    &[],
+                )
+                .unwrap();
+        }
+        let lesson = store
+            .add_captured_memory(&run, MemoryKind::Decision, "Automated lesson", "Noise", &[])
+            .unwrap();
+        assert_eq!(lesson.source, "auto_lesson");
+        let rendered = format_memory_index(&store, &dir.0, 12).unwrap();
+        assert!(rendered.contains("Keep recall curated"));
+        assert!(rendered.contains("role:Alpha"));
+        assert!(!rendered.contains("Finished work"));
+        assert!(!rendered.contains("Automated lesson"));
+        assert_eq!(rendered.matches("- #").count(), 1);
+    }
 
-        let rendered = format_memory_index(&store, &dir.0, 10).expect("index present");
-
-        let curated_at = rendered.find("Keep recall curated").expect("curated entry");
-        let handoff_at = rendered
-            .find("Orchestrator wrapped the release")
-            .expect("interactive handoff");
-        assert!(
-            curated_at < handoff_at,
-            "curated entry must rank before the interactive handoff: {rendered}"
-        );
-        assert!(
-            !rendered.contains("Worker failed on flaky test"),
-            "failed worker handoffs must be hidden by default: {rendered}"
-        );
-        assert!(
-            rendered.contains("1 automation/subagent handoffs hidden"),
-            "index must report hidden automation count: {rendered}"
-        );
+    #[test]
+    fn recall_caps_curated_rows_at_twelve_and_respects_smaller_limits() {
+        let dir = TempDirGuard::new("dingo-mem-limit");
+        let store = SqliteStore::open_in_memory().unwrap();
+        for _ in 0..13 {
+            store
+                .add_memory(
+                    &dir.0,
+                    None,
+                    MemoryKind::Gotcha,
+                    "Rule",
+                    "Details",
+                    &[],
+                    &[],
+                    false,
+                )
+                .unwrap();
+        }
+        for (limit, expected) in [(20, 12), (3, 3)] {
+            let rendered = format_memory_index(&store, &dir.0, limit).unwrap();
+            assert_eq!(rendered.matches("- #").count(), expected);
+        }
     }
 
     #[test]
@@ -672,12 +628,13 @@ mod tests {
         .expect("write config");
 
         let store = SqliteStore::open_in_memory().expect("open store");
-        let run = mk_run(
+        let mut run = mk_run(
             "run-oauth-1",
             &dir.0,
             RunStatus::Completed,
             Some("OAuth flow implemented and tests pass"),
         );
+        run.bot_id = Some("bot-oauth".to_owned());
         store.insert_run(&run).expect("insert run");
         store
             .append_event(
@@ -705,6 +662,9 @@ mod tests {
             .expect("capture ok")
             .expect("entry created");
         assert_eq!(entry.kind, MemoryKind::Handoff);
+        assert_eq!(entry.bot_id, run.bot_id);
+        assert_eq!(entry.source, "handoff");
+        assert!(format_memory_index(&store, &dir.0, 12).is_none());
         assert!(entry.files.contains(&"src/auth.rs".to_owned()));
         assert!(entry.body.contains("Checklist: 1/1 completed"));
 
@@ -718,20 +678,6 @@ mod tests {
         let dir = TempDirGuard::new("dingo-mem-budget");
         let store = SqliteStore::open_in_memory().expect("open store");
 
-        // Large handoff should NOT count toward curated memory budget.
-        store
-            .add_memory(
-                &dir.0,
-                None,
-                MemoryKind::Handoff,
-                "Big handoff",
-                &"h".repeat(500),
-                &[],
-                &[],
-                false,
-            )
-            .expect("add handoff");
-
         let e1 = store
             .add_memory(
                 &dir.0,
@@ -744,6 +690,27 @@ mod tests {
                 false,
             )
             .expect("add decision");
+
+        let run = mk_run("run-1", &dir.0, RunStatus::Completed, None);
+        store
+            .add_captured_memory(&run, MemoryKind::Gotcha, "Ignored", "Lesson", &[])
+            .unwrap();
+        for _ in 0..501 {
+            store
+                .add_memory(
+                    &dir.0,
+                    None,
+                    MemoryKind::Handoff,
+                    "Ignored",
+                    "Bookkeeping",
+                    &[],
+                    &[],
+                    false,
+                )
+                .unwrap();
+        }
+        let budget = check_curated_memory_budget(&store, &dir.0, 0, "ğ", "🐕", None).unwrap();
+        assert_eq!(budget.used_chars, 47);
 
         // Overflow returns an error listing the existing entry instead of silently truncating.
         let err = check_curated_memory_budget(&store, &dir.0, 60, "Another", &"x".repeat(40), None)
@@ -761,7 +728,7 @@ mod tests {
             Some(e1.id),
         )
         .expect("consolidating should fit");
-        assert!(ok.used_chars <= 60);
+        assert_eq!(ok.used_chars, 26);
         assert_eq!(ok.max_chars, 60);
     }
 

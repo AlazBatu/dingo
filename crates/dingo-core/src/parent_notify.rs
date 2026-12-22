@@ -40,7 +40,7 @@ pub fn format_child_completion_notice(child: &RunRecord) -> String {
             child.status.as_str()
         ),
         format!("Run: {}", child.id),
-        format!("Role: {}", child.role_name),
+        format!("Role: {}", crate::role_display_name(&child.role_name)),
     ];
     if let Some(summary) = child
         .summary
@@ -73,7 +73,7 @@ pub fn format_child_completion_notice(child: &RunRecord) -> String {
         lines.push(format!("Branch: {branch}"));
     }
     lines.push(
-        "Review its result with read_subagent or `dingo logs <run>`, then continue the parent task."
+        "Review its result with read_subagent or read_run_logs, then continue the parent task."
             .to_owned(),
     );
     lines.join("\n")
@@ -195,6 +195,10 @@ mod tests {
     fn run_record(id: &str, parent: Option<&str>, status: RunStatus) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(str::to_owned),
             role_name: "worker".to_owned(),
@@ -210,6 +214,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: Some("child summary".to_owned()),

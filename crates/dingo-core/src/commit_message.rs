@@ -65,7 +65,10 @@ pub fn build_commit_message(ctx: &CommitContext<'_>) -> String {
     let mut body = Vec::new();
     body.push(format!(
         "Run: {} attempt {} ({}/{})",
-        ctx.run_id, ctx.attempt, ctx.role, ctx.worker
+        ctx.run_id,
+        ctx.attempt,
+        crate::role_display_name(ctx.role),
+        ctx.worker
     ));
     body.push(format!("Files: {} changed", ctx.changed_paths.len()));
     for path in ctx.changed_paths.iter().take(MAX_LISTED_FILES) {

@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::CliKind;
+use crate::cost::resolve_pricing;
 use crate::quota::QuotaSnapshot;
 
 /// Fallback identifiers used when a pin cannot be resolved against the candidate list.
@@ -197,53 +199,29 @@ pub fn classify_task_kind(prompt: &str) -> TaskKind {
 
 /// Returns a sensible starting catalog for automatic routing.
 ///
-/// Costs are USD per million tokens and follow public list prices; the list is a
-/// baseline that configuration may replace entirely.
+/// Costs are the built-in list prices in USD per million tokens, never the local price
+/// cache, so the router stays pure. Configuration may replace the list entirely.
 pub fn default_candidates() -> Vec<RoutingCandidate> {
-    vec![
-        RoutingCandidate {
-            worker: "claude-oauth".to_owned(),
-            model: "claude-opus-5-5".to_owned(),
-            input_cost_per_mtok: 15.0,
-            output_cost_per_mtok: 75.0,
-            quality_tier: 5,
-        },
-        RoutingCandidate {
-            worker: "claude-oauth".to_owned(),
-            model: "claude-sonnet-5-5".to_owned(),
-            input_cost_per_mtok: 3.0,
-            output_cost_per_mtok: 15.0,
-            quality_tier: 4,
-        },
-        RoutingCandidate {
-            worker: "antigravity".to_owned(),
-            model: "gemini-4-neon-high".to_owned(),
-            input_cost_per_mtok: 1.25,
-            output_cost_per_mtok: 10.0,
-            quality_tier: 4,
-        },
-        RoutingCandidate {
-            worker: "antigravity".to_owned(),
-            model: "gemini-3.8-flash".to_owned(),
-            input_cost_per_mtok: 0.30,
-            output_cost_per_mtok: 2.50,
-            quality_tier: 2,
-        },
-        RoutingCandidate {
-            worker: "opencode".to_owned(),
-            model: "deepseek-v4.1-flash".to_owned(),
-            input_cost_per_mtok: 0.10,
-            output_cost_per_mtok: 0.40,
-            quality_tier: 2,
-        },
-        RoutingCandidate {
-            worker: "ollama".to_owned(),
-            model: "qwen3-coder-30b".to_owned(),
-            input_cost_per_mtok: 0.0,
-            output_cost_per_mtok: 0.0,
-            quality_tier: 1,
-        },
+    [
+        (CliKind::ClaudeOauth, "claude-opus-5-5", 5),
+        (CliKind::ClaudeOauth, "claude-sonnet-5-5", 4),
+        (CliKind::Antigravity, "gemini-4-neon-high", 4),
+        (CliKind::Antigravity, "gemini-3.8-flash", 2),
+        (CliKind::OpenCode, "deepseek-v4.1-flash", 2),
+        (CliKind::Ollama, "qwen3-coder-30b", 1),
     ]
+    .into_iter()
+    .map(|(worker, model, quality_tier)| {
+        let (price, _) = resolve_pricing(None, model, worker);
+        RoutingCandidate {
+            worker: worker.binary_name().to_owned(),
+            model: model.to_owned(),
+            input_cost_per_mtok: price.input_per_mtok,
+            output_cost_per_mtok: price.output_per_mtok,
+            quality_tier,
+        }
+    })
+    .collect()
 }
 
 /// Picks the worker/model/effort for `req`.
@@ -338,7 +316,7 @@ fn pinned_recommendation(req: &RoutingRequest, pin: &PinnedOverride) -> RoutingR
 
     RoutingRecommendation {
         reason: format!(
-            "manual pin honored (worker={worker}, model={model}, effort={effort}){quota_note}"
+            "manual pin honored (backend={worker}, model={model}, effort={effort}){quota_note}"
         ),
         worker,
         model,
@@ -947,7 +925,8 @@ mod tests {
 
         let balanced = recommend_route(&request(TaskKind::Implement, BudgetTier::Balanced))
             .expect("balanced budget route");
-        assert_eq!(balanced.model, "gemini-4-neon-high");
+        // Close to the top on quality for a fraction of the price.
+        assert_eq!(balanced.model, "deepseek-v4.1-flash");
 
         let high = recommend_route(&request(TaskKind::Implement, BudgetTier::High))
             .expect("high budget route");
@@ -960,7 +939,8 @@ mod tests {
             recommend_route(&request(TaskKind::Review, BudgetTier::Low)).expect("review route");
         assert!(rec.model != "qwen3-coder-30b");
         assert!(rec.model != "deepseek-v4.1-flash");
-        assert_eq!(rec.model, "gemini-4-neon-high");
+        // The cheapest candidate that still clears the quality floor for a review.
+        assert_eq!(rec.model, "claude-sonnet-5-5");
     }
 
     #[test]

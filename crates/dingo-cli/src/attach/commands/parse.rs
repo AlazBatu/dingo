@@ -25,6 +25,8 @@ pub enum InputAction {
     },
     RunDoctor,
     ShowReplay,
+    /// `/reload`: re-read project config, roles, skills, and MCP servers.
+    Reload,
     OpenWeb {
         port: Option<u16>,
         open_browser: bool,
@@ -223,6 +225,13 @@ pub fn parse_input_action(
         "/export" => return InputAction::ExportReplay { path: None },
         "/doctor" => return InputAction::RunDoctor,
         "/replay" => return InputAction::ShowReplay,
+        "/reload" => return InputAction::Reload,
+        _ if trimmed.starts_with("/reload ") => {
+            return InputAction::Notice(
+                "usage: /reload  (reload project config, roles, skills, and MCP servers)"
+                    .to_owned(),
+            );
+        }
         "/web" => {
             return InputAction::OpenWeb {
                 port: None,
@@ -361,7 +370,9 @@ pub fn parse_input_action(
     if let Some(rest) = trimmed.strip_prefix("/effort ") {
         let mut parts = rest.split_whitespace();
         let arg = parts.next().unwrap_or_default().to_ascii_lowercase();
-        let role = parts.next().map(str::to_ascii_lowercase);
+        let role = parts
+            .next()
+            .map(|r| dingo_core::role_id_for_name(r).to_ascii_lowercase());
         if parts.next().is_some() {
             return InputAction::Notice(
                 "usage: /effort <low|medium|high|xhigh|default> [role]".to_owned(),
@@ -501,10 +512,13 @@ pub fn parse_input_action(
         };
     }
 
-    if let Some(rest) = trimmed.strip_prefix("/worker") {
+    if let Some(rest) = trimmed
+        .strip_prefix("/alpha")
+        .or_else(|| trimmed.strip_prefix("/worker"))
+    {
         let arg = rest.trim();
         if arg.is_empty() {
-            return InputAction::Notice(format!("active worker: {default_worker}"));
+            return InputAction::Notice(format!("active backend: {default_worker}"));
         }
         return match arg.parse::<CliKind>() {
             Ok(kind) => InputAction::SetWorker(kind),
@@ -555,7 +569,7 @@ pub fn parse_input_action(
                 None
             };
             return InputAction::SetRoleModel {
-                role: "orchestrator".to_owned(),
+                role: "alpha".to_owned(),
                 worker: Some(kind),
                 model,
             };
@@ -563,7 +577,7 @@ pub fn parse_input_action(
         if parts.len() < 2 {
             return InputAction::Notice("usage: /model [role] <backend> [model]".to_owned());
         }
-        let role = parts[0].to_ascii_lowercase();
+        let role = dingo_core::role_id_for_name(parts[0]).to_ascii_lowercase();
         let worker = match parts[1].parse::<CliKind>() {
             Ok(k) => Some(k),
             Err(err) => return InputAction::Notice(err.to_string()),
@@ -734,14 +748,14 @@ pub fn parse_input_action(
 
     if let Some(rest) = trimmed.strip_prefix("/spawn") {
         let mut task = rest.trim();
-        let mut role_name = "worker".to_owned();
+        let mut role_name = "hunter".to_owned();
         if let Some(after_flag) = task.strip_prefix("--role ") {
             let after_flag = after_flag.trim_start();
             if let Some((r, tail)) = after_flag.split_once(char::is_whitespace) {
                 if r.trim().is_empty() {
                     return InputAction::Notice("usage: /spawn [--role <name>] <task>".to_owned());
                 }
-                role_name = r.trim().to_owned();
+                role_name = dingo_core::role_id_for_name(r.trim());
                 task = tail.trim();
             } else {
                 return InputAction::Notice("usage: /spawn [--role <name>] <task>".to_owned());
@@ -751,7 +765,7 @@ pub fn parse_input_action(
                 if r.trim().is_empty() {
                     return InputAction::Notice("usage: /spawn [--role <name>] <task>".to_owned());
                 }
-                role_name = r.trim().to_owned();
+                role_name = dingo_core::role_id_for_name(r.trim());
                 task = tail.trim();
             } else {
                 return InputAction::Notice("usage: /spawn [--role <name>] <task>".to_owned());
@@ -782,7 +796,7 @@ pub fn parse_input_action(
             prompt: prompt.to_owned(),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         };
     }
@@ -797,7 +811,7 @@ pub fn parse_input_action(
             prompt: prompt.to_owned(),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         };
     }
@@ -838,7 +852,7 @@ pub fn parse_input_action(
             prompt: hunt_prompt(None),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         };
     }
@@ -849,7 +863,7 @@ pub fn parse_input_action(
             prompt: hunt_prompt((!target.is_empty()).then_some(target)),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         };
     }
@@ -860,7 +874,7 @@ pub fn parse_input_action(
             prompt: sniff_prompt(),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         };
     }
@@ -878,7 +892,7 @@ pub fn parse_input_action(
             prompt: track_prompt(symbol),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         };
     }
@@ -896,7 +910,7 @@ pub fn parse_input_action(
             prompt: pack_prompt(task),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         };
     }
@@ -922,7 +936,7 @@ pub fn parse_input_action(
             prompt: trimmed.to_owned(),
             worker: default_worker,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         },
     }

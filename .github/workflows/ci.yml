@@ -5,34 +5,109 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
+    name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Build CLI for smoke tests
+        run: cargo build --locked -p dingo-cli
+      - name: Native smoke tests (CLI, daemon, sidecar, clean install)
+        run: python scripts/ci/smoke.py --binary target/debug/dingo --suite all
 
   desktop:
-    runs-on: macos-latest
+    name: Desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+      - name: Check desktop formatting
+        run: cargo fmt --manifest-path desktop/Cargo.toml -- --check
+      - name: Run desktop clippy
+        run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets --locked -- -D warnings
       - name: Check desktop shell
-        run: cargo check --manifest-path desktop/Cargo.toml
+        run: cargo check --manifest-path desktop/Cargo.toml --locked
       - name: Test desktop helpers
-        run: cargo test --manifest-path desktop/Cargo.toml
+        run: cargo test --manifest-path desktop/Cargo.toml --locked
+
+  web-ux:
+    name: Web UX regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install "playwright==1.61.0"
+          python -m playwright install --with-deps chromium
+      - name: Static Web UI checks
+        run: python scripts/ci/check_web_ui.py
+      - name: Run Web UI UX regression
+        run: python crates/dingo-cli/tests/workspace.py
+
+  ci-config:
+    name: CI config and helper tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install workflow test dependency
+        run: python -m pip install "PyYAML>=6,<7"
+      - name: Test workflows and CI helper logic
+        run: python scripts/ci/test_ci_helpers.py

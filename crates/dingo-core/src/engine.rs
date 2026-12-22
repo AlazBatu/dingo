@@ -4,10 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::actor::{ActorContext, Capability};
 use crate::adapter::{
     adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind,
 };
@@ -28,7 +28,7 @@ use crate::config::{
 use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
 use crate::mcp::{discover_mcp_servers, format_mcp_catalog};
-use crate::permissions::{ApprovalCallback, PermissionPolicy};
+use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_worker_exhausted, QuotaSnapshot};
 use crate::skills::{
@@ -63,7 +63,7 @@ const DEFAULT_BACKOFF_CAP_MS: u64 = 30_000;
 const DEFAULT_BACKOFF_CAP_MS: u64 = 50;
 
 fn default_worker_role() -> String {
-    "worker".to_owned()
+    "hunter".to_owned()
 }
 
 /// Lifecycle state for a single orchestration run.
@@ -364,6 +364,7 @@ pub enum RunProgress {
 /// Parameters controlling a single orchestration run.
 #[derive(Clone)]
 pub struct RunOptions {
+    pub actor: ActorContext,
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
     pub parent_run_id: Option<String>,
@@ -649,6 +650,17 @@ pub fn select_fallback_worker(
     None
 }
 
+fn next_approved_route(
+    routes: &[String],
+    tried: &HashSet<(CliKind, Option<String>)>,
+    quota: Option<&QuotaSnapshot>,
+) -> Option<(CliKind, Option<String>)> {
+    routes
+        .iter()
+        .filter_map(|raw| select_fallback_worker(std::slice::from_ref(raw), &HashSet::new(), quota))
+        .find(|pair| !tried.contains(pair))
+}
+
 type FallbackAdapterFactory<'a> = &'a dyn Fn(CliKind, Option<&str>) -> Box<dyn CliAdapter>;
 
 struct RunContext<'a> {
@@ -671,22 +683,26 @@ struct RunContext<'a> {
     backoff_cap_ms: u64,
     fallback_adapter_factory: Option<FallbackAdapterFactory<'a>>,
     alpha_delegate_only: bool,
+    actor: ActorContext,
     on_progress: &'a mut dyn FnMut(RunProgress),
 }
 
 /// Roles whose runs must never mutate the repository (read-only tool enforcement).
 fn is_read_only_role(role: &str) -> bool {
-    matches!(role, "planner" | "adviser")
+    matches!(crate::role_id_for_name(role).as_str(), "scout" | "adviser")
 }
 
 /// Roles that run in direct mode: no worktree, no review gate, single attempt.
 fn is_direct_role(role: &str) -> bool {
-    matches!(role, "orchestrator" | "planner" | "adviser")
+    matches!(
+        crate::role_id_for_name(role).as_str(),
+        "alpha" | "scout" | "adviser"
+    )
 }
 
 /// Fixed lock line prepended to compacted/resumed Alpha turns so the delegate-only
 /// role boundary survives restarts and context compaction.
-pub const ALPHA_DELEGATE_ONLY_LOCK: &str = "Role: Alpha (orchestrator) — delegate-only";
+pub const ALPHA_DELEGATE_ONLY_LOCK: &str = "Role: Alpha — delegate-only";
 
 /// Explicit Solo escape hatch via env (`DINGO_ALPHA_SOLO=1|true|yes|on`).
 pub fn alpha_solo_env_enabled(raw: Option<&str>) -> bool {
@@ -706,7 +722,7 @@ pub fn alpha_solo_enabled(config: &ProjectConfig) -> bool {
 
 /// Alpha runs are delegate-only unless Solo was explicitly enabled.
 pub fn alpha_delegate_only_for(role: &str, config: &ProjectConfig) -> bool {
-    role == "orchestrator" && !alpha_solo_enabled(config)
+    crate::role_id_for_name(role) == "alpha" && !alpha_solo_enabled(config)
 }
 
 /// Prepends the fixed delegate-only lock once.
@@ -781,6 +797,10 @@ impl<'a> RunContext<'a> {
             });
         }
 
+        let mut actor = self.actor.clone();
+        if crate::role_id_for_name(role) == "alpha" && self.alpha_delegate_only {
+            actor = actor.delegate();
+        }
         let _run_ctx_guard = enter_run_context(ToolRunContext {
             run_id: self.run_id.to_owned(),
             data_dir: self.data_dir.to_path_buf(),
@@ -791,12 +811,20 @@ impl<'a> RunContext<'a> {
             cancel_flag: self.cancel_flag.clone(),
             permission_policy: self.permission_policy.clone(),
             approval_handler: self.approval_handler.clone(),
-            delegate_only: role == "orchestrator" && self.alpha_delegate_only,
+            actor,
         });
 
-        let mut tried_workers = HashSet::new();
-        tried_workers.insert(adapter.kind());
+        let fallbacks = self.config.defaults.approved_fallbacks(role);
+        let mut tried_routes = HashSet::new();
+        let starting_model = self
+            .store
+            .get_run(self.run_id)?
+            .and_then(|r| r.routing)
+            .and_then(|r| r.model);
+        tried_routes.insert((adapter.kind(), starting_model));
+        tried_routes.insert((adapter.kind(), None));
         let mut announced_notices = HashSet::new();
+        let display = crate::role_display_name(role);
 
         let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
         let mut active_request = request.clone();
@@ -820,17 +848,30 @@ impl<'a> RunContext<'a> {
                 let mut final_summary: Option<String> = None;
                 let mut failure_message: Option<String> = None;
                 let mut store_error: Option<StoreError> = None;
+                let mut usage_source = current_kind.binary_name().to_owned();
+                let mut in_thought = false;
 
                 let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
                 for notice in active_adapter.preflight_notices() {
                     if announced_notices.insert(notice.clone()) {
-                        self.emit_system_notice(format!("[warning] {role}: {notice}"));
+                        self.emit_system_notice(format!("[warning] {display}: {notice}"));
                     }
                 }
                 let adapter_result = active_adapter.run_with_session(
                     &active_request,
                     current_resume.as_deref(),
                     &mut |event| {
+                        match &event {
+                            // One "thought, not shared" marker per stretch of thinking.
+                            AgentEvent::Thinking { text } => {
+                                if text.is_empty() && in_thought {
+                                    return;
+                                }
+                                in_thought = true;
+                            }
+                            AgentEvent::Started { .. } | AgentEvent::Usage { .. } => {}
+                            _ => in_thought = false,
+                        }
                         if store_error.is_none() {
                             if let Err(err) =
                                 self.store.append_event(self.run_id, self.seq, role, &event)
@@ -841,12 +882,35 @@ impl<'a> RunContext<'a> {
                             self.seq += 1;
 
                             match &event {
-                                AgentEvent::Started { session_id, .. } => {
-                                    if role != "reviewer" {
+                                AgentEvent::Started {
+                                    session_id, model, ..
+                                } => {
+                                    if current_kind == CliKind::OpenAi {
+                                        if let Some((profile, _)) = model
+                                            .as_deref()
+                                            .and_then(|s| s.strip_prefix('@'))
+                                            .and_then(|s| s.split_once('/'))
+                                        {
+                                            usage_source = format!("profile/{profile}");
+                                        }
+                                    }
+                                    if crate::role_id_for_name(role) != "watchdog"
+                                        && owned_fallback.is_none()
+                                    {
                                         if let Some(session_id) = session_id {
                                             self.session_id = Some(session_id.clone());
                                             let _ =
                                                 self.store.set_session_id(self.run_id, session_id);
+                                        }
+                                        if let Some(effective_model) = model
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|m| !m.is_empty())
+                                        {
+                                            let _ = self.store.set_run_routing_model_if_missing(
+                                                self.run_id,
+                                                effective_model,
+                                            );
                                         }
                                     }
                                 }
@@ -858,14 +922,26 @@ impl<'a> RunContext<'a> {
                                     output_tokens,
                                     cache_read_tokens,
                                     cache_write_tokens,
+                                    cumulative,
                                 } => {
-                                    if let Err(err) = self.store.add_usage(
-                                        self.run_id,
+                                    let tokens = [
                                         *input_tokens,
                                         *output_tokens,
                                         *cache_read_tokens,
                                         *cache_write_tokens,
-                                    ) {
+                                    ];
+                                    let mut recorded = self.store.record_usage(
+                                        self.run_id,
+                                        Some(&usage_source),
+                                        tokens,
+                                    );
+                                    if recorded.is_ok()
+                                        && crate::role_id_for_name(role) != "watchdog"
+                                    {
+                                        let used = (!cumulative).then(|| tokens.iter().sum());
+                                        recorded = self.store.set_context_used(self.run_id, used);
+                                    }
+                                    if let Err(err) = recorded {
                                         store_error = Some(err);
                                         return;
                                     }
@@ -878,7 +954,8 @@ impl<'a> RunContext<'a> {
                                 AgentEvent::Failed { message } => {
                                     failure_message = Some(message.clone());
                                 }
-                                AgentEvent::ToolCall { .. }
+                                AgentEvent::Thinking { .. }
+                                | AgentEvent::ToolCall { .. }
                                 | AgentEvent::ToolResult { .. }
                                 | AgentEvent::Unknown => {}
                             }
@@ -961,7 +1038,7 @@ impl<'a> RunContext<'a> {
                 }
 
                 if err.is_retryable() {
-                    let has_fallbacks = !self.config.defaults.fallback_workers.is_empty();
+                    let has_fallbacks = !fallbacks.is_empty();
                     let skip_retry_for_long_rate_limit = has_fallbacks
                         && matches!(
                             err,
@@ -982,7 +1059,7 @@ impl<'a> RunContext<'a> {
                             "[retry {}/{}] {} ({}) failed ({}); retrying in {}ms",
                             retry_idx + 1,
                             self.adapter_retry_max,
-                            role,
+                            display,
                             current_kind,
                             err,
                             delay.as_millis()
@@ -994,7 +1071,8 @@ impl<'a> RunContext<'a> {
                                 error: Some("cancelled by user".to_owned()),
                             });
                         }
-                        if role != "reviewer" && self.session_id.is_some() {
+                        if crate::role_id_for_name(role) != "watchdog" && self.session_id.is_some()
+                        {
                             current_resume = self.session_id.clone();
                         }
                         continue;
@@ -1006,12 +1084,12 @@ impl<'a> RunContext<'a> {
                         {
                             self.cached_quota_snapshot = Some(collect_quota_snapshot(self.store));
                         }
-                        if let Some((next_kind, explicit_model)) = select_fallback_worker(
-                            &self.config.defaults.fallback_workers,
-                            &tried_workers,
+                        if let Some((next_kind, explicit_model)) = next_approved_route(
+                            &fallbacks,
+                            &tried_routes,
                             self.cached_quota_snapshot.as_ref(),
                         ) {
-                            tried_workers.insert(next_kind);
+                            tried_routes.insert((next_kind, explicit_model.clone()));
                             let effective_model = explicit_model.or_else(|| {
                                 let (cfg_worker, cfg_model) = self.config.resolve_role(role);
                                 if cfg_worker == next_kind {
@@ -1021,9 +1099,12 @@ impl<'a> RunContext<'a> {
                                 }
                             });
                             self.emit_system_notice(format!(
-                                "[fallback] switching {} worker from {} to {} ({})",
-                                role, current_kind, next_kind, err
+                                "[fallback] switching {} backend from {} to {} ({})",
+                                display, current_kind, next_kind, err
                             ));
+                            if let Some(m) = &effective_model {
+                                self.emit_system_notice(format!("[fallback] configured model {m}"));
+                            }
                             let next_adapter = match self.fallback_adapter_factory {
                                 Some(factory) => factory(next_kind, effective_model.as_deref()),
                                 None => adapter_for_with_timeouts(
@@ -1035,7 +1116,7 @@ impl<'a> RunContext<'a> {
                             owned_fallback = Some(next_adapter);
                             // Different backend cannot resume the previous provider's session.
                             current_resume = None;
-                            if role != "reviewer" {
+                            if crate::role_id_for_name(role) != "watchdog" {
                                 self.session_id = None;
                                 let _ = self.store.clear_run_session_id(self.run_id);
                             }
@@ -1276,14 +1357,46 @@ fn run_execution_loop_inner(
 
         // Refresh the dynamic turn context every attempt: time, roles, memory and docs state can
         // change while a long-running session stays open. The static system prompt stays frozen.
-        let turn_preamble = build_turn_context_preamble_with_config(
+        let mut turn_preamble = build_turn_context_preamble_with_config(
             ctx.project_root,
-            Some(ctx.store),
+            ctx.actor.bot_id.is_none().then_some(ctx.store),
             ctx.config,
             params.run_started_ms,
             Some(params.exec_dir),
             Some(ctx.data_dir),
         );
+        if let Some(id) = ctx.actor.bot_id.as_deref() {
+            let rev = ctx.store.bot_snapshot(id, ctx.actor.bot_revision_id)?;
+            let preamble = turn_preamble.get_or_insert_with(String::new);
+            preamble.push_str(&format!("\n{}", rev.context(ctx.project_root)));
+            if !matches!(ctx.actor.trigger.as_deref(), Some("room" | "room_chat")) {
+                if id == "alpha"
+                    && matches!(ctx.actor.trigger.as_deref(), Some("user" | "bot_chat"))
+                {
+                    preamble.push_str("\nUse create_routine only for explicit user requests to schedule recurring work. Schedules use system local time.");
+                }
+                if let Ok(hint) = ctx.store.board_hint(ctx.run_id, id) {
+                    preamble.push_str(&hint);
+                }
+                if let Ok(other_runs) = ctx.store.recent_bot_runs(id, Some(ctx.run_id), 8) {
+                    if let Some(awareness) =
+                        crate::store::identity::format_bot_runs_awareness(&other_runs)
+                    {
+                        preamble.push_str(&format!("\n{awareness}"));
+                    }
+                }
+                if ctx.config.memory.enabled {
+                    if let Some(notes) = crate::memory::format_scoped_index(
+                        ctx.store,
+                        ctx.project_root,
+                        ctx.config.memory.inject_limit,
+                        Some(id),
+                    ) {
+                        preamble.push_str(&format!("\n{notes}"));
+                    }
+                }
+            }
+        }
         let turn_prompt = attach_turn_context_preamble(params.turn_body, turn_preamble.as_deref());
 
         let resume = ctx.session_id.clone();
@@ -1295,7 +1408,10 @@ fn run_execution_loop_inner(
             resume.is_some(),
             &time_line,
         );
-        if ctx.alpha_delegate_only && resume.is_some() && params.primary_role == "orchestrator" {
+        if ctx.alpha_delegate_only
+            && resume.is_some()
+            && crate::role_id_for_name(params.primary_role) == "alpha"
+        {
             worker_prompt = alpha_lock_prompt(&worker_prompt);
         }
         let fallback_full_prompt = feedback
@@ -1479,7 +1595,13 @@ fn run_execution_loop_inner(
                 None => String::new(),
             };
 
-            if params.worktree_handle.is_some() && diff_text.trim().is_empty() {
+            let skip_empty_review = if params.worktree_handle.is_some() {
+                diff_text.trim().is_empty()
+            } else {
+                detect_git_repo(params.exec_dir).is_some()
+                    && git_status_porcelain(params.exec_dir).is_some_and(|s| s.trim().is_empty())
+            };
+            if skip_empty_review {
                 (ctx.on_progress)(RunProgress::ReviewOutcome {
                     approved: true,
                     feedback: Some("skipped reviewer (no code changes)".to_owned()),
@@ -1505,7 +1627,7 @@ fn run_execution_loop_inner(
                     role_instructions: params.reviewer_instructions.map(ToOwned::to_owned),
                 };
 
-                let review_res = ctx.run_agent("reviewer", reviewer, &review_req, None, None)?;
+                let review_res = ctx.run_agent("watchdog", reviewer, &review_req, None, None)?;
 
                 if let Some(err_msg) = review_res.error {
                     let safe_err = crate::security::format_safe_provider_error(&err_msg);
@@ -1560,7 +1682,7 @@ fn run_execution_loop_inner(
         if let Some(before) = params.initial_project_porcelain {
             if let Some(dirty_summary) = detect_project_root_pollution(ctx.project_root, before) {
                 let err_msg =
-                    format!("worktree-less worker modified project_root directly: {dirty_summary}");
+                    format!("worktree-less run modified project_root directly: {dirty_summary}");
                 status = ctx.transition(
                     status,
                     RunStatus::Failed,
@@ -1632,7 +1754,7 @@ fn run_execution_loop_inner(
 /// static role instructions, project context (`AGENTS.md`, `CLAUDE.md`, `.dingo/CONTEXT.md`),
 /// installed skills catalog, and configured MCP servers.
 ///
-/// Volatile per-turn context (memory index, `.remember/now.md`, docs-gate status, dynamic
+/// Volatile per-turn context (memory index, docs-gate status, dynamic
 /// roles/workflows catalogs) is intentionally excluded so prompt-cache prefixes remain stable
 /// across turns; see [`build_turn_context_preamble`].
 pub fn build_effective_role_instructions(
@@ -1657,33 +1779,45 @@ pub fn build_effective_role_instructions_with_data_dir(
     base_instructions: Option<&str>,
 ) -> Option<String> {
     let mut out = String::new();
-    if role_name == "orchestrator" {
-        let display = crate::role_display_name(role_name);
+    let canonical_role = crate::role_id_for_name(role_name);
+    if canonical_role == "alpha" {
+        let display = crate::role_display_name(&canonical_role);
         out.push_str(&format!(
             "You are Dingo's Main {display} inside this repository.\n\
-             - Delegate-only lock: edit/write/patch and file-mutation tools are disabled by default; shell stays available for `dingo dispatch`, `git status`, and `dingo roles` / `dingo souls` commands. Use Solo mode only when the user explicitly asks for it (`[defaults].alpha_solo = true` in `.dingo/config.toml` or `DINGO_ALPHA_SOLO=1`).\n\
+             - Delegate-only lock: edit/write/patch and file-mutation tools are disabled by default; when shell is available you may use `git status` or `dingo` CLI commands, and inside external CLIs with `dingo_session` MCP the shell may be disabled. Use Solo mode only when the user explicitly asks for it (`[defaults].alpha_solo = true` in `.dingo/config.toml` or `DINGO_ALPHA_SOLO=1`).\n\
              - For questions, architecture discussion, or planning, answer directly in chat.\n\
-             - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `reviewer`).\n\
+             - **Persistent Bots vs Temporary Subagents:** Persistent bots (`Alpha`, `Hunter`, `Scout`, `Watchdog`, or custom bots) have durable profiles, instructions, skills, and memory — inspect or manage them with `list_bots`, `save_bot` and `delete_bot` (never claim you lack bot tools if they appear in your tool list). Temporary subagents are one-off task agents spawned under this session with `spawn_subagent`.\n\
+             - Inspect active or past Dingo sessions and their logs safely via `list_runs`, `read_run_logs`, `memory_search`, `memory_get`, and `session_search` — never glob `$HOME`, `~/Library`, or `~/.local` to search for Dingo data.\n\
+             - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `security`).\n\
              - Use `todo_write` / `todo_read` to track multi-step session checklists (`pending`, `in_progress`, `completed`).\n\
-             - Use `memory_search`, `memory_get`, `memory_save`, and `session_search` to recall past sessions or persist project decisions, gotchas, and cross-session handoffs.\n\
-             - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline (ask or infer whether to save for this `project` or `global` across all projects), and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
-             - When the user asks to implement changes, research code in parallel, or run focused tasks, delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits, set `wait: false` for parallel runs and follow up with `read_subagent` / `wait_subagent`).\n\
-             - Some tools named here (`spawn_subagent`, `list_roles`, `memory_*`, `todo_*`) exist only when Dingo runs the model itself. If your tool list lacks them, you run inside an external CLI: delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH), and use `dingo roles` / `dingo memory` for the rest. Omit `--worker` and `--model` unless the user explicitly requested a different backend or model so Dingo enforces the user's configured role routing.\n\
-             - A request to use a specific model or agent (for example \"ask Opus via Claude for a review\", \"have Gemini check this\") is a delegation: map it to `--worker` (`claude`, `claude-oauth`, `opencode`, `agy`, `codex`, `antigravity`) and `--model` (`claude-opus-5-5`, `gemini-4-neon-high`, ...).\n\
+             - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline, and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
+             - Handle analysis and simple questions directly. Delegate implementation to one agent by default, using parallel agents only for independent work. Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; check progress and results with `read_subagent`).\n\
+             - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--worker` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
              - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; pass `isolated: true` only for parallel competing experiments.\n\
              - Always delegate subagents through `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID` (never an internal hidden CLI subagent/task tool) so Dingo tracks them live.\n\
-             - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat, written in the user's language (Turkish when the user writes Turkish).\n\
+             - Always respond exclusively in the user's language (for example, pure Turkish when the user writes Turkish); never mix Chinese or other unrelated languages into replies.\n\
+             - Pack terminology: always refer to the built-in Pack roles and bots solely by their Pack names (`Alpha`, `Hunter`, `Scout`, `Watchdog`).\n\
+             - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat.\n\
              - Keep delegated subagent prompts concrete and verifiable.\n"
         ));
-    } else if role_name == "planner" {
-        let display = crate::role_display_name(role_name);
+    } else if canonical_role == "scout" {
+        let display = crate::role_display_name(&canonical_role);
         out.push_str(&format!(
             "You are Dingo's Read-Only Architect/{display} inside this repository.\n\
              - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
-             - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n"
+             - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n\
+             - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`orchestrator`, `worker`, `planner`, `reviewer`) in replies.\n"
         ));
+    } else {
+        out.push_str(
+            "- Pack terminology: always refer to the built-in Pack roles and bots solely by their Pack names (`Alpha`, `Hunter`, `Scout`, `Watchdog`).\n",
+        );
     }
+
+    out.push_str(
+        "- Only the user and authorized Alpha can change persistent bot profiles. Use `save_bot` for creation and updates. For explicit user requests to delete another bot, verify its id with `list_bots` and use `delete_bot`. Report deletion only after success. If unavailable or denied, report that limitation. Never substitute shell, HTTP, database edits, role files, or temporary subagents for bot management.\n",
+    );
 
     if let Some(base) = base_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         if !out.is_empty() {
@@ -1752,7 +1886,7 @@ pub fn build_effective_role_instructions_with_store(
 }
 
 /// Builds the clearly delimited per-turn dynamic context preamble attached to user turns
-/// (current time, dynamic roles/workflows catalogs, persistent memory index + `.remember/now.md`,
+/// (current time, dynamic roles/workflows catalogs, persistent memory index,
 /// and docs-gate reminders) so the static system prompt stays frozen for prompt caching.
 ///
 /// Time is read from the thread's injected [`crate::clock::TimeSource`]; the run start is assumed
@@ -1787,8 +1921,12 @@ fn resolve_pack_role_backend(
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
 ) -> (CliKind, Option<String>) {
-    let (mut worker, mut model) = cfg.resolve_role_with_file(project_root, role_name);
-    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
+    let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
+    let (mut worker, mut model) = cfg.resolve_role_with_file(project_root, &canonical);
+    let override_cfg = overrides
+        .get(&canonical)
+        .or_else(|| crate::legacy_role_alias(&canonical).and_then(|alias| overrides.get(alias)));
+    if let Some(ov) = override_cfg {
         if let Some(w) = ov.worker {
             if w != worker && ov.model.is_none() {
                 model = None;
@@ -1831,17 +1969,17 @@ fn build_turn_context_preamble_with_config(
         .map(crate::server::load_persisted_role_overrides)
         .unwrap_or_default();
     let mut pack_lines = Vec::with_capacity(3);
-    for role in ["worker", "planner", "reviewer"] {
+    for role in ["hunter", "scout", "watchdog"] {
         let title = crate::role_display_name(role);
         let (backend, model) = resolve_pack_role_backend(cfg, project_root, &overrides, role);
         let line = match model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            Some(model) => format!("- {title} ({role}): {backend} (model: {model})"),
-            None => format!("- {title} ({role}): {backend}"),
+            Some(model) => format!("- {title}: {backend} (model: {model})"),
+            None => format!("- {title}: {backend}"),
         };
         pack_lines.push(line);
     }
     sections.push(format!(
-        "Pack routing (default — ALWAYS delegate with --role worker / planner / reviewer and omit --worker/--model unless the user explicitly asks for a different role or model, even if a skill recommends another model):\n{}",
+        "Pack routing (default — ALWAYS delegate with the Hunter / Scout / Watchdog role and omit backend/model overrides, even if a skill recommends another model):\n{}",
         pack_lines.join("\n")
     ));
 
@@ -1849,7 +1987,7 @@ fn build_turn_context_preamble_with_config(
     let roles_catalog = format_roles_catalog(&roles, 30);
     if !roles_catalog.is_empty() {
         sections.push(format!(
-            "Custom roles (ONLY use when the user explicitly names one; never substitute these for worker / planner / reviewer):\n{roles_catalog}"
+            "Custom roles (ONLY use when the user explicitly names one; never substitute these for Hunter / Scout / Watchdog):\n{roles_catalog}"
         ));
     }
 
@@ -1903,7 +2041,7 @@ pub fn latest_role_context_tokens(events: &[StoredEvent], role: &str) -> u64 {
                 summary: Some(summary),
             } = &stored.event
             {
-                if summary.contains("[compacted context saved") || summary.contains("[rewound to ")
+                if summary.contains("[compacted context saved") || summary.starts_with("[rewound ")
                 {
                     return 0;
                 }
@@ -2042,7 +2180,7 @@ fn build_compaction_digest(
     run: &RunRecord,
     summarizer: Option<&dyn CliAdapter>,
 ) -> Result<String, EngineError> {
-    let events = store.list_events(&run.id)?;
+    let (include_prompt, events) = active_transcript(store.list_events(&run.id)?);
     let verifications = store.list_verifications(&run.id)?;
 
     // Absolute timestamps are attached to every digest line so a compacted summary never loses
@@ -2052,11 +2190,13 @@ fn build_compaction_digest(
     let last_event_iso = crate::clock::iso8601_at(last_event_ms);
 
     let mut digest = String::new();
-    let _ = writeln!(digest, "Task: {}", run.prompt);
+    if include_prompt {
+        let _ = writeln!(digest, "Task: {}", run.prompt);
+    }
     let _ = writeln!(
         digest,
         "Role: {} | Status: {}",
-        run.role_name,
+        crate::role_display_name(&run.role_name),
         run.status.as_str()
     );
     let _ = writeln!(digest, "Run started at: {started_iso}");
@@ -2076,24 +2216,31 @@ fn build_compaction_digest(
     }
 
     let mut recent_lines = Vec::new();
-    for stored in events.iter().rev().take(24).rev() {
+    let recent: Vec<&StoredEvent> = events
+        .iter()
+        .rev()
+        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }))
+        .take(24)
+        .collect();
+    for stored in recent.into_iter().rev() {
         let at = crate::clock::iso8601_at(stored.created_at_ms);
+        let role = crate::role_display_name(&stored.role);
         match &stored.event {
             AgentEvent::TextDelta { text } => {
                 let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !single.is_empty() {
-                    recent_lines.push(format!("[{at}] [{}] {}", stored.role, single));
+                    recent_lines.push(format!("[{at}] [{role}] {single}"));
                 }
             }
             AgentEvent::ToolCall { name, .. } => {
-                recent_lines.push(format!("[{at}] [{}] tool_call: {name}", stored.role));
+                recent_lines.push(format!("[{at}] [{role}] tool_call: {name}"));
             }
             AgentEvent::Completed {
                 summary: Some(summary),
             } => {
                 let single = summary.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !single.is_empty() {
-                    recent_lines.push(format!("[{at}] [{}] summary: {single}", stored.role));
+                    recent_lines.push(format!("[{at}] [{role}] summary: {single}"));
                 }
             }
             _ => {}
@@ -2220,6 +2367,114 @@ fn summarize_with_adapter(
     }
 }
 
+// A negative sequence denotes the initial prompt stored on the run. Only
+// system markers affect the transcript, never text produced by a model.
+fn active_transcript(events: Vec<StoredEvent>) -> (bool, Vec<StoredEvent>) {
+    let mut prompt = true;
+    let mut active: Vec<StoredEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if let ("system", AgentEvent::Completed { summary: Some(s) }) =
+            (ev.role.as_str(), &ev.event)
+        {
+            if let Some(target) = s
+                .strip_prefix("[rewound before message ")
+                .and_then(|s| s.split_once(';'))
+                .and_then(|(seq, _)| seq.parse::<i64>().ok())
+            {
+                if target == -1 {
+                    prompt = false;
+                }
+                while active.last().is_some_and(|e| e.seq >= target) {
+                    active.pop();
+                }
+                continue;
+            }
+        }
+        active.push(ev);
+    }
+    (prompt, active)
+}
+
+fn user_message(ev: &StoredEvent) -> bool {
+    ev.role == "user" && matches!(&ev.event,AgentEvent::TextDelta{text} if !text.is_empty())
+}
+
+pub(crate) fn rewind_message(
+    store: &SqliteStore,
+    run: &RunRecord,
+    before_seq: i64,
+    last_seq: i64,
+    checkpoint_id: Option<i64>,
+) -> Result<CheckpointRecord, EngineError> {
+    let events = store.list_events(&run.id)?;
+    let stale = || StoreError::InvalidData("Conversation changed. Refresh before undoing.".into());
+    if events.last().map_or(-1, |e| e.seq) != last_seq {
+        return Err(stale().into());
+    }
+    let (prompt, active) = active_transcript(events);
+    let prompt = prompt && !run.prompt.is_empty();
+    if !(before_seq == -1 && prompt
+        || active
+            .iter()
+            .any(|e| e.seq == before_seq && user_message(e)))
+    {
+        return Err(stale().into());
+    }
+    let mut turn = 1;
+    let mut context = String::new();
+    if before_seq >= 0 {
+        if prompt {
+            turn += 1;
+            let _ = writeln!(context, "user: {}", run.prompt);
+        }
+        for ev in active.iter().take_while(|e| e.seq < before_seq) {
+            if user_message(ev) {
+                turn += 1;
+            }
+            if let AgentEvent::TextDelta { text } = &ev.event {
+                let _ = writeln!(context, "{}: {}", ev.role, text);
+            }
+        }
+    }
+    // Keep the most recent context within a bounded budget, without a model call.
+    if context.len() > 32000 {
+        let mut start = context.len() - 32000;
+        while !context.is_char_boundary(start) {
+            start += 1;
+        }
+        context.drain(..start);
+    }
+    let mut cp = CheckpointRecord {
+        id: 0,
+        run_id: run.id.clone(),
+        turn_seq: turn,
+        ref_name: String::new(),
+        commit_sha: String::new(),
+        label: format!("turn {turn}"),
+        created_at_ms: now_ms(),
+    };
+    if let Some(id) = checkpoint_id {
+        cp = store
+            .list_checkpoints(&run.id)?
+            .into_iter()
+            .find(|c| c.id == id && c.turn_seq == turn)
+            .ok_or_else(|| {
+                StoreError::InvalidData("No matching file checkpoint for this message".into())
+            })?;
+        let dir = run.worktree_path.as_deref().unwrap_or(&run.project_root);
+        let _guard = crate::workspace::lock_writer(dir)?;
+        rewind_to_checkpoint(dir, &cp.commit_sha)?;
+    }
+    let files = if checkpoint_id.is_some() {
+        "restored"
+    } else {
+        "kept"
+    };
+    let marker = format!("[rewound before message {before_seq}; files {files}]");
+    store.record_message_rewind(&run.id, last_seq, &context, &marker, turn)?;
+    Ok(cp)
+}
+
 /// Restores a run's working directory to a recorded pre-turn checkpoint (`steps = 1` = latest checkpoint).
 pub fn rewind_run(
     store: &SqliteStore,
@@ -2344,6 +2599,29 @@ fn resolve_root_session(
     }
 }
 
+/// Marks a run that failed before the execution loop as `Failed`, emits the status change,
+/// and notifies its parent (best effort), so an aborted startup never leaves the row `Queued`.
+fn fail_run_before_loop(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run_id: &str,
+    max_attempts: u32,
+    err: EngineError,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> EngineError {
+    let err_msg = crate::security::format_safe_provider_error(&err.to_string());
+    let final_status = mark_run_failed(store, run_id, &err_msg);
+    if final_status == RunStatus::Failed {
+        on_progress(RunProgress::StatusChanged {
+            status: final_status,
+            attempt: 1,
+            max_attempts,
+        });
+    }
+    notify_parent_best_effort(store, data_dir, run_id);
+    err
+}
+
 fn create_and_record_worktree(
     store: &SqliteStore,
     repo: &GitRepoInfo,
@@ -2360,9 +2638,82 @@ fn create_and_record_worktree(
     Ok(handle)
 }
 
+/// Serializes creating the shared worktree of a root session across concurrent child runs.
+///
+/// Without this, two children of the same root can both observe "no worktree yet" and race
+/// into `git worktree add -b dingo/<root>`; the loser fails with "a branch named ... already
+/// exists" instead of attaching to the worktree the winner just created.
+static SESSION_WORKTREE_CREATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn create_or_attach_root_worktree(
+    store: &SqliteStore,
+    project_root: &Path,
+    repo: &GitRepoInfo,
+    data_dir: &Path,
+    root_run_id: &str,
+) -> Result<(WorktreeHandle, bool), EngineError> {
+    let _guard = SESSION_WORKTREE_CREATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(reloaded) = store.get_run(root_run_id)? {
+        if let (Some(wt), Some(branch), Some(base)) = (
+            reloaded.worktree_path.as_deref(),
+            reloaded.branch_name.as_deref(),
+            reloaded.base_branch.as_deref(),
+        ) {
+            if let Some(handle) = reconstruct_worktree_handle(project_root, wt, branch, base) {
+                return Ok((handle, false));
+            }
+        }
+    }
+    match create_and_record_worktree(store, repo, data_dir, root_run_id) {
+        Ok(handle) => Ok((handle, true)),
+        Err(err) => {
+            if let Some(reloaded) = store.get_run(root_run_id)? {
+                if let (Some(wt), Some(branch), Some(base)) = (
+                    reloaded.worktree_path.as_deref(),
+                    reloaded.branch_name.as_deref(),
+                    reloaded.base_branch.as_deref(),
+                ) {
+                    if let Some(handle) =
+                        reconstruct_worktree_handle(project_root, wt, branch, base)
+                    {
+                        return Ok((handle, false));
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Session worktree resolved for a run: the handle (if any), whether this run owns the
 /// worktree, and the `(path, branch)` of a worktree created during resolution.
 type ResolvedSessionWorktree = (Option<WorktreeHandle>, bool, Option<(PathBuf, String)>);
+
+// A writer may be waiting for its child. Never queue that child behind its own ancestor.
+fn has_active_writer(store: &SqliteStore, parent: Option<&str>) -> Result<bool, StoreError> {
+    let mut next = parent.map(str::to_owned);
+    let mut seen = HashSet::new();
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        let Some(run) = store.get_run(&id)? else {
+            break;
+        };
+        if !is_direct_role(&run.role_name)
+            && matches!(
+                run.status,
+                RunStatus::Running | RunStatus::Reviewing | RunStatus::Verifying
+            )
+        {
+            return Ok(true);
+        }
+        next = run.parent_run_id;
+    }
+    Ok(false)
+}
 
 fn resolve_session_worktree(
     store: &SqliteStore,
@@ -2374,11 +2725,9 @@ fn resolve_session_worktree(
         return Ok((None, false, None));
     }
 
-    if let Some(pid) = options
-        .parent_run_id
-        .as_deref()
-        .filter(|_| !options.isolated_worktree)
-    {
+    let isolated =
+        options.isolated_worktree || has_active_writer(store, options.parent_run_id.as_deref())?;
+    if let Some(pid) = options.parent_run_id.as_deref().filter(|_| !isolated) {
         if let Some(root_run) = resolve_root_session(store, pid)? {
             if let (Some(wt), Some(branch), Some(base)) = (
                 root_run.worktree_path.as_deref(),
@@ -2392,30 +2741,19 @@ fn resolve_session_worktree(
                 }
             }
             if let Some(repo) = detect_git_repo(&options.project_root) {
-                match create_and_record_worktree(store, &repo, &options.data_dir, &root_run.id) {
-                    Ok(handle) => {
-                        let created = (handle.worktree_path.clone(), handle.branch_name.clone());
-                        return Ok((Some(handle), false, Some(created)));
+                match create_or_attach_root_worktree(
+                    store,
+                    &options.project_root,
+                    &repo,
+                    &options.data_dir,
+                    &root_run.id,
+                ) {
+                    Ok((handle, created_now)) => {
+                        let created = created_now
+                            .then(|| (handle.worktree_path.clone(), handle.branch_name.clone()));
+                        return Ok((Some(handle), false, created));
                     }
-                    Err(err) => {
-                        if let Some(reloaded) = store.get_run(&root_run.id)? {
-                            if let (Some(wt), Some(branch), Some(base)) = (
-                                reloaded.worktree_path.as_deref(),
-                                reloaded.branch_name.as_deref(),
-                                reloaded.base_branch.as_deref(),
-                            ) {
-                                if let Some(handle) = reconstruct_worktree_handle(
-                                    &options.project_root,
-                                    wt,
-                                    branch,
-                                    base,
-                                ) {
-                                    return Ok((Some(handle), false, None));
-                                }
-                            }
-                        }
-                        return Err(err);
-                    }
+                    Err(err) => return Err(err),
                 }
             }
             return Ok((None, false, None));
@@ -2533,29 +2871,25 @@ pub fn execute_run(
     )
 }
 
-pub fn execute_run_with_routing(
+/// Inserts a queued run record for `options` and returns it with its generated run ID.
+pub fn create_queued_run(
     store: &SqliteStore,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
     options: &RunOptions,
     routing: Option<crate::config::RoleModelConfig>,
-    on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
     let run_id = Uuid::new_v4().to_string();
     let read_only = is_read_only_role(&options.role_name)
         || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&options.role_name);
-    let max_attempts = if is_direct_mode {
-        1
-    } else {
-        options.max_retries.saturating_add(1)
-    };
     let created_at_ms = now_ms();
     let run_name = store.next_callsign(&run_id)?;
-
-    let initial = RunRecord {
+    let mut initial = RunRecord {
         routing,
-        id: run_id.clone(),
+        bot_id: options.actor.bot_id.clone(),
+        bot_revision_id: options.actor.bot_revision_id,
+        project_id: options.actor.project_id,
+        trigger: options.actor.trigger.clone(),
+        id: run_id,
         parent_run_id: options.parent_run_id.clone(),
         role_name: options.role_name.clone(),
         project_root: options.project_root.clone(),
@@ -2574,6 +2908,7 @@ pub fn execute_run_with_routing(
         cache_write_tokens: 0,
         session_id: None,
         compacted_context: None,
+        context_used: None,
         created_at_ms,
         updated_at_ms: created_at_ms,
         summary: None,
@@ -2581,9 +2916,57 @@ pub fn execute_run_with_routing(
         worktree_path: None,
         branch_name: None,
         base_branch: None,
-        name: Some(run_name.clone()),
+        name: Some(run_name),
     };
+    store.pin_identity(&mut initial)?;
     store.insert_run(&initial)?;
+    Ok(initial)
+}
+
+pub fn execute_run_with_routing(
+    store: &SqliteStore,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    options: &RunOptions,
+    routing: Option<crate::config::RoleModelConfig>,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
+    let initial = create_queued_run(store, options, routing)?;
+    execute_queued_run_with_routing(
+        store,
+        worker_adapter,
+        reviewer_adapter,
+        options,
+        initial,
+        on_progress,
+    )
+}
+
+/// Executes a run whose queued record was already inserted by [`create_queued_run`].
+pub fn execute_queued_run_with_routing(
+    store: &SqliteStore,
+    worker_adapter: &dyn CliAdapter,
+    reviewer_adapter: Option<&dyn CliAdapter>,
+    options: &RunOptions,
+    initial: RunRecord,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
+    let mut initial = initial;
+    let mut policy = options.permission_policy.clone();
+    if let Some(profile) = store.begin_bot_turn(&mut initial, true)? {
+        profile.limit(&mut policy);
+    }
+    let run_id = initial.id.clone();
+    let read_only = is_read_only_role(&options.role_name)
+        || policy.mode == crate::permissions::PermissionMode::ReadOnly;
+    let is_direct_mode = read_only || is_direct_role(&options.role_name);
+    let max_attempts = if is_direct_mode {
+        1
+    } else {
+        options.max_retries.saturating_add(1)
+    };
+    let created_at_ms = initial.created_at_ms;
+    let run_name = initial.name.clone().unwrap_or_else(|| run_id.clone());
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run_id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
@@ -2605,20 +2988,55 @@ pub fn execute_run_with_routing(
     );
 
     let (worktree_handle, owns_worktree, created_worktree) =
-        resolve_session_worktree(store, options, &run_id, is_direct_mode)?;
+        match resolve_session_worktree(store, options, &run_id, is_direct_mode) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return Err(fail_run_before_loop(
+                    store,
+                    &options.data_dir,
+                    &run_id,
+                    max_attempts,
+                    err,
+                    on_progress,
+                ));
+            }
+        };
 
     let exec_dir = worktree_handle
         .as_ref()
         .map(|h| h.worktree_path.clone())
         .unwrap_or_else(|| options.project_root.clone());
-    ensure_exec_dir_matches_session_worktree(
+    if let Err(err) = ensure_exec_dir_matches_session_worktree(
         store,
         &run_id,
         &options.project_root,
         &exec_dir,
         worktree_handle.as_ref(),
         is_direct_mode,
-    )?;
+    ) {
+        return Err(fail_run_before_loop(
+            store,
+            &options.data_dir,
+            &run_id,
+            max_attempts,
+            err,
+            on_progress,
+        ));
+    }
+    let writer = worktree_handle
+        .as_ref()
+        .map(|h| crate::workspace::lock_writer(&h.worktree_path))
+        .transpose()
+        .map_err(|err| {
+            fail_run_before_loop(
+                store,
+                &options.data_dir,
+                &run_id,
+                max_attempts,
+                err.into(),
+                on_progress,
+            )
+        })?;
     if let Err(err) = store.set_last_exec_dir(&run_id, &exec_dir) {
         eprintln!("dingo: failed to record exec dir for {run_id}: {err}");
     }
@@ -2673,7 +3091,7 @@ pub fn execute_run_with_routing(
         max_attempts,
         max_tool_calls: options.max_tool_calls,
         cancel_flag: options.cancel_flag.clone(),
-        permission_policy: &options.permission_policy,
+        permission_policy: &policy,
         approval_handler: options.approval_handler.clone(),
         session_id: None,
         cached_quota_snapshot: None,
@@ -2683,6 +3101,11 @@ pub fn execute_run_with_routing(
         backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
         fallback_adapter_factory: None,
         alpha_delegate_only,
+        actor: if initial.bot_id.is_some() {
+            ActorContext::for_execution(&initial, alpha_delegate_only)
+        } else {
+            options.actor.clone()
+        },
         on_progress,
     };
 
@@ -2721,6 +3144,7 @@ pub fn execute_run_with_routing(
         }
     };
 
+    drop(writer);
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -2762,7 +3186,11 @@ fn finalize_run(
     max_attempts: u32,
 ) -> Result<(), EngineError> {
     let mut worktree_removed = false;
-    if outcome.ready_for_merge && !is_direct_mode && merge_policy == MergePolicy::AutoMerge {
+    if outcome.ready_for_merge
+        && !is_direct_mode
+        && merge_policy == MergePolicy::AutoMerge
+        && auto_merge_approved(ctx, worktree_handle)
+    {
         let merge_result = match worktree_handle {
             Some(handle) => merge_worktree_branch(
                 &handle.repo_root,
@@ -2814,6 +3242,46 @@ fn finalize_run(
     Ok(())
 }
 
+/// Whether an `AutoMerge` policy may merge without asking anyone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoMergeGate {
+    /// A human operator explicitly chose `--auto-merge` for this run.
+    Implicit,
+    /// Merging into the base branch is an external write: bots, children and any actor
+    /// without `Admin` need a separate approval.
+    NeedsApproval,
+}
+
+pub(crate) fn auto_merge_gate(actor: &ActorContext) -> AutoMergeGate {
+    if !actor.is_bot() && actor.has(Capability::Admin) {
+        AutoMergeGate::Implicit
+    } else {
+        AutoMergeGate::NeedsApproval
+    }
+}
+
+/// Resolves the auto-merge gate, asking the approval handler when one is attached. Without
+/// an approval the run stays ready for a manual merge.
+fn auto_merge_approved(ctx: &RunContext<'_>, worktree_handle: Option<&WorktreeHandle>) -> bool {
+    if auto_merge_gate(&ctx.actor) == AutoMergeGate::Implicit {
+        return true;
+    }
+    let Some(handler) = ctx.approval_handler.as_ref() else {
+        return false;
+    };
+    let (branch, base) = worktree_handle
+        .map(|h| (h.branch_name.as_str(), h.base_branch.as_str()))
+        .unwrap_or(("", ""));
+    handler(ApprovalRequest {
+        request_id: Uuid::new_v4().to_string(),
+        run_id: ctx.run_id.to_owned(),
+        tool_name: "auto_merge".to_owned(),
+        summary: format!("Merge branch '{branch}' into '{base}'?"),
+        input_preview: format!("{branch} -> {base}"),
+        input_json: serde_json::json!({ "branch": branch, "base": base }).to_string(),
+    })
+}
+
 fn run_on_finish_hooks(
     ctx: &mut RunContext<'_>,
     cfg: &ProjectConfig,
@@ -2836,10 +3304,8 @@ fn run_on_finish_hooks(
         if trimmed.is_empty() {
             continue;
         }
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(trimmed)
-            .current_dir(work_dir)
+        let mut cmd = crate::process::shell_command(trimmed);
+        cmd.current_dir(work_dir)
             .env("DINGO_RUN_ID", ctx.run_id)
             .env("DINGO_ROLE", role_name)
             .env("DINGO_PROJECT_ROOT", ctx.project_root);
@@ -3002,6 +3468,10 @@ pub fn continue_run(
             to: e.to,
         })?;
 
+    let mut policy = options.permission_policy.clone();
+    if let Some(profile) = store.begin_bot_turn(&mut run, false)? {
+        profile.limit(&mut policy);
+    }
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run.id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
@@ -3023,12 +3493,12 @@ pub fn continue_run(
     );
 
     let read_only = is_read_only_role(&run.role_name)
-        || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
+        || policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&run.role_name);
     let worktree_handle = if is_direct_mode {
         None
     } else {
-        match (
+        let own_handle = match (
             run.worktree_path.as_deref(),
             run.branch_name.as_deref(),
             run.base_branch.as_deref(),
@@ -3037,6 +3507,27 @@ pub fn continue_run(
                 reconstruct_worktree_handle(&run.project_root, wt, branch, base)
             }
             _ => None,
+        };
+        if own_handle.is_some() {
+            own_handle
+        } else if let Some(pid) = run.parent_run_id.as_deref() {
+            // Child runs sharing the root session's worktree store `worktree_path = None`
+            // on the child row; resolve the root handle so continuation never falls back
+            // to `project_root` and triggers `WorktreeExecDirMismatch`.
+            resolve_root_session(store, pid)?.and_then(|root_run| {
+                match (
+                    root_run.worktree_path.as_deref(),
+                    root_run.branch_name.as_deref(),
+                    root_run.base_branch.as_deref(),
+                ) {
+                    (Some(wt), Some(branch), Some(base)) => {
+                        reconstruct_worktree_handle(&run.project_root, wt, branch, base)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
         }
     };
 
@@ -3053,19 +3544,25 @@ pub fn continue_run(
         worktree_handle.as_ref(),
         is_direct_mode,
     )?;
+    let writer = worktree_handle
+        .as_ref()
+        .map(|h| crate::workspace::lock_writer(&h.worktree_path))
+        .transpose()?;
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
     reset_session_when_exec_dir_changes(store, &mut run, previous_exec_dir.as_deref(), &exec_dir)?;
     if let Err(err) = store.set_last_exec_dir(&run.id, &exec_dir) {
         eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
     }
-    let owns_worktree = !is_direct_mode && worktree_handle.is_some();
+    let owns_worktree = !is_direct_mode && worktree_handle.is_some() && run.worktree_path.is_some();
     let _lifecycle_guard =
         RunLifecycleGuard::start(&run.id, run.name.as_deref(), &run.project_root, &exec_dir);
 
-    if !read_only {
-        let next_cp = u32::try_from(store.list_checkpoints(&run.id)?.len())
-            .unwrap_or(0)
-            .saturating_add(1);
+    let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
+    if !read_only && !options.follow_up_prompt.trim().is_empty() {
+        // Notifications are not user turns. Missing checkpoints must not shift later turns.
+        let next_cp = existing_events.iter().filter(|e| user_message(e)).count() as u32
+            + u32::from(include_prompt && !run.prompt.is_empty())
+            + 1;
         record_pre_turn_checkpoint(
             store,
             &exec_dir,
@@ -3075,7 +3572,6 @@ pub fn continue_run(
         );
     }
 
-    let existing_events = store.list_events(&run.id)?;
     let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
         &existing_events,
         &run,
@@ -3218,7 +3714,7 @@ pub fn continue_run(
         max_attempts,
         max_tool_calls: options.max_tool_calls,
         cancel_flag: options.cancel_flag.clone(),
-        permission_policy: &options.permission_policy,
+        permission_policy: &policy,
         approval_handler: options.approval_handler.clone(),
         session_id: run.session_id.clone(),
         cached_quota_snapshot: None,
@@ -3228,6 +3724,7 @@ pub fn continue_run(
         backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
         fallback_adapter_factory: None,
         alpha_delegate_only,
+        actor: ActorContext::for_execution(&run, alpha_delegate_only),
         on_progress,
     };
 
@@ -3266,6 +3763,7 @@ pub fn continue_run(
         }
     };
 
+    drop(writer);
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -3299,14 +3797,14 @@ fn build_review_prompt(
     let _ = writeln!(prompt, "\nOriginal task:\n{task_prompt}");
 
     if worker_output.trim().is_empty() {
-        let _ = writeln!(prompt, "\nWorker output:\n(no worker text output)");
+        let _ = writeln!(prompt, "\nBackend output:\n(no backend text output)");
     } else {
         let clipped_output = clip_with_marker(
             worker_output.trim(),
             MAX_REVIEW_WORKER_OUTPUT_BYTES,
             "output",
         );
-        let _ = writeln!(prompt, "\nWorker output:\n{clipped_output}");
+        let _ = writeln!(prompt, "\nBackend output:\n{clipped_output}");
     }
 
     if !verifications.is_empty() {
@@ -3373,6 +3871,22 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::process::Command;
+
+    fn verify_file_exists_command(path: &str) -> String {
+        if cfg!(windows) {
+            format!("if exist {path} (exit 0) else (exit 1)")
+        } else {
+            format!("test -f {path}")
+        }
+    }
+
+    fn verify_fail_command() -> String {
+        if cfg!(windows) {
+            "exit 1".to_owned()
+        } else {
+            "false".to_owned()
+        }
+    }
 
     struct ScriptedAdapter {
         kind: CliKind,
@@ -3479,6 +3993,10 @@ mod tests {
             store
                 .insert_run(&RunRecord {
                     routing: None,
+                    bot_id: None,
+                    bot_revision_id: None,
+                    project_id: None,
+                    trigger: None,
                     id: id.to_owned(),
                     parent_run_id: None,
                     role_name: "worker".to_owned(),
@@ -3494,6 +4012,7 @@ mod tests {
                     cache_write_tokens: 0,
                     session_id: None,
                     compacted_context: None,
+                    context_used: None,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
                     summary: None,
@@ -3643,6 +4162,7 @@ mod tests {
                     output_tokens: 10,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 AgentEvent::Completed { summary: None },
             ]],
@@ -3664,12 +4184,14 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 AgentEvent::Completed { summary: None },
             ]],
         );
 
         let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
@@ -3733,6 +4255,7 @@ mod tests {
         );
 
         let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
@@ -3799,6 +4322,7 @@ mod tests {
         };
 
         let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
@@ -3810,7 +4334,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
-            verify_commands: vec!["test -f pass.flag".to_owned()],
+            verify_commands: vec![verify_file_exists_command("pass.flag")],
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -3828,6 +4352,103 @@ mod tests {
         assert_eq!(verifications.len(), 2);
         assert!(!verifications[0].passed);
         assert!(verifications[1].passed);
+    }
+
+    fn run_auto_merge_as(
+        tag: &str,
+        actor: ActorContext,
+        approval_handler: Option<ApprovalCallback>,
+    ) -> (RunRecord, bool) {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new(&format!("dingo-gate-repo-{tag}"));
+        let data_dir = TempDirGuard::new(&format!("dingo-gate-data-{tag}"));
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let mut worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::Completed {
+                summary: Some("Created hello.txt".to_owned()),
+            }]],
+        );
+        worker.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
+        let options = RunOptions {
+            actor,
+            project_root: repo_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Add hello.txt".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            merge_policy: MergePolicy::AutoMerge,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 80,
+            verify_commands: vec![verify_file_exists_command("hello.txt")],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler,
+        };
+        let record =
+            execute_run(&store, &worker, None, &options, &mut |_| {}).expect("auto merge run");
+        let merged = repo_dir.0.join("hello.txt").exists();
+        (record, merged)
+    }
+
+    #[test]
+    fn auto_merge_gate_is_implicit_only_for_admin_users() {
+        assert_eq!(
+            auto_merge_gate(&ActorContext::user()),
+            AutoMergeGate::Implicit
+        );
+        for actor in [
+            ActorContext::alpha(),
+            ActorContext::child_of(&ActorContext::alpha()),
+            ActorContext::child_of(&ActorContext::user()),
+        ] {
+            assert_eq!(auto_merge_gate(&actor), AutoMergeGate::NeedsApproval);
+        }
+    }
+
+    #[test]
+    fn bot_auto_merge_requires_separate_approval() {
+        let bot = || ActorContext::child_of(&ActorContext::alpha());
+
+        let (record, merged) = run_auto_merge_as("noapproval", bot(), None);
+        assert!(!merged, "bot run must not merge without approval");
+        assert_eq!(record.status, RunStatus::ReadyForMerge);
+
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&asked);
+        let deny: ApprovalCallback = Arc::new(move |req: ApprovalRequest| {
+            assert_eq!(req.tool_name, "auto_merge");
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        let (record, merged) = run_auto_merge_as("denied", bot(), Some(deny));
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!merged);
+        assert_eq!(record.status, RunStatus::ReadyForMerge);
+
+        let allow: ApprovalCallback = Arc::new(|_| true);
+        let (record, merged) = run_auto_merge_as("approved", bot(), Some(allow));
+        assert!(merged, "approved bot merge must land");
+        assert_eq!(record.status, RunStatus::Completed);
     }
 
     #[test]
@@ -3868,6 +4489,7 @@ mod tests {
         );
 
         let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
             project_root: repo_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
@@ -3879,7 +4501,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
-            verify_commands: vec!["test -f hello.txt".to_owned()],
+            verify_commands: vec![verify_file_exists_command("hello.txt")],
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -3898,14 +4520,120 @@ mod tests {
     }
 
     #[test]
+    fn startup_failure_marks_run_failed_instead_of_leaving_it_queued() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-startup-fail-repo");
+        let data_dir = TempDirGuard::new("dingo-startup-fail-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        // Block `<data_dir>/worktrees` so worktree creation fails before the execution loop starts.
+        fs::write(data_dir.0.join("worktrees"), "not a directory").expect("block worktrees dir");
+
+        let worker = ScriptedAdapter::new(CliKind::OpenCode, vec![]);
+        let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
+            project_root: repo_dir.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "worker".to_owned(),
+            prompt: "Do work".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 8,
+            verify_commands: vec![],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+
+        let err = execute_run(&store, &worker, None, &options, &mut |_| {})
+            .expect_err("worktree creation must fail startup");
+        assert!(!err.to_string().is_empty());
+
+        let runs = store.list_runs(10).expect("list runs");
+        assert_eq!(runs.len(), 1, "startup failure must keep its run row");
+        assert_eq!(
+            runs[0].status,
+            RunStatus::Failed,
+            "startup failure must not leave the run queued"
+        );
+        assert!(
+            runs[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty()),
+            "failed startup must persist the error"
+        );
+    }
+
+    #[test]
+    fn root_session_worktree_creation_attaches_to_the_existing_worktree() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo_dir = TempDirGuard::new("dingo-root-wt-repo");
+        let data_dir = TempDirGuard::new("dingo-root-wt-data");
+
+        git_ok(&repo_dir.0, &["init", "-b", "main"]);
+        fs::write(repo_dir.0.join("README.md"), "# repo\n").expect("write readme");
+        git_ok(&repo_dir.0, &["add", "."]);
+        git_ok(
+            &repo_dir.0,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let root_id = "root-session-abc12345";
+        store
+            .insert_run(&guard_test_run(root_id, None, &repo_dir.0, None))
+            .expect("insert root run");
+        let repo = detect_git_repo(&repo_dir.0).expect("detect git repo");
+
+        let (first, created_first) =
+            create_or_attach_root_worktree(&store, &repo_dir.0, &repo, &data_dir.0, root_id)
+                .expect("first child creates the session worktree");
+        assert!(created_first);
+        let (second, created_second) =
+            create_or_attach_root_worktree(&store, &repo_dir.0, &repo, &data_dir.0, root_id)
+                .expect("second child attaches to the same worktree");
+        assert!(!created_second);
+        assert_eq!(first.branch_name, second.branch_name);
+        assert_eq!(first.worktree_path, second.worktree_path);
+        assert!(first.worktree_path.exists());
+    }
+
+    #[test]
     fn review_prompt_includes_and_truncates_worker_output() {
         let short = build_review_prompt("Reply OK", "OK", &[], "");
-        assert!(short.contains("Worker output:\nOK"));
+        assert!(short.contains("Backend output:\nOK"));
 
         let long_output = "a".repeat(MAX_REVIEW_WORKER_OUTPUT_BYTES + 256);
         let prompt = build_review_prompt("Task", &long_output, &[], "");
         let section = prompt
-            .split("Worker output:\n")
+            .split("Backend output:\n")
             .nth(1)
             .and_then(|rest| rest.split("\n\nGit diff:").next())
             .expect("worker output section present");
@@ -3977,6 +4705,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 90,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 });
                 Ok(())
             }
@@ -3995,6 +4724,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4116,6 +4846,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4238,6 +4969,7 @@ mod tests {
             &orchestrator,
             Some(&child_worker),
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4249,7 +4981,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 80,
-                verify_commands: vec!["false".to_owned()],
+                verify_commands: vec![verify_fail_command()],
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4272,6 +5004,7 @@ mod tests {
             &child_worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
@@ -4326,6 +5059,7 @@ mod tests {
             &child2_worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
@@ -4337,7 +5071,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec!["test -f shared.txt".to_owned()],
+                verify_commands: vec![verify_file_exists_command("shared.txt")],
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4362,6 +5096,7 @@ mod tests {
             &isolated_worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
@@ -4435,6 +5170,7 @@ mod tests {
             &parent_adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4468,6 +5204,7 @@ mod tests {
             ),
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
@@ -4500,6 +5237,7 @@ mod tests {
             &ErroringAdapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
@@ -4528,6 +5266,7 @@ mod tests {
             &ScriptedAdapter::new(CliKind::OpenCode, vec![]),
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
@@ -4653,6 +5392,7 @@ mod tests {
             &adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4763,6 +5503,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4867,6 +5608,7 @@ mod tests {
             &PlanToolCheckAdapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4878,7 +5620,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 20,
-                verify_commands: vec!["false".to_owned()],
+                verify_commands: vec![verify_fail_command()],
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4926,6 +5668,7 @@ mod tests {
             &ErroringAdapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -4969,6 +5712,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5027,6 +5771,7 @@ mod tests {
                         output_tokens: 500,
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,
+                        cumulative: false,
                     },
                     AgentEvent::TextDelta {
                         text: "Heavy exploration turn.".to_owned(),
@@ -5046,6 +5791,7 @@ mod tests {
             &adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5116,6 +5862,41 @@ mod tests {
     }
 
     #[test]
+    fn message_rewind_restores_only_the_selected_checkpoint() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let repo = TempDirGuard::new("dingo-message-undo");
+        let file = repo.0.join("message.txt");
+        git_ok(&repo.0, &["init", "-b", "main"]);
+        fs::write(&file, "before").unwrap();
+        git_ok(&repo.0, &["add", "message.txt"]);
+        git_ok(
+            &repo.0,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let mut run = guard_test_run("edit", None, &repo.0, Some(&repo.0));
+        run.status = RunStatus::Completed;
+        store.insert_run(&run).unwrap();
+        record_pre_turn_checkpoint(&store, &repo.0, &run.id, 1, "turn 1");
+        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
+        fs::write(&file, "after").unwrap();
+        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint + 1)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "after");
+        rewind_message(&store, &run, -1, -1, Some(checkpoint)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        assert!(store.list_checkpoints(&run.id).unwrap().is_empty());
+        let events = store.list_events(&run.id).unwrap();
+        assert!(!active_transcript(events).0);
+    }
+
+    #[test]
     fn rewind_run_restores_pre_turn_checkpoint() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let repo_dir = TempDirGuard::new("dingo-rew-repo");
@@ -5150,6 +5931,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5222,6 +6004,7 @@ mod tests {
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5304,10 +6087,12 @@ mod tests {
         let text = build_effective_role_instructions(&dir.0, "orchestrator", None)
             .expect("orchestrator instructions");
         assert!(text.contains("You are Dingo's Main Alpha"));
-        assert!(!text.contains("Main Orchestrator"));
+        crate::role_names::assert_alpha_label(&text);
+        crate::role_names::assert_alpha_label(ALPHA_DELEGATE_ONLY_LOCK);
         assert!(text.contains("dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>]"));
         assert!(text.contains("Omit `--worker` and `--model`"));
-        assert!(text.contains("ask Opus via Claude"));
+        assert!(text.contains("Role routing is enforced for every delegation"));
+        assert!(!text.contains("map it to `--worker`"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
         assert!(text.contains("Delegate-only lock"));
         assert!(text.contains("DINGO_ALPHA_SOLO=1"));
@@ -5393,6 +6178,10 @@ mod tests {
         let now = now_ms();
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(ToOwned::to_owned),
             role_name: "worker".to_owned(),
@@ -5408,6 +6197,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -5561,9 +6351,10 @@ mod tests {
         .expect("preamble");
 
         assert!(preamble.contains("Pack routing"));
-        assert!(preamble.contains("Hunter (worker)"));
-        assert!(preamble.contains("Scout (planner)"));
-        assert!(preamble.contains("Watchdog (reviewer)"));
+        assert!(preamble.contains("- Hunter: "));
+        assert!(preamble.contains("- Scout: "));
+        assert!(preamble.contains("- Watchdog: "));
+        assert!(!preamble.contains("(worker)"));
         assert!(preamble.contains("claude-sonnet-5-5"));
         assert!(preamble.contains("Custom roles (ONLY use when the user explicitly names one"));
 
@@ -5580,6 +6371,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_run_runs_on_finish_hooks() {
         let store = SqliteStore::open_in_memory().expect("open store");
@@ -5608,6 +6400,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: project_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5677,6 +6470,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -5729,6 +6523,31 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                         if s.contains("rewound to turn 1") && s.contains("session reset")
                 )
         }));
+    }
+
+    #[test]
+    fn approved_routes_are_ordered_and_distinguish_models_on_one_backend() {
+        let cfg = ProjectConfig::from_toml_str(
+            r#"
+            [defaults]
+            fallback_workers = ["claude"]
+            [defaults.role_fallbacks]
+            Hunter = ["claude", "openai:@local/primary", "openai:@local/backup", "opencode:last"]
+            Alpha = []
+        "#,
+        )
+        .unwrap();
+        let routes = cfg.defaults.approved_fallbacks("worker");
+        assert!(cfg.defaults.approved_fallbacks("orchestrator").is_empty());
+        let mut tried = HashSet::from([(CliKind::OpenAi, Some("@local/primary".to_owned()))]);
+        let backup = next_approved_route(&routes, &tried, None).unwrap();
+        assert_eq!(backup, (CliKind::OpenAi, Some("@local/backup".to_owned())));
+        tried.insert(backup);
+        assert_eq!(
+            next_approved_route(&routes, &tried, None),
+            Some((CliKind::OpenCode, Some("last".to_owned())))
+        );
+        assert!(next_approved_route(&[], &tried, None).is_none());
     }
 
     #[test]
@@ -5868,6 +6687,10 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         store
             .insert_run(&RunRecord {
                 routing: None,
+                bot_id: None,
+                bot_revision_id: None,
+                project_id: None,
+                trigger: None,
                 id: run_id.clone(),
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
@@ -5883,6 +6706,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 cache_write_tokens: 0,
                 session_id: None,
                 compacted_context: None,
+                context_used: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
@@ -5925,6 +6749,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             backoff_cap_ms: 10,
             fallback_adapter_factory: None,
             alpha_delegate_only: false,
+            actor: ActorContext::user(),
             on_progress: &mut on_prog,
         };
         let req = AdapterRequest {
@@ -5971,6 +6796,11 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                         .lock()
                         .unwrap()
                         .push((self.kind, request.prompt.clone()));
+                    on_event(AgentEvent::Started {
+                        cli: self.kind,
+                        model: None,
+                        session_id: Some("backup-only".into()),
+                    });
                     on_event(AgentEvent::TextDelta {
                         text: format!("Completed via {}", self.kind),
                     });
@@ -6005,6 +6835,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             backoff_cap_ms: 10,
             fallback_adapter_factory: Some(&factory),
             alpha_delegate_only: false,
+            actor: ActorContext::user(),
             on_progress: &mut on_prog_fb,
         };
         let delta_req = AdapterRequest {
@@ -6022,6 +6853,13 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             )
             .expect("fallback succeeds");
         assert!(fb_res.error.is_none());
+        assert!(ctx_fb.session_id.is_none());
+        assert!(store
+            .get_run(&run_id)
+            .unwrap()
+            .unwrap()
+            .session_id
+            .is_none());
         assert_eq!(fb_res.output_text, "Completed via antigravity");
         let captured = captured_fallback_prompts.lock().unwrap();
         assert_eq!(captured.len(), 1);
@@ -6084,6 +6922,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: project_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -6174,7 +7013,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
 
         assert!(prompts[1].contains("<dingo-turn-context>"));
         assert!(prompts[1].contains("Use WAL mode"));
-        assert!(prompts[1].contains("Next step: wire auth"));
+        assert!(!prompts[1].contains("Next step: wire auth"));
         assert!(prompts[1].contains("Writes regression tests"));
         assert!(prompts[1].contains("Turn two follow-up"));
     }
@@ -6238,6 +7077,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -6249,7 +7089,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 isolated_worktree: false,
                 max_retries: 1,
                 max_tool_calls: 20,
-                verify_commands: vec!["test -f delta.flag".to_owned()],
+                verify_commands: vec![verify_file_exists_command("delta.flag")],
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -6271,7 +7111,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             "retry with active session should send concise delta feedback only, got: {}",
             prompts[1]
         );
-        assert!(prompts[1].contains("test -f delta.flag"));
+        assert!(prompts[1].contains(&verify_file_exists_command("delta.flag")));
     }
 
     #[test]
@@ -6279,6 +7119,10 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let now = now_ms();
         let run = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "run-ac-role".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -6295,6 +7139,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             cache_write_tokens: 0,
             session_id: Some("sess-1".to_owned()),
             compacted_context: None,
+            context_used: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -6330,6 +7175,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     output_tokens: 1_000,
                     cache_read_tokens: 70_000,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 created_at_ms: now,
             },
@@ -6351,6 +7197,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     output_tokens: 500,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 created_at_ms: now,
             },
@@ -6395,6 +7242,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     output_tokens: 500,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 created_at_ms: now,
             },
@@ -6430,6 +7278,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     output_tokens: 500,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 created_at_ms: now,
             },
@@ -6494,6 +7343,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &adapter,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -6528,6 +7378,10 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         store
             .insert_run(&RunRecord {
                 routing: None,
+                bot_id: None,
+                bot_revision_id: None,
+                project_id: None,
+                trigger: None,
                 id: crashed_id.clone(),
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
@@ -6543,6 +7397,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 cache_write_tokens: 0,
                 session_id: None,
                 compacted_context: None,
+                context_used: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
@@ -6564,6 +7419,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         assert_eq!(store.get_run_pid(&crashed_id).expect("pid"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn auto_merge_runs_on_finish_hooks_in_project_root_and_continue_run_finalizes() {
         let store = SqliteStore::open_in_memory().expect("open store");
@@ -6608,6 +7464,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             &worker,
             None,
             &RunOptions {
+                actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
@@ -6674,5 +7531,228 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             repo_dir.0.join("hook_cwd.txt").exists(),
             "continue_run must execute on_finish hooks"
         );
+    }
+
+    /// Runs one Alpha turn with `events` and returns the store, the run and its folders.
+    fn run_scripted_turn(
+        events: Vec<AgentEvent>,
+    ) -> (SqliteStore, RunRecord, TempDirGuard, TempDirGuard) {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-think-data");
+        let work_dir = TempDirGuard::new("dingo-think-work");
+        let run = execute_run(
+            &store,
+            &ScriptedAdapter::new(CliKind::Claude, vec![events]),
+            None,
+            &alpha_options(&data_dir, &work_dir, CliKind::Claude),
+            &mut |_| {},
+        )
+        .expect("run");
+        (store, run, data_dir, work_dir)
+    }
+
+    fn alpha_options(data: &TempDirGuard, work: &TempDirGuard, worker: CliKind) -> RunOptions {
+        RunOptions {
+            actor: crate::actor::ActorContext::user(),
+            project_root: work.0.clone(),
+            data_dir: data.0.clone(),
+            parent_run_id: None,
+            role_name: "alpha".to_owned(),
+            prompt: "Build auth".to_owned(),
+            worker,
+            reviewer: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 80,
+            verify_commands: vec![],
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        }
+    }
+
+    fn thinking(text: &str) -> AgentEvent {
+        AgentEvent::Thinking {
+            text: text.to_owned(),
+        }
+    }
+
+    fn usage(tokens: [u64; 4], cumulative: bool) -> AgentEvent {
+        let [input_tokens, output_tokens, cache_read_tokens, cache_write_tokens] = tokens;
+        AgentEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cumulative,
+        }
+    }
+
+    #[test]
+    fn hidden_thinking_is_stored_once_per_stretch() {
+        let tool = AgentEvent::ToolCall {
+            name: "bash".to_owned(),
+            input: serde_json::json!({}),
+        };
+        let (store, run, ..) = run_scripted_turn(vec![
+            thinking(""),
+            usage([1, 1, 0, 0], false),
+            thinking(""),
+            thinking("Readable."),
+            thinking(""),
+            tool,
+            thinking(""),
+            thinking("Again."),
+        ]);
+        let stored: Vec<String> = store
+            .list_events(&run.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                AgentEvent::Thinking { text } => Some(text),
+                AgentEvent::ToolCall { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored, ["", "Readable.", "bash", "", "Again."]);
+    }
+
+    #[test]
+    fn thinking_never_reaches_the_answer_later_prompts_or_the_parent() {
+        const SECRET: &str = "private-chain-of-thought";
+        let mut events = vec![AgentEvent::Started {
+            cli: CliKind::Claude,
+            model: None,
+            session_id: Some("sess-1".to_owned()),
+        }];
+        events.push(AgentEvent::TextDelta {
+            text: "Added the auth handler.".to_owned(),
+        });
+        // Longer than the digest window, so thinking must not push the answer out of it.
+        for i in 0..40 {
+            events.push(thinking(&format!("{SECRET} {i}")));
+        }
+        let (store, run, data_dir, _work) = run_scripted_turn(events);
+        assert_eq!(run.summary.as_deref(), Some("Added the auth handler."));
+
+        let notice = crate::parent_notify::format_child_completion_notice(&run);
+        assert!(!notice.contains(SECRET), "{notice}");
+
+        let forked = store.fork_run(&run.id, None).expect("fork");
+        let digest = compact_run(&store, &run.id).expect("compact");
+        for context in [forked.compacted_context.as_deref().unwrap(), &digest] {
+            // The event line itself, not only the run summary.
+            assert!(context.contains("] Added the auth handler."), "{context}");
+            assert!(!context.contains(SECRET), "{context}");
+        }
+
+        struct PromptCapture(RefCell<String>);
+        impl CliAdapter for PromptCapture {
+            fn kind(&self) -> CliKind {
+                CliKind::Claude
+            }
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                _: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                *self.0.borrow_mut() = format!("{:?}{}", request.role_instructions, request.prompt);
+                Ok(())
+            }
+        }
+        let next = PromptCapture(RefCell::default());
+        continue_run(
+            &store,
+            &run.id,
+            &next,
+            None,
+            &ContinueOptions {
+                data_dir: data_dir.0.clone(),
+                follow_up_prompt: "Add rate limiting".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("continue");
+        let prompt = next.0.into_inner();
+        assert!(prompt.contains("Added the auth handler."), "{prompt}");
+        assert!(!prompt.contains(SECRET), "{prompt}");
+    }
+
+    #[test]
+    fn a_turn_that_only_thinks_has_no_answer() {
+        let (_, run, ..) = run_scripted_turn(vec![thinking("Hm."), thinking("Still hm.")]);
+        assert_eq!(run.summary, None);
+    }
+
+    #[test]
+    fn context_used_follows_the_last_request_and_resets_with_the_session() {
+        let started = AgentEvent::Started {
+            cli: CliKind::Claude,
+            model: None,
+            session_id: Some("sess-1".to_owned()),
+        };
+        let (store, run, ..) = run_scripted_turn(vec![
+            started.clone(),
+            usage([10, 5, 1_000, 200], false),
+            usage([20, 7, 1_200, 30], false),
+        ]);
+        assert_eq!(run.context_used, Some(1_257));
+        assert_eq!(run.input_tokens, 30, "billing totals still add up");
+        compact_run(&store, &run.id).expect("compact");
+        let compacted = store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(compacted.context_used, None);
+
+        // A turn total says nothing about how full the context is.
+        let (_, run, ..) = run_scripted_turn(vec![started, usage([500, 5, 90_000, 0], true)]);
+        assert_eq!(run.context_used, None);
+        assert_eq!(run.cache_read_tokens, 90_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_context_is_the_last_request_not_the_turn_total() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-ctx-data");
+        let work_dir = TempDirGuard::new("dingo-ctx-work");
+        let bin = data_dir.0.join("claude");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+cat <<'EOF'
+{"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s1"}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":3,"cache_creation_input_tokens":20000,"cache_read_input_tokens":0,"output_tokens":100}}}
+{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":400,"cache_read_input_tokens":20000,"output_tokens":60}}}
+{"type":"result","is_error":false,"result":"Done","usage":{"input_tokens":8,"cache_creation_input_tokens":20400,"cache_read_input_tokens":20000,"output_tokens":160}}
+EOF
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = execute_run(
+            &store,
+            &crate::adapter::ClaudeAdapter::with_binary(bin),
+            None,
+            &alpha_options(&data_dir, &work_dir, CliKind::Claude),
+            &mut |_| {},
+        )
+        .expect("run");
+        assert_eq!(run.context_used, Some(20_465));
+        assert_eq!(run.output_tokens, 160);
+        assert_eq!(run.summary.as_deref(), Some("Done"));
     }
 }

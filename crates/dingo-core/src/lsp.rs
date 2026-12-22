@@ -17,7 +17,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -305,17 +305,16 @@ pub fn collect_diagnostics_for_file(
     let root_uri = path_to_uri(&root_path);
 
     let mut command = Command::new(&spec.binary);
-    command
-        .args(&spec.args)
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(&spec.args).current_dir(root);
+    crate::process::configure_process_group(&mut command);
 
-    let child = command.spawn().map_err(|source| LspError::Spawn {
-        binary: spec.binary.clone(),
-        source,
-    })?;
+    let child =
+        crate::process::spawn_command(command, Stdio::piped(), Stdio::piped(), Stdio::null())
+            .and_then(crate::process::ChildProcessGroupGuard::try_new)
+            .map_err(|source| LspError::Spawn {
+                binary: spec.binary.clone(),
+                source,
+            })?;
     let mut guard = ChildGuard { child };
 
     let mut stdin =
@@ -484,7 +483,7 @@ fn paths_match(left: &Path, right: &Path) -> bool {
 }
 
 fn path_to_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let raw = path.to_string_lossy().replace('\\', "/");
     let mut uri = String::from("file://");
     if !raw.starts_with('/') {
         uri.push('/');
@@ -504,6 +503,17 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let bytes = percent_decode(rest);
     let decoded = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(PathBuf::from(&decoded[1..]));
+        }
+    }
     Some(PathBuf::from(decoded))
 }
 
@@ -525,17 +535,19 @@ fn percent_decode(input: &str) -> Vec<u8> {
     out
 }
 
-/// Owns the child so every early return path kills the language server.
+/// Owns the child so every early return path kills the language server process tree.
 struct ChildGuard {
-    child: Child,
+    child: crate::process::ChildProcessGroupGuard,
 }
 
 impl ChildGuard {
-    fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.child
+            .child_mut()
+            .expect("language server child consumed")
     }
 
-    /// Give the server a brief moment to exit after the `exit` notification, then kill it.
+    /// Give the server a brief moment to exit after the `exit` notification, then kill its tree.
     fn terminate(&mut self) {
         let give_up = Instant::now() + Duration::from_millis(100);
         loop {
@@ -545,15 +557,7 @@ impl ChildGuard {
                 _ => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.terminate_and_wait();
     }
 }
 
@@ -562,10 +566,23 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[cfg(unix)]
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::canonicalize(&dir).expect("canonicalize temp dir")
+    }
+
+    #[test]
+    fn file_uri_normalizes_windows_separators_and_spaces() {
+        assert_eq!(
+            path_to_uri(Path::new(r"C:\Users\a b\proj\lib.rs")),
+            "file:///C:/Users/a%20b/proj/lib.rs"
+        );
+        assert_eq!(
+            path_to_uri(Path::new("/tmp/proj/lib.rs")),
+            "file:///tmp/proj/lib.rs"
+        );
     }
 
     fn diagnostic_message(uri: &str) -> Value {
@@ -755,6 +772,7 @@ mod tests {
         assert_eq!(open["params"]["textDocument"]["text"], json!("print(1)\n"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn collects_diagnostics_from_mock_server() {
         let root = temp_dir("dingo-lsp-mock");
@@ -806,6 +824,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn times_out_when_server_never_publishes() {
         let root = temp_dir("dingo-lsp-timeout");

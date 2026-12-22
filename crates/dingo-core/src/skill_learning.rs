@@ -307,18 +307,41 @@ pub fn idle_eligible_runs_excluding(
     idle_after_hours: u64,
     limit: usize,
 ) -> Result<Vec<RunRecord>, String> {
+    eligible_runs_excluding(
+        store,
+        project_root,
+        scanned_run_ids,
+        now_ms,
+        idle_after_hours,
+        limit,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eligible_runs_excluding(
+    store: &SqliteStore,
+    project_root: &Path,
+    scanned_run_ids: &[String],
+    now_ms: i64,
+    idle_after_hours: u64,
+    limit: usize,
+    allow_active: bool,
+) -> Result<Vec<RunRecord>, String> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let runs = store
         .list_runs_for_project(project_root)
         .map_err(|e| e.to_string())?;
-    if runs.iter().any(|run| {
-        matches!(
-            run.status,
-            RunStatus::Queued | RunStatus::Running | RunStatus::Reviewing
-        )
-    }) {
+    if !allow_active
+        && runs.iter().any(|run| {
+            matches!(
+                run.status,
+                RunStatus::Queued | RunStatus::Running | RunStatus::Reviewing
+            )
+        })
+    {
         return Ok(Vec::new());
     }
     let scanned: HashSet<&str> = scanned_run_ids.iter().map(String::as_str).collect();
@@ -454,7 +477,7 @@ fn format_explore_prompt(
             MAX_SUMMARY_CHARS,
         );
         let role = if run.role_name.trim().is_empty() {
-            "worker"
+            "hunter"
         } else {
             run.role_name.trim()
         };
@@ -462,7 +485,7 @@ fn format_explore_prompt(
             "- run_id: {}\n  name: {}\n  role: {}\n  prompt: {}\n  summary: {}\n",
             run.id,
             run.display_name(),
-            role,
+            crate::role_display_name(role),
             prompt,
             summary
         ));
@@ -766,6 +789,57 @@ pub fn run_idle_explore_with_options(
     idle_after_hours_override: Option<u64>,
     limit_override: Option<usize>,
 ) -> Result<IdleExploreResult, String> {
+    run_explore_with_options(
+        store,
+        data_dir,
+        project_root,
+        adapter,
+        now_ms,
+        dry_run,
+        idle_after_hours_override,
+        limit_override,
+        false,
+    )
+}
+
+/// Like [`run_idle_explore_with_options`] but ignores active runs, scanning completed
+/// eligible runs for explicit user-triggered exploration.
+#[allow(clippy::too_many_arguments)]
+pub fn run_manual_explore_with_options(
+    store: &SqliteStore,
+    data_dir: &Path,
+    project_root: &Path,
+    adapter: Option<&dyn CliAdapter>,
+    now_ms: i64,
+    dry_run: bool,
+    idle_after_hours_override: Option<u64>,
+    limit_override: Option<usize>,
+) -> Result<IdleExploreResult, String> {
+    run_explore_with_options(
+        store,
+        data_dir,
+        project_root,
+        adapter,
+        now_ms,
+        dry_run,
+        idle_after_hours_override,
+        limit_override,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_explore_with_options(
+    store: &SqliteStore,
+    data_dir: &Path,
+    project_root: &Path,
+    adapter: Option<&dyn CliAdapter>,
+    now_ms: i64,
+    dry_run: bool,
+    idle_after_hours_override: Option<u64>,
+    limit_override: Option<usize>,
+    allow_active: bool,
+) -> Result<IdleExploreResult, String> {
     let project_config = ProjectConfig::load_from_dir(project_root)
         .ok()
         .flatten()
@@ -774,13 +848,14 @@ pub fn run_idle_explore_with_options(
         idle_after_hours_override.unwrap_or(project_config.skills.idle_after_hours);
     let limit = limit_override.unwrap_or(project_config.skills.idle_explore_limit);
     let state = load_learning_state(data_dir, project_root);
-    let eligible = idle_eligible_runs_excluding(
+    let eligible = eligible_runs_excluding(
         store,
         project_root,
         &state.scanned_run_ids,
         now_ms,
         idle_after_hours,
         limit,
+        allow_active,
     )?;
     let scanned_run_ids: Vec<String> = eligible.iter().map(|run| run.id.clone()).collect();
     if eligible.is_empty() {
@@ -930,6 +1005,7 @@ mod tests {
     use crate::workspace::VerificationResult;
     use std::cell::RefCell;
     use std::env;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct ScriptedAdapter {
@@ -1009,6 +1085,10 @@ mod tests {
     ) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -1024,6 +1104,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: updated_at_ms,
             updated_at_ms,
             summary: Some(format!("Completed {id}")),
@@ -1103,6 +1184,68 @@ mod tests {
         assert_eq!(second.scanned_runs, 0);
         assert!(second.new_candidates.is_empty());
         assert_eq!(adapter.requests.borrow().len(), 1);
+    }
+
+    #[test]
+    fn manual_scan_ignores_active_run_and_scans_completed_run() {
+        let tmp = TempDirGuard::new("dingo-skill-learn-manual");
+        let project = tmp.0.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let data_dir = tmp.0.join("data");
+        let store = store_in(&data_dir);
+        store
+            .insert_run(&run_record(
+                "completed-run",
+                &project,
+                RunStatus::Completed,
+                NOW - 1_000,
+            ))
+            .unwrap();
+        store
+            .insert_run(&run_record(
+                "active-run",
+                &project,
+                RunStatus::Running,
+                NOW - 500,
+            ))
+            .unwrap();
+        // Idle path stays suppressed while a run is active.
+        let idle =
+            run_idle_explore(&store, &data_dir, &project, None, NOW, true).expect("idle dry run");
+        assert_eq!(idle.scanned_runs, 0);
+
+        let adapter = ScriptedAdapter::new(vec![vec![
+            AgentEvent::TextDelta {
+                text: candidate_json("manual-skill", "completed-run"),
+            },
+            AgentEvent::Completed { summary: None },
+        ]]);
+        let manual = run_manual_explore_with_options(
+            &store,
+            &data_dir,
+            &project,
+            Some(&adapter),
+            NOW,
+            false,
+            Some(0),
+            Some(10),
+        )
+        .expect("manual scan succeeds");
+        assert_eq!(manual.scanned_runs, 1);
+        assert_eq!(manual.scanned_run_ids, vec!["completed-run"]);
+        assert_eq!(manual.new_candidates.len(), 1);
+        assert_eq!(manual.new_candidates[0].slug, "manual-skill");
+        assert_eq!(
+            manual.new_candidates[0].source_run_ids,
+            vec!["completed-run"]
+        );
+        assert_eq!(adapter.requests.borrow().len(), 1);
+        let stored = load_skill_candidates(&data_dir, &project);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            load_learning_state(&data_dir, &project).scanned_run_ids,
+            vec!["completed-run"]
+        );
     }
 
     #[test]
@@ -1401,6 +1544,7 @@ mod tests {
             summary: Some(candidate_json("atomic-skill", "run-1")),
         }]]);
         run_idle_explore(&store, &data_dir, &project, Some(&adapter), NOW, false).unwrap();
+        #[cfg(unix)]
         for path in [state_path(&data_dir), candidates_path(&data_dir)] {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} should be 0600", path.display());
@@ -1424,7 +1568,7 @@ mod tests {
         assert!(prompt.contains("existing-a, existing-b"));
         assert!(prompt.contains("run-1"));
         assert!(prompt.contains("Name-run-1"));
-        assert!(prompt.contains("worker"));
+        assert!(prompt.contains("Hunter"));
         assert!(prompt.contains("Implement feature run-1"));
         assert!(prompt.contains("Completed run-1"));
         assert!(prompt.contains("\"slug\""));

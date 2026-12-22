@@ -3,85 +3,144 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>Dingo</title>
     <style>
       :root {
-        color-scheme: dark;
-        --bg: #0f1115;
-        --panel: #171a21;
-        --panel-edge: #262b36;
-        --text: #e8ecf3;
-        --muted: #99a3b3;
-        --yellow: #f5c542;
-        --yellow-soft: #3a3219;
+        color-scheme: light dark;
+        --bg: #f5f5f7;
+        --text: #1d1d1f;
+        --muted: #5f636b;
+        --surface: #ffffff;
+        --line: rgb(0 0 0 / 9%);
+        --surface-shadow: 0 10px 30px rgb(0 0 0 / 7%), 0 1px 2px rgb(0 0 0 / 4%);
+        --mark-shadow: 0 8px 20px rgb(120 92 12 / 22%);
+        --spinner-track: rgb(28 25 20 / 16%);
+        --accent: #f5c542;
+        --accent-hover: #ffd75e;
+        --accent-press: #e7b62f;
+        --accent-text: #1c1914;
+        --focus: #0071e3;
+        --hint-bg: rgb(0 0 0 / 3.5%);
+        --code-bg: #f7f7f9;
+        --code-text: #34363b;
+        --secondary-hover: rgb(0 0 0 / 4%);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1115;
+          --text: #f2f4f8;
+          --muted: #a1a8b5;
+          --surface: #171a21;
+          --line: rgb(255 255 255 / 9%);
+          --surface-shadow: 0 16px 40px rgb(0 0 0 / 35%), 0 1px 2px rgb(0 0 0 / 30%);
+          --mark-shadow: 0 10px 26px rgb(0 0 0 / 42%);
+          --spinner-track: rgb(245 197 66 / 24%);
+          --focus: #6cb4ff;
+          --hint-bg: rgb(255 255 255 / 4.5%);
+          --code-bg: #0d0f13;
+          --code-text: #c9d1dd;
+          --secondary-hover: rgb(255 255 255 / 6%);
+        }
+      }
+
+      @media (prefers-contrast: more) {
+        :root {
+          --muted: #3c3c43;
+          --line: rgb(0 0 0 / 28%);
+        }
+
+        @media (prefers-color-scheme: dark) {
+          :root {
+            --muted: #d6dae2;
+            --line: rgb(255 255 255 / 32%);
+            --focus: #a8d4ff;
+          }
+        }
       }
 
       * {
         box-sizing: border-box;
       }
 
+      [hidden] {
+        display: none !important;
+      }
+
       html,
       body {
         height: 100%;
         margin: 0;
-        background: var(--bg);
-        color: var(--text);
-        font-family:
-          Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-          "Segoe UI", sans-serif;
       }
 
       body {
-        display: grid;
-        place-items: center;
-        padding: 32px;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable",
+          "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
       }
 
-      .card {
-        width: min(520px, 100%);
-        padding: 32px;
-        border: 1px solid var(--panel-edge);
-        border-radius: 18px;
-        background: var(--panel);
-        box-shadow: 0 24px 70px rgb(0 0 0 / 38%);
-        text-align: center;
+      ::selection {
+        background: rgb(245 197 66 / 38%);
       }
 
-      .logo {
-        display: grid;
-        place-items: center;
-        width: 64px;
-        height: 64px;
-        margin: 0 auto 18px;
-        border-radius: 16px;
-        background: var(--yellow);
-        color: #171a21;
-        font-size: 34px;
-        font-weight: 800;
-        letter-spacing: -0.04em;
+      .shell {
+        min-height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 32px 24px;
+      }
+
+      .mark {
+        width: 88px;
+        height: 88px;
+        filter: drop-shadow(var(--mark-shadow));
+        user-select: none;
+      }
+
+      .mark svg {
+        display: block;
+        width: 100%;
+        height: 100%;
       }
 
       h1 {
-        margin: 0 0 8px;
-        font-size: 24px;
-        letter-spacing: -0.02em;
+        margin: 18px 0 0;
+        font-size: 22px;
+        font-weight: 600;
+        line-height: 1.2;
+        letter-spacing: -0.025em;
       }
 
-      p {
-        margin: 0;
-        color: var(--muted);
-        font-size: 14px;
-        line-height: 1.6;
+      .loading-view {
+        margin-top: 16px;
+        text-align: center;
+      }
+
+      .status-row {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        min-height: 22px;
       }
 
       .spinner {
-        width: 22px;
-        height: 22px;
-        margin: 22px auto 0;
-        border: 2px solid rgb(245 197 66 / 22%);
-        border-top-color: var(--yellow);
+        flex: none;
+        width: 16px;
+        height: 16px;
+        border: 2px solid var(--spinner-track);
+        border-top-color: var(--accent);
         border-radius: 50%;
-        animation: spin 800ms linear infinite;
+        animation: spin 900ms linear infinite;
       }
 
       @keyframes spin {
@@ -90,80 +149,268 @@
         }
       }
 
-      button {
-        margin-top: 22px;
-        padding: 10px 20px;
-        border: 1px solid #6a571f;
-        border-radius: 10px;
-        background: var(--yellow);
-        color: #171a21;
-        font: inherit;
-        font-weight: 700;
-        cursor: pointer;
+      .status {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
       }
 
-      button:hover {
-        background: #ffd75e;
+      .error-view {
+        width: min(480px, 100%);
+        margin-top: 20px;
+        padding: 24px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: var(--surface);
+        box-shadow: var(--surface-shadow);
+        text-align: center;
+      }
+
+      .error-view h2 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 600;
+        line-height: 1.3;
+        letter-spacing: -0.015em;
+      }
+
+      .message {
+        margin: 8px 0 0;
+        color: var(--text);
+        font-size: 13px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+
+      .hint {
+        margin: 12px 0 0;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--hint-bg);
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1.5;
+        text-align: left;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        margin-top: 18px;
+      }
+
+      button {
+        min-height: 32px;
+        padding: 0 14px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease;
       }
 
       button:focus-visible {
-        outline: 2px solid #fff2b0;
+        outline: 2px solid var(--focus);
         outline-offset: 2px;
       }
 
-      details {
-        margin-top: 22px;
+      button:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
+
+      .primary {
+        border-color: rgb(0 0 0 / 12%);
+        background: var(--accent);
+        color: var(--accent-text);
+      }
+
+      .primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      .primary:active:not(:disabled) {
+        background: var(--accent-press);
+      }
+
+      .secondary {
+        border-color: var(--line);
+        background: transparent;
+        color: var(--text);
+      }
+
+      .secondary:hover:not(:disabled) {
+        background: var(--secondary-hover);
+      }
+
+      .copy-status {
+        min-height: 18px;
+        margin: 10px 0 0;
         color: var(--muted);
         font-size: 12px;
+      }
+
+      details {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
         text-align: left;
       }
 
       summary {
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 500;
         cursor: pointer;
+        user-select: none;
+      }
+
+      summary:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 3px;
+        border-radius: 4px;
+      }
+
+      details[open] summary {
+        margin-bottom: 8px;
       }
 
       pre {
-        margin: 10px 0 0;
+        max-height: 220px;
+        margin: 0;
         padding: 12px;
         overflow: auto;
-        border: 1px solid var(--panel-edge);
+        border: 1px solid var(--line);
         border-radius: 10px;
-        background: var(--bg);
-        color: #c9d1dd;
-        font-size: 12px;
+        background: var(--code-bg);
+        color: var(--code-text);
+        font-family:
+          ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
+          "Liberation Mono", monospace;
+        font-size: 11.5px;
         line-height: 1.5;
         white-space: pre-wrap;
-        word-break: break-word;
+        overflow-wrap: anywhere;
+        user-select: text;
+      }
+
+      pre:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
       }
 
       @media (prefers-reduced-motion: reduce) {
         .spinner {
           animation: none;
+          border-color: var(--spinner-track);
+          border-top-color: var(--accent);
+        }
+
+        button {
+          transition: none;
         }
       }
     </style>
   </head>
   <body>
-    <main class="card" role="status" aria-live="polite">
-      <div class="logo" aria-hidden="true">D</div>
+    <main class="shell" id="shell" data-state="loading">
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="dingo-mark-bg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#383021" />
+              <stop offset="1" stop-color="#221d15" />
+            </linearGradient>
+            <clipPath id="dingo-mark-clip">
+              <rect x="2" y="2" width="60" height="60" rx="16" />
+            </clipPath>
+          </defs>
+          <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#dingo-mark-bg)" />
+          <g clip-path="url(#dingo-mark-clip)">
+            <g transform="translate(32 42) rotate(-6) scale(1.16) translate(-32 -37)">
+              <path d="M14.5 32.5 C12.4 23.2 12.2 11.8 16.4 8.6 C19.1 6.5 23.2 11.4 26.6 21.6 Z" fill="#f2b43c" />
+              <path d="M17.5 25 C16.5 19.6 16.7 14.8 18.3 13.4 C19.6 12.2 21.6 15.2 23 21.2 Z" fill="rgba(17,19,22,0.20)" />
+              <path d="M49.5 32.5 C51.6 23.2 51.8 11.8 47.6 8.6 C44.9 6.5 40.8 11.4 37.4 21.6 Z" fill="#f2b43c" />
+              <path d="M46.5 25 C47.5 19.6 47.3 14.8 45.7 13.4 C44.4 12.2 42.4 15.2 41 21.2 Z" fill="rgba(17,19,22,0.20)" />
+              <path d="M12 31 C12 20.5 20.8 17.2 32 17.2 C43.2 17.2 52 20.5 52 31 C53.4 42 50 54 44 58 L20 58 C14 54 10.6 42 12 31 Z" fill="#f2b43c" />
+              <path d="M16.5 35.5 C16.5 26.8 23.2 24.4 32 24.4 C40.8 24.4 47.5 26.8 47.5 35.5 C48.2 44.8 44.5 53.5 39.2 56.8 L24.8 56.8 C19.5 53.5 15.8 44.8 16.5 35.5 Z" fill="#f7f3ea" />
+              <rect x="23.4" y="33.6" width="5" height="10.2" rx="2.5" fill="#111316" />
+              <rect x="35.6" y="33.6" width="5" height="10.2" rx="2.5" fill="#111316" />
+            </g>
+          </g>
+          <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="1.5" />
+        </svg>
+      </div>
       <h1>Dingo</h1>
-      <p id="status">Yerel Dingo sunucusu başlatılıyor…</p>
-      <div class="spinner" id="spinner" aria-hidden="true"></div>
-      <button id="retry" type="button" hidden>Yeniden dene</button>
-      <details id="details" hidden>
-        <summary>Teknik ayrıntı</summary>
-        <pre id="detail"></pre>
-      </details>
+
+      <section
+        id="loading-view"
+        class="loading-view"
+        role="status"
+        aria-live="polite"
+        aria-busy="true"
+      >
+        <div class="status-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <p id="status" class="status">Dingo başlatılıyor…</p>
+        </div>
+      </section>
+
+      <section id="error-view" class="error-view" role="alert" hidden>
+        <h2>Dingo başlatılamadı</h2>
+        <p id="error-message" class="message"></p>
+        <p id="error-hint" class="hint"></p>
+        <div class="actions">
+          <button id="retry" class="primary" type="button">Yeniden Dene</button>
+          <button id="copy" class="secondary" type="button">Tanılamayı Kopyala</button>
+        </div>
+        <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
+        <details id="details">
+          <summary>Teknik ayrıntılar</summary>
+          <pre id="diagnostics" tabindex="0"></pre>
+        </details>
+      </section>
+
+      <noscript>
+        <p class="status">Bu ekranı kullanmak için JavaScript gerekli.</p>
+      </noscript>
     </main>
 
     <script>
       (() => {
+        const shellEl = document.getElementById("shell");
+        const loadingViewEl = document.getElementById("loading-view");
         const statusEl = document.getElementById("status");
-        const spinnerEl = document.getElementById("spinner");
+        const errorViewEl = document.getElementById("error-view");
+        const messageEl = document.getElementById("error-message");
+        const hintEl = document.getElementById("error-hint");
         const retryEl = document.getElementById("retry");
+        const copyEl = document.getElementById("copy");
+        const copyStatusEl = document.getElementById("copy-status");
         const detailsEl = document.getElementById("details");
-        const detailEl = document.getElementById("detail");
-        let polling = false;
+        const diagnosticsEl = document.getElementById("diagnostics");
+
+        const STAGE_LABELS = {
+          locating: "Dingo CLI hazırlanıyor…",
+          starting: "Yerel sunucu başlatılıyor…",
+          waiting: "Arayüz hazırlanıyor…",
+          opening: "Arayüz açılıyor…",
+        };
+        const DEFAULT_HINT =
+          "Yeniden deneyin. Sorun sürerse teknik ayrıntıları kopyalayıp paylaşın.";
+
+        let pollSeq = 0;
+        let copyText = "";
+        let copyResetTimer = 0;
+        let ipcFailures = 0;
+        let lastStatusText = "";
 
         function invoke(command) {
           const globalTauri = window.__TAURI__;
@@ -181,65 +428,179 @@
           return Promise.reject(new Error("Tauri IPC kullanılamıyor."));
         }
 
-        function showLoading() {
-          statusEl.textContent = "Yerel Dingo sunucusu başlatılıyor…";
-          spinnerEl.hidden = false;
-          retryEl.hidden = true;
-          detailsEl.hidden = true;
-          detailEl.textContent = "";
-        }
-
-        function showError(message) {
-          statusEl.textContent = "Dingo başlatılamadı.";
-          spinnerEl.hidden = true;
-          retryEl.hidden = false;
-          if (message) {
-            detailsEl.hidden = false;
-            detailEl.textContent = message;
-          } else {
-            detailsEl.hidden = true;
-            detailEl.textContent = "";
+        function setStatusLabel(stage) {
+          const label = STAGE_LABELS[stage] || "Dingo başlatılıyor…";
+          if (label !== lastStatusText) {
+            lastStatusText = label;
+            statusEl.textContent = label;
           }
         }
 
-        async function tick() {
+        function showLoading(stage) {
+          shellEl.dataset.state = "loading";
+          errorViewEl.hidden = true;
+          loadingViewEl.hidden = false;
+          loadingViewEl.setAttribute("aria-busy", "true");
+          setStatusLabel(stage);
+          copyStatusEl.textContent = "";
+        }
+
+        function buildDiagnosticsText(data) {
+          const lines = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+          const parts = [];
+          if (lines.length > 0) {
+            parts.push(lines.join("\n"));
+          }
+          const log = typeof data.log === "string" ? data.log.trim() : "";
+          if (log) {
+            parts.push("Sunucu çıktısı:\n" + log);
+          }
+          return parts.join("\n\n");
+        }
+
+        function showError(data) {
+          const wasError = shellEl.dataset.state === "error";
+          shellEl.dataset.state = "error";
+          loadingViewEl.hidden = true;
+          loadingViewEl.setAttribute("aria-busy", "false");
+          errorViewEl.hidden = false;
+          retryEl.disabled = false;
+          messageEl.textContent = data.message || "Bilinmeyen bir başlatma hatası oluştu.";
+          hintEl.textContent = data.hint || DEFAULT_HINT;
+          hintEl.hidden = !hintEl.textContent;
+
+          copyText = buildDiagnosticsText(data);
+          diagnosticsEl.textContent = copyText;
+          detailsEl.hidden = !copyText;
+          detailsEl.open = false;
+          copyEl.disabled = !copyText;
+          copyEl.textContent = "Tanılamayı Kopyala";
+          copyStatusEl.textContent = "";
+
+          if (!wasError) {
+            retryEl.focus({ preventScroll: true });
+          }
+        }
+
+        async function tick(seq) {
+          if (seq !== pollSeq) {
+            return;
+          }
           try {
             const raw = await invoke("startup_status");
+            if (seq !== pollSeq) {
+              return;
+            }
+            ipcFailures = 0;
             const data = typeof raw === "string" ? JSON.parse(raw) : raw;
             if (data && data.state === "error") {
-              polling = false;
-              showError(data.message || "Bilinmeyen hata.");
+              showError(data);
               return;
             }
             if (data && data.state === "starting") {
-              showLoading();
+              showLoading(data.stage);
+            } else if (data && data.state === "ready") {
+              showLoading("opening");
             }
           } catch (error) {
-            // The page can briefly lose IPC while the webview is navigating.
-            // Keep polling unless the status command reported a real error.
+            if (seq !== pollSeq) {
+              return;
+            }
+            ipcFailures += 1;
+            if (ipcFailures >= 20) {
+              showError({
+                message: "Uygulama arayüzüyle bağlantı kurulamadı.",
+                hint: "Uygulamayı kapatıp yeniden açın. Sorun sürerse yeniden yükleyin.",
+                diagnostics: ["Tauri IPC 20 denemede yanıt vermedi."],
+              });
+              return;
+            }
           }
-          if (polling) {
-            window.setTimeout(tick, 250);
+          if (seq === pollSeq) {
+            window.setTimeout(() => tick(seq), 200);
           }
         }
 
         function startPolling() {
-          if (polling) {
-            return;
+          pollSeq += 1;
+          const seq = pollSeq;
+          tick(seq);
+        }
+
+        function legacyCopy(text) {
+          const area = document.createElement("textarea");
+          area.value = text;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.top = "0";
+          area.style.left = "0";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          let ok = false;
+          try {
+            ok = document.execCommand("copy");
+          } catch (error) {
+            ok = false;
           }
-          polling = true;
-          tick();
+          area.remove();
+          return ok;
+        }
+
+        async function copyToClipboard(text) {
+          if (!text) {
+            return false;
+          }
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+              return true;
+            }
+          } catch (error) {
+            // Fall through to the legacy selection-based copy path.
+          }
+          return legacyCopy(text);
         }
 
         retryEl.addEventListener("click", async () => {
-          showLoading();
+          if (retryEl.disabled) {
+            return;
+          }
+          retryEl.disabled = true;
+          pollSeq += 1;
+          ipcFailures = 0;
+          showLoading("locating");
           try {
             await invoke("retry_start");
             startPolling();
           } catch (error) {
-            polling = false;
-            showError(String(error));
+            const message = error && error.message ? error.message : String(error);
+            showError({
+              message: "Dingo yeniden başlatılamadı: " + message,
+              hint: "Uygulamayı kapatıp yeniden açın.",
+              diagnostics: [message],
+            });
           }
+        });
+
+        copyEl.addEventListener("click", async () => {
+          if (!copyText) {
+            return;
+          }
+          copyEl.disabled = true;
+          const ok = await copyToClipboard(copyText);
+          copyEl.disabled = false;
+          window.clearTimeout(copyResetTimer);
+          if (ok) {
+            copyStatusEl.textContent = "Tanılama panoya kopyalandı.";
+          } else {
+            copyStatusEl.textContent =
+              "Panoya kopyalanamadı. Teknik ayrıntıları açıp metni seçerek kopyalayın.";
+            detailsEl.open = true;
+          }
+          copyResetTimer = window.setTimeout(() => {
+            copyStatusEl.textContent = "";
+          }, 3000);
         });
 
         startPolling();
