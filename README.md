@@ -112,7 +112,7 @@ Then start Dingo in any git repository:
 
 ```bash
 dingo init       # create .dingo/config.toml
-dingo web        # open the local Web UI on http://127.0.0.1:7878/
+dingo web        # start the local Web UI and print its private link
 dingo            # launch the native ratatui TUI
 dingo doctor     # inspect installed CLIs, credentials, daemon, Git, and SQLite
 ```
