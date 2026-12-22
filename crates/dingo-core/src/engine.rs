@@ -7755,4 +7755,28 @@ EOF
         assert_eq!(run.output_tokens, 160);
         assert_eq!(run.summary.as_deref(), Some("Done"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_project_session_start_hook_does_not_run() {
+        let project = TempDirGuard::new("dingo-eng-hook-trust");
+        fs::create_dir_all(project.0.join(".dingo")).expect("mkdir .dingo");
+        fs::write(
+            project.0.join(".dingo/hooks.toml"),
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"touch session-hook-ran\"\n",
+        )
+        .expect("write project hooks");
+
+        drop(RunLifecycleGuard::start(
+            "hook-trust-run",
+            None,
+            &project.0,
+            &project.0,
+        ));
+
+        assert!(
+            !project.0.join("session-hook-ran").exists(),
+            "an unapproved project SessionStart hook must not execute"
+        );
+    }
 }
