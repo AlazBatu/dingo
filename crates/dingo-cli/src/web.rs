@@ -1371,174 +1371,201 @@ enum Route {
     NotFound,
 }
 
+/// Builds a route from the `:param` segments of its path pattern; `None` when
+/// a parameter is not valid for that route.
+type RouteBuilder = fn(&[&str]) -> Option<Route>;
+
+/// Every path the server answers. The first match wins, so fixed paths come
+/// before patterns that would also match them.
+static ROUTES: &[(&str, RouteBuilder)] = &[
+    ("/", |_| Some(Route::Index)),
+    ("/mic.js", |_| Some(Route::MicScript)),
+    ("/api/status", |_| Some(Route::Status)),
+    ("/api/config", |_| Some(Route::Config)),
+    ("/api/runs", |_| Some(Route::Runs)),
+    ("/api/runs/search", |_| Some(Route::RunsSearch)),
+    ("/api/merge-queue", |_| Some(Route::MergeQueue)),
+    ("/api/goal", |_| Some(Route::GoalRun)),
+    ("/api/settings", |_| Some(Route::Settings)),
+    ("/api/memory", |_| Some(Route::Memory)),
+    ("/api/keys", |_| Some(Route::Keys)),
+    ("/api/files", |_| Some(Route::Files)),
+    ("/api/reload", |_| Some(Route::Reload)),
+    ("/api/skills", |_| Some(Route::Skills)),
+    ("/api/endpoints", |_| Some(Route::Endpoints)),
+    ("/api/bots", |_| Some(Route::Bots)),
+    ("/api/routines", |_| Some(Route::Routines)),
+    ("/api/rooms", |_| Some(Route::Rooms)),
+    ("/api/board", |_| Some(Route::Board)),
+    ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
+    ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
+    ("/api/skills/candidates", |_| Some(Route::SkillsCandidates)),
+    ("/api/skills/candidates/approve", |_| {
+        Some(Route::SkillsCandidatesApprove)
+    }),
+    ("/api/skills/candidates/reject", |_| {
+        Some(Route::SkillsCandidatesReject)
+    }),
+    ("/api/skills/explore", |_| Some(Route::SkillsExplore)),
+    ("/api/maintenance", |_| Some(Route::Maintenance)),
+    ("/api/maintenance/run", |_| Some(Route::MaintenanceRun)),
+    ("/api/maintenance/config", |_| {
+        Some(Route::MaintenanceConfig)
+    }),
+    ("/api/providers", |_| Some(Route::Providers)),
+    ("/api/providers/verify", |_| Some(Route::ProvidersVerify)),
+    ("/api/providers/login", |_| Some(Route::ProvidersLogin)),
+    ("/api/quota", |_| Some(Route::Quota)),
+    ("/api/backlog", |_| Some(Route::Backlog)),
+    ("/api/mcp", |_| Some(Route::Mcp)),
+    ("/api/mcp/test", |_| Some(Route::McpTest)),
+    ("/api/onboarding", |_| Some(Route::Onboarding)),
+    ("/api/update", |_| Some(Route::Update)),
+    ("/api/costs", |_| Some(Route::Costs)),
+    ("/api/performance", |_| Some(Route::Performance)),
+    ("/api/workflows/validate", |_| Some(Route::WorkflowValidate)),
+    ("/api/workflows/preflight", |_| {
+        Some(Route::WorkflowPreflight)
+    }),
+    ("/api/workflows/retry-step", |_| {
+        Some(Route::WorkflowRetryStep)
+    }),
+    ("/api/dictation", |_| Some(Route::Dictation)),
+    ("/api/tts", |_| Some(Route::Tts)),
+    ("/api/voice-packs", |_| Some(Route::VoicePacks)),
+    ("/api/voice-packs/install", |_| {
+        Some(Route::VoicePackInstall)
+    }),
+    ("/api/voice-packs/remove", |_| Some(Route::VoicePackRemove)),
+    ("/api/voice-packs/words", |_| Some(Route::VoicePackWords)),
+    ("/api/meetings", |_| Some(Route::Meetings)),
+    ("/api/meetings/file", |_| Some(Route::MeetingFile)),
+    ("/api/meetings/start", |_| Some(Route::MeetingStart)),
+    ("/api/meetings/stop", |_| Some(Route::MeetingStop)),
+    ("/api/meetings/settings", |_| Some(Route::MeetingSettings)),
+    ("/api/meetings/pick-folder", |_| {
+        Some(Route::MeetingPickFolder)
+    }),
+    ("/api/meetings/reveal", |_| Some(Route::MeetingReveal)),
+    ("/api/meetings/rename", |_| Some(Route::MeetingRename)),
+    ("/api/meetings/delete", |_| Some(Route::MeetingDelete)),
+    ("/api/meetings/rename-speaker", |_| {
+        Some(Route::MeetingRenameSpeaker)
+    }),
+    ("/api/meetings/bookmark", |_| Some(Route::MeetingBookmark)),
+    ("/api/caffeinate", |_| Some(Route::Caffeinate)),
+    ("/api/attachments", |_| Some(Route::DraftAttachment)),
+    ("/api/memory/:id", |p| {
+        Some(Route::MemoryDetail(p[0].parse().ok()?))
+    }),
+    ("/api/memory/:id/update", |p| {
+        Some(Route::MemoryUpdate(p[0].parse().ok()?))
+    }),
+    ("/api/memory/:id/delete", |p| {
+        Some(Route::MemoryDelete(p[0].parse().ok()?))
+    }),
+    ("/api/attachments/:bucket/:file", |p| {
+        Some(Route::AttachmentFile(p[0].to_owned(), p[1].to_owned()))
+    }),
+    ("/api/workflows/:name", |p| {
+        Some(Route::WorkflowDetail(workflow_name(p[0])?))
+    }),
+    ("/api/workflows/:name/save", |p| {
+        Some(Route::WorkflowEdit(
+            workflow_name(p[0])?,
+            WorkflowAction::Save,
+        ))
+    }),
+    ("/api/workflows/:name/revert", |p| {
+        Some(Route::WorkflowEdit(
+            workflow_name(p[0])?,
+            WorkflowAction::Revert,
+        ))
+    }),
+    ("/api/runs/:id/attachments", |p| {
+        Some(Route::Attachments(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/events", |p| {
+        Some(Route::Events(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/diff-review", |p| {
+        Some(Route::DiffReview(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/diff", |p| Some(Route::Diff(p[0].to_owned()))),
+    ("/api/runs/:id/retrospective/save", |p| {
+        Some(Route::RetrospectiveSave(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/retrospective", |p| {
+        Some(Route::Retrospective(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/details", |p| {
+        Some(Route::Details(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/workflow", |p| {
+        Some(Route::RunWorkflow(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/follow", |p| {
+        Some(Route::Follow(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/cancel", |p| {
+        Some(Route::Cancel(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/merge", |p| {
+        Some(Route::Merge(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/compact", |p| {
+        Some(Route::Compact(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/rewind", |p| {
+        Some(Route::Rewind(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/fork", |p| Some(Route::Fork(p[0].to_owned()))),
+    ("/api/runs/:id/rename", |p| {
+        Some(Route::Rename(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/delete", |p| {
+        Some(Route::Delete(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/inbox", |p| {
+        Some(Route::Inbox(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/steer", |p| {
+        Some(Route::Steer(p[0].to_owned()))
+    }),
+    ("/api/approvals/:id", |p| {
+        Some(Route::Approve(p[0].to_owned()))
+    }),
+];
+
 fn route(path: &str) -> Route {
-    match path {
-        "/" => return Route::Index,
-        "/api/status" => return Route::Status,
-        "/api/config" => return Route::Config,
-        "/api/runs" => return Route::Runs,
-        "/api/runs/search" => return Route::RunsSearch,
-        "/api/merge-queue" => return Route::MergeQueue,
-        "/api/goal" => return Route::GoalRun,
-        "/api/settings" => return Route::Settings,
-        "/api/memory" => return Route::Memory,
-        "/api/keys" => return Route::Keys,
-        "/api/files" => return Route::Files,
-        "/api/reload" => return Route::Reload,
-        "/api/skills" => return Route::Skills,
-        "/api/endpoints" => return Route::Endpoints,
-        "/api/bots" => return Route::Bots,
-        "/api/routines" => return Route::Routines,
-        "/api/rooms" => return Route::Rooms,
-        "/api/board" => return Route::Board,
-        "/api/skills/delete" => return Route::SkillsDelete,
-        "/api/skills/recommend" => return Route::SkillsRecommend,
-        "/api/skills/candidates" => return Route::SkillsCandidates,
-        "/api/skills/candidates/approve" => return Route::SkillsCandidatesApprove,
-        "/api/skills/candidates/reject" => return Route::SkillsCandidatesReject,
-        "/api/skills/explore" => return Route::SkillsExplore,
-        "/api/maintenance" => return Route::Maintenance,
-        "/api/maintenance/run" => return Route::MaintenanceRun,
-        "/api/maintenance/config" => return Route::MaintenanceConfig,
-        "/api/providers" => return Route::Providers,
-        "/api/providers/verify" => return Route::ProvidersVerify,
-        "/api/providers/login" => return Route::ProvidersLogin,
-        "/api/quota" => return Route::Quota,
-        "/api/backlog" => return Route::Backlog,
-        "/api/mcp" => return Route::Mcp,
-        "/api/mcp/test" => return Route::McpTest,
-        "/api/onboarding" => return Route::Onboarding,
-        "/api/update" => return Route::Update,
-        "/api/costs" => return Route::Costs,
-        "/api/performance" => return Route::Performance,
-        "/api/workflows/validate" => return Route::WorkflowValidate,
-        "/api/workflows/preflight" => return Route::WorkflowPreflight,
-        "/api/workflows/retry-step" => return Route::WorkflowRetryStep,
-        "/mic.js" => return Route::MicScript,
-        "/api/dictation" => return Route::Dictation,
-        "/api/tts" => return Route::Tts,
-        "/api/voice-packs" => return Route::VoicePacks,
-        "/api/voice-packs/install" => return Route::VoicePackInstall,
-        "/api/voice-packs/remove" => return Route::VoicePackRemove,
-        "/api/voice-packs/words" => return Route::VoicePackWords,
-        "/api/meetings" => return Route::Meetings,
-        "/api/meetings/file" => return Route::MeetingFile,
-        "/api/meetings/start" => return Route::MeetingStart,
-        "/api/meetings/stop" => return Route::MeetingStop,
-        "/api/meetings/settings" => return Route::MeetingSettings,
-        "/api/meetings/pick-folder" => return Route::MeetingPickFolder,
-        "/api/meetings/reveal" => return Route::MeetingReveal,
-        "/api/meetings/rename" => return Route::MeetingRename,
-        "/api/meetings/delete" => return Route::MeetingDelete,
-        "/api/meetings/rename-speaker" => return Route::MeetingRenameSpeaker,
-        "/api/meetings/bookmark" => return Route::MeetingBookmark,
-        "/api/caffeinate" => return Route::Caffeinate,
-        "/api/attachments" => return Route::DraftAttachment,
-        _ => {}
-    }
-    if let Some(rest) = path.strip_prefix("/api/memory/") {
-        let mut parts = rest.split('/');
-        let id_str = parts.next().unwrap_or_default();
-        if let Ok(id) = id_str.parse::<i64>() {
-            return match (parts.next(), parts.next()) {
-                (None, _) => Route::MemoryDetail(id),
-                (Some("update"), None) => Route::MemoryUpdate(id),
-                (Some("delete"), None) => Route::MemoryDelete(id),
-                _ => Route::NotFound,
-            };
-        }
-        return Route::NotFound;
-    }
-    if let Some(rest) = path.strip_prefix("/api/attachments/") {
-        let mut parts = rest.split('/');
-        let bucket = parts.next().unwrap_or_default();
-        let file = parts.next().unwrap_or_default();
-        if !bucket.is_empty() && !file.is_empty() && parts.next().is_none() {
-            return Route::AttachmentFile(bucket.to_owned(), file.to_owned());
-        }
-        return Route::NotFound;
-    }
-    if let Some(rest) = path.strip_prefix("/api/workflows/") {
-        let mut parts = rest.split('/');
-        let name = parts.next().unwrap_or_default();
-        if dingo_core::config::validate_role_name(name).is_err() {
-            return Route::NotFound;
-        }
-        return match (parts.next(), parts.next()) {
-            (None, _) => Route::WorkflowDetail(name.to_owned()),
-            (Some("save"), None) => Route::WorkflowEdit(name.to_owned(), WorkflowAction::Save),
-            (Some("revert"), None) => Route::WorkflowEdit(name.to_owned(), WorkflowAction::Revert),
-            _ => Route::NotFound,
-        };
-    }
-    if let Some(rest) = path.strip_prefix("/api/runs/") {
-        if let Some(run_id) = rest.strip_suffix("/attachments") {
-            return Route::Attachments(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/events") {
-            return Route::Events(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/diff-review") {
-            return Route::DiffReview(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/diff") {
-            return Route::Diff(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/retrospective/save") {
-            return Route::RetrospectiveSave(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/retrospective") {
-            return Route::Retrospective(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/details") {
-            return Route::Details(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/workflow") {
-            return Route::RunWorkflow(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/follow") {
-            return Route::Follow(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/cancel") {
-            return Route::Cancel(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/merge") {
-            return Route::Merge(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/compact") {
-            return Route::Compact(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/rewind") {
-            return Route::Rewind(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/fork") {
-            return Route::Fork(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/rename") {
-            return Route::Rename(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/delete") {
-            return Route::Delete(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/inbox") {
-            if !run_id.is_empty() {
-                return Route::Inbox(run_id.to_owned());
+    ROUTES
+        .iter()
+        .find_map(|(pattern, build)| build(&path_params(pattern, path)?))
+        .unwrap_or(Route::NotFound)
+}
+
+/// Matches `path` against `pattern` and returns its `:param` segments.
+fn path_params<'p>(pattern: &str, path: &'p str) -> Option<Vec<&'p str>> {
+    let mut params = Vec::new();
+    let mut segments = path.split('/');
+    for expected in pattern.split('/') {
+        let segment = segments.next()?;
+        if !expected.starts_with(':') {
+            if segment != expected {
+                return None;
             }
-            return Route::NotFound;
-        }
-        if let Some(run_id) = rest.strip_suffix("/steer") {
-            if !run_id.is_empty() {
-                return Route::Steer(run_id.to_owned());
-            }
-            return Route::NotFound;
+        } else if segment.is_empty() {
+            return None;
+        } else {
+            params.push(segment);
         }
     }
-    if let Some(req_id) = path.strip_prefix("/api/approvals/") {
-        if !req_id.is_empty() && !req_id.contains('/') {
-            return Route::Approve(req_id.to_owned());
-        }
-    }
-    Route::NotFound
+    segments.next().is_none().then_some(params)
+}
+
+fn workflow_name(name: &str) -> Option<String> {
+    dingo_core::config::validate_role_name(name).ok()?;
+    Some(name.to_owned())
 }
 
 /// Decodes a basic percent-encoded query value (`+` -> space, `%XX` -> byte).
