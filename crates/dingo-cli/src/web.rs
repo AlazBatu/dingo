@@ -153,6 +153,19 @@ pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
             eprintln!("Routine scheduler unavailable: {e}");
         }
     }
+    // Pre-warm the CLI/provider discovery cache on startup so the first UI load
+    // immediately lists every installed CLI without a "Checking connections…" delay.
+    {
+        let warm_dir = data_dir.to_path_buf();
+        let _ = thread::Builder::new()
+            .name("dingo-provider-warm".into())
+            .spawn(move || {
+                let payload = probe_providers_catalog(&warm_dir);
+                if let Ok(mut guard) = provider_cache().lock() {
+                    *guard = Some((Instant::now(), payload));
+                }
+            });
+    }
     serve_with_stop(listener, data_dir, None, key);
     Ok(())
 }
@@ -1982,10 +1995,17 @@ fn api_config(data_dir: &Path, query: &str) -> String {
 
     let souls = dingo_core::souls::discover_souls(&project_root);
 
+    let recommended_worker = cached_providers
+        .as_ref()
+        .and_then(|snap| snap.get("recommended_worker"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
     serde_json::json!({
         "cwd": project_root,
         "daemon_running": is_daemon_running(data_dir),
         "default_worker": default_worker.binary_name(),
+        "recommended_worker": recommended_worker,
         "default_model": default_model,
         "role_routing": role_routing,
         "providers": cached_providers,
@@ -2437,7 +2457,11 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 Some((model.as_str(), info))
             })
             .collect();
-        let cli_installed = provider_cli_binary(id).map(binary_on_path);
+        let resolved_cli = provider_cli_binary(id).and_then(|bin| {
+            let path = dingo_core::cli_shims::resolve_cli_binary(bin);
+            (path != Path::new(bin)).then(|| path.display().to_string())
+        });
+        let cli_installed = provider_cli_binary(id).map(|_| resolved_cli.is_some());
         entries.push(serde_json::json!({
             "id": id,
             "label": label,
@@ -2449,12 +2473,41 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
             "auth_kind": provider_auth_kind(id),
             "auth_source": auth_source,
             "cli_installed": cli_installed,
+            "cli_path": resolved_cli,
             "env_var": provider_env_var(id),
             "login_command": provider_login_command(id),
         }));
     }
 
-    serde_json::json!({ "providers": entries })
+    const RECOMMENDED_ORDER: &[&str] = &[
+        "claude",
+        "codex",
+        "opencode",
+        "agy",
+        "claude-oauth",
+        "antigravity",
+        "anthropic",
+        "openai",
+        "openrouter",
+        "deepseek",
+        "ollama",
+    ];
+    let recommended_worker = RECOMMENDED_ORDER.iter().find_map(|candidate| {
+        entries.iter().find_map(|entry| {
+            (entry["id"].as_str() == Some(*candidate) && entry["available"].as_bool() == Some(true))
+                .then(|| (*candidate).to_owned())
+        })
+    });
+    let ready_count = entries
+        .iter()
+        .filter(|entry| entry["available"].as_bool() == Some(true))
+        .count();
+
+    serde_json::json!({
+        "providers": entries,
+        "recommended_worker": recommended_worker,
+        "ready_count": ready_count,
+    })
 }
 
 fn api_providers(data_dir: &Path, query: &str) -> String {
@@ -6957,15 +7010,19 @@ mod tests {
         let origin_hdr = origin
             .map(|o| format!("Origin: {o}\r\n"))
             .unwrap_or_default();
-        write!(
-            stream,
+        let mut payload = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\n{origin_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
-        .expect("write post head");
-        stream.write_all(body).expect("write post body");
+        .into_bytes();
+        payload.extend_from_slice(body);
+        stream.write_all(&payload).expect("write post request");
         let mut out = String::new();
-        stream.read_to_string(&mut out).expect("read response");
+        match stream.read_to_string(&mut out) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !out.is_empty() => {}
+            Err(err) => panic!("read response: {err:?}"),
+        }
         out
     }
 

@@ -29,8 +29,8 @@ detect_arch() {
   arch="$(uname -m)"
   case "$arch" in
     arm64|aarch64) printf '%s' 'arm64' ;;
-    x86_64|amd64) printf '%s' 'x86_64' ;;
-    *) fail "unsupported architecture: $arch (arm64 and x86_64 only)" ;;
+    x86_64|amd64) printf '%s' 'x64' ;;
+    *) fail "unsupported architecture: $arch (arm64 and x64 only)" ;;
   esac
 }
 

@@ -112,7 +112,6 @@
     .toolbar-select, .search-input, .field input, .field select, .field textarea { width: 100%; min-width: 0; height: 32px; padding: 0 10px; border: 0; border-radius: var(--r1); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--text); font-size: var(--t3); }
     .field textarea { height: auto; padding: 8px 10px; line-height: 1.5; resize: vertical; }
     :is(.toolbar-select, .search-input, .field input, .field select, .field textarea):focus-visible { outline: 0; box-shadow: inset 0 0 0 1px var(--accent); }
-    select.toolbar-select, .field select, #status-filter, #map-workflow-select { appearance: none; -webkit-appearance: none; padding-right: 26px; background-image: linear-gradient(45deg, transparent 50%, var(--faint) 50%), linear-gradient(135deg, var(--faint) 50%, transparent 50%); background-size: 4px 4px; background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-repeat: no-repeat; }
     .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
     .field label { color: var(--muted); font-size: var(--t2); }
     .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -638,6 +637,14 @@
     .onboarding-start-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .onboarding-start-hint { font-size: var(--t2); color: var(--label-tertiary); }
     .onboarding-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 10px; min-width: 0; }
+    .onboarding-detected { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .onboarding-detected-label { font-size: var(--t1); font-weight: 500; color: var(--label-tertiary); margin-right: 2px; }
+    .onboarding-detected-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid var(--separator); border-radius: var(--rf); background: var(--bg-canvas); color: var(--label-secondary); font-size: var(--t2); cursor: pointer; transition: border-color 120ms var(--ease), background 120ms var(--ease), color 120ms var(--ease); }
+    .onboarding-detected-chip:hover { border-color: var(--separator-strong); color: var(--label-primary); background: var(--bg-tertiary); }
+    .onboarding-detected-chip.is-selected { border-color: color-mix(in oklch, var(--accent) 60%, transparent); background: var(--bg-selected-soft); color: var(--label-primary); font-weight: 500; }
+    .onboarding-detected-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--green); }
+    .onboarding-detected-chip.is-signin .onboarding-detected-dot { background: var(--amber); }
+    .onboarding-detected-empty { font-size: var(--t2); color: var(--label-tertiary); }
     .onboarding-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: var(--t2); font-weight: 500; color: var(--label-secondary); }
     .onboarding-field input, .onboarding-field select { width: 100%; min-width: 0; height: 32px; padding: 0 9px; border: 1px solid var(--separator-strong); border-radius: var(--r1); background: var(--bg-canvas); color: var(--label-primary); font-size: var(--t3); font-weight: 400; }
     .onboarding-field input:focus-visible, .onboarding-field select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
@@ -669,6 +676,10 @@
     .onboarding-card-status { font-size: var(--t2); color: var(--label-secondary); line-height: 1.4; overflow-wrap: anywhere; }
     .onboarding-card-actions { display: flex; flex-wrap: wrap; gap: 6px; }
     .onboarding-key-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .onboarding-row { display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; border-top: 1px solid var(--separator); padding-top: 14px; }
+    .onboarding-row > span { flex: 1 1 280px; min-width: 0; font-size: var(--t2); color: var(--label-tertiary); line-height: 1.45; }
+    .field-hint { font-size: var(--t2); color: var(--muted); line-height: 1.4; }
+    .quota-grid { display: flex; flex-direction: column; gap: 10px; }
     .onboarding-key-row input { flex: 1 1 140px; min-width: 0; height: 30px; padding: 0 8px; border-radius: var(--r1); border: 1px solid var(--separator-strong); background: var(--bg-elevated); color: var(--label-primary); font: var(--t2) var(--font-mono); }
     .onboarding-key-row input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--bg-selected-soft); }
     .onboarding-card .auth-banner { font-size: var(--t1); }
@@ -1476,6 +1487,7 @@
       .settings-pane { padding: 24px 16px 48px; }
       .settings-row { flex-wrap: wrap; gap: 8px 16px; }
     }
+    select:not([multiple]) { appearance: none; -webkit-appearance: none; line-height: normal; padding-right: 28px !important; background-image: linear-gradient(45deg, transparent 50%, var(--faint) 50%), linear-gradient(135deg, var(--faint) 50%, transparent 50%); background-size: 4px 4px; background-position: calc(100% - 14px) 50%, calc(100% - 10px) 50%; background-repeat: no-repeat; }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
   </style>
 </head>
@@ -5170,15 +5182,52 @@
 
     /* Agent choices for the welcome and onboarding start cards; they set the route
        a new session starts with. */
+    function detectedProviderList() {
+      if (authState.providers && authState.providers.length) return authState.providers;
+      if (packDrawerState.providers && packDrawerState.providers.length) return packDrawerState.providers;
+      if (state.config && state.config.providers && state.config.providers.providers) {
+        return state.config.providers.providers;
+      }
+      return [];
+    }
+
+    function preferredReadyWorker() {
+      var list = detectedProviderList();
+      var readyById = {};
+      list.forEach(function (p) { if (p && p.id && p.available === true) readyById[p.id] = p; });
+      var order = ['claude', 'codex', 'opencode', 'agy', 'claude-oauth', 'antigravity', 'anthropic', 'openai', 'openrouter', 'deepseek', 'ollama'];
+      for (var i = 0; i < order.length; i++) {
+        if (readyById[order[i]]) return order[i];
+      }
+      var rec = state.config && state.config.recommended_worker;
+      return rec || '';
+    }
+
     function populateAgentSelectOptions(sel, selected) {
       if (!sel) return;
       var cfg = state.config || {};
+      var list = detectedProviderList();
+      var byId = {};
+      list.forEach(function (p) { if (p && p.id) byId[p.id] = p; });
       sel.textContent = '';
-      var defOpt = el('option', '', 'Default (' + (cfg.default_worker || 'auto') + ')');
+      var defWorker = cfg.default_worker || 'auto';
+      var defInfo = byId[defWorker];
+      var defLabel = 'Default (' + defWorker + (defInfo && defInfo.available ? ' · ready' : '') + ')';
+      var defOpt = el('option', '', defLabel);
       defOpt.value = '';
       sel.appendChild(defOpt);
-      (cfg.workers || []).forEach(function (w) {
-        var o = el('option', '', w);
+      var workers = (cfg.workers || []).slice();
+      workers.sort(function (a, b) {
+        var ar = byId[a] && byId[a].available ? 0 : (byId[a] && byId[a].cli_installed ? 1 : 2);
+        var br = byId[b] && byId[b].available ? 0 : (byId[b] && byId[b].cli_installed ? 1 : 2);
+        return ar - br;
+      });
+      workers.forEach(function (w) {
+        var info = byId[w];
+        var label = info && info.label ? info.label : w;
+        if (info && info.available) label += ' · ready';
+        else if (info && info.cli_installed) label += ' · sign in';
+        var o = el('option', '', label);
         o.value = w;
         sel.appendChild(o);
       });
@@ -16970,7 +17019,7 @@
     var onboardingState = {
       open: false, complete: true, mode: 'basic', loginBusy: {}, verifyBusy: {},
       keyOpen: {}, keyDrafts: {}, keySaving: {}, banners: {}, refreshing: false,
-      project: '', projectTouched: false, agent: '', connectionsOpen: false, connectionsTouched: false
+      project: '', projectTouched: false, agent: '', agentTouched: false, connectionsOpen: false, connectionsTouched: false
     };
     var ONBOARDING_ADAPTERS = [
       { key: 'claude', title: 'Claude', providerIds: ['claude', 'claude-oauth'], keyProvider: 'anthropic', keyPlaceholder: 'ANTHROPIC_API_KEY' },
@@ -17133,6 +17182,18 @@
       }
     }
 
+    function autoPickReadyOnboardingAgent() {
+      if (onboardingState.agentTouched || onboardingState.agent) return;
+      var cfg = state.config || {};
+      var list = detectedProviderList();
+      if (!list.length) return;
+      var defWorker = cfg.default_worker || '';
+      var defReady = list.some(function (p) { return p && p.id === defWorker && p.available === true; });
+      if (defReady) return;
+      var best = preferredReadyWorker();
+      if (best) onboardingState.agent = best;
+    }
+
     function openOnboardingWizard(mode) {
       onboardingState.open = true;
       onboardingState.mode = mode || 'basic';
@@ -17140,6 +17201,8 @@
       onboardingState.project = getProjectRoot();
       onboardingState.projectTouched = false;
       onboardingState.agent = state.draftRoute ? state.draftRoute.worker : '';
+      onboardingState.agentTouched = !!onboardingState.agent;
+      autoPickReadyOnboardingAgent();
       onboardingState.connectionsTouched = false;
       var initial = onboardingAdapterSummary();
       onboardingState.connectionsOpen = !initial.loaded || initial.ready < initial.total;
@@ -17153,6 +17216,7 @@
       if (dialog) dialog.focus();
       loadAuthData(false).then(function () {
         if (!onboardingState.open) return;
+        autoPickReadyOnboardingAgent();
         if (!onboardingState.connectionsTouched) {
           var next = onboardingAdapterSummary();
           onboardingState.connectionsOpen = !next.loaded || next.ready < next.total;
@@ -17206,10 +17270,57 @@
       var agentSelect = el('select');
       agentSelect.id = 'onboarding-agent';
       populateAgentSelectOptions(agentSelect, onboardingState.agent);
-      agentSelect.addEventListener('change', function () { onboardingState.agent = agentSelect.value; });
+      agentSelect.addEventListener('change', function () {
+        onboardingState.agentTouched = true;
+        onboardingState.agent = agentSelect.value;
+        renderOnboardingWizard();
+      });
       agentField.appendChild(agentSelect);
       fields.appendChild(agentField);
       start.appendChild(fields);
+
+      var allProvs = detectedProviderList();
+      if (allProvs.length) {
+        var readyProvs = allProvs.filter(function (p) { return p && p.available === true; });
+        var installedNeedAuth = allProvs.filter(function (p) { return p && !p.available && p.cli_installed === true; });
+        var det = el('div', 'onboarding-detected');
+        det.id = 'onboarding-detected';
+        var activeWorker = onboardingState.agent || ((state.config && state.config.default_worker) || '');
+        if (readyProvs.length || installedNeedAuth.length) {
+          det.appendChild(el('span', 'onboarding-detected-label', readyProvs.length ? 'Detected & ready:' : 'Detected CLIs:'));
+          readyProvs.forEach(function (p) {
+            var chip = el('button', 'onboarding-detected-chip' + (activeWorker === p.id ? ' is-selected' : ''));
+            chip.type = 'button';
+            chip.title = (p.cli_path ? p.cli_path + ' · ' : '') + (p.status || 'Ready');
+            chip.appendChild(el('span', 'onboarding-detected-dot'));
+            chip.appendChild(el('span', '', p.label || p.id));
+            chip.addEventListener('click', function () {
+              onboardingState.agentTouched = true;
+              onboardingState.agent = p.id;
+              renderOnboardingWizard();
+            });
+            det.appendChild(chip);
+          });
+          installedNeedAuth.forEach(function (p) {
+            var chip = el('button', 'onboarding-detected-chip is-signin');
+            chip.type = 'button';
+            chip.title = (p.cli_path ? p.cli_path + ' · ' : '') + (p.status || 'Installed, sign in required');
+            chip.appendChild(el('span', 'onboarding-detected-dot'));
+            chip.appendChild(el('span', '', (p.label || p.id) + ' (sign in)'));
+            chip.addEventListener('click', function () {
+              onboardingState.connectionsOpen = true;
+              onboardingState.connectionsTouched = true;
+              renderOnboardingWizard();
+              var conn = document.getElementById('onboarding-connections');
+              if (conn) conn.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            });
+            det.appendChild(chip);
+          });
+        } else {
+          det.appendChild(el('span', 'onboarding-detected-empty', 'No local CLI detected yet — sign in or add an API key below.'));
+        }
+        start.appendChild(det);
+      }
 
       var scenarios = el('div', 'onboarding-scenarios');
       ONBOARDING_SCENARIOS.forEach(function (sc, idx) {

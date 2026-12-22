@@ -37,22 +37,30 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
 
 ## Install
 
-### Desktop App (macOS Apple Silicon — Beta)
+### Desktop App (Beta — No Rust Required)
 
-Download the latest beta `.dmg` from [**GitHub Releases**](https://github.com/AlazBatu/dingo/releases/tag/v0.1.0-beta.1), open it, and drag **Dingo.app** into **Applications**.
+Download the installer for your platform from [**GitHub Releases (`v0.1.0-beta.1`)**](https://github.com/AlazBatu/dingo/releases/tag/v0.1.0-beta.1):
 
-> The desktop bundle ships the `dingo` CLI and local voice helpers inside `Dingo.app` — you do **not** need Rust or `dingo` on `PATH`.
->
-> Because `v0.1.0-beta.1` is unsigned, if macOS Gatekeeper blocks first launch run:
-> ```bash
-> xattr -cr /Applications/Dingo.app
-> ```
-> or allow it under **System Settings → Privacy & Security → Open Anyway**.
+- **macOS (Apple Silicon):** Open `dingo-desktop-*-macos-arm64-unsigned.dmg` and drag **Dingo.app** to **Applications**.
+  - Unsigned beta note: if macOS Gatekeeper blocks first launch, run `xattr -cr /Applications/Dingo.app` or allow it in **System Settings → Privacy & Security → Open Anyway**.
+- **Windows (x64):** Run `dingo-desktop-*-windows-x64-unsigned.exe` (current-user NSIS installer, English & Turkish, auto-installs WebView2 if needed).
+  - Unsigned beta note: if Windows SmartScreen prompts, click **More info → Run anyway**.
+- **Linux (x64):** Install the `.deb` or make the `.AppImage` executable and run it.
 
-### CLI Quick Install (macOS Apple Silicon)
+> Desktop bundles ship the `dingo` CLI inside the app — you do **not** need Rust, Visual Studio Build Tools, or `dingo` on `PATH`.
+
+### CLI Quick Install
+
+**macOS / Linux:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.ps1 | iex
 ```
 
 Then start Dingo in any git repository:
@@ -66,17 +74,16 @@ dingo doctor     # inspect installed CLIs, credentials, daemon, Git, and SQLite
 
 ### Build from Source
 
-Requires **Rust 1.92+**, **Git**, and at least one coding CLI or provider API key.
+Requires **Rust 1.92+**, **Git**, and at least one coding CLI or provider API key (plus Visual Studio C++ Build Tools on Windows).
+
+**macOS / Linux:**
 
 ```bash
 git clone https://github.com/AlazBatu/dingo.git
 cd dingo
 
-# CLI (macOS / Linux — atomic install into ~/.cargo/bin/dingo)
-./scripts/install-local.sh
-
-# Desktop app (requires Tauri CLI v2: cargo install tauri-cli --version "^2")
-cd desktop && cargo tauri build
+./scripts/install-local.sh                       # builds & installs CLI atomically
+cd desktop && npx --yes @tauri-apps/cli@2 build  # or: cargo tauri build
 ```
 
 <details>
@@ -85,9 +92,9 @@ cd desktop && cargo tauri build
 ```powershell
 git clone https://github.com/AlazBatu/dingo.git
 cd dingo
-cargo build --release -p dingo-cli
-.\target\release\dingo.exe init
-.\target\release\dingo.exe web
+
+.\scripts\install-local.ps1                      # builds & installs CLI into %USERPROFILE%\.cargo\bin
+cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli from source
 ```
 
 </details>

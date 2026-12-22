@@ -266,16 +266,39 @@ fn install_bin_dirs() -> Vec<PathBuf> {
             dirs.extend(nvm_bin_dirs(&root));
         }
         if let Some(home) = home {
-            for rel in [".local/bin", ".bun/bin", ".cargo/bin"] {
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".antigravity/antigravity/bin",
+                ".volta/bin",
+                ".npm-global/bin",
+                ".bun/bin",
+                ".cargo/bin",
+            ] {
                 dirs.push(home.join(rel));
             }
         }
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+        dirs.extend(
+            [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/opt/local/bin",
+                "/usr/bin",
+            ]
+            .map(PathBuf::from),
+        );
     }
     #[cfg(windows)]
     {
         if let Some(home) = home {
-            for rel in [".local/bin", ".opencode/bin", ".bun/bin", ".cargo/bin"] {
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".volta/bin",
+                ".bun/bin",
+                ".cargo/bin",
+                "scoop/shims",
+            ] {
                 dirs.push(home.join(rel));
             }
         }
@@ -286,6 +309,9 @@ fn install_bin_dirs() -> Vec<PathBuf> {
                 dirs.push(base.join("Programs"));
                 dirs.push(base.join("Microsoft").join("WinGet").join("Links"));
             }
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(program_data).join("chocolatey").join("bin"));
         }
     }
     dirs
