@@ -28,14 +28,13 @@
 //! Project hooks load only while their exact content matches an approval recorded for that
 //! project with `dingo trust approve hook`; otherwise they are skipped with a warning.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,7 +43,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::process::{configure_process_group, spawn_command, ChildProcessGroupGuard};
-use crate::trust::{approve_trust, check_trust, TrustDecision, TrustEntry, TrustKind};
+use crate::trust::{approve_trust, check_trust, warn_once, TrustDecision, TrustEntry, TrustKind};
 
 /// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
@@ -398,8 +397,6 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, HooksConfigError> {
 /// Returns `None` when no hooks apply or the config cannot be loaded. Skipped project hooks are
 /// reported once per process for each distinct file content, so per-tool-call loads stay quiet.
 pub fn load_for_run(project_dir: &Path, data_dir: &Path) -> Option<HooksConfig> {
-    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
     let loaded = match HooksConfig::load(project_dir, data_dir) {
         Ok(loaded) => loaded,
         Err(err) => {
@@ -408,19 +405,12 @@ pub fn load_for_run(project_dir: &Path, data_dir: &Path) -> Option<HooksConfig> 
         }
     };
     if let Some(skipped) = &loaded.skipped {
-        let message = skipped.to_string();
         let current_sha = match &skipped.decision {
             TrustDecision::Untrusted { current_sha256 }
             | TrustDecision::Changed { current_sha256, .. } => current_sha256.as_str(),
             TrustDecision::Trusted => "",
         };
-        let first = WARNED
-            .lock()
-            .map(|mut warned| warned.insert(format!("{message}\0{current_sha}")))
-            .unwrap_or(true);
-        if first {
-            eprintln!("dingo: {message}");
-        }
+        warn_once(&skipped.to_string(), current_sha);
     }
     (!loaded.config.is_empty()).then_some(loaded.config)
 }

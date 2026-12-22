@@ -1050,9 +1050,10 @@ enum TrustAction {
     },
     /// Approve (or re-approve) an artifact's current contents for one project.
     Approve {
-        /// Artifact kind: hook (the project's .dingo/hooks.toml), mcp, or skill.
+        /// Artifact kind: hook, config, or permissions (the project's .dingo/hooks.toml,
+        /// config.toml, or permissions.toml), mcp, or skill.
         kind: String,
-        /// MCP server name for `mcp`, file path for `skill`; `hook` takes none.
+        /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
         target: Option<String>,
         /// Project root the approval binds to (defaults to the current directory).
         #[arg(long)]
@@ -1063,9 +1064,9 @@ enum TrustAction {
     },
     /// Remove a recorded approval.
     Revoke {
-        /// Artifact kind: hook, mcp, or skill.
+        /// Artifact kind: hook, config, permissions, mcp, or skill.
         kind: String,
-        /// MCP server name for `mcp`, file path for `skill`; `hook` takes none.
+        /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
         target: Option<String>,
         /// Project root the approval is bound to (defaults to the current directory).
         #[arg(long)]
@@ -5998,14 +5999,17 @@ fn handle_maintenance(
     }
 }
 
-/// Parses a trust kind argument (`hook`, `mcp`, `skill`, including plural spellings).
+/// Parses a trust kind argument (`hook`, `config`, `permissions`, `mcp`, `skill`,
+/// including plural spellings).
 fn parse_trust_kind(raw: &str) -> Result<TrustKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hook" | "hooks" => Ok(TrustKind::Hook),
+        "config" | "config.toml" => Ok(TrustKind::Config),
+        "permissions" | "permission" | "permissions.toml" => Ok(TrustKind::Permissions),
         "mcp" | "mcps" | "mcp-server" | "mcp_server" => Ok(TrustKind::Mcp),
         "skill" | "skills" => Ok(TrustKind::Skill),
         other => Err(format!(
-            "invalid trust kind '{other}'; expected hook, mcp, or skill"
+            "invalid trust kind '{other}'; expected hook, config, permissions, mcp, or skill"
         )),
     }
 }
@@ -6015,6 +6019,8 @@ fn trust_kind_label(kind: TrustKind) -> &'static str {
         TrustKind::Hook => "hook",
         TrustKind::Mcp => "mcp",
         TrustKind::Skill => "skill",
+        TrustKind::Config => "config",
+        TrustKind::Permissions => "permissions",
     }
 }
 
@@ -6041,15 +6047,17 @@ fn trust_key(
         let root = project.clone().unwrap_or_else(|| cwd.to_path_buf());
         fs::canonicalize(&root).unwrap_or(root)
     };
+    let file = kind.project_file().unwrap_or_default();
     match (kind, target) {
-        (TrustKind::Hook, None) => Ok((
-            Some(project_root()),
-            dingo_core::hooks::PROJECT_HOOKS_REL_PATH.to_owned(),
-        )),
-        (TrustKind::Hook, Some(target)) => Err(format!(
-            "hook approvals take no path (got '{target}'); they cover <project>/{}",
-            dingo_core::hooks::PROJECT_HOOKS_REL_PATH
-        )),
+        (TrustKind::Hook | TrustKind::Config | TrustKind::Permissions, None) => {
+            Ok((Some(project_root()), file.to_owned()))
+        }
+        (TrustKind::Hook | TrustKind::Config | TrustKind::Permissions, Some(target)) => {
+            Err(format!(
+                "{} approvals take no path (got '{target}'); they cover <project>/{file}",
+                trust_kind_label(kind)
+            ))
+        }
         (TrustKind::Mcp, Some(name)) => Ok((Some(project_root()), name)),
         (TrustKind::Skill, Some(path)) if project.is_none() => {
             let path = cwd.join(path);
@@ -6119,11 +6127,10 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             let kind = parse_trust_kind(&kind)?;
             let (project, path) = trust_key(kind, target, project, cwd)?;
             let entry = match (kind, project) {
-                (TrustKind::Hook, Some(project)) => {
-                    dingo_core::hooks::approve_project_hooks(&project, data_dir, label, now_ms())
-                        .map_err(|e| {
-                            format!("cannot approve {}: {e}", project.join(&path).display())
-                        })?
+                (kind, Some(project)) if kind.project_file().is_some() => {
+                    trust::approve_project_file(data_dir, kind, &project, label, now_ms()).map_err(
+                        |e| format!("cannot approve {}: {e}", project.join(&path).display()),
+                    )?
                 }
                 (TrustKind::Mcp, Some(project)) => {
                     let cfg = dingo_core::mcp::find_server(&project, &path)
@@ -7436,6 +7443,14 @@ mod tests {
         assert_eq!(parse_trust_kind("HOOKS").expect("hooks"), TrustKind::Hook);
         assert_eq!(parse_trust_kind("mcp").expect("mcp"), TrustKind::Mcp);
         assert_eq!(parse_trust_kind("Skill").expect("skill"), TrustKind::Skill);
+        assert_eq!(
+            parse_trust_kind("config").expect("config"),
+            TrustKind::Config
+        );
+        assert_eq!(
+            parse_trust_kind("permissions").expect("permissions"),
+            TrustKind::Permissions
+        );
         assert!(parse_trust_kind("plugin").is_err());
     }
 

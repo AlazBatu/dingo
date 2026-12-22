@@ -1,4 +1,5 @@
-//! Content-addressed trust store for hooks, MCP server definitions, and skills.
+//! Content-addressed trust store for hooks, MCP server definitions, skills, and the
+//! project's `.dingo/config.toml` and `.dingo/permissions.toml`.
 //!
 //! Every trusted artifact is recorded by `(kind, project, path)` together with
 //! the SHA-256 of the exact bytes the user approved. `project` is the
@@ -25,6 +26,23 @@ pub enum TrustKind {
     Hook,
     Mcp,
     Skill,
+    /// `<project>/.dingo/config.toml`: its hook commands and sandbox loosening.
+    Config,
+    /// `<project>/.dingo/permissions.toml`: rules that loosen the user's policy.
+    Permissions,
+}
+
+impl TrustKind {
+    /// The project file a whole-file approval of this kind covers, relative to the project
+    /// root; `None` for kinds approved per server or per path.
+    pub const fn project_file(self) -> Option<&'static str> {
+        match self {
+            Self::Hook => Some(".dingo/hooks.toml"),
+            Self::Config => Some(".dingo/config.toml"),
+            Self::Permissions => Some(".dingo/permissions.toml"),
+            Self::Mcp | Self::Skill => None,
+        }
+    }
 }
 
 /// One recorded approval.
@@ -398,6 +416,62 @@ pub fn approve_trust(
     entries.push(entry.clone());
     save_trust_entries(data_dir, &entries)?;
     Ok(entry)
+}
+
+/// Approves the current bytes of the project file `kind` covers, for `project_root` only.
+pub fn approve_project_file(
+    data_dir: &Path,
+    kind: TrustKind,
+    project_root: &Path,
+    label: Option<String>,
+    now_ms: i64,
+) -> io::Result<TrustEntry> {
+    let rel = kind.project_file().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{kind:?} approvals do not cover a project file"),
+        )
+    })?;
+    let content = fs::read(project_root.join(rel))?;
+    approve_trust(
+        data_dir,
+        kind,
+        Some(project_root),
+        rel,
+        &content,
+        label,
+        now_ms,
+    )
+}
+
+/// Whether `content` matches the approval of `kind`'s project file for `project_root`.
+/// `content` may come from a copy of that file, such as a run's worktree. A trust store
+/// that cannot be read counts as no approval.
+pub fn is_project_file_trusted(
+    data_dir: &Path,
+    kind: TrustKind,
+    project_root: &Path,
+    content: &[u8],
+) -> bool {
+    kind.project_file().is_some_and(|rel| {
+        check_trust(data_dir, kind, Some(project_root), rel, content)
+            .is_ok_and(|decision| decision.is_trusted())
+    })
+}
+
+/// Prints `message` on stderr once per process for each `(message, content_sha256)` pair,
+/// so repeated loads of one unapproved file stay quiet until the file changes.
+pub fn warn_once(message: &str, content_sha256: &str) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let key = format!("{message}\0{content_sha256}");
+    let first = WARNED
+        .lock()
+        .map(|mut warned| warned.insert(key))
+        .unwrap_or(true);
+    if first {
+        eprintln!("dingo: {message}");
+    }
 }
 
 /// Removes approval for `(kind, project, path)`. Returns `true` when something was removed.
