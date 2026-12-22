@@ -17033,15 +17033,18 @@
     ];
 
     function onboardingFindProvider(def) {
-      var list = (authState.providers && authState.providers.length)
-        ? authState.providers
-        : (packDrawerState.providers || []);
+      var list = detectedProviderList();
+      var fallback = null;
       for (var k = 0; k < def.providerIds.length; k++) {
         for (var i = 0; i < list.length; i++) {
-          if (list[i] && list[i].id === def.providerIds[k]) return list[i];
+          var p = list[i];
+          if (p && p.id === def.providerIds[k]) {
+            if (p.available === true) return p;
+            if (!fallback) fallback = p;
+          }
         }
       }
-      return null;
+      return fallback;
     }
 
     function onboardingAdapterSummary() {

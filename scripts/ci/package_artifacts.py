@@ -238,7 +238,12 @@ def _candidate_bundles(kind: str, source: Path) -> list[Path]:
     if kind == "deb":
         return [path for path in files if path.suffix.lower() == ".deb"]
     if kind == "appimage":
-        return [path for path in files if path.suffix.lower() == ".appimage"]
+        return [
+            path
+            for path in files
+            if path.suffix.lower() == ".appimage"
+            and "tools" not in [p.lower() for p in path.relative_to(source).parts[:-1]]
+        ]
     if kind == "nsis":
         matches = []
         for path in files:

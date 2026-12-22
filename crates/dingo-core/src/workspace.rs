@@ -541,7 +541,17 @@ fn merge_locked(
         let merge_msg = format!("Merge {branch_name} via Dingo");
         if let Err(err) = run_git(
             repo_root,
-            &["merge", "--no-ff", branch_name, "-m", &merge_msg],
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "merge",
+                "--no-ff",
+                branch_name,
+                "-m",
+                &merge_msg,
+            ],
         ) {
             if run_git(repo_root, &["merge", "--abort"]).is_err() {
                 let _ = run_git(repo_root, &["reset", "--merge"]);
@@ -702,7 +712,17 @@ pub fn process_merge_queue(
             }
         };
         if item.worktree_path.exists() {
-            if let Err(err) = run_git(&item.worktree_path, &["rebase", &item.base_branch]) {
+            if let Err(err) = run_git(
+                &item.worktree_path,
+                &[
+                    "-c",
+                    "user.name=dingo",
+                    "-c",
+                    "user.email=dingo@local",
+                    "rebase",
+                    &item.base_branch,
+                ],
+            ) {
                 let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
                 outcomes.push(MergeQueueOutcome {
                     run_id: item.run_id.clone(),
