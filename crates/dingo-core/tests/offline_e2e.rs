@@ -17,6 +17,9 @@ use dingo_core::permissions::PermissionPolicy;
 use dingo_core::store::SqliteStore;
 use dingo_core::workspace::MergePolicy;
 
+#[path = "common/isolated_home.rs"]
+mod isolated_home;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
