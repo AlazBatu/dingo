@@ -3249,22 +3249,23 @@ fn visible_run_ids(state: &AttachState) -> Vec<String> {
 #[test]
 fn p_toggles_the_selected_project_group_and_snaps_the_selection() {
     let dir = unique_temp_dir("collapsed-projects");
-    let mut state =
-        AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude).with_data_dir(dir.clone());
+    let alpha = std::env::temp_dir().join("dingo-alpha");
+    let beta = std::env::temp_dir().join("dingo-beta");
+    let alpha_str = alpha.to_string_lossy().into_owned();
+    let beta_str = beta.to_string_lossy().into_owned();
+    let mut state = AttachState::new(alpha.clone(), CliKind::Claude).with_data_dir(dir.clone());
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     state.runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-        sess_run("b2", None, "/tmp/beta"),
+        sess_run("a1", None, &alpha_str),
+        sess_run("b1", None, &beta_str),
+        sess_run("b2", None, &beta_str),
     ];
     state.all_runs = state.runs.clone();
     state.selected_idx = 0;
 
     press(&mut state, &mut writer, KeyCode::Char('p'));
-    assert!(state
-        .collapsed_projects
-        .contains(&PathBuf::from("/tmp/alpha")));
+    assert!(state.collapsed_projects.contains(&alpha));
     assert_eq!(
         state.selected_run_id().as_deref(),
         Some("b1"),
@@ -3288,14 +3289,11 @@ fn p_toggles_the_selected_project_group_and_snaps_the_selection() {
         .and_then(|v| v.as_array())
         .expect("collapsed_projects key");
     assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].as_str(), Some("/tmp/alpha"));
+    assert_eq!(saved[0].as_str(), Some(alpha_str.as_str()));
 
     // Collapsing the only remaining open group is refused so the list is never run-less.
     press(&mut state, &mut writer, KeyCode::Char('p'));
-    assert_eq!(
-        state.collapsed_projects,
-        HashSet::from([PathBuf::from("/tmp/alpha")])
-    );
+    assert_eq!(state.collapsed_projects, HashSet::from([alpha]));
     assert!(state
         .banner
         .as_deref()

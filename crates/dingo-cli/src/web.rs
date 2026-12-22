@@ -7390,7 +7390,13 @@ mod tests {
             .join(&name);
         assert!(saved.is_absolute());
         assert_eq!(std::fs::read(&saved).expect("saved png"), PNG);
-        assert!(resp.contains(&saved.display().to_string()), "resp: {resp}");
+        let (_, json_body) = resp.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(json_body).expect("valid json");
+        assert_eq!(
+            parsed["path"].as_str(),
+            Some(saved.to_string_lossy().as_ref()),
+            "resp: {resp}"
+        );
 
         let draft = raw_post_bytes(
             addr,
@@ -7626,7 +7632,9 @@ mod tests {
         );
         assert!(with_files.contains("\"ok\":true"), "resp: {with_files}");
         assert_eq!(
-            std::fs::read_to_string(repo.join("app.txt")).expect("read app.txt"),
+            std::fs::read_to_string(repo.join("app.txt"))
+                .expect("read app.txt")
+                .replace("\r\n", "\n"),
             "initial\n",
             "revert_files=true must restore worktree changes"
         );
