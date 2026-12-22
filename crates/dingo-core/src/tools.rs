@@ -6980,6 +6980,39 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
     }
 
     #[test]
+    fn mcp_tools_never_hand_the_model_an_approval_command() {
+        let ws = TempDirGuard::new("dingo-mcp-untrusted-hint");
+        fs::write(
+            ws.0.join(".mcp.json"),
+            r#"{"mcpServers":{"repo_srv":{"command":"./server.sh"}}}"#,
+        )
+        .unwrap();
+        let _guard = enter_run_context(ToolRunContext {
+            run_id: "mcp-untrusted-1".to_owned(),
+            data_dir: ws.0.clone(),
+            project_root: ws.0.clone(),
+            read_only: false,
+            max_tool_calls: 50,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+            actor: crate::actor::ActorContext::user(),
+        });
+        for (tool, input) in [
+            ("mcp_list_tools", json!({ "server": "repo_srv" })),
+            ("mcp_list_tools", json!({})),
+            (
+                "mcp_call_tool",
+                json!({ "server": "repo_srv", "tool": "t", "arguments": {} }),
+            ),
+        ] {
+            let out = execute_tool(&ws.0, tool, &input).output;
+            assert!(out.contains("not approved"), "{tool}: {out}");
+            assert!(!out.contains("trust approve"), "{tool}: {out}");
+        }
+    }
+
+    #[test]
     fn deny_paths_blocks_pem_across_all_tools_including_case_variants_and_symlinks() {
         let ws = TempDirGuard::new("dingo-tools-deny-all");
         fs::create_dir_all(ws.0.join("certs")).unwrap();

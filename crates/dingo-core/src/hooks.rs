@@ -959,6 +959,40 @@ command = "   "
     }
 
     #[test]
+    fn a_broken_project_side_never_drops_the_users_global_hooks() {
+        let body = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"local\"\n";
+        type Break = fn(&Path, &Path);
+        let cases: [(&str, Break); 4] = [
+            ("hooks.toml is a directory", |project, _| {
+                fs::create_dir_all(project.join(PROJECT_HOOKS_REL_PATH)).unwrap();
+            }),
+            (".dingo is a file", |project, _| {
+                fs::write(project.join(".dingo"), "").unwrap();
+            }),
+            ("the approved file does not parse", |project, data| {
+                write_hooks_file(project, "not toml [");
+                approve_project_hooks(project, data);
+            }),
+            ("the trust store is corrupt", |project, data| {
+                write_hooks_file(project, "[[hooks]]\nevent = \"OnStop\"\ncommand = \"x\"\n");
+                fs::write(data.join("trust.json"), "{ corrupt").unwrap();
+            }),
+        ];
+        for (case, break_project) in cases {
+            let project = TempDirGuard::new("dingo-hooks-broken");
+            let home = TempDirGuard::new("dingo-hooks-broken-home");
+            let data = TempDirGuard::new("dingo-hooks-broken-data");
+            write_hooks_file(&home.0, &body.replace("local", "global"));
+            break_project(&project.0, &data.0);
+
+            let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0)
+                .unwrap_or_else(|err| panic!("{case}: {err}"));
+            assert_eq!(commands(&loaded.config), vec!["global"], "{case}");
+            assert!(loaded.skipped.is_some(), "{case} must be reported");
+        }
+    }
+
+    #[test]
     fn approving_hooks_in_one_project_does_not_trust_identical_hooks_in_another() {
         let approved = TempDirGuard::new("dingo-hooks-approved");
         let cloned = TempDirGuard::new("dingo-hooks-cloned");
