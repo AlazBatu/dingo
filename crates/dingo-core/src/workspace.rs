@@ -1553,6 +1553,71 @@ mod tests {
     }
 
     #[test]
+    fn rewind_restores_dirty_checkpoint_files_without_moving_the_branch_onto_it() {
+        let repo = TempDirGuard::new("dingo-cp-head");
+        let git = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
+            full.extend_from_slice(args);
+            run_git(&repo.0, &full).expect("git")
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.0.join("a.txt"), "v1\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let base = git(&["rev-parse", "HEAD"]);
+
+        fs::write(repo.0.join("a.txt"), "v2\n").expect("modify");
+        fs::write(repo.0.join("new.txt"), "untracked\n").expect("untracked");
+        let cp = create_checkpoint(&repo.0, "run-head-1", 1).expect("checkpoint");
+
+        fs::write(repo.0.join("a.txt"), "agent\n").expect("agent edit");
+        fs::write(repo.0.join("junk.txt"), "junk\n").expect("agent file");
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "agent turn"]);
+
+        rewind_to_checkpoint(&repo.0, &cp.commit_sha).expect("rewind");
+
+        assert_eq!(fs::read_to_string(repo.0.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            fs::read_to_string(repo.0.join("new.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(!repo.0.join("junk.txt").exists());
+        assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        assert!(!git(&["log", "--format=%s", "main"]).contains("dingo checkpoint"));
+        assert_eq!(
+            git(&["status", "--porcelain"]),
+            "M a.txt\n?? new.txt".to_owned()
+        );
+    }
+
+    #[test]
+    fn rewind_refuses_a_directory_that_is_not_the_worktree_root() {
+        let repo = TempDirGuard::new("dingo-cp-subdir");
+        let git = |args: &[&str]| {
+            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
+            full.extend_from_slice(args);
+            run_git(&repo.0, &full).expect("git")
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.0.join("a.txt"), "v1\n").expect("write");
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let cp = create_checkpoint(&repo.0, "run-sub-1", 1).expect("checkpoint");
+        fs::write(repo.0.join("a.txt"), "user work\n").expect("user edit");
+        fs::write(repo.0.join("mine.txt"), "mine\n").expect("user file");
+        let stale = repo.0.join("stale-worktree");
+        fs::create_dir(&stale).expect("stale dir");
+
+        assert!(rewind_to_checkpoint(&stale, &cp.commit_sha).is_err());
+        assert_eq!(
+            fs::read_to_string(repo.0.join("a.txt")).unwrap(),
+            "user work\n"
+        );
+        assert!(repo.0.join("mine.txt").exists());
+    }
+
+    #[test]
     fn squash_merge_and_merge_queue_rebase_two_worktrees_cleanly() {
         let repo_dir = TempDirGuard::new("dingo-mq-repo");
         let data_dir = TempDirGuard::new("dingo-mq-data");

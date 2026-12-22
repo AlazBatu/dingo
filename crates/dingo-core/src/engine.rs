@@ -5970,6 +5970,156 @@ mod tests {
         assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "initial\n");
     }
 
+    fn git_stdout(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// An isolated run whose worker edited `app.txt` in its worktree, with a turn-1 checkpoint.
+    fn isolated_run_with_checkpoint(
+        store: &SqliteStore,
+        repo: &Path,
+        data_dir: &Path,
+    ) -> RunRecord {
+        git_ok(repo, &["init", "-b", "main"]);
+        fs::write(repo.join("app.txt"), "initial\n").expect("write app.txt");
+        git_ok(repo, &["add", "."]);
+        git_ok(
+            repo,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let mut worker = ScriptedAdapter::new(
+            CliKind::OpenCode,
+            vec![vec![AgentEvent::TextDelta {
+                text: "Modified app.txt".to_owned(),
+            }]],
+        );
+        worker.write_file_on_call = Some(("app.txt", "changed\n"));
+        let run = execute_run(
+            store,
+            &worker,
+            None,
+            &RunOptions {
+                actor: crate::actor::ActorContext::user(),
+                project_root: repo.to_path_buf(),
+                data_dir: data_dir.to_path_buf(),
+                parent_run_id: None,
+                role_name: "worker".to_owned(),
+                prompt: "Modify app".to_owned(),
+                worker: CliKind::OpenCode,
+                reviewer: None,
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: true,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify_commands: vec![],
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            },
+            &mut |_| {},
+        )
+        .expect("run");
+        assert!(run.worktree_path.is_some(), "run must be isolated");
+        assert!(!store.list_checkpoints(&run.id).unwrap().is_empty());
+        run
+    }
+
+    /// User state in the main checkout that a rewind must never touch.
+    fn dirty_project_root(repo: &Path) -> (String, String) {
+        fs::write(repo.join("later.txt"), "later\n").expect("write later");
+        git_ok(repo, &["add", "later.txt"]);
+        git_ok(
+            repo,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@local",
+                "commit",
+                "-m",
+                "later user commit",
+            ],
+        );
+        fs::write(repo.join("app.txt"), "uncommitted user edit\n").expect("edit app");
+        fs::write(repo.join("notes.txt"), "untracked notes\n").expect("write notes");
+        (
+            git_stdout(repo, &["rev-parse", "HEAD"]),
+            git_stdout(repo, &["status", "--porcelain"]),
+        )
+    }
+
+    fn assert_project_root_untouched(repo: &Path, head: &str, status: &str) {
+        assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_stdout(repo, &["status", "--porcelain"]), status);
+        assert_eq!(
+            fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "uncommitted user edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("notes.txt")).unwrap(),
+            "untracked notes\n"
+        );
+        assert!(repo.join("later.txt").exists());
+    }
+
+    #[test]
+    fn rewinding_a_merged_run_refuses_and_leaves_the_main_checkout_alone() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo = TempDirGuard::new("dingo-rew-merged-repo");
+        let data = TempDirGuard::new("dingo-rew-merged-data");
+        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
+        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
+
+        crate::workspace::merge_worktree_branch_with_options(
+            &repo.0,
+            run.worktree_path.as_deref(),
+            run.branch_name.as_deref().unwrap(),
+            run.base_branch.as_deref().unwrap(),
+            false,
+        )
+        .expect("merge");
+        store.clear_worktree(&run.id).expect("clear worktree");
+        let (head, status) = dirty_project_root(&repo.0);
+        let run = store.get_run(&run.id).unwrap().unwrap();
+
+        assert!(rewind_run_with_options(&store, &run.id, 1, true).is_err());
+        assert_project_root_untouched(&repo.0, &head, &status);
+        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint)).is_err());
+        assert_project_root_untouched(&repo.0, &head, &status);
+    }
+
+    #[test]
+    fn rewinding_a_run_whose_worktree_was_deleted_refuses() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo = TempDirGuard::new("dingo-rew-gone-repo");
+        let data = TempDirGuard::new("dingo-rew-gone-data");
+        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
+        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
+        fs::remove_dir_all(run.worktree_path.as_ref().unwrap()).expect("delete worktree");
+        let (head, status) = dirty_project_root(&repo.0);
+
+        assert!(rewind_run_with_options(&store, &run.id, 1, true).is_err());
+        assert_project_root_untouched(&repo.0, &head, &status);
+        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint)).is_err());
+        assert_project_root_untouched(&repo.0, &head, &status);
+    }
+
     #[test]
     fn rewind_run_with_options_chat_only_keeps_files_and_revert_restores_them() {
         let store = SqliteStore::open_in_memory().expect("open store");
