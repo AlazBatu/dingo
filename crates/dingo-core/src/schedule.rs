@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::trust::{read_approved_project_file, warn_once, TrustKind};
+
 /// A parsed 5-field cron expression (`minute hour day-of-month month day-of-week`).
 ///
 /// Each field supports `*`, lists (`a,b`), ranges (`a-b`), and steps
@@ -192,8 +194,25 @@ pub fn load_jobs(project_root: &Path) -> Result<Vec<Job>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let parsed: SchedulesFile =
-        toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    parse_jobs(&raw, project_root)
+}
+
+/// [`load_jobs`] for starting them: an error unless the user approved the file, since each
+/// job sends its prompt to an agent without asking.
+pub fn load_approved_jobs(project_root: &Path, data_dir: &Path) -> Result<Vec<Job>, String> {
+    match read_approved_project_file(data_dir, TrustKind::Schedules, project_root)? {
+        Some(raw) => parse_jobs(&raw, project_root),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_jobs(raw: &str, project_root: &Path) -> Result<Vec<Job>, String> {
+    let parsed: SchedulesFile = toml::from_str(raw).map_err(|e| {
+        format!(
+            "invalid {}: {e}",
+            project_root.join(".dingo/schedules.toml").display()
+        )
+    })?;
     Ok(parsed.job)
 }
 
@@ -252,8 +271,12 @@ pub fn collect_due_jobs_for_projects(
     }
     let mut due = Vec::new();
     for project in projects {
-        let Ok(jobs) = load_jobs(project) else {
-            continue;
+        let jobs = match load_approved_jobs(project, data_dir) {
+            Ok(jobs) => jobs,
+            Err(err) => {
+                warn_once(&format!("skipping scheduled jobs: {err}"), "");
+                continue;
+            }
         };
         for job in due_jobs(&jobs, last_check, now_secs) {
             due.push((project.clone(), job.clone()));
@@ -519,7 +542,15 @@ worker = "claude"
         assert!(first.is_empty());
         assert_eq!(read_last_check(&data_dir), Some(100));
 
-        // Second call crosses 3600s -> fires the hourly job once.
+        // Second call crosses 3600s, but nobody approved the repo's schedule.
+        let unapproved =
+            collect_due_jobs_for_projects(&data_dir, std::slice::from_ref(&project), 3601);
+        assert!(unapproved.is_empty(), "a repo schedule needs approval");
+        write_last_check(&data_dir, 100).expect("rewind checkpoint");
+        crate::trust::approve_project_file(&data_dir, TrustKind::Schedules, &project, None, 1)
+            .expect("approve schedules");
+
+        // Once approved, the hourly job fires once.
         let second = collect_due_jobs_for_projects(&data_dir, std::slice::from_ref(&project), 3605);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].1.name, "hourly");

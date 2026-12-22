@@ -1053,8 +1053,8 @@ enum TrustAction {
     },
     /// Approve (or re-approve) an artifact's current contents for one project.
     Approve {
-        /// Artifact kind: hook, config, or permissions (the project's .dingo/hooks.toml,
-        /// config.toml, or permissions.toml), mcp, or skill.
+        /// Artifact kind: hook, config, permissions, schedules, or maintenance (the project's
+        /// .dingo/hooks.toml, config.toml, and so on), mcp, or skill.
         kind: String,
         /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
         target: Option<String>,
@@ -1067,7 +1067,7 @@ enum TrustAction {
     },
     /// Remove a recorded approval.
     Revoke {
-        /// Artifact kind: hook, config, permissions, mcp, or skill.
+        /// Artifact kind: hook, config, permissions, schedules, maintenance, mcp, or skill.
         kind: String,
         /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
         target: Option<String>,
@@ -5840,9 +5840,10 @@ fn handle_maintenance(
     action: MaintenanceAction,
 ) -> Result<ExitCode, String> {
     use dingo_core::maintenance::{
-        compute_maintenance_status, detect_maintenance_checks, load_maintenance_config,
-        load_maintenance_history, maintenance_config_path, record_maintenance_result,
-        run_maintenance_check, save_maintenance_config, MaintenanceCategory, MaintenanceConfig,
+        compute_maintenance_status, detect_maintenance_checks, load_approved_maintenance_config,
+        load_maintenance_config, load_maintenance_history, maintenance_config_path,
+        record_maintenance_result, run_maintenance_check, save_approved_maintenance_config,
+        save_maintenance_config, MaintenanceCategory, MaintenanceConfig,
     };
 
     let now_unix = std::time::SystemTime::now()
@@ -5905,7 +5906,7 @@ fn handle_maintenance(
             timeout,
             json,
         } => {
-            let cfg = load_maintenance_config(cwd)?;
+            let cfg = load_approved_maintenance_config(cwd, data_dir)?;
             let history = load_maintenance_history(data_dir, cwd);
             let status_items = compute_maintenance_status(&cfg.checks, &history, now_unix);
             let cat_filter = match category.as_deref() {
@@ -5978,7 +5979,12 @@ fn handle_maintenance(
             }
             let checks = detect_maintenance_checks(cwd);
             let cfg = MaintenanceConfig { checks };
-            save_maintenance_config(cwd, &cfg)?;
+            // An agent may write this file, but only the user approves it.
+            if env::var_os("DINGO_RUN_ID").is_none() {
+                save_approved_maintenance_config(cwd, data_dir, &cfg)?;
+            } else {
+                save_maintenance_config(cwd, &cfg)?;
+            }
             if json {
                 let payload = serde_json::json!({
                     "ok": true,
@@ -6001,28 +6007,19 @@ fn handle_maintenance(
     }
 }
 
-/// Parses a trust kind argument (`hook`, `config`, `permissions`, `mcp`, `skill`,
-/// including plural spellings).
+/// Parses a trust kind argument, including plural spellings and file names.
 fn parse_trust_kind(raw: &str) -> Result<TrustKind, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hook" | "hooks" => Ok(TrustKind::Hook),
         "config" | "config.toml" => Ok(TrustKind::Config),
         "permissions" | "permission" | "permissions.toml" => Ok(TrustKind::Permissions),
+        "schedules" | "schedule" | "schedules.toml" => Ok(TrustKind::Schedules),
+        "maintenance" | "maintenance.toml" => Ok(TrustKind::Maintenance),
         "mcp" | "mcps" | "mcp-server" | "mcp_server" => Ok(TrustKind::Mcp),
         "skill" | "skills" => Ok(TrustKind::Skill),
         other => Err(format!(
-            "invalid trust kind '{other}'; expected hook, config, permissions, mcp, or skill"
+            "invalid trust kind '{other}'; expected hook, config, permissions, schedules, maintenance, mcp, or skill"
         )),
-    }
-}
-
-fn trust_kind_label(kind: TrustKind) -> &'static str {
-    match kind {
-        TrustKind::Hook => "hook",
-        TrustKind::Mcp => "mcp",
-        TrustKind::Skill => "skill",
-        TrustKind::Config => "config",
-        TrustKind::Permissions => "permissions",
     }
 }
 
@@ -6049,40 +6046,30 @@ fn trust_key(
         let root = project.clone().unwrap_or_else(|| cwd.to_path_buf());
         fs::canonicalize(&root).unwrap_or(root)
     };
-    let file = kind.project_file().unwrap_or_default();
-    match (kind, target) {
-        (TrustKind::Hook | TrustKind::Config | TrustKind::Permissions, None) => {
-            Ok((Some(project_root()), file.to_owned()))
-        }
-        (TrustKind::Hook | TrustKind::Config | TrustKind::Permissions, Some(target)) => {
-            Err(format!(
-                "{} approvals take no path (got '{target}'); they cover <project>/{file}",
-                trust_kind_label(kind)
-            ))
-        }
-        (TrustKind::Mcp, Some(name)) => Ok((Some(project_root()), name)),
-        (TrustKind::Skill, Some(path)) if project.is_none() => {
+    match (kind.project_file(), kind, target) {
+        (Some(file), _, None) => Ok((Some(project_root()), file.to_owned())),
+        (Some(file), _, Some(target)) => Err(format!(
+            "{} approvals take no path (got '{target}'); they cover <project>/{file}",
+            kind.as_str()
+        )),
+        (None, TrustKind::Mcp, Some(name)) => Ok((Some(project_root()), name)),
+        (None, TrustKind::Mcp, None) => Err("mcp approvals need a server name".to_owned()),
+        (None, _, Some(path)) if project.is_none() => {
             let path = cwd.join(path);
             let path = fs::canonicalize(&path).unwrap_or(path);
             Ok((None, path.to_string_lossy().into_owned()))
         }
-        (TrustKind::Skill, Some(_)) => {
+        (None, _, Some(_)) => {
             Err("skill approvals are bound to the file path, not a project".to_owned())
         }
-        (TrustKind::Mcp, None) => Err("mcp approvals need a server name".to_owned()),
-        (TrustKind::Skill, None) => Err("skill approvals need a file path".to_owned()),
+        (None, _, None) => Err("skill approvals need a file path".to_owned()),
     }
 }
 
 fn describe_trust_entry(entry: &TrustEntry) -> String {
     match &entry.project {
-        Some(project) => format!(
-            "{} {} in {}",
-            trust_kind_label(entry.kind),
-            entry.path,
-            project
-        ),
-        None => format!("{} {}", trust_kind_label(entry.kind), entry.path),
+        Some(project) => format!("{} {} in {}", entry.kind.as_str(), entry.path, project),
+        None => format!("{} {}", entry.kind.as_str(), entry.path),
     }
 }
 
@@ -6187,9 +6174,9 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             let (project, path) = trust_key(kind, target, project, cwd)?;
             let what = match &project {
                 Some(project) => {
-                    format!("{} {path} in {}", trust_kind_label(kind), project.display())
+                    format!("{} {path} in {}", kind.as_str(), project.display())
                 }
-                None => format!("{} {path}", trust_kind_label(kind)),
+                None => format!("{} {path}", kind.as_str()),
             };
             if !trust::revoke_trust(data_dir, kind, project.as_deref(), &path)
                 .map_err(|e| e.to_string())?

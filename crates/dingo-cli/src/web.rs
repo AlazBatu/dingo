@@ -32,9 +32,10 @@ use dingo_core::diff_review::{
 use dingo_core::engine::RunStatus;
 use dingo_core::inbox::{enqueue_message, load_inbox, pending_lane_counts, DeliveryLane};
 use dingo_core::maintenance::{
-    compute_maintenance_status, load_maintenance_config, load_maintenance_history,
-    maintenance_config_path, record_maintenance_result, run_maintenance_check,
-    save_maintenance_config, MaintenanceCategory, MaintenanceConfig,
+    compute_maintenance_status, load_approved_maintenance_config, load_maintenance_config,
+    load_maintenance_history, maintenance_config_path, record_maintenance_result,
+    run_maintenance_check, save_approved_maintenance_config, MaintenanceCategory,
+    MaintenanceConfig,
 };
 use dingo_core::mcp::{
     discover_mcp_servers, is_repo_server_trusted, list_project_servers, remove_global_server,
@@ -5845,7 +5846,7 @@ fn api_run_maintenance(data_dir: &Path, body: &str) -> (u16, String) {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(current_cwd);
-    let cfg = match load_maintenance_config(&project_root) {
+    let cfg = match load_approved_maintenance_config(&project_root, data_dir) {
         Ok(c) => c,
         Err(err) => return (500, json_error(&err)),
     };
@@ -5934,7 +5935,7 @@ fn api_save_maintenance_config(data_dir: &Path, body: &str) -> (u16, String) {
         Err(err) => return (400, json_error(&format!("invalid checks payload: {err}"))),
     };
     let cfg = MaintenanceConfig { checks };
-    if let Err(err) = save_maintenance_config(&project_root, &cfg) {
+    if let Err(err) = save_approved_maintenance_config(&project_root, data_dir, &cfg) {
         return (400, json_error(&err));
     }
     match maintenance_payload(data_dir, &project_root) {
