@@ -379,7 +379,6 @@ pub(crate) struct AttachState {
 impl AttachState {
     pub(crate) fn new(project_root: PathBuf, default_worker: CliKind) -> Self {
         let skills = discover_skills(&project_root);
-        let permission_mode = load_permission_policy(&project_root).mode;
         let context_window_tokens = ProjectConfig::load_from_dir(&project_root)
             .ok()
             .flatten()
@@ -438,7 +437,7 @@ impl AttachState {
             confirm_rewind: None,
             login: None,
             pending_approvals: ApprovalQueue::new(),
-            permission_mode,
+            permission_mode: PermissionMode::default(),
             input_buf: TextInput::new(),
             session_drafts: HashMap::new(),
             draft_key: None,
@@ -803,9 +802,11 @@ impl AttachState {
         };
     }
 
-    /// Attaches `data_dir` for persistent prompt history (`prompt-history.jsonl`) and
-    /// last-selected session restoration (`ui-state.json`).
+    /// Attaches `data_dir` for persistent prompt history (`prompt-history.jsonl`),
+    /// last-selected session restoration (`ui-state.json`), and the trust approvals that
+    /// decide the project's permission mode.
     pub(crate) fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.permission_mode = load_permission_policy(&self.project_root, &data_dir).mode;
         self.prompt_history = load_prompt_history(&data_dir);
         self.preferred_run_id = load_last_selected_run(&data_dir, &self.project_root);
         self.collapsed_projects = super::theme::load_collapsed_projects(&data_dir);

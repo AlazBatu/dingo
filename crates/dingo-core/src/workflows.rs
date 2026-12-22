@@ -2315,7 +2315,7 @@ pub fn execute_workflow_direct_cancellable(
     let preflight =
         preflight_with_profiles(&config, project_root, &spec, &role_overrides, data_dir)?;
     let execution_policy = preflight.configured_policy(&config);
-    let permission_policy = load_permission_policy(project_root);
+    let permission_policy = load_permission_policy(project_root, data_dir);
 
     let wf_run_id = uuid::Uuid::new_v4().to_string();
     let planned_steps = planned_workflow_steps(&spec)?;
@@ -2903,7 +2903,7 @@ pub fn execute_retry_workflow_step_direct(
         }
     }
     let execution_policy = preflight.configured_policy(&config);
-    let permission_policy = load_permission_policy(&ctx.project_root);
+    let permission_policy = load_permission_policy(&ctx.project_root, data_dir);
     let hook_data_dir = data_dir.to_path_buf();
     let hook_workflow_id = ctx.workflow_run_id.clone();
     let result = retry_workflow_step_with_policy_and_model(

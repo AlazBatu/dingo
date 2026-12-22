@@ -307,7 +307,7 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
         }),
     }
 
-    let policy = load_permission_policy(project_root);
+    let policy = load_permission_policy(project_root, data_dir);
     checks.push(DoctorCheck {
         category: "project".to_owned(),
         name: "permissions".to_owned(),

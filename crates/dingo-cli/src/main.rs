@@ -1802,7 +1802,7 @@ fn handle_run(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let mut permission_policy = load_permission_policy(cwd);
+    let mut permission_policy = load_permission_policy(cwd, data_dir);
     if !tools.is_empty() {
         permission_policy.enabled_tools = Some(
             tools
@@ -2514,7 +2514,7 @@ fn handle_compare(
     let config = ProjectConfig::load_from_dir(cwd)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let policy = load_permission_policy(cwd);
+    let policy = load_permission_policy(cwd, data_dir);
     let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
         None
@@ -2891,7 +2891,7 @@ fn handle_dispatch_with_soul(
         load_role_instructions(cwd, &active_role),
         selected_soul.as_ref(),
     );
-    let mut permission_policy = load_permission_policy(cwd);
+    let mut permission_policy = load_permission_policy(cwd, data_dir);
     if let Some(profile) = role_summary.as_ref().and_then(|summary| summary.permission) {
         permission_policy.mode = profile.permission_mode();
     }

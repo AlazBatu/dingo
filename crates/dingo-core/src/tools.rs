@@ -2188,7 +2188,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         role_instructions: load_role_instructions(&project_root, &role_name)
             .or_else(|| load_role_instructions(&project_root, "hunter")),
         reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
-        permission_policy: load_permission_policy(&project_root),
+        permission_policy: load_permission_policy(&project_root, &data_dir),
         approval_handler: active_approval,
         project_root,
         data_dir: data_dir.clone(),
