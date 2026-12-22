@@ -1463,9 +1463,9 @@ impl ProjectConfig {
     /// `alpha_solo`, `[hooks]`) resolved in layers: built-in defaults, then the user's
     /// `$HOME/.dingo/config.toml`, then the repo's `.dingo/config.toml`. The repo layer may
     /// only tighten them (see `Safety::tighten`) until the user approves its exact bytes with
-    /// `dingo trust approve config`. A missing repo config yields the defaults plus the
-    /// user's safety settings.
-    pub fn load_for_run(project_root: &Path, data_dir: &Path) -> Result<Self, ConfigError> {
+    /// `dingo trust approve config`. A missing, unreadable, or malformed repo config yields
+    /// the defaults plus the user's safety settings, so a broken repo file never drops them.
+    pub fn load_for_run(project_root: &Path, data_dir: &Path) -> Self {
         Self::load_for_run_with(
             project_root,
             project_root,
@@ -1481,12 +1481,23 @@ impl ProjectConfig {
         project_root: &Path,
         home_dir: Option<&Path>,
         data_dir: &Path,
-    ) -> Result<Self, ConfigError> {
+    ) -> Self {
         let repo_path = config_dir.join(PROJECT_CONFIG_REL_PATH);
-        let repo_raw = read_optional_string(&repo_path)?;
-        let mut config = match &repo_raw {
-            Some(raw) => Self::from_toml_str(raw)?,
-            None => Self::default(),
+        let repo = read_optional_string(&repo_path).and_then(|raw| match raw {
+            Some(raw) => Ok(Some((
+                Self::from_toml_str(&raw)?,
+                toml::from_str::<SafetyLayer>(&raw)?,
+                raw,
+            ))),
+            None => Ok(None),
+        });
+        let (mut config, repo) = match repo {
+            Ok(Some((config, layer, raw))) => (config, Some((layer, raw))),
+            Ok(None) => (Self::default(), None),
+            Err(err) => {
+                crate::trust::warn_once(&format!("ignoring {}: {err}", repo_path.display()), "");
+                (Self::default(), None)
+            }
         };
 
         let user_path = home_dir.map(|home| home.join(PROJECT_CONFIG_REL_PATH));
@@ -1499,12 +1510,13 @@ impl ProjectConfig {
                 .and_then(|raw| Ok(toml::from_str::<SafetyLayer>(&raw.unwrap_or_default())?));
             match layer {
                 Ok(layer) => safety.apply(&layer),
-                Err(err) => eprintln!("dingo: ignoring {}: {err}", path.display()),
+                Err(err) => {
+                    crate::trust::warn_once(&format!("ignoring {}: {err}", path.display()), "")
+                }
             }
         }
 
-        if let Some(raw) = &repo_raw {
-            let layer: SafetyLayer = toml::from_str(raw)?;
+        if let Some((layer, raw)) = &repo {
             if repo_is_user_file
                 || crate::trust::is_project_file_trusted(
                     data_dir,
@@ -1513,11 +1525,11 @@ impl ProjectConfig {
                     raw.as_bytes(),
                 )
             {
-                safety.apply(&layer);
+                safety.apply(layer);
             } else {
                 let mut approved = safety.clone();
-                approved.apply(&layer);
-                safety.tighten(&layer);
+                approved.apply(layer);
+                safety.tighten(layer);
                 if approved != safety {
                     crate::trust::warn_once(
                         &format!(
@@ -1531,7 +1543,7 @@ impl ProjectConfig {
             }
         }
         safety.write_to(&mut config);
-        Ok(config)
+        config
     }
 
     /// Parses a `.dingo/config.toml` string into [`ProjectConfig`].
@@ -2683,7 +2695,6 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         );
         let load = || {
             ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0)
-                .expect("load")
                 .defaults
         };
 
@@ -2707,6 +2718,18 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     }
 
     #[test]
+    fn malformed_repo_config_keeps_the_user_sandbox() {
+        let home = TempDirGuard::new("dingo-cfg-bad-home");
+        let project = TempDirGuard::new("dingo-cfg-bad-repo");
+        let data = TempDirGuard::new("dingo-cfg-bad-data");
+        write_config(&home.0, "[defaults]\nsandbox = \"workspace_write\"\n");
+        write_config(&project.0, "[defaults\nsandbox = \"off\"\n");
+        let config =
+            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0);
+        assert_eq!(config.defaults.sandbox, SandboxMode::WorkspaceWrite);
+    }
+
+    #[test]
     fn unapproved_repo_config_can_still_tighten_the_sandbox() {
         let project = TempDirGuard::new("dingo-cfg-tighten");
         let data = TempDirGuard::new("dingo-cfg-tighten-data");
@@ -2714,9 +2737,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             &project.0,
             "[defaults]\nsandbox = \"read_only\"\nsandbox_network = \"deny\"\n",
         );
-        let defaults = ProjectConfig::load_for_run_with(&project.0, &project.0, None, &data.0)
-            .expect("load")
-            .defaults;
+        let defaults =
+            ProjectConfig::load_for_run_with(&project.0, &project.0, None, &data.0).defaults;
         assert_eq!(defaults.sandbox, SandboxMode::ReadOnly);
         assert_eq!(defaults.sandbox_network, SandboxNetwork::Deny);
     }
@@ -2732,9 +2754,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             "[hooks]\npost_edit = [\"repo-fmt\"]\non_finish = [\"repo-done\"]\ndiagnostics = \"repo-check\"\n",
         );
         let load = || {
-            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0)
-                .expect("load")
-                .hooks
+            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0).hooks
         };
 
         let hooks = load();

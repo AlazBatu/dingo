@@ -4457,8 +4457,8 @@ fn execute_merge_queue(
         let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
         let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
 
-        let config =
-            ProjectConfig::load_for_run(project_root, data_dir).map_err(|e| e.to_string())?;
+        ProjectConfig::load_from_dir(project_root).map_err(|e| e.to_string())?;
+        let config = ProjectConfig::load_for_run(project_root, data_dir);
         let extra_writable = crate::config::user_home_dir()
             .map(|home| {
                 crate::sandbox::extra_writable_paths(
@@ -4827,7 +4827,7 @@ impl ApprovalScope {
                 control: ControlPaths::new(data_dir, data_dir, home.as_deref()),
             };
         };
-        let config = ProjectConfig::load_for_run(&run.project_root, data_dir).unwrap_or_default();
+        let config = ProjectConfig::load_for_run(&run.project_root, data_dir);
         let actor = ActorContext::for_execution(
             &run,
             crate::engine::alpha_delegate_only_for(&run.role_name, &config),
