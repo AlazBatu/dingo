@@ -226,8 +226,7 @@ pub fn format_replay_terminal(t: &ReplayTimeline) -> String {
     if !t.verifications.is_empty() {
         let _ = writeln!(out, "\nVerifications:");
         for v in &t.verifications {
-            let tag = if v.passed { "PASS" } else { "FAIL" };
-            let _ = writeln!(out, "  [{tag}] {} (exit {})", v.command, v.exit_code);
+            let _ = writeln!(out, "  [{}] {} ({})", v.label(), v.command, v.detail());
         }
     }
     if let Some(ref err) = t.error {
@@ -277,7 +276,7 @@ pub fn format_replay_markdown(t: &ReplayTimeline) -> String {
         let _ = writeln!(out, "\n## Verifications\n");
         for v in &t.verifications {
             let mark = if v.passed { "x" } else { " " };
-            let _ = writeln!(out, "- [{mark}] `{}` (exit `{}`)", v.command, v.exit_code);
+            let _ = writeln!(out, "- [{mark}] `{}` ({})", v.command, v.detail());
         }
     }
     if let Some(ref summary) = t.summary {

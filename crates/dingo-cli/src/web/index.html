@@ -8305,7 +8305,9 @@
         state.details.verifications.forEach(function (v) {
           var row = el('div', 'check-row');
           row.appendChild(el('span', 'mono', v.command || v.name || 'check'));
-          row.appendChild(el('span', 'status-pill ' + (v.passed ? 'completed' : 'failed'), v.passed ? 'passed' : 'failed'));
+          var pill = el('span', 'status-pill ' + (v.passed ? 'completed' : 'failed'), verificationLabel(v));
+          if (v.not_run) pill.title = v.stderr || '';
+          row.appendChild(pill);
           vCard.appendChild(row);
         });
       }
@@ -12602,13 +12604,17 @@
       if (returnTo) returnTo.focus();
     }
 
+    function verificationLabel(v) {
+      return v.passed ? 'passed' : v.not_run ? 'not run' : 'failed';
+    }
+
     /* Merge Queue is a preview first: nothing is merged until the user
        confirms the exact branches listed here. */
     function mergeQueueVerification(candidate) {
       var last = candidate.last_verification;
       if (last && last.command) {
         return {
-          text: 'verify: ' + last.command + ' · ' + (last.passed ? 'passed' : 'failed'),
+          text: 'verify: ' + last.command + ' · ' + verificationLabel(last),
           cls: last.passed ? 'passed' : 'failed'
         };
       }

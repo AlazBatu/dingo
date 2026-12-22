@@ -59,6 +59,53 @@ pub struct VerificationResult {
     pub stdout: String,
     pub stderr: String,
     pub passed: bool,
+    /// The command was skipped, so it neither passed nor failed; `stderr` says why.
+    #[serde(default)]
+    pub not_run: bool,
+}
+
+/// Why a repo's verification command was skipped, and how to enable it.
+pub const VERIFY_NOT_APPROVED: &str =
+    "the [verify] commands in .dingo/config.toml are not approved; review them, then run `dingo trust approve config`";
+
+impl VerificationResult {
+    /// Exit code stored for a command that never ran. No process can report it on Unix.
+    pub(crate) const NOT_RUN_EXIT_CODE: i32 = i32::MIN;
+
+    /// Records that `command` was skipped because its config is not approved.
+    pub fn not_approved(command: &str) -> Self {
+        Self {
+            command: command.to_owned(),
+            exit_code: Self::NOT_RUN_EXIT_CODE,
+            stdout: String::new(),
+            stderr: VERIFY_NOT_APPROVED.to_owned(),
+            passed: false,
+            not_run: true,
+        }
+    }
+
+    /// Whether the command ran and did not succeed.
+    pub fn failed(&self) -> bool {
+        !self.passed && !self.not_run
+    }
+
+    /// `PASS`, `FAIL`, or `NOT RUN`.
+    pub fn label(&self) -> &'static str {
+        match (self.passed, self.not_run) {
+            (true, _) => "PASS",
+            (false, true) => "NOT RUN",
+            (false, false) => "FAIL",
+        }
+    }
+
+    /// The exit code, or why the command did not run.
+    pub fn detail(&self) -> String {
+        if self.not_run {
+            self.stderr.clone()
+        } else {
+            format!("exit {}", self.exit_code)
+        }
+    }
 }
 
 /// Detected git repository metadata for creating isolated worktrees.
@@ -1064,6 +1111,7 @@ pub fn run_verification_commands_with_options_in_project(
                 stdout: String::new(),
                 stderr: "verification command cancelled by user".to_owned(),
                 passed: false,
+                not_run: false,
             });
             break;
         }
@@ -1092,6 +1140,7 @@ pub fn run_verification_commands_with_options_in_project(
                     stdout: String::new(),
                     stderr: format!("cannot run sandboxed verification command: {err}"),
                     passed: false,
+                    not_run: false,
                 });
                 break;
             }
@@ -1133,6 +1182,7 @@ pub fn run_verification_commands_with_options_in_project(
                     stdout: out.stdout,
                     stderr,
                     passed,
+                    not_run: false,
                 });
 
                 if out.cancelled {
@@ -1146,6 +1196,7 @@ pub fn run_verification_commands_with_options_in_project(
                     stdout: String::new(),
                     stderr: format!("failed to spawn verification command: {err}"),
                     passed: false,
+                    not_run: false,
                 });
             }
         }

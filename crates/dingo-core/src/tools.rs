@@ -2163,9 +2163,8 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         );
     }
 
-    let config = ProjectConfig::load_from_dir(&project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config =
+        ProjectConfig::load_for_new_run(&project_root, &data_dir).map_err(|e| e.to_string())?;
     let overrides = crate::config::load_persisted_role_overrides(&data_dir);
     let (role_worker, model) =
         crate::config::resolve_role_with_overrides(&config, &project_root, &overrides, &role_name);
@@ -2200,7 +2199,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         isolated_worktree: isolated,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
-        verify_commands: config.verify.commands,
+        verify: config.verify,
         cancel_flag: None,
     };
 

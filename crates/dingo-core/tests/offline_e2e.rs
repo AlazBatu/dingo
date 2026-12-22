@@ -198,7 +198,11 @@ fn options(
         isolated_worktree: isolated,
         max_retries: 0,
         max_tool_calls: 80,
-        verify_commands: verify.iter().map(|s| (*s).to_owned()).collect(),
+        verify: verify
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+            .into(),
         role_instructions: None,
         reviewer_instructions: None,
         cancel_flag: cancel,
@@ -394,7 +398,7 @@ fn backend_switch_compacts_context_and_clears_session_id() {
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
-            verify_commands: vec![],
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -521,7 +525,7 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
-            verify_commands: vec![],
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -548,7 +552,7 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
-            verify_commands: vec![],
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,

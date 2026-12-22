@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::goals::{
     execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
-    validate_goal_verify_config, verify_goal_record_cancellable, GoalOptions,
+    validate_goal_start, verify_goal_record_cancellable, GoalOptions,
 };
 use crate::memory::{capture_merge_memory, capture_run_handoff};
 use crate::permissions::{
@@ -2540,9 +2540,8 @@ fn prepare_start_run_options(
         (project_root, None, ActorContext::user())
     };
 
-    let config = ProjectConfig::load_from_dir(&project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config =
+        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
 
     let active_role = role_name
         .map(|name| crate::role_id_for_name(&name))
@@ -2618,7 +2617,7 @@ fn prepare_start_run_options(
         isolated_worktree,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
-        verify_commands: config.verify.commands,
+        verify: config.verify,
         parent_run_id,
         role_name: active_role,
         cancel_flag: Some(cancel_flag),
@@ -3203,7 +3202,7 @@ fn spawn_workflow_run(
                 )?;
                 if runner_spec_name == "council" {
                     options.permission_policy.mode = PermissionMode::ReadOnly;
-                    options.verify_commands.clear();
+                    options.verify = Default::default();
                 }
                 options.cancel_flag = Some(Arc::clone(&cancel_flag));
                 execute_daemon_run_sync(
@@ -3385,7 +3384,7 @@ fn spawn_retry_workflow_step(
                 )?;
                 if spec.name == "council" {
                     options.permission_policy.mode = PermissionMode::ReadOnly;
-                    options.verify_commands.clear();
+                    options.verify = Default::default();
                 }
                 execute_daemon_run_sync(
                     &thread_data_dir,
@@ -3506,14 +3505,13 @@ fn spawn_goal_run(
         project_root
     };
 
-    let config = ProjectConfig::load_from_dir(&project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let fallback_verify = config.verify.commands.clone();
+    let config =
+        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
     let cleaned_verify = verify_command
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    validate_goal_verify_config(cleaned_verify.as_deref(), &fallback_verify, allow_no_verify)?;
+    validate_goal_start(cleaned_verify.as_deref(), &config.verify, allow_no_verify)?;
+    let fallback_verify = config.verify.commands;
 
     let goal_opts = GoalOptions {
         goal: trimmed_goal,
@@ -3588,7 +3586,7 @@ fn spawn_goal_run(
                     None,
                 )?;
                 options.worker = resolved_worker;
-                options.verify_commands.clear();
+                options.verify = Default::default();
                 options.cancel_flag = Some(Arc::clone(&cancel_flag));
                 execute_daemon_run_sync(
                     &thread_data_dir,
@@ -3891,9 +3889,8 @@ fn spawn_follow_run(
         )
     };
 
-    let config = ProjectConfig::load_from_dir(&run.project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config =
+        ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
     // (such as clearing session_id in `switch_run_backend`).
@@ -3960,7 +3957,7 @@ fn spawn_follow_run(
         context_window_tokens: config.defaults.context_window_tokens,
         auto_compact_threshold_pct: compact_override
             .unwrap_or(config.defaults.auto_compact_threshold_pct),
-        verify_commands: config.verify.commands,
+        verify: config.verify,
         role_instructions: load_role_instructions(&run.project_root, &run.role_name),
         reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
         cancel_flag: Some(Arc::clone(&cancel_flag)),
@@ -4450,13 +4447,23 @@ fn execute_merge_queue(
     let mut verify_failed = 0usize;
     let mut errors = 0usize;
 
+    // Refuse before merging anything, so one unapproved project never leaves a partial queue.
+    for project_root in grouped.keys() {
+        ProjectConfig::load_for_new_run(project_root, data_dir)
+            .map_err(|e| e.to_string())?
+            .verify
+            .require_approved()
+            .map_err(|e| format!("{}: {e}", project_root.display()))?;
+    }
+
     for (project_root, group) in &grouped {
         let _merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
         let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
         let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
 
-        ProjectConfig::load_from_dir(project_root).map_err(|e| e.to_string())?;
-        let config = ProjectConfig::load_for_run(project_root, data_dir);
+        let config =
+            ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
+        config.verify.require_approved()?;
         let extra_writable = crate::config::user_home_dir()
             .map(|home| {
                 crate::sandbox::extra_writable_paths(
@@ -6531,6 +6538,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                     passed: true,
+                    not_run: false,
                 },
             )
             .expect("record verification");

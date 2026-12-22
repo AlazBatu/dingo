@@ -288,7 +288,7 @@ pub fn run_suite_with_adapter(
                 .max_tool_calls
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(80),
-            verify_commands: case.verify.clone(),
+            verify: case.verify.clone().into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,

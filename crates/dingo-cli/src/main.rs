@@ -218,7 +218,7 @@ fn status_exit_code(status: RunStatus) -> u8 {
 /// Maps a finished run plus its verifications to the documented exit code.
 fn run_exit_code(record: &RunRecord, verifications: &[VerificationResult]) -> u8 {
     if record.status == RunStatus::Failed {
-        if verifications.iter().any(|v| !v.passed) {
+        if verifications.iter().any(VerificationResult::failed) {
             EXIT_VERIFY_OR_REVIEW_FAILED
         } else {
             EXIT_ERROR
@@ -1173,7 +1173,7 @@ fn run_cli() -> Result<ExitCode, String> {
             force,
             with_docs,
             json,
-        }) => handle_init(&cwd, force, with_docs, json),
+        }) => handle_init(&cwd, &data_dir, force, with_docs, json),
         Some(Commands::Run {
             prompt,
             worker,
@@ -1209,9 +1209,7 @@ fn run_cli() -> Result<ExitCode, String> {
             squash,
             json,
         }) => handle_merge(&data_dir, &run_id, yes, diff_only, squash, json),
-        Some(Commands::MergeQueue { squash, json }) => {
-            handle_merge_queue(&cwd, &data_dir, squash, json)
-        }
+        Some(Commands::MergeQueue { squash, json }) => handle_merge_queue(&data_dir, squash, json),
         Some(Commands::Rewind {
             run_id,
             steps,
@@ -1701,6 +1699,7 @@ fn handle_attach(cwd: &Path, data_dir: &Path, auto_start: bool) -> Result<ExitCo
 
 fn handle_init(
     cwd: &Path,
+    data_dir: &Path,
     force: bool,
     with_docs: bool,
     json_output: bool,
@@ -1713,6 +1712,12 @@ fn handle_init(
     } else {
         None
     };
+    // The user asked for this file and Dingo wrote every byte of it, so its default
+    // [verify] command needs no separate review. An agent's own `init` still does.
+    if env::var_os("DINGO_RUN_ID").is_none() {
+        trust::approve_project_file(data_dir, TrustKind::Config, cwd, None, now_ms())
+            .map_err(|e| format!("cannot approve {}: {e}", config_path.display()))?;
+    }
 
     if json_output {
         let value = serde_json::json!({
@@ -1771,9 +1776,7 @@ fn handle_run(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let prompt = resolve_prompt_input(prompt_arg)?;
-    let config = ProjectConfig::load_from_dir(cwd)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
 
     let (role_worker, mut worker_model) = config.resolve_role_with_file(cwd, "hunter");
     // `--effort` applies to this run only and beats the role/default effort from config.
@@ -1839,7 +1842,7 @@ fn handle_run(
         isolated_worktree: false,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
-        verify_commands: config.verify.commands,
+        verify: config.verify,
         role_instructions,
         reviewer_instructions,
         parent_run_id,
@@ -1921,6 +1924,9 @@ fn handle_run(
             passed_count,
             verifications.len()
         );
+        if let Some(skipped) = verifications.iter().find(|v| v.not_run) {
+            println!("  verification did not run: {}", skipped.detail());
+        }
         if record.status == RunStatus::ReadyForMerge && record.branch_name.is_some() {
             let short_id: String = record.id.chars().take(8).collect();
             println!("  next: dingo merge {short_id}");
@@ -2111,10 +2117,11 @@ fn print_progress(progress: &RunProgress) {
         }
         RunProgress::Agent { role, event } => print_event(role, event),
         RunProgress::Verification(res) => {
-            let outcome = if res.passed { "PASS" } else { "FAIL" };
             println!(
-                "[verify] [{outcome}] {} (exit {})",
-                res.command, res.exit_code
+                "[verify] [{}] {} ({})",
+                res.label(),
+                res.command,
+                res.detail()
             );
         }
         RunProgress::ReviewOutcome { approved, feedback } => {
@@ -2352,7 +2359,6 @@ fn handle_merge(
 }
 
 fn handle_merge_queue(
-    cwd: &Path,
     data_dir: &Path,
     squash: bool,
     json_output: bool,
@@ -2382,10 +2388,9 @@ fn handle_merge_queue(
     }
 
     let project_root = queued[0].project_root.clone();
-    let config = ProjectConfig::load_from_dir(cwd)
-        .or_else(|_| ProjectConfig::load_from_dir(&project_root))
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config =
+        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
+    config.verify.require_approved()?;
 
     let items: Vec<MergeQueueItem> = queued
         .iter()
@@ -2514,9 +2519,7 @@ fn handle_compare(
         workers
     };
 
-    let config = ProjectConfig::load_from_dir(cwd)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
     let policy = load_permission_policy(cwd, data_dir);
     let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
@@ -2532,7 +2535,7 @@ fn handle_compare(
         let cwd_owned = cwd.to_path_buf();
         let data_owned = data_dir.to_path_buf();
         let prompt_owned = prompt.clone();
-        let verify_cmds = config.verify.commands.clone();
+        let verify = config.verify.clone();
         let policy_owned = policy.clone();
         let role_inst = role_instructions.clone();
         let rev_inst = reviewer_instructions.clone();
@@ -2560,7 +2563,7 @@ fn handle_compare(
                 isolated_worktree: true,
                 max_retries,
                 max_tool_calls,
-                verify_commands: verify_cmds,
+                verify,
                 role_instructions: role_inst,
                 reviewer_instructions: rev_inst,
                 cancel_flag: None,
@@ -2711,9 +2714,7 @@ fn handle_dispatch_with_soul(
         validate_known_role(cwd, &active_role).map_err(|e| e.to_string())?;
     }
 
-    let config = ProjectConfig::load_from_dir(cwd)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
     let role_summary = load_role_summary(cwd, &active_role);
     let selected_soul = resolve_soul_selection(
         cwd,
@@ -2910,7 +2911,7 @@ fn handle_dispatch_with_soul(
         isolated_worktree: false,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
-        verify_commands: config.verify.commands,
+        verify: config.verify,
         role_instructions,
         reviewer_instructions: load_role_instructions(cwd, "watchdog"),
         parent_run_id: resolved_parent,
@@ -7058,6 +7059,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             passed: true,
+            not_run: false,
         }];
         let value = run_result_json(
             &record,

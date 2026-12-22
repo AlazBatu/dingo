@@ -125,10 +125,10 @@ fn repo_verify_commands_run_only_after_config_approval() {
     let queue = sandbox.dingo(&["merge-queue", "--json"]);
     assert!(!queue.status.success(), "merge queue must refuse");
     assert!(!marker.exists());
-    let queue_out = String::from_utf8_lossy(&queue.stdout).into_owned();
     assert!(
-        queue_out.contains("dingo trust approve config"),
-        "{queue_out}"
+        stderr(&queue).contains("dingo trust approve config"),
+        "{}",
+        stderr(&queue)
     );
 
     let goal = sandbox.dingo(&["goal", "task", "--allow-no-verify", "--worker", "opencode"]);
@@ -140,6 +140,15 @@ fn repo_verify_commands_run_only_after_config_approval() {
     let result = sandbox.run(&[]);
     assert!(marker.exists(), "an approved verify command must run");
     assert_eq!(result["verifications"][0]["passed"], true, "{result}");
+}
+
+#[test]
+fn verify_commands_written_by_init_need_no_separate_approval() {
+    let sandbox = Sandbox::new();
+    let init = sandbox.dingo(&["init"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let result = sandbox.run(&[]);
+    assert_eq!(result["verifications"][0]["not_run"], false, "{result}");
 }
 
 #[test]

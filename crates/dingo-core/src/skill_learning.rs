@@ -548,6 +548,8 @@ fn collect_run_evidence(store: &SqliteStore, runs: &[RunRecord]) -> HashMap<Stri
                         truncate_chars(&single_line(&v.command), 80),
                         if v.passed {
                             "passed".to_owned()
+                        } else if v.not_run {
+                            "not run".to_owned()
                         } else {
                             format!("failed(exit {})", v.exit_code)
                         }
@@ -1588,6 +1590,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                     passed: true,
+                    not_run: false,
                 },
             )
             .unwrap();

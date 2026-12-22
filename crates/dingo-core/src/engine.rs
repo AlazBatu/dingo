@@ -23,7 +23,7 @@ use crate::commit_message::{build_commit_message, CommitContext};
 use crate::config::{
     clamp_auto_compact_threshold_pct, discover_roles, format_roles_catalog, load_project_context,
     resolve_context_window_for_model, resolve_provider_default_model, ProjectConfig,
-    RoleModelConfig,
+    RoleModelConfig, VerifyConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
@@ -376,7 +376,7 @@ pub struct RunOptions {
     pub isolated_worktree: bool,
     pub max_retries: u32,
     pub max_tool_calls: u32,
-    pub verify_commands: Vec<String>,
+    pub verify: VerifyConfig,
     pub role_instructions: Option<String>,
     pub reviewer_instructions: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
@@ -410,7 +410,7 @@ pub struct ContinueOptions {
     pub max_tool_calls: u32,
     pub context_window_tokens: u64,
     pub auto_compact_threshold_pct: u8,
-    pub verify_commands: Vec<String>,
+    pub verify: VerifyConfig,
     pub role_instructions: Option<String>,
     pub reviewer_instructions: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
@@ -1189,7 +1189,7 @@ struct LoopParams<'a> {
     /// If `project_root` becomes dirtier by the end of the attempt, the run fails instead of
     /// completing or becoming `ready_for_merge`.
     initial_project_porcelain: Option<&'a str>,
-    verify_commands: &'a [String],
+    verify: &'a VerifyConfig,
     role_instructions: Option<&'a str>,
     reviewer_instructions: Option<&'a str>,
 }
@@ -1228,7 +1228,7 @@ fn record_failure_diagnostics(ctx: &mut RunContext<'_>, worktree: Option<&Worktr
     if let Ok(verifs) = ctx.store.list_verifications(ctx.run_id) {
         let failed: Vec<String> = verifs
             .iter()
-            .filter(|v| !v.passed)
+            .filter(|v| v.failed())
             .map(|v| format!("`{}` (exit {})", v.command, v.exit_code))
             .collect();
         if !failed.is_empty() {
@@ -1479,12 +1479,19 @@ fn run_execution_loop_inner(
         )?;
 
         let verify_timeout = Duration::from_secs(ctx.config.timeouts.verify_secs);
-        let verifications = run_verification_commands_with_options_in_project(
+        let mut verifications = run_verification_commands_with_options_in_project(
             params.exec_dir,
             ctx.project_root,
-            params.verify_commands,
+            &params.verify.commands,
             verify_timeout,
             ctx.cancel_flag.as_ref(),
+        );
+        verifications.extend(
+            params
+                .verify
+                .unapproved
+                .iter()
+                .map(|command| VerificationResult::not_approved(command)),
         );
         let mut failed_summary = String::new();
         let mut first_failure_msg: Option<String> = None;
@@ -1493,7 +1500,7 @@ fn run_execution_loop_inner(
             ctx.store.record_verification(ctx.run_id, result)?;
             (ctx.on_progress)(RunProgress::Verification(result.clone()));
 
-            if !result.passed {
+            if result.failed() {
                 if first_failure_msg.is_none() {
                     first_failure_msg = Some(format!(
                         "verification command '{}' failed with exit code {}",
@@ -1565,6 +1572,14 @@ fn run_execution_loop_inner(
                 worker: worker_adapter.binary_name(),
             });
             let _ = commit_worktree_changes(handle, &commit_msg)?;
+        }
+        // The summary is what workflow steps, parent sessions, and handoffs read.
+        if let Err(notice) = params.verify.require_approved() {
+            final_summary = Some(match final_summary.take() {
+                Some(summary) if summary.contains(&notice) => summary,
+                Some(summary) => format!("{summary}\n\n[{notice}]"),
+                None => format!("[{notice}]"),
+            });
         }
 
         if let Some(reviewer) = reviewer_adapter {
@@ -2208,8 +2223,7 @@ fn build_compaction_digest(
     if !verifications.is_empty() {
         let _ = writeln!(digest, "\nVerifications:");
         for ver in &verifications {
-            let tag = if ver.passed { "PASS" } else { "FAIL" };
-            let _ = writeln!(digest, "- [{tag}] {}", ver.command);
+            let _ = writeln!(digest, "- [{}] {}", ver.label(), ver.command);
         }
     }
 
@@ -3137,7 +3151,7 @@ pub fn execute_queued_run_with_routing(
         on_progress,
     };
 
-    let empty_verify: Vec<String> = Vec::new();
+    let no_verify = VerifyConfig::default();
     let outcome = match run_execution_loop(
         &mut ctx,
         worker_adapter,
@@ -3156,10 +3170,10 @@ pub fn execute_queued_run_with_routing(
             worktree_handle: worktree_handle.as_ref(),
             owns_worktree,
             initial_project_porcelain: initial_project_porcelain.as_deref(),
-            verify_commands: if is_direct_mode {
-                &empty_verify
+            verify: if is_direct_mode {
+                &no_verify
             } else {
-                &options.verify_commands
+                &options.verify
             },
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
@@ -3178,7 +3192,7 @@ pub fn execute_queued_run_with_routing(
         &config,
         &outcome,
         is_direct_mode,
-        options.merge_policy,
+        merge_policy_after(options.merge_policy, &options.verify),
         worktree_handle.as_ref(),
         &exec_dir,
         &options.role_name,
@@ -3198,6 +3212,14 @@ pub fn execute_queued_run_with_routing(
 fn notify_parent_best_effort(store: &SqliteStore, data_dir: &Path, run_id: &str) {
     if let Err(err) = crate::parent_notify::notify_parent_for_run(store, data_dir, run_id) {
         eprintln!("dingo: failed to notify parent of run {run_id} completion: {err}");
+    }
+}
+
+/// Work whose verification was skipped waits for a manual merge.
+fn merge_policy_after(requested: MergePolicy, verify: &VerifyConfig) -> MergePolicy {
+    match verify.require_approved() {
+        Ok(()) => requested,
+        Err(_) => MergePolicy::ManualApproval,
     }
 }
 
@@ -3758,7 +3780,7 @@ pub fn continue_run(
         on_progress,
     };
 
-    let empty_verify: Vec<String> = Vec::new();
+    let no_verify = VerifyConfig::default();
     let outcome = match run_execution_loop(
         &mut ctx,
         worker_adapter,
@@ -3777,10 +3799,10 @@ pub fn continue_run(
             worktree_handle: worktree_handle.as_ref(),
             owns_worktree,
             initial_project_porcelain: initial_project_porcelain.as_deref(),
-            verify_commands: if is_direct_mode {
-                &empty_verify
+            verify: if is_direct_mode {
+                &no_verify
             } else {
-                &options.verify_commands
+                &options.verify
             },
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
@@ -3799,7 +3821,7 @@ pub fn continue_run(
         &config,
         &outcome,
         is_direct_mode,
-        run.merge_policy,
+        merge_policy_after(run.merge_policy, &options.verify),
         worktree_handle.as_ref(),
         &exec_dir,
         &run.role_name,
@@ -3840,8 +3862,7 @@ fn build_review_prompt(
     if !verifications.is_empty() {
         let _ = writeln!(prompt, "\nVerification results:");
         for res in verifications {
-            let status = if res.passed { "PASS" } else { "FAIL" };
-            let _ = writeln!(prompt, "- [{status}] `{}`", res.command);
+            let _ = writeln!(prompt, "- [{}] `{}`", res.label(), res.command);
         }
     }
 
@@ -4233,7 +4254,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
-            verify_commands: vec!["echo ok".to_owned()],
+            verify: vec!["echo ok".to_owned()].into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4297,7 +4318,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
-            verify_commands: vec!["echo ok".to_owned()],
+            verify: vec!["echo ok".to_owned()].into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4364,7 +4385,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
-            verify_commands: vec![verify_file_exists_command("pass.flag")],
+            verify: vec![verify_file_exists_command("pass.flag")].into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4427,7 +4448,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
-            verify_commands: vec![verify_file_exists_command("hello.txt")],
+            verify: vec![verify_file_exists_command("hello.txt")].into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4531,7 +4552,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
-            verify_commands: vec![verify_file_exists_command("hello.txt")],
+            verify: vec![verify_file_exists_command("hello.txt")].into(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4587,7 +4608,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 8,
-            verify_commands: vec![],
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -4766,7 +4787,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4792,7 +4813,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4888,7 +4909,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -4921,7 +4942,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5011,7 +5032,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 80,
-                verify_commands: vec![verify_fail_command()],
+                verify: vec![verify_fail_command()].into(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5046,7 +5067,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5101,7 +5122,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![verify_file_exists_command("shared.txt")],
+                verify: vec![verify_file_exists_command("shared.txt")].into(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5138,7 +5159,7 @@ mod tests {
                 isolated_worktree: true,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5212,7 +5233,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5246,7 +5267,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5279,7 +5300,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5308,7 +5329,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: Some(Arc::new(AtomicBool::new(true))),
@@ -5364,7 +5385,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5434,7 +5455,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5469,7 +5490,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5545,7 +5566,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5580,7 +5601,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5650,7 +5671,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 20,
-                verify_commands: vec![verify_fail_command()],
+                verify: vec![verify_fail_command()].into(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5710,7 +5731,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5754,7 +5775,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: Some(flag),
@@ -5833,7 +5854,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5859,7 +5880,7 @@ mod tests {
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -5973,7 +5994,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -6047,7 +6068,7 @@ mod tests {
                 isolated_worktree: true,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -6196,7 +6217,7 @@ mod tests {
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -6593,7 +6614,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     isolated_worktree: false,
                     max_retries: 0,
                     max_tool_calls: 20,
-                    verify_commands: vec![],
+                    verify: Default::default(),
                     role_instructions: None,
                     reviewer_instructions: None,
                     cancel_flag: None,
@@ -6678,7 +6699,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7130,7 +7151,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: Some("Custom role body".to_owned()),
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7184,7 +7205,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: Some("Custom role body".to_owned()),
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7285,7 +7306,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 isolated_worktree: false,
                 max_retries: 1,
                 max_tool_calls: 20,
-                verify_commands: vec![verify_file_exists_command("delta.flag")],
+                verify: vec![verify_file_exists_command("delta.flag")].into(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7551,7 +7572,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7681,7 +7702,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7721,7 +7742,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
@@ -7770,7 +7791,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
-            verify_commands: vec![],
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
@@ -7882,7 +7903,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
-                verify_commands: vec![],
+                verify: Default::default(),
                 role_instructions: None,
                 reviewer_instructions: None,
                 cancel_flag: None,
