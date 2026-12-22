@@ -38,8 +38,8 @@ use dingo_core::docs::{
 };
 use dingo_core::doctor::{format_doctor_report, run_doctor};
 use dingo_core::engine::{
-    compact_run, execute_run, recover_stale_direct_runs, rewind_run, RunOptions, RunProgress,
-    RunStatus,
+    compact_run, execute_run, recover_stale_direct_runs, rewind_run_with_options, RunOptions,
+    RunProgress, RunStatus,
 };
 use dingo_core::goals::{
     execute_goal_direct, format_goal_iteration_summary, GoalIterationOutcome, GoalOptions,
@@ -346,13 +346,23 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Rewind a run's working directory to a previous pre-turn git checkpoint.
+    /// Rewind a run's conversation and working directory to a previous pre-turn git checkpoint.
+    ///
+    /// Restoring files discards uncommitted changes made after the checkpoint, untracked files
+    /// included, and commits the run itself made in its worktree. It is refused, with nothing
+    /// changed, when another branch is checked out, when the branch has newer commits the run
+    /// did not make (in your own checkout: any newer commit), or when another run has worked
+    /// in the same directory since. The discarded state is saved as a commit under
+    /// `refs/dingo/trash/` (`git for-each-ref refs/dingo/trash`).
     Rewind {
         /// Full ID or unique prefix of the run to rewind.
         run_id: String,
         /// Number of checkpoints back to restore (1 = latest checkpoint).
         #[arg(long, default_value_t = 1)]
         steps: usize,
+        /// Rewind only the conversation and leave every file as it is.
+        #[arg(long)]
+        keep_files: bool,
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -1213,8 +1223,9 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Rewind {
             run_id,
             steps,
+            keep_files,
             json,
-        }) => handle_rewind(&data_dir, &run_id, steps, json),
+        }) => handle_rewind(&data_dir, &run_id, steps, keep_files, json),
         Some(Commands::Compare {
             prompt,
             workers,
@@ -2482,10 +2493,12 @@ fn handle_rewind(
     data_dir: &Path,
     run_id: &str,
     steps: usize,
+    keep_files: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
-    let cp = rewind_run(&store, run_id, steps.max(1)).map_err(|e| e.to_string())?;
+    let cp = rewind_run_with_options(&store, run_id, steps.max(1), !keep_files)
+        .map_err(|e| e.to_string())?;
     let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
     if json_output {
         println!(
@@ -2497,10 +2510,12 @@ fn handle_rewind(
             })
         );
     } else {
-        println!(
-            "Rewound run {} to {} (commit {short_sha})",
-            cp.run_id, cp.label
-        );
+        let what = if keep_files {
+            "files kept".to_owned()
+        } else {
+            format!("commit {short_sha}")
+        };
+        println!("Rewound run {} to {} ({what})", cp.run_id, cp.label);
     }
     Ok(exit_code(EXIT_OK))
 }

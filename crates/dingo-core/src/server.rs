@@ -5593,6 +5593,7 @@ mod tests {
                     label: "turn 2".to_owned(),
                     created_at_ms: 1_700_000_000_000,
                     exec_dir: None,
+                    head_after: None,
                 }],
             },
             ServerMessage::Memories {

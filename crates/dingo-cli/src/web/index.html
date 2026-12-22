@@ -11495,7 +11495,7 @@
       var prefix = raw.slice(0, raw.length - text.length);
       var lastSeq = state.events.length ? state.events[state.events.length - 1].seq : -1;
       var cps = (state.details && state.details.checkpoints) || [];
-      var cp = !state.eventsTruncated && cps.find(function (c) { return Number(c.turn_seq) === target.turn; });
+      var cp = !state.eventsTruncated && cps.find(function (c) { return c.exec_dir && Number(c.turn_seq) === target.turn; });
       openModal(editing ? 'Edit message' : 'Undo to this point', function (box, token) {
         var card = el('div', 'danger-confirm');
         card.id = 'undo-confirm-modal';
@@ -11524,7 +11524,7 @@
         var note = el('div', 'tl-meta');
         function updateNote() {
           note.textContent = checkbox.checked
-            ? 'Restores the checkpoint before this message. Later file changes and untracked files will be lost.'
+            ? 'Restores the checkpoint before this message. Later file changes, untracked files, and commits this session made in its worktree will be lost.'
             : cp ? 'Your files will stay as they are.' : 'Files kept. No matching checkpoint available.';
         }
         checkbox.onchange = updateNote;
