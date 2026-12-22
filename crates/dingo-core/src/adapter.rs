@@ -667,6 +667,33 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
     Ok(cmd)
 }
 
+/// MCP servers handed to an external CLI. Repo servers the user has not approved for this
+/// project are left out with a warning, as the native MCP pool refuses them.
+fn runnable_mcp_servers(
+    working_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, crate::mcp::McpServerConfig> {
+    let ctx = crate::tools::current_run_context();
+    let project_root = ctx
+        .as_ref()
+        .map(|c| c.project_root.clone())
+        .unwrap_or_else(|| working_dir.to_path_buf());
+    let data_dir = ctx
+        .map(|c| c.data_dir)
+        .or_else(|| crate::config::resolve_data_dir().ok());
+    let (servers, skipped) = crate::mcp::discover_runnable_mcp_servers_with(
+        crate::config::user_home_dir().as_deref(),
+        &project_root,
+        data_dir.as_deref(),
+    );
+    for name in skipped {
+        eprintln!(
+            "dingo: skipping repo MCP server '{name}' (not approved); review it, then run `dingo trust approve mcp {name}` from {}",
+            project_root.display()
+        );
+    }
+    servers
+}
+
 fn cli_mode(ctx: &crate::tools::ToolRunContext) -> PermissionMode {
     if ctx.read_only {
         PermissionMode::ReadOnly
@@ -787,10 +814,7 @@ impl CliAdapter for ClaudeAdapter {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
-        let mcp_root = crate::tools::current_run_context()
-            .map(|c| c.project_root)
-            .unwrap_or_else(|| request.working_dir.clone());
-        let mut mcp_servers = crate::mcp::discover_mcp_servers(&mcp_root);
+        let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
         let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
             mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
             reg
@@ -1001,10 +1025,7 @@ impl CliAdapter for OpenCodeAdapter {
             }
         };
 
-        let mcp_root = crate::tools::current_run_context()
-            .map(|c| c.project_root)
-            .unwrap_or_else(|| request.working_dir.clone());
-        let mut mcp_servers = crate::mcp::discover_mcp_servers(&mcp_root);
+        let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
         let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
             mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
             reg

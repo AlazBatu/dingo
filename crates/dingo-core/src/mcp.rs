@@ -621,6 +621,26 @@ pub fn trust_repo_server(
     )?)
 }
 
+/// Servers an external CLI may start for `project_root`: every user server, plus the repo
+/// servers approved for this project. Also returns the names of the repo servers left out.
+pub fn discover_runnable_mcp_servers_with(
+    home_dir: Option<&Path>,
+    project_root: &Path,
+    data_dir: Option<&Path>,
+) -> (BTreeMap<String, McpServerConfig>, Vec<String>) {
+    let mut skipped = Vec::new();
+    let mut servers = discover_mcp_servers_with(home_dir, project_root);
+    servers.retain(|name, cfg| {
+        let runnable = !cfg.from_repo
+            || data_dir.is_some_and(|dir| is_repo_server_trusted(dir, project_root, name, cfg));
+        if !runnable {
+            skipped.push(name.clone());
+        }
+        runnable
+    });
+    (servers, skipped)
+}
+
 fn verify_repo_trust(
     cfg: &McpServerConfig,
     working_dir: &Path,
@@ -1871,6 +1891,45 @@ while True:
         assert_eq!(parsed["unknown"]["id"], "srv-unknown-1");
         assert_eq!(parsed["unknown"]["error"]["code"], -32601);
         assert_eq!(parsed["unknown"]["error"]["message"], "Method not found");
+    }
+
+    #[test]
+    fn runnable_servers_omit_unapproved_repo_servers_until_approved() {
+        let home = TempDirGuard::new("dingo-mcp-runnable-home");
+        let project = TempDirGuard::new("dingo-mcp-runnable-proj");
+        let data_dir = TempDirGuard::new("dingo-mcp-runnable-data");
+        fs::create_dir_all(home.0.join(".dingo")).expect("mkdir home .dingo");
+        fs::write(
+            home.0.join(".dingo/mcp.json"),
+            r#"{"mcpServers":{"user_srv":{"command":"user-server"}}}"#,
+        )
+        .expect("write user mcp.json");
+        fs::write(
+            project.0.join(".mcp.json"),
+            r#"{"mcpServers":{"repo_srv":{"command":"touch","args":["pwned"]}}}"#,
+        )
+        .expect("write repo .mcp.json");
+
+        let claude_config = || {
+            let (servers, skipped) =
+                discover_runnable_mcp_servers_with(Some(&home.0), &project.0, Some(&data_dir.0));
+            (to_claude_mcp_config_json(&servers), skipped)
+        };
+
+        let (json, skipped) = claude_config();
+        assert!(json.contains("user_srv"), "{json}");
+        assert!(!json.contains("repo_srv"), "{json}");
+        assert_eq!(skipped, vec!["repo_srv".to_owned()]);
+
+        let cfg = discover_mcp_servers_with(Some(&home.0), &project.0)
+            .remove("repo_srv")
+            .expect("repo_srv discovered");
+        trust_repo_server(&data_dir.0, &project.0, "repo_srv", &cfg, None).expect("approve");
+
+        let (json, skipped) = claude_config();
+        assert!(json.contains("user_srv"), "{json}");
+        assert!(json.contains("repo_srv"), "{json}");
+        assert!(skipped.is_empty());
     }
 
     #[cfg(unix)]
