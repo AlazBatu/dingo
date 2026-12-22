@@ -25,8 +25,8 @@
 //! ```
 //!
 //! Global hooks load first, project hooks second, and both run in declaration order.
-//! Project hooks load only while their exact content matches an approval recorded with
-//! `dingo trust approve hook .dingo/hooks.toml`; otherwise they are skipped with a warning.
+//! Project hooks load only while their exact content matches an approval recorded for that
+//! project with `dingo trust approve hook`; otherwise they are skipped with a warning.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -44,15 +44,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::process::{configure_process_group, spawn_command, ChildProcessGroupGuard};
-use crate::trust::{check_trust, TrustDecision, TrustKind};
+use crate::trust::{approve_trust, check_trust, TrustDecision, TrustEntry, TrustKind};
 
 /// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
 
-/// Project hooks file, relative to the project root.
-///
-/// The same relative path is used as the trust-store key, so
-/// `dingo trust approve hook .dingo/hooks.toml` matches the runtime check.
+/// Project hooks file, relative to the project root. Trust approvals are keyed by
+/// the project root plus this path.
 pub const PROJECT_HOOKS_REL_PATH: &str = ".dingo/hooks.toml";
 
 /// Maximum number of bytes captured from each of a hook's stdout/stderr streams.
@@ -241,11 +239,30 @@ impl fmt::Display for SkippedProjectHooks {
         };
         write!(
             f,
-            "skipping project hooks {} ({why}); review it, then run `dingo trust approve hook {PROJECT_HOOKS_REL_PATH}` from {}",
+            "skipping project hooks {} ({why}); review it, then run `dingo trust approve hook` from {}",
             self.project_dir.join(PROJECT_HOOKS_REL_PATH).display(),
             self.project_dir.display()
         )
     }
+}
+
+/// Approves the current content of `<project_dir>/.dingo/hooks.toml` for that project only.
+pub fn approve_project_hooks(
+    project_dir: &Path,
+    data_dir: &Path,
+    label: Option<String>,
+    now_ms: i64,
+) -> io::Result<TrustEntry> {
+    let content = fs::read(project_dir.join(PROJECT_HOOKS_REL_PATH))?;
+    approve_trust(
+        data_dir,
+        TrustKind::Hook,
+        Some(project_dir),
+        PROJECT_HOOKS_REL_PATH,
+        &content,
+        label,
+        now_ms,
+    )
 }
 
 /// Result of [`HooksConfig::load`]: the rules allowed to run, plus any skipped project hooks.
@@ -303,11 +320,17 @@ impl HooksConfig {
                 skipped: None,
             });
         };
-        let decision = check_trust(data_dir, TrustKind::Hook, PROJECT_HOOKS_REL_PATH, &raw)
-            .map_err(|source| HooksConfigError::Trust {
-                path: path.clone(),
-                source,
-            })?;
+        let decision = check_trust(
+            data_dir,
+            TrustKind::Hook,
+            Some(project_dir),
+            PROJECT_HOOKS_REL_PATH,
+            &raw,
+        )
+        .map_err(|source| HooksConfigError::Trust {
+            path: path.clone(),
+            source,
+        })?;
         if !decision.is_trusted() {
             return Ok(LoadedHooks {
                 config,
@@ -875,17 +898,8 @@ command = "   "
     }
 
     fn approve_project_hooks(project_dir: &Path, data_dir: &Path) {
-        let body = fs::read(project_dir.join(PROJECT_HOOKS_REL_PATH)).expect("read hooks");
-        crate::trust::approve_trust(
-            data_dir,
-            TrustKind::Hook,
-            PROJECT_HOOKS_REL_PATH,
-            &body,
-            crate::trust::TrustScope::Project,
-            None,
-            1_700_000_000_000,
-        )
-        .expect("approve project hooks");
+        super::approve_project_hooks(project_dir, data_dir, None, 1_700_000_000_000)
+            .expect("approve project hooks");
     }
 
     fn commands(cfg: &HooksConfig) -> Vec<&str> {
@@ -936,7 +950,7 @@ command = "   "
         let message = skipped.to_string();
         assert!(message.contains("not approved"), "{message}");
         assert!(
-            message.contains("dingo trust approve hook .dingo/hooks.toml"),
+            message.contains("dingo trust approve hook` from"),
             "{message}"
         );
 

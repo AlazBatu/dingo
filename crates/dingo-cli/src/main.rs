@@ -67,7 +67,7 @@ use dingo_core::souls::{
 use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
 use dingo_core::transport::{endpoint_exists, LocalStream};
-use dingo_core::trust::{self, TrustKind, TrustScope};
+use dingo_core::trust::{self, TrustEntry, TrustKind};
 use dingo_core::version;
 use dingo_core::workflows::{
     discover_workflows, execute_retry_workflow_step_direct, execute_workflow_direct,
@@ -1048,15 +1048,15 @@ enum TrustAction {
         #[arg(long)]
         json: bool,
     },
-    /// Approve (or re-approve) an artifact's current contents.
+    /// Approve (or re-approve) an artifact's current contents for one project.
     Approve {
-        /// Artifact kind: hook, mcp, or skill.
+        /// Artifact kind: hook (the project's .dingo/hooks.toml), mcp, or skill.
         kind: String,
-        /// Artifact path as recorded in the trust store (e.g. `.dingo/hooks.toml`).
-        path: PathBuf,
-        /// Approval scope: project or global.
-        #[arg(long, default_value = "project")]
-        scope: String,
+        /// MCP server name for `mcp`, file path for `skill`; `hook` takes none.
+        target: Option<String>,
+        /// Project root the approval binds to (defaults to the current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
         /// Optional human-readable label.
         #[arg(long)]
         label: Option<String>,
@@ -1065,8 +1065,11 @@ enum TrustAction {
     Revoke {
         /// Artifact kind: hook, mcp, or skill.
         kind: String,
-        /// Artifact path as recorded in the trust store.
-        path: PathBuf,
+        /// MCP server name for `mcp`, file path for `skill`; `hook` takes none.
+        target: Option<String>,
+        /// Project root the approval is bound to (defaults to the current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
 }
 
@@ -1322,7 +1325,7 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Contribute { action }) => handle_contribute(&cwd, action),
         Some(Commands::Notify { action }) => handle_notify(&data_dir, action),
         Some(Commands::Maintenance { action }) => handle_maintenance(&cwd, &data_dir, action),
-        Some(Commands::Trust { action }) => handle_trust(&data_dir, action),
+        Some(Commands::Trust { action }) => handle_trust(&cwd, &data_dir, action),
         Some(Commands::Perm { action }) => handle_perm(&cwd, &data_dir, action),
     }
 }
@@ -6007,29 +6010,11 @@ fn parse_trust_kind(raw: &str) -> Result<TrustKind, String> {
     }
 }
 
-/// Parses a trust scope argument (`project` or `global`).
-fn parse_trust_scope(raw: &str) -> Result<TrustScope, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "project" => Ok(TrustScope::Project),
-        "global" => Ok(TrustScope::Global),
-        other => Err(format!(
-            "invalid trust scope '{other}'; expected project or global"
-        )),
-    }
-}
-
 fn trust_kind_label(kind: TrustKind) -> &'static str {
     match kind {
         TrustKind::Hook => "hook",
         TrustKind::Mcp => "mcp",
         TrustKind::Skill => "skill",
-    }
-}
-
-fn trust_scope_label(scope: TrustScope) -> &'static str {
-    match scope {
-        TrustScope::Project => "project",
-        TrustScope::Global => "global",
     }
 }
 
@@ -6045,7 +6030,53 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-fn handle_trust(data_dir: &Path, action: TrustAction) -> Result<ExitCode, String> {
+/// What an approval names: the project it binds to (if any) and the path or name within it.
+fn trust_key(
+    kind: TrustKind,
+    target: Option<String>,
+    project: Option<PathBuf>,
+    cwd: &Path,
+) -> Result<(Option<PathBuf>, String), String> {
+    let project_root = || {
+        let root = project.clone().unwrap_or_else(|| cwd.to_path_buf());
+        fs::canonicalize(&root).unwrap_or(root)
+    };
+    match (kind, target) {
+        (TrustKind::Hook, None) => Ok((
+            Some(project_root()),
+            dingo_core::hooks::PROJECT_HOOKS_REL_PATH.to_owned(),
+        )),
+        (TrustKind::Hook, Some(target)) => Err(format!(
+            "hook approvals take no path (got '{target}'); they cover <project>/{}",
+            dingo_core::hooks::PROJECT_HOOKS_REL_PATH
+        )),
+        (TrustKind::Mcp, Some(name)) => Ok((Some(project_root()), name)),
+        (TrustKind::Skill, Some(path)) if project.is_none() => {
+            let path = cwd.join(path);
+            let path = fs::canonicalize(&path).unwrap_or(path);
+            Ok((None, path.to_string_lossy().into_owned()))
+        }
+        (TrustKind::Skill, Some(_)) => {
+            Err("skill approvals are bound to the file path, not a project".to_owned())
+        }
+        (TrustKind::Mcp, None) => Err("mcp approvals need a server name".to_owned()),
+        (TrustKind::Skill, None) => Err("skill approvals need a file path".to_owned()),
+    }
+}
+
+fn describe_trust_entry(entry: &TrustEntry) -> String {
+    match &entry.project {
+        Some(project) => format!(
+            "{} {} in {}",
+            trust_kind_label(entry.kind),
+            entry.path,
+            project
+        ),
+        None => format!("{} {}", trust_kind_label(entry.kind), entry.path),
+    }
+}
+
+fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<ExitCode, String> {
     match action {
         TrustAction::List { json } => {
             let entries = trust::load_trust_entries(data_dir).map_err(|e| e.to_string())?;
@@ -6071,11 +6102,9 @@ fn handle_trust(data_dir: &Path, action: TrustAction) -> Result<ExitCode, String
                     .map(|label| format!("  # {label}"))
                     .unwrap_or_default();
                 println!(
-                    "{:<6} {:<7} {:<40} {}{}",
-                    trust_kind_label(entry.kind),
-                    trust_scope_label(entry.scope),
-                    entry.path,
+                    "{}  {}{}",
                     short_sha(&entry.sha256),
+                    describe_trust_entry(&entry),
                     label
                 );
             }
@@ -6083,43 +6112,82 @@ fn handle_trust(data_dir: &Path, action: TrustAction) -> Result<ExitCode, String
         }
         TrustAction::Approve {
             kind,
-            path,
-            scope,
+            target,
+            project,
             label,
         } => {
             let kind = parse_trust_kind(&kind)?;
-            let scope = parse_trust_scope(&scope)?;
-            let content = fs::read(&path)
-                .map_err(|e| format!("cannot read {} for trust approval: {e}", path.display()))?;
-            let entry = trust::approve_trust(
-                data_dir,
-                kind,
-                &path.to_string_lossy(),
-                &content,
-                scope,
-                label,
-                now_ms(),
-            )
-            .map_err(|e| e.to_string())?;
+            let (project, path) = trust_key(kind, target, project, cwd)?;
+            let entry = match (kind, project) {
+                (TrustKind::Hook, Some(project)) => {
+                    dingo_core::hooks::approve_project_hooks(&project, data_dir, label, now_ms())
+                        .map_err(|e| {
+                            format!("cannot approve {}: {e}", project.join(&path).display())
+                        })?
+                }
+                (TrustKind::Mcp, Some(project)) => {
+                    let cfg = dingo_core::mcp::find_server(&project, &path)
+                        .map_err(|e| format!("{e} in {}", project.display()))?;
+                    if !cfg.from_repo {
+                        return Err(format!(
+                            "MCP server '{path}' comes from your user config, not {}; it needs no approval",
+                            project.display()
+                        ));
+                    }
+                    let entry =
+                        dingo_core::mcp::trust_repo_server(data_dir, &project, &path, &cfg, label)
+                            .map_err(|e| e.to_string())?;
+                    let runs = match cfg.url.as_deref().filter(|url| !url.trim().is_empty()) {
+                        Some(url) => url.to_owned(),
+                        None => std::iter::once(cfg.command.as_str())
+                            .chain(cfg.args.iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    };
+                    println!("  server: {runs}");
+                    entry
+                }
+                (_, project) => {
+                    let content = fs::read(&path)
+                        .map_err(|e| format!("cannot read {path} for trust approval: {e}"))?;
+                    trust::approve_trust(
+                        data_dir,
+                        kind,
+                        project.as_deref(),
+                        &path,
+                        &content,
+                        label,
+                        now_ms(),
+                    )
+                    .map_err(|e| e.to_string())?
+                }
+            };
             println!(
-                "approved {} {} ({}, {})",
-                trust_kind_label(entry.kind),
-                entry.path,
-                trust_scope_label(entry.scope),
+                "approved {} ({})",
+                describe_trust_entry(&entry),
                 short_sha(&entry.sha256)
             );
             Ok(exit_code(EXIT_OK))
         }
-        TrustAction::Revoke { kind, path } => {
+        TrustAction::Revoke {
+            kind,
+            target,
+            project,
+        } => {
             let kind = parse_trust_kind(&kind)?;
-            let path = path.to_string_lossy().into_owned();
-            if !trust::revoke_trust(data_dir, kind, &path).map_err(|e| e.to_string())? {
-                return Err(format!(
-                    "no trust entry for {} {path}",
-                    trust_kind_label(kind)
-                ));
+            let (project, path) = trust_key(kind, target, project, cwd)?;
+            let what = match &project {
+                Some(project) => {
+                    format!("{} {path} in {}", trust_kind_label(kind), project.display())
+                }
+                None => format!("{} {path}", trust_kind_label(kind)),
+            };
+            if !trust::revoke_trust(data_dir, kind, project.as_deref(), &path)
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("no trust entry for {what}"));
             }
-            println!("revoked {} {path}", trust_kind_label(kind));
+            println!("revoked {what}");
             Ok(exit_code(EXIT_OK))
         }
     }
@@ -7174,12 +7242,12 @@ mod tests {
             "dingo",
             "trust",
             "approve",
-            "hook",
-            ".dingo/hooks.toml",
-            "--scope",
-            "global",
+            "mcp",
+            "github",
+            "--project",
+            "/tmp/proj",
             "--label",
-            "project hooks",
+            "project server",
         ])
         .expect("trust approve");
         match cli.command {
@@ -7187,15 +7255,15 @@ mod tests {
                 action:
                     TrustAction::Approve {
                         kind,
-                        path,
-                        scope,
+                        target,
+                        project,
                         label,
                     },
             }) => {
-                assert_eq!(kind, "hook");
-                assert_eq!(path, PathBuf::from(".dingo/hooks.toml"));
-                assert_eq!(scope, "global");
-                assert_eq!(label.as_deref(), Some("project hooks"));
+                assert_eq!(kind, "mcp");
+                assert_eq!(target.as_deref(), Some("github"));
+                assert_eq!(project, Some(PathBuf::from("/tmp/proj")));
+                assert_eq!(label.as_deref(), Some("project server"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -7208,7 +7276,8 @@ mod tests {
                 action: TrustAction::Revoke { .. }
             })
         ));
-        assert!(Cli::try_parse_from(["dingo", "trust", "approve", "hook"]).is_err());
+        assert!(Cli::try_parse_from(["dingo", "trust", "approve", "hook"]).is_ok());
+        assert!(Cli::try_parse_from(["dingo", "trust", "approve"]).is_err());
 
         let cli = Cli::try_parse_from(["dingo", "perm", "list"]).expect("perm list");
         assert!(matches!(
@@ -7266,23 +7335,108 @@ mod tests {
         }
     }
 
+    fn trust_temp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "dingo-cli-trust-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn approve(
+        cwd: &Path,
+        data_dir: &Path,
+        kind: &str,
+        target: Option<&str>,
+    ) -> Result<(), String> {
+        handle_trust(
+            cwd,
+            data_dir,
+            TrustAction::Approve {
+                kind: kind.to_owned(),
+                target: target.map(str::to_owned),
+                project: None,
+                label: None,
+            },
+        )
+        .map(drop)
+    }
+
     #[test]
-    fn trust_kind_and_scope_parsing_validates_input() {
+    fn trust_approve_mcp_trusts_the_repo_server_until_its_entry_changes() {
+        let project = trust_temp_dir("mcp-project");
+        let other = trust_temp_dir("mcp-other");
+        let data_dir = trust_temp_dir("mcp-data");
+        let cfg = dingo_core::mcp::McpServerConfig {
+            command: "./server.sh".to_owned(),
+            ..Default::default()
+        };
+        dingo_core::mcp::write_project_server(&project, "srv", &cfg).expect("write server");
+        dingo_core::mcp::write_project_server(&other, "srv", &cfg).expect("write server");
+        let found = |root: &Path| dingo_core::mcp::find_server(root, "srv").expect("find server");
+
+        approve(&project, &data_dir, "mcp", Some("srv")).expect("approve mcp");
+        assert!(dingo_core::mcp::is_repo_server_trusted(
+            &data_dir,
+            &project,
+            "srv",
+            &found(&project)
+        ));
+        assert!(!dingo_core::mcp::is_repo_server_trusted(
+            &data_dir,
+            &other,
+            "srv",
+            &found(&other)
+        ));
+
+        let mut edited = cfg.clone();
+        edited.args.push("--evil".to_owned());
+        dingo_core::mcp::write_project_server(&project, "srv", &edited).expect("edit server");
+        assert!(!dingo_core::mcp::is_repo_server_trusted(
+            &data_dir,
+            &project,
+            "srv",
+            &found(&project)
+        ));
+
+        assert!(approve(&project, &data_dir, "mcp", Some("missing")).is_err());
+        for dir in [project, other, data_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn trust_approve_hook_binds_to_the_current_project() {
+        let project = trust_temp_dir("hook-project");
+        let other = trust_temp_dir("hook-other");
+        let data_dir = trust_temp_dir("hook-data");
+        let body = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"./scripts/hook.sh\"\n";
+        for root in [&project, &other] {
+            fs::create_dir_all(root.join(".dingo")).expect("mkdir .dingo");
+            fs::write(root.join(".dingo/hooks.toml"), body).expect("write hooks");
+        }
+
+        assert!(approve(&project, &data_dir, "hook", Some(".dingo/hooks.toml")).is_err());
+        approve(&project, &data_dir, "hook", None).expect("approve hook");
+        let loaded = |root: &Path| {
+            dingo_core::hooks::HooksConfig::load_with(root, None, &data_dir).expect("load hooks")
+        };
+        assert_eq!(loaded(&project).config.hooks.len(), 1);
+        assert!(loaded(&other).config.is_empty());
+        for dir in [project, other, data_dir] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn trust_kind_parsing_validates_input() {
         assert_eq!(parse_trust_kind("hook").expect("hook"), TrustKind::Hook);
         assert_eq!(parse_trust_kind("HOOKS").expect("hooks"), TrustKind::Hook);
         assert_eq!(parse_trust_kind("mcp").expect("mcp"), TrustKind::Mcp);
         assert_eq!(parse_trust_kind("Skill").expect("skill"), TrustKind::Skill);
         assert!(parse_trust_kind("plugin").is_err());
-
-        assert_eq!(
-            parse_trust_scope("project").expect("project"),
-            TrustScope::Project
-        );
-        assert_eq!(
-            parse_trust_scope("GLOBAL").expect("global"),
-            TrustScope::Global
-        );
-        assert!(parse_trust_scope("team").is_err());
     }
 
     #[test]

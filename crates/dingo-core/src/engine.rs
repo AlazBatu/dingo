@@ -7789,16 +7789,8 @@ EOF
             "an unapproved project SessionStart hook must not execute"
         );
 
-        crate::trust::approve_trust(
-            &data.0,
-            crate::trust::TrustKind::Hook,
-            crate::hooks::PROJECT_HOOKS_REL_PATH,
-            hooks.as_bytes(),
-            crate::trust::TrustScope::Project,
-            None,
-            1_700_000_000_000,
-        )
-        .expect("approve project hooks");
+        crate::hooks::approve_project_hooks(&project.0, &data.0, None, 1_700_000_000_000)
+            .expect("approve project hooks");
         start_run();
         assert!(
             marker.exists(),

@@ -21,12 +21,12 @@ use crate::process::{
     configure_process_group, kill_process_group_immediate, spawn_command, ChildProcessGroupGuard,
 };
 use crate::tools::ToolOutput;
+use crate::trust::{approve_trust, check_trust, TrustEntry, TrustKind};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_TOOL_TEXT_BYTES: usize = 32 * 1024;
 const POLL_SLICE: Duration = Duration::from_millis(100);
 const STDIO_KILL_GRACE: Duration = Duration::from_millis(200);
-const TRUSTED_MCP_FILENAME: &str = "trusted_mcp.json";
 
 /// Default per-request timeout in seconds for MCP JSON-RPC calls.
 pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
@@ -166,27 +166,6 @@ pub struct ExpandedMcpTool {
     pub tool_name: String,
     pub description: String,
     pub input_schema: Value,
-}
-
-/// Persisted trust record for a repository-defined MCP server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustedMcpEntry {
-    pub project_root: String,
-    pub server: String,
-    pub fingerprint: String,
-    pub trusted_at_unix: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub transport: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
-struct TrustedMcpFile {
-    entries: Vec<TrustedMcpEntry>,
 }
 
 /// Options controlling [`McpClient::connect_with_options`].
@@ -471,6 +450,17 @@ pub fn remove_global_server(name: &str) -> Result<(), McpError> {
     remove_server_at(&global_mcp_config_path()?, name, true)
 }
 
+/// Returns the configuration a run in `project_root` uses for `name`, falling back to a
+/// disabled `.mcp.json` entry.
+pub fn find_server(project_root: &Path, name: &str) -> Result<McpServerConfig, McpError> {
+    if let Some(cfg) = discover_mcp_servers(project_root).remove(name) {
+        return Ok(cfg);
+    }
+    list_project_servers(project_root)?
+        .remove(name)
+        .ok_or_else(|| McpError::ServerNotFound(name.to_owned()))
+}
+
 /// Connects to a configured server and returns its `tools/list` result with a bounded timeout.
 ///
 /// Repo-defined servers must be trusted in `data_dir`; otherwise this returns
@@ -481,15 +471,7 @@ pub fn test_project_server(
     data_dir: &Path,
 ) -> Result<Vec<McpToolDef>, McpError> {
     let name = validate_project_server_name(name)?;
-    let discovered = discover_mcp_servers(project_root);
-    let mut cfg = if let Some(cfg) = discovered.get(&name) {
-        cfg.clone()
-    } else {
-        let raw = list_project_servers(project_root)?;
-        raw.get(&name)
-            .cloned()
-            .ok_or_else(|| McpError::ServerNotFound(name.clone()))?
-    };
+    let mut cfg = find_server(project_root, &name)?;
     let secs = cfg
         .timeout_secs
         .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
@@ -564,20 +546,8 @@ pub fn format_mcp_catalog(servers: &BTreeMap<String, McpServerConfig>) -> String
 // Repo-defined MCP server trust confirmation
 // ---------------------------------------------------------------------------
 
-fn canonical_root_string(project_root: &Path) -> String {
-    fs::canonicalize(project_root)
-        .unwrap_or_else(|_| project_root.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn trusted_mcp_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(TRUSTED_MCP_FILENAME)
-}
-
-/// Computes a deterministic SHA-256 fingerprint for an MCP server configuration within `project_root`.
-pub fn server_fingerprint(project_root: &Path, name: &str, cfg: &McpServerConfig) -> String {
-    let canonical_root = canonical_root_string(project_root);
+/// Bytes a repo server approval covers: every field that decides what runs.
+fn server_trust_content(cfg: &McpServerConfig) -> Vec<u8> {
     let transport = cfg
         .resolved_transport()
         .map(McpTransportKind::as_str)
@@ -585,8 +555,6 @@ pub fn server_fingerprint(project_root: &Path, name: &str, cfg: &McpServerConfig
 
     let mut data = Vec::new();
     push_lp_str(&mut data, "v1");
-    push_lp_str(&mut data, &canonical_root);
-    push_lp_str(&mut data, name);
     push_lp_str(&mut data, transport);
     push_lp_str(&mut data, &cfg.command);
     data.extend_from_slice(&(cfg.args.len() as u64).to_le_bytes());
@@ -604,8 +572,7 @@ pub fn server_fingerprint(project_root: &Path, name: &str, cfg: &McpServerConfig
         push_lp_str(&mut data, k);
         push_lp_str(&mut data, v);
     }
-
-    sha256_hex(&data)
+    data
 }
 
 fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
@@ -613,142 +580,45 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn load_trusted_file(data_dir: &Path) -> Result<TrustedMcpFile, McpError> {
-    let path = trusted_mcp_path(data_dir);
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            if raw.trim().is_empty() {
-                return Ok(TrustedMcpFile::default());
-            }
-            Ok(serde_json::from_str(&raw)?)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(TrustedMcpFile::default()),
-        Err(err) => Err(McpError::Io(err)),
-    }
-}
-
-fn write_trusted_file_atomic(data_dir: &Path, file: &TrustedMcpFile) -> Result<(), McpError> {
-    let path = trusted_mcp_path(data_dir);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let content = serde_json::to_string_pretty(file)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(
-        ".{TRUSTED_MCP_FILENAME}.tmp.{}.{nanos}.{seq}",
-        std::process::id()
-    ));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut handle = opts.open(&tmp_path)?;
-    handle.write_all(content.as_bytes())?;
-    handle.write_all(b"\n")?;
-    let _ = handle.sync_all();
-    drop(handle);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    }
-
-    fs::rename(&tmp_path, &path)?;
-    Ok(())
-}
-
-/// Checks whether a repository-defined MCP server is explicitly trusted with a matching fingerprint.
+/// Checks whether a repository-defined MCP server is approved for `project_root`
+/// with exactly this configuration.
 pub fn is_repo_server_trusted(
     data_dir: &Path,
     project_root: &Path,
     name: &str,
     cfg: &McpServerConfig,
 ) -> bool {
-    let Ok(store) = load_trusted_file(data_dir) else {
-        return false;
-    };
-    let canonical_root = canonical_root_string(project_root);
-    let expected_fp = server_fingerprint(project_root, name, cfg);
-    store.entries.iter().any(|entry| {
-        entry.project_root == canonical_root
-            && entry.server == name
-            && entry.fingerprint == expected_fp
-    })
+    check_trust(
+        data_dir,
+        TrustKind::Mcp,
+        Some(project_root),
+        name,
+        &server_trust_content(cfg),
+    )
+    .is_ok_and(|decision| decision.is_trusted())
 }
 
-/// Records trust for a repository-defined MCP server in `<data_dir>/trusted_mcp.json`.
+/// Approves a repository-defined MCP server's current configuration for `project_root`.
 pub fn trust_repo_server(
     data_dir: &Path,
     project_root: &Path,
     name: &str,
     cfg: &McpServerConfig,
-) -> Result<(), McpError> {
-    let mut store = load_trusted_file(data_dir)?;
-    let canonical_root = canonical_root_string(project_root);
-    let fingerprint = server_fingerprint(project_root, name, cfg);
-    let trusted_at_unix = SystemTime::now()
+    label: Option<String>,
+) -> Result<TrustEntry, McpError> {
+    let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0);
-    let transport = cfg
-        .resolved_transport()
-        .map(McpTransportKind::as_str)
-        .unwrap_or("stdio")
-        .to_owned();
-
-    store
-        .entries
-        .retain(|e| !(e.project_root == canonical_root && e.server == name));
-    store.entries.push(TrustedMcpEntry {
-        project_root: canonical_root,
-        server: name.to_owned(),
-        fingerprint,
-        trusted_at_unix,
-        transport,
-        command: cfg.command.clone(),
-        url: cfg.url.clone(),
-    });
-    write_trusted_file_atomic(data_dir, &store)
-}
-
-/// Removes trust for a repository-defined MCP server from `<data_dir>/trusted_mcp.json`.
-/// Returns `Ok(true)` if an entry was removed, or `Ok(false)` if none existed.
-pub fn untrust_repo_server(
-    data_dir: &Path,
-    project_root: &Path,
-    name: &str,
-) -> Result<bool, McpError> {
-    let path = trusted_mcp_path(data_dir);
-    if !path.exists() {
-        return Ok(false);
-    }
-    let mut store = load_trusted_file(data_dir)?;
-    let canonical_root = canonical_root_string(project_root);
-    let raw_root = project_root.to_string_lossy();
-    let before = store.entries.len();
-    store.entries.retain(|e| {
-        !(e.server == name && (e.project_root == canonical_root || e.project_root == raw_root))
-    });
-    if store.entries.len() == before {
-        return Ok(false);
-    }
-    write_trusted_file_atomic(data_dir, &store)?;
-    Ok(true)
-}
-
-/// Lists all persisted trusted repository MCP servers from `<data_dir>/trusted_mcp.json`.
-pub fn list_trusted_servers(data_dir: &Path) -> Result<Vec<TrustedMcpEntry>, McpError> {
-    Ok(load_trusted_file(data_dir)?.entries)
+    Ok(approve_trust(
+        data_dir,
+        TrustKind::Mcp,
+        Some(project_root),
+        name,
+        &server_trust_content(cfg),
+        label,
+        now_ms,
+    )?)
 }
 
 fn verify_repo_trust(
@@ -783,7 +653,8 @@ fn verify_repo_trust(
         return Err(McpError::UntrustedServer {
             server: server_name.to_owned(),
             hint: format!(
-                "Review its definition in .mcp.json / .dingo/mcp.json and trust it via `trust_repo_server` or `dingo mcp trust {server_name}`."
+                "Review its definition in .mcp.json / .dingo/mcp.json, then run `dingo trust approve mcp {server_name}` from {}.",
+                project_root.display()
             ),
         });
     }
@@ -1617,7 +1488,7 @@ impl McpSessionPool {
         }
     }
 
-    /// Overrides the data directory used to check `<data_dir>/trusted_mcp.json`.
+    /// Overrides the data directory whose trust store approves repo servers.
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
         self
@@ -1761,97 +1632,6 @@ impl McpSessionPool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pure-Rust SHA-256 (FIPS 180-4) for deterministic trust fingerprints
-// ---------------------------------------------------------------------------
-
-fn sha256_hex(input: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut hex = String::with_capacity(64);
-    for word in h {
-        let _ = write!(hex, "{word:08x}");
-    }
-    hex
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,14 +1662,6 @@ mod tests {
             args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn sha256_matches_standard_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
     }
 
     #[test]
@@ -2181,28 +1953,14 @@ for line in sys.stdin:
             matches!(err, McpError::UntrustedServer { ref server, .. } if server == "repo_srv")
         );
 
-        // Trust the repo server and check permissions on Unix
-        trust_repo_server(&data_dir.0, &project.0, "repo_srv", cfg).expect("trust repo server");
+        trust_repo_server(&data_dir.0, &project.0, "repo_srv", cfg, None)
+            .expect("trust repo server");
         assert!(is_repo_server_trusted(
             &data_dir.0,
             &project.0,
             "repo_srv",
             cfg
         ));
-        let listed = list_trusted_servers(&data_dir.0).expect("list trusted");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].server, "repo_srv");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(data_dir.0.join(TRUSTED_MCP_FILENAME))
-                .expect("stat trusted_mcp.json")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
 
         // Now connecting via pool succeeds
         let tools_val = pool
@@ -2227,13 +1985,69 @@ for line in sys.stdin:
             .list_tools(Some("repo_srv"))
             .expect_err("fingerprint change must invalidate trust");
         assert!(matches!(err2, McpError::UntrustedServer { .. }));
+    }
 
-        // Untrust removes the entry cleanly
-        assert!(untrust_repo_server(&data_dir.0, &project.0, "repo_srv").expect("untrust"));
-        assert!(!untrust_repo_server(&data_dir.0, &project.0, "repo_srv").expect("second untrust"));
-        assert!(list_trusted_servers(&data_dir.0)
-            .expect("list empty")
-            .is_empty());
+    #[test]
+    fn repo_server_approval_binds_to_its_project() {
+        let data_dir = TempDirGuard::new("dingo-mcp-bind-data");
+        let approved = TempDirGuard::new("dingo-mcp-bind-approved");
+        let cloned = TempDirGuard::new("dingo-mcp-bind-cloned");
+        let cfg = McpServerConfig {
+            command: "./server.sh".to_owned(),
+            ..Default::default()
+        };
+
+        trust_repo_server(&data_dir.0, &approved.0, "srv", &cfg, None).expect("trust");
+
+        assert!(is_repo_server_trusted(
+            &data_dir.0,
+            &approved.0,
+            "srv",
+            &cfg
+        ));
+        assert!(
+            !is_repo_server_trusted(&data_dir.0, &cloned.0, "srv", &cfg),
+            "an identical entry in another project must not inherit the approval"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_repo_server_passes_the_test_path_until_its_entry_changes() {
+        let project = TempDirGuard::new("dingo-mcp-approve-test-path");
+        let data_dir = TempDirGuard::new("dingo-mcp-approve-test-path-data");
+        let cfg = python_stdio_config(
+            r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}), flush=True)
+    elif msg.get("method") == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "ping_tool", "inputSchema": {"type": "object"}}]}}), flush=True)
+"#,
+        );
+        write_project_server(&project.0, "srv", &cfg).expect("write repo server");
+        let found = find_server(&project.0, "srv").expect("find repo server");
+        assert!(found.from_repo);
+
+        trust_repo_server(&data_dir.0, &project.0, "srv", &found, None).expect("trust");
+        let tools = test_project_server(&project.0, "srv", &data_dir.0)
+            .expect("approved repo server passes the test path");
+        assert_eq!(tools[0].name, "ping_tool");
+
+        let mut edited = cfg.clone();
+        edited.env.insert("EXTRA".to_owned(), "1".to_owned());
+        write_project_server(&project.0, "srv", &edited).expect("edit repo server");
+        let err = test_project_server(&project.0, "srv", &data_dir.0)
+            .expect_err("an edited entry needs a new approval");
+        assert!(
+            matches!(err, McpError::UntrustedServer { ref server, ref hint } if server == "srv" && hint.contains("dingo trust approve mcp srv")),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
@@ -2690,7 +2504,7 @@ for line in sys.stdin:
         };
         write_project_server(&project.0, "broken", &cfg).expect("write broken server");
         let broken = list_project_servers(&project.0).expect("list")["broken"].clone();
-        trust_repo_server(&project.0, &project.0, "broken", &broken).expect("trust broken");
+        trust_repo_server(&project.0, &project.0, "broken", &broken, None).expect("trust broken");
         let err = test_project_server(&project.0, "broken", &project.0)
             .expect_err("missing binary must fail to connect");
         assert!(!matches!(err, McpError::UntrustedServer { .. }), "{err}");
