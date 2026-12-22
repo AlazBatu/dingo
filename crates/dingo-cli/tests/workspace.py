@@ -993,11 +993,12 @@ def respond(route):
         if "/runs/zephyr/" in path:
             checkpoints = [
                 dict(id=4, run_id="zephyr", turn_seq=4, ref_name="refs/dingo/checkpoints/zephyr/4",
-                     commit_sha="44444444", label="turn 4", created_at_ms=NOW - 3000),
+                     commit_sha="44444444", label="turn 4", exec_dir="/tmp/zephyr", created_at_ms=NOW - 3000),
                 dict(id=3, run_id="zephyr", turn_seq=3, ref_name="refs/dingo/checkpoints/zephyr/3",
-                     commit_sha="33333333", label="turn 3", created_at_ms=NOW - 4000),
+                     commit_sha="33333333", label="turn 3", exec_dir="/tmp/zephyr", created_at_ms=NOW - 4000),
                 dict(id=2, run_id="zephyr", turn_seq=2, ref_name="refs/dingo/checkpoints/zephyr/2",
-                     commit_sha="22222222", label="turn 2", created_at_ms=NOW - 5000),
+                     commit_sha="22222222", label="turn 2", exec_dir="/tmp/zephyr", created_at_ms=NOW - 5000),
+                # Recorded before Dingo tracked directories, so its files cannot be restored.
                 dict(id=1, run_id="zephyr", turn_seq=1, ref_name="refs/dingo/checkpoints/zephyr/1",
                      commit_sha="11111111", label="turn 1", created_at_ms=NOW - 6000),
             ]
@@ -2507,6 +2508,8 @@ def check_undo_message(page):
     # Cancel path closes without posting.
     get("#timeline .msg-user .undo-text").first.click()
     expect(get("#undo-confirm-modal")).to_be_visible()
+    expect(get("#undo-revert-files")).not_to_be_checked()
+    expect(get("#undo-revert-files")).to_be_disabled()
     page.keyboard.press("Escape")
     expect(get("#undo-confirm-modal")).to_be_hidden()
     assert not posts, posts

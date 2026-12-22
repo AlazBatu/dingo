@@ -39,9 +39,10 @@ use crate::tools::{enter_run_context, ToolRunContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     commit_worktree_changes, create_checkpoint, create_worktree, detect_git_repo,
-    diff_worktree_branch, merge_worktree_branch, reconstruct_worktree_handle, rewind_to_checkpoint,
-    run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
-    MergePolicy, VerificationResult, WorkspaceError, WorktreeHandle,
+    diff_worktree_branch, head_commit, merge_worktree_branch, reconstruct_worktree_handle,
+    rewind_to_checkpoint, run_verification_commands_with_options_in_project,
+    worktree_changed_paths, GitRepoInfo, MergePolicy, TurnCommits, VerificationResult,
+    WorkspaceError, WorktreeHandle,
 };
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
@@ -2465,6 +2466,7 @@ pub(crate) fn rewind_message(
         label: format!("turn {turn}"),
         created_at_ms: now_ms(),
         exec_dir: None,
+        head_after: None,
     };
     if let Some(id) = checkpoint_id {
         cp = store
@@ -2474,9 +2476,7 @@ pub(crate) fn rewind_message(
             .ok_or_else(|| {
                 StoreError::InvalidData("No matching file checkpoint for this message".into())
             })?;
-        let dir = checkpoint_dir(&cp)?;
-        let _guard = crate::workspace::lock_writer(dir)?;
-        rewind_to_checkpoint(dir, &cp.commit_sha)?;
+        restore_checkpoint_files(store, &cp)?;
     }
     let files = if checkpoint_id.is_some() {
         "restored"
@@ -2498,7 +2498,8 @@ pub fn rewind_run(
 }
 
 /// Rewinds a run with an explicit file-restore choice. `revert_files = true`
-/// restores the worktree checkpoint exactly like [`rewind_run`]; `false` resets
+/// restores the worktree checkpoint exactly like [`rewind_run`], and fails without changing
+/// anything when that would discard someone else's work; `false` resets
 /// only the conversation history and provider session while leaving worktree
 /// files and recorded checkpoints untouched.
 pub fn rewind_run_with_options(
@@ -2528,7 +2529,7 @@ pub fn rewind_run_with_options(
 
     if revert_files {
         let cp = selected.as_ref().expect("checkpoints checked above");
-        rewind_to_checkpoint(checkpoint_dir(cp)?, &cp.commit_sha)?;
+        restore_checkpoint_files(store, cp)?;
         store.delete_checkpoints_since(&run.id, cp.id)?;
     }
     store.clear_run_session_id(&run.id)?;
@@ -2571,49 +2572,109 @@ pub fn rewind_run_with_options(
         label: "conversation".to_owned(),
         created_at_ms: now_ms(),
         exec_dir: None,
+        head_after: None,
     }))
 }
 
-/// The directory a file checkpoint snapshotted. Restoring anywhere else (such as the main
-/// checkout after a merge) would overwrite work the checkpoint never saw.
-fn checkpoint_dir(cp: &CheckpointRecord) -> Result<&Path, EngineError> {
-    let refuse = |why: String| -> EngineError {
-        WorkspaceError::GitFailed {
-            action: "rewind".to_owned(),
-            stderr: format!("cannot restore files for {}: {why}", cp.label),
-        }
-        .into()
-    };
+/// Restores the files `cp` snapshotted, undoing what its run did since.
+///
+/// The rule: a rewind may discard the run's own later work and nothing else.
+/// - The checkpoint is bound to its work tree, its branch, and that branch's history (see
+///   [`rewind_to_checkpoint`]).
+/// - In a worktree Dingo created, commits the run made in this turn or later ones are undone.
+///   Dingo's writer lock keeps other runs out while a turn runs, so `HEAD` before and after a
+///   turn tells whose commits they are. A commit the user makes there *during* a turn counts
+///   as the turn's.
+/// - In the user's own checkout nothing separates the agent's commits from the user's, so any
+///   newer commit refuses the rewind. Uncommitted edits made there by hand are discarded; the
+///   confirmation texts say so.
+/// - Work of another run in the same directory, committed or not, refuses the rewind.
+///
+/// Whatever is discarded stays recoverable from `refs/dingo/trash/rewind-*`.
+fn restore_checkpoint_files(store: &SqliteStore, cp: &CheckpointRecord) -> Result<(), EngineError> {
+    let refuse = |why: String| EngineError::from(WorkspaceError::RewindRefused(why));
     let Some(dir) = cp.exec_dir.as_deref() else {
         return Err(refuse(
-            "this checkpoint predates directory tracking; rewind the conversation only".into(),
+            "this checkpoint was recorded by an older Dingo, without its directory".to_owned(),
         ));
     };
     if !dir.is_dir() {
         return Err(refuse(format!(
-            "{} no longer exists (merged or removed); rewind the conversation only",
+            "{} no longer exists (merged or removed)",
             dir.display()
         )));
     }
-    Ok(dir)
+    let ensure_no_later_writer = || match store.later_writer_in_checkpoint_dir(cp)? {
+        Some(name) => Err(refuse(format!(
+            "session '{name}' has worked in {} since the checkpoint",
+            dir.display()
+        ))),
+        None => Ok(()),
+    };
+    // Checked before the lock to answer at once while that session holds it, and again after,
+    // since one may have started in between.
+    ensure_no_later_writer()?;
+    let _guard = crate::workspace::lock_writer(dir)?;
+    ensure_no_later_writer()?;
+    let checkpoints = store.list_checkpoints(&cp.run_id)?;
+    if !checkpoints.iter().any(|c| c.id == cp.id) {
+        return Err(refuse("the checkpoint no longer exists".to_owned()));
+    }
+    let own_turns: Vec<TurnCommits> = checkpoints
+        .into_iter()
+        .filter(|c| c.id >= cp.id && c.exec_dir == cp.exec_dir)
+        .filter_map(|c| {
+            Some(TurnCommits {
+                checkpoint_sha: c.commit_sha,
+                head_after: c.head_after?,
+            })
+        })
+        .collect();
+    Ok(rewind_to_checkpoint(dir, &cp.commit_sha, &own_turns)?)
 }
 
+/// Snapshots the work tree before a turn, returning the checkpoint's id.
 fn record_pre_turn_checkpoint(
     store: &SqliteStore,
     exec_dir: &Path,
     run_id: &str,
     turn_seq: u32,
     label: &str,
-) {
-    if let Ok(info) = create_checkpoint(exec_dir, run_id, turn_seq) {
-        let _ = store.record_checkpoint(
+) -> Option<i64> {
+    let info = create_checkpoint(exec_dir, run_id, turn_seq).ok()?;
+    store
+        .record_checkpoint(
             run_id,
             turn_seq,
             &info.ref_name,
             &info.commit_sha,
             label,
-            exec_dir,
-        );
+            &info.work_tree,
+        )
+        .ok()
+        .map(|cp| cp.id)
+}
+
+/// The run's newest checkpoint, when nothing was committed in `worktree` since the turn that
+/// took it. A turn without a user message takes no checkpoint, so its commits count to that one.
+fn checkpoint_to_extend(store: &SqliteStore, worktree: &Path, run_id: &str) -> Option<i64> {
+    let head = head_commit(worktree).ok()?;
+    let newest = store.list_checkpoints(run_id).ok()?.into_iter().next()?;
+    (newest.head_after? == head).then_some(newest.id)
+}
+
+/// Records which commits a finished turn made. Only for a worktree whose writer lock is still
+/// held: anywhere else they could be someone else's.
+fn record_turn_commits(
+    store: &SqliteStore,
+    worktree: Option<&WorktreeHandle>,
+    checkpoint_id: Option<i64>,
+) {
+    let (Some(worktree), Some(id)) = (worktree, checkpoint_id) else {
+        return;
+    };
+    if let Ok(head) = head_commit(&worktree.worktree_path) {
+        let _ = store.set_checkpoint_head_after(id, &head);
     }
 }
 
@@ -3111,9 +3172,11 @@ pub fn execute_queued_run_with_routing(
         None
     };
 
-    if !read_only {
-        record_pre_turn_checkpoint(store, &exec_dir, &run_id, 1, "turn 1");
-    }
+    let checkpoint_id = if read_only {
+        None
+    } else {
+        record_pre_turn_checkpoint(store, &exec_dir, &run_id, 1, "turn 1")
+    };
 
     let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
         &options.project_root,
@@ -3152,7 +3215,7 @@ pub fn execute_queued_run_with_routing(
     };
 
     let no_verify = VerifyConfig::default();
-    let outcome = match run_execution_loop(
+    let outcome = run_execution_loop(
         &mut ctx,
         worker_adapter,
         if is_direct_mode {
@@ -3178,7 +3241,9 @@ pub fn execute_queued_run_with_routing(
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
-    ) {
+    );
+    record_turn_commits(store, worktree_handle.as_ref(), checkpoint_id);
+    let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
             notify_parent_best_effort(store, &options.data_dir, &run_id);
@@ -3254,6 +3319,10 @@ fn finalize_run(
         match merge_result {
             Ok(()) => {
                 let _ = ctx.store.clear_worktree(ctx.run_id);
+                if let Some(handle) = worktree_handle {
+                    // A child's row does not name the session worktree it merged.
+                    let _ = ctx.store.delete_checkpoints_in_dir(&handle.worktree_path);
+                }
                 worktree_removed = worktree_handle.is_some();
                 ctx.transition(
                     outcome.status,
@@ -3610,7 +3679,11 @@ pub fn continue_run(
     );
 
     let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
-    if !read_only && !options.follow_up_prompt.trim().is_empty() {
+    let checkpoint_id = if read_only {
+        None
+    } else if options.follow_up_prompt.trim().is_empty() {
+        checkpoint_to_extend(store, &exec_dir, &run.id)
+    } else {
         // Notifications are not user turns. Missing checkpoints must not shift later turns.
         let next_cp = existing_events.iter().filter(|e| user_message(e)).count() as u32
             + u32::from(include_prompt && !run.prompt.is_empty())
@@ -3621,8 +3694,8 @@ pub fn continue_run(
             &run.id,
             next_cp,
             &format!("turn {next_cp}"),
-        );
-    }
+        )
+    };
 
     let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
         &existing_events,
@@ -3781,7 +3854,7 @@ pub fn continue_run(
     };
 
     let no_verify = VerifyConfig::default();
-    let outcome = match run_execution_loop(
+    let outcome = run_execution_loop(
         &mut ctx,
         worker_adapter,
         if is_direct_mode {
@@ -3807,7 +3880,9 @@ pub fn continue_run(
             role_instructions: frozen_system_instructions.as_deref(),
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
-    ) {
+    );
+    record_turn_commits(store, worktree_handle.as_ref(), checkpoint_id);
+    let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
             notify_parent_best_effort(store, &options.data_dir, &run.id);
@@ -6127,7 +6202,7 @@ mod tests {
         let repo = TempDirGuard::new("dingo-rew-merged-repo");
         let data = TempDirGuard::new("dingo-rew-merged-data");
         let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
-        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
+        let cp = store.list_checkpoints(&run.id).unwrap().remove(0);
 
         crate::workspace::merge_worktree_branch_with_options(
             &repo.0,
@@ -6138,6 +6213,19 @@ mod tests {
         )
         .expect("merge");
         store.clear_worktree(&run.id).expect("clear worktree");
+        assert!(store.list_checkpoints(&run.id).unwrap().is_empty());
+        // Even a row that outlived the merge must not restore into another directory.
+        let checkpoint = store
+            .record_checkpoint(
+                &run.id,
+                cp.turn_seq,
+                &cp.ref_name,
+                &cp.commit_sha,
+                &cp.label,
+                cp.exec_dir.as_deref().unwrap(),
+            )
+            .expect("record checkpoint")
+            .id;
         let (head, status) = dirty_project_root(&repo.0);
         let run = store.get_run(&run.id).unwrap().unwrap();
 
@@ -6161,6 +6249,32 @@ mod tests {
         assert_project_root_untouched(&repo.0, &head, &status);
         assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint)).is_err());
         assert_project_root_untouched(&repo.0, &head, &status);
+    }
+
+    #[test]
+    fn a_file_rewind_waits_for_the_worktrees_writer() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo = TempDirGuard::new("dingo-rew-lock-repo");
+        let data = TempDirGuard::new("dingo-rew-lock-data");
+        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
+        let worktree = run.worktree_path.clone().unwrap();
+        let writer = crate::workspace::lock_writer(&worktree).expect("hold the writer lock");
+
+        std::thread::scope(|scope| {
+            let rewind = scope.spawn(|| rewind_run_with_options(&store, &run.id, 1, true));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                fs::read_to_string(worktree.join("app.txt")).unwrap(),
+                "changed\n",
+                "files changed under an active writer"
+            );
+            drop(writer);
+            rewind.join().unwrap().expect("rewind once it is free");
+        });
+        assert_eq!(
+            fs::read_to_string(worktree.join("app.txt")).unwrap(),
+            "initial\n"
+        );
     }
 
     #[test]

@@ -349,6 +349,22 @@ fn a_users_commit_between_worktree_turns_blocks_the_rewind() {
 }
 
 #[test]
+fn the_state_a_rewind_discards_can_be_recovered() {
+    let project = Project::new();
+    let run = project.start(&project.repo, "alpha", None, no_op);
+    write(&project.repo, "app.txt", "edited by hand\n");
+    write(&project.repo, "notes.txt", "untracked\n");
+
+    project.rewind(&run, 1).expect("rewind");
+    assert_eq!(state(&project.repo).2, "");
+    let trash = ["for-each-ref", "--format=%(refname)", "refs/dingo/trash"];
+    let saved = git(&project.repo, &trash);
+    let show = |file: &str| git(&project.repo, &["show", &format!("{saved}:{file}")]);
+    assert_eq!(show("app.txt"), "edited by hand");
+    assert_eq!(show("notes.txt"), "untracked");
+}
+
+#[test]
 fn a_project_in_a_subdirectory_rewinds() {
     let project = Project::new();
     let run = project.start(&project.repo.join("packages/app"), "alpha", None, |dir| {

@@ -157,6 +157,16 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Composer Power Tools** | `@` autocomplete for project files and saved meeting notes, `/model`, `/caffeinate` (macOS keep-awake), `/rewind`, `/fork`, `/compact`, `/goal`, and `⌘K` instant search. |
 | **Multiple Frontends** | Native **Tauri Desktop app**, embedded **Web UI**, native **`ratatui` TUI**, and scriptable **CLI** (`--json`) all backed by the same local daemon. |
 
+### What a rewind may discard
+
+Undo, `/rewind`, and `dingo rewind` can restore your files to the state before a turn. A checkpoint belongs to one directory, one branch, and that branch's history.
+
+- **Discarded:** uncommitted changes made after the checkpoint, untracked files included, and commits the same session made in its Dingo worktree.
+- **Refused, with no file changed:** another branch is checked out, the branch history was rewritten, another session has worked in that directory since, or the branch has newer commits the session did not make. In your own checkout Dingo cannot tell an agent's commits from yours, so any newer commit refuses the rewind.
+- **Recoverable:** Dingo saves the discarded state as a commit first. List those with `git for-each-ref refs/dingo/trash`.
+
+To rewind only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
+
 ---
 
 ## Private On-Device Voice & Meetings

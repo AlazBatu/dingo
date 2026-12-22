@@ -144,7 +144,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     commit_sha TEXT NOT NULL,
     label TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    exec_dir TEXT
+    exec_dir TEXT,
+    head_after TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, id DESC);
@@ -413,10 +414,14 @@ pub struct CheckpointRecord {
     pub commit_sha: String,
     pub label: String,
     pub created_at_ms: i64,
-    /// Directory the snapshot was taken in; the only place it may be restored. `None` for
+    /// Work tree the snapshot was taken in; the only place it may be restored. `None` for
     /// checkpoints recorded before this was tracked, which cannot restore files.
     #[serde(default)]
     pub exec_dir: Option<PathBuf>,
+    /// `HEAD` when the turn ended, so a rewind can tell the turn's own commits from others.
+    /// `None` while the turn runs, and always in a checkout other people commit to.
+    #[serde(default)]
+    pub head_after: Option<String>,
 }
 
 /// Completion state of a persistent session checklist item.
@@ -946,12 +951,21 @@ impl SqliteStore {
     }
 
     /// Clears persisted worktree and branch metadata from a run (e.g., after merge cleanup).
-    /// Also drops the run's file checkpoints: they snapshot a worktree that no longer belongs
-    /// to the run, so restoring one could only damage whatever checkout the run uses next.
+    /// Also drops every run's checkpoints of that worktree: its path is reused, so restoring
+    /// one later could only damage the next worktree there. Checkpoints the run took in other
+    /// directories stay.
     pub fn clear_worktree(&self, run_id: &str) -> Result<(), StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated_at_ms = now_ms();
+        let worktree_path: Option<String> = tx
+            .query_row(
+                "SELECT worktree_path FROM runs WHERE id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let changed = tx.execute(
             r#"
             UPDATE runs
@@ -967,8 +981,13 @@ impl SqliteStore {
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
-        tx.execute("DELETE FROM checkpoints WHERE run_id = ?1", params![run_id])?;
+        let deleted = match worktree_path {
+            Some(dir) => delete_checkpoints_in(&tx, Path::new(&dir))?,
+            None => Vec::new(),
+        };
         tx.commit()?;
+        drop(conn);
+        delete_checkpoint_refs(&deleted);
         Ok(())
     }
 
@@ -1424,10 +1443,8 @@ impl SqliteStore {
         }
         tx.execute("DELETE FROM run_conversations WHERE run_id=?1", [run_id])?;
         // A later edit must never restore a checkpoint on the abandoned branch.
-        tx.execute(
-            "DELETE FROM checkpoints WHERE run_id=?1 AND turn_seq>=?2",
-            params![run_id, turn],
-        )?;
+        let deleted =
+            delete_checkpoints_where(&tx, "run_id = ?1 AND turn_seq >= ?2", params![run_id, turn])?;
         append_event_conn(
             &tx,
             run_id,
@@ -1438,6 +1455,8 @@ impl SqliteStore {
             },
         )?;
         tx.commit()?;
+        drop(conn);
+        delete_checkpoint_refs(&deleted);
         Ok(())
     }
 
@@ -1937,7 +1956,50 @@ impl SqliteStore {
             label: label.to_owned(),
             created_at_ms,
             exec_dir: Some(exec_dir.to_path_buf()),
+            head_after: None,
         })
+    }
+
+    /// Records where `HEAD` stood when the turn that took checkpoint `id` ended.
+    pub fn set_checkpoint_head_after(&self, id: i64, head: &str) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE checkpoints SET head_after = ?2 WHERE id = ?1",
+            params![id, head],
+        )?;
+        Ok(())
+    }
+
+    /// Name of another run that has written, or may be writing, in `cp`'s directory since `cp`
+    /// was taken. Its uncommitted edits cannot be told apart from those of `cp`'s own run.
+    pub fn later_writer_in_checkpoint_dir(
+        &self,
+        cp: &CheckpointRecord,
+    ) -> Result<Option<String>, StoreError> {
+        let Some(dir) = &cp.exec_dir else {
+            return Ok(None);
+        };
+        let conn = self.lock_conn()?;
+        let name = conn
+            .query_row(
+                r#"
+                SELECT COALESCE(r.name, r.id)
+                FROM runs r
+                JOIN checkpoints c ON c.run_id = r.id
+                WHERE r.id != ?1
+                  AND c.exec_dir = ?2
+                  AND (c.id > ?3
+                       OR r.status IN ('running', 'reviewing', 'verifying')
+                       OR EXISTS (SELECT 1 FROM events e
+                                  WHERE e.run_id = r.id
+                                    AND e.role != 'system'
+                                    AND e.created_at_ms >= ?4))
+                LIMIT 1
+                "#,
+                params![cp.run_id, dir.to_string_lossy(), cp.id, cp.created_at_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(name)
     }
 
     /// Lists recorded git checkpoints for `run_id`, newest first (`id DESC`).
@@ -1945,7 +2007,8 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir
+            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir,
+                   head_after
             FROM checkpoints
             WHERE run_id = ?1
             ORDER BY id DESC
@@ -1962,6 +2025,7 @@ impl SqliteStore {
                 label: row.get(5)?,
                 created_at_ms: row.get(6)?,
                 exec_dir: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
+                head_after: row.get(8)?,
             })
         })?;
 
@@ -1979,10 +2043,22 @@ impl SqliteStore {
         min_id_inclusive: i64,
     ) -> Result<(), StoreError> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM checkpoints WHERE run_id = ?1 AND id >= ?2",
+        let deleted = delete_checkpoints_where(
+            &conn,
+            "run_id = ?1 AND id >= ?2",
             params![run_id, min_id_inclusive],
         )?;
+        drop(conn);
+        delete_checkpoint_refs(&deleted);
+        Ok(())
+    }
+
+    /// Deletes every run's checkpoints of a worktree that was removed.
+    pub fn delete_checkpoints_in_dir(&self, dir: &Path) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let deleted = delete_checkpoints_in(&conn, dir)?;
+        drop(conn);
+        delete_checkpoint_refs(&deleted);
         Ok(())
     }
 
@@ -2144,10 +2220,7 @@ impl SqliteStore {
             "DELETE FROM verifications WHERE run_id = ?1",
             params![target.id],
         )?;
-        tx.execute(
-            "DELETE FROM checkpoints WHERE run_id = ?1",
-            params![target.id],
-        )?;
+        let deleted = delete_checkpoints_where(&tx, "run_id = ?1", params![target.id])?;
         tx.execute("DELETE FROM todos WHERE run_id = ?1", params![target.id])?;
         tx.execute(
             "DELETE FROM run_conversations WHERE run_id = ?1",
@@ -2166,6 +2239,8 @@ impl SqliteStore {
 
         tx.execute("DELETE FROM runs WHERE id = ?1", params![target.id])?;
         tx.commit()?;
+        drop(conn);
+        delete_checkpoint_refs(&deleted);
         Ok(())
     }
 
@@ -3887,8 +3962,14 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     }
     // A checkpoint restores only into the directory it snapshotted; older rows have none.
     if version < 19 {
-        if !table_columns(&tx, "checkpoints")?.contains("exec_dir") {
-            tx.execute("ALTER TABLE checkpoints ADD COLUMN exec_dir TEXT", [])?;
+        let columns = table_columns(&tx, "checkpoints")?;
+        for column in ["exec_dir", "head_after"] {
+            if !columns.contains(column) {
+                tx.execute(
+                    &format!("ALTER TABLE checkpoints ADD COLUMN {column} TEXT"),
+                    [],
+                )?;
+            }
         }
         set_user_version(&tx, 19)?;
     }
@@ -4173,6 +4254,77 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         base_branch,
         name,
     })
+}
+
+/// A deleted checkpoint row's git ref and the project whose repository holds it.
+struct DeletedCheckpoint {
+    project_root: PathBuf,
+    ref_name: String,
+    commit_sha: String,
+}
+
+/// Deletes the matching checkpoint rows. Every deletion goes through here so that the caller
+/// can hand the result to [`delete_checkpoint_refs`] once the transaction is committed.
+fn delete_checkpoints_where(
+    conn: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<DeletedCheckpoint>, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "DELETE FROM checkpoints WHERE {condition}
+         RETURNING (SELECT project_root FROM runs WHERE id = run_id), ref_name, commit_sha"
+    ))?;
+    let rows = stmt.query_map(params, |row| {
+        Ok(DeletedCheckpoint {
+            // An orphaned row has no run to look the project up in.
+            project_root: row
+                .get::<_, Option<String>>(0)?
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            ref_name: row.get(1)?,
+            commit_sha: row.get(2)?,
+        })
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
+/// [`delete_checkpoints_where`] for every checkpoint taken in `dir`, which may be gone already.
+fn delete_checkpoints_in(
+    conn: &Connection,
+    dir: &Path,
+) -> Result<Vec<DeletedCheckpoint>, StoreError> {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path)
+            .or_else(|_| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(fs::canonicalize(parent)?.join(name)),
+                _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            })
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let recorded: Vec<String> = conn
+        .prepare("SELECT DISTINCT exec_dir FROM checkpoints WHERE exec_dir IS NOT NULL")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let dir = resolve(dir);
+    let mut deleted = Vec::new();
+    for exec_dir in recorded {
+        if resolve(Path::new(&exec_dir)) == dir {
+            deleted.extend(delete_checkpoints_where(
+                conn,
+                "exec_dir = ?1",
+                params![exec_dir],
+            )?);
+        }
+    }
+    Ok(deleted)
+}
+
+/// Lets git reclaim the snapshots of deleted checkpoints. Best effort: the repository may be
+/// gone, and a leftover ref only costs disk space.
+fn delete_checkpoint_refs(deleted: &[DeletedCheckpoint]) {
+    for cp in deleted {
+        crate::workspace::delete_checkpoint_ref(&cp.project_root, &cp.ref_name, &cp.commit_sha);
+    }
 }
 
 /// Returns the current Unix timestamp in milliseconds.
@@ -4986,6 +5138,9 @@ mod tests {
         let remaining = store.list_checkpoints("run-cp").expect("list remaining");
         assert_eq!(remaining, vec![cp1]);
 
+        store
+            .set_worktree("run-cp", Path::new("/repo/wt"), "dingo/run-cp", "main")
+            .expect("set worktree");
         store.clear_worktree("run-cp").expect("clear worktree");
         assert!(store.list_checkpoints("run-cp").unwrap().is_empty());
     }
