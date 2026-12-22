@@ -2450,6 +2450,7 @@ pub(crate) fn rewind_message(
         commit_sha: String::new(),
         label: format!("turn {turn}"),
         created_at_ms: now_ms(),
+        exec_dir: None,
     };
     if let Some(id) = checkpoint_id {
         cp = store
@@ -2459,7 +2460,7 @@ pub(crate) fn rewind_message(
             .ok_or_else(|| {
                 StoreError::InvalidData("No matching file checkpoint for this message".into())
             })?;
-        let dir = run.worktree_path.as_deref().unwrap_or(&run.project_root);
+        let dir = checkpoint_dir(&cp)?;
         let _guard = crate::workspace::lock_writer(dir)?;
         rewind_to_checkpoint(dir, &cp.commit_sha)?;
     }
@@ -2513,12 +2514,7 @@ pub fn rewind_run_with_options(
 
     if revert_files {
         let cp = selected.as_ref().expect("checkpoints checked above");
-        let target_dir = run
-            .worktree_path
-            .as_deref()
-            .filter(|p| p.exists())
-            .unwrap_or(&run.project_root);
-        rewind_to_checkpoint(target_dir, &cp.commit_sha)?;
+        rewind_to_checkpoint(checkpoint_dir(cp)?, &cp.commit_sha)?;
         store.delete_checkpoints_since(&run.id, cp.id)?;
     }
     store.clear_run_session_id(&run.id)?;
@@ -2560,7 +2556,32 @@ pub fn rewind_run_with_options(
         commit_sha: String::new(),
         label: "conversation".to_owned(),
         created_at_ms: now_ms(),
+        exec_dir: None,
     }))
+}
+
+/// The directory a file checkpoint snapshotted. Restoring anywhere else (such as the main
+/// checkout after a merge) would overwrite work the checkpoint never saw.
+fn checkpoint_dir(cp: &CheckpointRecord) -> Result<&Path, EngineError> {
+    let refuse = |why: String| -> EngineError {
+        WorkspaceError::GitFailed {
+            action: "rewind".to_owned(),
+            stderr: format!("cannot restore files for {}: {why}", cp.label),
+        }
+        .into()
+    };
+    let Some(dir) = cp.exec_dir.as_deref() else {
+        return Err(refuse(
+            "this checkpoint predates directory tracking; rewind the conversation only".into(),
+        ));
+    };
+    if !dir.is_dir() {
+        return Err(refuse(format!(
+            "{} no longer exists (merged or removed); rewind the conversation only",
+            dir.display()
+        )));
+    }
+    Ok(dir)
 }
 
 fn record_pre_turn_checkpoint(
@@ -2571,7 +2592,14 @@ fn record_pre_turn_checkpoint(
     label: &str,
 ) {
     if let Ok(info) = create_checkpoint(exec_dir, run_id, turn_seq) {
-        let _ = store.record_checkpoint(run_id, turn_seq, &info.ref_name, &info.commit_sha, label);
+        let _ = store.record_checkpoint(
+            run_id,
+            turn_seq,
+            &info.ref_name,
+            &info.commit_sha,
+            label,
+            exec_dir,
+        );
     }
 }
 

@@ -58,6 +58,7 @@ mod tests {
             commit_sha: "0123456789abcdef".to_owned(),
             label: label.to_owned(),
             created_at_ms: 1_000_000 - age_ms,
+            exec_dir: None,
         }
     }
 

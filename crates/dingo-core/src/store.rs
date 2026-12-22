@@ -24,7 +24,7 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 18;
+const CURRENT_SCHEMA_VERSION: i32 = 19;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -143,7 +143,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     ref_name TEXT NOT NULL,
     commit_sha TEXT NOT NULL,
     label TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    exec_dir TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, id DESC);
@@ -412,6 +413,10 @@ pub struct CheckpointRecord {
     pub commit_sha: String,
     pub label: String,
     pub created_at_ms: i64,
+    /// Directory the snapshot was taken in; the only place it may be restored. `None` for
+    /// checkpoints recorded before this was tracked, which cannot restore files.
+    #[serde(default)]
+    pub exec_dir: Option<PathBuf>,
 }
 
 /// Completion state of a persistent session checklist item.
@@ -941,10 +946,13 @@ impl SqliteStore {
     }
 
     /// Clears persisted worktree and branch metadata from a run (e.g., after merge cleanup).
+    /// Also drops the run's file checkpoints: they snapshot a worktree that no longer belongs
+    /// to the run, so restoring one could only damage whatever checkout the run uses next.
     pub fn clear_worktree(&self, run_id: &str) -> Result<(), StoreError> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated_at_ms = now_ms();
-        let changed = conn.execute(
+        let changed = tx.execute(
             r#"
             UPDATE runs
             SET last_exec_dir = COALESCE(last_exec_dir, worktree_path),
@@ -959,6 +967,8 @@ impl SqliteStore {
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
+        tx.execute("DELETE FROM checkpoints WHERE run_id = ?1", params![run_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1897,13 +1907,14 @@ impl SqliteStore {
         ref_name: &str,
         commit_sha: &str,
         label: &str,
+        exec_dir: &Path,
     ) -> Result<CheckpointRecord, StoreError> {
         let conn = self.lock_conn()?;
         let created_at_ms = now_ms();
         conn.execute(
             r#"
-            INSERT INTO checkpoints (run_id, turn_seq, ref_name, commit_sha, label, created_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO checkpoints (run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
             params![
                 run_id,
@@ -1911,7 +1922,8 @@ impl SqliteStore {
                 ref_name,
                 commit_sha,
                 label,
-                created_at_ms
+                created_at_ms,
+                exec_dir.to_string_lossy()
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -1923,6 +1935,7 @@ impl SqliteStore {
             commit_sha: commit_sha.to_owned(),
             label: label.to_owned(),
             created_at_ms,
+            exec_dir: Some(exec_dir.to_path_buf()),
         })
     }
 
@@ -1931,7 +1944,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms
+            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir
             FROM checkpoints
             WHERE run_id = ?1
             ORDER BY id DESC
@@ -1947,6 +1960,7 @@ impl SqliteStore {
                 commit_sha: row.get(4)?,
                 label: row.get(5)?,
                 created_at_ms: row.get(6)?,
+                exec_dir: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
             })
         })?;
 
@@ -3870,6 +3884,13 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(BACKFILL_CONTEXT_USED)?;
         set_user_version(&tx, 18)?;
     }
+    // A checkpoint restores only into the directory it snapshotted; older rows have none.
+    if version < 19 {
+        if !table_columns(&tx, "checkpoints")?.contains("exec_dir") {
+            tx.execute("ALTER TABLE checkpoints ADD COLUMN exec_dir TEXT", [])?;
+        }
+        set_user_version(&tx, 19)?;
+    }
 
     tx.commit()?;
     Ok(())
@@ -4940,6 +4961,7 @@ mod tests {
                 "refs/dingo/checkpoints/run-cp/1",
                 "sha1",
                 "turn 1",
+                Path::new("/repo/wt"),
             )
             .expect("cp1");
         let cp2 = store
@@ -4949,6 +4971,7 @@ mod tests {
                 "refs/dingo/checkpoints/run-cp/2",
                 "sha2",
                 "turn 2",
+                Path::new("/repo/wt"),
             )
             .expect("cp2");
 
@@ -4960,6 +4983,9 @@ mod tests {
             .expect("delete since cp2");
         let remaining = store.list_checkpoints("run-cp").expect("list remaining");
         assert_eq!(remaining, vec![cp1]);
+
+        store.clear_worktree("run-cp").expect("clear worktree");
+        assert!(store.list_checkpoints("run-cp").unwrap().is_empty());
     }
 
     #[test]

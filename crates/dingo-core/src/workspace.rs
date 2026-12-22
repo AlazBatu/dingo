@@ -607,7 +607,8 @@ fn run_git_with_index(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Creates a lightweight git ref snapshot of `work_dir` (including untracked files) without touching `HEAD`.
+/// Snapshots `work_dir` (including untracked files) as a commit whose only parent is the
+/// current `HEAD`, without touching `HEAD`, the index, or the working tree.
 pub fn create_checkpoint(
     work_dir: &Path,
     run_id: &str,
@@ -620,36 +621,31 @@ pub fn create_checkpoint(
     let short_id = &run_id[..run_id.len().min(8)];
     let ref_name = format!("refs/dingo/checkpoints/{short_id}/{turn_seq}");
     let head_sha = run_git(work_dir, &["rev-parse", "HEAD"])?;
-    let dirty = run_git(work_dir, &["status", "--porcelain"])?;
 
-    let commit_sha = if dirty.is_empty() {
-        head_sha
-    } else {
-        let idx_path = env::temp_dir().join(format!("dingo-idx-{}", Uuid::new_v4()));
-        let res = (|| -> Result<String, WorkspaceError> {
-            run_git_with_index(work_dir, &idx_path, &["read-tree", "HEAD"])?;
-            run_git_with_index(work_dir, &idx_path, &["add", "-A"])?;
-            let tree = run_git_with_index(work_dir, &idx_path, &["write-tree"])?;
-            let msg = format!("dingo checkpoint {short_id}#{turn_seq}");
-            run_git(
-                work_dir,
-                &[
-                    "-c",
-                    "user.name=dingo",
-                    "-c",
-                    "user.email=dingo@local",
-                    "commit-tree",
-                    &tree,
-                    "-p",
-                    &head_sha,
-                    "-m",
-                    &msg,
-                ],
-            )
-        })();
-        let _ = fs::remove_file(&idx_path);
-        res?
-    };
+    let idx_path = env::temp_dir().join(format!("dingo-idx-{}", Uuid::new_v4()));
+    let res = (|| -> Result<String, WorkspaceError> {
+        run_git_with_index(work_dir, &idx_path, &["read-tree", "HEAD"])?;
+        run_git_with_index(work_dir, &idx_path, &["add", "-A"])?;
+        let tree = run_git_with_index(work_dir, &idx_path, &["write-tree"])?;
+        let msg = format!("dingo checkpoint {short_id}#{turn_seq}");
+        run_git(
+            work_dir,
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "commit-tree",
+                &tree,
+                "-p",
+                &head_sha,
+                "-m",
+                &msg,
+            ],
+        )
+    })();
+    let _ = fs::remove_file(&idx_path);
+    let commit_sha = res?;
 
     run_git(work_dir, &["update-ref", &ref_name, &commit_sha])?;
     Ok(CheckpointInfo {
@@ -658,10 +654,26 @@ pub fn create_checkpoint(
     })
 }
 
-/// Restores `work_dir` to `commit_sha` and removes untracked files created after that snapshot.
+/// Restores the files of `work_dir` to a [`create_checkpoint`] snapshot, removes untracked
+/// files created after it, and puts `HEAD` back on the commit the snapshot was taken from.
+/// The branch never points at the snapshot commit itself. Refuses any `work_dir` that is not
+/// the top level of a git work tree, so a stale directory can never resolve to an enclosing
+/// repository.
 pub fn rewind_to_checkpoint(work_dir: &Path, commit_sha: &str) -> Result<(), WorkspaceError> {
-    run_git(work_dir, &["reset", "--hard", commit_sha])?;
+    let toplevel = run_git(work_dir, &["rev-parse", "--show-toplevel"])?;
+    if fs::canonicalize(&toplevel)? != fs::canonicalize(work_dir)? {
+        return Err(WorkspaceError::GitFailed {
+            action: "rewind".to_owned(),
+            stderr: format!(
+                "{} is not the root of a git work tree; refusing to restore files",
+                work_dir.display()
+            ),
+        });
+    }
+    let base = format!("{commit_sha}^");
+    run_git(work_dir, &["read-tree", "-u", "--reset", commit_sha])?;
     run_git(work_dir, &["clean", "-fd"])?;
+    run_git(work_dir, &["reset", "-q", "--mixed", &base])?;
     Ok(())
 }
 
