@@ -40,7 +40,7 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-use crate::process::{configure_process_group, terminate_process_group};
+use crate::process::{configure_process_group, spawn_command, ChildProcessGroupGuard};
 use crate::trust::{check_trust_with_bypass, TrustDecision, TrustKind};
 
 /// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
@@ -212,7 +212,7 @@ pub enum HooksConfigError {
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
 }
 
@@ -288,7 +288,7 @@ impl HooksConfig {
         };
         Self::from_toml_str(&raw).map_err(|source| HooksConfigError::Parse {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })
     }
 }
@@ -511,11 +511,11 @@ fn execute_rule(
     }
     configure_process_group(&mut command);
 
-    let mut child = command.spawn()?;
-    let pid = child.id();
+    let child = spawn_command(command, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
+    let mut guard = ChildProcessGroupGuard::try_new(child)?.with_grace(KILL_GRACE);
 
     // Feed the payload from a detached thread so a hook that ignores stdin cannot stall us.
-    let stdin = child.stdin.take();
+    let stdin = guard.child_mut().and_then(|child| child.stdin.take());
     let payload = payload.to_owned();
     let (writer_done_tx, writer_done_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -526,29 +526,33 @@ fn execute_rule(
         let _ = writer_done_tx.send(());
     });
 
-    let stdout_rx = child.stdout.take().map(spawn_capture);
-    let stderr_rx = child.stderr.take().map(spawn_capture);
+    let stdout_rx = guard
+        .child_mut()
+        .and_then(|child| child.stdout.take())
+        .map(spawn_capture);
+    let stderr_rx = guard
+        .child_mut()
+        .and_then(|child| child.stderr.take())
+        .map(spawn_capture);
 
     let deadline = Instant::now() + rule.timeout();
     let mut timed_out = false;
 
     let status = loop {
-        match child.try_wait() {
+        match guard.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                terminate_process_group(pid, KILL_GRACE);
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = guard.terminate_and_wait();
                 return Err(err);
             }
         }
 
         if Instant::now() >= deadline {
             timed_out = true;
-            terminate_process_group(pid, KILL_GRACE);
-            let _ = child.kill();
-            break child.wait()?;
+            break guard
+                .terminate_and_wait()
+                .ok_or_else(|| io::Error::other("hook child already consumed"))?;
         }
 
         thread::sleep(WAIT_POLL_INTERVAL);
@@ -570,19 +574,9 @@ fn execute_rule(
     })
 }
 
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/C").arg(command);
-    cmd
-}
-
-#[cfg(not(windows))]
 fn shell_command(command: &str) -> Command {
     // Hooks are trusted local configuration, mirroring Claude Code's shell-hook semantics.
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
-    cmd
+    crate::process::shell_command(command)
 }
 
 /// Spawns a reader thread and forwards its bounded capture over a channel.
@@ -883,7 +877,6 @@ command = "   "
         assert_eq!(decision, HookDecision::Allow);
     }
 
-    #[cfg(unix)]
     #[test]
     fn allow_when_hook_exits_zero() {
         let dir = TempDirGuard::new("dingo-hook-allow");

@@ -47,19 +47,39 @@ fn parse_input_routes_commands_and_follow_ups() {
             steps: 2,
         }
     );
-    assert_eq!(
+    assert!(
         parse_input_action(
             "/model worker claude claude-opus-5-5",
             Some("r1"),
             root,
             CliKind::OpenCode
-        ),
-        InputAction::SetRoleModel {
-            role: "worker".to_owned(),
+        ) == InputAction::SetRoleModel {
+            role: "hunter".to_owned(),
             worker: Some(CliKind::Claude),
             model: Some("claude-opus-5-5".to_owned()),
         }
     );
+    for (alias, expected) in [
+        ("Hunter", "hunter"),
+        ("Scout", "scout"),
+        ("Watchdog", "watchdog"),
+        ("Alpha", "alpha"),
+    ] {
+        assert_eq!(
+            parse_input_action(
+                &format!("/model {alias} claude claude-opus-5-5"),
+                Some("r1"),
+                root,
+                CliKind::OpenCode
+            ),
+            InputAction::SetRoleModel {
+                role: expected.to_owned(),
+                worker: Some(CliKind::Claude),
+                model: Some("claude-opus-5-5".to_owned()),
+            },
+            "{alias} must resolve to {expected}"
+        );
+    }
     assert_eq!(
         parse_input_action(
             "/compare claude,opencode fix bug",
@@ -81,6 +101,10 @@ fn parse_input_routes_commands_and_follow_ups() {
         InputAction::Quit
     );
     assert_eq!(
+        parse_input_action("/alpha claude", Some("r1"), root, CliKind::OpenCode),
+        InputAction::SetWorker(CliKind::Claude)
+    );
+    assert_eq!(
         parse_input_action("/worker claude", Some("r1"), root, CliKind::OpenCode),
         InputAction::SetWorker(CliKind::Claude)
     );
@@ -91,7 +115,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             prompt: "add tests".to_owned(),
             worker: CliKind::OpenCode,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         }
     );
@@ -102,7 +126,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             project_root: root.to_path_buf(),
             prompt: "build helper".to_owned(),
             worker: CliKind::OpenCode,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
         }
     );
     assert_eq!(
@@ -118,6 +142,36 @@ fn parse_input_routes_commands_and_follow_ups() {
             prompt: "refine button".to_owned(),
             worker: CliKind::Claude,
             role_name: "designer".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_input_action(
+            "/spawn --role Hunter build helper",
+            Some("r1"),
+            root,
+            CliKind::OpenCode
+        ),
+        InputAction::Spawn {
+            parent_run_id: Some("r1".to_owned()),
+            project_root: root.to_path_buf(),
+            prompt: "build helper".to_owned(),
+            worker: CliKind::OpenCode,
+            role_name: "hunter".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_input_action(
+            "/spawn --role=Scout plan helper",
+            Some("r1"),
+            root,
+            CliKind::OpenCode
+        ),
+        InputAction::Spawn {
+            parent_run_id: Some("r1".to_owned()),
+            project_root: root.to_path_buf(),
+            prompt: "plan helper".to_owned(),
+            worker: CliKind::OpenCode,
+            role_name: "scout".to_owned(),
         }
     );
     assert_eq!(
@@ -167,7 +221,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             prompt: "first task".to_owned(),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         }
     );
@@ -178,6 +232,10 @@ fn session_tree_nests_children_below_parent_and_guards_cycles() {
     fn mk_run(id: &str, parent: Option<&str>) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             parent_run_id: parent.map(str::to_owned),
@@ -197,6 +255,7 @@ fn session_tree_nests_children_below_parent_and_guards_cycles() {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,
@@ -322,7 +381,7 @@ fn parses_plan_and_cancel_commands() {
             prompt: "design auth".to_owned(),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -475,8 +534,8 @@ fn parses_mcp_management_commands_usage_and_suggestions() {
 fn mcp_tui_commands_manage_project_config_and_report_errors() {
     let dir = unique_temp_dir("mcp-tui");
     let mut state = AttachState::new(dir.clone(), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
-    let run = |state: &mut AttachState, writer: &mut UnixStream, line: &str| -> Option<String> {
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
+    let run = |state: &mut AttachState, writer: &mut LocalStream, line: &str| -> Option<String> {
         let action = parse_input_action(line, None, &dir, CliKind::Claude);
         execute_input_action(action, state, writer);
         state.banner.clone()
@@ -634,6 +693,10 @@ fn graph_run(
 ) -> RunRecord {
     RunRecord {
         routing: None,
+        bot_id: None,
+        bot_revision_id: None,
+        project_id: None,
+        trigger: None,
         id: id.to_owned(),
         project_root: PathBuf::from("/tmp/repo"),
         parent_run_id: parent.map(str::to_owned),
@@ -649,6 +712,7 @@ fn graph_run(
         cache_write_tokens: 0,
         session_id: None,
         compacted_context: None,
+        context_used: None,
         created_at_ms: 0,
         updated_at_ms: 0,
         summary: None,
@@ -1121,7 +1185,7 @@ fn parses_goal_todos_and_help_slash_commands() {
 #[test]
 fn goal_iteration_and_completion_reflect_in_parent_chat_buffer() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(
         ServerMessage::GoalIteration {
             parent_run_id: Some("parent-1".to_owned()),
@@ -1236,7 +1300,7 @@ fn parses_short_model_and_gemini_alias() {
             CliKind::Claude
         ),
         InputAction::SetRoleModel {
-            role: "orchestrator".to_owned(),
+            role: "alpha".to_owned(),
             worker: Some(CliKind::Antigravity),
             model: Some("gemini-3.8-flash-tiered".to_owned()),
         }
@@ -1244,7 +1308,7 @@ fn parses_short_model_and_gemini_alias() {
     assert_eq!(
         parse_input_action("/model gemini", Some("r1"), root, CliKind::Claude),
         InputAction::SetRoleModel {
-            role: "orchestrator".to_owned(),
+            role: "alpha".to_owned(),
             worker: Some(CliKind::Antigravity),
             model: None,
         }
@@ -1257,7 +1321,7 @@ fn parses_short_model_and_gemini_alias() {
             CliKind::Claude
         ),
         InputAction::SetRoleModel {
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             worker: Some(CliKind::Antigravity),
             model: Some("gemini-3-pro-high".to_owned()),
         }
@@ -1297,8 +1361,8 @@ fn new_session_draft_waits_and_shows_target_model() {
 fn bare_model_and_worker_open_backend_list_and_enter_accepts() {
     let model = compute_slash_suggestions("/model");
     assert!(model.iter().any(|s| s.insert_text == "/model agy "));
-    let worker = compute_slash_suggestions("/worker");
-    assert!(worker.iter().any(|s| s.insert_text == "/worker agy"));
+    let alpha = compute_slash_suggestions("/alpha");
+    assert!(alpha.iter().any(|s| s.insert_text == "/alpha agy"));
 
     // Enter on a backend fills the input and keeps editing (trailing space).
     let idx = model
@@ -1334,6 +1398,12 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
     assert_eq!(root_cmds.len(), 8);
     assert_eq!(root_cmds[0].label, "/new");
 
+    assert!(root_cmds[0].description.contains("Alpha"));
+    for query in ["/model ", "/model al"] {
+        let suggestions = compute_slash_suggestions(query);
+        assert!(suggestions.iter().any(|s| s.insert_text == "/model Alpha "));
+    }
+
     let model_match = compute_slash_suggestions("/mo");
     assert_eq!(model_match.len(), 1);
     assert_eq!(model_match[0].insert_text, "/model ");
@@ -1349,9 +1419,9 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
         .iter()
         .any(|s| s.insert_text == "/model worker gemini gemini-3-pro-high"));
 
-    let worker_match = compute_slash_suggestions("/worker g");
-    assert_eq!(worker_match.len(), 1);
-    assert_eq!(worker_match[0].insert_text, "/worker gemini");
+    let alpha_match = compute_slash_suggestions("/alpha g");
+    assert_eq!(alpha_match.len(), 1);
+    assert_eq!(alpha_match[0].insert_text, "/alpha gemini");
 
     assert!(compute_slash_suggestions("plain prompt").is_empty());
     assert!(compute_slash_suggestions("/new build auth").is_empty());
@@ -1546,7 +1616,7 @@ fn lru_eviction_keeps_most_recent_run_buffers() {
 #[test]
 fn apply_server_message_enforces_entry_cap() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     let oversized: Vec<ChatEntry> = (0..(MAX_CHAT_ENTRIES_PER_RUN + 25))
         .map(|i| ChatEntry::Status {
             tag: StatusTag::Info,
@@ -1569,7 +1639,7 @@ fn dirty_flag_tracks_server_and_key_mutations() {
     assert!(state.dirty, "new state starts dirty");
 
     state.dirty = false;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(ServerMessage::Pong, &mut writer);
     assert!(state.dirty, "server message marks dirty");
 
@@ -1634,6 +1704,10 @@ fn render_cache_reuses_until_version_changes() {
 fn test_run_record(id: &str) -> RunRecord {
     RunRecord {
         routing: None,
+        bot_id: None,
+        bot_revision_id: None,
+        project_id: None,
+        trigger: None,
         id: id.to_owned(),
         parent_run_id: None,
         role_name: "worker".to_owned(),
@@ -1649,6 +1723,7 @@ fn test_run_record(id: &str) -> RunRecord {
         cache_write_tokens: 0,
         session_id: None,
         compacted_context: None,
+        context_used: None,
         created_at_ms: 0,
         updated_at_ms: 0,
         summary: None,
@@ -1663,7 +1738,7 @@ fn test_run_record(id: &str) -> RunRecord {
 #[test]
 fn ctrl_q_quits_but_plain_q_does_not() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.focus = FocusPane::Sessions;
 
     let quit = handle_key_event(
@@ -1684,7 +1759,7 @@ fn ctrl_q_quits_but_plain_q_does_not() {
 #[test]
 fn ctrl_c_never_quits_and_cancels_or_dismisses_modals() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.focus = FocusPane::Chat;
 
     // No active run: still never quits.
@@ -1721,6 +1796,7 @@ fn ctrl_c_never_quits_and_cancels_or_dismisses_modals() {
         tool_name: "shell".to_owned(),
         summary: "run command".to_owned(),
         input_preview: "ls".to_owned(),
+        input_json: String::new(),
     });
     let quit = handle_key_event(
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1754,10 +1830,11 @@ fn approval_request(id: &str, run_id: &str, summary: &str) -> ApprovalRequest {
         tool_name: "shell".to_owned(),
         summary: summary.to_owned(),
         input_preview: format!("preview-{id}"),
+        input_json: String::new(),
     }
 }
 
-fn read_sent_request(reader: &mut BufReader<UnixStream>) -> ClientRequest {
+fn read_sent_request(reader: &mut BufReader<LocalStream>) -> ClientRequest {
     let mut line = String::new();
     reader.read_line(&mut line).expect("read sent request");
     let envelope: dingo_core::server::ClientEnvelope =
@@ -1766,7 +1843,7 @@ fn read_sent_request(reader: &mut BufReader<UnixStream>) -> ClientRequest {
 }
 
 /// Drains one request if present without blocking the suite for long.
-fn take_sent_request(reader: &mut BufReader<UnixStream>) -> Option<ClientRequest> {
+fn take_sent_request(reader: &mut BufReader<LocalStream>) -> Option<ClientRequest> {
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) => None,
@@ -1787,15 +1864,15 @@ fn take_sent_request(reader: &mut BufReader<UnixStream>) -> Option<ClientRequest
     }
 }
 
-fn approval_pair() -> (UnixStream, BufReader<UnixStream>) {
-    let (writer, peer) = UnixStream::pair().expect("unix stream pair");
+fn approval_pair() -> (LocalStream, BufReader<LocalStream>) {
+    let (writer, peer) = LocalStream::pair().expect("unix stream pair");
     peer.set_read_timeout(Some(Duration::from_millis(250)))
         .expect("set read timeout");
     (writer, BufReader::new(peer))
 }
 
 fn queue_approvals(state: &mut AttachState, requests: &[ApprovalRequest]) {
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     for request in requests {
         state.apply_server_message(
             ServerMessage::ApprovalRequested {
@@ -1894,7 +1971,7 @@ fn failed_send_keeps_the_front_approval_queued() {
     queue_approvals(&mut state, &[approval_request("req-1", "r1", "first")]);
 
     // A writer whose peer is gone makes send_request fail without reaching the daemon.
-    let (mut writer, peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
     let quit = handle_key_event(
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
@@ -1926,7 +2003,7 @@ fn failed_follow_restores_the_draft_marks_it_and_requests_reconnect() {
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.focus = FocusPane::Chat;
-    let (mut writer, peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
     for ch in "retry me".chars() {
@@ -1970,7 +2047,7 @@ fn retrying_a_failed_follow_sends_exactly_one_request() {
     state.focus = FocusPane::Chat;
 
     // First attempt hits a dead socket and restores the draft.
-    let (mut dead, peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut dead, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
     for ch in "retry me".chars() {
         press(&mut state, &mut dead, KeyCode::Char(ch));
@@ -2034,6 +2111,7 @@ fn completed_run_and_deleted_run_prune_pending_approvals() {
         tool_name: "bash".to_owned(),
         summary: "run test".to_owned(),
         input_preview: "cargo test".to_owned(),
+        input_json: String::new(),
     });
     state.pending_approvals.push(ApprovalRequest {
         request_id: "req-2".to_owned(),
@@ -2041,6 +2119,7 @@ fn completed_run_and_deleted_run_prune_pending_approvals() {
         tool_name: "bash".to_owned(),
         summary: "run lint".to_owned(),
         input_preview: "cargo clippy".to_owned(),
+        input_json: String::new(),
     });
 
     let (mut writer, _reader) = approval_pair();
@@ -2069,7 +2148,7 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
         "orchestrator".to_owned(),
         (Some(CliKind::OpenCode), Some("old-model".to_owned())),
     );
-    let (mut writer, peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
     for ch in "/model orchestrator claude new-model".chars() {
@@ -2212,7 +2291,7 @@ fn approval_resolved_and_cancelled_events_prune_the_queue_by_id() {
             approval_request("req-3", "r3", "third"),
         ],
     );
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     // Resolved elsewhere (e.g. from the web UI): drop exactly that id.
     state.apply_server_message(
@@ -2404,7 +2483,7 @@ fn session_search_matches_display_role_names() {
 #[test]
 fn role_change_banners_use_display_names() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(
         ServerMessage::RoleModelChanged {
             role: "orchestrator".to_owned(),
@@ -2661,7 +2740,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: hunt_prompt(None),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -2672,7 +2751,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: hunt_prompt(Some("src/lib.rs")),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -2683,7 +2762,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: hunt_prompt(None),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -2695,7 +2774,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: sniff_prompt(),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -2715,7 +2794,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: track_prompt("spawn_reader"),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "planner".to_owned(),
+            role_name: "scout".to_owned(),
             no_review: true,
         }
     );
@@ -2735,7 +2814,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
             prompt: pack_prompt("implement auth"),
             worker: CliKind::Claude,
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             no_review: true,
         }
     );
@@ -3172,7 +3251,7 @@ fn p_toggles_the_selected_project_group_and_snaps_the_selection() {
     let dir = unique_temp_dir("collapsed-projects");
     let mut state =
         AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude).with_data_dir(dir.clone());
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     state.runs = vec![
         sess_run("a1", None, "/tmp/alpha"),
@@ -3236,7 +3315,7 @@ fn p_toggles_the_selected_project_group_and_snaps_the_selection() {
 #[test]
 fn shift_o_reopens_collapsed_groups_one_at_a_time() {
     let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     state.runs = vec![
         sess_run("a1", None, "/tmp/alpha"),
@@ -3277,7 +3356,7 @@ fn shift_o_reopens_collapsed_groups_one_at_a_time() {
 #[test]
 fn p_is_paused_while_a_sessions_filter_is_active() {
     let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     state.runs = vec![
         sess_run("a1", None, "/tmp/alpha"),
@@ -3298,7 +3377,7 @@ fn p_is_paused_while_a_sessions_filter_is_active() {
 #[test]
 fn clearing_the_filter_reopens_a_collapsed_group_around_the_selection() {
     let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     let mut b1 = sess_run("b1", None, "/tmp/beta");
     b1.prompt = "needle".to_owned();
@@ -3357,7 +3436,7 @@ fn session_rows_keep_children_with_their_parent_across_project_roots() {
 #[test]
 fn left_right_keys_collapse_expand_and_navigate_the_session_tree() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![
         sess_run("p", None, "/tmp/a"),
         sess_run("c", Some("p"), "/tmp/a"),
@@ -3489,7 +3568,7 @@ fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
     screen
 }
 
-fn press(state: &mut AttachState, writer: &mut UnixStream, code: KeyCode) {
+fn press(state: &mut AttachState, writer: &mut LocalStream, code: KeyCode) {
     let _ = handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state, writer);
 }
 
@@ -3643,7 +3722,7 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
     state.runs = vec![hit.clone(), miss.clone()];
     state.all_runs = state.runs.clone();
     state.focus = FocusPane::Sessions;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     state.session_query.set_text("hyperdrive");
     sync_session_search(&mut state);
@@ -3705,7 +3784,7 @@ fn finished_run_refreshes_event_search_hits_for_the_active_filter() {
     // Prime the cache with a stale empty result so the refresh below is observable.
     state.session_event_hits = HashSet::new();
     state.session_fts_query = Some("quasar".to_owned());
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     let mut completed = hit.clone();
     completed.status = RunStatus::Completed;
@@ -3724,7 +3803,7 @@ fn finished_run_refreshes_event_search_hits_for_the_active_filter() {
 #[test]
 fn sessions_search_keys_filter_snap_selection_and_clear() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![
         sess_run("alpha", None, "/tmp/a"),
         sess_run("beta", None, "/tmp/a"),
@@ -3831,7 +3910,7 @@ fn sessions_focus_shows_search_box_and_tooltip_in_the_sidebar() {
 #[test]
 fn subagent_chat_typing_sends_a_follow_up_to_that_subagent() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![
         sess_run("par", None, "/tmp/a"),
         sess_run("kid", Some("par"), "/tmp/a"),
@@ -4051,7 +4130,7 @@ fn paths_use_tilde_and_keep_their_tail_when_shortened() {
 
 fn press_with(
     state: &mut AttachState,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
     code: KeyCode,
     modifiers: KeyModifiers,
 ) {
@@ -4061,7 +4140,7 @@ fn press_with(
 #[test]
 fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.focus = FocusPane::Chat;
 
     for ch in "hello world".chars() {
@@ -4113,7 +4192,7 @@ fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
 #[test]
 fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.focus = FocusPane::Chat;
 
     for ch in "helo".chars() {
@@ -4136,7 +4215,7 @@ fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
 #[test]
 fn multiline_up_down_walk_wrapped_lines_before_history() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.focus = FocusPane::Chat;
     state.prompt_history = vec!["older prompt".to_owned()];
     state.last_input_width = 20;
@@ -4161,7 +4240,7 @@ fn multiline_up_down_walk_wrapped_lines_before_history() {
 #[test]
 fn sessions_search_and_subagent_inputs_share_the_editing_keys() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![sess_run("alpha", None, "/tmp/a")];
     state.all_runs = state.runs.clone();
     state.focus = FocusPane::Sessions;
@@ -4202,7 +4281,7 @@ fn message_box_reports_the_real_cursor_position() {
     state.all_runs = state.runs.clone();
     state.focus = FocusPane::Chat;
     state.input_buf.set_text("ab");
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     press(&mut state, &mut writer, KeyCode::Left);
 
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
@@ -4273,7 +4352,7 @@ fn parses_and_suggests_key_slash_command() {
 #[test]
 fn passive_updates_keep_reading_position_and_flag_unseen_output() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.new_session_draft = false;
@@ -4313,7 +4392,7 @@ fn live_update_does_not_move_a_scrolled_up_viewport() {
     use ratatui::Terminal;
 
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.new_session_draft = false;
     state.runs = vec![sess_run("r1", None, "/tmp/repo")];
     state.all_runs = state.runs.clone();
@@ -4398,7 +4477,7 @@ fn live_update_does_not_move_a_scrolled_up_viewport() {
 #[test]
 fn passive_update_while_following_does_not_flag_unseen() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.apply_server_message(
@@ -4435,7 +4514,7 @@ fn end_tip_depends_on_input_and_keeps_the_draft() {
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.focus = FocusPane::Chat;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     let draw = |state: &mut AttachState| {
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
@@ -4478,7 +4557,7 @@ fn end_tip_depends_on_input_and_keeps_the_draft() {
 #[test]
 fn passive_subagent_updates_keep_reading_position_and_flag_unseen_output() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.new_session_draft = false;
@@ -4559,11 +4638,12 @@ fn model_and_effort_target_only_the_open_session() {
     let mut run = test_run_record("pinned");
     run.role_name = "orchestrator".to_owned();
     state.runs.push(run);
-    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let (mut writer, reader) = LocalStream::pair().unwrap();
     let mut lines = BufReader::new(reader).lines();
     for (text, cmd) in [
         ("/model codex gpt-6.3-astra", "set_run_model"),
         ("/effort high", "set_run_effort"),
+        ("/effort high Alpha", "set_run_effort"),
     ] {
         let action = parse_input_action(
             text,
@@ -4693,7 +4773,7 @@ fn click_selects_a_session_row_and_folds_a_project_header() {
     let dir = unique_temp_dir("mouse-click-sessions");
     let mut state =
         AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude).with_data_dir(dir);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.show_all_projects = true;
     state.runs = vec![
         sess_run("a1", None, "/tmp/alpha"),
@@ -4759,7 +4839,7 @@ fn click_selects_a_session_row_and_folds_a_project_header() {
 #[test]
 fn wheel_over_panes_scrolls_the_pane_under_the_cursor() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![sess_run("a1", None, "/tmp/repo")];
     state.selected_idx = 0;
     state.last_max_scroll = 10;
@@ -4806,7 +4886,7 @@ fn wheel_over_panes_scrolls_the_pane_under_the_cursor() {
 #[test]
 fn wheel_in_graph_view_steps_node_selection_and_clamps() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.runs = vec![
         sess_run("p", None, "/tmp/repo"),
         sess_run("c1", Some("p"), "/tmp/repo"),
@@ -4899,7 +4979,7 @@ fn login_aliases_and_anthropic_key_parse() {
 #[test]
 fn login_command_opens_modal_with_all_adapters_and_escape_closes() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
     let login = state.login.as_ref().expect("modal must open");
@@ -4963,7 +5043,7 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
     use ratatui::Terminal;
 
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
     let idx = state
         .login
@@ -5023,7 +5103,7 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
 #[test]
 fn login_modal_navigates_and_refreshes_provider_status() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
 
     press(&mut state, &mut writer, KeyCode::Char('j'));
@@ -5057,7 +5137,7 @@ fn per_session_drafts_keep_text_and_cursor_with_each_run() {
     state.runs = vec![test_run_record("r1"), test_run_record("r2")];
     state.selected_idx = 0;
     state.focus = FocusPane::Chat;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "alpha".chars() {
         press(&mut state, &mut writer, KeyCode::Char(ch));
@@ -5100,7 +5180,7 @@ fn per_session_drafts_keep_text_and_cursor_with_each_run() {
 fn failed_start_restores_the_typed_prompt_for_a_retry() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     state.focus = FocusPane::Chat;
-    let (mut dead, peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut dead, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
     for ch in "hello world".chars() {
@@ -5130,7 +5210,7 @@ fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.focus = FocusPane::Chat;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "keep me".chars() {
         press(&mut state, &mut writer, KeyCode::Char(ch));
@@ -5168,7 +5248,7 @@ fn daemon_errors_land_in_chat_and_banners_expire_after_eight_seconds() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
-    let (mut writer, _peer) = UnixStream::pair().expect("unix stream pair");
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     let start = Instant::now();
 
     state.apply_server_message(
@@ -5254,4 +5334,119 @@ fn header_ctx_percentage_matches_the_context_command() {
     // The memoized value must stay stable across redraws.
     assert_eq!(context_pct_label(&mut state, &run), expected);
     assert_eq!(context_usage(&state, &run), (used, window));
+}
+
+#[test]
+fn parses_reload_command_and_rejects_extra_args() {
+    let root = Path::new("/tmp/repo");
+    assert_eq!(
+        parse_input_action("/reload", Some("r1"), root, CliKind::Claude),
+        InputAction::Reload
+    );
+    assert_eq!(
+        parse_input_action("  /reload  ", None, root, CliKind::Claude),
+        InputAction::Reload
+    );
+    match parse_input_action("/reload now", Some("r1"), root, CliKind::Claude) {
+        InputAction::Notice(msg) => {
+            assert!(msg.contains("usage: /reload"), "{msg}");
+        }
+        other => panic!("expected usage Notice, got {other:?}"),
+    }
+    // A different command sharing the `/re` prefix must not become /reload.
+    assert!(matches!(
+        parse_input_action("/replay", Some("r1"), root, CliKind::Claude),
+        InputAction::ShowReplay
+    ));
+}
+
+#[test]
+fn reload_appears_in_slash_autocomplete() {
+    for query in ["/re", "/rel"] {
+        let suggestions = compute_slash_suggestions(query);
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.label == "/reload" && s.insert_text == "/reload"),
+            "{query}: {suggestions:?}"
+        );
+    }
+}
+
+#[test]
+fn reload_command_refreshes_roles_skills_and_mcp_servers() {
+    // The web MCP test temporarily replaces HOME, which changes discovery mid-reload.
+    let _home = crate::web::HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = unique_temp_dir("reload-tui");
+    let dingo_dir = dir.join(".dingo");
+    fs::create_dir_all(dingo_dir.join("roles")).expect("create roles dir");
+    fs::write(
+        dingo_dir.join("config.toml"),
+        "[defaults]\nworker = \"opencode\"\n",
+    )
+    .expect("write config");
+    fs::write(
+        dingo_dir.join("roles").join("reload-role.md"),
+        "---\nname: reload-role\ndescription: Reload test role\n---\nRole body.\n",
+    )
+    .expect("write role");
+    let skill_dir = dingo_dir.join("skills").join("reload-skill");
+    fs::create_dir_all(&skill_dir).expect("create skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: reload-skill\ndescription: Reload test skill\n---\nSkill body.\n",
+    )
+    .expect("write skill");
+    dingo_core::mcp::write_project_server(
+        &dir,
+        "reload-mcp",
+        &dingo_core::mcp::McpServerConfig {
+            command: "echo".to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("write MCP server");
+
+    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    state.skills = vec![dingo_core::skills::SkillSummary {
+        name: "stale-skill".to_owned(),
+        description: "old".to_owned(),
+        path: PathBuf::from("/tmp/stale/SKILL.md"),
+    }];
+    state.draft_entries.clear();
+    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
+    let action = parse_input_action("/reload", None, &dir, CliKind::Claude);
+    execute_input_action(action, &mut state, &mut writer);
+
+    let expected_roles = dingo_core::config::discover_roles(&dir).len();
+    let expected_skills = dingo_core::skills::discover_skills(&dir);
+    assert_eq!(state.skills, expected_skills);
+    assert!(state.skills.iter().any(|s| s.name == "reload-skill"));
+    assert!(!state.skills.iter().any(|s| s.name == "stale-skill"));
+    let mut expected_mcp = discover_mcp_servers(&dir);
+    for (name, cfg) in dingo_core::mcp::list_project_servers(&dir).expect("project servers") {
+        expected_mcp.insert(name, cfg);
+    }
+    let expected_banner = format!(
+        "Reloaded: {expected_roles} roles, {} skills, {} MCP servers",
+        state.skills.len(),
+        expected_mcp.len()
+    );
+    assert_eq!(state.banner.as_deref(), Some(expected_banner.as_str()));
+    assert!(state.draft_entries.iter().any(|entry| matches!(
+        entry,
+        ChatEntry::Status {
+            tag: StatusTag::Info,
+            text
+        } if text == &expected_banner
+    )));
+
+    // Invalid config surfaces an error instead of claiming reload success.
+    fs::write(dingo_dir.join("config.toml"), "not = [valid toml").expect("write bad config");
+    let action = parse_input_action("/reload", None, &dir, CliKind::Claude);
+    execute_input_action(action, &mut state, &mut writer);
+    let banner = state.banner.clone().unwrap_or_default();
+    assert!(banner.starts_with("Reload failed:"), "{banner}");
 }

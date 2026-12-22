@@ -238,7 +238,7 @@ pub fn build_generate_content_payload_with_thinking(
     }
     if let Some(level) = thinking_level.map(str::trim).filter(|s| !s.is_empty()) {
         body["request"]["generationConfig"] = json!({
-            "thinkingConfig": { "thinkingLevel": level },
+            "thinkingConfig": { "thinkingLevel": level, "includeThoughts": true },
         });
     }
     body

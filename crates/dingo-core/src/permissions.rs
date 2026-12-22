@@ -7,6 +7,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use globset::GlobBuilder;
+
+use crate::actor::{ActorContext, Capability};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,6 +57,18 @@ impl FromStr for PermissionMode {
     }
 }
 
+/// Severity of a tool invocation's observable side effects, used by the autonomous
+/// (`Auto`) permission mode to decide allow-vs-ask. Ordering is monotonic:
+/// `Read < LocalWrite < DestructiveLocal < ExternalWrite < Admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectClass {
+    Read,
+    LocalWrite,
+    DestructiveLocal,
+    ExternalWrite,
+    Admin,
+}
+
 fn default_allow_tools() -> Vec<String> {
     [
         "read",
@@ -65,6 +79,10 @@ fn default_allow_tools() -> Vec<String> {
         "load_skill",
         "read_subagent",
         "wait_subagent",
+        "read_board",
+        "list_bots",
+        "list_runs",
+        "read_run_logs",
         "list_roles",
         "list_workflows",
         "todo_read",
@@ -287,6 +305,10 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     pub summary: String,
     pub input_preview: String,
+    /// Raw tool input as a JSON string, retained server-side to re-validate an approval
+    /// against the current permission policy. Never serialized to clients.
+    #[serde(skip)]
+    pub input_json: String,
 }
 
 /// Blocking callback invoked when a tool call requires explicit user approval.
@@ -394,11 +416,9 @@ fn evaluate_permission_internal(
         }
     }
 
-    let mut bash_unparseable = false;
     if tool_name == "bash" {
         if let Some(cmd) = input.get("command").and_then(Value::as_str) {
             let analysis = analyze_shell_command(cmd);
-            bash_unparseable = analysis.has_unparseable_segment;
 
             if let Some(pat) = match_bash_rules(&analysis, &policy.deny_bash) {
                 return PermissionDecision::Deny(format!("bash command matches deny rule '{pat}'"));
@@ -431,20 +451,254 @@ fn evaluate_permission_internal(
             }
         }
         PermissionMode::Auto => {
+            // Legacy `ask_bash` rules (git push / reset / rm -rf) still force an ask.
             if tool_name == "bash" {
                 if let Some(cmd) = input.get("command").and_then(Value::as_str) {
                     let analysis = analyze_shell_command(cmd);
                     if match_bash_rules(&analysis, &policy.ask_bash).is_some() {
                         return PermissionDecision::Ask(summarize_tool_call(tool_name, input));
                     }
-                    if bash_unparseable {
-                        return PermissionDecision::Ask(summarize_tool_call(tool_name, input));
-                    }
                 }
             }
-            PermissionDecision::Allow
+            // EffectClass gate: Auto runs only Read and workspace LocalWrite; everything
+            // else asks. Unknown/unparseable commands fail closed to `Admin`.
+            let effect = effect_class(tool_name, input, workspace_root);
+            match effect {
+                EffectClass::Read | EffectClass::LocalWrite => PermissionDecision::Allow,
+                _ => PermissionDecision::Ask(summarize_tool_call(tool_name, input)),
+            }
         }
     }
+}
+
+/// Computes the [`EffectClass`] for a tool invocation, applying the workspace-aware upgrade
+/// that turns a workspace file write into [`EffectClass::ExternalWrite`] when the target
+/// path escapes the workspace root.
+fn effect_class(tool_name: &str, input: &Value, workspace_root: Option<&Path>) -> EffectClass {
+    let mut effect = if tool_name == "bash" {
+        match input.get("command").and_then(Value::as_str) {
+            Some(command) => classify_shell_effect(command),
+            None => EffectClass::Admin,
+        }
+    } else {
+        classify_tool_effect(tool_name, input)
+    };
+
+    if effect == EffectClass::LocalWrite && is_file_mutation_tool_name(tool_name) {
+        if let Some(path) = input.get("path").and_then(Value::as_str) {
+            if workspace_root.is_some_and(|root| path_escapes_workspace(path, root)) {
+                effect = EffectClass::ExternalWrite;
+            }
+        }
+    }
+    if effect == EffectClass::LocalWrite && tool_name == "bash" {
+        // Without a workspace, a virtual root still puts absolute, `..` and unresolved
+        // targets outside it.
+        let root = workspace_root.unwrap_or(Path::new("/__dingo_workspace__"));
+        let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if shell_write_targets(command)
+            .iter()
+            .any(|target| write_target_leaves_workspace(target, root))
+        {
+            effect = EffectClass::ExternalWrite;
+        }
+    }
+    effect
+}
+
+/// Paths a shell command may write: write redirections plus the destination arguments of
+/// the file-writing commands that [`classify_command_by_name`] marks `LocalWrite`.
+/// Over-inclusive on purpose: a source path that lands here only costs an ask.
+fn shell_write_targets(command: &str) -> Vec<String> {
+    let analysis = analyze_shell_command(command);
+    let mut targets = Vec::new();
+    for cmd in &analysis.commands {
+        for (op, target) in &cmd.redirections {
+            let fd_dup =
+                op.ends_with('&') && (target == "-" || target.chars().all(|c| c.is_ascii_digit()));
+            if op.contains('>') && !fd_dup && !is_discard_target(target) {
+                targets.push(target.clone());
+            }
+        }
+        if classify_command_by_name(cmd) == EffectClass::LocalWrite {
+            targets.extend(command_write_targets(cmd));
+        }
+    }
+    targets
+}
+
+fn command_write_targets(cmd: &ParsedCommand) -> Vec<String> {
+    let target_dir_flag = cmd.flags.iter().any(|f| {
+        f.starts_with("--target-directory") || (f.starts_with("-t") && !f.starts_with("--"))
+    });
+    match cmd.cmd.as_str() {
+        "cp" | "ln" if !target_dir_flag => {
+            let mut out: Vec<String> = cmd.positionals.last().cloned().into_iter().collect();
+            if cmd.cmd == "ln" && cmd.positionals.len() == 1 {
+                out.push(".".to_owned());
+            }
+            out
+        }
+        "sed" => {
+            let script_from_flag = cmd
+                .flags
+                .iter()
+                .any(|f| matches!(f.as_str(), "-e" | "-f" | "--expression" | "--file"));
+            let skip = usize::from(!script_from_flag);
+            cmd.positionals.iter().skip(skip).cloned().collect()
+        }
+        "sort" | "uniq" | "file" | "find" | "mv" | "cp" | "ln" | "install" | "touch" | "mkdir"
+        | "chmod" | "chown" | "tee" => {
+            let mut out = cmd.positionals.clone();
+            out.extend(flag_values(
+                cmd,
+                &["-o", "--output", "-t", "--target-directory"],
+            ));
+            for (i, arg) in cmd.all_args.iter().enumerate() {
+                if arg.starts_with("-fprint") || arg == "-fls" {
+                    out.extend(cmd.all_args.get(i + 1).cloned());
+                }
+            }
+            out
+        }
+        "git" => {
+            let mut out: Vec<String> = cmd.positionals.iter().skip(1).cloned().collect();
+            out.extend(flag_values(
+                cmd,
+                &["-C", "--git-dir", "--work-tree", "--output", "-o"],
+            ));
+            out
+        }
+        "cargo" | "npm" | "yarn" | "pnpm" | "pip" | "pip3" | "poetry" => flag_values(
+            cmd,
+            &[
+                "--target-dir",
+                "--manifest-path",
+                "--out-dir",
+                "--artifact-dir",
+                "--root",
+                "--prefix",
+                "--target",
+                "-t",
+                "--cwd",
+                "--dir",
+                "-C",
+            ],
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// Values of `names` given as `NAME VALUE`, `NAME=VALUE`, or an attached short `-oVALUE`.
+fn flag_values(cmd: &ParsedCommand, names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut take_next = false;
+    for arg in &cmd.all_args {
+        if std::mem::take(&mut take_next) {
+            out.push(arg.clone());
+            continue;
+        }
+        for name in names {
+            if arg == name {
+                take_next = true;
+            } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
+                out.push(value.to_owned());
+            } else if name.len() == 2 && arg.len() > 2 && !arg.starts_with("--") {
+                if let Some(value) = arg.strip_prefix(name) {
+                    out.push(value.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `true` when a shell write target is outside `root` (lexically or through symlinks),
+/// names a protected control path, uses any shell expansion, or contains a glob component.
+fn write_target_leaves_workspace(target: &str, root: &Path) -> bool {
+    let target = target.trim();
+    let unresolved = target.is_empty()
+        || target.starts_with('~')
+        || target.contains(['$', '`', '{', '*', '?', '[', ']']);
+    if unresolved {
+        return true;
+    }
+    let path = Path::new(target);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    if path_escapes_workspace(target, root) {
+        return true;
+    }
+    let root_real = fs::canonicalize(root).unwrap_or_else(|_| {
+        resolve_symlink_path(root, 0).unwrap_or_else(|| clean_lexical_path(root))
+    });
+    let Some(resolved) = resolve_symlink_path(&absolute, 0) else {
+        return true;
+    };
+    !resolved.starts_with(&root_real)
+        || ControlPaths::default().contains(&absolute)
+        || ControlPaths::default().contains(&resolved)
+}
+
+/// Resolves every symlink component in `path` without requiring the target to exist.
+/// Returns `None` on unreadable metadata, symlink loops, or excessive nesting (fail closed).
+fn resolve_symlink_path(path: &Path, depth: usize) -> Option<PathBuf> {
+    use std::path::Component;
+    if depth > 40 {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    let mut components = path.components();
+    while let Some(comp) = components.next() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                let next = out.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let link = fs::read_link(&next).ok()?;
+                        let base = if link.is_absolute() {
+                            link
+                        } else {
+                            out.join(link)
+                        };
+                        let remaining = components.as_path();
+                        let target = if remaining.as_os_str().is_empty() {
+                            base
+                        } else {
+                            base.join(remaining)
+                        };
+                        return resolve_symlink_path(&target, depth + 1);
+                    }
+                    Ok(_) => out.push(name),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => out.push(name),
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `true` when `raw_path` resolves lexically outside `workspace_root`.
+fn path_escapes_workspace(raw_path: &str, workspace_root: &Path) -> bool {
+    let path = Path::new(raw_path);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root.join(path)
+    };
+    let cleaned = clean_lexical_path(&joined);
+    let root_cleaned = clean_lexical_path(workspace_root);
+    !cleaned.starts_with(&root_cleaned)
 }
 
 /// Produces a concise one-line summary for approval banners and logs.
@@ -760,6 +1014,8 @@ struct ParsedCommand {
     all_args: Vec<String>,
     /// Extracted redirections `(operator, target)`.
     redirections: Vec<(String, String)>,
+    /// `true` when inline env assignments (`FOO=1 cmd`) preceded the command.
+    env_prefixed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1293,11 +1549,19 @@ fn is_env_assignment(token: &str) -> bool {
 }
 
 fn command_basename(raw_cmd: &str) -> String {
-    raw_cmd
-        .rsplit('/')
+    let basename = raw_cmd
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(raw_cmd)
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stripped) = basename.strip_suffix(ext) {
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    basename
 }
 
 fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<String>)> {
@@ -1323,6 +1587,7 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
                 positionals: Vec::new(),
                 all_args: Vec::new(),
                 redirections: redirs,
+                env_prefixed: false,
             }],
             Vec::new(),
         ));
@@ -1331,10 +1596,12 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
     let mut commands = Vec::new();
     let mut nested_scripts = Vec::new();
     let mut idx = 0usize;
+    let mut env_prefixed = false;
 
     // Skip leading shell keywords and inline env assignments (`FOO=1 cmd ...`).
     while idx < words.len() {
         let w = words[idx].as_str();
+        env_prefixed |= is_env_assignment(w);
         if matches!(
             w,
             "{" | "!"
@@ -1373,12 +1640,16 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
                 positionals: Vec::new(),
                 all_args: Vec::new(),
                 redirections: redirs,
+                env_prefixed,
             });
         }
         return Some((commands, nested_scripts));
     }
 
     build_command_chain(&words[idx..], &redirs, &mut commands, &mut nested_scripts);
+    if let Some(first) = commands.first_mut() {
+        first.env_prefixed = env_prefixed;
+    }
     Some((commands, nested_scripts))
 }
 
@@ -1404,6 +1675,32 @@ fn build_command_chain(
         }
     }
 
+    // Windows shell wrappers: `cmd /C "..."`, `cmd /K "..."`, `powershell -Command "..."`.
+    if parsed.cmd == "cmd" {
+        if let Some(pos) = parsed
+            .positionals
+            .iter()
+            .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
+        {
+            if let Some(script) = parsed.positionals.get(pos + 1) {
+                out_scripts.push(script.clone());
+            }
+        }
+    }
+    if matches!(parsed.cmd.as_str(), "powershell" | "pwsh") {
+        let script = parsed.positionals.first();
+        let has_command_flag = parsed.flags.iter().any(|flag| {
+            flag.eq_ignore_ascii_case("-command")
+                || flag.eq_ignore_ascii_case("-c")
+                || flag.eq_ignore_ascii_case("--command")
+        });
+        if has_command_flag {
+            if let Some(script) = script {
+                out_scripts.push(script.clone());
+            }
+        }
+    }
+
     let wrapper_next_idx = unwrap_prefix_command(&parsed.cmd, tokens);
     out_cmds.push(parsed);
 
@@ -1417,6 +1714,10 @@ fn build_command_chain(
 fn unwrap_prefix_command(cmd: &str, tokens: &[String]) -> Option<usize> {
     let mut i = 1usize;
     match cmd {
+        "cmd" => tokens
+            .get(1)
+            .filter(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
+            .and_then(|_| (2 < tokens.len()).then_some(2)),
         "env" => {
             while i < tokens.len() {
                 let t = &tokens[i];
@@ -1539,6 +1840,7 @@ fn build_parsed_command(tokens: &[String], redirs: &[(String, String)]) -> Parse
         positionals,
         all_args,
         redirections: redirs.to_vec(),
+        env_prefixed: false,
     }
 }
 
@@ -1688,7 +1990,7 @@ fn command_name_matches(seg_cmd: &str, seg_raw_cmd: &str, rule_cmd: &str) -> boo
     if rule_cmd.is_empty() {
         return false;
     }
-    if rule_cmd.contains('/') {
+    if rule_cmd.contains('/') || rule_cmd.contains('\\') {
         return seg_raw_cmd.eq_ignore_ascii_case(rule_cmd);
     }
     seg_cmd == rule_cmd || (rule_cmd == "mkfs" && seg_cmd.starts_with("mkfs."))
@@ -1914,6 +2216,672 @@ fn find_denied_bash_path_arg<'a>(
     None
 }
 
+// ============================================================================
+// Effect classification (pure) and delegate-only Alpha bash restriction
+// ============================================================================
+
+/// Classifies the side-effect severity of a non-bash tool invocation.
+pub fn classify_tool_effect(tool_name: &str, _input: &Value) -> EffectClass {
+    match tool_name {
+        // Provably read-only.
+        "read" | "grep" | "glob" | "repo_map" | "list_dir" | "load_skill" | "read_subagent"
+        | "wait_subagent" | "read_board" | "list_bots" | "list_runs" | "read_run_logs"
+        | "list_roles" | "list_workflows" | "todo_read" | "memory_search" | "memory_get"
+        | "session_search" | "diagnostics" | "web_fetch" | "mcp_list_tools" => EffectClass::Read,
+        // Workspace file writes (upgraded to ExternalWrite when outside the workspace).
+        "write" | "edit" | "patch" | "multi_edit" | "apply_patch" => EffectClass::LocalWrite,
+        // Destructive local actions.
+        "memory_delete" | "delete_run" | "delete_bot" => EffectClass::DestructiveLocal,
+        // Privileged administration.
+        "create_role" | "learn_skill" => EffectClass::Admin,
+        // External side-effecting services: always ask.
+        "mcp_call_tool" | "auto_merge" => EffectClass::ExternalWrite,
+        // Core orchestration writes (store/.dingo internal writes) remain local writes.
+        "post_board" | "send_bot_message" | "respond_request" | "todo_write" | "memory_save"
+        | "create_routine" | "save_bot" | "create_workflow" | "spawn_subagent" | "run_workflow" => {
+            EffectClass::LocalWrite
+        }
+        _ => EffectClass::Admin, // unknown tool: fail closed
+    }
+}
+
+/// Classifies the side-effect severity of a shell command.
+pub fn classify_shell_effect(command: &str) -> EffectClass {
+    let analysis = analyze_shell_command(command);
+    if analysis.has_unparseable_segment {
+        // Fail closed: unparseable shell is treated as the most dangerous class.
+        return EffectClass::Admin;
+    }
+    if analysis.commands.is_empty() {
+        return EffectClass::Admin;
+    }
+    let mut worst = EffectClass::Read;
+    for cmd in &analysis.commands {
+        worst = worst.max(classify_shell_command(cmd));
+    }
+    worst
+}
+
+fn classify_shell_command(cmd: &ParsedCommand) -> EffectClass {
+    let mut effect = classify_command_by_name(cmd);
+    // A write redirection upgrades a Read command to at least LocalWrite.
+    if effect == EffectClass::Read && !cmd.redirections.is_empty() {
+        for (op, target) in &cmd.redirections {
+            if op.contains('>') && !is_discard_target(target) {
+                effect = EffectClass::LocalWrite;
+                break;
+            }
+        }
+    }
+    effect
+}
+
+fn is_discard_target(target: &str) -> bool {
+    matches!(
+        target.trim(),
+        "/dev/null" | "/dev/stderr" | "/dev/stdout" | "/dev/tty"
+    )
+}
+
+fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
+    match cmd.cmd.as_str() {
+        "" => EffectClass::Read,
+        "rm" | "rmdir" | "unlink" | "truncate" => EffectClass::DestructiveLocal,
+        "git" => classify_git(cmd),
+        "dingo" => classify_dingo(cmd),
+        "gh" | "glab" | "hub" | "gitlab" | "ssh" | "scp" | "sftp" | "rsync" | "mail" | "mailx"
+        | "sendmail" | "osascript" | "notify-send" => EffectClass::ExternalWrite,
+        "curl" | "wget" => classify_curl_wget(cmd),
+        "docker" | "podman" | "nerdctl" => classify_docker(cmd),
+        "cargo" | "npm" | "yarn" | "pnpm" | "pip" | "pip3" | "poetry" | "twine" => {
+            classify_package_manager(cmd)
+        }
+        "sed" => classify_sed(cmd),
+        "find" => classify_find(cmd),
+        "mv" | "cp" | "touch" | "mkdir" | "chmod" | "chown" | "ln" | "tee" | "install" => {
+            EffectClass::LocalWrite
+        }
+        // `awk` can run `system()` and write files; `rg --pre` runs a preprocessor.
+        "awk" | "gawk" | "mawk" | "nawk" => EffectClass::Admin,
+        "rg" if cmd.flags.iter().any(|f| f == "--pre") => EffectClass::Admin,
+        "sort"
+            if cmd
+                .flags
+                .iter()
+                .any(|f| f.starts_with("-o") || f.starts_with("--output")) =>
+        {
+            EffectClass::LocalWrite
+        }
+        // `uniq IN OUT` writes OUT; `file -C` compiles a magic file.
+        "uniq" if cmd.positionals.len() > 1 => EffectClass::LocalWrite,
+        "file" if cmd.flags.iter().any(|f| f == "-C" || f == "--compile") => {
+            EffectClass::LocalWrite
+        }
+        "hostname" | "date" if !cmd.positionals.is_empty() || !cmd.flags.is_empty() => {
+            EffectClass::Admin
+        }
+        "ls" | "dir" | "cat" | "head" | "tail" | "less" | "more" | "grep" | "rg" | "ag" | "pwd"
+        | "wc" | "echo" | "printf" | "date" | "whoami" | "id" | "env" | "which" | "type"
+        | "true" | "false" | "uname" | "hostname" | "sort" | "uniq" | "basename" | "dirname"
+        | "realpath" | "file" | "stat" | "du" | "df" | "cut" | "tr" => EffectClass::Read,
+        _ => EffectClass::Admin,
+    }
+}
+
+/// `sed` without `-i` is read-only only for plain address/print scripts (`1,20p`, `$p`, `5q`);
+/// other scripts may use `w`/`W` (write files) or GNU `e` (execute), so they fail closed.
+fn classify_sed(cmd: &ParsedCommand) -> EffectClass {
+    if cmd.flags.iter().any(|f| f == "-i" || f == "--in-place") {
+        return EffectClass::LocalWrite;
+    }
+    let script_from_flag = cmd
+        .flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "-e" | "-f" | "--expression" | "--file"));
+    let simple = !script_from_flag
+        && cmd.positionals.first().is_some_and(|script| {
+            let script = script.trim_matches(|c| c == '\'' || c == '"');
+            !script.is_empty()
+                && script
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p' | 'q' | ';' | ' '))
+        });
+    if simple {
+        EffectClass::Read
+    } else {
+        EffectClass::Admin
+    }
+}
+
+fn classify_find(cmd: &ParsedCommand) -> EffectClass {
+    let has = |names: &[&str]| cmd.all_args.iter().any(|a| names.contains(&a.as_str()));
+    if has(&["-exec", "-execdir", "-ok", "-okdir"]) {
+        EffectClass::Admin
+    } else if has(&["-delete"]) {
+        EffectClass::DestructiveLocal
+    } else if has(&["-fprint", "-fprint0", "-fprintf", "-fls"]) {
+        EffectClass::LocalWrite
+    } else {
+        EffectClass::Read
+    }
+}
+
+fn classify_git(cmd: &ParsedCommand) -> EffectClass {
+    // Global/config flags can run arbitrary programs (`-c core.pager=...`, external diff).
+    const EXEC_FLAGS: &[&str] = &[
+        "-c",
+        "--config-env",
+        "--exec-path",
+        "--ext-diff",
+        "--textconv",
+    ];
+    if cmd.flags.iter().any(|f| EXEC_FLAGS.contains(&f.as_str())) {
+        return EffectClass::Admin;
+    }
+    let writes_output = cmd.flags.iter().any(|f| f == "--output" || f == "-o");
+    let Some(sub) = cmd.positionals.first() else {
+        return EffectClass::Read;
+    };
+    match sub.as_str() {
+        "push" | "send-email" => EffectClass::ExternalWrite,
+        "reset" | "clean" | "rm" => EffectClass::DestructiveLocal,
+        "pull" | "fetch" | "merge" | "rebase" | "submodule" => EffectClass::ExternalWrite,
+        "checkout" | "switch" | "restore" | "add" | "commit" | "stash" | "tag" | "mv" | "apply"
+        | "am" | "cherry-pick" => EffectClass::LocalWrite,
+        "branch" => {
+            if cmd
+                .flags
+                .iter()
+                .any(|f| matches!(f.as_str(), "-d" | "-D" | "--delete"))
+            {
+                EffectClass::DestructiveLocal
+            } else if cmd.positionals.len() > 1
+                && !cmd.flags.iter().any(|f| f == "--list" || f == "-l")
+            {
+                EffectClass::LocalWrite
+            } else {
+                EffectClass::Read
+            }
+        }
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "describe" | "blame"
+            if writes_output =>
+        {
+            EffectClass::LocalWrite
+        }
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "describe" | "blame" => {
+            EffectClass::Read
+        }
+        _ => EffectClass::Admin,
+    }
+}
+
+fn classify_dingo(cmd: &ParsedCommand) -> EffectClass {
+    let sub = cmd.positionals.first().map(String::as_str);
+    let action = cmd.positionals.get(1).map(String::as_str);
+    match sub {
+        Some("status" | "logs") => EffectClass::Read,
+        Some("roles" | "souls") if matches!(action, None | Some("list" | "show" | "get")) => {
+            EffectClass::Read
+        }
+        Some("memory") if matches!(action, Some("list" | "search" | "get")) => EffectClass::Read,
+        Some("dispatch" | "run") => EffectClass::LocalWrite,
+        _ => EffectClass::Admin,
+    }
+}
+
+fn classify_curl_wget(cmd: &ParsedCommand) -> EffectClass {
+    if cmd.cmd == "wget" {
+        // wget fetches from remote and writes a file locally.
+        return EffectClass::ExternalWrite;
+    }
+    if curl_write_intent(cmd) {
+        EffectClass::ExternalWrite
+    } else {
+        EffectClass::Read
+    }
+}
+
+fn curl_write_intent(cmd: &ParsedCommand) -> bool {
+    const WRITE_FLAGS: &[&str] = &[
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "-F",
+        "--form",
+        "--form-string",
+        "-T",
+        "--upload-file",
+    ];
+    if cmd.flags.iter().any(|f| WRITE_FLAGS.contains(&f.as_str())) {
+        return true;
+    }
+    // `-X POST` / `--request PUT` with a non-read method.
+    let mut saw_request = false;
+    for arg in &cmd.all_args {
+        if matches!(arg.as_str(), "-X" | "--request") {
+            saw_request = true;
+        } else if saw_request {
+            let method = arg.to_ascii_uppercase();
+            if !matches!(method.as_str(), "GET" | "HEAD") {
+                return true;
+            }
+            saw_request = false;
+        }
+    }
+    false
+}
+
+fn classify_docker(cmd: &ParsedCommand) -> EffectClass {
+    let Some(sub) = cmd.positionals.first() else {
+        return EffectClass::Read;
+    };
+    match sub.as_str() {
+        "push" | "login" | "logout" => EffectClass::ExternalWrite,
+        // The container daemon and its mounts live outside the workspace.
+        "pull" | "run" | "build" | "exec" | "start" | "stop" | "rm" | "rmi" => {
+            EffectClass::ExternalWrite
+        }
+        "ps" | "images" | "logs" | "inspect" | "version" | "info" => EffectClass::Read,
+        _ => EffectClass::Admin,
+    }
+}
+
+fn classify_package_manager(cmd: &ParsedCommand) -> EffectClass {
+    let Some(sub) = cmd.positionals.first() else {
+        return EffectClass::Read;
+    };
+    let has_flag = |names: &[&str]| cmd.flags.iter().any(|f| names.contains(&f.as_str()));
+    // Global installs write outside the workspace (`~/.cargo/bin`, global node_modules,
+    // site-packages). A relative pip path (`.venv/bin/pip`) or `--target` stays local.
+    let global_install = match (cmd.cmd.as_str(), sub.as_str()) {
+        ("cargo", "install" | "uninstall") => true,
+        ("npm" | "pnpm" | "yarn", _) if has_flag(&["-g", "--global"]) => true,
+        ("yarn", "global") => true,
+        ("pip" | "pip3", "install" | "uninstall") => {
+            let venv_pip = cmd.raw_cmd.contains('/') && !cmd.raw_cmd.starts_with('/');
+            !venv_pip && !has_flag(&["-t", "--target"])
+        }
+        _ => false,
+    };
+    if global_install || matches!(sub.as_str(), "publish" | "login" | "logout") {
+        EffectClass::ExternalWrite
+    } else {
+        EffectClass::LocalWrite
+    }
+}
+
+/// Restricts delegate-only Alpha bash to provably read-only/safe commands and explicit
+/// delegate commands. Every chained segment must pass on its own; anything the parser cannot
+/// prove safe (substitutions, env prefixes, write redirections, unknown binaries) fails closed.
+pub fn delegate_only_bash_check(
+    policy: &PermissionPolicy,
+    workspace_root: &Path,
+    command: &str,
+) -> Result<(), String> {
+    if ["$(", "`", "<(", ">("].iter().any(|t| command.contains(t)) {
+        return Err(delegate_deny_message("command or process substitution"));
+    }
+    let analysis = analyze_shell_command(command);
+    if analysis.has_unparseable_segment {
+        return Err(delegate_deny_message(
+            "unsupported shell composition or substitution",
+        ));
+    }
+    if analysis.commands.is_empty() {
+        return Err(delegate_deny_message("empty or unrecognized command"));
+    }
+    if let Some(pat) = match_bash_rules(&analysis, &policy.deny_bash) {
+        return Err(format!(
+            "permission denied: bash command matches deny rule '{pat}'"
+        ));
+    }
+    if let Some((arg, pat)) = find_denied_bash_path_arg(&analysis, policy, Some(workspace_root)) {
+        return Err(format!(
+            "permission denied: bash command references path '{arg}' matching deny_paths rule '{pat}'"
+        ));
+    }
+    for cmd in &analysis.commands {
+        if cmd.env_prefixed {
+            return Err(delegate_deny_message("inline environment assignments"));
+        }
+        if cmd
+            .redirections
+            .iter()
+            .any(|(op, target)| op.contains('>') && target.trim() != "/dev/null")
+        {
+            return Err(delegate_deny_message("output redirections (>, >>)"));
+        }
+        if !delegate_command_allowed(cmd) {
+            return Err(delegate_deny_message(&format!("command '{}'", cmd.raw_cmd)));
+        }
+    }
+    Ok(())
+}
+
+fn delegate_deny_message(detail: &str) -> String {
+    format!(
+        "{detail} is not allowed for Alpha in delegate-only mode; delegate it with 'dingo dispatch' \
+         or enable Solo mode ([defaults].alpha_solo = true / DINGO_ALPHA_SOLO=1)"
+    )
+}
+
+fn delegate_command_allowed(cmd: &ParsedCommand) -> bool {
+    match cmd.cmd.as_str() {
+        "dingo" => delegate_dingo_command_allowed(cmd),
+        "git" => delegate_git_command_allowed(cmd),
+        "ls" | "cat" | "head" | "tail" | "grep" | "pwd" | "wc" => true,
+        // `rg --pre <cmd>` runs an arbitrary preprocessor.
+        "rg" => !cmd.flags.iter().any(|f| f == "--pre"),
+        "find" => !cmd.all_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn delegate_dingo_command_allowed(cmd: &ParsedCommand) -> bool {
+    let sub = cmd.positionals.first().map(String::as_str);
+    let action = cmd.positionals.get(1).map(String::as_str);
+    match sub {
+        Some("dispatch") => !cmd
+            .all_args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some("--worker" | "--model" | "--effort")
+                )
+            }),
+        Some("status" | "logs") => true,
+        Some("roles" | "souls") => matches!(action, None | Some("list" | "show" | "get")),
+        Some("memory") => matches!(action, Some("list" | "search" | "get")),
+        _ => false,
+    }
+}
+
+fn delegate_git_command_allowed(cmd: &ParsedCommand) -> bool {
+    // Global/config flags that can execute commands or write files.
+    const UNSAFE_FLAGS: &[&str] = &[
+        "-c",
+        "--config-env",
+        "--exec-path",
+        "--git-dir",
+        "--work-tree",
+        "--output",
+        "--ext-diff",
+        "--textconv",
+    ];
+    if cmd.flags.iter().any(|f| UNSAFE_FLAGS.contains(&f.as_str())) {
+        return false;
+    }
+    match cmd.positionals.first().map(String::as_str) {
+        Some("status" | "diff" | "log" | "show") => true,
+        Some("branch") => {
+            const MUTATING: &[&str] = &[
+                "-d",
+                "-D",
+                "--delete",
+                "-m",
+                "-M",
+                "--move",
+                "-C",
+                "--copy",
+                "-f",
+                "--force",
+                "-u",
+                "--set-upstream-to",
+                "--unset-upstream",
+                "-t",
+                "--track",
+                "--no-track",
+                "--edit-description",
+            ];
+            let listing =
+                cmd.positionals.len() == 1 || cmd.flags.iter().any(|f| f == "--list" || f == "-l");
+            listing && !cmd.flags.iter().any(|f| MUTATING.contains(&f.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// Locations that hold Dingo's own control state: runtime data (state.db, inbox, worktrees),
+/// `.dingo/` config, permission, role and skill directories. Bot actors must never write
+/// here, or they could rewrite their own authority.
+#[derive(Debug, Clone, Default)]
+pub struct ControlPaths {
+    roots: Vec<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+impl ControlPaths {
+    pub fn new(data_dir: &Path, project_root: &Path, home: Option<&Path>) -> Self {
+        let mut roots = vec![
+            data_dir.to_path_buf(),
+            project_root.join(".dingo"),
+            project_root.join(".agents").join("skills"),
+            project_root.join(".claude").join("skills"),
+        ];
+        if let Some(home) = home {
+            roots.push(home.join(".dingo"));
+            roots.push(home.join(".local").join("share").join("dingo"));
+            roots.push(home.join(".agents").join("skills"));
+            roots.push(home.join(".claude").join("skills"));
+        }
+        Self {
+            roots,
+            home: home.map(Path::to_path_buf),
+        }
+    }
+
+    /// `true` when `path` (absolute) is a protected control path. Besides the configured
+    /// roots, any `.dingo` directory, skills directory, or `state.db` file is protected so
+    /// worktree copies and symlinked layouts are covered too.
+    pub fn contains(&self, path: &Path) -> bool {
+        [clean_lexical_path(path), canonicalize_existing_prefix(path)]
+            .iter()
+            .any(|candidate| self.contains_resolved(candidate))
+    }
+
+    fn contains_resolved(&self, path: &Path) -> bool {
+        let names: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        if names.iter().any(|n| n == ".dingo") {
+            return true;
+        }
+        if names
+            .windows(2)
+            .any(|w| matches!(w[0].as_str(), ".agents" | ".claude") && w[1] == "skills")
+        {
+            return true;
+        }
+        if names.last().is_some_and(|n| n.starts_with("state.db")) {
+            return true;
+        }
+        self.roots.iter().any(|root| {
+            path.starts_with(clean_lexical_path(root))
+                || path.starts_with(canonicalize_existing_prefix(root))
+        })
+    }
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and re-appends the remainder, so
+/// symlinked parents (e.g. macOS `/var` -> `/private/var`) resolve even for new files.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical_path(path);
+    let mut existing = cleaned.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return cleaned,
+        }
+    }
+}
+
+/// For a non-read shell command, returns the first argument or redirection target that
+/// names a protected control path. Unparseable commands are matched textually (fail-closed).
+fn bash_control_path_target(
+    command: &str,
+    workspace_root: &Path,
+    control: &ControlPaths,
+) -> Option<String> {
+    if classify_shell_effect(command) == EffectClass::Read {
+        return None;
+    }
+    const MARKERS: &[&str] = &[".dingo", "state.db", "/skills"];
+    let analysis = analyze_shell_command(command);
+    if analysis.has_unparseable_segment {
+        return MARKERS
+            .iter()
+            .find(|m| command.contains(*m))
+            .map(|m| (*m).to_owned());
+    }
+    let tokens = analysis.commands.iter().flat_map(|cmd| {
+        std::iter::once(&cmd.raw_cmd)
+            .chain(cmd.all_args.iter())
+            .chain(cmd.redirections.iter().map(|(_, target)| target))
+    });
+    for token in tokens {
+        let value = token.split_once('=').map_or(token.as_str(), |(_, v)| v);
+        for candidate in [token.as_str(), value] {
+            let candidate = candidate.trim_matches(|c| c == '\'' || c == '"');
+            if candidate.is_empty() {
+                continue;
+            }
+            if MARKERS.iter().any(|m| candidate.contains(m)) {
+                return Some(candidate.to_owned());
+            }
+            let expanded = match (candidate.strip_prefix("~/"), control.home.as_deref()) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => PathBuf::from(candidate),
+            };
+            let absolute = if expanded.is_absolute() {
+                expanded
+            } else {
+                workspace_root.join(expanded)
+            };
+            if control.contains(&absolute) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// File-mutating tools that take a `path` argument.
+pub fn is_file_mutation_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "write" | "edit" | "patch" | "multi_edit" | "apply_patch"
+    )
+}
+
+/// Privileged tools that need the `Admin` capability.
+pub fn is_admin_tool_name(name: &str) -> bool {
+    matches!(name, "create_role" | "learn_skill")
+}
+
+/// Actor-level gate applied before the mode/effect policy: returns a denial reason when the
+/// actor's capabilities forbid this call regardless of permission mode or user approval.
+pub fn actor_tool_denial(
+    actor: &ActorContext,
+    policy: &PermissionPolicy,
+    workspace_root: &Path,
+    control: &ControlPaths,
+    tool_name: &str,
+    input: &Value,
+) -> Option<String> {
+    if tool_name == "delete_bot"
+        && !crate::bots::can_delete_bot(actor, input["id"].as_str().unwrap_or_default())
+    {
+        return Some("bot deletion forbidden".into());
+    }
+    if is_file_mutation_tool_name(tool_name) {
+        if actor.delegate_only || !actor.has(Capability::WriteWorkspace) {
+            return Some(format!(
+                "tool '{tool_name}' is disabled for Alpha in delegate-only mode; delegate changes with spawn_subagent or dingo dispatch, or enable Solo mode ([defaults].alpha_solo = true / DINGO_ALPHA_SOLO=1)"
+            ));
+        }
+        if !actor.has(Capability::Admin) {
+            if let Some(raw) = input.get("path").and_then(Value::as_str) {
+                let path = Path::new(raw);
+                let absolute = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    workspace_root.join(path)
+                };
+                if control.contains(&absolute) {
+                    return Some(format!(
+                        "permission denied: actors without Admin cannot write to protected control path '{raw}'"
+                    ));
+                }
+            }
+        }
+    }
+    if tool_name == "bash" {
+        if !actor.has(Capability::RunBash) {
+            return Some("tool 'bash' requires the RunBash capability".to_owned());
+        }
+        let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        if actor.delegate_only {
+            if let Err(msg) = delegate_only_bash_check(policy, workspace_root, command) {
+                return Some(msg);
+            }
+        }
+        if !actor.has(Capability::Admin) {
+            if let Some(target) = bash_control_path_target(command, workspace_root, control) {
+                return Some(format!(
+                    "permission denied: actors without Admin cannot modify protected control path '{target}' from bash"
+                ));
+            }
+        }
+    }
+    if tool_name == "create_workflow" && !actor.has(Capability::Admin) {
+        return Some(
+            "tool 'create_workflow' writes .dingo/workflows, a protected control path that requires Admin capability"
+                .to_owned(),
+        );
+    }
+    if is_admin_tool_name(tool_name) && !actor.has(Capability::Admin) {
+        return Some(format!(
+            "tool '{tool_name}' requires Admin capability, which this actor does not have; ask a human operator to run it"
+        ));
+    }
+    if matches!(tool_name, "spawn_subagent" | "run_workflow") && !actor.has(Capability::Spawn) {
+        return Some(format!("tool '{tool_name}' requires the Spawn capability"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2062,11 +3030,18 @@ mod tests {
             );
         }
 
-        // Non-root `rm -rf` targets must NOT be falsely denied by `rm -rf /`.
+        // Non-root `rm -rf` targets must NOT be falsely denied by `rm -rf /`; they now ask
+        // (DestructiveLocal) instead of being silently allowed.
+        for destructive in ["rm -rf /tmp/x", "rm -rf ./target", "rm -fr target/debug"] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy_no_ask, "bash", &json!({ "command": destructive })),
+                    PermissionDecision::Ask(_)
+                ),
+                "expected ASK for non-root destructive: {destructive}"
+            );
+        }
         for safe in [
-            "rm -rf /tmp/x",
-            "rm -rf ./target",
-            "rm -fr target/debug",
             "echo \"rm -rf /\"",
             "echo 'sudo rm -rf /'",
             "echo ok # rm -rf /",
@@ -2226,5 +3201,759 @@ mod tests {
         assert_eq!(loaded.mode, PermissionMode::Ask);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_basename_handles_windows_paths_and_wrapper_extensions() {
+        assert_eq!(command_basename(r"C:\Program Files\Git\bin\git.exe"), "git");
+        assert_eq!(command_basename(r"C:\npm\claude.cmd"), "claude");
+        assert_eq!(command_basename("git"), "git");
+        assert_eq!(command_basename("/usr/bin/rm"), "rm");
+    }
+
+    #[test]
+    fn windows_shell_wrappers_are_unwrapped_for_deny_rules() {
+        let cmd = analyze_shell_command(r#"cmd /C "git push origin main""#);
+        assert!(
+            cmd.commands.iter().any(|c| c.cmd == "git"),
+            "commands={:?}",
+            cmd.commands
+        );
+        let ps = analyze_shell_command(r#"powershell -Command "git reset --hard""#);
+        assert!(
+            ps.commands.iter().any(|c| c.cmd == "git"),
+            "commands={:?}",
+            ps.commands
+        );
+    }
+
+    #[test]
+    fn effect_class_classifies_shell_commands() {
+        assert_eq!(classify_shell_effect("git status"), EffectClass::Read);
+        assert_eq!(classify_shell_effect("git diff"), EffectClass::Read);
+        assert_eq!(classify_shell_effect("ls -la"), EffectClass::Read);
+        assert_eq!(classify_shell_effect("cat notes.txt"), EffectClass::Read);
+        assert_eq!(
+            classify_shell_effect("git push origin main"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("gh pr create"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("curl -X POST https://x"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("curl -d '{}' https://x"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("wget https://x"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("rm file.txt"),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_shell_effect("rm -rf ./target"),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_shell_effect("git reset --hard"),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_shell_effect("git clean -fdx"),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_shell_effect("truncate -s 0 a.txt"),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_shell_effect("touch new.txt"),
+            EffectClass::LocalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("echo x > notes.txt"),
+            EffectClass::LocalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("echo x > /dev/null"),
+            EffectClass::Read
+        );
+        assert_eq!(
+            classify_shell_effect("totally-unknown-binary --x"),
+            EffectClass::Admin
+        );
+        assert_eq!(classify_shell_effect("echo \"unclosed"), EffectClass::Admin);
+        assert_eq!(
+            classify_shell_effect("ssh host 'id'"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("scp a host:"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("docker push img"),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("cargo publish"),
+            EffectClass::ExternalWrite
+        );
+    }
+
+    #[test]
+    fn effect_class_classifies_tools() {
+        use serde_json::json;
+        assert_eq!(classify_tool_effect("read", &json!({})), EffectClass::Read);
+        assert_eq!(
+            classify_tool_effect("web_fetch", &json!({})),
+            EffectClass::Read
+        );
+        assert_eq!(
+            classify_tool_effect("write", &json!({})),
+            EffectClass::LocalWrite
+        );
+        assert_eq!(
+            classify_tool_effect("edit", &json!({})),
+            EffectClass::LocalWrite
+        );
+        assert_eq!(
+            classify_tool_effect("memory_delete", &json!({})),
+            EffectClass::DestructiveLocal
+        );
+        assert_eq!(
+            classify_tool_effect("create_role", &json!({})),
+            EffectClass::Admin
+        );
+        assert_eq!(
+            classify_tool_effect("learn_skill", &json!({})),
+            EffectClass::Admin
+        );
+        assert_eq!(
+            classify_tool_effect("mcp_call_tool", &json!({})),
+            EffectClass::ExternalWrite
+        );
+        assert_eq!(
+            classify_tool_effect("unknown_tool", &json!({})),
+            EffectClass::Admin
+        );
+    }
+
+    #[test]
+    fn auto_mode_asks_for_side_effects_and_allows_read_and_workspace_write() {
+        let policy = PermissionPolicy::default();
+        // Ask for external writes.
+        for ask in [
+            "git push origin main",
+            "gh pr create --title t",
+            "curl -X POST https://x",
+            "git merge main",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy, "bash", &json!({ "command": ask })),
+                    PermissionDecision::Ask(_)
+                ),
+                "expected ASK for: {ask}"
+            );
+        }
+        // Ask for destructive local actions.
+        for ask in [
+            "rm file.txt",
+            "rm -rf ./target",
+            "git reset --hard",
+            "truncate -s 0 a",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy, "bash", &json!({ "command": ask })),
+                    PermissionDecision::Ask(_)
+                ),
+                "expected ASK for: {ask}"
+            );
+        }
+        // Ask for unknown / unparseable commands.
+        assert!(matches!(
+            evaluate_permission(
+                &policy,
+                "bash",
+                &json!({ "command": "totally-unknown-binary" })
+            ),
+            PermissionDecision::Ask(_)
+        ));
+        // Ask for non-bash side-effecting tools.
+        assert!(matches!(
+            evaluate_permission(
+                &policy,
+                "mcp_call_tool",
+                &json!({ "server": "s", "tool": "t" })
+            ),
+            PermissionDecision::Ask(_)
+        ));
+        assert!(matches!(
+            evaluate_permission(&policy, "create_role", &json!({ "name": "x" })),
+            PermissionDecision::Ask(_)
+        ));
+        assert!(matches!(
+            evaluate_permission(&policy, "memory_delete", &json!({ "id": 1 })),
+            PermissionDecision::Ask(_)
+        ));
+        // Allow read-only reads.
+        assert_eq!(
+            evaluate_permission(&policy, "read", &json!({ "path": "src/lib.rs" })),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            evaluate_permission(&policy, "bash", &json!({ "command": "git status" })),
+            PermissionDecision::Allow
+        );
+        // Allow workspace writes.
+        assert_eq!(
+            evaluate_permission(&policy, "write", &json!({ "path": "src/lib.rs" })),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn auto_mode_asks_for_writes_outside_workspace() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-perm-outside-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            evaluate_permission_in_workspace(
+                &policy,
+                &dir,
+                "write",
+                &json!({ "path": "src/lib.rs" })
+            ),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            evaluate_permission_in_workspace(
+                &policy,
+                &dir,
+                "write",
+                &json!({ "path": "/etc/passwd" })
+            ),
+            PermissionDecision::Ask(_)
+        ));
+        assert!(matches!(
+            evaluate_permission_in_workspace(
+                &policy,
+                &dir,
+                "write",
+                &json!({ "path": "../outside.txt" })
+            ),
+            PermissionDecision::Ask(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_mode_bash_asks_for_writes_outside_workspace() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-perm-bash-outside-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let decide = |command: &str| {
+            evaluate_permission_in_workspace(&policy, &dir, "bash", &json!({ "command": command }))
+        };
+        for inside in [
+            "echo x > out.txt",
+            "echo x >> src/notes.md 2>&1",
+            "cp a b",
+            "cp -r src backup",
+            "touch src/new.rs",
+            "mkdir -p build/tmp",
+            "mv a.txt src/a.txt",
+            "sed -i 's/$/;/' src/lib.rs",
+            "sort -o sorted.txt in.txt",
+            "git add src/lib.rs",
+            "git commit -m 'fix ../thing'",
+            "cargo build --target-dir target/alt",
+            "ls > /dev/null",
+        ] {
+            assert_eq!(
+                decide(inside),
+                PermissionDecision::Allow,
+                "expected ALLOW for: {inside}"
+            );
+        }
+        for outside in [
+            "echo x > /tmp/out",
+            "echo x >> /tmp/out",
+            "echo x &> /tmp/out",
+            "ls >& /tmp/out",
+            "cp a /tmp/b",
+            "cp -t /tmp a",
+            "cp --target-directory=/tmp a",
+            "touch /etc/x",
+            "echo x > ../outside",
+            "echo x > src/../../outside",
+            "echo x > \"$HOME/out\"",
+            "echo x > ~/out",
+            "touch {a,../b}",
+            "touch .?/x",
+            "tee /tmp/log",
+            "mv src/a.rs /tmp/",
+            "ln -s /etc/passwd",
+            "mkdir /tmp/newdir",
+            "sed -i s/a/b/ /etc/hosts",
+            "sort -o/tmp/sorted in.txt",
+            "git -C /tmp/repo commit -m x",
+            "git --output=/tmp/diff diff",
+            "cargo build --target-dir /tmp/t",
+            "cargo install ripgrep",
+            "npm install -g typescript",
+            "pip install requests",
+            "docker run -v /:/host alpine",
+            "echo x > .dingo/permissions.toml",
+            "touch .claude/skills/x/SKILL.md",
+        ] {
+            assert!(
+                matches!(decide(outside), PermissionDecision::Ask(_)),
+                "expected ASK for: {outside}"
+            );
+        }
+        // No workspace root: absolute, parent and unresolved targets still ask.
+        for outside in ["echo x > /tmp/out", "touch ../x", "echo x > $OUT"] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy, "bash", &json!({ "command": outside })),
+                    PermissionDecision::Ask(_)
+                ),
+                "expected ASK without workspace for: {outside}"
+            );
+        }
+        assert_eq!(
+            evaluate_permission(&policy, "bash", &json!({ "command": "echo x > out.txt" })),
+            PermissionDecision::Allow
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_bash_asks_for_symlink_and_glob_escapes() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-perm-bash-link-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(std::env::temp_dir(), dir.join("link")).unwrap();
+        let outside_dir = std::env::temp_dir().join(format!(
+            "dingo-perm-bash-link-target-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(outside_dir.join("escape.txt"), dir.join("out.txt")).unwrap();
+        let decide = |command: &str| {
+            evaluate_permission_in_workspace(&policy, &dir, "bash", &json!({ "command": command }))
+        };
+        for escaped in [
+            "echo x > link/escape.txt",
+            "echo x > lin*/escape.txt",
+            "echo x > link/esc*.txt",
+            "echo x > out.txt",
+            "cp a lin*/b",
+            "touch .*/x",
+        ] {
+            assert!(
+                matches!(decide(escaped), PermissionDecision::Ask(_)),
+                "expected ASK for symlink/glob escape: {escaped}"
+            );
+        }
+        assert_eq!(
+            decide("echo x > normal.txt"),
+            PermissionDecision::Allow,
+            "normal workspace write must stay allowed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn delegate_only_bash_allows_safe_and_delegate_commands() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join("dingo-delegate-bash-ok");
+        for allowed in [
+            "git status",
+            "git diff",
+            "git log",
+            "git show HEAD",
+            "git branch --list",
+            "ls -la",
+            "cat notes.txt",
+            "head -n 5 a.txt",
+            "tail a.txt",
+            "rg pattern",
+            "grep pattern a.txt",
+            "find . -name '*.rs'",
+            "pwd",
+            "wc -l a.txt",
+            "dingo roles",
+            "dingo souls",
+            "dingo status",
+            "dingo logs",
+            "dingo memory list",
+            "dingo memory search foo",
+            "dingo memory get 1",
+            "dingo dispatch 'fix the bug'",
+        ] {
+            assert!(
+                delegate_only_bash_check(&policy, &dir, allowed).is_ok(),
+                "expected ALLOW for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn delegate_only_bash_denies_mutations_and_unknown() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join("dingo-delegate-bash-denied");
+        for denied in [
+            "sqlite3 state.db 'UPDATE runs SET x=1'",
+            "sed -i 's/a/b/' .dingo/permissions.toml",
+            "printf 'x' > .dingo/config.toml",
+            "echo 'x' > ~/.dingo/roles/x.md",
+            "curl -X POST https://x",
+            "wget https://x",
+            "rm -rf ./target",
+            "mv a b",
+            "cp a b",
+            "touch new.txt",
+            "chmod +x a",
+            "truncate -s 0 a",
+            "ln -s a b",
+            "python -c 'print(1)'",
+            "node -e '1'",
+            "echo hello",
+            "totally-unknown-binary",
+            "git push origin main",
+            "git commit -m x",
+            "dingo memory save",
+            "git branch -D feat",
+            "echo a && rm b",
+        ] {
+            assert!(
+                delegate_only_bash_check(&policy, &dir, denied).is_err(),
+                "expected DENY for: {denied}"
+            );
+        }
+        // The actionable error names the escape hatches.
+        let err = delegate_only_bash_check(&policy, &dir, "rm -rf ./target").unwrap_err();
+        assert!(err.contains("dingo dispatch"), "{err}");
+        assert!(err.contains("Solo mode"), "{err}");
+    }
+
+    #[test]
+    fn delegate_only_bash_rejects_hidden_execution_and_writes() {
+        let policy = PermissionPolicy::default();
+        let dir = std::env::temp_dir().join("dingo-delegate-bash-hidden");
+        for denied in [
+            "GIT_PAGER='sh -c id' git log",
+            "git -c core.pager=id log",
+            "git diff --output=patch.txt",
+            "git branch newbranch",
+            "git branch -m old new",
+            "rg --pre ./x foo",
+            "find . -fprint out.txt",
+            "find . -exec rm {} ;",
+            "cat $(rm -rf x)",
+            "cat `rm x`",
+            "ls > listing.txt",
+            "ls >> listing.txt",
+            "git status | tee out.txt",
+            "dingo roles create x",
+            "dingo memory delete 1",
+            "sqlite3 state.db .dump",
+            "env FOO=1 ls",
+            "xargs rm",
+        ] {
+            assert!(
+                delegate_only_bash_check(&policy, &dir, denied).is_err(),
+                "expected DENY for: {denied}"
+            );
+        }
+        for allowed in [
+            "git log --oneline | head -5",
+            "ls 2>/dev/null",
+            "git branch",
+            "git branch --list 'feat/*'",
+            "dingo roles list",
+            "dingo logs abc123",
+        ] {
+            assert!(
+                delegate_only_bash_check(&policy, &dir, allowed).is_ok(),
+                "expected ALLOW for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn dingo_delegate_commands_are_not_unknown_in_auto_mode() {
+        assert_eq!(classify_shell_effect("dingo status"), EffectClass::Read);
+        assert_eq!(classify_shell_effect("dingo roles"), EffectClass::Read);
+        assert_eq!(
+            classify_shell_effect("dingo memory search x"),
+            EffectClass::Read
+        );
+        assert_eq!(
+            classify_shell_effect("dingo dispatch 'fix'"),
+            EffectClass::LocalWrite
+        );
+        assert_eq!(
+            classify_shell_effect("dingo roles create x"),
+            EffectClass::Admin
+        );
+        let policy = PermissionPolicy::default();
+        assert_eq!(
+            evaluate_permission(&policy, "bash", &json!({ "command": "dingo dispatch 'x'" })),
+            PermissionDecision::Allow
+        );
+    }
+
+    #[test]
+    fn auto_mode_asks_for_external_writes_and_auto_merge() {
+        let policy = PermissionPolicy::default();
+        for ask in [
+            "gh pr create --title t",
+            "curl -X POST https://x",
+            "curl --data a=1 https://x",
+            "rm notes.txt",
+            "git clean -fd",
+            "find . -delete",
+            "rsync -a . host:/x",
+            "docker push img",
+            "npm publish",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_permission(&policy, "bash", &json!({ "command": ask })),
+                    PermissionDecision::Ask(_)
+                ),
+                "expected ASK for: {ask}"
+            );
+        }
+        assert_eq!(
+            classify_tool_effect("auto_merge", &json!({})),
+            EffectClass::ExternalWrite
+        );
+        assert!(matches!(
+            evaluate_permission(&policy, "auto_merge", &json!({})),
+            PermissionDecision::Ask(_)
+        ));
+        assert!(matches!(
+            evaluate_permission(&policy, "learn_skill", &json!({ "name": "x" })),
+            PermissionDecision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn control_paths_cover_dingo_state_and_skill_dirs() {
+        let root = Path::new("/work/proj");
+        let data = Path::new("/data/dingo");
+        let home = Path::new("/home/u");
+        let control = ControlPaths::new(data, root, Some(home));
+        for protected in [
+            "/work/proj/.dingo/config.toml",
+            "/work/proj/.dingo/permissions.toml",
+            "/work/wt/.dingo/roles/x.md",
+            "/data/dingo/state.db",
+            "/data/dingo/inbox/r1.json",
+            "/elsewhere/state.db-wal",
+            "/home/u/.dingo/roles/x.md",
+            "/home/u/.local/share/dingo/state.db",
+            "/home/u/.agents/skills/x/SKILL.md",
+            "/work/proj/.claude/skills/x/SKILL.md",
+            "/work/proj/src/../.dingo/config.toml",
+        ] {
+            assert!(control.contains(Path::new(protected)), "{protected}");
+        }
+        for open in [
+            "/work/proj/src/lib.rs",
+            "/work/proj/README.md",
+            "/home/u/notes.md",
+        ] {
+            assert!(!control.contains(Path::new(open)), "{open}");
+        }
+    }
+
+    #[test]
+    fn actor_gate_applies_capabilities_before_policy() {
+        let policy = PermissionPolicy::default();
+        let root = Path::new("/work/proj");
+        let control = ControlPaths::new(Path::new("/data/dingo"), root, None);
+        let alpha = ActorContext::alpha();
+        let worker = ActorContext::child_of(&alpha);
+        let user = ActorContext::user();
+        let write_cfg = json!({ "path": ".dingo/config.toml", "content": "x" });
+        let write_src = json!({ "path": "src/lib.rs", "content": "x" });
+
+        assert!(actor_tool_denial(&alpha, &policy, root, &control, "write", &write_src).is_some());
+        assert!(actor_tool_denial(&worker, &policy, root, &control, "write", &write_cfg).is_some());
+        assert!(actor_tool_denial(&worker, &policy, root, &control, "write", &write_src).is_none());
+        assert!(actor_tool_denial(&user, &policy, root, &control, "write", &write_cfg).is_none());
+
+        for tool in ["create_role", "learn_skill"] {
+            assert!(actor_tool_denial(&alpha, &policy, root, &control, tool, &json!({})).is_some());
+            assert!(
+                actor_tool_denial(&worker, &policy, root, &control, tool, &json!({})).is_some()
+            );
+            assert!(actor_tool_denial(&user, &policy, root, &control, tool, &json!({})).is_none());
+        }
+
+        let bash = |cmd: &str| json!({ "command": cmd });
+        assert!(
+            actor_tool_denial(&alpha, &policy, root, &control, "bash", &bash("git status"))
+                .is_none()
+        );
+        assert!(actor_tool_denial(
+            &alpha,
+            &policy,
+            root,
+            &control,
+            "bash",
+            &bash("dingo roles")
+        )
+        .is_none());
+        assert!(actor_tool_denial(
+            &alpha,
+            &policy,
+            root,
+            &control,
+            "bash",
+            &bash("dingo dispatch 'x'")
+        )
+        .is_none());
+        assert!(
+            actor_tool_denial(&alpha, &policy, root, &control, "bash", &bash("touch a")).is_some()
+        );
+        assert!(
+            actor_tool_denial(&worker, &policy, root, &control, "bash", &bash("touch a")).is_none()
+        );
+
+        // Non-Admin actors cannot reach control paths through bash either.
+        let home_control =
+            ControlPaths::new(Path::new("/data/dingo"), root, Some(Path::new("/home/u")));
+        let gate = |actor: &ActorContext, cmd: &str| {
+            actor_tool_denial(actor, &policy, root, &home_control, "bash", &bash(cmd))
+        };
+        for escalate in [
+            "echo x > .dingo/config.toml",
+            "printf 'mode = \"auto\"' >> .dingo/permissions.toml",
+            "cp evil.md ~/.dingo/roles/x.md",
+            "sqlite3 /data/dingo/state.db 'UPDATE runs SET x=1'",
+            "sed -i s/a/b/ $HOME/.dingo/config.toml",
+            "cd .dingo && rm config.toml",
+            "tee /data/dingo/inbox/r.json",
+        ] {
+            assert!(
+                gate(&worker, escalate).is_some(),
+                "worker must be denied: {escalate}"
+            );
+            assert!(
+                gate(&user, escalate).is_none(),
+                "user passes the actor gate: {escalate}"
+            );
+        }
+        assert!(gate(&worker, "cat .dingo/config.toml").is_none());
+        assert!(gate(&worker, "cargo build").is_none());
+        let wf = json!({});
+        assert!(
+            actor_tool_denial(&worker, &policy, root, &control, "create_workflow", &wf).is_some()
+        );
+        assert!(
+            actor_tool_denial(&user, &policy, root, &control, "create_workflow", &wf).is_none()
+        );
+    }
+
+    #[test]
+    fn read_lookalike_commands_that_write_or_execute_are_not_read() {
+        for cmd in [
+            "awk 'BEGIN{system(\"id\")}'",
+            "awk '{print > \".dingo/config.toml\"}' a",
+            "git -c core.pager=id log",
+            "git diff --ext-diff",
+            "rg --pre ./x foo",
+            "find . -exec id ;",
+            "find . -ok rm {} ;",
+            "sed 's/a/b/w out' a",
+            "sed -e 1d a",
+            "date -s 2020-01-01",
+        ] {
+            assert_eq!(classify_shell_effect(cmd), EffectClass::Admin, "{cmd}");
+        }
+        for cmd in [
+            "git diff --output=.dingo/config.toml",
+            "git log --output=x",
+            "sort -o .dingo/config.toml a",
+            "sort --output=x a",
+            "find . -fprint .dingo/config.toml",
+            "uniq a .dingo/config.toml",
+            "git branch newbranch",
+        ] {
+            assert_eq!(classify_shell_effect(cmd), EffectClass::LocalWrite, "{cmd}");
+        }
+        for cmd in [
+            "sed -n '1,20p' a",
+            "sort a",
+            "uniq a",
+            "find . -name x",
+            "git branch",
+        ] {
+            assert_eq!(classify_shell_effect(cmd), EffectClass::Read, "{cmd}");
+        }
+
+        // The control-path gate now inspects these writes for non-Admin actors.
+        let policy = PermissionPolicy::default();
+        let root = Path::new("/work/proj");
+        let control = ControlPaths::new(Path::new("/data/dingo"), root, None);
+        let worker = ActorContext::child_of(&ActorContext::alpha());
+        for escalate in [
+            "git diff --output=.dingo/config.toml",
+            "sort -o .dingo/config.toml a",
+            "find . -fprint .dingo/config.toml",
+            "uniq a /data/dingo/inbox/r.json",
+            "awk '{print > \".dingo/config.toml\"}' a",
+        ] {
+            assert!(
+                actor_tool_denial(
+                    &worker,
+                    &policy,
+                    root,
+                    &control,
+                    "bash",
+                    &json!({ "command": escalate })
+                )
+                .is_some(),
+                "{escalate}"
+            );
+        }
     }
 }

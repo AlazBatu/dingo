@@ -41,7 +41,7 @@ pub(crate) fn trigger_paste_image(state: &mut AttachState) -> bool {
     true
 }
 
-pub(crate) fn trigger_diff_toggle(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn trigger_diff_toggle(state: &mut AttachState, writer: &mut LocalStream) {
     state.right_mode = match state.right_mode {
         RightMode::Chat | RightMode::Commits => {
             if let Some(run_id) = state.selected_run_id() {
@@ -53,7 +53,7 @@ pub(crate) fn trigger_diff_toggle(state: &mut AttachState, writer: &mut UnixStre
     };
 }
 
-pub(crate) fn trigger_commits_toggle(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn trigger_commits_toggle(state: &mut AttachState, writer: &mut LocalStream) {
     state.right_mode = match state.right_mode {
         RightMode::Chat | RightMode::Diff => {
             if let Some(run_id) = state.selected_run_id() {
@@ -103,14 +103,14 @@ pub(crate) fn trigger_delete_confirm(state: &mut AttachState) {
     state.confirm_delete = Some(run.id.clone());
 }
 
-pub(crate) fn trigger_refresh(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn trigger_refresh(state: &mut AttachState, writer: &mut LocalStream) {
     state.send_or_warn(writer, &ClientRequest::Snapshot { limit: Some(200) });
     if let Some(run_id) = state.selected_run_id() {
         state.send_or_warn(writer, &ClientRequest::GetEvents { run_id });
     }
 }
 
-pub(crate) fn trigger_cancel_selected(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn trigger_cancel_selected(state: &mut AttachState, writer: &mut LocalStream) {
     let Some(run_id) = state.selected_run_id() else {
         state.banner = Some("No active run to cancel".to_owned());
         return;
@@ -132,7 +132,7 @@ pub(crate) fn trigger_cancel_selected(state: &mut AttachState, writer: &mut Unix
 /// Cancels the selected active run, or dismisses an open confirm/approval modal.
 ///
 /// `Ctrl+C` must never quit the TUI and must never be trapped by a modal.
-pub(crate) fn handle_ctrl_c(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn handle_ctrl_c(state: &mut AttachState, writer: &mut LocalStream) {
     // Denies only the shown request, then advances to the next queued one. A failed write
     // leaves it queued so the modal does not vanish without an answer reaching the daemon.
     if let Some(request_id) = state
@@ -175,7 +175,7 @@ pub(crate) fn handle_ctrl_c(state: &mut AttachState, writer: &mut UnixStream) {
 pub(crate) fn handle_key_event(
     key: KeyEvent,
     state: &mut AttachState,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) -> bool {
     if key.kind != crossterm::event::KeyEventKind::Press {
         return false;
@@ -676,7 +676,7 @@ pub(crate) fn sync_session_search(state: &mut AttachState) {
 
 /// After the Sessions filter changes, moves the selection to the first match if the current
 /// selection was filtered out.
-pub(crate) fn snap_selection_to_filter(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn snap_selection_to_filter(state: &mut AttachState, writer: &mut LocalStream) {
     sync_session_search(state);
     // Clearing the filter re-applies project collapse; keep the selected run rendered.
     state.reveal_selected_project();
@@ -722,7 +722,7 @@ fn handle_text_edit(input: &mut TextInput, key: KeyEvent, width: usize) -> bool 
 }
 
 /// Keys while the Sessions search box is capturing input.
-fn handle_session_search_key(state: &mut AttachState, key: KeyEvent, writer: &mut UnixStream) {
+fn handle_session_search_key(state: &mut AttachState, key: KeyEvent, writer: &mut LocalStream) {
     let width = state.last_input_width as usize;
     match key.code {
         KeyCode::Esc => {
@@ -774,7 +774,7 @@ fn handle_subagent_chat_key(
     state: &mut AttachState,
     key: KeyEvent,
     child_id: &str,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) {
     let width = state.last_input_width as usize;
     match key.code {
@@ -869,7 +869,7 @@ pub(crate) fn step_graph_selection(state: &mut AttachState, delta: isize) {
 }
 
 /// Moves the Sessions selection to `run_idx`, resetting the subagent map when the root changes.
-pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &mut UnixStream) {
+pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &mut LocalStream) {
     if run_idx == state.selected_idx || run_idx >= state.runs.len() {
         return;
     }
@@ -910,7 +910,7 @@ pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &m
     state.dirty = true;
 }
 
-pub(crate) fn step_tree_selection(state: &mut AttachState, delta: isize, writer: &mut UnixStream) {
+pub(crate) fn step_tree_selection(state: &mut AttachState, delta: isize, writer: &mut LocalStream) {
     let order = selectable_run_order(&visible_session_rows(state));
     let current_pos = order
         .iter()
@@ -945,7 +945,7 @@ pub(crate) fn stepped_index(current: usize, delta: isize, len: usize) -> Option<
 ///
 /// Collapsed headings are not selectable, so `P` reopens everything; this lets keyboard users
 /// reopen groups one at a time instead.
-fn expand_next_collapsed_project(state: &mut AttachState, writer: &mut UnixStream) {
+fn expand_next_collapsed_project(state: &mut AttachState, writer: &mut LocalStream) {
     let mut collapsed: Vec<PathBuf> = state.collapsed_projects.iter().cloned().collect();
     if collapsed.is_empty() {
         state.banner = Some("no collapsed project groups".to_owned());
@@ -986,7 +986,7 @@ fn expand_all_projects(state: &mut AttachState) {
 /// selected run may vanish with them, the selection snaps to the nearest visible row by list
 /// position. Collapse only exists when headings render (more than one project) and is ignored
 /// while a Sessions filter is active, so search matches stay visible.
-fn toggle_project_collapse(state: &mut AttachState, writer: &mut UnixStream) {
+fn toggle_project_collapse(state: &mut AttachState, writer: &mut LocalStream) {
     if !state.session_query.is_empty() {
         state.banner = Some("clear the Sessions filter to fold project groups".to_owned());
         return;
@@ -1000,7 +1000,11 @@ fn toggle_project_collapse(state: &mut AttachState, writer: &mut UnixStream) {
 /// Collapses/expands the project group rooted at `group` and keeps the selection visible.
 ///
 /// Shared by `p` (selected run's group) and a click on a group heading in the Sessions list.
-pub(crate) fn toggle_project_group(state: &mut AttachState, group: &Path, writer: &mut UnixStream) {
+pub(crate) fn toggle_project_group(
+    state: &mut AttachState,
+    group: &Path,
+    writer: &mut LocalStream,
+) {
     let rows = visible_session_rows(state);
     if !rows
         .iter()
@@ -1054,7 +1058,7 @@ pub(crate) enum BranchAction {
 pub(crate) fn apply_branch_action(
     state: &mut AttachState,
     action: BranchAction,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) {
     let rows = visible_session_rows(state);
     let Some(row) = rows.iter().find_map(|r| match r {

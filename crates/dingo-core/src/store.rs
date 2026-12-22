@@ -16,13 +16,21 @@ use crate::adapter::{AgentEvent, CliKind};
 use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
-const CURRENT_SCHEMA_VERSION: i32 = 8;
+pub mod board;
+pub mod endpoints;
+pub mod identity;
+mod lessons;
+pub mod profiles;
+pub mod rooms;
+pub mod routines;
+pub mod scoped;
+const CURRENT_SCHEMA_VERSION: i32 = 18;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     parent_run_id TEXT,
-    role_name TEXT NOT NULL DEFAULT 'worker',
+    role_name TEXT NOT NULL DEFAULT 'hunter',
     project_root TEXT NOT NULL,
     prompt TEXT NOT NULL,
     worker TEXT NOT NULL,
@@ -46,7 +54,57 @@ CREATE TABLE IF NOT EXISTS runs (
     pid INTEGER,
     heartbeat_at_ms INTEGER,
     routing_json TEXT,
-    last_exec_dir TEXT
+    last_exec_dir TEXT,
+    bot_id TEXT,
+    bot_revision_id INTEGER,
+    project_id INTEGER,
+    trigger TEXT,
+    context_used INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    root TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    role_id TEXT NOT NULL,
+    worker TEXT,
+    model TEXT,
+    effort TEXT,
+    soul TEXT,
+    approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK(approval_mode IN ('auto','ask')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','napping','archived')),
+    active_revision INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_revisions (
+    id INTEGER PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','active','rejected','superseded')),
+    author TEXT NOT NULL CHECK(author IN ('user','alpha')),
+    parent_revision INTEGER,
+    base_revision INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(bot_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS bot_projects (
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    role_override TEXT,
+    soul_override TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(bot_id, project_id)
 );
 
 CREATE TABLE IF NOT EXISTS follow_receipts (
@@ -60,7 +118,7 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL DEFAULT 0,
-    role TEXT NOT NULL DEFAULT 'worker',
+    role TEXT NOT NULL DEFAULT 'hunter',
     event_type TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
@@ -115,7 +173,9 @@ CREATE TABLE IF NOT EXISTS memories (
     files_json TEXT NOT NULL DEFAULT '[]',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    bot_id TEXT,
+    source TEXT NOT NULL DEFAULT 'human'
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_project
@@ -129,7 +189,9 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     parent_run_id TEXT,
     status TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    finished_at_ms INTEGER
+    finished_at_ms INTEGER,
+    bot_id TEXT,
+    project_id INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent
@@ -170,7 +232,11 @@ CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
     ON runtime_requests(run_id, created_at_ms DESC);
 "#;
 
-const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json";
+const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used";
+
+const MEMORY_SELECT_COLS: &str = "m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms, m.bot_id, m.source";
+const CURATED_MEMORY: &str = "m.kind != 'handoff' AND m.source NOT IN ('auto_lesson','archived')";
+const MEMORY_CHARS: &str = "length(m.title) + length(m.body)";
 
 const CALLSIGN_POOL: &[&str] = &[
     "Atlas",
@@ -249,7 +315,7 @@ pub fn generate_callsign(seed: &str, existing_lower: &HashSet<String>) -> String
 }
 
 fn default_worker_role() -> String {
-    "worker".to_owned()
+    "hunter".to_owned()
 }
 
 /// Persisted metadata for a single orchestration run.
@@ -258,6 +324,10 @@ pub struct RunRecord {
     /// Pinned settings for the next turn. Worker remains the owner of session_id.
     #[serde(default)]
     pub routing: Option<crate::config::RoleModelConfig>,
+    pub bot_id: Option<String>,
+    pub bot_revision_id: Option<i64>,
+    pub project_id: Option<i64>,
+    pub trigger: Option<String>,
     pub id: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
@@ -276,6 +346,10 @@ pub struct RunRecord {
     pub session_id: Option<String>,
     #[serde(default)]
     pub compacted_context: Option<String>,
+    /// Tokens the last model request held in context (prompt and reply). `None` when unknown
+    /// or when the next turn starts a fresh provider session.
+    #[serde(default)]
+    pub context_used: Option<u64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub summary: Option<String>,
@@ -296,6 +370,24 @@ impl RunRecord {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.id.chars().take(8).collect())
+    }
+
+    /// `true` when the name came from [`generate_callsign`] or is missing, so it says nothing
+    /// about the work and a client may show the task instead.
+    pub fn has_generated_name(&self) -> bool {
+        let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        let base = match name.rsplit_once('-') {
+            Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+            _ => name,
+        };
+        CALLSIGN_POOL.contains(&base)
     }
 }
 
@@ -387,9 +479,16 @@ impl FromStr for MemoryKind {
     }
 }
 
+fn default_memory_source() -> String {
+    "human".to_owned()
+}
+
 /// Persistent cross-session memory entry stored in `memories`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryEntry {
+    pub bot_id: Option<String>,
+    #[serde(default = "default_memory_source")]
+    pub source: String,
     pub id: i64,
     pub project_root: PathBuf,
     pub run_id: Option<String>,
@@ -655,10 +754,19 @@ impl SqliteStore {
         if read_user_version(&conn)? < CURRENT_SCHEMA_VERSION {
             migrate_schema(&mut conn)?;
         }
-        Ok(Self {
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lesson_outbox WHERE done=0)",
+            [],
+            |r| r.get(0),
+        )?;
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir: path.parent().map(Path::to_path_buf),
-        })
+        };
+        if pending {
+            db.schedule_lessons();
+        }
+        Ok(db)
     }
 
     /// Returns the directory containing `state.db`, when backed by a file.
@@ -732,6 +840,40 @@ impl SqliteStore {
         tx.execute(
             "UPDATE runs SET routing_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![run.id, serde_json::to_string(&routing)?, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists the effective runtime model reported by `AgentEvent::Started` when
+    /// `routing_json.model` is still missing or `null`.
+    pub fn set_run_routing_model_if_missing(
+        &self,
+        run_id: &str,
+        model: &str,
+    ) -> Result<(), StoreError> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(run) = get_run_conn(&tx, run_id)? else {
+            return Ok(());
+        };
+        let mut routing = run.routing.unwrap_or_default();
+        if routing
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+        {
+            return Ok(());
+        }
+        routing.worker.get_or_insert(run.worker);
+        routing.model = Some(model.to_owned());
+        tx.execute(
+            "UPDATE runs SET routing_json = ?2 WHERE id = ?1",
+            params![run.id, serde_json::to_string(&routing)?],
         )?;
         tx.commit()?;
         Ok(())
@@ -850,6 +992,10 @@ impl SqliteStore {
         if summary.is_some() {
             refresh_run_fts_by_id(&conn, run_id);
         }
+        drop(conn);
+        if status.is_terminal() || status == RunStatus::ReadyForMerge {
+            self.schedule_lessons();
+        }
         Ok(())
     }
 
@@ -891,7 +1037,29 @@ impl SqliteStore {
         cache_read_tokens: u64,
         cache_write_tokens: u64,
     ) -> Result<(), StoreError> {
-        let conn = self.lock_conn()?;
+        self.record_usage(
+            run_id,
+            None,
+            [
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+            ],
+        )
+    }
+
+    pub(crate) fn record_usage(
+        &self,
+        run_id: &str,
+        backend: Option<&str>,
+        tokens: [u64; 4],
+    ) -> Result<(), StoreError> {
+        let [input_tokens, output_tokens, cache_read_tokens, cache_write_tokens] = tokens;
+        let mut db = self.lock_conn()?;
+        let conn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A continued legacy run can have a balance before its first timestamped sample.
+        conn.execute("INSERT INTO usage_samples SELECT id,worker,created_at_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM runs WHERE id=? AND (input_tokens+output_tokens+cache_read_tokens+cache_write_tokens)>0 AND NOT EXISTS(SELECT 1 FROM usage_samples WHERE run_id=runs.id)",[run_id])?;
         let updated_at_ms = now_ms();
         let changed = conn.execute(
             r#"
@@ -915,6 +1083,32 @@ impl SqliteStore {
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
+        conn.execute(
+            "INSERT INTO usage_samples SELECT id,COALESCE(?,worker),?,?,?,?,? FROM runs WHERE id=?",
+            params![
+                backend,
+                updated_at_ms,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                run_id
+            ],
+        )?;
+        conn.commit()?;
+        Ok(())
+    }
+
+    /// Records how many tokens the latest model request held in context.
+    pub(crate) fn set_context_used(
+        &self,
+        run_id: &str,
+        used: Option<u64>,
+    ) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE runs SET context_used = ?2 WHERE id = ?1",
+            params![run_id, used],
+        )?;
         Ok(())
     }
 
@@ -937,7 +1131,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let updated_at_ms = now_ms();
         let changed = conn.execute(
-            "UPDATE runs SET session_id = NULL, updated_at_ms = ?2 WHERE id = ?1",
+            "UPDATE runs SET session_id = NULL, context_used = NULL, updated_at_ms = ?2 WHERE id = ?1",
             params![run_id, updated_at_ms],
         )?;
         if changed == 0 {
@@ -951,7 +1145,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let updated_at_ms = now_ms();
         let changed = conn.execute(
-            "UPDATE runs SET compacted_context = ?2, session_id = NULL, updated_at_ms = ?3 WHERE id = ?1",
+            "UPDATE runs SET compacted_context = ?2, session_id = NULL, context_used = NULL, updated_at_ms = ?3 WHERE id = ?1",
             params![run_id, summary, updated_at_ms],
         )?;
         if changed == 0 {
@@ -979,6 +1173,7 @@ impl SqliteStore {
             SET worker = ?2,
                 compacted_context = ?3,
                 session_id = NULL,
+                context_used = NULL,
                 updated_at_ms = ?4
             WHERE id = ?1
             "#,
@@ -1196,6 +1391,46 @@ impl SqliteStore {
         append_event_conn(&conn, run_id, seq, role, event)
     }
 
+    /// Preserve raw events for audit, but atomically advance the active transcript
+    /// and discard any provider state that contains the abandoned suffix.
+    pub(crate) fn record_message_rewind(
+        &self,
+        run_id: &str,
+        last_seq: i64,
+        context: &str,
+        marker: &str,
+        turn: u32,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE runs SET session_id=NULL, context_used=NULL, compacted_context=NULLIF(?2,''), summary=NULL, error=NULL, updated_at_ms=?3
+             WHERE id=?1 AND (SELECT COALESCE(MAX(seq),-1) FROM events WHERE run_id=?1)=?4",
+            params![run_id,context,now_ms(),last_seq])?;
+        if changed != 1 {
+            return Err(StoreError::InvalidData(
+                "Conversation changed. Refresh before undoing.".into(),
+            ));
+        }
+        tx.execute("DELETE FROM run_conversations WHERE run_id=?1", [run_id])?;
+        // A later edit must never restore a checkpoint on the abandoned branch.
+        tx.execute(
+            "DELETE FROM checkpoints WHERE run_id=?1 AND turn_seq>=?2",
+            params![run_id, turn],
+        )?;
+        append_event_conn(
+            &tx,
+            run_id,
+            last_seq + 1,
+            "system",
+            &AgentEvent::Completed {
+                summary: Some(marker.to_owned()),
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Persists the result of a deterministic verification command.
     pub fn record_verification(
         &self,
@@ -1279,6 +1514,20 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {RUN_SELECT_COLS} FROM runs ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit as i64], map_run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    }
+
+    pub fn workspace_runs(&self, limit: usize) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE COALESCE(trigger,'') NOT IN ('room','room_chat') ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![limit as i64], map_run_row)?;
@@ -1777,7 +2026,8 @@ impl SqliteStore {
                 OR LOWER(COALESCE(summary, '')) LIKE ?1 ESCAPE '\\'
                 OR EXISTS (
                     SELECT 1 FROM events e
-                    WHERE e.run_id = runs.id AND LOWER(e.payload_json) LIKE ?1 ESCAPE '\\'
+                    WHERE e.run_id = runs.id AND e.event_type != 'thinking'
+                      AND LOWER(e.payload_json) LIKE ?1 ESCAPE '\\'
                 )
              ORDER BY updated_at_ms DESC
              LIMIT ?2"
@@ -1815,6 +2065,10 @@ impl SqliteStore {
 
         let forked = RunRecord {
             routing: source.routing.clone(),
+            bot_id: source.bot_id.clone(),
+            bot_revision_id: source.bot_revision_id,
+            project_id: source.project_id,
+            trigger: source.trigger.clone(),
             id: new_id,
             parent_run_id: None,
             role_name: source.role_name.clone(),
@@ -1834,6 +2088,7 @@ impl SqliteStore {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context,
+            context_used: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: Some(format!("Forked from {short_src}")),
@@ -1973,6 +2228,10 @@ impl SqliteStore {
             params![updated_at_ms],
         )?;
         let _ = conn.execute("DELETE FROM follow_receipts WHERE accepted = 0", []);
+        drop(conn);
+        if count > 0 {
+            self.schedule_lessons();
+        }
         Ok(count)
     }
 
@@ -1994,12 +2253,41 @@ impl SqliteStore {
             &conn,
             project_root,
             run_id,
+            "human",
             kind,
             title,
             body,
             tags,
             files,
             pinned,
+        )
+    }
+
+    pub(crate) fn add_captured_memory(
+        &self,
+        run: &RunRecord,
+        kind: MemoryKind,
+        title: &str,
+        body: &str,
+        tags: &[String],
+    ) -> Result<MemoryEntry, StoreError> {
+        let conn = self.lock_conn()?;
+        let source = if kind == MemoryKind::Handoff {
+            "handoff"
+        } else {
+            "auto_lesson"
+        };
+        add_memory_conn(
+            &conn,
+            &run.project_root,
+            Some(&run.id),
+            source,
+            kind,
+            title,
+            body,
+            tags,
+            &[],
+            false,
         )
     }
 
@@ -2030,7 +2318,8 @@ impl SqliteStore {
             conn.execute(
                 r#"
                 UPDATE memories
-                SET title = ?2, body = ?3, tags_json = ?4, files_json = ?5, updated_at_ms = ?6
+                SET title = ?2, body = ?3, tags_json = ?4, files_json = ?5, updated_at_ms = ?6,
+                    source = 'handoff', bot_id = COALESCE((SELECT bot_id FROM runs WHERE id = memories.run_id), bot_id)
                 WHERE id = ?1
                 "#,
                 params![id, title.trim(), body.trim(), tags_json, files_json, ts],
@@ -2044,6 +2333,7 @@ impl SqliteStore {
             &conn,
             project_root,
             Some(run_id),
+            "handoff",
             MemoryKind::Handoff,
             title,
             body,
@@ -2070,6 +2360,40 @@ impl SqliteStore {
         list_memories_conn(&conn, project_root, kind, limit)
     }
 
+    pub(crate) fn curated_memory_chars(
+        &self,
+        project_root: &Path,
+        replacing_id: Option<i64>,
+    ) -> Result<usize, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM({MEMORY_CHARS}), 0) FROM memories m
+                      WHERE m.project_root = ?1 AND m.bot_id IS NULL AND {CURATED_MEMORY} AND m.id IS NOT ?2"
+            ),
+            params![canonical_project_key(project_root), replacing_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn largest_curated_memories(
+        &self,
+        project_root: &Path,
+        replacing_id: Option<i64>,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memories m
+             WHERE m.project_root = ?1 AND m.bot_id IS NULL AND {CURATED_MEMORY} AND m.id IS NOT ?2
+             ORDER BY {MEMORY_CHARS} DESC, m.updated_at_ms ASC LIMIT 5"
+        ))?;
+        let rows = stmt.query_map(
+            params![canonical_project_key(project_root), replacing_id],
+            map_memory_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Searches project memories using FTS5 with sanitized `LIKE` fallback.
     pub fn search_memories(
         &self,
@@ -2087,46 +2411,22 @@ impl SqliteStore {
         let project_key = canonical_project_key(project_root);
         let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
 
+        let kind = kind.map(MemoryKind::as_str);
         if let Some(fts_query) = build_fts_match_query(trimmed) {
-            let fts_res = match kind {
-                Some(k) => conn
-                    .prepare(
-                        r#"
-                    SELECT m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms
-                    FROM memories m
-                    JOIN memories_fts f ON m.id = f.rowid
-                    WHERE m.project_root = ?1 AND m.kind = ?2 AND memories_fts MATCH ?3
-                    ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC
-                    LIMIT ?4
-                    "#,
-                    )
-                    .and_then(|mut stmt| {
-                        let rows = stmt.query_map(
-                            params![project_key, k.as_str(), fts_query, limit_i64],
-                            map_memory_row,
-                        )?;
-                        rows.collect::<Result<Vec<_>, _>>()
-                    }),
-                None => conn
-                    .prepare(
-                        r#"
-                    SELECT m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms
-                    FROM memories m
-                    JOIN memories_fts f ON m.id = f.rowid
-                    WHERE m.project_root = ?1 AND memories_fts MATCH ?2
-                    ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC
-                    LIMIT ?3
-                    "#,
-                    )
-                    .and_then(|mut stmt| {
-                        let rows = stmt.query_map(
-                            params![project_key, fts_query, limit_i64],
-                            map_memory_row,
-                        )?;
-                        rows.collect::<Result<Vec<_>, _>>()
-                    }),
-            };
-
+            let fts_res = conn
+                .prepare(&format!(
+                    "SELECT {MEMORY_SELECT_COLS} FROM memories m
+                 JOIN memories_fts f ON m.id = f.rowid
+                 WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2) AND memories_fts MATCH ?3
+                 ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC LIMIT ?4"
+                ))
+                .and_then(|mut stmt| {
+                    let rows = stmt.query_map(
+                        params![project_key, kind, fts_query, limit_i64],
+                        map_memory_row,
+                    )?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                });
             if let Ok(entries) = fts_res {
                 if !entries.is_empty() {
                     return Ok(entries);
@@ -2135,56 +2435,18 @@ impl SqliteStore {
         }
 
         let like_pattern = format!("%{}%", trimmed.to_ascii_lowercase());
-        let mut out = Vec::new();
-        if let Some(k) = kind {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
-                FROM memories
-                WHERE project_root = ?1
-                  AND kind = ?2
-                  AND (
-                      LOWER(title) LIKE ?3
-                      OR LOWER(body) LIKE ?3
-                      OR LOWER(tags_json) LIKE ?3
-                      OR LOWER(files_json) LIKE ?3
-                  )
-                ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-                LIMIT ?4
-                "#,
-            )?;
-            let rows = stmt.query_map(
-                params![project_key, k.as_str(), like_pattern, limit_i64],
-                map_memory_row,
-            )?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
-                FROM memories
-                WHERE project_root = ?1
-                  AND (
-                      LOWER(title) LIKE ?2
-                      OR LOWER(body) LIKE ?2
-                      OR LOWER(tags_json) LIKE ?2
-                      OR LOWER(files_json) LIKE ?2
-                  )
-                ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-                LIMIT ?3
-                "#,
-            )?;
-            let rows = stmt.query_map(
-                params![project_key, like_pattern, limit_i64],
-                map_memory_row,
-            )?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memories m
+             WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2)
+               AND (LOWER(m.title) LIKE ?3 OR LOWER(m.body) LIKE ?3
+                    OR LOWER(m.tags_json) LIKE ?3 OR LOWER(m.files_json) LIKE ?3)
+             ORDER BY m.pinned DESC, m.updated_at_ms DESC, m.id DESC LIMIT ?4"
+        ))?;
+        let rows = stmt.query_map(
+            params![project_key, kind, like_pattern, limit_i64],
+            map_memory_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Updates an existing memory entry in-place (for consolidation/merging) and refreshes FTS.
@@ -2206,7 +2468,8 @@ impl SqliteStore {
         let updated = conn.execute(
             r#"
             UPDATE memories
-            SET kind = ?2, title = ?3, body = ?4, tags_json = ?5, files_json = ?6, pinned = ?7, updated_at_ms = ?8
+            SET kind = ?2, title = ?3, body = ?4, tags_json = ?5, files_json = ?6, pinned = ?7, updated_at_ms = ?8,
+                source = 'human'
             WHERE id = ?1
             "#,
             params![
@@ -2233,6 +2496,33 @@ impl SqliteStore {
         let deleted = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         let _ = conn.execute("DELETE FROM memories_fts WHERE rowid = ?1", params![id]);
         Ok(deleted > 0)
+    }
+
+    /// Include runs from older versions until their first timestamped sample.
+    pub fn local_usage(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, crate::quota::LocalWindowStats)>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt=conn.prepare("WITH samples AS (
+            SELECT run_id,backend,input_tokens,output_tokens,cache_read_tokens FROM usage_samples WHERE observed_ms>=?1
+            UNION ALL
+            SELECT id,worker,input_tokens,output_tokens,cache_read_tokens FROM runs
+            WHERE created_at_ms>=?1 AND NOT EXISTS(SELECT 1 FROM usage_samples WHERE run_id=runs.id))
+            SELECT backend,count(DISTINCT run_id),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens)
+            FROM samples GROUP BY backend ORDER BY backend")?;
+        let rows = stmt.query_map([since_ms], |r| {
+            Ok((
+                r.get(0)?,
+                crate::quota::LocalWindowStats {
+                    runs: r.get(1)?,
+                    input_tokens: r.get(2)?,
+                    output_tokens: r.get(3)?,
+                    cache_read_tokens: r.get(4)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Aggregates local run counts and token totals grouped by backend CLI since `since_ms`.
@@ -2352,8 +2642,8 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context,
             created_at_ms, updated_at_ms, summary, error,
-            worktree_path, branch_name, base_branch, name, routing_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
         "#,
         params![
             record.id,
@@ -2383,6 +2673,11 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             record.base_branch.as_deref(),
             record.name.as_deref(),
             record.routing.as_ref().map(serde_json::to_string).transpose()?,
+            record.bot_id,
+            record.bot_revision_id,
+            record.project_id,
+            record.trigger,
+            record.context_used,
         ],
     )?;
     sync_run_fts(
@@ -2538,6 +2833,7 @@ fn add_memory_conn(
     conn: &Connection,
     project_root: &Path,
     run_id: Option<&str>,
+    source: &str,
     kind: MemoryKind,
     title: &str,
     body: &str,
@@ -2554,8 +2850,8 @@ fn add_memory_conn(
     conn.execute(
         r#"
         INSERT INTO memories (
-            project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms, bot_id, source
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, (SELECT bot_id FROM runs WHERE id = ?2), ?10)
         "#,
         params![
             project_key,
@@ -2567,7 +2863,7 @@ fn add_memory_conn(
             files_json,
             pinned_i64,
             ts,
-            ts
+            source
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -2578,11 +2874,10 @@ fn add_memory_conn(
 }
 
 fn get_memory_conn(conn: &Connection, id: i64) -> Result<Option<MemoryEntry>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms FROM memories WHERE id = ?1",
-    )?;
-    let entry = stmt.query_row(params![id], map_memory_row).optional()?;
-    Ok(entry)
+    let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
+    Ok(conn
+        .query_row(&sql, params![id], map_memory_row)
+        .optional()?)
 }
 
 fn list_memories_conn(
@@ -2591,39 +2886,21 @@ fn list_memories_conn(
     kind: Option<MemoryKind>,
     limit: usize,
 ) -> Result<Vec<MemoryEntry>, StoreError> {
-    let project_key = canonical_project_key(project_root);
-    let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-    let mut out = Vec::new();
-    if let Some(k) = kind {
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
-            FROM memories
-            WHERE project_root = ?1 AND kind = ?2
-            ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-            LIMIT ?3
-            "#,
-        )?;
-        let rows = stmt.query_map(params![project_key, k.as_str(), limit_i64], map_memory_row)?;
-        for r in rows {
-            out.push(r?);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, project_root, run_id, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms
-            FROM memories
-            WHERE project_root = ?1
-            ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-            LIMIT ?2
-            "#,
-        )?;
-        let rows = stmt.query_map(params![project_key, limit_i64], map_memory_row)?;
-        for r in rows {
-            out.push(r?);
-        }
-    }
-    Ok(out)
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MEMORY_SELECT_COLS} FROM memories m
+         WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2)
+         ORDER BY m.pinned DESC, m.updated_at_ms DESC, m.id DESC LIMIT ?3"
+    ))?;
+    let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(
+        params![
+            canonical_project_key(project_root),
+            kind.map(MemoryKind::as_str),
+            limit
+        ],
+        map_memory_row,
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn canonical_project_key(project_root: &Path) -> String {
@@ -2741,7 +3018,7 @@ fn extract_event_search_content(event: &AgentEvent) -> String {
         AgentEvent::TextDelta { text } => text.clone(),
         AgentEvent::ToolCall { name, input } => format!("{name} {input}"),
         AgentEvent::ToolResult { name, output, .. } => format!("{name} {output}"),
-        AgentEvent::Usage { .. } => String::new(),
+        AgentEvent::Thinking { .. } | AgentEvent::Usage { .. } => String::new(),
         AgentEvent::Completed { summary } => summary.clone().unwrap_or_default(),
         AgentEvent::Failed { message } => message.clone(),
         AgentEvent::Unknown => String::new(),
@@ -2766,6 +3043,8 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
 
     Ok(MemoryEntry {
+        bot_id: row.get(11)?,
+        source: row.get(12)?,
         id,
         project_root: PathBuf::from(project_root_str),
         run_id,
@@ -2789,24 +3068,30 @@ fn summarize_events_for_fork(source: &RunRecord, events: &[StoredEvent]) -> Stri
     if let Some(summary) = source.summary.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(format!("Summary: {summary}"));
     }
-    let start = events.len().saturating_sub(12);
-    for ev in &events[start..] {
+    let recent: Vec<&StoredEvent> = events
+        .iter()
+        .rev()
+        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }))
+        .take(12)
+        .collect();
+    for ev in recent.into_iter().rev() {
+        let role = crate::role_display_name(&ev.role);
         let desc = match &ev.event {
             AgentEvent::TextDelta { text } => {
                 let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if snippet.is_empty() {
                     continue;
                 }
-                format!("[{}] {}", ev.role, snippet)
+                format!("[{role}] {snippet}")
             }
-            AgentEvent::ToolCall { name, .. } => format!("[{}] tool_call: {name}", ev.role),
+            AgentEvent::ToolCall { name, .. } => format!("[{role}] tool_call: {name}"),
             AgentEvent::ToolResult { name, is_error, .. } => {
-                format!("[{}] tool_result: {name} (error={is_error})", ev.role)
+                format!("[{role}] tool_result: {name} (error={is_error})")
             }
             AgentEvent::Completed {
                 summary: Some(text),
             } if !text.trim().is_empty() => {
-                format!("[{}] completed: {}", ev.role, text.trim())
+                format!("[{role}] completed: {}", text.trim())
             }
             _ => continue,
         };
@@ -2873,8 +3158,8 @@ impl SqliteStore {
         tx.execute(
             r#"
             INSERT INTO workflow_runs (
-                id, workflow_name, task, project_root, parent_run_id, status, created_at_ms, finished_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, NULL)
+                id, workflow_name, task, project_root, parent_run_id, status, created_at_ms, finished_at_ms,bot_id,project_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, NULL,(SELECT bot_id FROM runs WHERE id=?5),(SELECT project_id FROM runs WHERE id=?5))
             "#,
             params![
                 id,
@@ -3167,13 +3452,57 @@ fn backfill_event_sequences(conn: &Connection, force_all_runs: bool) -> Result<(
     Ok(())
 }
 
+fn backfill_projects(conn: &Connection) -> Result<(), StoreError> {
+    let mut roots =
+        conn.prepare("SELECT DISTINCT project_root FROM runs WHERE project_id IS NULL")?;
+    let roots = roots
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut insert = conn.prepare(
+        "INSERT INTO projects(root, name, created_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(root) DO NOTHING",
+    )?;
+    let mut link = conn.prepare(
+        "UPDATE runs SET project_id = (SELECT id FROM projects WHERE root = ?1)
+         WHERE project_root = ?2 AND project_id IS NULL",
+    )?;
+    let created_at = now_ms();
+    for raw in roots {
+        let root = canonical_project_key(Path::new(&raw));
+        let name = Path::new(&root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&root);
+        insert.execute(params![root, name, created_at])?;
+        link.execute(params![root, raw])?;
+    }
+    Ok(())
+}
+
+/// Fills `context_used` from each run's last usage event. A run without a live provider
+/// session starts its next turn fresh. Codex is skipped because its older events do not say
+/// whether they sum a whole turn.
+const BACKFILL_CONTEXT_USED: &str = "
+    UPDATE runs SET context_used = (
+        SELECT json_extract(e.payload_json, '$.input_tokens')
+             + json_extract(e.payload_json, '$.output_tokens')
+             + json_extract(e.payload_json, '$.cache_read_tokens')
+             + json_extract(e.payload_json, '$.cache_write_tokens')
+        FROM events e
+        WHERE e.run_id = runs.id AND e.event_type = 'usage' AND e.role = runs.role_name
+          AND json_valid(e.payload_json)
+        ORDER BY e.seq DESC LIMIT 1)
+    WHERE worker != 'codex' AND session_id IS NOT NULL;";
+
 fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut version = read_user_version(&tx)?;
 
-    if version < 1 {
+    // Create missing tables for new stores and upgrades before adding missing columns.
+    if version < 9 {
         tx.execute_batch(SCHEMA_SQL)?;
-
+    }
+    if version < 1 {
         let run_cols = table_columns(&tx, "runs")?;
         for (col_name, col_type) in [
             ("parent_run_id", "TEXT"),
@@ -3455,8 +3784,288 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         set_user_version(&tx, 8)?;
     }
+    if version < 9 {
+        for (table, columns) in [
+            (
+                "runs",
+                &[
+                    ("bot_id", "TEXT"),
+                    ("bot_revision_id", "INTEGER"),
+                    ("project_id", "INTEGER"),
+                    ("trigger", "TEXT"),
+                ][..],
+            ),
+            (
+                "workflow_runs",
+                &[("bot_id", "TEXT"), ("project_id", "INTEGER")],
+            ),
+            (
+                "memories",
+                &[
+                    ("bot_id", "TEXT"),
+                    ("source", "TEXT NOT NULL DEFAULT 'human'"),
+                ],
+            ),
+        ] {
+            let existing = table_columns(&tx, table)?;
+            for &(column, definition) in columns {
+                if !existing.contains(column) {
+                    tx.execute(
+                        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                        [],
+                    )?;
+                }
+            }
+        }
+        backfill_projects(&tx)?;
+        tx.execute(
+            "UPDATE memories SET source = 'handoff' WHERE kind = 'handoff'",
+            [],
+        )?;
+        set_user_version(&tx, 9)?;
+    }
+    if version < 10 {
+        profiles::bootstrap(&tx)?;
+        set_user_version(&tx, 10)?;
+    }
+    if version < 11 {
+        tx.execute_batch(lessons::SCHEMA)?;
+        set_user_version(&tx, 11)?;
+    }
+    if version < 12 {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS bot_turns(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,revision_id INTEGER NOT NULL,started_at_ms INTEGER NOT NULL);")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY,base_url TEXT NOT NULL,model TEXT NOT NULL);")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS usage_samples(
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            backend TEXT NOT NULL, observed_ms INTEGER NOT NULL,
+            input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS usage_window ON usage_samples(observed_ms);
+            CREATE INDEX IF NOT EXISTS usage_run ON usage_samples(run_id);")?;
+        set_user_version(&tx, 12)?;
+    }
+    if version < 13 {
+        profiles::bootstrap(&tx)?;
+        set_user_version(&tx, 13)?;
+    }
+    if version < 14 {
+        migrate_legacy_roles_v14(&tx)?;
+        set_user_version(&tx, 14)?;
+    }
+    if version < 15 {
+        tx.execute_batch(board::SCHEMA)?;
+        set_user_version(&tx, 15)?;
+    }
+    if version < 16 {
+        tx.execute_batch(rooms::SCHEMA)?;
+        set_user_version(&tx, 16)?;
+    }
+    if version < 17 {
+        tx.execute_batch(routines::SCHEMA)?;
+        set_user_version(&tx, 17)?;
+    }
+    if version < 18 {
+        if !table_columns(&tx, "runs")?.contains("context_used") {
+            tx.execute("ALTER TABLE runs ADD COLUMN context_used INTEGER", [])?;
+        }
+        tx.execute_batch(BACKFILL_CONTEXT_USED)?;
+        set_user_version(&tx, 18)?;
+    }
 
     tx.commit()?;
+    Ok(())
+}
+
+fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
+    let role_case = |col: &str| {
+        format!(
+            "CASE LOWER(TRIM({col})) \
+             WHEN 'orchestrator' THEN 'alpha' \
+             WHEN 'worker' THEN 'hunter' \
+             WHEN 'planner' THEN 'scout' \
+             WHEN 'reviewer' THEN 'watchdog' \
+             ELSE {col} END"
+        )
+    };
+    let runs_updated = tx.execute(
+        &format!(
+            "UPDATE runs SET role_name = {} WHERE LOWER(TRIM(role_name)) IN ('orchestrator','worker','planner','reviewer')",
+            role_case("role_name")
+        ),
+        [],
+    )?;
+    let events_updated = tx.execute(
+        &format!(
+            "UPDATE events SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
+            role_case("role")
+        ),
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE workflow_step_runs SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
+            role_case("role")
+        ),
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE bots SET role_id = {} WHERE LOWER(TRIM(role_id)) IN ('orchestrator','worker','planner','reviewer')",
+            role_case("role_id")
+        ),
+        [],
+    )?;
+
+    // Safely migrate run_conversations respecting PRIMARY KEY(run_id, role).
+    let conv_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT run_id, role FROM run_conversations \
+             WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (run_id, legacy_role) in conv_rows {
+        let canonical = crate::role_id_for_name(&legacy_role);
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_conversations WHERE run_id = ?1 AND role = ?2)",
+            params![run_id, canonical],
+            |r| r.get(0),
+        )?;
+        if exists {
+            tx.execute(
+                "DELETE FROM run_conversations WHERE run_id = ?1 AND role = ?2",
+                params![run_id, legacy_role],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE run_conversations SET role = ?3 WHERE run_id = ?1 AND role = ?2",
+                params![run_id, legacy_role, canonical],
+            )?;
+        }
+    }
+
+    // Normalize bot_revisions.config_json role field.
+    let rev_rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, config_json FROM bot_revisions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (rev_id, raw_json) in rev_rows {
+        if let Ok(mut profile) = serde_json::from_str::<profiles::Profile>(&raw_json) {
+            let normalized = crate::role_id_for_name(&profile.role);
+            if normalized != profile.role {
+                profile.role = normalized;
+                let updated = serde_json::to_string(&profile)?;
+                tx.execute(
+                    "UPDATE bot_revisions SET config_json = ?2 WHERE id = ?1",
+                    params![rev_id, updated],
+                )?;
+            }
+        }
+    }
+
+    // Normalize role:<x> tags in memories.tags_json and re-sync memories_fts.
+    let mem_rows: Vec<(i64, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, title, body, tags_json, files_json FROM memories WHERE tags_json LIKE '%role:%'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (mem_id, title, body, tags_json, files_json) in mem_rows {
+        let Ok(tags) = serde_json::from_str::<Vec<String>>(&tags_json) else {
+            continue;
+        };
+        let mut changed = false;
+        let mut seen = HashSet::new();
+        let mut new_tags = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let mapped = match tag.strip_prefix("role:") {
+                Some(r) => {
+                    let norm = format!("role:{}", crate::role_id_for_name(r));
+                    if norm != tag {
+                        changed = true;
+                    }
+                    norm
+                }
+                None => tag,
+            };
+            if seen.insert(mapped.clone()) {
+                new_tags.push(mapped);
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            let updated_json = serde_json::to_string(&new_tags)?;
+            tx.execute(
+                "UPDATE memories SET tags_json = ?2 WHERE id = ?1",
+                params![mem_id, updated_json],
+            )?;
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            sync_memory_fts(tx, mem_id, &title, &body, &new_tags, &files);
+        }
+    }
+
+    if runs_updated > 0 {
+        let fts_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs_fts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if fts_exists {
+            struct RunFtsRow {
+                run_id: String,
+                name: Option<String>,
+                prompt: String,
+                role_name: String,
+                summary: Option<String>,
+            }
+            let _ = tx.execute("DELETE FROM runs_fts", []);
+            let run_rows: Vec<RunFtsRow> = {
+                let mut stmt =
+                    tx.prepare("SELECT id, name, prompt, role_name, summary FROM runs")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(RunFtsRow {
+                        run_id: r.get(0)?,
+                        name: r.get(1)?,
+                        prompt: r.get(2)?,
+                        role_name: r.get(3)?,
+                        summary: r.get(4)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for row in run_rows {
+                sync_run_fts(
+                    tx,
+                    &row.run_id,
+                    row.name.as_deref(),
+                    &row.prompt,
+                    &row.role_name,
+                    row.summary.as_deref(),
+                );
+            }
+        }
+    }
+    if events_updated > 0 {
+        let fts_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_fts')",
+            [],
+            |r| r.get(0),
+        )?;
+        if fts_exists {
+            let _ = tx.execute(
+                &format!(
+                    "UPDATE events_fts SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
+                    role_case("role")
+                ),
+                [],
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3502,6 +4111,11 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     })?;
 
     Ok(RunRecord {
+        bot_id: row.get(24)?,
+        bot_revision_id: row.get(25)?,
+        project_id: row.get(26)?,
+        trigger: row.get(27)?,
+        context_used: row.get(28)?,
         routing: row
             .get::<_, Option<String>>(23)?
             .map(|json| serde_json::from_str(&json))
@@ -3556,9 +4170,170 @@ mod tests {
     use std::env;
     use uuid::Uuid;
 
+    #[test]
+    fn message_undo_keeps_prefix_and_rejects_stale_targets() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run = sample_run("edit-test", 100);
+        store.insert_run(&run).unwrap();
+        for (i, (role, text)) in [
+            ("hunter", "first reply"),
+            ("user", "old request"),
+            ("hunter", "old answer"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            store
+                .append_event(
+                    &run.id,
+                    i as i64,
+                    role,
+                    &AgentEvent::TextDelta {
+                        text: text.to_string(),
+                    },
+                )
+                .unwrap();
+        }
+        let undo = |target, last, cp| crate::engine::rewind_message(&store, &run, target, last, cp);
+        assert!(undo(1, 1, None).is_err());
+        assert!(undo(1, 2, Some(123)).is_err());
+        assert!(undo(0, 2, None).is_err());
+        undo(1, 2, None).unwrap();
+        let ctx = store
+            .get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .compacted_context
+            .unwrap();
+        assert!(
+            ctx.contains("first reply")
+                && !ctx.contains("old request")
+                && !ctx.contains("old answer")
+        );
+        assert!(undo(1, 3, None).is_err());
+        store
+            .append_event(
+                &run.id,
+                4,
+                "user",
+                &AgentEvent::TextDelta {
+                    text: "replacement".into(),
+                },
+            )
+            .unwrap();
+        undo(4, 4, None).unwrap();
+        undo(-1, 5, None).unwrap();
+        assert!(store
+            .get_run(&run.id)
+            .unwrap()
+            .unwrap()
+            .compacted_context
+            .is_none());
+        assert!(undo(-1, 6, None).is_err());
+        assert_eq!(store.list_events(&run.id).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn board_scopes_identity_visibility_and_decisions() {
+        use serde_json::json;
+        let db = SqliteStore::open_in_memory().unwrap();
+        for (id, bot) in [
+            ("a", "alpha"),
+            ("h", "hunter"),
+            ("h2", "hunter"),
+            ("s", "scout"),
+            ("other", "hunter"),
+            ("dm", "hunter"),
+            ("child", "alpha"),
+        ] {
+            let mut r = sample_run(id, 1);
+            r.bot_id = Some(bot.into());
+            if id == "other" {
+                r.project_root = "/tmp/other".into();
+            }
+            if id == "dm" {
+                r.trigger = Some("bot_chat".into());
+            }
+            if id == "child" {
+                r.parent_run_id = Some("a".into());
+            }
+            db.insert_run(&r).unwrap();
+        }
+        let read = |r, b| db.board_tool(r, b, "read_board", json!({})).unwrap()["entries"].clone();
+        let post = |r, b| db.board_tool(r, b, "post_board", json!({"body":"note"}));
+        assert!(post("child", "alpha").is_err());
+        assert!(post("a", "hunter").is_err());
+        assert!(post("dm", "hunter").is_err());
+        assert!(db
+            .board_tool(
+                "a",
+                "alpha",
+                "post_board",
+                json!({"body":"fake","sender":"hunter"})
+            )
+            .is_err());
+        post("a", "alpha").unwrap();
+        db.editor_board("h", Some(json!({"body":"owner"})), None)
+            .unwrap();
+        let id = db
+            .board_tool(
+                "a",
+                "alpha",
+                "send_bot_message",
+                json!({"recipient":"hunter","body":"review?","request":true}),
+            )
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(read("h2", "hunter")[0]["status"], "pending");
+        assert_eq!(read("s", "scout").as_array().unwrap().len(), 2);
+        assert_eq!(read("other", "hunter"), json!([]));
+        assert_eq!(read("dm", "hunter"), json!([]));
+        let answer = |r, b| {
+            db.board_tool(
+                r,
+                b,
+                "respond_request",
+                json!({"id":id,"accept":false,"body":"busy"}),
+            )
+        };
+        assert!(answer("a", "alpha").is_err());
+        assert!(answer("other", "hunter").is_err());
+        answer("h", "hunter").unwrap();
+        assert!(answer("h2", "hunter").is_err());
+        assert_eq!(read("a", "alpha")[0]["status"], "declined");
+        assert_eq!(read("a", "alpha")[0]["answer"], "busy");
+    }
+
+    #[test]
+    fn routine_creation_only_from_top_level_alpha() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        for (id, bot, trigger) in [
+            ("a", "alpha", "bot_chat"),
+            ("h", "hunter", "bot_chat"),
+            ("s", "alpha", "routine"),
+            ("c", "alpha", "subagent"),
+            ("r", "alpha", "room"),
+        ] {
+            let mut run = sample_run(id, 1);
+            run.bot_id = Some(bot.into());
+            run.trigger = Some(trigger.into());
+            if id == "c" {
+                run.parent_run_id = Some("a".into());
+            }
+            db.insert_run(&run).unwrap();
+            let result=db.alpha_routine(id,serde_json::json!({"name":"review","bot":"hunter","prompt":"look","cron":"0 9 * * *"}));
+            assert_eq!(result.is_ok(), id == "a");
+        }
+        assert_eq!(db.routines().unwrap()["routines"][0]["author"], "alpha");
+    }
+
     fn sample_run(id: &str, created_at_ms: i64) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -3574,6 +4349,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms,
             updated_at_ms: created_at_ms,
             summary: None,
@@ -3583,6 +4359,288 @@ mod tests {
             base_branch: None,
             name: None,
         }
+    }
+
+    #[test]
+    fn turn_identity_is_pinned_across_child_and_refreshed_on_continue() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let mut run = sample_run("root", 1);
+        run.role_name = "orchestrator".into();
+        db.pin_identity(&mut run).unwrap();
+        db.insert_run(&run).unwrap();
+        let old = db.begin_bot_turn(&mut run, true).unwrap().unwrap();
+        assert_eq!(run.bot_id.as_deref(), Some("alpha"));
+        let mut child = sample_run("child", 2);
+        child.parent_run_id = Some(run.id.clone());
+        db.pin_identity(&mut child).unwrap();
+        assert_eq!(child.project_id, run.project_id);
+        let mut next = old.profile;
+        next.instructions = "next".into();
+        db.change_bot(
+            &crate::actor::ActorContext::user(),
+            profiles::BotChange::Save {
+                id: "alpha".into(),
+                base: Some(old.id),
+                profile: Box::new(next),
+            },
+        )
+        .unwrap();
+        db.begin_bot_turn(&mut run, false).unwrap();
+        assert_ne!(run.bot_revision_id, child.bot_revision_id);
+        child.project_root = "/unrelated".into();
+        assert!(db.pin_identity(&mut child).is_err());
+    }
+
+    #[test]
+    fn bot_chat_skips_projects_and_recent_bot_runs_keeps_legacy_alpha_without_subagents() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let mut bot_chat = sample_run("bc1", 10);
+        bot_chat.role_name = "orchestrator".into();
+        bot_chat.bot_id = Some("alpha".into());
+        bot_chat.trigger = Some("bot_chat".into());
+        bot_chat.project_root = PathBuf::from("/tmp/bot-chat-ws");
+        db.pin_identity(&mut bot_chat).unwrap();
+        assert!(bot_chat.project_id.is_none());
+        db.insert_run(&bot_chat).unwrap();
+
+        let proj_count: i64 = db
+            .lock_conn()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(proj_count, 0);
+
+        let mut legacy = sample_run("legacy-alpha", 20);
+        legacy.role_name = "orchestrator".into();
+        legacy.bot_id = None;
+        db.insert_run(&legacy).unwrap();
+
+        let mut sub = sample_run("child-sub", 30);
+        sub.parent_run_id = Some("bc1".into());
+        sub.bot_id = Some("alpha".into());
+        sub.trigger = Some("subagent".into());
+        db.insert_run(&sub).unwrap();
+
+        let visible: Vec<String> = db
+            .recent_bot_runs("alpha", Some("bc1"), 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(visible, vec!["legacy-alpha"]);
+    }
+    #[test]
+    fn lessons_deduplicate_across_turns_and_stay_scoped() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let mut run = sample_run("learn", 1);
+        run.bot_id = Some("alpha".into());
+        db.insert_run(&run).unwrap();
+        for _ in 0..2 {
+            db.update_run_status("learn", RunStatus::Running, None, None)
+                .unwrap();
+            db.append_event(
+                "learn",
+                0,
+                "worker",
+                &AgentEvent::ToolResult {
+                    name: "test".into(),
+                    output: "missing fixture".into(),
+                    is_error: true,
+                },
+            )
+            .unwrap();
+            db.update_run_status("learn", RunStatus::Failed, None, Some("missing fixture"))
+                .unwrap();
+            db.process_lessons().unwrap();
+        }
+        let entries = db
+            .recall(&run.project_root, Some("alpha"), "fixture", None, 12, false)
+            .unwrap();
+        assert!(!entries.is_empty());
+        assert!(entries.iter().all(|m| m.source == "auto_lesson"));
+        assert_eq!(
+            entries.len(),
+            entries
+                .iter()
+                .map(|m| &m.body)
+                .collect::<HashSet<_>>()
+                .len()
+        );
+        assert!(db
+            .recall(&run.project_root, Some("alpha"), "", None, 12, true)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .recall(&run.project_root, Some("other"), "", None, 12, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn fresh_v9_store_supports_bots_revisions_and_project_links() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let conn = db.lock_conn().unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects(id, root, name, created_at_ms) VALUES (1, '/repo', 'repo', 1);
+             INSERT INTO bots(id, name, role_id, created_at_ms, updated_at_ms) VALUES ('b', 'Atlas', 'worker', 1, 1);
+             INSERT INTO bot_revisions(bot_id, version, config_json, author, created_at_ms) VALUES ('b', 1, '{}', 'user', 1);
+             INSERT INTO bot_projects(bot_id, project_id, created_at_ms) VALUES ('b', 1, 1);",
+        ).unwrap();
+        let defaults: (String, String, String, i64) = conn
+            .query_row(
+                "SELECT b.approval_mode, b.status, r.status, p.enabled FROM bots b
+             JOIN bot_revisions r ON r.bot_id = b.id JOIN bot_projects p ON p.bot_id = b.id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            defaults,
+            ("auto".into(), "active".into(), "pending".into(), 1)
+        );
+        assert!(conn
+            .execute("UPDATE bots SET approval_mode = 'invalid'", [])
+            .is_err());
+        assert!(conn
+            .execute("UPDATE bot_revisions SET author = 'bot'", [])
+            .is_err());
+        conn.execute("DELETE FROM bots WHERE id = 'b'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM bot_revisions WHERE bot_id='b') + (SELECT COUNT(*) FROM bot_projects WHERE bot_id='b')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn v8_migration_deduplicates_project_aliases_and_preserves_legacy_rows() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let root = fs::canonicalize(env::temp_dir()).unwrap();
+        let missing = root.join(Uuid::new_v4().to_string());
+        for (id, path) in [
+            ("a", root.clone()),
+            ("alias", root.join(".")),
+            ("gone", missing.clone()),
+        ] {
+            let mut run = sample_run(id, 1);
+            run.project_root = path;
+            db.insert_run(&run).unwrap();
+        }
+        let note = db
+            .add_memory(
+                &root,
+                None,
+                MemoryKind::Decision,
+                "Choice",
+                "Details",
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        let handoff = db
+            .add_memory(
+                &root,
+                Some("a"),
+                MemoryKind::Handoff,
+                "Report",
+                "Finished",
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        {
+            let mut conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "DROP TABLE bot_projects;
+                 DROP TABLE bot_revisions;
+                 DROP TABLE bots;
+                 DROP TABLE projects;
+                 ALTER TABLE runs DROP COLUMN bot_id;
+                 ALTER TABLE runs DROP COLUMN bot_revision_id;
+                 ALTER TABLE runs DROP COLUMN project_id;
+                 ALTER TABLE runs DROP COLUMN trigger;
+                 ALTER TABLE memories DROP COLUMN bot_id;
+                 ALTER TABLE memories DROP COLUMN source;
+                 ALTER TABLE workflow_runs DROP COLUMN bot_id;
+                 ALTER TABLE workflow_runs DROP COLUMN project_id;
+                 INSERT INTO workflow_runs(id, workflow_name, task, project_root, status, created_at_ms)
+                    VALUES ('wf', 'plan', 'task', '/repo', 'completed', 1);
+                 PRAGMA user_version = 8;",
+            ).unwrap();
+            migrate_schema(&mut conn).unwrap();
+            // A retry with the v9 columns already present must preserve the same links.
+            conn.execute_batch("PRAGMA user_version = 8").unwrap();
+            migrate_schema(&mut conn).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 2);
+            let unchanged: bool = conn.query_row(
+                "SELECT bot_id IS NULL AND project_id IS NULL FROM workflow_runs WHERE id = 'wf'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert!(unchanged);
+        }
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let run = db.get_run("a").unwrap().unwrap();
+        assert!(run.bot_id.is_none() && run.bot_revision_id.is_none() && run.trigger.is_none());
+        assert!(run.project_id.is_some());
+        assert_eq!(
+            db.get_run("alias").unwrap().unwrap().project_id,
+            run.project_id
+        );
+        let gone = db.get_run("gone").unwrap().unwrap();
+        assert_ne!(gone.project_id, run.project_id);
+        assert_eq!(gone.project_root, missing);
+        assert_eq!(db.get_memory(note.id).unwrap().unwrap(), note);
+        let migrated = db.get_memory(handoff.id).unwrap().unwrap();
+        assert_eq!(migrated.source, "handoff");
+        assert_eq!(migrated.bot_id, None);
+        assert_eq!(migrated.body, "Finished");
+        let conn = db.lock_conn().unwrap();
+        for record in [run, gone] {
+            let stored: String = conn
+                .query_row(
+                    "SELECT root FROM projects WHERE id = ?1",
+                    [record.project_id.unwrap()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, record.project_root.to_string_lossy());
+        }
+    }
+
+    #[test]
+    fn legacy_json_defaults_to_null_identities_and_human_memory() {
+        let run = sample_run("old", 1);
+        let mut old = serde_json::to_value(&run).unwrap();
+        for key in ["bot_id", "bot_revision_id", "project_id", "trigger"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(serde_json::from_value::<RunRecord>(old).unwrap(), run);
+        let db = SqliteStore::open_in_memory().unwrap();
+        let entry = db
+            .add_memory(
+                &run.project_root,
+                None,
+                MemoryKind::Gotcha,
+                "Old",
+                "Note",
+                &[],
+                &[],
+                false,
+            )
+            .unwrap();
+        let mut old = serde_json::to_value(&entry).unwrap();
+        old.as_object_mut().unwrap().remove("bot_id");
+        old.as_object_mut().unwrap().remove("source");
+        assert_eq!(serde_json::from_value::<MemoryEntry>(old).unwrap(), entry);
     }
 
     #[test]
@@ -3848,7 +4906,7 @@ mod tests {
             .expect("lookup by prefix")
             .expect("legacy run exists");
         assert_eq!(legacy.id, "abc12345-0000");
-        assert_eq!(legacy.role_name, "worker");
+        assert_eq!(legacy.role_name, "hunter");
         assert!(legacy.parent_run_id.is_none());
 
         store
@@ -3908,6 +4966,10 @@ mod tests {
     fn searches_forks_and_deletes_runs() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let mut r1 = sample_run("11111111-aaaa", 100);
+        r1.bot_id = Some("bot-1".to_owned());
+        r1.bot_revision_id = Some(23);
+        r1.project_id = Some(12);
+        r1.trigger = Some("manual".to_owned());
         r1.prompt = "Design dark theme tokens".to_owned();
         r1.summary = Some("Added CSS variables".to_owned());
         r1.session_id = Some("upstream-sess".to_owned());
@@ -3938,6 +5000,12 @@ mod tests {
             .fork_run("11111111", Some("Branch dark mode"))
             .expect("fork r1");
         assert_ne!(forked.id, r1.id);
+        assert_eq!(store.get_run(&r1.id).unwrap().unwrap(), r1);
+        assert_eq!(store.get_run(&forked.id).unwrap().unwrap(), forked);
+        assert_eq!(forked.bot_id, r1.bot_id);
+        assert_eq!(forked.bot_revision_id, r1.bot_revision_id);
+        assert_eq!(forked.project_id, r1.project_id);
+        assert_eq!(forked.trigger, r1.trigger);
         assert_eq!(forked.prompt, "Branch dark mode");
         assert_eq!(forked.status, RunStatus::Completed);
         assert!(forked.session_id.is_none());
@@ -3951,6 +5019,24 @@ mod tests {
 
         store.delete_run(&forked.id).expect("delete fork");
         assert!(store.get_run(&forked.id).expect("get deleted").is_none());
+    }
+
+    #[test]
+    fn generated_names_are_told_apart_from_chosen_ones() {
+        let mut run = sample_run("name-check", 0);
+        for (name, generated) in [
+            (None, true),
+            (Some("  "), true),
+            (Some("Zephyr"), true),
+            (Some("Rift-3"), CALLSIGN_POOL.contains(&"Rift")),
+            (Some("Zephyr-12"), true),
+            (Some("Zephyr-x"), false),
+            (Some("Review"), false),
+            (Some("Session refresh"), false),
+        ] {
+            run.name = name.map(str::to_owned);
+            assert_eq!(run.has_generated_name(), generated, "{name:?}");
+        }
     }
 
     #[test]
@@ -4093,6 +5179,10 @@ mod tests {
     fn persists_searches_upserts_and_deletes_memories() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let proj = PathBuf::from("/tmp/dingo-mem-proj");
+        let mut run = sample_run("run-1", 1);
+        run.project_root = proj.clone();
+        run.bot_id = Some("bot-1".to_owned());
+        store.insert_run(&run).unwrap();
         let other_proj = PathBuf::from("/tmp/dingo-other-proj");
 
         let obs = store
@@ -4149,6 +5239,30 @@ mod tests {
             .expect("update handoff");
         assert_eq!(h1.id, h2.id);
         assert_eq!(h2.title, "Updated handoff");
+        assert_eq!(h1.source, "handoff");
+        assert_eq!(h2.source, "handoff");
+        assert_eq!(h2.bot_id, run.bot_id);
+        // Only FTS matches these non-contiguous tokens. A substring requires LIKE.
+        for kind in [None, Some(MemoryKind::Handoff)] {
+            for query in ["Updated cleanly", "pdated hand"] {
+                let hits = store.search_memories(&proj, query, kind, 5).unwrap();
+                assert_eq!(hits, vec![h2.clone()]);
+            }
+        }
+        let edited = store
+            .update_memory(
+                h2.id,
+                MemoryKind::Gotcha,
+                "Manual",
+                "Details",
+                &[],
+                &[],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.source, "human");
+        assert_eq!(edited.bot_id, run.bot_id);
 
         let hits = store
             .search_memories(&proj, "PKCE desktop", None, 5)
@@ -4222,6 +5336,28 @@ mod tests {
         assert_eq!(today[0].input_tokens, 7);
     }
 
+    #[test]
+    fn fallback_usage_is_attributed_once_to_actual_backend_and_time() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let mut run = sample_run("u", 1);
+        run.input_tokens = 9;
+        db.insert_run(&run).unwrap();
+        db.record_usage("u", Some("studio"), [10, 2, 0, 0]).unwrap();
+        db.record_usage("u", Some("studio"), [20, 1, 0, 0]).unwrap();
+        let rows = db.local_usage(2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "studio");
+        assert_eq!(rows[0].1.input_tokens, 30);
+        assert_eq!(rows[0].1.runs, 1);
+        assert_eq!(
+            db.local_usage(0)
+                .unwrap()
+                .iter()
+                .map(|r| r.1.input_tokens)
+                .sum::<u64>(),
+            39
+        );
+    }
     #[test]
     fn aggregates_worker_usage_since_timestamp() {
         let store = SqliteStore::open_in_memory().expect("open store");
@@ -4498,9 +5634,14 @@ mod tests {
         store.insert_run(&dead_run).expect("insert dead_run");
         // Spawn and immediately wait for a child process so we get a guaranteed-dead PID.
         let dead_pid = {
-            let mut child = std::process::Command::new("true")
-                .spawn()
-                .expect("spawn true");
+            let cmd = crate::process::shell_command("exit 0");
+            let mut child = crate::process::spawn_command(
+                cmd,
+                std::process::Stdio::null(),
+                std::process::Stdio::null(),
+                std::process::Stdio::null(),
+            )
+            .expect("spawn shell");
             let pid = child.id();
             let _ = child.wait();
             pid
@@ -4836,7 +5977,7 @@ mod tests {
     #[test]
     fn runtime_requests_migrate_and_roundtrip_insert_resolve_expire() {
         let db = SqliteStore::open_in_memory().unwrap();
-        assert_eq!(db.schema_version().unwrap(), 8);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         db.insert_run(&sample_run("run-rt", 1)).unwrap();
 
         // A legacy v7 database gains the table without losing data.
@@ -4930,5 +6071,217 @@ mod tests {
             .unwrap();
         db.resolve_runtime_request("r1", RuntimeRequestStatus::Denied, 4)
             .unwrap();
+    }
+
+    #[test]
+    fn v13_store_migrates_legacy_roles_to_canonical_pack_ids() {
+        let db_path = env::temp_dir().join(format!("dingo-v13-roles-{}.db", Uuid::new_v4()));
+        {
+            let store = SqliteStore::open(&db_path).unwrap();
+            let conn = store.lock_conn().unwrap();
+            conn.execute_batch(
+                "INSERT INTO runs (id, role_name, project_root, prompt, worker, status, merge_policy, created_at_ms, updated_at_ms)
+                 VALUES
+                   ('r-alpha', 'orchestrator', '/tmp/p', 'lead', 'opencode', 'completed', 'manual_approval', 1, 1),
+                   ('r-hunter', 'worker', '/tmp/p', 'build', 'codex', 'completed', 'manual_approval', 2, 2),
+                   ('r-scout', 'planner', '/tmp/p', 'plan', 'opencode', 'completed', 'manual_approval', 3, 3),
+                   ('r-watchdog', 'reviewer', '/tmp/p', 'review', 'claude', 'completed', 'manual_approval', 4, 4);
+                 INSERT INTO events (run_id, seq, role, event_type, payload_json, created_at_ms)
+                 VALUES
+                   ('r-hunter', 1, 'worker', 'text_delta', '{\"type\":\"text_delta\",\"text\":\"hi\"}', 1),
+                   ('r-hunter', 2, 'reviewer', 'text_delta', '{\"type\":\"text_delta\",\"text\":\"ok\"}', 2);
+                 INSERT INTO run_conversations (run_id, role, messages_json, updated_at_ms)
+                 VALUES
+                   ('r-hunter', 'worker', '[]', 1),
+                   ('r-hunter', 'hunter', '[{\"role\":\"user\"}]', 2),
+                   ('r-scout', 'planner', '[]', 1);
+                 INSERT INTO workflow_runs (id, workflow_name, task, project_root, status, created_at_ms)
+                 VALUES ('wf-1', 'egm', 't', '/tmp/p', 'completed', 1);
+                 INSERT INTO workflow_step_runs (workflow_run_id, step_id, role, status, queued_at_ms)
+                 VALUES ('wf-1', 's1', 'planner', 'completed', 1), ('wf-1', 's2', 'reviewer', 'completed', 2);
+                 UPDATE bots SET role_id = 'orchestrator' WHERE id = 'alpha';
+                 UPDATE bots SET role_id = 'worker' WHERE id = 'hunter';
+                 UPDATE bots SET role_id = 'planner' WHERE id = 'scout';
+                 UPDATE bots SET role_id = 'reviewer' WHERE id = 'watchdog';
+                 UPDATE bot_revisions SET config_json = REPLACE(config_json, '\"role\":\"hunter\"', '\"role\":\"worker\"') WHERE bot_id = 'hunter';
+                 INSERT INTO memories (project_root, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms)
+                 VALUES ('/tmp/p', 'observation', 't', 'b', '[\"role:orchestrator\",\"role:alpha\",\"keep\"]', '[]', 0, 1, 1);",
+            )
+            .unwrap();
+            set_user_version(&conn, 13).unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            store.get_run("r-alpha").unwrap().unwrap().role_name,
+            "alpha"
+        );
+        assert_eq!(
+            store.get_run("r-hunter").unwrap().unwrap().role_name,
+            "hunter"
+        );
+        assert_eq!(
+            store.get_run("r-scout").unwrap().unwrap().role_name,
+            "scout"
+        );
+        assert_eq!(
+            store.get_run("r-watchdog").unwrap().unwrap().role_name,
+            "watchdog"
+        );
+
+        let evs = store.list_events("r-hunter").unwrap();
+        assert_eq!(evs[0].role, "hunter");
+        assert_eq!(evs[1].role, "watchdog");
+
+        let conv = store
+            .load_conversation_history("r-hunter", "hunter")
+            .unwrap();
+        assert_eq!(conv.as_deref(), Some("[{\"role\":\"user\"}]"));
+        assert_eq!(
+            store
+                .load_conversation_history("r-scout", "scout")
+                .unwrap()
+                .as_deref(),
+            Some("[]")
+        );
+
+        let conn = store.lock_conn().unwrap();
+        let step_roles: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT role FROM workflow_step_runs WHERE workflow_run_id='wf-1' ORDER BY step_id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(step_roles, vec!["scout", "watchdog"]);
+
+        let bot_roles: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, role_id FROM bots ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            bot_roles,
+            vec![
+                ("alpha".to_owned(), "alpha".to_owned()),
+                ("hunter".to_owned(), "hunter".to_owned()),
+                ("scout".to_owned(), "scout".to_owned()),
+                ("watchdog".to_owned(), "watchdog".to_owned()),
+            ]
+        );
+        drop(conn);
+
+        let hunter = store.bot_snapshot("hunter", None).unwrap();
+        assert_eq!(hunter.profile.role, "hunter");
+
+        let conn = store.lock_conn().unwrap();
+        let tags: String = conn
+            .query_row("SELECT tags_json FROM memories WHERE title='t'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tags, "[\"role:alpha\",\"keep\"]");
+        drop(conn);
+        drop(store);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn thinking_round_trips_but_stays_out_of_search() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let run = sample_run("think-1", 100);
+        store.insert_run(&run).unwrap();
+        let thinking = AgentEvent::Thinking {
+            text: "zanzibar_plan first".to_owned(),
+        };
+        store.append_event(&run.id, 0, "alpha", &thinking).unwrap();
+        // A row written by another Dingo version, unknown fields included.
+        store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                r#"INSERT INTO events (run_id, seq, role, event_type, payload_json, created_at_ms) VALUES
+                   ('think-1', 1, 'alpha', 'thinking', '{"type":"thinking","text":"","later":1}', 1),
+                   ('think-1', 2, 'alpha', 'text_delta', '{"type":"text_delta","text":"visible_answer"}', 1)"#,
+                [],
+            )
+            .unwrap();
+
+        let events: Vec<AgentEvent> = store
+            .list_events(&run.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(events[0], thinking);
+        assert_eq!(
+            events[1],
+            AgentEvent::Thinking {
+                text: String::new()
+            }
+        );
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event_type(), "thinking");
+
+        let hits = |query: &str| store.search_runs(query, 10).unwrap().len();
+        assert_eq!(hits("zanzibar_plan"), 0, "word search");
+        assert_eq!(hits("nzibar_pl"), 0, "substring fallback");
+        assert_eq!(
+            hits("sible_ans"),
+            1,
+            "substring fallback still finds answers"
+        );
+    }
+
+    #[test]
+    fn v18_fills_context_from_the_last_request_of_live_sessions() {
+        let path = env::temp_dir().join(format!("dingo-v18-{}.db", uuid::Uuid::new_v4()));
+        let usage = |input_tokens: u64| AgentEvent::Usage {
+            input_tokens,
+            output_tokens: 1,
+            cache_read_tokens: 100,
+            cache_write_tokens: 10,
+            cumulative: false,
+        };
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            for (id, worker, session) in [
+                ("live", CliKind::OpenCode, Some("s")),
+                ("reset", CliKind::OpenCode, None),
+                ("codex", CliKind::Codex, Some("s")),
+            ] {
+                let mut run = sample_run(id, 1);
+                run.role_name = "hunter".to_owned();
+                run.worker = worker;
+                run.session_id = session.map(str::to_owned);
+                store.insert_run(&run).unwrap();
+                store.append_event(id, 0, "hunter", &usage(5)).unwrap();
+                store.append_event(id, 1, "hunter", &usage(7)).unwrap();
+                store
+                    .append_event(id, 2, "watchdog", &usage(9_000))
+                    .unwrap();
+            }
+            let conn = store.lock_conn().unwrap();
+            conn.execute_batch("ALTER TABLE runs DROP COLUMN context_used;")
+                .unwrap();
+            set_user_version(&conn, 17).unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let used = |id: &str| store.get_run(id).unwrap().unwrap().context_used;
+        assert_eq!(used("live"), Some(118));
+        assert_eq!(used("reset"), None);
+        assert_eq!(used("codex"), None);
+        drop(store);
+        for suffix in ["db", "db-wal", "db-shm"] {
+            let _ = fs::remove_file(path.with_extension(suffix));
+        }
     }
 }

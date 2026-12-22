@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.baturella.dingo",
   "build": {
-    "frontendDist": "dist"
+    "frontendDist": "dist",
+    "beforeBuildCommand": "cargo run --quiet --manifest-path desktop/scripts/prepare-sidecar/Cargo.toml"
   },
   "app": {
     "withGlobalTauri": true,
@@ -18,8 +19,6 @@
         "minHeight": 600,
         "center": true,
         "resizable": true,
-        "theme": "Dark",
-        "backgroundColor": "#0f1115",
         "url": "index.html"
       }
     ],
@@ -31,16 +30,16 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
-    "shortDescription": "Dingo masaüstü istemcisi",
-    "longDescription": "Dingo orkestrasyonunu yerel bir masaüstü penceresinde açar.",
+    "license": "MIT OR Apache-2.0",
+    "shortDescription": "Dingo masaüstü çalışma alanı",
+    "longDescription": "Yerel Dingo web çalışma alanını, pakete gömülü dingo CLI ile native bir masaüstü penceresinde açar.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.png"
+      "icons/icon.icns",
+      "icons/icon.ico"
     ],
-    "macOS": {
-      "minimumSystemVersion": "10.15"
-    }
+    "externalBin": ["binaries/dingo"]
   }
 }

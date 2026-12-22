@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
@@ -21,6 +22,7 @@ use crate::antigravity_client::{
     resolve_base_url, select_default_model, DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS,
 };
 use crate::config::EffortLevel;
+#[cfg(target_os = "macos")]
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::tools::{anthropic_tool_schemas, execute_tool, gemini_tool_schemas};
 
@@ -111,25 +113,36 @@ fn now_ms() -> i64 {
 pub const API_KEY_KEYCHAIN_SERVICE: &str = "dingo-api-key";
 
 fn read_keychain(service: &str, account: Option<&str>) -> Result<String, ProviderError> {
-    let mut cmd = Command::new("security");
-    cmd.args(["find-generic-password", "-s", service, "-w"]);
-    if let Some(account) = account {
-        cmd.args(["-a", account]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        Err(ProviderError::Keychain(
+            "OS keychain lookup is only supported on macOS; set the API key via environment variable or config file"
+                .to_owned(),
+        ))
     }
-    let opts = RunCommandOptions {
-        wall_timeout: Some(Duration::from_secs(10)),
-        ..RunCommandOptions::default()
-    };
-    let output = run_command_capture(cmd, &opts, None)?;
-    if output.timed_out {
-        return Err(ProviderError::Keychain(
-            "security keychain lookup timed out".to_owned(),
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("security");
+        cmd.args(["find-generic-password", "-s", service, "-w"]);
+        if let Some(account) = account {
+            cmd.args(["-a", account]);
+        }
+        let opts = RunCommandOptions {
+            wall_timeout: Some(Duration::from_secs(10)),
+            ..RunCommandOptions::default()
+        };
+        let output = run_command_capture(cmd, &opts, None)?;
+        if output.timed_out {
+            return Err(ProviderError::Keychain(
+                "security keychain lookup timed out".to_owned(),
+            ));
+        }
+        if !output.success() {
+            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
+        }
+        Ok(output.stdout.trim().to_owned())
     }
-    if !output.success() {
-        return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
-    }
-    Ok(output.stdout.trim().to_owned())
 }
 
 /// Reads a provider API key stored in macOS Keychain under [`API_KEY_KEYCHAIN_SERVICE`].
@@ -153,31 +166,42 @@ pub fn write_provider_api_key(provider: &str, api_key: &str) -> Result<(), Provi
             "provider and api key must not be empty".to_owned(),
         ));
     }
-    let mut cmd = Command::new("security");
-    cmd.args([
-        "add-generic-password",
-        "-U",
-        "-s",
-        API_KEY_KEYCHAIN_SERVICE,
-        "-a",
-        &account,
-        "-w",
-        secret,
-    ]);
-    let opts = RunCommandOptions {
-        wall_timeout: Some(Duration::from_secs(10)),
-        ..RunCommandOptions::default()
-    };
-    let output = run_command_capture(cmd, &opts, None)?;
-    if output.timed_out {
-        return Err(ProviderError::Keychain(
-            "security keychain write timed out".to_owned(),
-        ));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (account, secret);
+        Err(ProviderError::Keychain(
+            "OS keychain is only supported on macOS; use an environment variable instead"
+                .to_owned(),
+        ))
     }
-    if !output.success() {
-        return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("security");
+        cmd.args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            API_KEY_KEYCHAIN_SERVICE,
+            "-a",
+            &account,
+            "-w",
+            secret,
+        ]);
+        let opts = RunCommandOptions {
+            wall_timeout: Some(Duration::from_secs(10)),
+            ..RunCommandOptions::default()
+        };
+        let output = run_command_capture(cmd, &opts, None)?;
+        if output.timed_out {
+            return Err(ProviderError::Keychain(
+                "security keychain write timed out".to_owned(),
+            ));
+        }
+        if !output.success() {
+            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Removes a stored provider API key from macOS Keychain.
@@ -188,28 +212,39 @@ pub fn delete_provider_api_key(provider: &str) -> Result<(), ProviderError> {
             "provider must not be empty".to_owned(),
         ));
     }
-    let mut cmd = Command::new("security");
-    cmd.args([
-        "delete-generic-password",
-        "-s",
-        API_KEY_KEYCHAIN_SERVICE,
-        "-a",
-        &account,
-    ]);
-    let opts = RunCommandOptions {
-        wall_timeout: Some(Duration::from_secs(10)),
-        ..RunCommandOptions::default()
-    };
-    let output = run_command_capture(cmd, &opts, None)?;
-    if output.timed_out {
-        return Err(ProviderError::Keychain(
-            "security keychain delete timed out".to_owned(),
-        ));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account;
+        Err(ProviderError::Keychain(
+            "OS keychain is only supported on macOS; use an environment variable instead"
+                .to_owned(),
+        ))
     }
-    if !output.success() {
-        return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("security");
+        cmd.args([
+            "delete-generic-password",
+            "-s",
+            API_KEY_KEYCHAIN_SERVICE,
+            "-a",
+            &account,
+        ]);
+        let opts = RunCommandOptions {
+            wall_timeout: Some(Duration::from_secs(10)),
+            ..RunCommandOptions::default()
+        };
+        let output = run_command_capture(cmd, &opts, None)?;
+        if output.timed_out {
+            return Err(ProviderError::Keychain(
+                "security keychain delete timed out".to_owned(),
+            ));
+        }
+        if !output.success() {
+            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn read_claude_credentials() -> Result<StoredTokens, ProviderError> {
@@ -297,19 +332,12 @@ fn store_antigravity_cached(path: &Path, tokens: &AntigravityTokens) -> Result<(
 }
 
 fn data_dir() -> Result<PathBuf, ProviderError> {
-    if let Some(custom) = env::var_os("DINGO_HOME") {
-        return Ok(PathBuf::from(custom));
-    }
-    let home = env::var_os("HOME").ok_or(ProviderError::ClaudeCredentialsMissing)?;
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("dingo"))
+    crate::config::resolve_data_dir().map_err(|_| ProviderError::ClaudeCredentialsMissing)
 }
 
 fn home_path(relative: &str) -> Result<PathBuf, ProviderError> {
-    let home = env::var_os("HOME").ok_or(ProviderError::ClaudeCredentialsMissing)?;
-    Ok(PathBuf::from(home).join(relative))
+    let home = crate::config::user_home_dir().ok_or(ProviderError::ClaudeCredentialsMissing)?;
+    Ok(home.join(relative))
 }
 
 fn refresh_claude_tokens(tokens: &StoredTokens) -> Result<StoredTokens, ProviderError> {
@@ -414,6 +442,41 @@ pub fn resolve_claude_tokens() -> Result<StoredTokens, ProviderError> {
         }
     }
     Ok(tokens)
+}
+
+/// Lists the models this account can use, with the API key or subscription token that is
+/// already configured.
+pub(crate) fn fetch_claude_models() -> Result<Value, AdapterError> {
+    let api_key = env::var("ANTHROPIC_API_KEY")
+        .ok()
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty())
+        .or_else(|| read_provider_api_key("anthropic"));
+    let auth = match api_key {
+        Some(key) => vec![("x-api-key", key)],
+        None => {
+            let tokens = resolve_claude_tokens()
+                .map_err(|e| AdapterError::ExecutionFailed(e.to_string()))?;
+            vec![
+                ("authorization", format!("Bearer {}", tokens.access_token)),
+                ("anthropic-beta", "oauth-2025-04-20".to_owned()),
+            ]
+        }
+    };
+    fetch_claude_models_from("https://api.anthropic.com", &auth)
+}
+
+fn fetch_claude_models_from(
+    base_url: &str,
+    auth: &[(&str, String)],
+) -> Result<Value, AdapterError> {
+    let mut request = http_agent(3, 5)
+        .get(&format!("{base_url}/v1/models?limit=1000"))
+        .set("anthropic-version", CLAUDE_API_VERSION);
+    for (name, value) in auth {
+        request = request.set(name, value);
+    }
+    Ok(request.call().map_err(http_error)?.into_json()?)
 }
 
 /// Candidate Google OAuth clients shipped inside the `agy` binary (id, secret).
@@ -951,6 +1014,18 @@ pub fn load_api_session_history(
     Some(parsed.messages)
 }
 
+/// Claude 5 and later think even when the request has no `thinking` config, so sending the
+/// adaptive config only makes the summary readable. On older models it would turn thinking on.
+fn claude_thinks_by_default(model: &str) -> bool {
+    model
+        .strip_prefix("claude-")
+        .and_then(|rest| rest.split_once('-'))
+        .filter(|(family, _)| family.bytes().all(|b| b.is_ascii_alphabetic()))
+        .and_then(|(_, version)| version.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 5)
+}
+
 fn is_cancelled() -> bool {
     crate::tools::current_run_context()
         .and_then(|ctx| ctx.cancel_flag)
@@ -1066,6 +1141,9 @@ impl ClaudeOauthAdapter {
         }
         if let Some(level) = crate::adapter::effort_cli_arg(self.effort) {
             body["output_config"] = json!({ "effort": level });
+        }
+        if claude_thinks_by_default(&self.model) {
+            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
         }
 
         let agent = http_agent(self.http_connect_secs, self.http_read_secs);
@@ -1271,6 +1349,7 @@ impl CliAdapter for ClaudeOauthAdapter {
                     output_tokens: output,
                     cache_read_tokens: cache_read,
                     cache_write_tokens: cache_write,
+                    cumulative: false,
                 });
             }
 
@@ -1291,6 +1370,9 @@ impl CliAdapter for ClaudeOauthAdapter {
                             final_text.push_str(text);
                             final_text.push('\n');
                         }
+                    }
+                    Some("thinking" | "redacted_thinking") => {
+                        on_event(crate::adapter::claude_thinking_event(block));
                     }
                     Some("tool_use") => {
                         let id = block
@@ -1697,6 +1779,7 @@ impl CliAdapter for AntigravityAdapter {
                 });
             }
 
+            let mut thought_tokens = 0;
             if let Some(usage) = response
                 .pointer("/response/usageMetadata")
                 .or_else(|| response.get("usageMetadata"))
@@ -1709,19 +1792,22 @@ impl CliAdapter for AntigravityAdapter {
                     .get("cachedContentTokenCount")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                thought_tokens = usage
+                    .get("thoughtsTokenCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let output = usage
                     .get("candidatesTokenCount")
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
-                    + usage
-                        .get("thoughtsTokenCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                    + thought_tokens;
                 on_event(AgentEvent::Usage {
-                    input_tokens: input,
+                    // promptTokenCount includes cache hits. Dingo tracks them separately.
+                    input_tokens: input.saturating_sub(cache_read),
                     output_tokens: output,
                     cache_read_tokens: cache_read,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 });
             }
 
@@ -1732,7 +1818,13 @@ impl CliAdapter for AntigravityAdapter {
                 .cloned()
                 .unwrap_or_default();
 
-            let (visible_text, _thoughts) = split_gemini_parts(&parts);
+            let (visible_text, thoughts) = split_gemini_parts(&parts);
+            let thoughts = thoughts.trim();
+            if !thoughts.is_empty() || thought_tokens > 0 {
+                on_event(AgentEvent::Thinking {
+                    text: thoughts.to_owned(),
+                });
+            }
             if !visible_text.is_empty() {
                 on_event(AgentEvent::TextDelta {
                     text: format!("{visible_text}\n"),
@@ -1821,7 +1913,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: Default::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         }
     }
 
@@ -2165,6 +2257,8 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             AgentEvent::Usage {
+                // 50 prompt tokens, 30 of them cached.
+                input_tokens: 20,
                 cache_read_tokens: 30,
                 ..
             }
@@ -2441,6 +2535,18 @@ mod tests {
         assert!(all_text.contains("Final visible reply."));
         assert!(!all_text.contains("secret thinking"));
         assert!(!all_text.contains("thinking 2"));
+        let thoughts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Thinking { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thoughts, ["secret thinking", "thinking 2"]);
+        assert!(events.iter().all(|e| !matches!(
+            e,
+            AgentEvent::Completed { summary: Some(s) } if s.contains("thinking")
+        )));
 
         let req2_raw = captured_req2.lock().unwrap().clone();
         assert!(req2_raw.contains("\"thoughtSignature\":\"sig-xyz\""));
@@ -2594,5 +2700,106 @@ mod tests {
         assert!(req2.contains("Follow-up delta"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Answers one request with `body` and hands back the raw request.
+    fn answer_once(body: &'static str) -> (String, thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = thread::spawn(move || {
+            let mut socket = listener.accept().expect("accept").0;
+            socket
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = socket.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let _ = socket.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn native_claude_reports_thinking_without_mixing_it_into_the_answer() {
+        const REPLY: &str = r#"{"content":[{"type":"thinking","thinking":"Check the lock file.","signature":"s"},{"type":"redacted_thinking","data":"x"},{"type":"text","text":"Done."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}}"#;
+        for (model, asks_for_summary) in [("claude-opus-5-5", true), ("claude-opus-4-8", false)] {
+            let (url, server) = answer_once(REPLY);
+            let mut events = Vec::new();
+            ClaudeOauthAdapter::with_test_setup(StoredTokens::default(), url, model.to_owned())
+                .run(
+                    &AdapterRequest {
+                        prompt: "go".to_owned(),
+                        working_dir: unique_work_dir(),
+                        role_instructions: None,
+                    },
+                    &mut |e| events.push(e),
+                )
+                .expect("run");
+            let request = server.join().expect("server");
+            assert_eq!(
+                request.contains(r#""display":"summarized""#),
+                asks_for_summary,
+                "{model}"
+            );
+            let thinking = |text: &str| AgentEvent::Thinking {
+                text: text.to_owned(),
+            };
+            assert!(events.contains(&thinking("Check the lock file.")));
+            assert!(events.contains(&thinking("")));
+            assert!(events.contains(&AgentEvent::TextDelta {
+                text: "Done.\n".to_owned()
+            }));
+            assert!(events.contains(&AgentEvent::Completed {
+                summary: Some("Done.".to_owned())
+            }));
+        }
+    }
+
+    #[test]
+    fn only_models_that_already_think_get_a_thinking_config() {
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(claude_thinks_by_default(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-8",
+            "claude-sonnet-4-5-20250929",
+            "claude-3-7-sonnet-latest",
+            "opus",
+            "glm-5",
+        ] {
+            assert!(!claude_thinks_by_default(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn claude_model_list_uses_the_given_credential() {
+        let (url, server) = answer_once(r#"{"data":[{"id":"claude-opus-5-6"}]}"#);
+        let payload =
+            fetch_claude_models_from(&url, &[("x-api-key", "test-key".to_owned())]).expect("list");
+        assert_eq!(payload["data"][0]["id"], "claude-opus-5-6");
+        let request = server.join().expect("server").to_ascii_lowercase();
+        assert!(
+            request.starts_with("get /v1/models?limit=1000 "),
+            "{request}"
+        );
+        assert!(request.contains("x-api-key: test-key"));
+        assert!(request.contains("anthropic-version: "));
     }
 }

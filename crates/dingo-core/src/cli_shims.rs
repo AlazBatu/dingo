@@ -38,7 +38,7 @@ if [ -n "$DINGO_RUN_ID" ] && [ -z "${allow}" ]; then
   dingo_bin="${{DINGO_BIN:-dingo}}"
   echo "dingo: blocked direct '{name}' call inside Dingo run $DINGO_RUN_ID: it would run untracked and stay invisible in the TUI and Web UI." >&2
   echo "dingo: delegate it through Dingo instead, for example:" >&2
-  echo "  \"$dingo_bin\" dispatch --parent \"$DINGO_RUN_ID\" --worker {name} --model <model> --wait \"<task>\"" >&2
+  echo "  \"$dingo_bin\" dispatch --parent \"$DINGO_RUN_ID\" --role Hunter --wait \"<task>\"" >&2
   exit {code}
 fi
 # Outside a Dingo run: drop this directory from PATH and run the real binary.
@@ -53,6 +53,46 @@ exec {name} "$@"
     )
 }
 
+/// Returns the Windows `cmd.exe` shim for the CLI named `name`.
+///
+/// The `.cmd` extension is required for Windows PATH lookup (`PATHEXT`). Inside a Dingo run
+/// it blocks unless `DINGO_ALLOW_DIRECT_CLI` is truthy; outside a run it scans `PATH` for the
+/// first real `name.exe`, `name.com`, `name.cmd`, or `name.bat` (skipping every shim directory)
+/// and forwards all arguments via `%*`.
+pub fn shim_script_windows(name: &str) -> String {
+    format!(
+        r#"@echo off
+setlocal
+if not defined DINGO_RUN_ID goto :dingo_passthrough
+if /I "%{allow}%"=="1" goto :dingo_passthrough
+if /I "%{allow}%"=="true" goto :dingo_passthrough
+if /I "%{allow}%"=="yes" goto :dingo_passthrough
+set "dingo_bin=dingo"
+if defined DINGO_BIN set "dingo_bin=%DINGO_BIN%"
+echo dingo: blocked direct '{name}' call inside Dingo run %DINGO_RUN_ID%: it would run untracked and stay invisible in the TUI and Web UI. 1>&2
+echo dingo: delegate it through Dingo instead, for example: 1>&2
+echo   "%dingo_bin%" dispatch --parent "%DINGO_RUN_ID%" --role Hunter --wait "^<task^>" 1>&2
+exit /b {code}
+:dingo_passthrough
+set "DINGO_SHIM_DIR=%~dp0"
+set "DINGO_REAL="
+for %%D in ("%PATH:;=" "%") do call :dingo_find "%%~fD"
+if not defined DINGO_REAL exit /b 9009
+call "%DINGO_REAL%" %*
+exit /b %ERRORLEVEL%
+:dingo_find
+if defined DINGO_REAL exit /b 0
+set "DINGO_DIR=%~1"
+if /I "%DINGO_DIR%\"=="%DINGO_SHIM_DIR%" exit /b 0
+for %%E in (exe com cmd bat) do if not defined DINGO_REAL if exist "%DINGO_DIR%\{name}.%%E" set "DINGO_REAL=%DINGO_DIR%\{name}.%%E"
+exit /b 0
+"#,
+        allow = ALLOW_DIRECT_ENV,
+        name = name,
+        code = BLOCKED_EXIT_CODE,
+    )
+}
+
 /// Creates (or refreshes) the shim directory under `data_dir` and returns its path.
 pub fn ensure_shim_dir(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = data_dir.join("shims");
@@ -62,9 +102,17 @@ pub fn ensure_shim_dir(data_dir: &Path) -> io::Result<PathBuf> {
         "Dingo CLI shims; see cli_shims.rs\n",
     )?;
     for name in SHIMMED_CLIS {
-        let path = dir.join(name);
-        write_if_changed(&path, &shim_script(name))?;
-        set_executable(&path)?;
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            write_if_changed(&path, &shim_script_windows(name))?;
+        }
+        #[cfg(not(windows))]
+        {
+            let path = dir.join(name);
+            write_if_changed(&path, &shim_script(name))?;
+            set_executable(&path)?;
+        }
     }
     Ok(dir)
 }
@@ -85,11 +133,6 @@ fn set_executable(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
 }
 
-#[cfg(not(unix))]
-fn set_executable(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 fn is_shim_dir(dir: &Path) -> bool {
     dir.join(SHIM_MARKER).is_file()
 }
@@ -100,8 +143,18 @@ pub fn path_with_shims(shim_dir: &Path, current: Option<&OsStr>) -> OsString {
     if let Some(current) = current {
         dirs.extend(std::env::split_paths(current).filter(|d| d != shim_dir && !is_shim_dir(d)));
     }
-    std::env::join_paths(dirs)
-        .unwrap_or_else(|_| current.map(OsStr::to_os_string).unwrap_or_default())
+    match std::env::join_paths(dirs) {
+        Ok(joined) => joined,
+        Err(_) => {
+            // Never drop the shim directory if an existing PATH entry cannot be joined.
+            let mut fallback = shim_dir.as_os_str().to_os_string();
+            if let Some(current) = current.filter(|value| !value.is_empty()) {
+                fallback.push(if cfg!(windows) { ";" } else { ":" });
+                fallback.push(current);
+            }
+            fallback
+        }
+    }
 }
 
 /// Prefer PATH, then known install locations for agent CLIs. Never select a shim.
@@ -117,13 +170,30 @@ pub fn resolve_cli_binary(name: &str) -> PathBuf {
     install_bin_dirs()
         .into_iter()
         .filter(|dir| !is_shim_dir(dir))
-        .map(|dir| dir.join(name))
-        .find(|path| is_executable_file(path))
+        .find_map(|dir| first_executable_in_dir(&dir, name))
         .unwrap_or(found)
 }
 
+fn cli_name_candidates(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        crate::process::windows_name_candidates(name)
+    }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_owned()]
+    }
+}
+
+fn first_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    cli_name_candidates(name)
+        .into_iter()
+        .map(|candidate| dir.join(candidate))
+        .find(|path| is_executable_file(path))
+}
+
 fn resolve_cli_binary_in(name: &str, path: Option<&OsStr>) -> PathBuf {
-    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
+    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') || name.contains('\\') {
         return PathBuf::from(name);
     }
     if let Some(path) = path {
@@ -131,8 +201,7 @@ fn resolve_cli_binary_in(name: &str, path: Option<&OsStr>) -> PathBuf {
             if dir.as_os_str().is_empty() || is_shim_dir(&dir) {
                 continue;
             }
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
+            if let Some(candidate) = first_executable_in_dir(&dir, name) {
                 return candidate;
             }
         }
@@ -146,7 +215,21 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "com" | "cmd" | "bat"
+                )
+            })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
@@ -173,23 +256,43 @@ pub fn candidate_bin_dirs() -> Vec<PathBuf> {
 fn install_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let home = crate::config::user_home_dir().filter(|p| p.is_absolute());
-    let nvm = std::env::var_os("NVM_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| home.as_ref().map(|p| p.join(".nvm")));
-    if let Some(root) = nvm {
-        dirs.extend(nvm_bin_dirs(&root));
+    #[cfg(not(windows))]
+    {
+        let nvm = std::env::var_os("NVM_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.as_ref().map(|p| p.join(".nvm")));
+        if let Some(root) = nvm {
+            dirs.extend(nvm_bin_dirs(&root));
+        }
+        if let Some(home) = home {
+            for rel in [".local/bin", ".bun/bin", ".cargo/bin"] {
+                dirs.push(home.join(rel));
+            }
+        }
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
     }
-    if let Some(home) = home {
-        for rel in [".local/bin", ".bun/bin", ".cargo/bin"] {
-            dirs.push(home.join(rel));
+    #[cfg(windows)]
+    {
+        if let Some(home) = home {
+            for rel in [".local/bin", ".opencode/bin", ".bun/bin", ".cargo/bin"] {
+                dirs.push(home.join(rel));
+            }
+        }
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let base = PathBuf::from(value);
+                dirs.push(base.join("npm"));
+                dirs.push(base.join("Programs"));
+                dirs.push(base.join("Microsoft").join("WinGet").join("Links"));
+            }
         }
     }
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
     dirs
 }
 
 // A daemon started outside an interactive shell may never source nvm.sh.
+#[cfg(not(windows))]
 fn nvm_bin_dirs(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root.join("versions/node")) else {
         return Vec::new();
@@ -223,13 +326,15 @@ fn agent_cli_paths_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in dirs {
         for name in SHIMMED_CLIS {
-            let candidate = dir.join(name);
-            if !candidate.is_file() {
-                continue;
-            }
-            out.push(candidate.clone());
-            if let Ok(target) = std::fs::canonicalize(&candidate) {
-                out.push(target);
+            for candidate_name in cli_name_candidates(name) {
+                let candidate = dir.join(candidate_name);
+                if !is_executable_file(&candidate) {
+                    continue;
+                }
+                out.push(candidate.clone());
+                if let Ok(target) = std::fs::canonicalize(&candidate) {
+                    out.push(target);
+                }
             }
         }
     }
@@ -242,29 +347,21 @@ fn agent_cli_paths_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// binary for `dingo dispatch`, and a `PATH` that starts with the shim directory.
 ///
 /// `base_path` is the `PATH` the child would otherwise get. A shim directory that cannot be
-/// created only loses the guard; the child still starts.
+/// created fails closed instead of silently spawning without the CLI guard.
 pub fn apply_run_child_env(
     cmd: &mut std::process::Command,
     run_id: &str,
     data_dir: &Path,
     base_path: Option<&OsStr>,
-) {
+) -> io::Result<()> {
+    let dir = ensure_shim_dir(data_dir)?;
     cmd.env("DINGO_RUN_ID", run_id)
-        .env("DINGO_DATA_DIR", data_dir);
+        .env("DINGO_DATA_DIR", data_dir)
+        .env("PATH", path_with_shims(&dir, base_path));
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("DINGO_BIN", exe);
     }
-    match ensure_shim_dir(data_dir) {
-        Ok(dir) => {
-            cmd.env("PATH", path_with_shims(&dir, base_path));
-        }
-        Err(err) => {
-            eprintln!(
-                "dingo: cannot prepare CLI shims in {}: {err}",
-                data_dir.display()
-            );
-        }
-    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -314,7 +411,7 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("blocked direct 'claude' call"), "{stderr}");
         assert!(
-            stderr.contains("\"/opt/dingo\" dispatch --parent \"run-123\" --worker claude"),
+            stderr.contains("\"/opt/dingo\" dispatch --parent \"run-123\" --role Hunter"),
             "{stderr}"
         );
         assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -413,5 +510,90 @@ mod tests {
         // Duplicate directories do not duplicate paths.
         let twice = agent_cli_paths_in(&[bin.clone(), bin.clone()]);
         assert_eq!(twice, found);
+    }
+}
+
+#[cfg(test)]
+mod windows_shim_tests {
+    use super::*;
+
+    #[test]
+    fn windows_shim_blocks_and_names_dispatch() {
+        let script = shim_script_windows("claude");
+        assert!(script.contains("if not defined DINGO_RUN_ID goto :dingo_passthrough"));
+        assert!(script.contains("blocked direct 'claude' call inside Dingo run"));
+        assert!(
+            script.contains("\"%dingo_bin%\" dispatch --parent \"%DINGO_RUN_ID%\" --role Hunter")
+        );
+        assert!(script.contains("exit /b 126"));
+        assert!(script.contains("DINGO_ALLOW_DIRECT_CLI"));
+        // Set DINGO_BIN outside a parenthesized block so paths with `)` stay intact.
+        assert!(script.contains(
+            "set \"dingo_bin=dingo\"\nif defined DINGO_BIN set \"dingo_bin=%DINGO_BIN%\""
+        ));
+    }
+
+    #[test]
+    fn apply_run_child_env_fails_closed_when_shim_dir_cannot_be_created() {
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-shims-blocked-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("occupied");
+        std::fs::write(&not_a_dir, "file").unwrap();
+        let mut cmd = std::process::Command::new("missing-cli");
+        assert!(apply_run_child_env(&mut cmd, "run-1", &not_a_dir, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_shim_passthrough_scans_path_and_forwards_args() {
+        let script = shim_script_windows("opencode");
+        assert!(script.contains(":dingo_passthrough"));
+        assert!(script.contains("for %%D in (\"%PATH:;=\" \"%\") do call :dingo_find \"%%~fD\""));
+        assert!(script.contains("if /I \"%DINGO_DIR%\\\"==\"%DINGO_SHIM_DIR%\" exit /b 0"));
+        assert!(script.contains("for %%E in (exe com cmd bat)"));
+        assert!(script.contains("call \"%DINGO_REAL%\" %*"));
+        assert!(script.contains("if not defined DINGO_REAL exit /b 9009"));
+        // Uses the same shim name for lookup and no shell interpolation of arguments.
+        assert!(script.contains("%DINGO_DIR%\\opencode.%%E"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_shim_dir_writes_cmd_wrappers_on_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-shims-win-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let shims = ensure_shim_dir(&dir).expect("ensure shim dir");
+        for name in SHIMMED_CLIS {
+            let cmd = shims.join(format!("{name}.cmd"));
+            assert!(cmd.is_file(), "missing {}", cmd.display());
+            assert!(!shims.join(name).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_prefers_exe_over_cmd_on_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "dingo-resolve-win-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(dir.join("claude.exe"), "stub").unwrap();
+        let resolved = resolve_cli_binary_in("claude", Some(dir.as_os_str()));
+        assert_eq!(resolved, dir.join("claude.exe"));
+        std::fs::remove_file(dir.join("claude.exe")).unwrap();
+        let resolved = resolve_cli_binary_in("claude", Some(dir.as_os_str()));
+        assert_eq!(resolved, dir.join("claude.cmd"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

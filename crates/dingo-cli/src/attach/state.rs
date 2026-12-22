@@ -21,8 +21,8 @@ impl RoleFilter {
     pub fn label(self) -> String {
         match self {
             Self::All => "All".to_owned(),
-            Self::Worker => dingo_core::role_display_name("worker"),
-            Self::Reviewer => dingo_core::role_display_name("reviewer"),
+            Self::Worker => dingo_core::role_display_name("hunter"),
+            Self::Reviewer => dingo_core::role_display_name("watchdog"),
             Self::Verify => "Verify".to_owned(),
         }
     }
@@ -33,13 +33,13 @@ impl RoleFilter {
             Self::Worker => match entry {
                 ChatEntry::User(_) | ChatEntry::Status { .. } => true,
                 ChatEntry::AgentText { role, .. } | ChatEntry::Tool { role, .. } => {
-                    role != "reviewer"
+                    dingo_core::role_id_for_name(role) != "watchdog"
                 }
                 ChatEntry::Verify { .. } => false,
             },
             Self::Reviewer => match entry {
                 ChatEntry::AgentText { role, .. } | ChatEntry::Tool { role, .. } => {
-                    role == "reviewer"
+                    dingo_core::role_id_for_name(role) == "watchdog"
                 }
                 ChatEntry::Status {
                     tag: StatusTag::Error,
@@ -534,7 +534,7 @@ impl AttachState {
     /// Sends `req` to the daemon, surfacing failures in the UI instead of
     /// silently dropping them. A broken pipe flips the client into the
     /// reconnect state.
-    pub(crate) fn send_or_warn(&mut self, writer: &mut UnixStream, req: &ClientRequest) -> bool {
+    pub(crate) fn send_or_warn(&mut self, writer: &mut LocalStream, req: &ClientRequest) -> bool {
         match send_request_checked(writer, req) {
             Ok(()) => {
                 if self.status_msg.take().is_some() {
@@ -745,11 +745,12 @@ impl AttachState {
         self.dirty = true;
     }
 
-    /// Backend and model the next new orchestrator session will use.
+    /// Backend and model the next new Alpha session will use.
     pub(crate) fn new_session_target_label(&self) -> String {
         let (worker, model) = self
             .role_models
-            .get("orchestrator")
+            .get("alpha")
+            .or_else(|| self.role_models.get("orchestrator"))
             .cloned()
             .unwrap_or((None, None));
         let worker = worker.unwrap_or(self.default_worker);
@@ -839,7 +840,7 @@ impl AttachState {
         save_last_selected_run(data_dir, &self.project_root, &run_id);
     }
 
-    pub(crate) fn ensure_selected_loaded(&mut self, writer: &mut UnixStream) {
+    pub(crate) fn ensure_selected_loaded(&mut self, writer: &mut LocalStream) {
         if let Some(run_id) = self.selected_run_id() {
             self.persist_selected_run();
             self.touch_buffer(&run_id);
@@ -856,7 +857,7 @@ impl AttachState {
         }
     }
 
-    pub(crate) fn rebuild_visible_runs(&mut self, writer: &mut UnixStream) {
+    pub(crate) fn rebuild_visible_runs(&mut self, writer: &mut LocalStream) {
         self.bind_draft_key();
         let prev_id = self
             .selected_run_id()
@@ -974,7 +975,7 @@ impl AttachState {
         super::keys::sync_session_search(self);
     }
 
-    pub(crate) fn toggle_all_projects(&mut self, writer: &mut UnixStream) {
+    pub(crate) fn toggle_all_projects(&mut self, writer: &mut LocalStream) {
         self.show_all_projects = !self.show_all_projects;
         self.rebuild_visible_runs(writer);
         let dir_name = self
@@ -994,7 +995,7 @@ impl AttachState {
         });
     }
 
-    pub(crate) fn apply_server_message(&mut self, msg: ServerMessage, writer: &mut UnixStream) {
+    pub(crate) fn apply_server_message(&mut self, msg: ServerMessage, writer: &mut LocalStream) {
         match msg {
             ServerMessage::SessionToolResult { .. }
             | ServerMessage::Pong
@@ -1223,10 +1224,10 @@ impl AttachState {
                 worker,
                 model,
             } => {
-                let role_key = role.to_ascii_lowercase();
+                let role_key = dingo_core::role_id_for_name(&role).to_ascii_lowercase();
                 self.role_models
                     .insert(role_key.clone(), (worker, model.clone()));
-                if role_key == "orchestrator" {
+                if role_key == "alpha" {
                     if let Some(w) = worker {
                         self.default_worker = w;
                         self.worker_override = None;
@@ -1544,6 +1545,10 @@ impl AttachState {
                 if !self.all_runs.iter().any(|r| r.id == run_id) {
                     let created = RunRecord {
                         routing: None,
+                        bot_id: None,
+                        bot_revision_id: None,
+                        project_id: None,
+                        trigger: None,
                         id: run_id.to_owned(),
                         project_root: self.project_root.clone(),
                         parent_run_id: parent_run_id.clone(),
@@ -1559,6 +1564,7 @@ impl AttachState {
                         cache_write_tokens: 0,
                         session_id: None,
                         compacted_context: None,
+                        context_used: None,
                         created_at_ms: 0,
                         updated_at_ms: 0,
                         summary: None,
@@ -1633,6 +1639,7 @@ impl AttachState {
                         output_tokens,
                         cache_read_tokens,
                         cache_write_tokens,
+                        ..
                     },
                 ..
             } => {

@@ -20,7 +20,7 @@ pub(crate) enum EvalAction {
     Run {
         /// Path to the TOML evaluation suite file.
         suite: PathBuf,
-        /// Worker backend override (`claude`, `opencode`, `claude-oauth`, `antigravity`, `agy`).
+        /// Backend override (`claude`, `opencode`, `claude-oauth`, `antigravity`, `agy`).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Optional model override for the worker.
@@ -91,8 +91,8 @@ fn eval_run(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let (default_worker, default_model) = config.resolve_role_with_file(cwd, "worker");
-    let default_effort = config.resolve_effort("worker");
+    let (default_worker, default_model) = config.resolve_role_with_file(cwd, "hunter");
+    let default_effort = config.resolve_effort("hunter");
     let worker_kind = worker_override.unwrap_or(default_worker);
     let effective_model = model_override.or(default_model.as_deref());
     let adapter = adapter_for_with_model_effort(worker_kind, effective_model, default_effort);
@@ -146,7 +146,7 @@ fn eval_check(
     let case = EvalCase {
         name: metrics.run_id.clone(),
         prompt: String::new(),
-        role: "worker".to_owned(),
+        role: "hunter".to_owned(),
         verify: Vec::new(),
         expect_status: Some(expect_status.to_owned()),
         max_tool_calls: max_tools,

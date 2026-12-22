@@ -1,0 +1,392 @@
+name: Package (manual)
+
+# Manual packaging only. This workflow never publishes, creates a release,
+# pushes tags or uploads anywhere except the GitHub Actions artifact store.
+on:
+  workflow_dispatch:
+    inputs:
+      sign_macos:
+        description: "Require macOS Developer ID signing + notarization (fails if Apple secrets are missing)"
+        type: boolean
+        default: false
+      sign_windows:
+        description: "Require Windows Authenticode signing (fails if certificate secrets are missing)"
+        type: boolean
+        default: false
+      artifact_label:
+        description: "Optional artifact name suffix ([A-Za-z0-9][A-Za-z0-9._-]{0,31})"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate workflow helpers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install workflow test dependency
+        run: python -m pip install "PyYAML>=6,<7"
+      - name: Test workflows and packaging helpers
+        run: python scripts/ci/test_ci_helpers.py
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos
+            bundles: app,dmg
+          - os: ubuntu-latest
+            platform: linux
+            bundles: deb,appimage
+          - os: windows-latest
+            platform: windows
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop -> desktop/target
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Prepare build metadata
+        id: prep
+        run: >
+          python scripts/ci/package_artifacts.py prepare
+          --config desktop/tauri.conf.json
+          --label "${{ inputs.artifact_label }}"
+          --platform "${{ matrix.platform }}"
+          --sign-macos "${{ inputs.sign_macos }}"
+          --sign-windows "${{ inputs.sign_windows }}"
+      - name: Build CLI release
+        run: cargo build --release --locked -p dingo-cli
+      - name: Smoke test CLI release (CLI, daemon, web, staged sidecar, clean install)
+        run: python scripts/ci/smoke.py --binary target/release/dingo --suite cli,daemon,web,sidecar,clean-install
+      - name: Archive CLI (always unsigned)
+        run: >
+          python scripts/ci/package_artifacts.py archive-cli
+          --binary target/release/dingo
+          --out-dir dist
+          --version "${{ steps.prep.outputs.version }}"
+          --platform "${{ matrix.platform }}"
+          --arch "${{ steps.prep.outputs.arch }}"
+          --label "${{ inputs.artifact_label }}"
+
+      - name: Validate macOS signing secrets (fail closed)
+        if: ${{ runner.os == 'macOS' && inputs.sign_macos }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python scripts/ci/package_artifacts.py require-signing --platform macos
+
+      - name: Validate Windows signing secrets and prepare certificate (fail closed)
+        if: ${{ runner.os == 'Windows' && inputs.sign_windows }}
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          python scripts/ci/package_artifacts.py require-signing --platform windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE.Trim())
+          $pfx = Join-Path $env:RUNNER_TEMP 'dingo-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, $bytes)
+          $secure = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+          if (-not $cert -or -not $cert.Thumbprint) { throw 'Failed to import the Windows signing certificate.' }
+          "DINGO_SIGNING_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $config = @{
+            bundle = @{
+              windows = @{
+                certificateThumbprint = $cert.Thumbprint
+                digestAlgorithm = 'sha256'
+                timestampUrl = 'http://timestamp.digicert.com'
+              }
+            }
+          } | ConvertTo-Json -Depth 6
+          $configPath = Join-Path $env:RUNNER_TEMP 'tauri-windows-signing.json'
+          Set-Content -Path $configPath -Value $config -Encoding UTF8
+          "TAURI_SIGNING_CONFIG=$configPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build unsigned desktop bundle (macOS)
+        if: ${{ runner.os == 'macOS' && !inputs.sign_macos }}
+        working-directory: desktop
+        run: cargo tauri build --bundles app,dmg
+
+      - name: Build signed and notarized desktop bundle (macOS)
+        if: ${{ runner.os == 'macOS' && inputs.sign_macos }}
+        working-directory: desktop
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: cargo tauri build --bundles app,dmg
+
+      - name: Build desktop bundle (Linux)
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        run: cargo tauri build --bundles deb,appimage
+
+      - name: Build unsigned desktop bundle (Windows)
+        if: ${{ runner.os == 'Windows' && !inputs.sign_windows }}
+        working-directory: desktop
+        run: cargo tauri build --bundles nsis
+
+      - name: Build signed desktop bundle (Windows)
+        if: ${{ runner.os == 'Windows' && inputs.sign_windows }}
+        working-directory: desktop
+        run: cargo tauri build --bundles nsis --config "$env:TAURI_SIGNING_CONFIG"
+
+      - name: Smoke packaged sidecar (macOS)
+        if: runner.os == 'macOS'
+        run: >
+          python scripts/ci/smoke.py
+          --binary target/release/dingo
+          --suite sidecar
+          --package-root desktop/target/release/bundle/macos/Dingo.app
+
+      - name: Extract Linux deb for sidecar smoke
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          deb="$(find desktop/target/release/bundle/deb -name '*.deb' -type f | head -n 1)"
+          test -n "$deb"
+          extract_dir="$RUNNER_TEMP/dingo-deb-extract"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          dpkg-deb -x "$deb" "$extract_dir"
+          echo "DINGO_DEB_EXTRACT=$extract_dir" >> "$GITHUB_ENV"
+
+      - name: Smoke packaged sidecar (Linux)
+        if: runner.os == 'Linux'
+        run: >
+          python scripts/ci/smoke.py
+          --binary target/release/dingo
+          --suite sidecar
+          --package-root "$DINGO_DEB_EXTRACT"
+
+      - name: Smoke packaged sidecar (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          python scripts/ci/smoke.py
+          --binary target/release/dingo
+          --suite sidecar
+          --package-root desktop/target/release
+
+      - name: Collect DMG
+        if: runner.os == 'macOS'
+        run: >
+          python scripts/ci/package_artifacts.py collect
+          --kind dmg
+          --src desktop/target/release/bundle
+          --out-dir dist
+          --version "${{ steps.prep.outputs.version }}"
+          --platform macos
+          --arch "${{ steps.prep.outputs.arch }}"
+          --label "${{ inputs.artifact_label }}"
+          --signed "${{ steps.prep.outputs.desktop_signed }}"
+
+      - name: Collect NSIS installer
+        if: runner.os == 'Windows'
+        run: >
+          python scripts/ci/package_artifacts.py collect
+          --kind nsis
+          --src desktop/target/release/bundle
+          --out-dir dist
+          --version "${{ steps.prep.outputs.version }}"
+          --platform windows
+          --arch "${{ steps.prep.outputs.arch }}"
+          --label "${{ inputs.artifact_label }}"
+          --signed "${{ steps.prep.outputs.desktop_signed }}"
+
+      - name: Collect deb package
+        if: runner.os == 'Linux'
+        run: >
+          python scripts/ci/package_artifacts.py collect
+          --kind deb
+          --src desktop/target/release/bundle
+          --out-dir dist
+          --version "${{ steps.prep.outputs.version }}"
+          --platform linux
+          --arch "${{ steps.prep.outputs.arch }}"
+          --label "${{ inputs.artifact_label }}"
+          --signed "${{ steps.prep.outputs.desktop_signed }}"
+
+      - name: Collect AppImage
+        if: runner.os == 'Linux'
+        run: >
+          python scripts/ci/package_artifacts.py collect
+          --kind appimage
+          --src desktop/target/release/bundle
+          --out-dir dist
+          --version "${{ steps.prep.outputs.version }}"
+          --platform linux
+          --arch "${{ steps.prep.outputs.arch }}"
+          --label "${{ inputs.artifact_label }}"
+          --signed "${{ steps.prep.outputs.desktop_signed }}"
+
+      - name: Verify macOS signature and notarization
+        if: ${{ runner.os == 'macOS' && inputs.sign_macos }}
+        run: |
+          set -euo pipefail
+          app="desktop/target/release/bundle/macos/Dingo.app"
+          test -d "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          sign_info="$(codesign -dv --verbose=4 "$app" 2>&1)"
+          echo "$sign_info"
+          if echo "$sign_info" | grep -q 'Signature=adhoc'; then
+            echo "error: ad-hoc signature is not a signed release build" >&2
+            exit 1
+          fi
+          echo "$sign_info" | grep -q 'Authority=Developer ID Application' || {
+            echo "error: app is not signed with a Developer ID Application certificate" >&2
+            exit 1
+          }
+          xcrun stapler validate "$app"
+          spctl --assess --type execute -vv "$app"
+          dmg="$(find dist -maxdepth 1 -name '*.dmg' -type f | head -n 1)"
+          test -n "$dmg"
+          codesign --verify --verbose=2 "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature -v "$dmg"
+
+      - name: Verify Windows Authenticode signatures
+        if: ${{ runner.os == 'Windows' && inputs.sign_windows }}
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -Path 'dist' -Filter '*.exe' -File)
+          if ($installers.Count -eq 0) { throw 'No Windows installer found to verify.' }
+          foreach ($file in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature is not valid for $($file.Name): $($sig.Status)"
+            }
+            if (-not $sig.SignerCertificate) {
+              throw "No signer certificate found for $($file.Name)."
+            }
+            Write-Host "Verified $($file.Name) signer: $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Write build and signing metadata
+        run: >
+          python scripts/ci/package_artifacts.py metadata
+          --out "dist/BUILD-METADATA-${{ matrix.platform }}.json"
+          --platform "${{ matrix.platform }}"
+          --arch "${{ steps.prep.outputs.arch }}"
+          --version "${{ steps.prep.outputs.version }}"
+          --label "${{ inputs.artifact_label }}"
+          --signed "${{ steps.prep.outputs.desktop_signed }}"
+          --signing-verified "${{ steps.prep.outputs.desktop_signed }}"
+          --note "Packaged sidecar smoke test passed on the native runner."
+
+      - name: Write per-platform checksums
+        run: >
+          python scripts/ci/package_artifacts.py checksums
+          --dir dist
+          --output "dist/SHA256SUMS-${{ matrix.platform }}.txt"
+
+      - name: Verify per-platform checksums
+        run: python scripts/ci/package_artifacts.py verify --manifest "dist/SHA256SUMS-${{ matrix.platform }}.txt"
+
+      - name: Upload platform artifacts and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: dingo-packages-${{ matrix.platform }}-${{ steps.prep.outputs.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove temporary Windows signing material
+        if: ${{ always() && runner.os == 'Windows' && inputs.sign_windows }}
+        shell: pwsh
+        run: |
+          Remove-Item -Force (Join-Path $env:RUNNER_TEMP 'dingo-signing.pfx') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $env:RUNNER_TEMP 'tauri-windows-signing.json') -ErrorAction SilentlyContinue
+          if ($env:DINGO_SIGNING_THUMBPRINT) {
+            Remove-Item -Path "Cert:\CurrentUser\My\$env:DINGO_SIGNING_THUMBPRINT" -Force -ErrorAction SilentlyContinue
+          }
+
+  collect:
+    name: Collect checksums and signing status
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dingo-packages-*
+          path: dist
+          merge-multiple: true
+      - name: Verify per-platform checksums
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          manifests=(dist/SHA256SUMS-*.txt)
+          if [ "${#manifests[@]}" -eq 0 ]; then
+            echo "error: no per-platform checksum manifests downloaded" >&2
+            exit 1
+          fi
+          for manifest in "${manifests[@]}"; do
+            python scripts/ci/package_artifacts.py verify --manifest "$manifest"
+          done
+      - name: Write signing status summary
+        run: python scripts/ci/package_artifacts.py signing-summary --dir dist --output dist/SIGNING-STATUS.txt
+      - name: Write combined checksums
+        run: python scripts/ci/package_artifacts.py checksums --dir dist --output dist/SHA256SUMS.txt
+      - name: Verify combined checksums
+        run: python scripts/ci/package_artifacts.py verify --manifest dist/SHA256SUMS.txt
+      - name: Upload combined packages, metadata and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: dingo-packages-all
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

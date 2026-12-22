@@ -66,6 +66,9 @@ pub struct InboxState {
     pub next_seq: u64,
     /// Pending messages, in no guaranteed order; consumers sort by `enqueued_seq`.
     pub messages: Vec<InboxMessage>,
+    /// Delivery receipts survive drain and daemon restart. No message bodies retained.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    delivered_children: std::collections::BTreeMap<String, u64>,
 }
 
 /// Returns `<data_dir>/inbox/<run_id>.json` without touching the filesystem.
@@ -87,6 +90,7 @@ pub fn load_inbox(data_dir: &Path, run_id: &str) -> io::Result<InboxState> {
                 run_id: run_id.to_string(),
                 next_seq: 1,
                 messages: Vec::new(),
+                delivered_children: Default::default(),
             });
         }
         Err(err) => {
@@ -153,6 +157,20 @@ pub fn enqueue_message_with_status(
         return Ok((existing.clone(), false));
     }
 
+    if let Some(&enqueued_seq) = state.delivered_children.get(id) {
+        return Ok((
+            InboxMessage {
+                id: id.into(),
+                run_id: run_id.into(),
+                lane,
+                enqueued_seq,
+                body: body.into(),
+                wake_on_restart,
+                created_at_ms: now_ms,
+            },
+            false,
+        ));
+    }
     let enqueued_seq = state.next_seq;
     let message = InboxMessage {
         id: id.to_string(),
@@ -190,6 +208,13 @@ pub fn drain_steer_messages(data_dir: &Path, run_id: &str) -> io::Result<Vec<Inb
     }
 
     drained.sort_by_key(|message| message.enqueued_seq);
+    drained.retain(|m| {
+        !m.id.starts_with("child-completed-")
+            || state
+                .delivered_children
+                .insert(m.id.clone(), m.enqueued_seq)
+                .is_none()
+    });
     state.messages = remaining;
     persist(data_dir, &state)?;
     Ok(drained)
@@ -220,6 +245,74 @@ pub fn pop_next_queue_message(data_dir: &Path, run_id: &str) -> io::Result<Optio
     let popped = state.messages.remove(index);
     persist(data_dir, &state)?;
     Ok(Some(popped))
+}
+
+/// Disarms `wake_on_restart` on all pending `Steer` messages for `run_id`.
+///
+/// Called when a wake-triggered follow-up turn fails before draining its inbox so a
+/// permanent error cannot trap the daemon in a self-wake restart storm.
+pub fn disarm_wake_on_restart(data_dir: &Path, run_id: &str) -> io::Result<usize> {
+    if !inbox_path(data_dir, run_id)?.exists() {
+        return Ok(0);
+    }
+    let _lock = lock_inbox(data_dir, run_id)?;
+    let mut state = load_inbox(data_dir, run_id)?;
+    let mut disarmed = 0usize;
+    for msg in &mut state.messages {
+        if msg.lane == DeliveryLane::Steer && msg.wake_on_restart {
+            msg.wake_on_restart = false;
+            disarmed += 1;
+        }
+    }
+    if disarmed > 0 {
+        persist(data_dir, &state)?;
+    }
+    Ok(disarmed)
+}
+
+/// Removes pending `child-completed-<id>` steer notices for children already inspected
+/// via `read_subagent`, recording delivery receipts so duplicate notices are never re-queued.
+pub fn acknowledge_child_completions(
+    data_dir: &Path,
+    parent_run_id: &str,
+    child_ids: &[String],
+) -> io::Result<usize> {
+    if child_ids.is_empty() || !inbox_path(data_dir, parent_run_id)?.exists() {
+        return Ok(0);
+    }
+    let _lock = lock_inbox(data_dir, parent_run_id)?;
+    let mut state = load_inbox(data_dir, parent_run_id)?;
+    let mut acked = 0usize;
+    let target_ids: std::collections::HashSet<String> = child_ids
+        .iter()
+        .map(|id| format!("child-completed-{id}"))
+        .collect();
+    let mut kept = Vec::with_capacity(state.messages.len());
+    for msg in state.messages.drain(..) {
+        if msg.lane == DeliveryLane::Steer && target_ids.contains(&msg.id) {
+            state
+                .delivered_children
+                .entry(msg.id)
+                .or_insert(msg.enqueued_seq);
+            acked += 1;
+        } else {
+            kept.push(msg);
+        }
+    }
+    let mut recorded = false;
+    for id in &target_ids {
+        if !state.delivered_children.contains_key(id) {
+            let seq = state.next_seq;
+            state.next_seq = seq.saturating_add(1);
+            state.delivered_children.insert(id.clone(), seq);
+            recorded = true;
+        }
+    }
+    state.messages = kept;
+    if acked > 0 || recorded {
+        persist(data_dir, &state)?;
+    }
+    Ok(acked)
 }
 
 /// Counts pending messages per lane, returned as `(steer_count, queue_count)`.
@@ -291,13 +384,7 @@ struct InboxLock {
 
 impl Drop for InboxLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        crate::process::unlock_file(&self.file);
     }
 }
 
@@ -310,14 +397,7 @@ fn lock_inbox(data_dir: &Path, run_id: &str) -> io::Result<InboxLock> {
     let mut opts = fs::OpenOptions::new();
     opts.create(true).read(true).write(true);
     let file = opts.open(&lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    crate::process::lock_file_exclusive(&file)?;
     Ok(InboxLock { file })
 }
 
@@ -693,6 +773,30 @@ mod tests {
     }
 
     #[test]
+    fn completed_child_does_not_wake_parent_after_delivery() {
+        let temp = TempDir::new("child-receipt");
+        let send = || {
+            enqueue_message_with_status(
+                temp.path(),
+                "parent",
+                "child-completed-1",
+                DeliveryLane::Steer,
+                "finished",
+                true,
+                1,
+            )
+            .unwrap()
+            .1
+        };
+        assert!(send());
+        assert_eq!(
+            drain_steer_messages(temp.path(), "parent").unwrap().len(),
+            1
+        );
+        assert!(!send());
+        assert!(list_wake_on_restart_runs(temp.path()).unwrap().is_empty());
+    }
+    #[test]
     fn duplicate_message_id_is_idempotent() {
         let temp = TempDir::new("idempotent");
         let first = enqueue(
@@ -1004,5 +1108,51 @@ mod tests {
         let mut ids: Vec<String> = state.messages.iter().map(|m| m.id.clone()).collect();
         ids.sort();
         assert_eq!(ids, (0..8).map(|i| format!("msg-{i}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn disarm_wake_on_restart_and_acknowledge_child_completions() {
+        let temp = TempDir::new("ack-disarm");
+        enqueue_message(
+            temp.path(),
+            "parent-1",
+            "child-completed-c1",
+            DeliveryLane::Steer,
+            "done c1",
+            true,
+            1,
+        )
+        .unwrap();
+        enqueue_message(
+            temp.path(),
+            "parent-1",
+            "child-completed-c2",
+            DeliveryLane::Steer,
+            "done c2",
+            true,
+            2,
+        )
+        .unwrap();
+        let acked = acknowledge_child_completions(temp.path(), "parent-1", &["c1".into()]).unwrap();
+        assert_eq!(acked, 1);
+        let (_, inserted) = enqueue_message_with_status(
+            temp.path(),
+            "parent-1",
+            "child-completed-c1",
+            DeliveryLane::Steer,
+            "done c1 again",
+            true,
+            3,
+        )
+        .unwrap();
+        assert!(!inserted);
+
+        let disarmed = disarm_wake_on_restart(temp.path(), "parent-1").unwrap();
+        assert_eq!(disarmed, 1);
+        let state = load_inbox(temp.path(), "parent-1").unwrap();
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].id, "child-completed-c2");
+        assert!(!state.messages[0].wake_on_restart);
+        assert!(list_wake_on_restart_runs(temp.path()).unwrap().is_empty());
     }
 }

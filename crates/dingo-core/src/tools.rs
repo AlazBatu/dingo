@@ -1,12 +1,13 @@
 //! Local agent toolset (`read`, `write`, `edit`, `bash`, `grep`, `glob`, `load_skill`, `learn_skill`, `spawn_subagent`) and per-provider tool schemas.
 
+use crate::transport::LocalStream;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(all(test, unix))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,19 +20,23 @@ use regex::Regex;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::adapter::{adapter_for, CliKind};
+use crate::actor::{ActorContext, Capability};
+use crate::adapter::{adapter_for, AgentEvent, CliKind};
 use crate::config::{
     create_role, discover_roles, load_role_instructions, resolve_data_dir, ProjectConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::engine::{execute_run, RunOptions, RunProgress, RunStatus};
+use crate::engine::{RunOptions, RunProgress, RunStatus};
 use crate::hooks::{run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig};
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
-    evaluate_permission_in_workspace, load_permission_policy, preview_tool_input, ApprovalCallback,
-    ApprovalRequest, PermissionDecision, PermissionPolicy,
+    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy,
+    preview_tool_input, ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision,
+    PermissionMode, PermissionPolicy,
 };
-use crate::process::{run_command_capture, RunCommandOptions};
+use crate::process::{
+    run_command_capture, shell_command, shell_program_and_args, RunCommandOptions,
+};
 use crate::read_proof::{self, ReadProofTracker};
 use crate::repomap::build_repo_map;
 use crate::server::{is_daemon_running, socket_path, ClientRequest, ServerMessage};
@@ -50,9 +55,9 @@ pub struct ToolRunContext {
     pub data_dir: PathBuf,
     pub project_root: PathBuf,
     pub read_only: bool,
-    /// Alpha (orchestrator) delegate-only lock: file mutation tools are denied
-    /// while shell and delegation stay available.
-    pub delegate_only: bool,
+    /// Identity and authority of the actor driving this run (delegate-only Alpha, a bot
+    /// child, or a human user).
+    pub actor: ActorContext,
     pub max_tool_calls: u32,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub permission_policy: PermissionPolicy,
@@ -66,7 +71,7 @@ impl std::fmt::Debug for ToolRunContext {
             .field("data_dir", &self.data_dir)
             .field("project_root", &self.project_root)
             .field("read_only", &self.read_only)
-            .field("delegate_only", &self.delegate_only)
+            .field("delegate_only", &self.actor.delegate_only)
             .field("max_tool_calls", &self.max_tool_calls)
             .field("cancel_flag", &self.cancel_flag)
             .field("permission_policy", &self.permission_policy)
@@ -542,6 +547,10 @@ fn is_pure_read_only_tool(name: &str) -> bool {
             | "load_skill"
             | "read_subagent"
             | "wait_subagent"
+            | "read_board"
+            | "list_bots"
+            | "list_runs"
+            | "read_run_logs"
             | "list_roles"
             | "list_workflows"
             | "todo_read"
@@ -551,13 +560,23 @@ fn is_pure_read_only_tool(name: &str) -> bool {
     )
 }
 
-/// File-mutating tools blocked for Alpha in delegate-only mode. `bash` stays
-/// allowed for `dingo dispatch`, `git status`, and role/soul CLI commands.
-fn is_file_mutation_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "write" | "edit" | "patch" | "multi_edit" | "apply_patch"
+/// Protected control paths for the current run (data dir, `.dingo/`, skills, roles).
+fn control_paths(ctx: &ToolRunContext) -> ControlPaths {
+    ControlPaths::new(
+        &ctx.data_dir,
+        &ctx.project_root,
+        crate::config::user_home_dir().as_deref(),
     )
+}
+
+/// `true` when the MCP server marks the requested tool `readOnlyHint: true`.
+fn mcp_call_is_read_only(working_dir: &Path, input: &Value) -> bool {
+    let server = input.get("server").and_then(Value::as_str).map(str::trim);
+    let tool = input.get("tool").and_then(Value::as_str).map(str::trim);
+    let (Some(server), Some(tool)) = (server, tool) else {
+        return false;
+    };
+    with_mcp_pool(working_dir, |pool| pool.tool_is_read_only(server, tool)).unwrap_or(false)
 }
 
 fn active_permission_policy() -> PermissionPolicy {
@@ -566,12 +585,24 @@ fn active_permission_policy() -> PermissionPolicy {
         .unwrap_or_default()
 }
 
+// Native file tools run inside Dingo itself, outside the child process sandbox.
+fn protected_database_files() -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    current_run_context()
+        .filter(|ctx| !ctx.actor.has(Capability::Admin))
+        .map(|ctx| crate::sandbox::database_files(&ctx.data_dir))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 fn check_denied_path(
     policy: &PermissionPolicy,
     working_dir: &Path,
     raw_path: &str,
     resolved: &Path,
 ) -> Result<(), String> {
+    if protected_database_files()?.contains(resolved) {
+        return Err("permission denied: protected Dingo database".into());
+    }
     if let Some(rule) = policy
         .matching_deny_raw_path_rule_in_workspace(raw_path, working_dir)
         .or_else(|| policy.matching_deny_path_rule(resolved, working_dir))
@@ -643,21 +674,38 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             };
         }
 
-        if ctx.delegate_only && is_file_mutation_tool(name) {
+        if let Some(reason) = actor_tool_denial(
+            &ctx.actor,
+            &ctx.permission_policy,
+            working_dir,
+            &control_paths(ctx),
+            name,
+            input,
+        ) {
             precheck_rejection = Some(ToolOutput {
-                output: format!(
-                    "tool '{name}' is disabled for Alpha (orchestrator) in delegate-only mode; delegate changes with spawn_subagent or dingo dispatch, or enable Solo mode ([defaults].alpha_solo = true / DINGO_ALPHA_SOLO=1)"
-                ),
+                output: clip_output(&reason),
                 is_error: true,
             });
-        } else if ctx.read_only && !is_pure_read_only_tool(name) {
+        } else if ctx.read_only
+            && !is_pure_read_only_tool(name)
+            && !(crate::store::board::TOOLS.contains(&name)
+                && ctx.permission_policy.allow.iter().any(|s| s == name))
+        {
             precheck_rejection = Some(ToolOutput {
                 output: format!("tool '{name}' is disabled in read-only plan mode"),
                 is_error: true,
             });
         } else {
-            match evaluate_permission_in_workspace(&ctx.permission_policy, working_dir, name, input)
+            let mut decision =
+                evaluate_permission_in_workspace(&ctx.permission_policy, working_dir, name, input);
+            if matches!(decision, PermissionDecision::Ask(_))
+                && ctx.permission_policy.mode == PermissionMode::Auto
+                && name == "mcp_call_tool"
+                && mcp_call_is_read_only(working_dir, input)
             {
+                decision = PermissionDecision::Allow;
+            }
+            match decision {
                 PermissionDecision::Allow => {}
                 PermissionDecision::Deny(reason) => {
                     precheck_rejection = Some(ToolOutput {
@@ -672,6 +720,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
                         tool_name: name.to_owned(),
                         summary: summary.clone(),
                         input_preview: preview_tool_input(input),
+                        input_json: input.to_string(),
                     };
                     match &ctx.approval_handler {
                         Some(handler) => {
@@ -772,6 +821,13 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "spawn_subagent" => tool_spawn_subagent(working_dir, input),
             "read_subagent" => tool_read_subagent(input),
             "wait_subagent" => tool_wait_subagent(input),
+            name if crate::store::board::TOOLS.contains(&name) => tool_board(name, input),
+            "list_bots" => tool_list_bots(),
+            "create_routine" => tool_create_routine(input),
+            "save_bot" => tool_save_bot(input),
+            "delete_bot" => tool_delete_bot(input),
+            "list_runs" => tool_list_runs(input),
+            "read_run_logs" => tool_read_run_logs(input),
             "mcp_list_tools" => tool_mcp_list_tools(working_dir, input),
             "list_roles" => tool_list_roles(working_dir),
             "create_role" => tool_create_role(working_dir, input),
@@ -1240,6 +1296,13 @@ fn tool_write(working_dir: &Path, input: &Value) -> Result<String, String> {
     let resolved = resolve_path(working_dir, path)?;
     let policy = active_permission_policy();
     check_denied_path(&policy, working_dir, path, &resolved)?;
+    if let Some(ctx) = current_run_context() {
+        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved) {
+            return Err(format!(
+                "permission denied: actors without Admin cannot write to protected control path '{path}'"
+            ));
+        }
+    }
     if let Some(parent) = resolved.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create parent dir: {e}"))?;
     }
@@ -1293,6 +1356,13 @@ fn tool_edit(working_dir: &Path, input: &Value) -> Result<String, String> {
     let resolved = resolve_path(working_dir, path)?;
     let policy = active_permission_policy();
     check_denied_path(&policy, working_dir, path, &resolved)?;
+    if let Some(ctx) = current_run_context() {
+        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved) {
+            return Err(format!(
+                "permission denied: actors without Admin cannot write to protected control path '{path}'"
+            ));
+        }
+    }
     let occurrences = {
         let lock = path_write_lock(&resolved);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1367,10 +1437,6 @@ const MAX_BASH_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_GLOB_RESULTS: usize = 300;
 
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String> {
     let cfg = load_effective_project_config(working_dir)?;
     if cfg.hooks.post_edit.is_empty() {
@@ -1378,7 +1444,7 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
     }
 
     let file_str = edited_file.to_string_lossy();
-    let quoted_file = shell_single_quote(file_str.as_ref());
+    let quoted_file = crate::process::shell_quote_file_ref(file_str.as_ref());
     let run_context = current_run_context();
     let project_root = run_context
         .as_ref()
@@ -1401,10 +1467,8 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
             continue;
         }
         let expanded = trimmed.replace("{file}", &quoted_file);
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(&expanded)
-            .current_dir(working_dir)
+        let mut cmd = shell_command(&expanded);
+        cmd.current_dir(working_dir)
             .env("DINGO_EDITED_FILE", file_str.as_ref());
         if let Some(target) = &shared_target {
             cmd.env("CARGO_TARGET_DIR", target);
@@ -1487,16 +1551,18 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
             extra_writable.push(target.clone());
         }
     }
+    let (shell_program, shell_command_args) = shell_program_and_args(command);
     let (shell, shell_args) = crate::sandbox::wrap_shell_command(
         sandbox_cfg.mode,
         sandbox_cfg.network,
         working_dir,
         &extra_writable,
-        "sh",
-        &["-c".to_owned(), command.to_owned()],
-    );
+        &shell_program,
+        &shell_command_args,
+    )
+    .map_err(|err| format!("cannot run sandboxed command: {err}"))?;
 
-    let mut cmd = Command::new(shell);
+    let mut cmd = crate::process::command_from_shell_parts(&shell, &shell_args);
     cmd.env_clear();
     for (k, v) in crate::security::safe_bash_env() {
         cmd.env(k, v);
@@ -1506,19 +1572,20 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
     } else if let Some(existing) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         cmd.env("CARGO_TARGET_DIR", existing);
     }
-    cmd.args(shell_args).current_dir(working_dir);
+    cmd.current_dir(working_dir);
     crate::sandbox::apply_process_sandbox(&mut cmd, sandbox_cfg.mode, working_dir, &extra_writable);
     let cancel_flag = if let Some(ctx) = current_run_context() {
         let base_path = crate::security::safe_bash_env()
             .into_iter()
-            .find(|(k, _)| k == "PATH")
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
             .map(|(_, v)| std::ffi::OsString::from(v));
         crate::cli_shims::apply_run_child_env(
             &mut cmd,
             &ctx.run_id,
             &ctx.data_dir,
             base_path.as_deref(),
-        );
+        )
+        .map_err(|err| format!("cannot prepare CLI shims: {err}"))?;
         ctx.cancel_flag
     } else {
         None
@@ -1648,7 +1715,7 @@ fn build_workspace_walker(
     search_root: &Path,
     max_depth: usize,
     policy: PermissionPolicy,
-) -> ignore::Walk {
+) -> Result<ignore::Walk, String> {
     let mut builder = WalkBuilder::new(search_root);
     builder
         .standard_filters(false)
@@ -1686,7 +1753,11 @@ fn build_workspace_walker(
     }
 
     let base_owned = base.to_path_buf();
+    let databases = protected_database_files()?;
     builder.filter_entry(move |entry| {
+        if databases.contains(entry.path()) {
+            return false;
+        }
         if entry.depth() == 0 {
             return true;
         }
@@ -1704,7 +1775,7 @@ fn build_workspace_walker(
         true
     });
 
-    builder.build()
+    Ok(builder.build())
 }
 
 fn is_probably_binary(path: &Path) -> bool {
@@ -1757,7 +1828,7 @@ fn tool_grep(working_dir: &Path, input: &Value) -> Result<String, String> {
     }
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in build_workspace_walker(&base, &resolved, 12, policy.clone()) {
+    for entry in build_workspace_walker(&base, &resolved, 12, policy.clone())? {
         let Ok(entry) = entry else { continue };
         if entry.depth() == 0 || entry.path_is_symlink() {
             continue;
@@ -1869,7 +1940,7 @@ fn tool_glob(working_dir: &Path, input: &Value) -> Result<String, String> {
     let base = fs::canonicalize(working_dir).unwrap_or_else(|_| clean_path(working_dir));
     let mut matches = Vec::new();
 
-    for entry in build_workspace_walker(&base, &resolved, 16, policy.clone()) {
+    for entry in build_workspace_walker(&base, &resolved, 16, policy.clone())? {
         let Ok(entry) = entry else { continue };
         if entry.depth() == 0 || entry.path_is_symlink() {
             continue;
@@ -2025,8 +2096,8 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("worker")
-        .to_owned();
+        .map(crate::role_id_for_name)
+        .unwrap_or_else(|| "hunter".to_owned());
     let wait = input.get("wait").and_then(Value::as_bool).unwrap_or(true);
     let no_review = input
         .get("no_review")
@@ -2038,7 +2109,20 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         .unwrap_or(false);
 
     let ctx = current_run_context();
+    if ctx.is_some()
+        && (worker_override.is_some()
+            || input.get("model").is_some()
+            || input.get("effort").is_some())
+    {
+        return Err("delegated tasks must use role routing".into());
+    }
     let parent_run_id = ctx.as_ref().map(|c| c.run_id.clone());
+    // Children never inherit `Admin`: a spawned subagent is always a `child_of` the current
+    // actor, so Alpha (or any bot) can never escalate to Admin through delegation.
+    let child_actor = ctx
+        .as_ref()
+        .map(|c| ActorContext::child_of(&c.actor))
+        .unwrap_or_else(|| ActorContext::child_of(&ActorContext::user()));
     let project_root = ctx
         .as_ref()
         .map(|c| c.project_root.clone())
@@ -2066,17 +2150,27 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     let config = ProjectConfig::load_from_dir(&project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let active_worker = worker_override
-        .unwrap_or_else(|| config.resolve_role_with_file(&project_root, &role_name).0);
+    let overrides = crate::config::load_persisted_role_overrides(&data_dir);
+    let (role_worker, model) =
+        crate::config::resolve_role_with_overrides(&config, &project_root, &overrides, &role_name);
+    let active_worker = worker_override.unwrap_or(role_worker);
+    let effort =
+        crate::config::resolve_effort_with_overrides(&config, &overrides, None, &role_name);
+    let routing = crate::config::RoleModelConfig {
+        worker: Some(active_worker),
+        model: model.clone(),
+        effort,
+    };
     let active_reviewer = if no_review {
         None
     } else {
         config.defaults.reviewer
     };
     let options = RunOptions {
+        actor: child_actor,
         role_instructions: load_role_instructions(&project_root, &role_name)
-            .or_else(|| load_role_instructions(&project_root, "worker")),
-        reviewer_instructions: load_role_instructions(&project_root, "reviewer"),
+            .or_else(|| load_role_instructions(&project_root, "hunter")),
+        reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
         permission_policy: load_permission_policy(&project_root),
         approval_handler: active_approval,
         project_root,
@@ -2095,34 +2189,52 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     };
 
     if !wait {
+        let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+        let initial = crate::engine::create_queued_run(&store, &options, Some(routing))
+            .map_err(|e| e.to_string())?;
+        let child_run_id = initial.id.clone();
+        let thread_data_dir = data_dir.clone();
         thread::spawn(move || {
-            if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
-                let worker_adapter = adapter_for(options.worker);
+            if let Ok(store) = SqliteStore::open(&thread_data_dir.join("state.db")) {
+                let worker_adapter = crate::adapter::adapter_for_with_effort(
+                    options.worker,
+                    model.as_deref(),
+                    effort,
+                    &config.timeouts,
+                );
                 let reviewer_adapter = options.reviewer.map(adapter_for);
-                let _ = execute_run(
+                let _ = crate::engine::execute_queued_run_with_routing(
                     &store,
                     worker_adapter.as_ref(),
                     reviewer_adapter.as_deref(),
                     &options,
+                    initial,
                     &mut |_| {},
                 );
             }
         });
         return Ok(json!({
-            "status": "started",
+            "child_run_id": child_run_id,
+            "status": "queued",
             "waited": false
         })
         .to_string());
     }
 
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let worker_adapter = adapter_for(options.worker);
+    let worker_adapter = crate::adapter::adapter_for_with_effort(
+        options.worker,
+        model.as_deref(),
+        effort,
+        &config.timeouts,
+    );
     let reviewer_adapter = options.reviewer.map(adapter_for);
-    let record = execute_run(
+    let record = crate::engine::execute_run_with_routing(
         &store,
         worker_adapter.as_ref(),
         reviewer_adapter.as_deref(),
         &options,
+        Some(routing),
         &mut |_| {},
     )
     .map_err(|e| e.to_string())?;
@@ -2151,7 +2263,7 @@ fn spawn_via_daemon(
     wait: bool,
 ) -> Result<String, String> {
     let sock = socket_path(data_dir);
-    let stream = UnixStream::connect(&sock)
+    let stream = LocalStream::connect(&sock)
         .map_err(|e| format!("cannot connect to daemon at {}: {e}", sock.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let mut writer = stream
@@ -2159,6 +2271,8 @@ fn spawn_via_daemon(
         .map_err(|e| format!("cannot clone daemon socket: {e}"))?;
 
     let req = ClientRequest::Start {
+        bot_id: None,
+        trigger: None,
         project_root: project_root.to_path_buf(),
         prompt: prompt.clone(),
         worker,
@@ -2169,9 +2283,16 @@ fn spawn_via_daemon(
         role_name: Some(role_name),
         isolated_worktree: isolated,
         model: None,
+        effort: None,
         soul: None,
     };
-    let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let req_id = format!("spawn-{}", Uuid::new_v4());
+    let envelope = crate::server::ClientEnvelope {
+        req_id: Some(req_id.clone()),
+        protocol_version: Some(crate::server::PROTOCOL_VERSION),
+        request: req,
+    };
+    let line = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     writeln!(writer, "{line}").map_err(|e| format!("failed to send start command: {e}"))?;
     writer.flush().map_err(|e| e.to_string())?;
 
@@ -2184,11 +2305,22 @@ fn spawn_via_daemon(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<ServerMessage>(trimmed) else {
+        let Ok(env) = serde_json::from_str::<crate::server::ServerEnvelope>(trimmed) else {
             continue;
         };
 
-        match msg {
+        match env.message {
+            ServerMessage::Started { run_id } if env.req_id.as_deref() == Some(req_id.as_str()) => {
+                child_id = Some(run_id.clone());
+                if !wait {
+                    return Ok(json!({
+                        "child_run_id": run_id,
+                        "status": "running",
+                        "waited": false
+                    })
+                    .to_string());
+                }
+            }
             ServerMessage::Progress {
                 run_id,
                 progress:
@@ -2226,7 +2358,7 @@ fn spawn_via_daemon(
                     .to_string());
                 }
             }
-            ServerMessage::Error { message } => {
+            ServerMessage::Error { message } if env.req_id.as_deref() == Some(req_id.as_str()) => {
                 return Err(message);
             }
             _ => {}
@@ -2243,7 +2375,7 @@ fn resolve_data_dir_for_tool() -> Result<PathBuf, String> {
     resolve_data_dir().map_err(|e| e.to_string())
 }
 
-fn format_run_inspection(run: &RunRecord) -> Value {
+pub(crate) fn format_run_inspection(run: &RunRecord) -> Value {
     let diff_stat = match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
         (Some(base), Some(branch)) => {
             diff_worktree_branch(&run.project_root, base, branch, true).ok()
@@ -2254,7 +2386,7 @@ fn format_run_inspection(run: &RunRecord) -> Value {
     json!({
         "run_id": run.id,
         "parent_run_id": run.parent_run_id,
-        "role_name": run.role_name,
+        "role_name": crate::role_display_name(&run.role_name),
         "status": run.status.as_str(),
         "worker": run.worker.binary_name(),
         "branch": run.branch_name,
@@ -2269,6 +2401,7 @@ fn format_run_inspection(run: &RunRecord) -> Value {
 fn tool_read_subagent(input: &Value) -> Result<String, String> {
     let data_dir = resolve_data_dir_for_tool()?;
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let ctx = current_run_context();
 
     if let Some(run_id) = input
         .get("run_id")
@@ -2280,20 +2413,360 @@ fn tool_read_subagent(input: &Value) -> Result<String, String> {
             .find_run_by_prefix(run_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("subagent run '{run_id}' not found"))?;
+        if let Some(parent_ctx) = ctx.as_ref() {
+            if run.parent_run_id.as_deref() == Some(parent_ctx.run_id.as_str())
+                && crate::parent_notify::is_child_completion_status(run.status)
+            {
+                let _ = crate::inbox::acknowledge_child_completions(
+                    &data_dir,
+                    &parent_ctx.run_id,
+                    std::slice::from_ref(&run.id),
+                );
+            }
+        }
         return serde_json::to_string_pretty(&format_run_inspection(&run))
             .map_err(|e| e.to_string());
     }
 
-    let ctx = current_run_context().ok_or_else(|| {
+    let ctx = ctx.ok_or_else(|| {
         "missing string field 'run_id' (and no active parent run context)".to_owned()
     })?;
     let children = store
         .list_children(&ctx.run_id)
         .map_err(|e| e.to_string())?;
+    let terminal_ids: Vec<String> = children
+        .iter()
+        .filter(|c| crate::parent_notify::is_child_completion_status(c.status))
+        .map(|c| c.id.clone())
+        .collect();
+    if !terminal_ids.is_empty() {
+        let _ = crate::inbox::acknowledge_child_completions(&data_dir, &ctx.run_id, &terminal_ids);
+    }
     let inspected: Vec<Value> = children.iter().map(format_run_inspection).collect();
     serde_json::to_string_pretty(&json!({
         "parent_run_id": ctx.run_id,
         "children": inspected,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn tool_board(name: &str, input: &Value) -> Result<String, String> {
+    let ctx = current_run_context().ok_or("missing run context")?;
+    let bot = ctx
+        .actor
+        .bot_id
+        .as_deref()
+        .ok_or("persistent bot required")?;
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    store
+        .board_tool(&ctx.run_id, bot, name, input.clone())
+        .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+}
+
+fn tool_list_bots() -> Result<String, String> {
+    let data_dir = resolve_data_dir_for_tool()?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let revs = store.bot_revisions(None).map_err(|e| e.to_string())?;
+    let bots: Vec<Value> = revs
+        .into_iter()
+        .map(|r| {
+            json!({
+                "bot_id": r.bot_id,
+                "name": r.profile.name,
+                "role": crate::role_display_name(&r.profile.role),
+                "color": r.profile.color,
+                "avatar": r.profile.avatar,
+                "instructions": r.profile.instructions,
+                "skills": r.profile.skills,
+                "version": r.version,
+                "read_only": r.profile.read_only,
+                "ask": r.profile.ask,
+                "archived": r.profile.archived,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "bots": bots })).map_err(|e| e.to_string())
+}
+
+pub(crate) const DELETE_BOT_DESCRIPTION: &str = "Delete a persistent bot by exact id only when the user requests it. Removes profile revisions and project bindings. Requires approval. Alpha cannot be deleted.";
+
+fn tool_delete_bot(input: &Value) -> Result<String, String> {
+    let ctx = current_run_context().ok_or("missing run context")?;
+    let id = get_str(input, "id")?.trim().to_ascii_lowercase();
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let deleted = store
+        .change_bot(&ctx.actor, crate::store::profiles::BotChange::Delete { id })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"bot_id": deleted.bot_id, "status": deleted.status}).to_string())
+}
+
+fn tool_create_routine(input: &Value) -> Result<String, String> {
+    let ctx = current_run_context().ok_or("No session")?;
+    if ctx.actor.bot_id.as_deref() != Some("alpha") {
+        return Err("Only Alpha may create routines".into());
+    }
+    let db = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let id = db
+        .alpha_routine(&ctx.run_id, input.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"id":id,"created":true}).to_string())
+}
+fn tool_save_bot(input: &Value) -> Result<String, String> {
+    let data_dir = resolve_data_dir_for_tool()?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let actor = current_run_context()
+        .map(|c| c.actor)
+        .unwrap_or_else(crate::actor::ActorContext::user);
+    let id = get_str(input, "id")?.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err("missing non-empty 'id'".to_owned());
+    }
+    let existing = store.bot_snapshot(&id, None).ok();
+    let base = existing.as_ref().map(|r| r.id);
+    let mut profile =
+        existing
+            .map(|r| r.profile)
+            .unwrap_or_else(|| crate::store::profiles::Profile {
+                name: String::new(),
+                role: "hunter".to_owned(),
+                avatar: "none".to_owned(),
+                color: "#4a9eff".to_owned(),
+                instructions: String::new(),
+                soul: String::new(),
+                skills: Vec::new(),
+                routing: crate::config::RoleModelConfig::default(),
+                ask: false,
+                read_only: false,
+                projects: Vec::new(),
+                archived: false,
+            });
+    if let Some(name) = input.get("name").and_then(Value::as_str) {
+        profile.name = name.trim().to_owned();
+    }
+    if profile.name.is_empty() {
+        return Err("missing non-empty 'name' for new bot".to_owned());
+    }
+    if let Some(role) = input.get("role").and_then(Value::as_str) {
+        profile.role = crate::role_id_for_name(role);
+    }
+    if let Some(instructions) = input.get("instructions").and_then(Value::as_str) {
+        profile.instructions = instructions.to_owned();
+    }
+    if let Some(color) = input.get("color").and_then(Value::as_str) {
+        profile.color = color.trim().to_owned();
+    }
+    if let Some(avatar) = input.get("avatar").and_then(Value::as_str) {
+        profile.avatar = avatar.trim().to_owned();
+    }
+    if let Some(soul) = input.get("soul").and_then(Value::as_str) {
+        profile.soul = soul.to_owned();
+    }
+    if let Some(arr) = input.get("skills").and_then(Value::as_array) {
+        profile.skills = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(ro) = input.get("read_only").and_then(Value::as_bool) {
+        profile.read_only = ro;
+    }
+    if let Some(ask) = input.get("ask").and_then(Value::as_bool) {
+        profile.ask = ask;
+    }
+    let rev = store
+        .change_bot(
+            &actor,
+            crate::store::profiles::BotChange::Save {
+                id: id.clone(),
+                base,
+                profile: Box::new(profile),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&json!({
+        "bot_id": rev.bot_id,
+        "revision_id": rev.id,
+        "version": rev.version,
+        "status": rev.status,
+        "author": rev.author,
+        "profile": rev.profile,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn tool_list_runs(input: &Value) -> Result<String, String> {
+    let data_dir = resolve_data_dir_for_tool()?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 50) as usize)
+        .unwrap_or(20);
+    let include_subagents = input
+        .get("include_subagents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status_filter = input
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let bot_filter = input
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let fetched = store
+        .list_runs(limit.saturating_mul(4).min(200))
+        .map_err(|e| e.to_string())?;
+    let runs: Vec<Value> = fetched
+        .into_iter()
+        .filter(|r| {
+            if !include_subagents
+                && (r.parent_run_id.is_some() || r.trigger.as_deref() == Some("subagent"))
+            {
+                return false;
+            }
+            if let Some(ref bot) = bot_filter {
+                let matches = r
+                    .bot_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(bot))
+                    || (bot == "alpha"
+                        && r.bot_id.is_none()
+                        && crate::role_id_for_name(&r.role_name) == "alpha"
+                        && r.parent_run_id.is_none());
+                if !matches {
+                    return false;
+                }
+            }
+            if let Some(ref want) = status_filter {
+                if want == "active" {
+                    return matches!(
+                        r.status,
+                        crate::engine::RunStatus::Queued
+                            | crate::engine::RunStatus::Running
+                            | crate::engine::RunStatus::Verifying
+                            | crate::engine::RunStatus::Reviewing
+                    );
+                }
+                return r.status.as_str().eq_ignore_ascii_case(want);
+            }
+            true
+        })
+        .take(limit)
+        .map(|r| {
+            let short_id: String = r.id.chars().take(8).collect();
+            let proj = r
+                .project_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace");
+            let prompt: String = r
+                .prompt
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
+            json!({
+                "id": r.id,
+                "short_id": short_id,
+                "name": r.name,
+                "role": crate::role_display_name(&r.role_name),
+                "bot_id": r.bot_id,
+                "trigger": r.trigger,
+                "status": r.status.as_str(),
+                "project": proj,
+                "prompt": prompt,
+                "summary": r.summary,
+                "updated_at_ms": r.updated_at_ms,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "runs": runs })).map_err(|e| e.to_string())
+}
+
+fn tool_read_run_logs(input: &Value) -> Result<String, String> {
+    let run_id = get_str(input, "run_id")?.trim();
+    if run_id.is_empty() {
+        return Err("missing non-empty 'run_id'".to_owned());
+    }
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 120) as usize)
+        .unwrap_or(40);
+    let data_dir = resolve_data_dir_for_tool()?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id}' not found"))?;
+    let mut all_events = store.list_events(&run.id).map_err(|e| e.to_string())?;
+    // The caller is a model. Another model's reasoning is for people only.
+    all_events.retain(|ev| !matches!(ev.event, AgentEvent::Thinking { .. }));
+    let start = all_events.len().saturating_sub(limit);
+    let entries: Vec<Value> = all_events[start..]
+        .iter()
+        .map(|ev| {
+            let (kind, text) = match &ev.event {
+                AgentEvent::TextDelta { text } => {
+                    ("text", text.chars().take(600).collect::<String>())
+                }
+                AgentEvent::ToolCall { name, input } => (
+                    "tool_call",
+                    format!(
+                        "{name} {}",
+                        input.to_string().chars().take(240).collect::<String>()
+                    ),
+                ),
+                AgentEvent::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                } => (
+                    if *is_error {
+                        "tool_error"
+                    } else {
+                        "tool_result"
+                    },
+                    format!("{name}: {}", output.chars().take(320).collect::<String>()),
+                ),
+                AgentEvent::Completed { summary } => (
+                    "completed",
+                    summary
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(400)
+                        .collect::<String>(),
+                ),
+                AgentEvent::Failed { message } => {
+                    ("failed", message.chars().take(400).collect::<String>())
+                }
+                AgentEvent::Started { model, .. } => (
+                    "started",
+                    format!("model={}", model.as_deref().unwrap_or("default")),
+                ),
+                AgentEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } => ("usage", format!("in={input_tokens} out={output_tokens}")),
+                AgentEvent::Thinking { .. } | AgentEvent::Unknown => ("unknown", String::new()),
+            };
+            json!({ "seq": ev.seq, "role": crate::role_display_name(&ev.role), "kind": kind, "text": text })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({
+        "run": format_run_inspection(&run),
+        "events_total": all_events.len(),
+        "events": entries,
     }))
     .map_err(|e| e.to_string())
 }
@@ -2678,7 +3151,7 @@ fn tool_list_roles(working_dir: &Path) -> Result<String, String> {
         .unwrap_or_else(|| working_dir.to_path_buf());
     let roles = discover_roles(&project_root);
     serde_json::to_string_pretty(&json!({
-        "built_in": ["orchestrator", "worker", "reviewer"],
+        "built_in": ["Alpha", "Hunter", "Scout", "Watchdog"],
         "roles": roles,
     }))
     .map_err(|e| e.to_string())
@@ -2747,8 +3220,8 @@ fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String>
         );
     };
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(&command).current_dir(working_dir);
+    let mut cmd = shell_command(&command);
+    cmd.current_dir(working_dir);
     if !target_path.is_empty() {
         cmd.env("DINGO_DIAG_PATH", target_path);
     }
@@ -3121,12 +3594,10 @@ fn tool_memory_search(working_dir: &Path, input: &Value) -> Result<String, Strin
         .map(|n| usize::try_from(n).unwrap_or(10).clamp(1, 50))
         .unwrap_or(10);
 
-    let entries = if query.is_empty() {
-        store.list_memories(&project_root, kind, limit)
-    } else {
-        store.search_memories(&project_root, query, kind, limit)
-    }
-    .map_err(|e| e.to_string())?;
+    let bot = current_run_context().and_then(|c| c.actor.bot_id);
+    let entries = store
+        .recall(&project_root, bot.as_deref(), query, kind, limit, false)
+        .map_err(|e| e.to_string())?;
 
     let compact: Vec<Value> = entries
         .into_iter()
@@ -3134,6 +3605,8 @@ fn tool_memory_search(working_dir: &Path, input: &Value) -> Result<String, Strin
             json!({
                 "id": e.id,
                 "kind": e.kind.as_str(),
+                "bot_id": e.bot_id,
+                "source": e.source,
                 "title": e.title,
                 "tags": e.tags,
                 "files": e.files,
@@ -3152,10 +3625,11 @@ fn tool_memory_search(working_dir: &Path, input: &Value) -> Result<String, Strin
 }
 
 fn tool_memory_get(working_dir: &Path, input: &Value) -> Result<String, String> {
-    let (store, _, _) = resolve_memory_store(working_dir)?;
+    let (store, root, _) = resolve_memory_store(working_dir)?;
+    let bot = current_run_context().and_then(|c| c.actor.bot_id);
     let id = parse_memory_id(input)?;
     let entry = store
-        .get_memory(id)
+        .visible_memory(&root, bot.as_deref(), id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("memory #{id} not found"))?;
     let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
@@ -3218,11 +3692,21 @@ fn tool_memory_save(working_dir: &Path, input: &Value) -> Result<String, String>
         .unwrap_or(false);
     let replacing_id = input.get("id").and_then(Value::as_i64);
 
-    let budget_status = if kind != MemoryKind::Handoff {
-        let cfg = crate::config::ProjectConfig::load_from_dir(&project_root)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+    use crate::store::scoped::{Note, Scope};
+    let bot = current_run_context().and_then(|c| c.actor.bot_id);
+    let scope = match input.get("scope").and_then(Value::as_str) {
+        None if bot.is_some() => Scope::BotProject,
+        None | Some("project") => Scope::Project,
+        Some("bot_project") => Scope::BotProject,
+        Some("bot") => Scope::Bot,
+        Some("global") if current_run_context().is_none() => Scope::Global,
+        _ => return Err("unsupported memory scope or global write requires user".into()),
+    };
+    let cfg = crate::config::ProjectConfig::load_from_dir(&project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let budget_status = if matches!(scope, Scope::Project) && kind != MemoryKind::Handoff {
         Some(crate::memory::check_curated_memory_budget(
             &store,
             &project_root,
@@ -3235,26 +3719,24 @@ fn tool_memory_save(working_dir: &Path, input: &Value) -> Result<String, String>
         None
     };
 
-    let entry = if let Some(id) = replacing_id {
-        store
-            .update_memory(id, kind, title, body, &tags, &files, pinned)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("memory #{id} not found for update"))?
-    } else {
-        store
-            .add_memory(
-                &project_root,
-                run_id.as_deref(),
+    let entry = store
+        .write_note(
+            &project_root,
+            bot.as_deref(),
+            run_id.as_deref(),
+            scope,
+            Note {
                 kind,
                 title,
                 body,
-                &tags,
-                &files,
+                tags: &tags,
+                files: &files,
                 pinned,
-            )
-            .map_err(|e| e.to_string())?
-    };
-
+            },
+            cfg.memory.curated_budget_chars,
+            replacing_id,
+        )
+        .map_err(|e| e.to_string())?;
     let mut value = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
     if let (Some(obj), Some(budget)) = (value.as_object_mut(), budget_status) {
         obj.insert(
@@ -3270,8 +3752,19 @@ fn tool_memory_save(working_dir: &Path, input: &Value) -> Result<String, String>
 }
 
 fn tool_memory_delete(working_dir: &Path, input: &Value) -> Result<String, String> {
-    let (store, _, _) = resolve_memory_store(working_dir)?;
+    let (store, root, _) = resolve_memory_store(working_dir)?;
+    let bot = current_run_context().and_then(|c| c.actor.bot_id);
     let id = parse_memory_id(input)?;
+    let entry = store
+        .visible_memory(&root, bot.as_deref(), id)
+        .map_err(|e| e.to_string())?
+        .ok_or("memory not visible")?;
+    if entry.project_root.as_os_str().is_empty()
+        && entry.bot_id.is_none()
+        && current_run_context().is_some()
+    {
+        return Err("only user can delete global memory".into());
+    }
     let deleted = store.delete_memory(id).map_err(|e| e.to_string())?;
     if !deleted {
         return Err(format!("memory #{id} not found"));
@@ -3353,7 +3846,7 @@ fn tool_session_search(working_dir: &Path, input: &Value) -> Result<String, Stri
         sessions.push(json!({
             "id": run.id,
             "name": run.display_name(),
-            "role": run.role_name,
+            "role": crate::role_display_name(&run.role_name),
             "status": run.status.as_str(),
             "worker": run.worker,
             "updated_at": crate::clock::format_timestamp_with_relative(run.updated_at_ms),
@@ -3523,10 +4016,9 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Clear, self-contained task specification for the child subagent." },
-                    "worker": { "type": "string", "description": "Optional backend: claude, opencode, claude-oauth, antigravity." },
-                    "role": { "type": "string", "description": "Optional role name (defaults to worker)." },
+                    "role": { "type": "string", "description": "Optional role name (defaults to Hunter)." },
                     "wait": { "type": "boolean", "description": "Wait for child completion and return summary (default true)." },
-                    "no_review": { "type": "boolean", "description": "Skip reviewer gate for this child run." },
+                    "no_review": { "type": "boolean", "description": "Skip Watchdog review gate for this child run." },
                     "isolated": { "type": "boolean", "description": "Create a separate dedicated worktree/branch instead of sharing the session worktree (default false)." }
                 },
                 "required": ["prompt"],
@@ -3648,7 +4140,7 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                     "scope": { "type": "string", "description": "'project' (default) or 'global'." },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional worker, optional no_review (default true), optional isolated (default false).",
+                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional worker backend, optional no_review (default true), optional isolated (default false).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -3741,6 +4233,7 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
             "input_schema": {
                 "type": "object",
                 "properties": {
+                    "scope":{"type":"string","enum":["bot","project","bot_project"],"description":"Default bot_project. Use bot for portable expertise, project to share with teammates."},
                     "id": { "type": "integer", "description": "Optional existing memory ID to update/consolidate in place." },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
@@ -3776,7 +4269,63 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                 "required": ["query"],
             }
         }),
-    ]
+        json!({
+            "name": "list_bots",
+            "description": "List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active versions.",
+            "input_schema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "delete_bot",
+            "description": DELETE_BOT_DESCRIPTION,
+            "input_schema": {"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}
+        }),
+        json!({
+            "name": "save_bot",
+            "description": "Create or update a persistent Dingo bot definition (not a temporary subagent).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Lowercase bot id ([a-z0-9_-])." },
+                    "name": { "type": "string" },
+                    "role": { "type": "string" },
+                    "instructions": { "type": "string" },
+                    "color": { "type": "string" },
+                    "avatar": { "type": "string" },
+                    "soul": { "type": "string" },
+                    "skills": { "type": "array", "items": { "type": "string" } },
+                    "read_only": { "type": "boolean" },
+                    "ask": { "type": "boolean" }
+                },
+                "required": ["id"],
+            }
+        }),
+        json!({
+            "name": "list_runs",
+            "description": "List active or recent Dingo sessions (root sessions by default, including legacy Alpha runs).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string" },
+                    "bot_id": { "type": "string" },
+                    "include_subagents": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                },
+                "required": [],
+            }
+        }),
+        json!({
+            "name": "read_run_logs",
+            "description": "Read metadata and recent event logs for a Dingo session by ID or prefix.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["run_id"],
+            }
+        }),
+    ].into_iter().chain(crate::store::board::schemas("input_schema")).chain([crate::store::routines::schema("input_schema")]).collect()
 }
 
 /// Returns the tool list in Gemini `functionDeclarations` format.
@@ -4056,7 +4605,56 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
             }),
             &["query"],
         ),
-    ]
+        gemini_def(
+            "list_bots",
+            "List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active versions.",
+            json!({}),
+            &[],
+        ),
+        gemini_def(
+            "delete_bot",
+            DELETE_BOT_DESCRIPTION,
+            json!({"id":{"type":"string"}}),
+            &["id"],
+        ),
+        gemini_def(
+            "save_bot",
+            "Create or update a persistent Dingo bot definition (not a temporary subagent).",
+            json!({
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "role": { "type": "string" },
+                "instructions": { "type": "string" },
+                "color": { "type": "string" },
+                "avatar": { "type": "string" },
+                "soul": { "type": "string" },
+                "skills": { "type": "array", "items": { "type": "string" } },
+                "read_only": { "type": "boolean" },
+                "ask": { "type": "boolean" }
+            }),
+            &["id"],
+        ),
+        gemini_def(
+            "list_runs",
+            "List active or recent Dingo sessions (root sessions by default, including legacy Alpha runs).",
+            json!({
+                "status": { "type": "string" },
+                "bot_id": { "type": "string" },
+                "include_subagents": { "type": "boolean" },
+                "limit": { "type": "integer" }
+            }),
+            &[],
+        ),
+        gemini_def(
+            "read_run_logs",
+            "Read metadata and recent event logs for a Dingo session by ID or prefix.",
+            json!({
+                "run_id": { "type": "string" },
+                "limit": { "type": "integer" }
+            }),
+            &["run_id"],
+        ),
+    ].into_iter().chain(crate::store::board::schemas("parameters")).chain([crate::store::routines::schema("parameters")]).collect()
 }
 
 #[cfg(test)]
@@ -4265,7 +4863,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let read_out = execute_tool(&dir.0, "read", &json!({ "path": "notes.txt" }));
@@ -4289,7 +4887,7 @@ mod tests {
             data_dir: dir.0.clone(),
             project_root: dir.0.clone(),
             read_only: false,
-            delegate_only: true,
+            actor: crate::actor::ActorContext::alpha(),
             max_tool_calls: 20,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
@@ -4304,18 +4902,254 @@ mod tests {
             let out = execute_tool(&dir.0, blocked, &json!({}));
             assert!(out.is_error, "{blocked} should be rejected");
             assert!(out.output.contains("delegate-only mode"), "{}", out.output);
+            crate::role_names::assert_alpha_label(&out.output);
         }
         assert!(!dir.0.join("new.txt").exists());
 
-        let shell_out = execute_tool(&dir.0, "bash", &json!({ "command": "echo shell-ok" }));
+        let shell_out = execute_tool(&dir.0, "bash", &json!({ "command": "ls" }));
         assert!(!shell_out.is_error, "{}", shell_out.output);
-        assert!(shell_out.output.contains("shell-ok"));
+        assert!(shell_out.output.contains("notes.txt"));
+
+        // Delegate-only bash is restricted: a plain `echo` (not on the safe list) is denied
+        // with an actionable message.
+        let echo_out = execute_tool(&dir.0, "bash", &json!({ "command": "echo shell-ok" }));
+        assert!(echo_out.is_error, "echo must be denied for Alpha");
+        assert!(
+            echo_out.output.contains("dingo dispatch"),
+            "{}",
+            echo_out.output
+        );
+    }
+
+    fn run_ctx_for(dir: &Path, data_dir: &Path, actor: ActorContext) -> ToolRunContext {
+        ToolRunContext {
+            run_id: "actor-run".to_owned(),
+            data_dir: data_dir.to_path_buf(),
+            project_root: dir.to_path_buf(),
+            read_only: false,
+            actor,
+            max_tool_calls: 50,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        }
+    }
+
+    #[test]
+    fn native_tools_hide_runtime_database_under_project_root() {
+        let dir = TempDirGuard::new("dingo-native-db");
+        let data = dir.0.join("runtime");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("state.db"), "private_marker").unwrap();
+        fs::write(data.join("state.db-wal"), "private_marker").unwrap();
+        let _ctx = enter_run_context(run_ctx_for(
+            &dir.0,
+            &data,
+            ActorContext::child_of(&ActorContext::alpha()),
+        ));
+        for path in ["runtime/state.db", "runtime/state.db-wal"] {
+            assert!(execute_tool(&dir.0, "read", &json!({"path":path})).is_error);
+        }
+        let search = execute_tool(&dir.0, "grep", &json!({"pattern":"private_marker"}));
+        assert!(
+            !search.is_error && !search.output.contains("runtime/state.db"),
+            "{}",
+            search.output
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_agent_processes_cannot_access_runtime_database() {
+        use crate::sandbox::{enter_sandbox, sandbox_external_cli_command, SandboxMode};
+        let dir = TempDirGuard::new("dingo-db-policy");
+        let data = dir.0.join("runtime directory");
+        let workspace = data.join("bots/hunter/workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let db = data.join("state.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE marker(v INTEGER); INSERT INTO marker VALUES(1)")
+            .unwrap();
+        std::os::unix::fs::symlink(&db, workspace.join("alias")).unwrap();
+        let _ctx = enter_run_context(run_ctx_for(
+            &workspace,
+            &data,
+            ActorContext::child_of(&ActorContext::alpha()),
+        ));
+        for mode in [
+            SandboxMode::Off,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::ReadOnly,
+        ] {
+            let _sandbox = enter_sandbox(mode, vec![data.clone()], Default::default());
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .current_dir(&workspace)
+                .arg("-c")
+                .arg(
+                    r#"
+                echo allowed > ordinary.txt || exit 10
+                for file in "$1/state.db" alias; do
+                    /bin/cat "$file" && exit 11
+                    /usr/bin/sqlite3 "$file" 'UPDATE marker SET v=2' && exit 12
+                done
+                for suffix in -wal -shm -journal; do
+                    (echo test > "$1/state.db$suffix") && exit 13
+                done
+                exit 0
+            "#,
+                )
+                .arg("probe")
+                .arg(&data);
+            let result = sandbox_external_cli_command(command, "opencode", &workspace)
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{mode:?}: {result:?}");
+            assert_eq!(
+                fs::read_to_string(workspace.join("ordinary.txt")).unwrap(),
+                "allowed\n"
+            );
+            assert_eq!(
+                conn.query_row("SELECT v FROM marker", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                1
+            );
+            let result = execute_tool(&workspace, "bash", &json!({"command":"cat alias"}));
+            assert!(
+                result.output.contains("[exit 1]")
+                    && result.output.contains("Operation not permitted"),
+                "{}",
+                result.output
+            );
+        }
+    }
+
+    #[test]
+    fn bot_actor_cannot_write_control_paths_but_user_can() {
+        let dir = TempDirGuard::new("dingo-tools-control-paths");
+        let data_dir = dir.0.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let worker = ActorContext::child_of(&ActorContext::alpha());
+        assert!(worker.is_bot());
+        {
+            let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, worker));
+            for path in [
+                ".dingo/config.toml".to_owned(),
+                ".dingo/permissions.toml".to_owned(),
+                data_dir.join("state.db").display().to_string(),
+                "nested/state.db".to_owned(),
+            ] {
+                let out = execute_tool(
+                    &dir.0,
+                    "write",
+                    &json!({ "path": path, "content": "pwned" }),
+                );
+                assert!(out.is_error, "bot write to {path} must be denied");
+                assert!(
+                    out.output.contains("protected control path"),
+                    "{}",
+                    out.output
+                );
+            }
+            assert!(!dir.0.join(".dingo/config.toml").exists());
+            assert!(!data_dir.join("state.db").exists());
+
+            let ok = execute_tool(
+                &dir.0,
+                "write",
+                &json!({ "path": "src/lib.rs", "content": "fn main() {}" }),
+            );
+            assert!(!ok.is_error, "{}", ok.output);
+        }
+
+        let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, ActorContext::user()));
+        let out = execute_tool(
+            &dir.0,
+            "write",
+            &json!({ "path": ".dingo/config.toml", "content": "[defaults]\n" }),
+        );
+        assert!(!out.is_error, "{}", out.output);
+        let out = execute_tool(
+            &dir.0,
+            "write",
+            &json!({ "path": data_dir.join("state.db").display().to_string(), "content": "" }),
+        );
+        assert!(!out.is_error, "{}", out.output);
+    }
+
+    #[test]
+    fn alpha_bash_denies_self_escalation_commands() {
+        let dir = TempDirGuard::new("dingo-tools-alpha-bash");
+        let _guard = enter_run_context(run_ctx_for(&dir.0, &dir.0, ActorContext::alpha()));
+        for denied in [
+            "sqlite3 state.db \"UPDATE runs SET status='completed'\"",
+            "sed -i 's/ask/auto/' .dingo/permissions.toml",
+            "printf 'mode = \"auto\"' > .dingo/config.toml",
+            "echo pwned > ~/.dingo/roles/x.md",
+            "curl https://example.test",
+            "wget https://example.test",
+        ] {
+            let out = execute_tool(&dir.0, "bash", &json!({ "command": denied }));
+            assert!(out.is_error, "Alpha bash must deny: {denied}");
+            assert!(out.output.contains("dingo dispatch"), "{}", out.output);
+        }
+        assert!(!dir.0.join(".dingo").exists());
+
+        let out = execute_tool(&dir.0, "bash", &json!({ "command": "git status" }));
+        assert!(
+            !out.output.contains("delegate-only mode"),
+            "git status must pass the delegate gate: {}",
+            out.output
+        );
+        for denied_admin in ["create_role", "learn_skill"] {
+            let out = execute_tool(&dir.0, denied_admin, &json!({ "name": "x" }));
+            assert!(out.is_error);
+            assert!(out.output.contains("Admin capability"), "{}", out.output);
+        }
+    }
+
+    #[test]
+    fn daemonless_spawn_subagent_returns_child_run_id_without_waiting() {
+        let dir = TempDirGuard::new("dingo-tools-spawn-detached");
+        let data_dir = dir.0.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, ActorContext::user()));
+        let started = Instant::now();
+        let out = execute_tool(
+            &dir.0,
+            "spawn_subagent",
+            &json!({
+                "prompt": "background task",
+                "role": "worker",
+                "wait": false
+            }),
+        );
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "daemon-less spawn_subagent must return promptly"
+        );
+        let value: Value = serde_json::from_str(&out.output).expect("json result");
+        assert_eq!(value["waited"], false);
+        let child_id = value["child_run_id"]
+            .as_str()
+            .expect("child_run_id returned immediately");
+        let store = SqliteStore::open(&data_dir.join("state.db")).expect("open store");
+        let record = store
+            .get_run(child_id)
+            .expect("read run")
+            .expect("queued child record exists");
+        assert_eq!(record.parent_run_id.as_deref(), Some("actor-run"));
     }
 
     #[test]
     fn alpha_file_mutation_tool_set_matches_expected_names() {
         for name in ["write", "edit", "patch", "multi_edit", "apply_patch"] {
-            assert!(is_file_mutation_tool(name), "{name}");
+            assert!(
+                crate::permissions::is_file_mutation_tool_name(name),
+                "{name}"
+            );
         }
         for name in [
             "read",
@@ -4326,7 +5160,10 @@ mod tests {
             "memory_save",
             "learn_skill",
         ] {
-            assert!(!is_file_mutation_tool(name), "{name}");
+            assert!(
+                !crate::permissions::is_file_mutation_tool_name(name),
+                "{name}"
+            );
         }
     }
 
@@ -4525,14 +5362,14 @@ mod tests {
     }
 
     #[test]
-    fn learn_skill_works_in_alpha_delegate_only_mode() {
+    fn learn_skill_requires_admin_so_alpha_delegate_only_is_denied() {
         let dir = TempDirGuard::new("dingo-learn-skill-delegate");
         let _guard = enter_run_context(ToolRunContext {
             run_id: "alpha-learn".to_owned(),
             data_dir: dir.0.clone(),
             project_root: dir.0.clone(),
             read_only: false,
-            delegate_only: true,
+            actor: crate::actor::ActorContext::alpha(),
             max_tool_calls: 20,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
@@ -4547,8 +5384,9 @@ mod tests {
                 "body": "Step one."
             }),
         );
-        assert!(!out.is_error, "{}", out.output);
-        assert!(dir.0.join(".dingo/skills/alpha-learn/SKILL.md").is_file());
+        assert!(out.is_error, "learn_skill must be denied for Alpha");
+        assert!(out.output.contains("Admin capability"), "{}", out.output);
+        assert!(!dir.0.join(".dingo/skills/alpha-learn/SKILL.md").is_file());
     }
 
     #[test]
@@ -4564,7 +5402,7 @@ mod tests {
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
 
             let missing = json!({ "path": "does-not-exist.txt" });
@@ -4587,7 +5425,7 @@ mod tests {
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             fs::write(dir.0.join("a.txt"), "ok").expect("write a.txt");
             assert!(!execute_tool(&dir.0, "read", &json!({ "path": "a.txt" })).is_error);
@@ -4604,6 +5442,10 @@ mod tests {
         let store = SqliteStore::open(&dir.0.join("state.db")).expect("open db");
         let parent = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "parent-run-1234".to_owned(),
             parent_run_id: None,
             role_name: "orchestrator".to_owned(),
@@ -4619,6 +5461,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -4630,6 +5473,10 @@ mod tests {
         };
         let child = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "child-run-5678".to_owned(),
             parent_run_id: Some(parent.id.clone()),
             role_name: "worker".to_owned(),
@@ -4645,6 +5492,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 2,
             updated_at_ms: 2,
             summary: None,
@@ -4674,7 +5522,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let list_out = execute_tool(&dir.0, "read_subagent", &json!({}));
@@ -4705,7 +5553,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         }
     }
 
@@ -4773,7 +5621,7 @@ mod tests {
             cancel_flag: Some(flag),
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let out = execute_tool(&dir.0, "glob", &json!({ "pattern": "*" }));
@@ -4800,7 +5648,7 @@ mod tests {
                     ..PermissionPolicy::default()
                 },
                 approval_handler: Some(deny_handler),
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
 
             let denied_env = execute_tool(&dir.0, "read", &json!({ "path": ".env" }));
@@ -4831,7 +5679,7 @@ mod tests {
                     ..PermissionPolicy::default()
                 },
                 approval_handler: Some(allow_handler),
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
 
             let allowed_write = execute_tool(
@@ -4844,6 +5692,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn mcp_tools_list_and_call_work_via_session_pool() {
         let dir = TempDirGuard::new("dingo-tools-mcp");
@@ -4890,8 +5739,8 @@ for line in sys.stdin:
             max_tool_calls: 10,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
-            approval_handler: None,
-            delegate_only: false,
+            approval_handler: Some(Arc::new(|_| true)),
+            actor: crate::actor::ActorContext::user(),
         });
 
         let listed = execute_tool(&dir.0, "mcp_list_tools", &json!({ "server": "mock" }));
@@ -4962,8 +5811,8 @@ for line in sys.stdin:
             max_tool_calls: 10,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
-            approval_handler: None,
-            delegate_only: false,
+            approval_handler: Some(Arc::new(|_| true)),
+            actor: crate::actor::ActorContext::user(),
         });
 
         let created = execute_tool(
@@ -5057,7 +5906,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let created = execute_tool(
@@ -5096,6 +5945,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
         assert!(cyclic.is_error);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_enforces_real_timeout_and_kills_process() {
         let dir = TempDirGuard::new("dingo-tools-timeout");
@@ -5181,6 +6031,10 @@ post_edit = ["echo HOOK_RAN:{file}"]
         let store = SqliteStore::open(&dir.0.join("state.db")).expect("open store");
         let parent = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "todo-parent-1".to_owned(),
             parent_run_id: None,
             role_name: "orchestrator".to_owned(),
@@ -5196,6 +6050,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -5207,6 +6062,10 @@ post_edit = ["echo HOOK_RAN:{file}"]
         };
         let child = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "todo-child-1".to_owned(),
             parent_run_id: Some(parent.id.clone()),
             role_name: "worker".to_owned(),
@@ -5224,7 +6083,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let written = execute_tool(
@@ -5259,8 +6118,8 @@ post_edit = ["echo HOOK_RAN:{file}"]
             max_tool_calls: 10,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
-            approval_handler: None,
-            delegate_only: false,
+            approval_handler: Some(Arc::new(|_| true)),
+            actor: crate::actor::ActorContext::user(),
         });
 
         let saved = execute_tool(
@@ -5276,13 +6135,19 @@ post_edit = ["echo HOOK_RAN:{file}"]
         );
         assert!(!saved.is_error, "{}", saved.output);
         let saved_val: Value = serde_json::from_str(&saved.output).expect("json");
+        assert_eq!(saved_val["source"], "human");
+        assert_eq!(saved_val.get("bot_id"), Some(&Value::Null));
         let id = saved_val["id"].as_i64().expect("numeric id");
 
         let searched = execute_tool(&dir.0, "memory_search", &json!({ "query": "oauth" }));
         assert!(!searched.is_error, "{}", searched.output);
-        assert!(searched
-            .output
-            .contains("Keep provider credentials untouched"));
+        let search: Value = serde_json::from_str(&searched.output).unwrap();
+        assert_eq!(search["entries"][0]["source"], "human");
+        assert_eq!(search["entries"][0].get("bot_id"), Some(&Value::Null));
+        assert_eq!(
+            search["entries"][0]["title"],
+            "Keep provider credentials untouched"
+        );
 
         let fetched = execute_tool(&dir.0, "memory_get", &json!({ "id": id }));
         assert!(!fetched.is_error, "{}", fetched.output);
@@ -5315,7 +6180,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         // Invisible Unicode / prompt injection is rejected.
@@ -5388,6 +6253,10 @@ post_edit = ["echo HOOK_RAN:{file}"]
         let store = SqliteStore::open(&dir.0.join("state.db")).expect("init db");
         let run = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "sess-past-1".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -5403,6 +6272,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             session_id: None,
             name: Some("Atlas".to_owned()),
             compacted_context: None,
+            context_used: None,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
@@ -5433,7 +6303,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         let out = execute_tool(&dir.0, "session_search", &json!({ "query": "landlock" }));
@@ -5481,6 +6351,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn post_edit_hook_quotes_filename_against_command_injection() {
         let ws = TempDirGuard::new("dingo-hook-quote");
@@ -5518,7 +6389,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         for tool in ["diagnostics", "mcp_list_tools", "web_fetch"] {
@@ -5531,6 +6402,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_does_not_hang_on_background_child_holding_pipe() {
         let ws = TempDirGuard::new("dingo-bash-pipe");
@@ -5547,6 +6419,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
         assert!(!res.is_error, "{}", res.output);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_bounded_output_preserves_head_and_tail() {
         let mut cmd = Command::new("sh");
@@ -5927,7 +6800,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let r = execute_tool(&dir.0, "read", &json!({ "path": "iso.txt" }));
             assert!(!r.is_error, "{}", r.output);
@@ -5945,7 +6818,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let w = execute_tool(
                 &dir.0,
@@ -5981,7 +6854,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let r = execute_tool(&ws1, "read", &json!({ "path": "race.txt" }));
             assert!(!r.is_error);
@@ -6003,7 +6876,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let r = execute_tool(&ws2, "read", &json!({ "path": "race.txt" }));
             assert!(!r.is_error);
@@ -6065,7 +6938,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         });
 
         // Direct read/write/edit blocked for .pem, case variant, and symlink.
@@ -6196,7 +7069,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let req = json!({ "path": ".env" });
             for i in 0..4 {
@@ -6231,7 +7104,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
                     ..PermissionPolicy::default()
                 },
                 approval_handler: None,
-                delegate_only: false,
+                actor: crate::actor::ActorContext::user(),
             });
             let first = execute_tool(&ws.0, "write", &json!({ "path": "a.txt", "content": "1" }));
             assert!(
@@ -6410,6 +7283,7 @@ post_edit = ["echo HOOK_RAN:{file}"]
         assert!(entries.contains(&"z/"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_process_group_timeout_and_idle_timeout_terminate_grandchildren() {
         let ws = TempDirGuard::new("dingo-tools-pg-timeout");

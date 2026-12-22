@@ -51,7 +51,7 @@ pub struct EvalCase {
 }
 
 fn default_role() -> String {
-    "worker".to_owned()
+    "hunter".to_owned()
 }
 
 fn default_isolated() -> bool {
@@ -273,6 +273,7 @@ pub fn run_suite_with_adapter(
     for case in &suite.cases {
         let probe = PromptStabilityProbeAdapter::new(adapter);
         let opts = RunOptions {
+            actor: crate::actor::ActorContext::user(),
             project_root: project_root.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
             parent_run_id: None,
@@ -355,6 +356,7 @@ mod tests {
                 output_tokens: self.tokens.1,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
+                cumulative: false,
             });
             on_event(AgentEvent::Completed {
                 summary: Some("done".to_owned()),

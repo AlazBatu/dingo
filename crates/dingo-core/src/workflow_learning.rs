@@ -184,7 +184,7 @@ fn build_draft(fingerprint: String, runs: &[&SessionTrace]) -> LearnedWorkflowDr
     let steps = canonical.steps.clone();
     let roles = steps
         .iter()
-        .map(|step| step.role.as_str())
+        .map(|step| crate::role_display_name(&step.role))
         .collect::<Vec<_>>()
         .join(" -> ");
     let example = tasks.first().copied().unwrap_or_default();
@@ -214,7 +214,7 @@ fn build_spec(draft: &LearnedWorkflowDraft) -> WorkflowSpec {
             let role = sanitized_role(&observed.role);
             WorkflowStep {
                 id: ids[index].clone(),
-                no_review: !role.eq_ignore_ascii_case("reviewer"),
+                no_review: crate::role_id_for_name(&role) != "watchdog",
                 role,
                 prompt_template: prompt_template(&observed.task_hint),
                 depends_on: resolve_depends_on(observed, index, &ids),
@@ -342,9 +342,9 @@ fn prompt_template(task_hint: &str) -> String {
 fn sanitized_role(role: &str) -> String {
     let role = sanitize_identifier(role);
     if role.is_empty() {
-        "worker".to_owned()
+        "hunter".to_owned()
     } else {
-        role
+        crate::role_id_for_name(&role)
     }
 }
 
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(spec.name, draft.workflow_name);
         assert_eq!(spec.steps.len(), 3);
         validate_workflow(&spec).expect("generated spec must validate");
-        assert_eq!(spec.steps[0].role, "planner");
+        assert_eq!(spec.steps[0].role, "scout");
         assert_eq!(spec.steps[1].depends_on, vec!["planner"]);
         assert!(spec.steps[0].prompt_template.contains("{task}"));
         assert!(

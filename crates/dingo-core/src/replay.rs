@@ -64,7 +64,7 @@ fn summarize_event(event: &AgentEvent) -> String {
             let sid = session_id.as_deref().unwrap_or("-");
             format!("started cli={cli} model={m} session={sid}")
         }
-        AgentEvent::TextDelta { text } => clip_one_line(text, 160),
+        AgentEvent::TextDelta { text } | AgentEvent::Thinking { text } => clip_one_line(text, 160),
         AgentEvent::ToolCall { name, input } => {
             format!("call {}", summarize_tool_call(name, input))
         }
@@ -86,6 +86,7 @@ fn summarize_event(event: &AgentEvent) -> String {
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            ..
         } => format!(
             "usage in={input_tokens} out={output_tokens} cache_r={cache_read_tokens} cache_w={cache_write_tokens}"
         ),
@@ -198,7 +199,7 @@ pub fn format_replay_terminal(t: &ReplayTimeline) -> String {
         "Replay: {} ({}) [{} · {} · {}]",
         t.callsign,
         &t.run_id[..t.run_id.len().min(8)],
-        t.role_name,
+        crate::role_display_name(&t.role_name),
         t.worker,
         t.status
     );
@@ -217,7 +218,7 @@ pub fn format_replay_terminal(t: &ReplayTimeline) -> String {
             out,
             "{} {:<12} {:<11} {}",
             format_elapsed(e.elapsed_ms),
-            e.role,
+            crate::role_display_name(&e.role),
             e.event_type,
             e.summary
         );
@@ -241,8 +242,9 @@ pub fn format_replay_markdown(t: &ReplayTimeline) -> String {
     let _ = writeln!(out, "# Session Replay: {} (`{}`)\n", t.callsign, t.run_id);
     let _ = writeln!(
         out,
-        "- **Role / Worker:** `{}` / `{}`",
-        t.role_name, t.worker
+        "- **Role / Backend:** `{}` / `{}`",
+        crate::role_display_name(&t.role_name),
+        t.worker
     );
     let _ = writeln!(out, "- **Status:** `{}`", t.status);
     let _ = writeln!(out, "- **Project:** `{}`", t.project_root);
@@ -266,7 +268,7 @@ pub fn format_replay_markdown(t: &ReplayTimeline) -> String {
             out,
             "| `{}` | `{}` | `{}` | {} |",
             format_elapsed(e.elapsed_ms).trim(),
-            e.role,
+            crate::role_display_name(&e.role),
             e.event_type,
             escaped
         );
@@ -430,6 +432,10 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let run = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "replay-run-1234".to_owned(),
             parent_run_id: None,
             role_name: "orchestrator".to_owned(),
@@ -445,6 +451,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 10_000,
             updated_at_ms: 14_500,
             summary: Some("Done".to_owned()),
@@ -494,6 +501,9 @@ mod tests {
         assert!(md.contains("Hello world!"));
         let term = format_replay_terminal(&timeline);
         assert!(term.contains("Replay: Orion"));
+        crate::role_names::assert_alpha_label(&md);
+        crate::role_names::assert_alpha_label(&term);
+        assert_eq!(timeline.entries[0].role, "orchestrator");
     }
 
     #[test]
@@ -501,6 +511,10 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let run = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "sgpt-run-1".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -516,6 +530,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
             summary: Some("README looks fine.".to_owned()),

@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +66,7 @@ use dingo_core::souls::{
 };
 use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
+use dingo_core::transport::{endpoint_exists, LocalStream};
 use dingo_core::trust::{self, TrustKind, TrustScope};
 use dingo_core::version;
 use dingo_core::workflows::{
@@ -104,12 +104,38 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
+fn windows_random_bytes(bytes: &mut [u8]) -> io::Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "BCryptGenRandom failed: 0x{:08x}",
+            status as u32
+        )))
+    }
+}
+
 /// Generates a random UUID v4 string, used as the inbox id for steer messages.
 fn new_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
+    #[cfg(unix)]
     let from_urandom = fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
         .is_ok();
+    #[cfg(windows)]
+    let from_urandom = windows_random_bytes(&mut bytes).is_ok();
     if !from_urandom {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
@@ -224,6 +250,9 @@ struct Cli {
 enum Commands {
     #[command(hide = true)]
     SessionTools { socket: PathBuf, turn: String },
+    /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
+    #[command(hide = true)]
+    DelegateTools { parent: String },
     /// Start the background daemon on `<data_dir>/dingo.sock`.
     Serve,
     /// Connect to the running Dingo daemon and open the multi-subagent TUI.
@@ -248,10 +277,10 @@ enum Commands {
     Run {
         /// Task prompt to execute (reads from piped stdin when omitted).
         prompt: Option<String>,
-        /// Worker CLI backend (defaults to `.dingo/config.toml` or opencode).
+        /// CLI backend (defaults to `.dingo/config.toml` or opencode).
         #[arg(long)]
         worker: Option<CliKind>,
-        /// Model name override for the worker backend.
+        /// Model name override for the backend.
         #[arg(long)]
         model: Option<String>,
         /// Reviewer CLI backend (defaults to `.dingo/config.toml` or claude).
@@ -329,7 +358,7 @@ enum Commands {
     Compare {
         /// Task prompt to run across each backend.
         prompt: String,
-        /// Comma-separated list of worker backends (e.g. `claude,opencode`).
+        /// Comma-separated list of backends (e.g. `claude,opencode`).
         #[arg(long, value_delimiter = ',')]
         workers: Vec<CliKind>,
         /// Skip the reviewer step for comparison runs.
@@ -346,13 +375,13 @@ enum Commands {
         /// Parent run ID or unique prefix (defaults to $DINGO_RUN_ID).
         #[arg(long)]
         parent: Option<String>,
-        /// Worker CLI backend (defaults to `.dingo/config.toml` or opencode).
+        /// CLI backend (defaults to `.dingo/config.toml` or opencode).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Model name override for the dispatched run.
         #[arg(long)]
         model: Option<String>,
-        /// Role name for the dispatched run (worker, orchestrator, custom role, etc.).
+        /// Role name for the dispatched run (Alpha, Hunter, Scout, Watchdog, or a custom role).
         #[arg(long)]
         role: Option<String>,
         /// Soul/persona name for the dispatched run (built-in or `.dingo/souls/<name>.md`).
@@ -537,7 +566,7 @@ enum Commands {
         /// Optional parent session ID or callsign.
         #[arg(long)]
         parent: Option<String>,
-        /// Optional worker backend override (defaults to active/parent session or role config).
+        /// Optional backend override (defaults to active/parent session or role config).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Optional explicit model override.
@@ -705,7 +734,7 @@ struct RoleMutationArgs {
     /// Role instructions markdown (written to the role body).
     #[arg(long)]
     instructions: Option<String>,
-    /// Optional worker backend override for this role.
+    /// Optional backend override for this role.
     #[arg(long)]
     worker: Option<CliKind>,
     /// Optional model override for this role.
@@ -1120,6 +1149,13 @@ fn run_cli() -> Result<ExitCode, String> {
             session_tools::serve(&socket, &turn)?;
             Ok(ExitCode::SUCCESS)
         }
+        Some(Commands::DelegateTools { parent }) => {
+            let data_dir = env::var_os("DINGO_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or(data_dir);
+            session_tools::serve_dispatch(&data_dir, &parent)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(Commands::Serve) => {
             spawn_background_update_check(&data_dir);
             run_server(&data_dir).map_err(|e| e.to_string())?;
@@ -1340,7 +1376,7 @@ fn parse_server_line(line: &str) -> Option<(Option<String>, ServerMessage)> {
 
 /// Sends a correlation-tagged [`ClientEnvelope`] to the daemon.
 fn send_client_request(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     req_id: &str,
     request: ClientRequest,
 ) -> io::Result<()> {
@@ -1357,7 +1393,7 @@ fn send_client_request(
 
 fn daemon_request_once(data_dir: &Path, req: &ClientRequest) -> Option<ServerMessage> {
     let req_id = next_req_id();
-    let mut stream = UnixStream::connect(socket_path(data_dir)).ok()?;
+    let mut stream = LocalStream::connect(socket_path(data_dir)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     send_client_request(&mut stream, &req_id, req.clone()).ok()?;
     let mut reader = BufReader::new(stream);
@@ -1406,10 +1442,12 @@ pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     Err("timed out waiting for Dingo daemon socket".to_owned())
 }
 
+#[cfg(unix)]
 extern "C" {
     fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
+#[cfg(unix)]
 const LOCK_EX: std::os::raw::c_int = 2;
 
 /// Holds an advisory lock so concurrent clients serialize daemon restarts.
@@ -1417,8 +1455,20 @@ struct DaemonStartLock {
     _file: fs::File,
 }
 
+#[cfg(windows)]
+impl Drop for DaemonStartLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        unsafe {
+            UnlockFileEx(self._file.as_raw_handle() as _, 0, 1, 0, &mut overlapped);
+        }
+    }
+}
+
 fn acquire_daemon_start_lock(data_dir: &Path) -> Result<DaemonStartLock, String> {
-    use std::os::unix::io::AsRawFd;
     let path = data_dir.join("daemon.start.lock");
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1426,15 +1476,113 @@ fn acquire_daemon_start_lock(data_dir: &Path) -> Result<DaemonStartLock, String>
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("cannot open daemon start lock {}: {e}", path.display()))?;
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "cannot lock daemon start lock {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "cannot lock daemon start lock {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        let mut overlapped = OVERLAPPED::default();
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as _,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "cannot lock daemon start lock {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            ));
+        }
     }
     Ok(DaemonStartLock { _file: file })
+}
+
+/// Resolves a home directory from explicit environment values. Windows prefers
+/// `USERPROFILE`, then `HOME`, then `HOMEDRIVE` + `HOMEPATH`; Unix only uses `HOME`.
+fn home_dir_from_parts(
+    userprofile: Option<&str>,
+    home: Option<&str>,
+    homedrive: Option<&str>,
+    homepath: Option<&str>,
+) -> Option<PathBuf> {
+    let clean = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = clean(userprofile) {
+        return Some(path);
+    }
+    if let Some(path) = clean(home) {
+        return Some(path);
+    }
+    match (clean(homedrive), clean(homepath)) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive.into_os_string();
+            combined.push(path);
+            Some(PathBuf::from(combined))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the current user's home directory using the same precedence as core config.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        home_dir_from_parts(
+            env::var("USERPROFILE").ok().as_deref(),
+            env::var("HOME").ok().as_deref(),
+            env::var("HOMEDRIVE").ok().as_deref(),
+            env::var("HOMEPATH").ok().as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        home_dir_from_parts(None, env::var("HOME").ok().as_deref(), None, None)
+    }
+}
+
+#[cfg(test)]
+mod home_dir_tests {
+    use super::home_dir_from_parts;
+    use std::path::PathBuf;
+
+    #[test]
+    fn home_dir_from_parts_matches_core_config_precedence() {
+        assert_eq!(
+            home_dir_from_parts(Some("C:\\Users\\alice"), Some("/home/alice"), None, None),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            home_dir_from_parts(Some("  "), Some("/home/alice"), None, None),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            home_dir_from_parts(None, None, Some("C:"), Some("\\Users\\bob")),
+            Some(PathBuf::from("C:\\Users\\bob"))
+        );
+        assert_eq!(home_dir_from_parts(None, Some(" "), None, None), None);
+    }
 }
 
 fn is_busy_shutdown_error(message: &str) -> bool {
@@ -1620,10 +1768,10 @@ fn handle_run(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    let (role_worker, mut worker_model) = config.resolve_role_with_file(cwd, "worker");
+    let (role_worker, mut worker_model) = config.resolve_role_with_file(cwd, "hunter");
     // `--effort` applies to this run only and beats the role/default effort from config.
-    let worker_effort = effort.or_else(|| config.resolve_effort("worker"));
-    let reviewer_effort = effort.or_else(|| config.resolve_effort("reviewer"));
+    let worker_effort = effort.or_else(|| config.resolve_effort("hunter"));
+    let reviewer_effort = effort.or_else(|| config.resolve_effort("watchdog"));
     let active_worker = worker.unwrap_or(role_worker);
     if worker.is_some_and(|w| w != role_worker) {
         worker_model = None;
@@ -1631,7 +1779,7 @@ fn handle_run(
     if model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
         worker_model = model;
     }
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "reviewer");
+    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
         None
     } else {
@@ -1643,8 +1791,8 @@ fn handle_run(
         MergePolicy::ManualApproval
     };
 
-    let role_instructions = load_role_instructions(cwd, "worker");
-    let reviewer_instructions = load_role_instructions(cwd, "reviewer");
+    let role_instructions = load_role_instructions(cwd, "hunter");
+    let reviewer_instructions = load_role_instructions(cwd, "watchdog");
     let parent_run_id = env::var("DINGO_RUN_ID")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -1674,6 +1822,7 @@ fn handle_run(
         }
     }
     let options = RunOptions {
+        actor: dingo_core::actor::ActorContext::user(),
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         prompt,
@@ -1687,7 +1836,7 @@ fn handle_run(
         role_instructions,
         reviewer_instructions,
         parent_run_id,
-        role_name: "worker".to_owned(),
+        role_name: "hunter".to_owned(),
         cancel_flag: None,
         permission_policy,
         approval_handler: None,
@@ -1752,7 +1901,7 @@ fn handle_run(
         println!("Run summary:");
         println!("  run_id: {}", record.id);
         println!("  status: {}", record.status.as_str());
-        println!("  worker: {}", record.worker);
+        println!("  backend: {}", record.worker);
         if let Some(ref branch) = record.branch_name {
             println!("  branch: {branch}");
         }
@@ -1788,6 +1937,14 @@ impl JsonEventStream {
     }
 
     fn emit_progress(&mut self, run_id: &str, progress: &RunProgress) {
+        // A lead agent reads this stream when it delegates with `dingo dispatch --json`.
+        if let RunProgress::Agent {
+            event: AgentEvent::Thinking { .. },
+            ..
+        } = progress
+        {
+            return;
+        }
         self.seq += 1;
         println!("{}", progress_envelope(run_id, self.seq, progress));
     }
@@ -1915,17 +2072,18 @@ fn print_progress(progress: &RunProgress) {
             name,
             ..
         } => {
+            let role_name = dingo_core::role_display_name(role_name);
             let tag = name
                 .as_deref()
                 .map(|n| format!(" name={n}"))
                 .unwrap_or_default();
             if let Some(parent) = parent_run_id {
                 println!(
-                    "[run_started] id={run_id}{tag} parent={parent} role={role_name} worker={worker} prompt={prompt}"
+                    "[run_started] id={run_id}{tag} parent={parent} role={role_name} backend={worker} prompt={prompt}"
                 );
             } else {
                 println!(
-                    "[run_started] id={run_id}{tag} role={role_name} worker={worker} prompt={prompt}"
+                    "[run_started] id={run_id}{tag} role={role_name} backend={worker} prompt={prompt}"
                 );
             }
         }
@@ -1964,6 +2122,7 @@ fn print_progress(progress: &RunProgress) {
 }
 
 fn print_event(role: &str, event: &AgentEvent) {
+    let role = dingo_core::role_display_name(role);
     match event {
         AgentEvent::Started { cli, model, .. } => match model {
             Some(m) => println!("[{role}:started] cli={cli} model={m}"),
@@ -1972,6 +2131,7 @@ fn print_event(role: &str, event: &AgentEvent) {
         AgentEvent::TextDelta { text } => {
             println!("[{role}:text] {text}");
         }
+        AgentEvent::Thinking { .. } => {}
         AgentEvent::ToolCall { name, .. } => {
             println!("[{role}:tool_call] {name}");
         }
@@ -2037,7 +2197,7 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
 
     println!(
         "{:<10} {:<14} {:<16} {:<10} {:<16} {:<16} {:<7} PROMPT",
-        "ID", "NAME", "STATUS", "WORKER", "BRANCH", "TOKENS(IN/OUT)", "CACHE"
+        "ID", "NAME", "STATUS", "BACKEND", "BRANCH", "TOKENS(IN/OUT)", "CACHE"
     );
     for run in runs {
         let short_id: String = run.id.chars().take(8).collect();
@@ -2351,14 +2511,14 @@ fn handle_compare(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let policy = load_permission_policy(cwd);
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "reviewer");
+    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
         None
     } else {
         config.defaults.reviewer.map(|_| rev_worker)
     };
-    let role_instructions = load_role_instructions(cwd, "worker");
-    let reviewer_instructions = load_role_instructions(cwd, "reviewer");
+    let role_instructions = load_role_instructions(cwd, "hunter");
+    let reviewer_instructions = load_role_instructions(cwd, "watchdog");
 
     let mut handles = Vec::with_capacity(backends.len());
     for kind in backends {
@@ -2372,8 +2532,8 @@ fn handle_compare(
         let rev_model = reviewer_model.clone();
         let max_retries = config.defaults.max_retries;
         let max_tool_calls = config.defaults.max_tool_calls;
-        let worker_effort = config.resolve_effort("worker");
-        let reviewer_effort = config.resolve_effort("reviewer");
+        let worker_effort = config.resolve_effort("hunter");
+        let reviewer_effort = config.resolve_effort("watchdog");
 
         handles.push(thread::spawn(move || {
             let store = open_store(&data_owned)?;
@@ -2381,10 +2541,11 @@ fn handle_compare(
             let reviewer_adapter = active_reviewer
                 .map(|k| adapter_for_with_model_effort(k, rev_model.as_deref(), reviewer_effort));
             let options = RunOptions {
+                actor: dingo_core::actor::ActorContext::user(),
                 project_root: cwd_owned,
                 data_dir: data_owned,
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: prompt_owned,
                 worker: kind,
                 reviewer: active_reviewer,
@@ -2413,7 +2574,7 @@ fn handle_compare(
     if !json_output {
         println!(
             "{:<10} {:<14} {:<16} {:<14} DIFF STAT",
-            "ID", "WORKER", "STATUS", "TOKENS(I/O)"
+            "ID", "BACKEND", "STATUS", "TOKENS(I/O)"
         );
     }
     let mut all_ok = true;
@@ -2421,7 +2582,7 @@ fn handle_compare(
     for handle in handles {
         match handle
             .join()
-            .unwrap_or_else(|_| Err("compare worker panicked".to_owned()))
+            .unwrap_or_else(|_| Err("compare runner panicked".to_owned()))
         {
             Ok(run) => {
                 if run.status == RunStatus::Failed {
@@ -2473,16 +2634,6 @@ fn handle_compare(
     Ok(exit_code(if all_ok { EXIT_OK } else { EXIT_ERROR }))
 }
 
-fn pack_role_display(role: &str) -> &str {
-    match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => "Alpha",
-        "worker" => "Hunter",
-        "planner" => "Scout",
-        "reviewer" => "Watchdog",
-        _ => role,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_dispatch(
     cwd: &Path,
@@ -2531,11 +2682,24 @@ fn handle_dispatch_with_soul(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     });
+    let queued_run_id = env::var("DINGO_QUEUED_RUN_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if queued_run_id.is_some() {
+        env::remove_var("DINGO_QUEUED_RUN_ID");
+    }
+    let wait = wait || queued_run_id.is_some();
 
-    let requested_role = role.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    if raw_parent.is_some() && (worker.is_some() || model.is_some()) {
+        return Err("delegated tasks must use role routing".into());
+    }
+    let requested_role = role
+        .map(|r| dingo_core::role_id_for_name(&r))
+        .filter(|r| !r.is_empty());
     let active_role = requested_role
         .clone()
-        .unwrap_or_else(|| "worker".to_owned());
+        .unwrap_or_else(|| "hunter".to_owned());
     if requested_role.is_some() {
         validate_known_role(cwd, &active_role).map_err(|e| e.to_string())?;
     }
@@ -2552,9 +2716,12 @@ fn handle_dispatch_with_soul(
             .and_then(|summary| summary.default_soul.as_deref()),
     )?;
     let selected_soul_name = selected_soul.as_ref().map(|soul| soul.name.clone());
-    let (role_worker, mut role_model) = config.resolve_role_with_file(cwd, &active_role);
-    let worker_effort = config.resolve_effort(&active_role);
-    let reviewer_effort = config.resolve_effort("reviewer");
+    let overrides = dingo_core::config::load_persisted_role_overrides(data_dir);
+    let (role_worker, mut role_model) =
+        dingo_core::config::resolve_role_with_overrides(&config, cwd, &overrides, &active_role);
+    let worker_effort =
+        dingo_core::config::resolve_effort_with_overrides(&config, &overrides, None, &active_role);
+    let reviewer_effort = config.resolve_effort("watchdog");
     let active_worker = worker.unwrap_or(role_worker);
     if worker.is_some_and(|w| w != role_worker) {
         role_model = None;
@@ -2568,10 +2735,10 @@ fn handle_dispatch_with_soul(
         role_model = Some(m.clone());
     }
 
-    if is_daemon_running(data_dir) {
+    if queued_run_id.is_none() && is_daemon_running(data_dir) {
         // Dispatch only needs the existing socket. The daemon resolves parent IDs.
         // Taking the daemon restart lock here would require a writable data directory.
-        let mut stream = UnixStream::connect(socket_path(data_dir))
+        let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to daemon socket: {e}"))?;
         if !wait {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -2583,6 +2750,8 @@ fn handle_dispatch_with_soul(
         );
         let req_id = next_req_id();
         let request = ClientRequest::Start {
+            bot_id: None,
+            trigger: None,
             project_root: cwd.to_path_buf(),
             prompt: prompt.clone(),
             worker,
@@ -2593,6 +2762,7 @@ fn handle_dispatch_with_soul(
             role_name: Some(active_role.clone()),
             isolated_worktree: false,
             model: explicit_model,
+            effort: None,
             soul: selected_soul_name.clone(),
         };
         send_client_request(&mut stream, &req_id, request)
@@ -2632,7 +2802,7 @@ fn handle_dispatch_with_soul(
                                 })
                             );
                         } else {
-                            let display_role = pack_role_display(&active_role);
+                            let display_role = dingo_core::role_display_name(&active_role);
                             println!("Dispatched {display_role} run {run_id}");
                         }
                         return Ok(exit_code(EXIT_OK));
@@ -2655,7 +2825,7 @@ fn handle_dispatch_with_soul(
                                         })
                                     );
                                 } else {
-                                    let display_role = pack_role_display(&active_role);
+                                    let display_role = dingo_core::role_display_name(&active_role);
                                     println!("Dispatched {display_role} run {run_id}");
                                 }
                                 return Ok(exit_code(EXIT_OK));
@@ -2688,7 +2858,7 @@ fn handle_dispatch_with_soul(
         }
     }
 
-    if env::var_os("DINGO_RUN_ID").is_some() && socket_path(data_dir).exists() {
+    if env::var_os("DINGO_RUN_ID").is_some() && endpoint_exists(socket_path(data_dir)) {
         return Err("Dingo daemon socket unavailable. Use the Dingo spawn_subagent tool or check the session permissions.".into());
     }
     let resolved_parent = match raw_parent {
@@ -2703,9 +2873,12 @@ fn handle_dispatch_with_soul(
         None => None,
     };
 
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "reviewer");
-    let active_reviewer = if no_review || active_role == "orchestrator" || active_role == "planner"
-    {
+    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
+    let active_reviewer = if no_review
+        || matches!(
+            dingo_core::role_id_for_name(&active_role).as_str(),
+            "alpha" | "scout"
+        ) {
         None
     } else {
         config.defaults.reviewer.map(|_| rev_worker)
@@ -2719,6 +2892,10 @@ fn handle_dispatch_with_soul(
         permission_policy.mode = profile.permission_mode();
     }
     let options = RunOptions {
+        actor: dingo_core::actor::ActorContext::for_parent_run(
+            data_dir,
+            resolved_parent.as_deref(),
+        ),
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         prompt,
@@ -2730,7 +2907,7 @@ fn handle_dispatch_with_soul(
         max_tool_calls: config.defaults.max_tool_calls,
         verify_commands: config.verify.commands,
         role_instructions,
-        reviewer_instructions: load_role_instructions(cwd, "reviewer"),
+        reviewer_instructions: load_role_instructions(cwd, "watchdog"),
         parent_run_id: resolved_parent,
         role_name: active_role,
         cancel_flag: None,
@@ -2739,6 +2916,56 @@ fn handle_dispatch_with_soul(
     };
 
     let store = open_store(data_dir)?;
+    let routing = dingo_core::config::RoleModelConfig {
+        worker: Some(options.worker),
+        model: role_model.clone(),
+        effort: worker_effort,
+    };
+    let queued_initial = if let Some(qid) = queued_run_id {
+        Some(
+            store
+                .get_run(&qid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("queued run '{qid}' not found"))?,
+        )
+    } else if !wait {
+        let initial =
+            dingo_core::engine::create_queued_run(&store, &options, Some(routing.clone()))
+                .map_err(|e| e.to_string())?;
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = std::process::Command::new(exe);
+        child.args(env::args_os().skip(1));
+        child.env("DINGO_QUEUED_RUN_ID", &initial.id);
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        child
+            .spawn()
+            .map_err(|e| format!("failed to start queued dispatch: {e}"))?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "dispatched",
+                    "run_id": initial.id,
+                    "role": options.role_name,
+                    "worker": options.worker,
+                })
+            );
+        } else {
+            let display_role = dingo_core::role_display_name(&options.role_name);
+            println!("Dispatched {display_role} run {}", initial.id);
+        }
+        return Ok(exit_code(EXIT_OK));
+    } else {
+        None
+    };
     let worker_adapter =
         adapter_for_with_model_effort(options.worker, role_model.as_deref(), worker_effort);
     let reviewer_adapter = options
@@ -2746,28 +2973,36 @@ fn handle_dispatch_with_soul(
         .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
     let mut json_stream = JsonEventStream::new();
     let mut current_run_id: Option<String> = None;
-    let record = dingo_core::engine::execute_run_with_routing(
-        &store,
-        worker_adapter.as_ref(),
-        reviewer_adapter.as_deref(),
-        &options,
-        Some(dingo_core::config::RoleModelConfig {
-            worker: Some(options.worker),
-            model: role_model,
-            effort: worker_effort,
-        }),
-        &mut |progress| {
-            if json_output {
-                if let RunProgress::RunStarted { run_id, .. } = &progress {
-                    current_run_id = Some(run_id.clone());
-                }
-                let run_id = current_run_id.clone().unwrap_or_default();
-                json_stream.emit_progress(&run_id, &progress);
-            } else {
-                print_progress(&progress);
+    let mut on_progress = |progress: RunProgress| {
+        if json_output {
+            if let RunProgress::RunStarted { run_id, .. } = &progress {
+                current_run_id = Some(run_id.clone());
             }
-        },
-    )
+            let run_id = current_run_id.clone().unwrap_or_default();
+            json_stream.emit_progress(&run_id, &progress);
+        } else {
+            print_progress(&progress);
+        }
+    };
+    let record = if let Some(initial) = queued_initial {
+        dingo_core::engine::execute_queued_run_with_routing(
+            &store,
+            worker_adapter.as_ref(),
+            reviewer_adapter.as_deref(),
+            &options,
+            initial,
+            &mut on_progress,
+        )
+    } else {
+        dingo_core::engine::execute_run_with_routing(
+            &store,
+            worker_adapter.as_ref(),
+            reviewer_adapter.as_deref(),
+            &options,
+            Some(routing),
+            &mut on_progress,
+        )
+    }
     .map_err(|e| e.to_string())?;
 
     let verifications = store.list_verifications(&record.id).unwrap_or_default();
@@ -3190,7 +3425,14 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
         return Ok(exit_code(EXIT_OK));
     }
 
-    println!("Built-in roles: {}", BUILTIN_ROLE_NAMES.join(", "));
+    println!(
+        "Built-in roles: {}",
+        BUILTIN_ROLE_NAMES
+            .iter()
+            .map(|name| dingo_core::role_display_name(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     if roles.is_empty() {
         println!("No custom role markdown files found (.dingo/roles/*.md or ~/.dingo/roles/*.md).");
         return Ok(exit_code(EXIT_OK));
@@ -3198,7 +3440,7 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
 
     println!(
         "\n{:<20} {:<14} {:<40} DESCRIPTION",
-        "ROLE", "WORKER", "PATH"
+        "ROLE", "BACKEND", "PATH"
     );
     for role in roles {
         let worker_label = role
@@ -3207,7 +3449,7 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
             .unwrap_or_else(|| "-".to_owned());
         println!(
             "{:<20} {:<14} {:<40} {}",
-            role.name,
+            dingo_core::role_display_name(&role.name),
             worker_label,
             role.path.display(),
             truncate_single_line(&role.description, 48)
@@ -3218,8 +3460,7 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
 
 fn role_target_path(cwd: &Path, global: bool, valid_name: &str) -> PathBuf {
     if global {
-        env::var_os("HOME")
-            .map(PathBuf::from)
+        crate::home_dir()
             .unwrap_or_default()
             .join(".dingo")
             .join("roles")
@@ -3368,8 +3609,7 @@ fn handle_souls(
                 ));
             }
             let target = if global {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
+                crate::home_dir()
                     .unwrap_or_default()
                     .join(".dingo")
                     .join("souls")
@@ -3480,13 +3720,17 @@ fn stored_event_body(event: &AgentEvent) -> String {
 }
 
 fn print_stored_event(event: &StoredEvent, json_output: bool) -> Result<(), String> {
+    // Agents may run `dingo logs`, and reasoning must not reach another model.
+    if matches!(event.event, AgentEvent::Thinking { .. }) {
+        return Ok(());
+    }
     if json_output {
         println!("{}", stored_event_json(&event.role, event));
     } else {
         println!(
             "[{:>3}] [{}] {}",
             event.seq,
-            event.role,
+            dingo_core::role_display_name(&event.role),
             stored_event_body(&event.event)
         );
     }
@@ -3572,7 +3816,7 @@ fn handle_search(
 
     println!(
         "{:<10} {:<14} {:<15} {:<14} {:<13} PROMPT",
-        "ID", "NAME", "STATUS", "ROLE", "WORKER"
+        "ID", "NAME", "STATUS", "ROLE", "BACKEND"
     );
     for run in runs {
         println!(
@@ -3580,7 +3824,7 @@ fn handle_search(
             &run.id[..run.id.len().min(8)],
             truncate_single_line(&run.display_name(), 14),
             run.status.as_str(),
-            truncate_single_line(&run.role_name, 14),
+            truncate_single_line(&dingo_core::role_display_name(&run.role_name), 14),
             run.worker,
             truncate_single_line(&run.prompt, 56),
         );
@@ -3596,7 +3840,7 @@ fn handle_fork(
 ) -> Result<ExitCode, String> {
     if prompt.is_none() && is_daemon_running(data_dir) {
         ensure_current_daemon(data_dir)?;
-        let mut stream = UnixStream::connect(socket_path(data_dir))
+        let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to Dingo daemon: {e}"))?;
         let req_id = next_req_id();
         send_client_request(
@@ -4136,9 +4380,9 @@ fn handle_workflow(
                     .map(|w| format!(" — {w}"))
                     .unwrap_or_default();
                 println!(
-                    "- {} [{}] worker={} model={} action={}{}",
+                    "- {} [{}] backend={} model={} action={}{}",
                     seat.step_id,
-                    seat.role,
+                    dingo_core::role_display_name(&seat.role),
                     seat.worker,
                     seat.model.as_deref().unwrap_or("-"),
                     action,
@@ -4170,7 +4414,7 @@ fn handle_workflow(
 
     if is_daemon_running(data_dir) {
         ensure_current_daemon(data_dir)?;
-        let mut stream = UnixStream::connect(socket_path(data_dir))
+        let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to Dingo daemon: {e}"))?;
         let req_id = next_req_id();
         send_client_request(
@@ -4236,7 +4480,7 @@ fn handle_workflow(
                 "[{}] {} ({}) -> {}",
                 step.step_id,
                 step.callsign,
-                step.role,
+                dingo_core::role_display_name(&step.role),
                 step.status.as_str()
             );
         }
@@ -4253,7 +4497,7 @@ fn handle_workflow_retry_step(
 ) -> Result<ExitCode, String> {
     if is_daemon_running(data_dir) {
         ensure_current_daemon(data_dir)?;
-        let mut stream = UnixStream::connect(socket_path(data_dir))
+        let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to Dingo daemon: {e}"))?;
         let req_id = next_req_id();
         send_client_request(
@@ -4319,7 +4563,7 @@ fn handle_workflow_retry_step(
                 "[{}] {} ({}) -> {}",
                 outcome.step_id,
                 outcome.callsign,
-                outcome.role,
+                dingo_core::role_display_name(&outcome.role),
                 outcome.status.as_str()
             );
         }
@@ -4373,7 +4617,7 @@ fn handle_goal(
 
     if is_daemon_running(data_dir) {
         ensure_current_daemon(data_dir)?;
-        let mut stream = UnixStream::connect(socket_path(data_dir))
+        let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to Dingo daemon: {e}"))?;
         let req_id = next_req_id();
         send_client_request(
@@ -4557,7 +4801,7 @@ fn handle_memory(cwd: &Path, data_dir: &Path, action: MemoryAction) -> Result<Ex
                 let tags = if e.tags.is_empty() {
                     String::new()
                 } else {
-                    format!(" [{}]", e.tags.join(", "))
+                    format!(" [{}]", dingo_core::role_names::display_tags(&e.tags))
                 };
                 println!(
                     "#{:<4} [{}{}] {}{}",
@@ -4661,7 +4905,10 @@ fn handle_memory(cwd: &Path, data_dir: &Path, action: MemoryAction) -> Result<Ex
             } else {
                 println!("#{} [{}] {}", entry.id, entry.kind.as_str(), entry.title);
                 if !entry.tags.is_empty() {
-                    println!("tags: {}", entry.tags.join(", "));
+                    println!(
+                        "tags: {}",
+                        dingo_core::role_names::display_tags(&entry.tags)
+                    );
                 }
                 if !entry.files.is_empty() {
                     println!("files: {}", entry.files.join(", "));
@@ -6628,6 +6875,10 @@ mod tests {
     fn test_run_record(id: &str, status: RunStatus) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -6643,6 +6894,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,
@@ -6695,6 +6947,10 @@ mod tests {
     fn run_result_envelope_has_usage_and_exit_code() {
         let record = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "run-3".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -6710,6 +6966,7 @@ mod tests {
             cache_write_tokens: 4,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,

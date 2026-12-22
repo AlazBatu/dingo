@@ -11,6 +11,7 @@ name = "dingo"
 path = "src/main.rs"
 
 [dependencies]
+uuid.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 dingo-core = { path = "../dingo-core" }
@@ -18,3 +19,6 @@ ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde_json.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

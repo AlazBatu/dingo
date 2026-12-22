@@ -76,7 +76,14 @@ impl Turn {
         match msg["id"].as_u64() {
             Some(1) => {
                 self.send(json!({"method":"initialized","params":{}}))?;
-                let mut params = json!({"cwd":self.cwd,"sandbox":"workspace-write",
+                // Delegate-only Alpha never writes the workspace itself; anything beyond
+                // reads must come back through the approval gate.
+                let sandbox = if current_run_context().is_some_and(|c| c.actor.delegate_only) {
+                    "read-only"
+                } else {
+                    "workspace-write"
+                };
+                let mut params = json!({"cwd":self.cwd,"sandbox":sandbox,
                     "approvalPolicy":"on-request","model":self.model});
                 let method = if let Some(id) = &self.resume {
                     params["threadId"] = json!(id);
@@ -185,6 +192,7 @@ impl Turn {
                     output_tokens: usage["outputTokens"].as_u64().unwrap_or(0),
                     cache_read_tokens: cached,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 });
             }
             "turn/completed"
@@ -247,6 +255,23 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
     }
     let cwd = field("cwd").map(Path::new).unwrap_or(root);
     let input = json!({"command":command,"path":cwd});
+    let control = crate::permissions::ControlPaths::new(
+        &ctx.data_dir,
+        &ctx.project_root,
+        crate::config::user_home_dir().as_deref(),
+    );
+    if crate::permissions::actor_tool_denial(
+        &ctx.actor,
+        &ctx.permission_policy,
+        root,
+        &control,
+        "bash",
+        &json!({"command": command.unwrap_or_default()}),
+    )
+    .is_some()
+    {
+        return false;
+    }
     if matches!(
         evaluate_permission_in_workspace(&ctx.permission_policy, root, "bash", &input),
         PermissionDecision::Deny(_)
@@ -270,5 +295,6 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
         }
         .into(),
         input_preview: redact_secrets(&preview.to_string()),
+        input_json: input.to_string(),
     })
 }

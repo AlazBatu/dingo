@@ -9,7 +9,6 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -252,7 +251,23 @@ pub fn detect_maintenance_checks(project_root: &Path) -> Vec<MaintenanceCheck> {
         push_templates(&mut checks, RUST_CHECKS);
     }
     if project_root.join("package.json").is_file() {
-        push_templates(&mut checks, NODE_CHECKS);
+        let has_test = fs::read(project_root.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .is_some_and(|pkg| {
+                pkg["scripts"]["test"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+        let locked = ["package-lock.json", "npm-shrinkwrap.json"]
+            .iter()
+            .any(|name| project_root.join(name).is_file());
+        for template in NODE_CHECKS {
+            if (template.id == "npm-test" && !has_test) || (template.id == "npm-audit" && !locked) {
+                continue;
+            }
+            push_templates(&mut checks, std::slice::from_ref(template));
+        }
     }
     if project_root.join("pyproject.toml").is_file() || project_root.join("pytest.ini").is_file() {
         push_templates(&mut checks, PYTHON_CHECKS);
@@ -415,8 +430,8 @@ pub fn run_maintenance_check(
     check: &MaintenanceCheck,
     timeout_secs: u64,
 ) -> MaintenanceCheckResult {
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", &check.command]).current_dir(project_root);
+    let mut cmd = crate::process::shell_command(&check.command);
+    cmd.current_dir(project_root);
 
     let options = RunCommandOptions {
         wall_timeout: Some(Duration::from_secs(timeout_secs)),
@@ -686,6 +701,15 @@ mod tests {
     fn detect_node_python_and_go_checks() {
         let node_dir = TempDir::new("node");
         fs::write(node_dir.path().join("package.json"), "{}").unwrap();
+        let available = detect_maintenance_checks(node_dir.path());
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].id, "npm-outdated");
+        fs::write(
+            node_dir.path().join("package.json"),
+            r#"{"scripts":{"test":"vitest"}}"#,
+        )
+        .unwrap();
+        fs::write(node_dir.path().join("package-lock.json"), "{}").unwrap();
         let node_cmds: Vec<String> = detect_maintenance_checks(node_dir.path())
             .into_iter()
             .map(|c| c.command)
@@ -852,14 +876,19 @@ mod tests {
         let dir = TempDir::new("run");
         let fixed_ms = 1_700_000_000_123i64;
         let source = Arc::new(clock::FixedClock::new(fixed_ms, 0));
+        let ok_command = if cfg!(windows) {
+            "echo hello-stdout & echo hello-stderr 1>&2"
+        } else {
+            "echo hello-stdout && echo hello-stderr >&2"
+        };
+        let fail_command = if cfg!(windows) {
+            "echo bad news 1>&2 & exit 7"
+        } else {
+            "echo bad news >&2; exit 7"
+        };
 
         clock::with_time_source(source, || {
-            let ok_check = sample_check(
-                "ok",
-                "echo hello-stdout && echo hello-stderr >&2",
-                "* * * * *",
-                true,
-            );
+            let ok_check = sample_check("ok", ok_command, "* * * * *", true);
             let ok_res = run_maintenance_check(dir.path(), &ok_check, 10);
             assert!(ok_res.passed);
             assert_eq!(ok_res.exit_code, Some(0));
@@ -869,7 +898,7 @@ mod tests {
             assert!(!ok_res.summary.contains('\n'));
             assert!(ok_res.summary.contains("passed"));
 
-            let fail_check = sample_check("fail", "echo bad news >&2; exit 7", "* * * * *", true);
+            let fail_check = sample_check("fail", fail_command, "* * * * *", true);
             let fail_res = run_maintenance_check(dir.path(), &fail_check, 10);
             assert!(!fail_res.passed);
             assert_eq!(fail_res.exit_code, Some(7));
@@ -881,14 +910,22 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_check_enforces_timeout_and_utf8_tail_truncation() {
+    fn run_maintenance_check_enforces_timeout() {
         let dir = TempDir::new("timeout");
-        let slow_check = sample_check("slow", "sleep 10", "* * * * *", true);
+        let slow_command = if cfg!(windows) {
+            "ping -n 11 127.0.0.1 > nul"
+        } else {
+            "sleep 10"
+        };
+        let slow_check = sample_check("slow", slow_command, "* * * * *", true);
         let res = run_maintenance_check(dir.path(), &slow_check, 1);
         assert!(!res.passed);
         assert_eq!(res.exit_code, None);
         assert!(res.summary.contains("timed out"));
+    }
 
+    #[test]
+    fn truncate_tail_utf8_preserves_utf8_boundaries() {
         // Verify UTF-8 boundary truncation with 4-byte emoji characters.
         let payload = "🚀".repeat(1500); // 6000 bytes
         let tail = truncate_tail_utf8(&payload, MAX_OUTPUT_TAIL_BYTES);

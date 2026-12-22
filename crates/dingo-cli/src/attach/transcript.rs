@@ -145,7 +145,7 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
                 });
             }
         }
-        AgentEvent::Usage { .. } => {}
+        AgentEvent::Thinking { .. } | AgentEvent::Usage { .. } => {}
         AgentEvent::Completed { summary } => {
             if let Some(text) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let already_streamed = !matches!(role, "goal" | "system")
@@ -182,11 +182,14 @@ pub(crate) fn push_verification(entries: &mut Vec<ChatEntry>, res: &Verification
 }
 
 fn role_label_and_color(role: &str) -> (String, Color) {
-    let color = match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => Color::Cyan,
-        "planner" => Color::Blue,
-        "reviewer" => Color::Magenta,
-        "worker" => Color::Green,
+    let color = match dingo_core::role_id_for_name(role)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "alpha" => Color::Cyan,
+        "scout" => Color::Blue,
+        "watchdog" => Color::Magenta,
+        "hunter" => Color::Green,
         "goal" => Color::Yellow,
         "adviser" | "advisor" => Color::Cyan,
         _ => Color::Cyan,

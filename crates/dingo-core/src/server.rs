@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -13,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::actor::ActorContext;
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
     load_role_instructions, load_role_summary, resolve_effort_with_overrides, DefaultsConfig,
@@ -28,7 +28,8 @@ use crate::goals::{
 };
 use crate::memory::{capture_merge_memory, capture_run_handoff};
 use crate::permissions::{
-    load_permission_policy, ApprovalCallback, ApprovalRequest, PermissionMode,
+    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy, ApprovalCallback,
+    ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::store::{
@@ -36,11 +37,12 @@ use crate::store::{
     RuntimeRequestRecord, RuntimeRequestStatus, SqliteStore, StoreError, StoredEvent, TodoItem,
     UsageRow, UsageScope,
 };
+use crate::transport::{LocalListener, LocalStream};
 use crate::workflows::{
     execute_workflow_with_policy_and_model, load_workflow, load_workflow_retry_context,
-    planned_workflow_steps, preflight_workflow, probe_provider_availability,
-    resolve_workflow_step_worker, retry_workflow_step_with_policy_and_model,
-    workflow_retry_final_status, WorkflowError, WorkflowSeatAction, WorkflowStepEvent,
+    planned_workflow_steps, preflight_with_profiles, resolve_workflow_step_worker,
+    retry_workflow_step_with_policy_and_model, workflow_retry_final_status, WorkflowError,
+    WorkflowSeatAction, WorkflowStepEvent,
 };
 use crate::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
@@ -81,7 +83,7 @@ fn daemon_build_id() -> &'static str {
 
 /// Returns `true` when an active daemon is listening on `<data_dir>/dingo.sock`.
 pub fn is_daemon_running(data_dir: &Path) -> bool {
-    UnixStream::connect(socket_path(data_dir)).is_ok()
+    LocalStream::connect(socket_path(data_dir)).is_ok()
 }
 
 /// Computes rounded prompt cache hit percentage `cache_read / (input + cache_read + cache_write)`.
@@ -146,6 +148,10 @@ pub enum ClientRequest {
         run_id: String,
     },
     Start {
+        #[serde(default)]
+        bot_id: Option<String>,
+        #[serde(default)]
+        trigger: Option<String>,
         project_root: PathBuf,
         prompt: String,
         worker: Option<CliKind>,
@@ -160,6 +166,8 @@ pub enum ClientRequest {
         isolated_worktree: bool,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        effort: Option<EffortLevel>,
         /// Optional soul/persona name (`.dingo/souls/<name>.md` or built-in) for this run.
         #[serde(default)]
         soul: Option<String>,
@@ -194,6 +202,12 @@ pub enum ClientRequest {
     MergeQueuePreview,
     Compact {
         run_id: String,
+    },
+    RewindMessage {
+        run_id: String,
+        before_seq: i64,
+        last_seq: i64,
+        checkpoint_id: Option<i64>,
     },
     Rewind {
         run_id: String,
@@ -592,7 +606,7 @@ const MAX_CONCURRENT_OPS: usize = 32;
 
 #[derive(Clone)]
 struct ClientWriter {
-    tx: mpsc::SyncSender<String>,
+    tx: Arc<mpsc::SyncSender<String>>,
 }
 
 impl ClientWriter {
@@ -669,18 +683,13 @@ impl Broker {
         }
     }
 
-    // A pending command may outlive a switch to a more restrictive tool profile.
-    fn permits_approval(&self, request: &ApprovalRequest) -> bool {
-        if request.tool_name != "bash" {
-            return true;
-        }
-        let mut policy = crate::permissions::PermissionPolicy::default();
+    // A pending command may outlive a switch to a more restrictive tool profile or mode.
+    // Re-evaluate the original tool/input (bash and non-bash) against the current policy and
+    // the run's actor so a stale or changed decision is denied instead of blanket-approved.
+    fn permits_approval(&self, scope: &ApprovalScope, request: &ApprovalRequest) -> bool {
+        let mut policy = scope.base_policy.clone();
         self.apply_policy(&mut policy);
-        policy.mode != PermissionMode::ReadOnly
-            && !matches!(
-                crate::permissions::evaluate_permission(&policy, "bash", &serde_json::Value::Null),
-                crate::permissions::PermissionDecision::Deny(_)
-            )
+        revalidate_approval(scope, &policy, request).is_ok()
     }
 
     fn add_client(&mut self, mut writer: ClientWriter) {
@@ -923,6 +932,7 @@ impl Drop for ActiveRunGuard {
 /// Increments the connected-client count on construction and decrements it on drop,
 /// so idle or panicking handler threads always release their slot.
 struct ClientConnectionGuard {
+    writer: Option<ClientWriter>,
     broker: Arc<Mutex<Broker>>,
 }
 
@@ -934,6 +944,7 @@ impl ClientConnectionGuard {
         }
         guard.connected_clients = guard.connected_clients.saturating_add(1);
         Some(Self {
+            writer: None,
             broker: Arc::clone(broker),
         })
     }
@@ -943,6 +954,10 @@ impl Drop for ClientConnectionGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.broker.lock() {
             guard.connected_clients = guard.connected_clients.saturating_sub(1);
+            // Release the idle writer and its socket even when no further broadcasts occur.
+            if let Some(writer) = &self.writer {
+                guard.clients.retain(|c| !Arc::ptr_eq(&c.tx, &writer.tx));
+            }
         }
     }
 }
@@ -1133,6 +1148,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     if is_daemon_running(data_dir) {
         return Err(ServerError::AlreadyRunning(sock_path));
     }
+    #[cfg(unix)]
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
     }
@@ -1152,7 +1168,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     }
     let _ = store.recover_stale_runs();
 
-    let listener = UnixListener::bind(&sock_path)?;
+    let listener = LocalListener::bind(&sock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1161,7 +1177,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     serve_listener(listener, data_dir.to_path_buf(), None)
 }
 
-fn spawn_client_writer(mut stream: UnixStream) -> ClientWriter {
+fn spawn_client_writer(mut stream: LocalStream) -> ClientWriter {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let (tx, rx) = mpsc::sync_channel::<String>(CLIENT_QUEUE_BOUND);
     thread::spawn(move || {
@@ -1171,7 +1187,7 @@ fn spawn_client_writer(mut stream: UnixStream) -> ClientWriter {
             }
         }
     });
-    ClientWriter { tx }
+    ClientWriter { tx: Arc::new(tx) }
 }
 
 const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -1203,12 +1219,53 @@ fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
 /// Evaluates all known projects' `.dingo/schedules.toml` jobs at `now_secs` and dispatches
 /// any due job directly through the daemon broker. Returns the number of dispatched jobs.
 fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
+    let mut dispatched = SqliteStore::open(&data_dir.join("state.db"))
+        .and_then(|db| {
+            db.dispatch_routines(now_secs, |job| {
+                let bot = db.bot_snapshot(&job.bot, None).map_err(|e| e.to_string())?;
+                if bot.profile.archived {
+                    return Err("Bot archived".into());
+                }
+                if let Some(root) = &job.project {
+                    if !root.is_dir() {
+                        return Err("Project unavailable".into());
+                    }
+                    bot.check_project(root).map_err(|e| e.to_string())?;
+                }
+                let trigger = if job.project.is_some() {
+                    "routine"
+                } else {
+                    "routine_chat"
+                };
+                spawn_start_run(
+                    data_dir,
+                    broker,
+                    job.project.clone().unwrap_or_default(),
+                    job.prompt.clone(),
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    Some(bot.profile.role),
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(job.bot.clone()),
+                    Some(trigger.into()),
+                )
+            })
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Routine scheduler: {e}");
+            0
+        });
     let projects = discover_scheduled_projects(data_dir);
     if projects.is_empty() {
-        return 0;
+        return dispatched;
     }
     let due = crate::schedule::collect_due_jobs_for_projects(data_dir, &projects, now_secs);
-    let mut dispatched = 0usize;
     for (project_root, job) in due {
         let worker = job
             .worker
@@ -1228,6 +1285,9 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             None,
             job.role,
             false,
+            None,
+            None,
+            None,
             None,
             None,
         )
@@ -1269,12 +1329,25 @@ fn save_persisted_role_overrides(
 }
 
 fn serve_listener(
-    listener: UnixListener,
+    listener: LocalListener,
     data_dir: PathBuf,
     max_connections: Option<usize>,
 ) -> Result<(), ServerError> {
     let mut initial_broker = Broker::new();
+    let role_routing_path = role_overrides_path(&data_dir);
+    let raw_had_legacy_keys = fs::read_to_string(&role_routing_path)
+        .ok()
+        .and_then(|raw| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok()
+        })
+        .is_some_and(|map| {
+            map.keys()
+                .any(|k| crate::role_id_for_name(k) != k.trim().to_ascii_lowercase())
+        });
     initial_broker.role_overrides = load_persisted_role_overrides(&data_dir);
+    if raw_had_legacy_keys {
+        let _ = save_persisted_role_overrides(&data_dir, &initial_broker.role_overrides);
+    }
     let broker = Arc::new(Mutex::new(initial_broker));
     let mut handled = 0usize;
 
@@ -1309,13 +1382,13 @@ fn serve_listener(
         );
     }
 
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
+    loop {
+        let mut stream = match listener.accept() {
             Ok(s) => s,
             Err(_) => continue,
         };
 
-        let Some(connection_guard) =
+        let Some(mut connection_guard) =
             ClientConnectionGuard::try_enter(&broker, MAX_CONNECTED_CLIENTS)
         else {
             if let Ok(line) = serde_json::to_string(&ServerMessage::Error {
@@ -1333,6 +1406,7 @@ fn serve_listener(
             continue;
         };
         let writer = spawn_client_writer(writer_stream);
+        connection_guard.writer = Some(writer.clone());
         if let Ok(mut guard) = broker.lock() {
             guard.add_client(writer.clone());
         }
@@ -1385,7 +1459,7 @@ fn build_snapshot(data_dir: &Path, limit: usize, broker: &Arc<Mutex<Broker>>) ->
 }
 
 fn handle_client(
-    stream: UnixStream,
+    stream: LocalStream,
     mut writer: ClientWriter,
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -1479,6 +1553,7 @@ fn handle_client(
                 } else {
                     send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
                     thread::sleep(Duration::from_millis(20));
+                    #[cfg(unix)]
                     let _ = fs::remove_file(socket_path(data_dir));
                     std::process::exit(0);
                 }
@@ -1488,6 +1563,7 @@ fn handle_client(
                 send_reply(&mut writer, req_id.as_deref(), &reply);
                 if idle {
                     thread::sleep(Duration::from_millis(20));
+                    #[cfg(unix)]
                     let _ = fs::remove_file(socket_path(data_dir));
                     std::process::exit(0);
                 }
@@ -1512,6 +1588,8 @@ fn handle_client(
                 send_reply(&mut writer, req_id.as_deref(), &msg);
             }
             ClientRequest::Start {
+                bot_id,
+                trigger,
                 project_root,
                 prompt,
                 worker,
@@ -1522,6 +1600,7 @@ fn handle_client(
                 role_name,
                 isolated_worktree,
                 model,
+                effort,
                 soul,
             } => match spawn_start_run(
                 data_dir,
@@ -1536,7 +1615,10 @@ fn handle_client(
                 role_name,
                 isolated_worktree,
                 model,
+                effort,
                 soul,
+                bot_id,
+                trigger,
             ) {
                 Ok(run_id) => send_reply(
                     &mut writer,
@@ -1648,13 +1730,31 @@ fn handle_client(
                     );
                 }
             }
+            ClientRequest::RewindMessage {
+                run_id,
+                before_seq,
+                last_seq,
+                checkpoint_id,
+            } => {
+                let result = execute_rewind(data_dir, broker, &run_id, |store, run| {
+                    crate::engine::rewind_message(store, run, before_seq, last_seq, checkpoint_id)
+                });
+                if let Err(message) = result {
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Error { message },
+                    );
+                }
+            }
             ClientRequest::Rewind {
                 run_id,
                 steps,
                 revert_files,
             } => {
-                if let Err(message) = execute_rewind(data_dir, broker, &run_id, steps, revert_files)
-                {
+                if let Err(message) = execute_rewind(data_dir, broker, &run_id, |store, run| {
+                    rewind_run_with_options(store, &run.id, steps.max(1), revert_files)
+                }) {
                     send_reply(
                         &mut writer,
                         req_id.as_deref(),
@@ -1730,7 +1830,7 @@ fn handle_client(
                 worker,
                 model,
             } => {
-                let role_key = role.trim().to_ascii_lowercase();
+                let role_key = crate::role_id_for_name(&role).to_ascii_lowercase();
                 if role_key.is_empty() {
                     send_reply(
                         &mut writer,
@@ -1977,7 +2077,7 @@ fn handle_client(
             ClientRequest::SetEffort { effort, role } => {
                 let role_key = role
                     .as_deref()
-                    .map(|r| r.trim().to_ascii_lowercase())
+                    .map(|r| crate::role_id_for_name(r).to_ascii_lowercase())
                     .filter(|r| !r.is_empty());
                 if let Ok(mut b) = broker.lock() {
                     match &role_key {
@@ -2427,22 +2527,27 @@ fn prepare_start_run_options(
     soul: Option<String>,
 ) -> Result<(RunOptions, Option<String>, Option<String>), String> {
     // If this run is a child subagent spawned from inside a parent's worktree, inherit the
-    // parent's canonical `project_root` so project-scoped TUI views always display it.
-    let (project_root, parent_run_id) = if let Some(pid) = parent_run_id {
+    // parent's canonical `project_root` so project-scoped TUI views always display it, and
+    // derive the child actor from the parent's persisted identity (never inheriting Admin).
+    let (project_root, parent_run_id, actor) = if let Some(pid) = parent_run_id {
         let parent = SqliteStore::open(&data_dir.join("state.db"))
             .and_then(|store| store.find_run_by_prefix(&pid))
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("parent run '{pid}' not found"))?;
-        (parent.project_root, Some(parent.id))
+        let actor = ActorContext::child_of(&ActorContext::from_run(&parent));
+        (parent.project_root, Some(parent.id), actor)
     } else {
-        (project_root, None)
+        (project_root, None, ActorContext::user())
     };
 
     let config = ProjectConfig::load_from_dir(&project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    let active_role = role_name.unwrap_or_else(|| "worker".to_owned());
+    let active_role = role_name
+        .map(|name| crate::role_id_for_name(&name))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "alpha".to_owned());
     let role_summary = load_role_summary(&project_root, &active_role);
     let selected_soul = crate::souls::resolve_soul_selection(
         &project_root,
@@ -2471,11 +2576,15 @@ fn prepare_start_run_options(
     worker_model = apply_model_override(worker_model, model.as_deref());
 
     let (rev_role_worker, reviewer_model) =
-        resolve_role_backend(&config, &project_root, &role_overrides, "reviewer");
+        resolve_role_backend(&config, &project_root, &role_overrides, "watchdog");
     let active_reviewer = if no_review || reviewer_disabled {
         None
+    } else if let Some(explicit) = reviewer {
+        Some(explicit)
+    } else if crate::workspace::detect_git_repo(&project_root).is_none() {
+        None
     } else {
-        reviewer.or(config.defaults.reviewer.map(|_| rev_role_worker))
+        config.defaults.reviewer.map(|_| rev_role_worker)
     };
     let merge_policy = if auto_merge {
         MergePolicy::AutoMerge
@@ -2490,17 +2599,18 @@ fn prepare_start_run_options(
         Arc::clone(&cancel_flag),
     );
     let role_instructions = load_role_instructions(&project_root, &active_role).or_else(|| {
-        if matches!(active_role.as_str(), "orchestrator" | "planner" | "adviser") {
+        if matches!(active_role.as_str(), "alpha" | "scout" | "adviser") {
             None
         } else {
-            load_role_instructions(&project_root, "worker")
+            load_role_instructions(&project_root, "hunter")
         }
     });
     let role_instructions =
         crate::souls::apply_soul_to_instructions(role_instructions, selected_soul.as_ref());
     let options = RunOptions {
+        actor,
         role_instructions,
-        reviewer_instructions: load_role_instructions(&project_root, "reviewer"),
+        reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
         project_root,
         data_dir: data_dir.to_path_buf(),
         prompt,
@@ -2610,20 +2720,51 @@ fn wake_after_run_finished(
     broker: &Arc<Mutex<Broker>>,
     run_id: &str,
     parent_run_id: Option<&str>,
+    include_self: bool,
 ) {
     let mut ids: Vec<&str> = Vec::new();
     if let Some(parent_id) = parent_run_id.map(str::trim).filter(|id| !id.is_empty()) {
         ids.push(parent_id);
     }
-    let trimmed = run_id.trim();
-    if !trimmed.is_empty() && !ids.contains(&trimmed) {
-        ids.push(trimmed);
+    if include_self {
+        let trimmed = run_id.trim();
+        if !trimmed.is_empty() && !ids.contains(&trimmed) {
+            ids.push(trimmed);
+        }
     }
     for id in ids {
         if let Err(err) = wake_run_with_pending_notices(data_dir, broker, id) {
             eprintln!("dingo: failed to wake run {id} with pending notices: {err}");
         }
     }
+}
+
+fn resolve_bot_chat_workspace(data_dir: &Path, bot_id: &str) -> Result<PathBuf, String> {
+    let safe: String = bot_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let id = if safe.is_empty() { "alpha" } else { &safe };
+    let dir = data_dir.join("bots").join(id).join("workspace");
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("create bot workspace '{}': {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn is_empty_or_home_root(path: &Path) -> bool {
+    let raw = path.as_os_str().is_empty();
+    if raw {
+        return true;
+    }
+    crate::config::user_home_dir().is_some_and(|home| {
+        if path == home {
+            return true;
+        }
+        match (fs::canonicalize(path), fs::canonicalize(&home)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    })
 }
 
 fn notify_parent_after_error(data_dir: &Path, run_id: &str) {
@@ -2652,13 +2793,38 @@ fn execute_daemon_run_sync(
     broker: &Arc<Mutex<Broker>>,
     options: RunOptions,
     worker_model: Option<&str>,
+    explicit_effort: Option<EffortLevel>,
     reviewer_model: Option<&str>,
     started_tx: Option<mpsc::SyncSender<Result<String, String>>>,
 ) -> Result<RunRecord, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let worker_effort = live_effort_for_role(broker, &options.project_root, &options.role_name);
-    let reviewer_effort = live_effort_for_role(broker, &options.project_root, "reviewer");
-    let worker_adapter = adapter_for_with_model_effort(options.worker, worker_model, worker_effort);
+    let bot_effort = || {
+        let id = options.actor.bot_id.as_deref()?;
+        if options.parent_run_id.is_some() {
+            return None;
+        }
+        store
+            .bot_snapshot(id, options.actor.bot_revision_id)
+            .ok()?
+            .profile
+            .routing
+            .effort
+    };
+    let worker_effort = explicit_effort
+        .or_else(bot_effort)
+        .or_else(|| live_effort_for_role(broker, &options.project_root, &options.role_name));
+    let reviewer_effort = live_effort_for_role(broker, &options.project_root, "watchdog");
+    let timeouts = ProjectConfig::load_from_dir(&options.project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .timeouts;
+    let worker_adapter = crate::adapter::adapter_for_with_effort(
+        options.worker,
+        worker_model,
+        worker_effort,
+        &timeouts,
+    );
     let reviewer_adapter = options
         .reviewer
         .map(|k| adapter_for_with_model_effort(k, reviewer_model, reviewer_effort));
@@ -2721,7 +2887,13 @@ fn execute_daemon_run_sync(
             if let Ok(mut b) = broker.lock() {
                 b.broadcast(&snapshot);
             }
-            wake_after_run_finished(data_dir, broker, &run.id, run.parent_run_id.as_deref());
+            wake_after_run_finished(
+                data_dir,
+                broker,
+                &run.id,
+                run.parent_run_id.as_deref(),
+                true,
+            );
             Ok(run)
         }
         Err(err) => {
@@ -2733,7 +2905,9 @@ fn execute_daemon_run_sync(
             }
             if !current_run_id.is_empty() {
                 notify_parent_after_error(data_dir, &current_run_id);
-                if options.parent_run_id.is_none() {
+                if options.parent_run_id.is_none()
+                    && !matches!(options.actor.trigger.as_deref(), Some("room" | "room_chat"))
+                {
                     maybe_dispatch_notification(
                         data_dir,
                         crate::notify::NotificationEvent::RunCompleted {
@@ -2751,9 +2925,16 @@ fn execute_daemon_run_sync(
                 });
             }
             if !current_run_id.is_empty() {
+                let _ = crate::inbox::disarm_wake_on_restart(data_dir, &current_run_id);
                 let parent_id =
                     run_parent_id(data_dir, &current_run_id, options.parent_run_id.clone());
-                wake_after_run_finished(data_dir, broker, &current_run_id, parent_id.as_deref());
+                wake_after_run_finished(
+                    data_dir,
+                    broker,
+                    &current_run_id,
+                    parent_id.as_deref(),
+                    false,
+                );
             }
             Err(msg)
         }
@@ -2774,7 +2955,10 @@ fn spawn_start_run(
     role_name: Option<String>,
     isolated_worktree: bool,
     model: Option<String>,
+    effort: Option<EffortLevel>,
     soul: Option<String>,
+    bot_id: Option<String>,
+    trigger: Option<String>,
 ) -> Result<String, String> {
     let max_parallel = ProjectConfig::load_from_dir(&project_root)
         .ok()
@@ -2791,22 +2975,80 @@ fn spawn_start_run(
     // Held until the run is registered in `active_runs` (or the start fails).
     let _slot = RunSlotGuard::reserve(broker, max_concurrent_runs_for(&project_root))?;
 
-    let (options, worker_model, reviewer_model) = prepare_start_run_options(
+    if parent_run_id.is_some()
+        && (bot_id.is_some() || worker.is_some() || model.is_some() || effort.is_some())
+    {
+        return Err("delegated tasks must use role routing".into());
+    }
+    let default_alpha = parent_run_id.is_none()
+        && role_name
+            .as_deref()
+            .map(crate::role_id_for_name)
+            .as_deref()
+            .unwrap_or("alpha")
+            == "alpha";
+    let is_room = matches!(trigger.as_deref(), Some("room" | "room_chat"));
+    let is_bot_chat = matches!(
+        trigger.as_deref(),
+        Some("bot_chat" | "room_chat" | "routine_chat")
+    );
+    let effective_bot_id = bot_id.as_deref().or(default_alpha.then_some("alpha"));
+    let project_root = if is_bot_chat && is_empty_or_home_root(&project_root) {
+        resolve_bot_chat_workspace(data_dir, effective_bot_id.unwrap_or("alpha"))?
+    } else {
+        project_root
+    };
+    let bot = effective_bot_id
+        .map(|id| {
+            let db = SqliteStore::open(&data_dir.join("state.db"))?;
+            let rev = db.bot_snapshot(id, None)?;
+            if !is_bot_chat {
+                rev.check_project(&project_root)?;
+            }
+            Ok::<_, crate::store::StoreError>(rev)
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let role_name = bot.as_ref().map(|b| b.profile.role.clone()).or(role_name);
+    let soul = soul.or_else(|| {
+        bot.as_ref()
+            .map(|b| b.profile.soul.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let mut options_tuple = prepare_start_run_options(
         data_dir,
         broker,
         project_root,
         prompt,
-        worker,
+        worker.or_else(|| bot.as_ref()?.profile.routing.worker),
         reviewer,
         no_review,
         auto_merge,
         parent_run_id,
         role_name,
         isolated_worktree,
-        model,
+        model.or_else(|| bot.as_ref()?.profile.routing.model.clone()),
         soul,
     )?;
 
+    if let Some(bot) = bot {
+        options_tuple.0.actor = bot.actor();
+        bot.limit(&mut options_tuple.0.permission_policy);
+    }
+    if is_room {
+        let policy = &mut options_tuple.0.permission_policy;
+        policy.mode = crate::permissions::PermissionMode::ReadOnly;
+        policy.enabled_tools = Some(Vec::new());
+    }
+    if let Some(kind) = trigger.filter(|s| {
+        matches!(
+            s.as_str(),
+            "bot_chat" | "user" | "room" | "room_chat" | "routine" | "routine_chat"
+        )
+    }) {
+        options_tuple.0.actor.trigger = Some(kind);
+    }
+    let (options, worker_model, reviewer_model) = options_tuple;
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
     let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
@@ -2816,6 +3058,7 @@ fn spawn_start_run(
             &thread_broker,
             options,
             worker_model.as_deref(),
+            effort,
             reviewer_model.as_deref(),
             Some(started_tx),
         );
@@ -2885,15 +3128,10 @@ fn spawn_workflow_run(
     let spec = load_workflow(&project_root, &resolved_name)
         .ok_or_else(|| format!("workflow '{resolved_name}' was not found"))?;
     let role_overrides = combined_role_overrides(data_dir, broker);
-    let preflight = preflight_workflow(
-        &config,
-        &project_root,
-        &spec,
-        &role_overrides,
-        &probe_provider_availability,
-    )
-    .map_err(|e| e.to_string())?;
-    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
+    let preflight =
+        preflight_with_profiles(&config, &project_root, &spec, &role_overrides, data_dir)
+            .map_err(|e| e.to_string())?;
+    let execution_policy = preflight.configured_policy(&config);
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let max_groups = config.defaults.effective_max_concurrent_runs();
@@ -2975,6 +3213,7 @@ fn spawn_workflow_run(
                     &thread_broker,
                     options,
                     worker_model.as_deref(),
+                    None,
                     reviewer_model.as_deref(),
                     None,
                 )
@@ -3085,14 +3324,9 @@ fn spawn_retry_workflow_step(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let role_overrides = combined_role_overrides(data_dir, broker);
-    let preflight = preflight_workflow(
-        &config,
-        &ctx.project_root,
-        &spec,
-        &role_overrides,
-        &probe_provider_availability,
-    )
-    .map_err(|e| e.to_string())?;
+    let preflight =
+        preflight_with_profiles(&config, &ctx.project_root, &spec, &role_overrides, data_dir)
+            .map_err(|e| e.to_string())?;
     if let Some(seat) = preflight.seat(step_id) {
         if seat.action == WorkflowSeatAction::Skip {
             return Err(seat
@@ -3101,7 +3335,7 @@ fn spawn_retry_workflow_step(
                 .unwrap_or_else(|| format!("step '{step_id}' cannot run")));
         }
     }
-    let execution_policy = preflight.execution_policy(config.defaults.fallback_workers.clone());
+    let execution_policy = preflight.configured_policy(&config);
     let op_guard = ActiveOpGuard::try_enter(broker)?;
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
@@ -3160,6 +3394,7 @@ fn spawn_retry_workflow_step(
                     &thread_broker,
                     options,
                     worker_model.as_deref(),
+                    None,
                     reviewer_model.as_deref(),
                     None,
                 )
@@ -3362,6 +3597,7 @@ fn spawn_goal_run(
                     &thread_broker,
                     options,
                     resolved_model.as_deref(),
+                    None,
                     reviewer_model.as_deref(),
                     None,
                 )
@@ -3672,12 +3908,38 @@ fn spawn_follow_run(
 
     let active_reviewer = if no_review { None } else { run.reviewer };
     // Role defaults only select new sessions. Old rows retain the provider owning their CLI session.
-    let (role_worker, worker_model, worker_effort) = follow_routing(&run);
+    let (mut role_worker, mut worker_model, mut worker_effort) = follow_routing(&run);
+    if let Some(id) = run.bot_id.as_deref() {
+        let snapshot = store.bot_snapshot(id, None).map_err(|e| e.to_string())?;
+        snapshot
+            .check_project(&run.project_root)
+            .map_err(|e| e.to_string())?;
+        if run.parent_run_id.is_none() && Some(snapshot.id) != run.bot_revision_id {
+            let settings = &snapshot.profile.routing;
+            let defaults =
+                resolve_role_backend(&config, &run.project_root, &role_overrides, &run.role_name);
+            role_worker = settings.worker.unwrap_or(defaults.0);
+            worker_model = settings
+                .model
+                .clone()
+                .or_else(|| (role_worker == defaults.0).then_some(defaults.1).flatten());
+            worker_effort = settings.effort.or_else(|| {
+                resolve_effort_with_overrides(&config, &role_overrides, live_effort, &run.role_name)
+            });
+            store
+                .update_routing(&run.id, |r| {
+                    r.worker = Some(role_worker);
+                    r.model.clone_from(&worker_model);
+                    r.effort = worker_effort;
+                })
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let (_, reviewer_model) =
-        resolve_role_backend(&config, &run.project_root, &role_overrides, "reviewer");
+        resolve_role_backend(&config, &run.project_root, &role_overrides, "watchdog");
 
     let reviewer_effort =
-        resolve_effort_with_overrides(&config, &role_overrides, live_effort, "reviewer");
+        resolve_effort_with_overrides(&config, &role_overrides, live_effort, "watchdog");
 
     // An explicit session change can select a different backend for the next turn.
     // A session id is only valid for the CLI that issued it, so compact the history into
@@ -3702,7 +3964,7 @@ fn spawn_follow_run(
             .unwrap_or(config.defaults.auto_compact_threshold_pct),
         verify_commands: config.verify.commands,
         role_instructions: load_role_instructions(&run.project_root, &run.role_name),
-        reviewer_instructions: load_role_instructions(&run.project_root, "reviewer"),
+        reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
         cancel_flag: Some(Arc::clone(&cancel_flag)),
         permission_policy: policy,
         approval_handler: Some(approval_handler),
@@ -3727,8 +3989,12 @@ fn spawn_follow_run(
             }
         };
 
-        let worker_adapter =
-            adapter_for_with_model_effort(worker_kind, worker_model.as_deref(), worker_effort);
+        let worker_adapter = crate::adapter::adapter_for_with_effort(
+            worker_kind,
+            worker_model.as_deref(),
+            worker_effort,
+            &config.timeouts,
+        );
         let reviewer_adapter = options
             .reviewer
             .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
@@ -3767,6 +4033,7 @@ fn spawn_follow_run(
                     &thread_broker,
                     &updated.id,
                     updated.parent_run_id.as_deref(),
+                    true,
                 );
             }
             Err(err) => {
@@ -3775,6 +4042,7 @@ fn spawn_follow_run(
                         message: err.to_string(),
                     });
                 }
+                let _ = crate::inbox::disarm_wake_on_restart(&thread_data_dir, &run_id);
                 notify_parent_after_error(&thread_data_dir, &run_id);
                 let parent_id = run_parent_id(&thread_data_dir, &run_id, None);
                 wake_after_run_finished(
@@ -3782,6 +4050,7 @@ fn spawn_follow_run(
                     &thread_broker,
                     &run_id,
                     parent_id.as_deref(),
+                    false,
                 );
             }
         }
@@ -4269,8 +4538,10 @@ fn execute_rewind(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     run_id: &str,
-    steps: usize,
-    revert_files: bool,
+    apply: impl FnOnce(
+        &SqliteStore,
+        &crate::store::RunRecord,
+    ) -> Result<crate::store::CheckpointRecord, crate::engine::EngineError>,
 ) -> Result<(), String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let run = store
@@ -4278,17 +4549,15 @@ fn execute_rewind(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("run '{run_id}' not found"))?;
 
-    if let Ok(b) = broker.lock() {
-        if b.active_runs.contains(&run.id) {
-            return Err(format!(
-                "run '{}' is active; cancel or wait before rewinding",
-                run.id
-            ));
-        }
-    }
-
-    let cp = rewind_run_with_options(&store, &run.id, steps.max(1), revert_files)
-        .map_err(|e| e.to_string())?;
+    // Serialize against follow-ups without holding the broker lock during Git I/O.
+    let reservation = ActiveRunGuard::try_reserve_existing(
+        Arc::clone(broker),
+        run.id.clone(),
+        Arc::new(AtomicBool::new(false)),
+        usize::MAX,
+    )?;
+    let cp = apply(&store, &run).map_err(|e| e.to_string())?;
+    drop(reservation);
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::Rewound {
             run_id: run.id,
@@ -4490,6 +4759,7 @@ fn maybe_dispatch_notification(data_dir: &Path, event: crate::notify::Notificati
 /// Notifies about a root run that reached a terminal Completed or Failed state.
 fn notify_root_run_finished(data_dir: &Path, run: &RunRecord) {
     if run.parent_run_id.is_some()
+        || matches!(run.trigger.as_deref(), Some("room" | "room_chat"))
         || !matches!(run.status, RunStatus::Completed | RunStatus::Failed)
     {
         return;
@@ -4533,6 +4803,76 @@ fn record_expired_approval_event(store: &SqliteStore, req: &RuntimeRequestRecord
     let _ = store.append_event(&req.run_id, seq, "system", &AgentEvent::TextDelta { text });
 }
 
+/// The run-scoped authority an approval is re-checked against.
+struct ApprovalScope {
+    actor: ActorContext,
+    base_policy: crate::permissions::PermissionPolicy,
+    workspace: PathBuf,
+    control: ControlPaths,
+}
+
+impl ApprovalScope {
+    /// Loads the run's actor, project policy and workspace. Unknown runs fall back to the
+    /// legacy user identity with the default policy.
+    fn load(data_dir: &Path, run_id: &str) -> Self {
+        let home = crate::config::user_home_dir();
+        let run = SqliteStore::open(&data_dir.join("state.db"))
+            .ok()
+            .and_then(|store| store.get_run(run_id).ok().flatten());
+        let Some(run) = run else {
+            // Unknown runs never re-validate with Admin authority.
+            return Self {
+                actor: ActorContext::child_of(&ActorContext::user()),
+                base_policy: crate::permissions::PermissionPolicy::default(),
+                workspace: data_dir.to_path_buf(),
+                control: ControlPaths::new(data_dir, data_dir, home.as_deref()),
+            };
+        };
+        let config = ProjectConfig::load_from_dir(&run.project_root)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let actor = ActorContext::for_execution(
+            &run,
+            crate::engine::alpha_delegate_only_for(&run.role_name, &config),
+        );
+        Self {
+            actor,
+            base_policy: load_permission_policy(&run.project_root),
+            workspace: run
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| run.project_root.clone()),
+            control: ControlPaths::new(data_dir, &run.project_root, home.as_deref()),
+        }
+    }
+}
+
+/// Re-evaluates an approval request with the current `policy`: the actor gate must still
+/// pass and the mode/effect policy must not deny it.
+fn revalidate_approval(
+    scope: &ApprovalScope,
+    policy: &crate::permissions::PermissionPolicy,
+    request: &ApprovalRequest,
+) -> Result<(), String> {
+    let input: serde_json::Value =
+        serde_json::from_str(&request.input_json).unwrap_or(serde_json::Value::Null);
+    if let Some(reason) = actor_tool_denial(
+        &scope.actor,
+        policy,
+        &scope.workspace,
+        &scope.control,
+        &request.tool_name,
+        &input,
+    ) {
+        return Err(reason);
+    }
+    match evaluate_permission_in_workspace(policy, &scope.workspace, &request.tool_name, &input) {
+        PermissionDecision::Deny(reason) => Err(reason),
+        PermissionDecision::Allow | PermissionDecision::Ask(_) => Ok(()),
+    }
+}
+
 fn make_approval_handler(
     data_dir: PathBuf,
     broker: Arc<Mutex<Broker>>,
@@ -4542,8 +4882,9 @@ fn make_approval_handler(
     Arc::new(move |req: ApprovalRequest| {
         let req_id = req.request_id.clone();
         let (tx, rx) = mpsc::channel::<bool>();
+        let scope = ApprovalScope::load(&data_dir, &req.run_id);
         if let Ok(mut b) = broker.lock() {
-            if !b.permits_approval(&req) {
+            if !b.permits_approval(&scope, &req) {
                 resolve_persisted_request(store.as_ref(), &req_id, RuntimeRequestStatus::Denied);
                 return false;
             }
@@ -4629,6 +4970,14 @@ fn execute_approve(
     request_id: &str,
     approved: bool,
 ) -> Result<(), String> {
+    let run_id = broker
+        .lock()
+        .map_err(|_| "broker lock poisoned".to_owned())?
+        .pending_approvals
+        .get(request_id)
+        .map(|p| p.request.run_id.clone())
+        .ok_or_else(|| format!("approval request '{request_id}' not found or already resolved"))?;
+    let scope = ApprovalScope::load(data_dir, &run_id);
     let mut b = broker
         .lock()
         .map_err(|_| "broker lock poisoned".to_owned())?;
@@ -4636,7 +4985,7 @@ fn execute_approve(
         .pending_approvals
         .remove(request_id)
         .ok_or_else(|| format!("approval request '{request_id}' not found or already resolved"))?;
-    let blocked = approved && !b.permits_approval(&pending.request);
+    let blocked = approved && !b.permits_approval(&scope, &pending.request);
     let approved = approved && !blocked;
     let _ = pending.tx.send(approved);
     b.broadcast(&ServerMessage::ApprovalResolved {
@@ -4859,6 +5208,25 @@ mod tests {
     }
 
     #[test]
+    fn start_request_effort_is_optional_in_both_directions() {
+        let base = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":null,"reviewer":null,"no_review":true,"auto_merge":false"#;
+        for (extra, expected) in [
+            ("}", None),
+            (r#","effort":null}"#, None),
+            (r#","effort":"xhigh"}"#, Some(EffortLevel::XHigh)),
+        ] {
+            let parsed: ClientRequest = serde_json::from_str(&format!("{base}{extra}")).unwrap();
+            match parsed {
+                ClientRequest::Start { effort, .. } => assert_eq!(effort, expected, "{extra}"),
+                other => panic!("expected Start, got {other:?}"),
+            }
+        }
+        // An older daemon sees `effort` as an unknown field, which requests tolerate.
+        let future = format!(r#"{base},"not_yet_invented":1}}"#);
+        assert!(serde_json::from_str::<ClientRequest>(&future).is_ok());
+    }
+
+    #[test]
     fn start_request_model_is_optional() {
         let legacy = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false}"#;
         let parsed: ClientRequest = serde_json::from_str(legacy).expect("parse legacy start");
@@ -4975,6 +5343,53 @@ mod tests {
     }
 
     #[test]
+    fn start_options_default_to_alpha_role_and_accept_pack_names() {
+        let dir = std::env::temp_dir().join(format!("dingo-start-role-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        let (options, _, _) = prepare_start_run_options(
+            &data_dir,
+            &broker,
+            project.clone(),
+            "delegate work".into(),
+            None,
+            None,
+            true,
+            false,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("prepare default role options");
+        assert_eq!(options.role_name, "alpha");
+
+        let (options, _, _) = prepare_start_run_options(
+            &data_dir,
+            &broker,
+            project,
+            "implement".into(),
+            None,
+            None,
+            true,
+            false,
+            None,
+            Some("Hunter".into()),
+            false,
+            None,
+            None,
+        )
+        .expect("prepare pack-name role options");
+        assert_eq!(options.role_name, "hunter");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn model_override_prefers_non_empty() {
         assert_eq!(
             apply_model_override(Some("resolved".to_owned()), Some("explicit")),
@@ -5071,6 +5486,7 @@ mod tests {
                     tool_name: "bash".to_owned(),
                     summary: "bash: git push".to_owned(),
                     input_preview: r#"{"command":"git push"}"#.to_owned(),
+                    input_json: String::new(),
                 },
             },
             ServerMessage::ApprovalResolved {
@@ -5101,6 +5517,10 @@ mod tests {
                 source_run_id: "r1".to_owned(),
                 new_run: RunRecord {
                     routing: None,
+                    bot_id: None,
+                    bot_revision_id: None,
+                    project_id: None,
+                    trigger: None,
                     id: "r2".to_owned(),
                     parent_run_id: None,
                     role_name: "orchestrator".to_owned(),
@@ -5116,6 +5536,7 @@ mod tests {
                     cache_write_tokens: 0,
                     session_id: None,
                     compacted_context: None,
+                    context_used: None,
                     created_at_ms: 0,
                     updated_at_ms: 0,
                     summary: None,
@@ -5178,6 +5599,8 @@ mod tests {
             },
             ServerMessage::MemorySaved {
                 entry: MemoryEntry {
+                    bot_id: None,
+                    source: "human".to_owned(),
                     id: 1,
                     project_root: PathBuf::from("/tmp/p"),
                     run_id: Some("r1".to_owned()),
@@ -5226,16 +5649,16 @@ mod tests {
     #[test]
     fn loopback_server_ping_and_snapshot() {
         let short_id = Uuid::new_v4().to_string()[..8].to_owned();
-        let dir = PathBuf::from(format!("/tmp/dg-{short_id}"));
+        let dir = std::env::temp_dir().join(format!("dg-{short_id}"));
         fs::create_dir_all(&dir).expect("create short socket dir");
         let _ = SqliteStore::open(&dir.join("state.db")).expect("init db");
 
         let sock = socket_path(&dir);
-        let listener = UnixListener::bind(&sock).expect("bind unix socket");
+        let listener = LocalListener::bind(&sock).expect("bind local socket");
         let server_dir = dir.clone();
         let handle = thread::spawn(move || serve_listener(listener, server_dir, Some(1)));
 
-        let mut stream = UnixStream::connect(&sock).expect("connect to loopback socket");
+        let mut stream = LocalStream::connect(&sock).expect("connect to loopback socket");
         let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
 
         writeln!(stream, r#"{{"cmd":"ping"}}"#).expect("send ping");
@@ -5275,12 +5698,16 @@ mod tests {
 
     #[test]
     fn execute_delete_removes_finished_run_and_blocks_active_run() {
-        let dir = PathBuf::from(format!("/tmp/dg-del-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("dg-del-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create temp data dir");
         let store = SqliteStore::open(&dir.join("state.db")).expect("open sqlite store");
 
         let active_run = RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "active-run-1".to_owned(),
             parent_run_id: None,
             role_name: "orchestrator".to_owned(),
@@ -5296,6 +5723,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -5339,13 +5767,30 @@ mod tests {
     }
 
     #[test]
+    fn disconnect_releases_writer_without_a_broadcast() {
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let (tx, rx) = mpsc::sync_channel(2);
+        let writer = ClientWriter { tx: Arc::new(tx) };
+        let mut guard = ClientConnectionGuard::try_enter(&broker, 1).unwrap();
+        guard.writer = Some(writer.clone());
+        broker.lock().unwrap().add_client(writer);
+        drop(guard);
+        assert!(broker.lock().unwrap().clients.is_empty());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
     fn broadcast_drops_full_slow_client_without_blocking() {
         let (slow_tx, _slow_rx) = mpsc::sync_channel::<String>(1);
         let (fast_tx, fast_rx) = mpsc::sync_channel::<String>(16);
 
         let mut broker = Broker::new();
-        broker.add_client(ClientWriter { tx: slow_tx });
-        broker.add_client(ClientWriter { tx: fast_tx });
+        broker.add_client(ClientWriter {
+            tx: Arc::new(slow_tx),
+        });
+        broker.add_client(ClientWriter {
+            tx: Arc::new(fast_tx),
+        });
 
         broker.broadcast(&ServerMessage::Pong);
         broker.broadcast(&ServerMessage::Pong);
@@ -5368,14 +5813,14 @@ mod tests {
             tool_name: "bash".to_owned(),
             summary: "run ls".to_owned(),
             input_preview: "ls".to_owned(),
+            input_json: r#"{"command":"ls"}"#.to_owned(),
         };
         // A probe client only serves as a sync point: it receives the broadcast once the
         // prompt is registered. The client under test attaches afterwards.
         let (probe_tx, probe_rx) = mpsc::sync_channel::<String>(8);
-        broker
-            .lock()
-            .unwrap()
-            .add_client(ClientWriter { tx: probe_tx });
+        broker.lock().unwrap().add_client(ClientWriter {
+            tx: Arc::new(probe_tx),
+        });
         let worker = thread::spawn(move || handler(req));
         probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
@@ -5385,7 +5830,10 @@ mod tests {
 
         // A client attaching afterwards still receives the unanswered prompt.
         let (tx, rx) = mpsc::sync_channel::<String>(8);
-        broker.lock().unwrap().add_client(ClientWriter { tx });
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: Arc::new(tx) });
         let line = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let env: ServerEnvelope = serde_json::from_str(line.trim()).unwrap();
         assert!(matches!(
@@ -5430,6 +5878,7 @@ mod tests {
                             tool_name: "bash".into(),
                             summary: "Codex command".into(),
                             input_preview: "docker ps".into(),
+                            input_json: r#"{"command":"docker ps"}"#.into(),
                         },
                     },
                 );
@@ -5452,12 +5901,12 @@ mod tests {
             tool_name: "bash".to_owned(),
             summary: "run ls".to_owned(),
             input_preview: "ls".to_owned(),
+            input_json: r#"{"command":"ls"}"#.to_owned(),
         };
         let (probe_tx, probe_rx) = mpsc::sync_channel::<String>(8);
-        broker
-            .lock()
-            .unwrap()
-            .add_client(ClientWriter { tx: probe_tx });
+        broker.lock().unwrap().add_client(ClientWriter {
+            tx: Arc::new(probe_tx),
+        });
         let worker = thread::spawn(move || handler(req));
         probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         cancel.store(true, Ordering::Relaxed);
@@ -5636,6 +6085,10 @@ mod tests {
     fn sample_run(id: &str, project_root: &Path) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -5651,6 +6104,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,
@@ -5880,7 +6334,7 @@ mod tests {
     fn broadcast_lines_carry_schema_version() {
         let (tx, rx) = mpsc::sync_channel::<String>(4);
         let mut broker = Broker::new();
-        broker.add_client(ClientWriter { tx });
+        broker.add_client(ClientWriter { tx: Arc::new(tx) });
 
         broker.broadcast(&ServerMessage::Pong);
 
@@ -5896,7 +6350,7 @@ mod tests {
     #[test]
     fn version_message_carries_protocol_version_without_duplicate_keys() {
         let (tx, rx) = mpsc::sync_channel::<String>(4);
-        let mut writer = ClientWriter { tx };
+        let mut writer = ClientWriter { tx: Arc::new(tx) };
         send_reply(
             &mut writer,
             Some("req-v"),
@@ -5924,7 +6378,7 @@ mod tests {
     #[test]
     fn started_reply_echoes_req_id() {
         let (tx, rx) = mpsc::sync_channel::<String>(4);
-        let mut writer = ClientWriter { tx };
+        let mut writer = ClientWriter { tx: Arc::new(tx) };
         send_reply(
             &mut writer,
             Some("req-99"),
@@ -5965,7 +6419,10 @@ mod tests {
     fn set_compact_threshold_clamps_and_broadcasts() {
         let broker = Arc::new(Mutex::new(Broker::new()));
         let (tx, rx) = mpsc::sync_channel::<String>(8);
-        broker.lock().unwrap().add_client(ClientWriter { tx });
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: Arc::new(tx) });
 
         assert_eq!(apply_compact_threshold(&broker, 100), 95);
         assert_eq!(broker.lock().unwrap().compact_threshold_override, Some(95));

@@ -46,7 +46,7 @@ fn mcp_report(state: &mut AttachState, tag: StatusTag, message: String) {
 pub(crate) fn execute_input_action(
     action: InputAction,
     state: &mut AttachState,
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
 ) -> bool {
     // Never let edits to the selected session leak into daemon-wide role defaults.
     if !state.new_session_draft {
@@ -58,7 +58,9 @@ pub(crate) fn execute_input_action(
                     role,
                     worker,
                     model,
-                } if role.eq_ignore_ascii_case(&run.role_name) => {
+                } if dingo_core::role_id_for_name(role)
+                    == dingo_core::role_id_for_name(&run.role_name) =>
+                {
                     Some(ClientRequest::SetRunModel {
                         run_id,
                         worker: worker.unwrap_or(current_worker),
@@ -71,9 +73,10 @@ pub(crate) fn execute_input_action(
                     model: None,
                 }),
                 InputAction::SetEffort { effort, role }
-                    if role
-                        .as_deref()
-                        .map_or(true, |r| r.eq_ignore_ascii_case(&run.role_name)) =>
+                    if role.as_deref().map_or(true, |r| {
+                        dingo_core::role_id_for_name(r)
+                            == dingo_core::role_id_for_name(&run.role_name)
+                    }) =>
                 {
                     Some(ClientRequest::SetRunEffort {
                         run_id,
@@ -197,6 +200,7 @@ pub(crate) fn execute_input_action(
                 let label = effort.map(|e| e.as_str()).unwrap_or("default");
                 match role {
                     Some(role) => {
+                        let role = dingo_core::role_display_name(&role);
                         state.banner = Some(format!("Effort for {role} set to {label}"));
                     }
                     None => {
@@ -281,7 +285,7 @@ pub(crate) fn execute_input_action(
                 Ok((addr, started_now)) => {
                     let url = format!("http://{addr}/");
                     if open_browser {
-                        crate::web::open_in_browser(&url);
+                        crate::web::open_background_editor(addr);
                     }
                     let note = if started_now {
                         format!("Web UI started at {url}")
@@ -351,7 +355,10 @@ pub(crate) fn execute_input_action(
                 &ClientRequest::Follow {
                     run_id: run.id.clone(),
                     prompt: run.prompt.clone(),
-                    no_review: run.role_name == "orchestrator" || run.role_name == "planner",
+                    no_review: matches!(
+                        dingo_core::role_id_for_name(&run.role_name).as_str(),
+                        "alpha" | "scout"
+                    ),
                 },
             ) {
                 state.banner = Some(format!("Retrying {}...", run.display_name()));
@@ -367,21 +374,21 @@ pub(crate) fn execute_input_action(
                     let _ = state.send_or_warn(
                         writer,
                         &ClientRequest::SetRoleModel {
-                            role: "reviewer".to_owned(),
+                            role: "watchdog".to_owned(),
                             worker,
                             model: model.clone(),
                         },
                     );
                 }
                 state.banner = Some(if !enabled {
-                    "Reviewer disabled for daemon runs".to_owned()
+                    "Watchdog disabled for daemon runs".to_owned()
                 } else if let Some(w) = worker {
                     match model {
-                        Some(m) => format!("Reviewer enabled: {w} / {m}"),
-                        None => format!("Reviewer enabled: {w}"),
+                        Some(m) => format!("Watchdog enabled: {w} / {m}"),
+                        None => format!("Watchdog enabled: {w}"),
                     }
                 } else {
-                    "Reviewer enabled".to_owned()
+                    "Watchdog enabled".to_owned()
                 });
             }
         }
@@ -424,8 +431,9 @@ pub(crate) fn execute_input_action(
         InputAction::SetWorker(kind) => {
             state.default_worker = kind;
             state.worker_override = Some(kind);
+            state.role_models.remove("alpha");
             state.role_models.remove("orchestrator");
-            state.banner = Some(format!("Default worker set to {kind}"));
+            state.banner = Some(format!("Default backend set to {kind}"));
         }
         InputAction::Start {
             project_root,
@@ -455,6 +463,8 @@ pub(crate) fn execute_input_action(
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
+                    bot_id: None,
+                    trigger: None,
                     project_root,
                     prompt: expanded_prompt,
                     worker: effective_worker,
@@ -465,16 +475,19 @@ pub(crate) fn execute_input_action(
                     role_name: Some(role_name.clone()),
                     isolated_worktree: false,
                     model: None,
+                    effort: None,
                     soul: None,
                 },
             ) {
                 state.new_session_draft = false;
                 state.draft_entries.clear();
                 if attached.is_empty() {
-                    state.banner = Some(format!("Started {role_name} ({shown_worker})"));
+                    let display = dingo_core::role_display_name(&role_name);
+                    state.banner = Some(format!("Started {display} ({shown_worker})"));
                 } else {
+                    let display = dingo_core::role_display_name(&role_name);
                     state.banner = Some(format!(
-                        "Started {role_name} ({shown_worker}) · attached {}",
+                        "Started {display} ({shown_worker}) · attached {}",
                         attached.join(", ")
                     ));
                 }
@@ -509,6 +522,8 @@ pub(crate) fn execute_input_action(
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
+                    bot_id: None,
+                    trigger: None,
                     project_root,
                     prompt: expanded_prompt,
                     worker: effective_worker,
@@ -519,16 +534,19 @@ pub(crate) fn execute_input_action(
                     role_name: Some(role_name.clone()),
                     isolated_worktree: false,
                     model: None,
+                    effort: None,
                     soul: None,
                 },
             ) {
                 let via = parent_run_id.as_deref().map(short_id).unwrap_or("root");
+                let role_display = dingo_core::role_display_name(&role_name);
                 if attached.is_empty() {
-                    state.banner =
-                        Some(format!("Spawned {role_name} under {via} ({shown_worker})"));
+                    state.banner = Some(format!(
+                        "Spawned {role_display} under {via} ({shown_worker})"
+                    ));
                 } else {
                     state.banner = Some(format!(
-                        "Spawned {role_name} under {via} ({shown_worker}) · attached {}",
+                        "Spawned {role_display} under {via} ({shown_worker}) · attached {}",
                         attached.join(", ")
                     ));
                 }
@@ -536,12 +554,35 @@ pub(crate) fn execute_input_action(
                 state.prompt_send_failed = true;
             }
         }
+        InputAction::Reload => match ProjectConfig::load_from_dir(&state.project_root) {
+            Ok(_) => {
+                let roles = discover_roles(&state.project_root);
+                let skills = discover_skills(&state.project_root);
+                state.skills = skills;
+                let mcp = mcp_servers_for_listing(&state.project_root);
+                mcp_report(
+                    state,
+                    StatusTag::Info,
+                    format!(
+                        "Reloaded: {} roles, {} skills, {} MCP servers",
+                        roles.len(),
+                        state.skills.len(),
+                        mcp.len()
+                    ),
+                );
+            }
+            Err(err) => mcp_report(
+                state,
+                StatusTag::Error,
+                format!("Reload failed: project config error: {err}"),
+            ),
+        },
         InputAction::ListRoles => {
             let roles = discover_roles(&state.project_root);
             let mut names: Vec<String> = roles.iter().map(|r| r.name.clone()).collect();
             if names.is_empty() {
                 state.banner = Some(
-                    "Built-in roles: orchestrator, worker, reviewer (no custom .dingo/roles/*.md)"
+                    "Built-in roles: Alpha, Hunter, Scout, Watchdog (no custom .dingo/roles/*.md)"
                         .to_owned(),
                 );
             } else {
@@ -549,19 +590,27 @@ pub(crate) fn execute_input_action(
                 state.banner = Some(format!(
                     "Roles ({} custom + built-ins): {}",
                     roles.len(),
-                    names.join(", ")
+                    names
+                        .iter()
+                        .map(|name| dingo_core::role_display_name(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
             if let Some(run_id) = state.selected_run_id() {
                 let entries = state.buffers.entry(run_id).or_default();
                 entries.push(ChatEntry::Status {
                     tag: StatusTag::Info,
-                    text: "built-in roles: orchestrator, worker, reviewer".to_owned(),
+                    text: "built-in roles: Alpha, Hunter, Scout, Watchdog".to_owned(),
                 });
                 for role in roles {
                     entries.push(ChatEntry::Status {
                         tag: StatusTag::Info,
-                        text: format!("{} — {}", role.name, role.description),
+                        text: format!(
+                            "{} — {}",
+                            dingo_core::role_display_name(&role.name),
+                            role.description
+                        ),
                     });
                 }
                 state.auto_scroll = true;
@@ -602,10 +651,11 @@ pub(crate) fn execute_input_action(
             "  /copy | /copy all                                    Copy latest response / full chat",
             "  /paste                                               Attach clipboard image (PNG/JPEG) to prompt",
             "  /rename <name> | /diff | /merge [squash] | /delete | /cancel   Worktree & run controls",
-            "  /worker <cli> | /model <role> <cli> [model]                    Switch worker/model routing",
+            "  /alpha <cli> | /model <role> <cli> [model]                    Switch backend/model routing",
             "  /login | /auth | /providers                                    Connections: adapter status, sign in, API keys",
             "  /key <provider> <api-key> | /key <provider> clear             Keys: anthropic, openai, openrouter, deepseek, refuseless",
             "  /skills | /skill <name> | /learn [focus] | /learn explore      Inspect, extract, or explore skills (learn_skill)",
+            "  /reload                                                       Reload project config, roles, skills, and MCP servers",
             "  /quit                                                        Exit",
             "  /mcp | /mcp enable|disable|test|remove <name> | /mcp add <name> <cmd> [args...]  Manage MCP servers",
             "Shortcuts: Tab (switch pane)  Ctrl+G (map)  Ctrl+O (sidebar)  Ctrl+D (diff)  Ctrl+V (paste image)  Ctrl+C (cancel)  Ctrl+S (select)  Ctrl+Q (quit)  PgUp/PgDn (scroll)  End (empty input: live · with text: line end)  ↑/↓ (history)",
@@ -982,7 +1032,10 @@ pub(crate) fn execute_input_action(
                 if !state.new_session_draft {
                     if let Some(run_id) = state.selected_run_id() {
                         let is_direct = state.selected_run().is_some_and(|r| {
-                            r.role_name == "orchestrator" || r.role_name == "planner"
+                            matches!(
+                                dingo_core::role_id_for_name(&r.role_name).as_str(),
+                                "alpha" | "scout"
+                            )
                         });
                         let message_id = next_tui_message_id();
                         if state.send_or_warn(
@@ -1016,7 +1069,9 @@ pub(crate) fn execute_input_action(
                         return false;
                     }
                 }
-                let effective_worker = if state.role_models.contains_key("orchestrator") {
+                let effective_worker = if state.role_models.contains_key("alpha")
+                    || state.role_models.contains_key("orchestrator")
+                {
                     None
                 } else {
                     state.worker_override
@@ -1024,6 +1079,8 @@ pub(crate) fn execute_input_action(
                 if state.send_or_warn(
                     writer,
                     &ClientRequest::Start {
+                        bot_id: None,
+                        trigger: None,
                         project_root: state.project_root.clone(),
                         prompt: expanded_prompt,
                         worker: effective_worker,
@@ -1031,18 +1088,17 @@ pub(crate) fn execute_input_action(
                         no_review: true,
                         auto_merge: false,
                         parent_run_id: None,
-                        role_name: Some("orchestrator".to_owned()),
+                        role_name: Some("alpha".to_owned()),
                         isolated_worktree: false,
                         model: None,
+                        effort: None,
                         soul: None,
                     },
                 ) {
                     state.new_session_draft = false;
                     state.draft_entries.clear();
-                    state.banner = Some(format!(
-                        "Started orchestrator · attached {}",
-                        attached.join(", ")
-                    ));
+                    state.banner =
+                        Some(format!("Started Alpha · attached {}", attached.join(", ")));
                 }
             }
             None => {
@@ -1105,11 +1161,11 @@ pub(crate) fn execute_input_action(
                     model: model.clone(),
                 },
             ) {
-                let role_key = role.to_ascii_lowercase();
+                let role_key = dingo_core::role_id_for_name(&role).to_ascii_lowercase();
                 state
                     .role_models
                     .insert(role_key.clone(), (worker, model.clone()));
-                if role_key == "orchestrator" {
+                if role_key == "alpha" {
                     if let Some(w) = worker {
                         state.default_worker = w;
                         state.worker_override = None;
@@ -1119,6 +1175,7 @@ pub(crate) fn execute_input_action(
                     .map(|k| k.to_string())
                     .unwrap_or_else(|| "default".to_owned());
                 let m_lbl = model.as_deref().unwrap_or("auto");
+                let role = dingo_core::role_display_name(&role);
                 state.banner = Some(format!("Set role '{role}' -> {w_lbl} ({m_lbl})"));
             }
         }
@@ -1146,6 +1203,8 @@ pub(crate) fn execute_input_action(
                 if !state.send_or_warn(
                     writer,
                     &ClientRequest::Start {
+                        bot_id: None,
+                        trigger: None,
                         project_root: state.project_root.clone(),
                         prompt: expanded_prompt.clone(),
                         worker: Some(w),
@@ -1153,9 +1212,10 @@ pub(crate) fn execute_input_action(
                         no_review: false,
                         auto_merge: false,
                         parent_run_id: parent_id.clone(),
-                        role_name: Some("worker".to_owned()),
+                        role_name: Some("hunter".to_owned()),
                         isolated_worktree: true,
                         model: None,
+                        effort: None,
                         soul: None,
                     },
                 ) {
@@ -1176,6 +1236,8 @@ pub(crate) fn execute_input_action(
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
+                    bot_id: None,
+                    trigger: None,
                     project_root,
                     prompt: expanded_prompt,
                     worker: Some(worker),
@@ -1186,6 +1248,7 @@ pub(crate) fn execute_input_action(
                     role_name: Some("adviser".to_owned()),
                     isolated_worktree: false,
                     model: None,
+                    effort: None,
                     soul: None,
                 },
             ) {
@@ -1354,7 +1417,12 @@ pub(crate) fn execute_input_action(
                 .iter()
                 .find(|r| r.id == run_id)
                 .or_else(|| state.selected_run())
-                .is_some_and(|r| r.role_name == "orchestrator" || r.role_name == "planner");
+                .is_some_and(|r| {
+                    matches!(
+                        dingo_core::role_id_for_name(&r.role_name).as_str(),
+                        "alpha" | "scout"
+                    )
+                });
             let (expanded_prompt, attached) =
                 expand_prompt_references(&state.project_root, &prompt);
             // Reuse the same message_id when retrying a restored failed draft so daemon-side

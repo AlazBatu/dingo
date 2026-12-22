@@ -5,10 +5,14 @@
 //! low latency; mutating endpoints bridge to the Dingo daemon over `dingo.sock`
 //! (auto-starting the daemon when needed).
 
+mod dictation;
+mod meetings;
+mod rooms;
+mod tts;
+mod voice_packs;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -17,10 +21,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dingo_core::adapter::CliKind;
+use dingo_core::adapter::{AgentEvent, CliKind};
 use dingo_core::clock::now_ms;
 use dingo_core::config::{discover_roles, EffortLevel, ProjectConfig};
-use dingo_core::cost::build_cost_dashboard;
+use dingo_core::cost::{build_cost_dashboard, estimate_run_cost, PricingSource};
 use dingo_core::diff_review::{
     load_diff_review, parse_unified_diff, save_diff_review, summarize_review, DiffFile,
     DiffReviewState, ReviewDecision,
@@ -36,6 +40,7 @@ use dingo_core::mcp::{
     discover_mcp_servers, is_repo_server_trusted, list_project_servers, remove_global_server,
     set_global_server_enabled, test_project_server, write_global_server, McpError, McpServerConfig,
 };
+use dingo_core::model_catalog::{self, ModelInfo};
 use dingo_core::perf_score::build_perf_report;
 use dingo_core::permissions::{ApprovalRequest, PermissionMode};
 use dingo_core::retrospective::{
@@ -46,7 +51,7 @@ use dingo_core::server::{
     ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
 use dingo_core::skill_learning::{
-    load_skill_candidates, run_idle_explore_with_options, save_skill_candidates, SkillCandidate,
+    load_skill_candidates, run_manual_explore_with_options, save_skill_candidates, SkillCandidate,
 };
 use dingo_core::skill_recommend::recommend_skills;
 use dingo_core::skills::{
@@ -54,8 +59,14 @@ use dingo_core::skills::{
     resolve_skill_groups, save_project_skill_preferences, skill_scope, SkillPreferences,
 };
 use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus};
+#[cfg(test)]
+use dingo_core::transport::LocalListener;
+use dingo_core::transport::LocalStream;
 use dingo_core::workflows::{self, WorkflowSpec};
-use dingo_core::workspace::{branch_file_stats, diff_worktree_branch};
+use dingo_core::workspace::{
+    branch_file_stats, diff_worktree_branch, resolve_diff_base, DiffBase, DiffBaseError,
+    WorkspaceError,
+};
 
 use crate::attach::{save_image_bytes, PasteImageError, MAX_IMAGE_BYTES};
 
@@ -123,13 +134,33 @@ pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
     let listener = bind_listener(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     println!("Dingo web UI listening on http://{local}/ (Ctrl-C to stop)");
-    serve(listener, data_dir);
+    use std::io::IsTerminal;
+    let key = if std::env::var_os("DINGO_EDITOR_STDIN").is_some() {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        uuid::Uuid::parse_str(line.trim()).map_err(|_| "invalid editor credential")?
+    } else {
+        let key = uuid::Uuid::new_v4();
+        if std::io::stderr().is_terminal() {
+            eprintln!("Bot editor (private): http://{local}/#bot-editor={key}");
+        }
+        key
+    };
+    if crate::open_store(data_dir).is_ok_and(|db| db.has_enabled_routines().unwrap_or(false)) {
+        if let Err(e) = ensure_daemon(data_dir) {
+            eprintln!("Routine scheduler unavailable: {e}");
+        }
+    }
+    serve_with_stop(listener, data_dir, None, key);
     Ok(())
 }
 
 /// A background web server bound in this process, with the flag its accept
 /// loop polls so `/web stop` can retire it.
 struct BgWeb {
+    key: uuid::Uuid,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     /// Signalled once the accept loop has exited and the listener is dropped.
@@ -180,9 +211,10 @@ pub fn ensure_background_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_loop = Arc::clone(&stop);
     let dir = data_dir.to_path_buf();
+    let key = uuid::Uuid::new_v4();
     let (done_tx, done) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        serve_with_stop(listener, &dir, Some(stop_for_loop));
+        serve_with_stop(listener, &dir, Some(stop_for_loop), key);
         let _ = done_tx.send(());
     });
 
@@ -191,6 +223,7 @@ pub fn ensure_background_server(
         .map_err(|_| "web server state lock poisoned".to_owned())?;
     *guard = Some(BgWeb {
         addr: local,
+        key,
         stop,
         done,
     });
@@ -226,7 +259,9 @@ pub fn open_in_browser(url: &str) {
     let cmd = ("open", vec![url]);
     #[cfg(target_os = "linux")]
     let cmd = ("xdg-open", vec![url]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let cmd = ("cmd", vec!["/C", "start", "", url]);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let cmd: (&str, Vec<&str>) = ("", vec![]);
 
     if cmd.0.is_empty() {
@@ -240,9 +275,14 @@ pub fn open_in_browser(url: &str) {
         .spawn();
 }
 
-/// Accepts connections forever, spawning one thread per connection.
-fn serve(listener: TcpListener, data_dir: &Path) {
-    serve_with_stop(listener, data_dir, None);
+pub fn open_background_editor(addr: SocketAddr) {
+    if let Some(key) = bg_web_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().filter(|bg| bg.addr == addr).map(|bg| bg.key))
+    {
+        open_in_browser(&format!("http://{addr}/#bot-editor={key}"));
+    }
 }
 
 struct WebConnGuard {
@@ -256,7 +296,12 @@ impl Drop for WebConnGuard {
 }
 
 /// Accept loop variant that exits once `stop` is set (background server).
-fn serve_with_stop(listener: TcpListener, data_dir: &Path, stop: Option<Arc<AtomicBool>>) {
+fn serve_with_stop(
+    listener: TcpListener,
+    data_dir: &Path,
+    stop: Option<Arc<AtomicBool>>,
+    key: uuid::Uuid,
+) {
     let port = listener
         .local_addr()
         .map(|a| a.port())
@@ -289,12 +334,12 @@ fn serve_with_stop(listener: TcpListener, data_dir: &Path, stop: Option<Arc<Atom
         thread::spawn(move || {
             let _guard = guard;
             let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-            handle_connection(stream, &data_dir, port);
+            handle_connection(stream, &data_dir, port, key);
         });
     }
 }
 
-fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
+fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uuid::Uuid) {
     let request = match read_http_request(&mut stream) {
         ReadRequestResult::Ok(req) => req,
         ReadRequestResult::PayloadTooLarge => {
@@ -360,6 +405,15 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
                 "OK",
                 "text/html; charset=utf-8",
                 INDEX_HTML,
+            );
+        }
+        ("GET", Route::MicScript) => {
+            respond(
+                &mut stream,
+                200,
+                "OK",
+                "text/javascript; charset=utf-8",
+                include_str!("web/mic.js"),
             );
         }
         ("GET", Route::Status) => {
@@ -473,6 +527,254 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
             let (status, body) = api_run_attachment(data_dir, &run_id, &request.body_bytes);
             respond_json(&mut stream, status, &body);
         }
+        ("GET", Route::Dictation) => {
+            let engine = if request.editor_key == Some(key) {
+                dictation::engine()
+            } else {
+                None
+            };
+            respond_json(
+                &mut stream,
+                200,
+                &serde_json::json!({"available": engine.is_some(), "engine": engine}).to_string(),
+            );
+        }
+        ("POST", Route::Dictation) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = dictation::transcribe(&request.body_bytes);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("GET", Route::Tts) => {
+            let available = request.editor_key == Some(key) && tts::available();
+            respond_json(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "available": available,
+                    "engine": if available { Some("supertonic-3") } else { None },
+                    "voices": tts::VOICES,
+                })
+                .to_string(),
+            );
+        }
+        ("POST", Route::Tts) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                match tts::synthesize(&request.body) {
+                    Ok(wav) => respond_bytes(&mut stream, 200, "OK", "audio/wav", &wav),
+                    Err((status, body)) => respond_json(&mut stream, status, &body),
+                }
+            }
+        }
+        ("GET", Route::VoicePacks) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                respond_json(&mut stream, 200, &voice_packs::list_packs());
+            }
+        }
+        ("POST", Route::VoicePackInstall) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = voice_packs::start_install(&request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::VoicePackRemove) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = voice_packs::remove_pack(&request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::VoicePackWords) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = voice_packs::save_custom_words_api(&request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("GET", Route::Meetings) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                respond_json(
+                    &mut stream,
+                    200,
+                    &meetings::status(data_dir, &request.query),
+                );
+            }
+        }
+        ("GET", Route::MeetingFile) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::read_file(data_dir, &request.query);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingStart) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::start(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingStop) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::stop(data_dir);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingSettings) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::update_settings(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingPickFolder) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::pick_folder(data_dir);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingReveal) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::reveal(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingRename) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::rename_meeting(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingDelete) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::delete_meeting(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingRenameSpeaker) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::rename_speaker(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("POST", Route::MeetingBookmark) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = meetings::add_bookmark(data_dir, &request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
+        ("GET", Route::Caffeinate) => {
+            respond_json(&mut stream, 200, &api_caffeinate_status());
+        }
+        ("POST", Route::Caffeinate) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                );
+            } else {
+                let (status, body) = api_caffeinate_set(&request.body);
+                respond_json(&mut stream, status, &body);
+            }
+        }
         ("POST", Route::DraftAttachment) => {
             let (status, body) = api_draft_attachment(data_dir, &request.body_bytes);
             respond_json(&mut stream, status, &body);
@@ -518,11 +820,104 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16) {
             let (status, body) = api_set_key(&request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("GET" | "POST", Route::Endpoints) => {
+            let (code, body) = api_endpoints(
+                data_dir,
+                (request.method == "POST").then_some(request.body.as_str()),
+            );
+            respond_json(&mut stream, code, &body);
+        }
+        ("GET" | "POST", Route::Routines) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                )
+            } else {
+                let result = (|| -> Result<_, String> {
+                    let db = crate::open_store(data_dir)?;
+                    if request.method == "POST" {
+                        let action =
+                            serde_json::from_str(&request.body).map_err(|e| e.to_string())?;
+                        ensure_daemon(data_dir)?;
+                        db.routine_action(action).map_err(|e| e.to_string())?;
+                    }
+                    db.routines().map_err(|e| e.to_string())
+                })();
+                match result {
+                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
+                }
+            }
+        }
+        ("GET" | "POST", Route::Rooms) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open the private editor link"),
+                )
+            } else {
+                match rooms::api(
+                    data_dir,
+                    &request.query,
+                    (request.method == "POST").then_some(request.body.as_str()),
+                ) {
+                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
+                }
+            }
+        }
+        ("GET" | "POST", Route::Board) => {
+            if request.editor_key != Some(key) {
+                respond_json(
+                    &mut stream,
+                    403,
+                    &json_error("Open Dingo using the private editor link"),
+                );
+            } else {
+                let result = (|| -> Result<_, String> {
+                    let id = query_param(&request.query, "run_id").ok_or("Select a session")?;
+                    let note = if request.method == "POST" {
+                        Some(serde_json::from_str(&request.body).map_err(|e| e.to_string())?)
+                    } else {
+                        None
+                    };
+                    crate::open_store(data_dir)?
+                        .editor_board(&id, note, parse_before(&request.query))
+                        .map_err(|e| e.to_string())
+                })();
+                match result {
+                    Ok(data) => respond_json(&mut stream, 200, &data.to_string()),
+                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
+                }
+            }
+        }
+        ("POST", Route::Bots) if request.editor_key != Some(key) => {
+            respond_json(
+                &mut stream,
+                403,
+                &json_error("Open the private bot editor link to edit bots"),
+            );
+        }
+        ("GET" | "POST", Route::Bots) => {
+            let (status, body) = api_bots(
+                data_dir,
+                &request.query,
+                (request.method == "POST").then_some(request.body.as_str()),
+            );
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Skills) => {
             respond_json(&mut stream, 200, &api_list_skills(data_dir, &request.query));
         }
         ("POST", Route::Skills) => {
             let (status, body) = api_save_skills(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::SkillsDelete) => {
+            let (status, body) = api_delete_skill(data_dir, &request.body);
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::SkillsRecommend) => {
@@ -696,7 +1091,7 @@ fn respond_bytes(
          Content-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\
          \r\n",
@@ -720,6 +1115,7 @@ enum ReadRequestResult {
 }
 
 struct Request {
+    editor_key: Option<uuid::Uuid>,
     method: String,
     /// Path component with the query string stripped.
     path: String,
@@ -805,6 +1201,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
         None => (target, String::new()),
     };
 
+    let mut editor_key = None;
     let mut host = None;
     let mut origin = None;
     let mut content_length = 0usize;
@@ -818,6 +1215,11 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
                     return None;
                 }
                 host = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("x-dingo-editor") {
+                if editor_key.is_some() {
+                    return None;
+                }
+                editor_key = Some(uuid::Uuid::parse_str(value).ok()?);
             } else if name.eq_ignore_ascii_case("origin") {
                 if origin.is_some() {
                     return None;
@@ -835,6 +1237,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
 
     Some((
         Request {
+            editor_key,
             method,
             path,
             query,
@@ -892,6 +1295,25 @@ enum Route {
     GoalRun,
     Approve(String),
     Attachments(String),
+    MicScript,
+    Dictation,
+    Tts,
+    VoicePacks,
+    VoicePackInstall,
+    VoicePackRemove,
+    VoicePackWords,
+    Meetings,
+    MeetingFile,
+    MeetingStart,
+    MeetingStop,
+    MeetingSettings,
+    MeetingPickFolder,
+    MeetingReveal,
+    MeetingRename,
+    MeetingDelete,
+    MeetingRenameSpeaker,
+    MeetingBookmark,
+    Caffeinate,
     DraftAttachment,
     AttachmentFile(String, String),
     Settings,
@@ -903,6 +1325,12 @@ enum Route {
     Files,
     Reload,
     Skills,
+    Endpoints,
+    Bots,
+    Board,
+    Rooms,
+    Routines,
+    SkillsDelete,
     SkillsRecommend,
     SkillsCandidates,
     SkillsCandidatesApprove,
@@ -944,6 +1372,12 @@ fn route(path: &str) -> Route {
         "/api/files" => return Route::Files,
         "/api/reload" => return Route::Reload,
         "/api/skills" => return Route::Skills,
+        "/api/endpoints" => return Route::Endpoints,
+        "/api/bots" => return Route::Bots,
+        "/api/routines" => return Route::Routines,
+        "/api/rooms" => return Route::Rooms,
+        "/api/board" => return Route::Board,
+        "/api/skills/delete" => return Route::SkillsDelete,
         "/api/skills/recommend" => return Route::SkillsRecommend,
         "/api/skills/candidates" => return Route::SkillsCandidates,
         "/api/skills/candidates/approve" => return Route::SkillsCandidatesApprove,
@@ -966,6 +1400,25 @@ fn route(path: &str) -> Route {
         "/api/workflows/validate" => return Route::WorkflowValidate,
         "/api/workflows/preflight" => return Route::WorkflowPreflight,
         "/api/workflows/retry-step" => return Route::WorkflowRetryStep,
+        "/mic.js" => return Route::MicScript,
+        "/api/dictation" => return Route::Dictation,
+        "/api/tts" => return Route::Tts,
+        "/api/voice-packs" => return Route::VoicePacks,
+        "/api/voice-packs/install" => return Route::VoicePackInstall,
+        "/api/voice-packs/remove" => return Route::VoicePackRemove,
+        "/api/voice-packs/words" => return Route::VoicePackWords,
+        "/api/meetings" => return Route::Meetings,
+        "/api/meetings/file" => return Route::MeetingFile,
+        "/api/meetings/start" => return Route::MeetingStart,
+        "/api/meetings/stop" => return Route::MeetingStop,
+        "/api/meetings/settings" => return Route::MeetingSettings,
+        "/api/meetings/pick-folder" => return Route::MeetingPickFolder,
+        "/api/meetings/reveal" => return Route::MeetingReveal,
+        "/api/meetings/rename" => return Route::MeetingRename,
+        "/api/meetings/delete" => return Route::MeetingDelete,
+        "/api/meetings/rename-speaker" => return Route::MeetingRenameSpeaker,
+        "/api/meetings/bookmark" => return Route::MeetingBookmark,
+        "/api/caffeinate" => return Route::Caffeinate,
         "/api/attachments" => return Route::DraftAttachment,
         _ => {}
     }
@@ -1143,7 +1596,7 @@ fn json_error(message: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn write_daemon_envelope(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     req_id: Option<String>,
     request: ClientRequest,
 ) -> Result<(), String> {
@@ -1209,7 +1662,7 @@ fn daemon_call_once(
     payload: &[u8],
     timeout: Duration,
 ) -> Result<Vec<ServerMessage>, (bool, String)> {
-    let mut stream = UnixStream::connect(socket_path(data_dir)).map_err(|e| {
+    let mut stream = LocalStream::connect(socket_path(data_dir)).map_err(|e| {
         (
             is_transient_socket_error(&e),
             format!("cannot connect to dingo daemon: {e}"),
@@ -1305,7 +1758,7 @@ fn fetch_pending_approvals(
     if !is_daemon_running(data_dir) {
         return (false, Vec::new(), None);
     }
-    let Ok(mut stream) = UnixStream::connect(socket_path(data_dir)) else {
+    let Ok(mut stream) = LocalStream::connect(socket_path(data_dir)) else {
         return (false, Vec::new(), None);
     };
     let timeout = Duration::from_millis(800);
@@ -1502,7 +1955,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
 
     let persisted_overrides = load_persisted_role_overrides(data_dir);
     let mut role_routing = serde_json::Map::new();
-    for role_name in ["orchestrator", "worker", "reviewer", "planner", "learner"] {
+    for role_name in ["alpha", "hunter", "watchdog", "scout", "learner"] {
         let (rw, rm) = dingo_core::config::resolve_role_with_overrides(
             &cfg,
             &project_root,
@@ -1524,7 +1977,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
             }),
         );
     }
-    let (default_worker, default_model) = cfg.resolve_role_with_file(&project_root, "orchestrator");
+    let (default_worker, default_model) = cfg.resolve_role_with_file(&project_root, "alpha");
     let cached_providers = cached_providers_snapshot();
 
     let souls = dingo_core::souls::discover_souls(&project_root);
@@ -1575,9 +2028,8 @@ fn binary_on_path(name: &str) -> bool {
 }
 
 fn read_codex_configured_model() -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let raw =
-        std::fs::read_to_string(PathBuf::from(home).join(".codex").join("config.toml")).ok()?;
+    let home = crate::home_dir()?;
+    let raw = std::fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
@@ -1621,15 +2073,15 @@ fn dedup_models(mut list: Vec<String>) -> Vec<String> {
     list
 }
 
-fn fallback_models_for(provider: &str) -> Vec<String> {
+/// Models to offer for `provider` when its live probe returned none.
+fn known_models_for(provider: &str) -> Vec<String> {
+    if matches!(provider, "claude" | "claude-oauth" | "anthropic") {
+        return model_catalog::claude_model_ids();
+    }
+    if let ("codex", Some(cached)) = (provider, model_catalog::codex_model_ids()) {
+        return cached;
+    }
     let slice: &[&str] = match provider {
-        "claude" | "claude-oauth" | "anthropic" => &[
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "claude-sonnet-4-5",
-            "claude-opus-4-5",
-        ],
         "codex" | "openai" => &["gpt-6.3-astra", "gpt-6-luna", "gpt-5.4", "o3", "o4-mini"],
         "agy" => &[
             "gemini-4-neon-high",
@@ -1748,9 +2200,14 @@ fn api_key_auth_source(env_var: &str, provider: &str) -> &'static str {
 }
 
 fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let quota = crate::open_store(data_dir)
-        .ok()
+    provider_catalog(data_dir, true)
+}
+
+fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
+    let home = crate::home_dir();
+    let quota = live
+        .then(|| crate::open_store(data_dir).ok())
+        .flatten()
         .map(|store| dingo_core::quota::collect_quota_snapshot(&store));
 
     let has_claude_creds = home
@@ -1773,6 +2230,11 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
     )
     .is_ok();
 
+    let live_name = |provider_key: &str, model: &str| -> Option<String> {
+        let status = quota.as_ref()?.provider(provider_key)?;
+        let live = status.models.iter().find(|m| m.id == model)?;
+        live.display_name.clone()
+    };
     let live_models = |provider_key: &str| -> Vec<String> {
         quota
             .as_ref()
@@ -1802,7 +2264,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
 
     let mut entries = Vec::with_capacity(specs.len());
     for (id, label) in specs {
-        let (available, status, mut models, is_live, auth_source) = match *id {
+        let (mut available, mut status, mut models, is_live, mut auth_source) = match *id {
             "claude" => {
                 let cli = binary_on_path("claude");
                 let ok =
@@ -1819,7 +2281,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 } else {
                     api_key_auth_source("ANTHROPIC_API_KEY", "anthropic")
                 };
-                (ok, st.to_owned(), fallback_models_for("claude"), false, src)
+                (ok, st.to_owned(), known_models_for("claude"), false, src)
             }
             "claude-oauth" => {
                 let st = if has_claude_creds {
@@ -1830,7 +2292,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 (
                     has_claude_creds,
                     st.to_owned(),
-                    fallback_models_for("claude-oauth"),
+                    known_models_for("claude-oauth"),
                     false,
                     if has_claude_creds { "oauth" } else { "none" },
                 )
@@ -1842,7 +2304,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 if let Some(ref m) = codex_cfg_model {
                     ms.push(m.clone());
                 }
-                ms.extend(fallback_models_for("codex"));
+                ms.extend(known_models_for("codex"));
                 let st = match (ok, codex_cfg_model.as_deref()) {
                     (true, Some(m)) => format!("Logged in · {m}"),
                     (true, None) => "Logged in · CLI ready".to_owned(),
@@ -1869,7 +2331,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 let ms = if ok {
                     opencode_live.clone()
                 } else {
-                    fallback_models_for("opencode")
+                    known_models_for("opencode")
                 };
                 (ok, st, ms, ok, if cli { "cli" } else { "none" })
             }
@@ -1889,7 +2351,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 let ms = if live {
                     agy_live.clone()
                 } else {
-                    fallback_models_for("agy")
+                    known_models_for("agy")
                 };
                 (ok, st, ms, live, if cli { "cli" } else { "none" })
             }
@@ -1906,7 +2368,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 let ms = if live {
                     antigravity_live.clone()
                 } else {
-                    fallback_models_for("antigravity")
+                    known_models_for("antigravity")
                 };
                 (ok, st, ms, live, if ok { "oauth" } else { "none" })
             }
@@ -1922,7 +2384,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                 (
                     ok,
                     if ok { "API key set" } else { "API key missing" }.to_owned(),
-                    fallback_models_for(id),
+                    known_models_for(id),
                     false,
                     api_key_auth_source(env_var, id),
                 )
@@ -1935,13 +2397,46 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
                     "Not running"
                 }
                 .to_owned(),
-                fallback_models_for("ollama"),
+                known_models_for("ollama"),
                 false,
                 if ollama_up { "local" } else { "none" },
             ),
             _ => (false, "Unavailable".to_owned(), Vec::new(), false, "none"),
         };
+        if *id == "openai" {
+            if let Ok(profiles) =
+                crate::open_store(data_dir).and_then(|db| db.endpoints().map_err(|e| e.to_string()))
+            {
+                if !available
+                    && profiles
+                        .iter()
+                        .any(|p| p.base_url.starts_with("http://") || p.key().is_some())
+                {
+                    available = true;
+                    status = "Compatible profile configured · OpenAI API key missing".to_owned();
+                    auth_source = "profile";
+                    models.clear();
+                }
+                models.extend(profiles.iter().map(|p| p.route()));
+            }
+        }
         models = dedup_models(models);
+        let model_info: BTreeMap<&str, ModelInfo> = models
+            .iter()
+            .filter_map(|model| {
+                let known = id
+                    .parse()
+                    .ok()
+                    .and_then(|kind| model_catalog::model_info(kind, model));
+                let name = live_name(id, model);
+                if known.is_none() && name.is_none() {
+                    return None;
+                }
+                let mut info = known.unwrap_or_default();
+                info.name = info.name.or(name);
+                Some((model.as_str(), info))
+            })
+            .collect();
         let cli_installed = provider_cli_binary(id).map(binary_on_path);
         entries.push(serde_json::json!({
             "id": id,
@@ -1950,6 +2445,7 @@ fn probe_providers_catalog(data_dir: &Path) -> serde_json::Value {
             "status": status,
             "live": is_live,
             "models": models,
+            "model_info": model_info,
             "auth_kind": provider_auth_kind(id),
             "auth_source": auth_source,
             "cli_installed": cli_installed,
@@ -1972,6 +2468,12 @@ fn api_providers(data_dir: &Path, query: &str) -> String {
     if let Ok(mut guard) = provider_cache().lock() {
         *guard = Some((Instant::now(), payload.clone()));
     }
+    // Runs after this response so a slow Models API never delays the page.
+    thread::spawn(|| {
+        if model_catalog::refresh_claude_models() {
+            invalidate_provider_cache();
+        }
+    });
     payload.to_string()
 }
 
@@ -2013,13 +2515,30 @@ fn api_verify_provider(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(id) => id,
         Err(err) => return err,
     };
-    invalidate_provider_cache();
-    let payload = probe_providers_catalog(data_dir);
+    if provider_auth_kind(&provider) == "none" {
+        return (400, json_error("unknown provider"));
+    }
+    let live = matches!(provider.as_str(), "antigravity" | "agy" | "opencode");
+    let mut payload = provider_catalog(data_dir, live);
     let Some(entry) = provider_entry_from_catalog(&payload, &provider) else {
-        return (400, json_error(&format!("unknown provider '{provider}'")));
+        return (400, json_error("unknown provider"));
     };
+    // Preserve previously discovered models for unrelated backends.
+    if !live {
+        if let Some(mut cached) = cached_providers_snapshot() {
+            if let Some(row) = cached["providers"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|v| v["id"] == provider))
+            {
+                *row = entry.clone();
+                payload = cached;
+            }
+        }
+    }
     if let Ok(mut guard) = provider_cache().lock() {
-        *guard = Some((Instant::now(), payload.clone()));
+        if live || guard.is_some() {
+            *guard = Some((Instant::now(), payload.clone()));
+        }
     }
     let providers = payload
         .get("providers")
@@ -2037,18 +2556,14 @@ fn api_verify_provider(data_dir: &Path, body: &str) -> (u16, String) {
 }
 
 /// POST /api/providers/login — launches the provider's login/start flow when possible.
-fn api_provider_login(data_dir: &Path, body: &str) -> (u16, String) {
+fn api_provider_login(_data_dir: &Path, body: &str) -> (u16, String) {
     let provider = match provider_id_from_body(body) {
         Ok(id) => id,
         Err(err) => return err,
     };
     invalidate_provider_cache();
-    let payload = probe_providers_catalog(data_dir);
-    if provider_entry_from_catalog(&payload, &provider).is_none() {
+    if provider_auth_kind(&provider) == "none" {
         return (400, json_error(&format!("unknown provider '{provider}'")));
-    }
-    if let Ok(mut guard) = provider_cache().lock() {
-        *guard = Some((Instant::now(), payload.clone()));
     }
     match provider_auth_kind(&provider) {
         "api_key" => {
@@ -2155,10 +2670,18 @@ fn api_provider_login(data_dir: &Path, body: &str) -> (u16, String) {
 }
 
 fn run_json(run: &RunRecord) -> serde_json::Value {
+    let context = run.context_used.map(|used| {
+        let model = run.routing.as_ref().and_then(|r| r.model.as_deref());
+        let info = model.and_then(|model| model_catalog::model_info(run.worker, model));
+        serde_json::json!({ "used": used, "window": info.and_then(|i| i.context) })
+    });
     serde_json::json!({
         "id": run.id,
         "parent_run_id": run.parent_run_id,
+        "bot_id": run.bot_id,
+        "trigger": run.trigger,
         "name": run.display_name(),
+        "generated_name": run.has_generated_name(),
         "status": run.status.as_str(),
         "role": run.role_name,
         "worker": run.worker.binary_name(),
@@ -2172,6 +2695,8 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
             "cache_read": run.cache_read_tokens,
             "cache_write": run.cache_write_tokens
         },
+        "context": context,
+        "cost_usd": known_run_cost(run),
         "branch": run.branch_name,
         "base_branch": run.base_branch,
         "created_at_ms": run.created_at_ms,
@@ -2179,6 +2704,14 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
         "summary": run.summary,
         "error": run.error,
     })
+}
+
+/// Estimated cost as `/api/costs` reports it, or `None` when only the backend's default price
+/// could be applied because the model's own price is unknown.
+fn known_run_cost(run: &RunRecord) -> Option<f64> {
+    let cost = estimate_run_cost(run);
+    let known = cost.pricing_source == PricingSource::ModelMatch || run.worker == CliKind::Ollama;
+    known.then_some(cost.estimated_usd)
 }
 
 /// Parses and clamps the `limit` parameter of `/api/runs`.
@@ -2199,7 +2732,7 @@ fn api_runs(data_dir: &Path, query: &str) -> String {
         Ok(store) => store,
         Err(err) => return json_error(&err),
     };
-    match store.list_runs(limit) {
+    match store.workspace_runs(limit) {
         Ok(runs) => {
             let items: Vec<serde_json::Value> = runs.iter().map(run_json).collect();
             serde_json::json!({ "runs": items }).to_string()
@@ -2422,13 +2955,44 @@ fn truncate_diff_utf8(diff: String, max_bytes: usize) -> String {
     out
 }
 
-fn collect_run_diff(run: &RunRecord) -> Result<String, String> {
-    match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
-        (Some(base), Some(branch)) => diff_worktree_branch(&run.project_root, base, branch, false)
-            .map(|diff| truncate_diff_utf8(diff, MAX_DIFF_BYTES))
-            .map_err(|err| err.to_string()),
-        _ => Ok(String::new()),
+/// Reads a run's changes with `read(base, branch)`. A run without its own branch has none.
+/// The error is a ready JSON body.
+fn read_run_changes<T: Default>(
+    run: &RunRecord,
+    read: impl FnOnce(&str, &str) -> Result<T, WorkspaceError>,
+) -> Result<(T, Option<DiffBase>), String> {
+    let (Some(recorded), Some(branch)) = (run.base_branch.as_deref(), run.branch_name.as_deref())
+    else {
+        return Ok((T::default(), None));
+    };
+    let base = resolve_diff_base(&run.project_root, recorded, branch).map_err(|err| {
+        let reason = match err {
+            DiffBaseError::BranchMissing(_) => "branch_missing",
+            DiffBaseError::BaseMissing(_) => "base_missing",
+            DiffBaseError::Workspace(_) => return json_error(&err.to_string()),
+        };
+        serde_json::json!({ "error": err.to_string(), "reason": reason }).to_string()
+    })?;
+    let changes = read(&base.name, branch).map_err(|err| json_error(&err.to_string()))?;
+    Ok((changes, Some(base)))
+}
+
+/// Serializes a diff response together with the base it was computed from.
+fn with_diff_base(mut body: serde_json::Value, base: Option<DiffBase>) -> String {
+    if let Some(base) = base {
+        body["base"] = base.name.into();
+        if let Some(missing) = base.missing {
+            body["base_missing"] = missing.into();
+        }
     }
+    body.to_string()
+}
+
+fn collect_run_diff(run: &RunRecord) -> Result<(String, Option<DiffBase>), String> {
+    read_run_changes(run, |base, branch| {
+        diff_worktree_branch(&run.project_root, base, branch, false)
+            .map(|diff| truncate_diff_utf8(diff, MAX_DIFF_BYTES))
+    })
 }
 
 fn api_diff(data_dir: &Path, run_id: &str, summary: bool) -> String {
@@ -2436,23 +3000,22 @@ fn api_diff(data_dir: &Path, run_id: &str, summary: bool) -> String {
         Ok(run) => run,
         Err(err) => return json_error(&err),
     };
-    if summary {
-        let files = match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
-            (Some(base), Some(branch)) => {
-                match branch_file_stats(&run.project_root, base, branch) {
-                    Ok(files) => files,
-                    Err(err) => return json_error(&err.to_string()),
-                }
-            }
-            _ => Vec::new(),
-        };
-        return serde_json::json!({ "run_id": run.id, "files": files }).to_string();
-    }
-    let diff = match collect_run_diff(&run) {
-        Ok(diff) => diff,
-        Err(err) => return json_error(&err),
+    let body = if summary {
+        read_run_changes(&run, |base, branch| {
+            branch_file_stats(&run.project_root, base, branch)
+        })
+        .map(|(files, base)| {
+            with_diff_base(
+                serde_json::json!({ "run_id": run.id, "files": files }),
+                base,
+            )
+        })
+    } else {
+        collect_run_diff(&run).map(|(diff, base)| {
+            with_diff_base(serde_json::json!({ "run_id": run.id, "diff": diff }), base)
+        })
     };
-    serde_json::json!({ "run_id": run.id, "diff": diff }).to_string()
+    body.unwrap_or_else(|error| error)
 }
 
 fn api_details(data_dir: &Path, run_id: &str) -> String {
@@ -2572,7 +3135,161 @@ fn schedule_web_self_reload(port: u16) {
                 .args(["web", "--port", &port.to_string()])
                 .exec();
         }
+        #[cfg(windows)]
+        {
+            if std::process::Command::new(exe)
+                .args(["web", "--port", &port.to_string()])
+                .spawn()
+                .is_ok()
+            {
+                std::process::exit(0);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = exe;
+        }
     });
+}
+
+struct CaffeinateGuard {
+    child: std::process::Child,
+    started_at: Instant,
+    duration_secs: Option<u64>,
+}
+
+fn caffeinate_slot() -> &'static Mutex<Option<CaffeinateGuard>> {
+    static SLOT: OnceLock<Mutex<Option<CaffeinateGuard>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn caffeinate_snapshot(slot: &mut Option<CaffeinateGuard>) -> String {
+    if let Some(g) = slot.as_mut() {
+        if matches!(g.child.try_wait(), Ok(Some(_))) {
+            *slot = None;
+        }
+    }
+    let (active, elapsed_secs, remaining_secs) = match slot.as_ref() {
+        Some(g) => {
+            let elapsed = g.started_at.elapsed().as_secs();
+            let remaining = g.duration_secs.map(|d| d.saturating_sub(elapsed));
+            (true, elapsed, remaining)
+        }
+        None => (false, 0, None),
+    };
+    serde_json::json!({
+        "active": active,
+        "supported": cfg!(target_os = "macos"),
+        "elapsed_secs": elapsed_secs,
+        "remaining_secs": remaining_secs,
+    })
+    .to_string()
+}
+
+fn api_caffeinate_status() -> String {
+    let mut guard = caffeinate_slot().lock().unwrap_or_else(|e| e.into_inner());
+    caffeinate_snapshot(&mut guard)
+}
+
+fn api_caffeinate_set(body: &str) -> (u16, String) {
+    if !cfg!(target_os = "macos") {
+        return (
+            501,
+            json_error("/caffeinate is currently supported on macOS"),
+        );
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let action = parsed["action"].as_str().unwrap_or("toggle");
+    let minutes = parsed["minutes"].as_u64().filter(|&m| m > 0 && m <= 1440);
+
+    let mut guard = caffeinate_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = guard.as_mut() {
+        if matches!(g.child.try_wait(), Ok(Some(_))) {
+            *guard = None;
+        }
+    }
+    let should_start = match action {
+        "on" => true,
+        "off" => false,
+        _ => guard.is_none() || minutes.is_some(),
+    };
+
+    if let Some(mut old) = guard.take() {
+        let _ = old.child.kill();
+        let _ = old.child.wait();
+    }
+
+    if should_start {
+        let pid = std::process::id().to_string();
+        let mut cmd = Command::new("/usr/bin/caffeinate");
+        cmd.args(["-dimsu", "-w", &pid]);
+        let duration_secs = minutes.map(|m| m * 60);
+        if let Some(secs) = duration_secs {
+            cmd.args(["-t", &secs.to_string()]);
+        }
+        match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                *guard = Some(CaffeinateGuard {
+                    child,
+                    started_at: Instant::now(),
+                    duration_secs,
+                });
+            }
+            Err(err) => {
+                return (
+                    500,
+                    json_error(&format!("Could not start caffeinate: {err}")),
+                );
+            }
+        }
+    }
+    (200, caffeinate_snapshot(&mut guard))
+}
+
+fn walk_plain_files(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    q: &str,
+    limit: usize,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= limit || depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || matches!(name, "node_modules" | "target" | "dist" | "__pycache__")
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_plain_files(base, &path, depth + 1, q, limit, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                let rel_str = rel.to_string_lossy().into_owned();
+                if q.is_empty() || rel_str.to_ascii_lowercase().contains(q) {
+                    out.push(rel_str);
+                }
+            }
+        }
+    }
 }
 
 fn api_list_files(query: &str) -> String {
@@ -2601,12 +3318,24 @@ fn api_list_files(query: &str) -> String {
             .take(limit)
             .map(str::to_owned)
             .collect(),
-        _ => Vec::new(),
+        _ => {
+            let mut plain = Vec::new();
+            walk_plain_files(&project_root, &project_root, 0, &q, limit, &mut plain);
+            plain
+        }
     };
     serde_json::json!({ "files": files }).to_string()
 }
 
 fn api_quota(data_dir: &Path, query: &str) -> String {
+    if query_param(query, "local").as_deref() == Some("1") {
+        return match crate::open_store(data_dir)
+            .and_then(|db| dingo_core::quota::local_snapshot(&db).map_err(|e| e.to_string()))
+        {
+            Ok(data) => serde_json::json!(data).to_string(),
+            Err(err) => json_error(&err),
+        };
+    }
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(std::time::Instant, dingo_core::quota::QuotaSnapshot)>>,
     > = std::sync::OnceLock::new();
@@ -2854,6 +3583,80 @@ fn enrich_memory_json(
     obj
 }
 
+fn api_endpoints(data_dir: &Path, body: Option<&str>) -> (u16, String) {
+    let store = match crate::open_store(data_dir) {
+        Ok(db) => db,
+        Err(e) => return (500, json_error(&e)),
+    };
+    if let Some(body) = body {
+        let mut input = match parse_json_body(body) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let key = input.as_object_mut().and_then(|obj| obj.remove("key"));
+        let profile: dingo_core::store::endpoints::Endpoint = match serde_json::from_value(input) {
+            Ok(v) => v,
+            Err(_) => return (400, json_error("expected id, base_url and model")),
+        };
+        if let Err(e) = store.save_endpoint(&profile) {
+            return (400, json_error(&e.to_string()));
+        }
+        if let Some(key) = key
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if dingo_core::providers::write_provider_api_key(&profile.account(), key).is_err() {
+                return (
+                    400,
+                    json_error(&format!(
+                        "Profile saved. Set {} in your environment.",
+                        profile.env_name()
+                    )),
+                );
+            }
+        }
+        if let Ok(mut cache) = provider_cache().lock() {
+            *cache = None;
+        }
+    }
+    match store.endpoints() {
+        Ok(profiles) => (200, serde_json::json!({"profiles":profiles}).to_string()),
+        Err(e) => (500, json_error(&e.to_string())),
+    }
+}
+
+fn api_bots(data_dir: &Path, query: &str, body: Option<&str>) -> (u16, String) {
+    let store = match crate::open_store(data_dir) {
+        Ok(s) => s,
+        Err(e) => return (500, json_error(&e)),
+    };
+    let result = if let Some(raw) = body {
+        let change = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return (400, json_error(&e.to_string())),
+        };
+        store
+            .change_bot(&dingo_core::actor::ActorContext::user(), change)
+            .map(|revision| serde_json::json!({"revision":revision}))
+    } else {
+        store
+            .bot_revisions(query_param(query, "id").as_deref())
+            .map(|bots| serde_json::json!({"bots":bots}))
+    };
+    match result {
+        Ok(value) => (200, value.to_string()),
+        Err(e) => (
+            if e.to_string().contains("stale bot revision") {
+                409
+            } else {
+                400
+            },
+            json_error(&e.to_string()),
+        ),
+    }
+}
+
 fn api_list_memory(data_dir: &Path, query: &str) -> String {
     let store = match crate::open_store(data_dir) {
         Ok(store) => store,
@@ -2872,7 +3675,9 @@ fn api_list_memory(data_dir: &Path, query: &str) -> String {
         .unwrap_or(50)
         .min(200);
 
-    let result = if q.trim().is_empty() {
+    let result = if let Some(bot) = query_param(query, "bot_id") {
+        store.recall(&project_root, Some(&bot), &q, kind, limit, false)
+    } else if q.trim().is_empty() {
         store.list_memories(&project_root, kind, limit)
     } else {
         store.search_memories(&project_root, &q, kind, limit)
@@ -3017,6 +3822,16 @@ fn parse_effort_level(raw: &str) -> Option<EffortLevel> {
     }
 }
 
+/// Reads the optional `effort` field. Absent and `null` both mean "no explicit effort".
+fn parse_effort_field(body: &serde_json::Value) -> Result<Option<EffortLevel>, (u16, String)> {
+    let raw = &body["effort"];
+    let effort = raw.as_str().and_then(parse_effort_level);
+    if !raw.is_null() && effort.is_none() {
+        return Err((400, json_error("invalid effort")));
+    }
+    Ok(effort)
+}
+
 fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
@@ -3031,12 +3846,24 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
     if prompt.is_empty() {
         return (400, json_error("prompt is required"));
     }
+    let trigger = val
+        .get("trigger")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "bot_chat" | "user"))
+        .map(str::to_owned);
     let project_root = val
         .get("project_root")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(current_cwd);
+        .unwrap_or_else(|| {
+            if trigger.as_deref() == Some("bot_chat") {
+                PathBuf::new()
+            } else {
+                current_cwd()
+            }
+        });
     let worker = val
         .get("worker")
         .and_then(|v| v.as_str())
@@ -3062,7 +3889,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .get("role_name")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
+        .map(dingo_core::role_id_for_name);
     let isolated_worktree = val
         .get("isolated_worktree")
         .and_then(|v| v.as_bool())
@@ -3074,6 +3901,11 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let effort = match parse_effort_field(&val) {
+        Ok(effort) => effort,
+        Err(err) => return err,
+    };
+
     let soul = val
         .get("soul")
         .and_then(|v| v.as_str())
@@ -3082,6 +3914,11 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .map(str::to_owned);
 
     let req = ClientRequest::Start {
+        bot_id: val
+            .get("bot_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        trigger,
         project_root,
         prompt,
         worker,
@@ -3092,6 +3929,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         role_name,
         isolated_worktree,
         model,
+        effort,
         soul,
     };
 
@@ -3335,22 +4173,49 @@ fn api_rewind_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         Ok(r) => r,
         Err(err) => return (404, json_error(&err)),
     };
-    match daemon_call(
-        data_dir,
+    let request = if val.get("before_seq").is_some() {
+        let (Some(before_seq), Some(last_seq)) =
+            (val["before_seq"].as_i64(), val["last_seq"].as_i64())
+        else {
+            return (400, json_error("missing message position"));
+        };
+        let checkpoint_id = if revert_files {
+            let Some(id) = val["checkpoint_id"].as_i64() else {
+                return (400, json_error("missing file checkpoint"));
+            };
+            Some(id)
+        } else {
+            None
+        };
+        ClientRequest::RewindMessage {
+            run_id: run.id.clone(),
+            before_seq,
+            last_seq,
+            checkpoint_id,
+        }
+    } else {
         ClientRequest::Rewind {
             run_id: run.id.clone(),
             steps,
             revert_files,
-        },
-        Duration::from_secs(15),
-    ) {
+        }
+    };
+    match daemon_call(data_dir, request, Duration::from_secs(15)) {
         Ok(msgs) => {
             let info = msgs.into_iter().find_map(|m| match m {
                 ServerMessage::Rewound {
-                    commit_sha, label, ..
-                } => Some((commit_sha, label)),
+                    run_id,
+                    commit_sha,
+                    label,
+                } if run_id == run.id => Some((commit_sha, label)),
                 _ => None,
             });
+            if info.is_none() {
+                return (
+                    409,
+                    json_error("Undo was not confirmed. Refresh before retrying."),
+                );
+            }
             (
                 200,
                 serde_json::json!({
@@ -3786,11 +4651,11 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
         applied.push("permission_mode");
     }
 
-    if let Some(eff_val) = val.get("effort") {
-        let effort = eff_val.as_str().and_then(parse_effort_level);
-        if !eff_val.is_null() && effort.is_none() {
-            return (400, json_error("invalid effort"));
-        }
+    if val.get("effort").is_some() {
+        let effort = match parse_effort_field(&val) {
+            Ok(effort) => effort,
+            Err(err) => return err,
+        };
         let role = val
             .get("effort_role")
             .and_then(|v| v.as_str())
@@ -3833,8 +4698,9 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
         let role = rm
             .get("role")
             .and_then(|v| v.as_str())
-            .unwrap_or("orchestrator")
-            .to_owned();
+            .map(dingo_core::role_id_for_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "alpha".to_owned());
         let worker = rm
             .get("worker")
             .and_then(|v| v.as_str())
@@ -3851,7 +4717,10 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
         if let Err(err) = daemon_call(
             data_dir,
             match &selected {
-                Some(run) if role.eq_ignore_ascii_case(&run.role_name) => {
+                Some(run)
+                    if dingo_core::role_id_for_name(&role)
+                        == dingo_core::role_id_for_name(&run.role_name) =>
+                {
                     let Some(worker) = worker else {
                         return (400, json_error("invalid backend"));
                     };
@@ -4401,6 +5270,137 @@ fn api_save_skills(data_dir: &Path, body: &str) -> (u16, String) {
     (200, skills_payload(data_dir, &project_root).to_string())
 }
 
+fn resolve_deletable_skill_dir(
+    project_root: &Path,
+    skill_path: &Path,
+) -> Result<PathBuf, (u16, String)> {
+    let refuse = || {
+        (
+            403,
+            json_error(
+                "only project skills under .dingo/skills, .agents/skills, or .claude/skills can be deleted",
+            ),
+        )
+    };
+    if skill_path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+        return Err(refuse());
+    }
+    let Some(skill_dir) = skill_path.parent() else {
+        return Err(refuse());
+    };
+    let Some(root_dir) = skill_dir.parent() else {
+        return Err(refuse());
+    };
+    let Ok(canonical_project) = std::fs::canonicalize(project_root) else {
+        return Err(refuse());
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(root_dir) else {
+        return Err(refuse());
+    };
+    let allowed_root = [".dingo", ".agents", ".claude"]
+        .iter()
+        .any(|dir| canonical_project.join(dir).join("skills") == canonical_root);
+    if !allowed_root {
+        return Err(refuse());
+    }
+    let Ok(skill_dir_meta) = std::fs::symlink_metadata(skill_dir) else {
+        return Err(refuse());
+    };
+    if skill_dir_meta.file_type().is_symlink() || !skill_dir_meta.is_dir() {
+        return Err(refuse());
+    }
+    let Ok(canonical_skill_dir) = std::fs::canonicalize(skill_dir) else {
+        return Err(refuse());
+    };
+    if canonical_skill_dir.parent() != Some(canonical_root.as_path())
+        || !canonical_skill_dir.starts_with(&canonical_project)
+    {
+        return Err(refuse());
+    }
+    let Ok(skill_file_meta) = std::fs::symlink_metadata(skill_path) else {
+        return Err(refuse());
+    };
+    if skill_file_meta.file_type().is_symlink() || !skill_file_meta.is_file() {
+        return Err(refuse());
+    }
+    let Ok(canonical_skill_file) = std::fs::canonicalize(skill_path) else {
+        return Err(refuse());
+    };
+    if canonical_skill_file != canonical_skill_dir.join("SKILL.md")
+        || !canonical_skill_file.is_file()
+    {
+        return Err(refuse());
+    }
+    Ok(canonical_skill_dir)
+}
+
+fn api_delete_skill(data_dir: &Path, body: &str) -> (u16, String) {
+    let (val, project_root) = match skill_candidate_request_project(body) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    let Some(name) = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return (400, json_error("name is required"));
+    };
+    let Some(skill) = discover_skills(&project_root)
+        .into_iter()
+        .find(|skill| skill.name.eq_ignore_ascii_case(name))
+    else {
+        return (404, json_error(&format!("skill `{name}` not found")));
+    };
+    let skill_dir = match resolve_deletable_skill_dir(&project_root, &skill.path) {
+        Ok(dir) => dir,
+        Err(err) => return err,
+    };
+    if let Err(err) = std::fs::remove_dir_all(&skill_dir) {
+        return (
+            500,
+            json_error(&format!(
+                "failed to delete skill directory {}: {err}",
+                skill_dir.display()
+            )),
+        );
+    }
+    let prefs = load_project_skill_preferences(Some(data_dir), &project_root);
+    let pinned: Vec<String> = prefs
+        .pinned
+        .iter()
+        .filter(|n| !n.eq_ignore_ascii_case(&skill.name))
+        .cloned()
+        .collect();
+    let disabled: Vec<String> = prefs
+        .disabled
+        .iter()
+        .filter(|n| !n.eq_ignore_ascii_case(&skill.name))
+        .cloned()
+        .collect();
+    if pinned.len() != prefs.pinned.len() || disabled.len() != prefs.disabled.len() {
+        let next = SkillPreferences { pinned, disabled }.normalized();
+        if let Err(err) = save_project_skill_preferences(data_dir, &project_root, &next) {
+            return (500, json_error(&err.to_string()));
+        }
+    }
+    let mut payload = skills_payload(data_dir, &project_root);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_owned(), serde_json::Value::Bool(true));
+        obj.insert("deleted".to_owned(), serde_json::Value::String(skill.name));
+        obj.insert(
+            "path".to_owned(),
+            serde_json::Value::String(skill_dir.display().to_string()),
+        );
+        obj.insert(
+            "project_root".to_owned(),
+            serde_json::Value::String(project_root.display().to_string()),
+        );
+    }
+    (200, payload.to_string())
+}
+
 fn skill_candidate_slug_is_safe(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 64
@@ -4674,7 +5674,7 @@ fn api_skill_explore(data_dir: &Path, body: &str) -> (u16, String) {
                 .flatten()
                 .map(|cfg| cfg.skills.idle_explore_limit)
                 .unwrap_or(10);
-            let _ = run_idle_explore_with_options(
+            let _ = run_manual_explore_with_options(
                 &store,
                 &data_dir,
                 &root_for_thread,
@@ -4757,8 +5757,11 @@ fn maintenance_payload(data_dir: &Path, project_root: &Path) -> Result<serde_jso
     let history = load_maintenance_history(data_dir, project_root);
     let items = compute_maintenance_status(&cfg.checks, &history, now_unix_secs());
     let cfg_path = maintenance_config_path(project_root);
+    let home = crate::home_dir().and_then(|h| h.canonicalize().ok());
+    let is_home = home.is_some() && home == project_root.canonicalize().ok();
     Ok(serde_json::json!({
         "project_root": project_root,
+        "is_home": is_home,
         "config_path": cfg_path,
         "has_config": cfg_path.is_file(),
         "items": items,
@@ -4935,15 +5938,36 @@ fn api_add_memory(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(s) => s,
         Err(err) => return (500, json_error(&err)),
     };
-    match store.add_memory(
+    use dingo_core::store::scoped::{Note, Scope};
+    let scope = match val.get("scope") {
+        None => Scope::Project,
+        Some(raw) => match serde_json::from_value(raw.clone()) {
+            Ok(v) => v,
+            Err(_) => return (400, json_error("invalid scope")),
+        },
+    };
+    let bot = val.get("bot_id").and_then(|v| v.as_str());
+    let budget = dingo_core::config::ProjectConfig::load_from_dir(&project_root)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .memory
+        .curated_budget_chars;
+    match store.write_note(
         &project_root,
+        bot,
         run_id,
-        kind,
-        &title,
-        &mem_body,
-        &tags,
-        &files,
-        pinned,
+        scope,
+        Note {
+            kind,
+            title: &title,
+            body: &mem_body,
+            tags: &tags,
+            files: &files,
+            pinned,
+        },
+        budget,
+        None,
     ) {
         Ok(entry) => (
             201,
@@ -5061,10 +6085,12 @@ fn map_diff_review_io_err(err: std::io::Error) -> (u16, String) {
     (status, json_error(&err.to_string()))
 }
 
+type LoadedReview = (Vec<DiffFile>, DiffReviewState, Option<DiffBase>);
+
 fn load_parsed_diff_and_review(
     data_dir: &Path,
     run_id: &str,
-) -> Result<(Vec<DiffFile>, DiffReviewState), (u16, String)> {
+) -> Result<LoadedReview, (u16, String)> {
     if !is_valid_diff_review_run_id(run_id) {
         return Err((
             400,
@@ -5072,10 +6098,10 @@ fn load_parsed_diff_and_review(
         ));
     }
     let run = resolve_run_checked(data_dir, run_id)?;
-    let diff = collect_run_diff(&run).map_err(|err| (500, json_error(&err)))?;
+    let (diff, base) = collect_run_diff(&run).map_err(|body| (500, body))?;
     let files = parse_unified_diff(&diff);
     let state = load_diff_review(data_dir, &run.id).map_err(map_diff_review_io_err)?;
-    Ok((files, state))
+    Ok((files, state, base))
 }
 
 fn optional_trimmed_string(
@@ -5097,19 +6123,17 @@ fn optional_trimmed_string(
 }
 
 fn api_get_diff_review(data_dir: &Path, run_id: &str) -> (u16, String) {
-    let (files, state) = match load_parsed_diff_and_review(data_dir, run_id) {
+    let (files, state, base) = match load_parsed_diff_and_review(data_dir, run_id) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
     let summary = summarize_review(&files, &state);
     (
         200,
-        serde_json::json!({
-            "files": files,
-            "state": state,
-            "summary": summary,
-        })
-        .to_string(),
+        with_diff_base(
+            serde_json::json!({ "files": files, "state": state, "summary": summary }),
+            base,
+        ),
     )
 }
 
@@ -5162,7 +6186,7 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
         );
     }
 
-    let (files, mut state) = match load_parsed_diff_and_review(data_dir, run_id) {
+    let (files, mut state, base) = match load_parsed_diff_and_review(data_dir, run_id) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
@@ -5205,11 +6229,10 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
     let summary = summarize_review(&files, &state);
     (
         200,
-        serde_json::json!({
-            "state": state,
-            "summary": summary,
-        })
-        .to_string(),
+        with_diff_base(
+            serde_json::json!({ "state": state, "summary": summary }),
+            base,
+        ),
     )
 }
 
@@ -5222,6 +6245,7 @@ fn compute_run_retrospective(
     let mut events = store
         .list_events(&run.id)
         .map_err(|err| (500, json_error(&err.to_string())))?;
+    events.retain(|ev| !matches!(ev.event, AgentEvent::Thinking { .. }));
     if events.len() > RETROSPECTIVE_EVENT_LIMIT {
         let drop_count = events.len() - RETROSPECTIVE_EVENT_LIMIT;
         events.drain(..drop_count);
@@ -5408,12 +6432,15 @@ fn api_validate_workflow(body: &str) -> (u16, String) {
 }
 
 #[cfg(test)]
+pub(crate) static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::path::PathBuf;
 
-    use dingo_core::adapter::{AgentEvent, CliKind};
+    use dingo_core::config::RoleModelConfig;
     use dingo_core::engine::RunStatus;
     use dingo_core::store::SqliteStore;
     use dingo_core::workspace::MergePolicy;
@@ -5474,7 +6501,7 @@ mod tests {
         let data = temp_data_dir("settings-learner");
         let sock = socket_path(&data);
         let _ = std::fs::remove_file(&sock);
-        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind fake daemon");
+        let listener = LocalListener::bind(&sock).expect("bind fake daemon");
         #[derive(Debug, PartialEq, Eq)]
         struct SeenRoleModel {
             role: String,
@@ -5483,60 +6510,60 @@ mod tests {
         }
         let seen: Arc<Mutex<Vec<SeenRoleModel>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_thread = seen.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let seen = seen_thread.clone();
-                thread::spawn(move || {
-                    let Ok(read_stream) = stream.try_clone() else {
-                        return;
+        thread::spawn(move || loop {
+            let Ok(mut stream) = listener.accept() else {
+                continue;
+            };
+            let seen = seen_thread.clone();
+            thread::spawn(move || {
+                let Ok(read_stream) = stream.try_clone() else {
+                    return;
+                };
+                let reader = BufReader::new(read_stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(env) = serde_json::from_str::<ClientEnvelope>(line.trim()) else {
+                        continue;
                     };
-                    let reader = BufReader::new(read_stream);
-                    for line in reader.lines() {
-                        let Ok(line) = line else { break };
-                        let Ok(env) = serde_json::from_str::<ClientEnvelope>(line.trim()) else {
-                            continue;
-                        };
-                        let req_id = env.req_id.clone();
-                        let message = match env.request {
-                            ClientRequest::Ping => ServerMessage::Pong,
-                            ClientRequest::SetRoleModel {
-                                ref role,
-                                worker,
-                                ref model,
-                            } => {
-                                seen.lock().expect("lock").push(SeenRoleModel {
-                                    role: role.clone(),
-                                    worker: worker.map(|w| w.binary_name().to_owned()),
-                                    model: model.clone(),
-                                });
-                                ServerMessage::Pong
-                            }
-                            _ => ServerMessage::Error {
-                                message: "unsupported request".to_owned(),
-                            },
-                        };
-                        let out = ServerEnvelope {
-                            req_id,
-                            protocol_version: PROTOCOL_VERSION,
-                            schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
-                            message,
-                        };
-                        if writeln!(
-                            stream,
-                            "{}",
-                            serde_json::to_string(&out).expect("serialize")
-                        )
-                        .is_err()
-                        {
-                            break;
+                    let req_id = env.req_id.clone();
+                    let message = match env.request {
+                        ClientRequest::Ping => ServerMessage::Pong,
+                        ClientRequest::SetRoleModel {
+                            ref role,
+                            worker,
+                            ref model,
+                        } => {
+                            seen.lock().expect("lock").push(SeenRoleModel {
+                                role: role.clone(),
+                                worker: worker.map(|w| w.binary_name().to_owned()),
+                                model: model.clone(),
+                            });
+                            ServerMessage::Pong
                         }
-                        if stream.flush().is_err() {
-                            break;
-                        }
+                        _ => ServerMessage::Error {
+                            message: "unsupported request".to_owned(),
+                        },
+                    };
+                    let out = ServerEnvelope {
+                        req_id,
+                        protocol_version: PROTOCOL_VERSION,
+                        schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                        message,
+                    };
+                    if writeln!(
+                        stream,
+                        "{}",
+                        serde_json::to_string(&out).expect("serialize")
+                    )
+                    .is_err()
+                    {
+                        break;
                     }
-                });
-            }
+                    if stream.flush().is_err() {
+                        break;
+                    }
+                }
+            });
         });
 
         let (status, body) = api_settings(
@@ -5609,6 +6636,7 @@ mod tests {
             assert!(matches!(route(invalid), Route::NotFound));
         }
         assert!(matches!(route("/api/skills"), Route::Skills));
+        assert!(matches!(route("/api/skills/delete"), Route::SkillsDelete));
         assert!(matches!(
             route("/api/skills/recommend"),
             Route::SkillsRecommend
@@ -5700,8 +6728,8 @@ mod tests {
             "queued messages must survive a reload"
         );
         assert!(
-            INDEX_HTML.contains("var mode = canStop ? 'stop' : (busy ? 'queue' : 'send')")
-                && INDEX_HTML.contains("mode === 'queue' ? 'Queue message' : 'Send message'"),
+            INDEX_HTML.contains("var mode = busy ? 'queue' : 'send'")
+                && INDEX_HTML.contains("mode === 'queue' ? 'Queue message' : sendLabel"),
             "the send button must switch to queue mode while the agent is busy"
         );
     }
@@ -5781,6 +6809,10 @@ mod tests {
     fn make_run() -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: "run1234567890abcd".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
@@ -5796,6 +6828,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,
@@ -5873,7 +6906,7 @@ mod tests {
         let listener = bind_listener(0).expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
         let data_dir = data_dir.to_path_buf();
-        thread::spawn(move || serve(listener, &data_dir));
+        thread::spawn(move || serve_with_stop(listener, &data_dir, None, uuid::Uuid::new_v4()));
         addr
     }
 
@@ -6243,6 +7276,46 @@ mod tests {
     }
 
     #[test]
+    fn bot_writes_require_this_servers_editor_key() {
+        let dir = temp_data_dir("editor-key");
+        let listener = bind_listener(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = uuid::Uuid::new_v4();
+        thread::spawn(move || serve_with_stop(listener, &dir, None, key));
+        let create = r#"{"action":"save","id":"atlas","profile":{"name":"Atlas","role":"Hunter"}}"#;
+        let post = |extra: &str| {
+            raw_post(
+                addr,
+                &addr.to_string(),
+                Some(&format!("http://{addr}{extra}")),
+                "/api/bots",
+                create,
+            )
+        };
+        assert!(post("").starts_with("HTTP/1.1 403"));
+        let header = format!("\r\nX-Dingo-Editor: {key}");
+        assert!(
+            post(&format!("\r\nX-Dingo-Editor: {}", uuid::Uuid::new_v4()))
+                .starts_with("HTTP/1.1 403")
+        );
+        assert!(post(&header.repeat(2)).starts_with("HTTP/1.1 400"));
+        assert!(post(&header).starts_with("HTTP/1.1 200"));
+        let read = raw_request(addr, &addr.to_string(), "/api/bots");
+        assert!(read.contains("atlas"));
+        assert!(!read.contains(&key.to_string()));
+    }
+
+    #[test]
+    fn bot_api_preserves_history_and_rejects_stale_updates() {
+        let dir = temp_data_dir("profile-edit");
+        let create = r#"{"action":"save","id":"atlas","profile":{"name":"Atlas","role":"Hunter","skills":["rust"]}}"#;
+        assert_eq!(api_bots(&dir, "", Some(create)).0, 200);
+        assert_eq!(api_bots(&dir, "", Some(create)).0, 409);
+        let data: serde_json::Value =
+            serde_json::from_str(&api_bots(&dir, "id=atlas", None).1).unwrap();
+        assert_eq!(data["bots"][0]["profile"]["role"], "hunter");
+    }
+    #[test]
     fn api_memory_roundtrip_over_tcp() {
         let dir = temp_data_dir("memory");
         seed_run(&dir);
@@ -6379,76 +7452,76 @@ mod tests {
     fn start_fake_rewind_daemon(data_dir: &Path) {
         let sock = socket_path(data_dir);
         let _ = std::fs::remove_file(&sock);
-        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind fake daemon");
+        let listener = LocalListener::bind(&sock).expect("bind fake daemon");
         let daemon_dir = data_dir.to_path_buf();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let daemon_dir = daemon_dir.clone();
-                thread::spawn(move || {
-                    let Ok(read_stream) = stream.try_clone() else {
-                        return;
+        thread::spawn(move || loop {
+            let Ok(mut stream) = listener.accept() else {
+                continue;
+            };
+            let daemon_dir = daemon_dir.clone();
+            thread::spawn(move || {
+                let Ok(read_stream) = stream.try_clone() else {
+                    return;
+                };
+                let reader = BufReader::new(read_stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let env: ClientEnvelope = match serde_json::from_str(line.trim()) {
+                        Ok(env) => env,
+                        Err(_) => continue,
                     };
-                    let reader = BufReader::new(read_stream);
-                    for line in reader.lines() {
-                        let Ok(line) = line else { break };
-                        let env: ClientEnvelope = match serde_json::from_str(line.trim()) {
-                            Ok(env) => env,
-                            Err(_) => continue,
-                        };
-                        let req_id = env.req_id.clone();
-                        let message = match env.request {
-                            ClientRequest::Ping => ServerMessage::Pong,
-                            ClientRequest::Rewind {
-                                run_id,
-                                steps,
-                                revert_files,
-                            } => {
-                                let result = SqliteStore::open(&daemon_dir.join("state.db"))
+                    let req_id = env.req_id.clone();
+                    let message = match env.request {
+                        ClientRequest::Ping => ServerMessage::Pong,
+                        ClientRequest::Rewind {
+                            run_id,
+                            steps,
+                            revert_files,
+                        } => {
+                            let result = SqliteStore::open(&daemon_dir.join("state.db"))
+                                .map_err(|e| e.to_string())
+                                .and_then(|store| {
+                                    dingo_core::engine::rewind_run_with_options(
+                                        &store,
+                                        &run_id,
+                                        steps.max(1),
+                                        revert_files,
+                                    )
                                     .map_err(|e| e.to_string())
-                                    .and_then(|store| {
-                                        dingo_core::engine::rewind_run_with_options(
-                                            &store,
-                                            &run_id,
-                                            steps.max(1),
-                                            revert_files,
-                                        )
-                                        .map_err(|e| e.to_string())
-                                    });
-                                match result {
-                                    Ok(cp) => ServerMessage::Rewound {
-                                        run_id,
-                                        commit_sha: cp.commit_sha,
-                                        label: cp.label,
-                                    },
-                                    Err(message) => ServerMessage::Error { message },
-                                }
+                                });
+                            match result {
+                                Ok(cp) => ServerMessage::Rewound {
+                                    run_id,
+                                    commit_sha: cp.commit_sha,
+                                    label: cp.label,
+                                },
+                                Err(message) => ServerMessage::Error { message },
                             }
-                            _ => ServerMessage::Error {
-                                message: "unsupported request".to_owned(),
-                            },
-                        };
-                        let out = ServerEnvelope {
-                            req_id,
-                            protocol_version: PROTOCOL_VERSION,
-                            schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
-                            message,
-                        };
-                        if writeln!(
-                            stream,
-                            "{}",
-                            serde_json::to_string(&out).expect("serialize")
-                        )
-                        .is_err()
-                        {
-                            break;
                         }
-                        if stream.flush().is_err() {
-                            break;
-                        }
+                        _ => ServerMessage::Error {
+                            message: "unsupported request".to_owned(),
+                        },
+                    };
+                    let out = ServerEnvelope {
+                        req_id,
+                        protocol_version: PROTOCOL_VERSION,
+                        schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                        message,
+                    };
+                    if writeln!(
+                        stream,
+                        "{}",
+                        serde_json::to_string(&out).expect("serialize")
+                    )
+                    .is_err()
+                    {
+                        break;
                     }
-                });
-            }
+                    if stream.flush().is_err() {
+                        break;
+                    }
+                }
+            });
         });
     }
 
@@ -6604,10 +7677,6 @@ mod tests {
             INDEX_HTML.contains("setPanel('right', false"),
             "opening one overlay panel must close the other"
         );
-        assert!(
-            INDEX_HTML.contains("<span class=\"btn-label\">"),
-            "toolbar labels must collapse before they collide at 390px"
-        );
     }
 
     /// Accessibility hooks the review asked for: tabs bound to panels, session
@@ -6647,8 +7716,8 @@ mod tests {
         );
         assert!(
             INDEX_HTML.contains(r#"for="perm-mode-select""#)
-                && INDEX_HTML.contains(r#"for="effort-select""#),
-            "the toolbar settings labels must name their selects"
+                && INDEX_HTML.contains(r#"for="accent-select""#),
+            "the settings labels must name their selects"
         );
         assert!(
             INDEX_HTML.contains(r#"id="welcome-status""#)
@@ -6837,6 +7906,172 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("custom-craft"));
+    }
+
+    fn seed_project_skill(proj: &Path, root_dir: &str, dir: &str, name: &str) -> PathBuf {
+        let skill_dir = proj.join(root_dir).join("skills").join(dir);
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: \"Test skill\"\n---\nBody."),
+        )
+        .unwrap();
+        skill_dir
+    }
+
+    #[test]
+    fn api_delete_skill_removes_project_skill_and_cleans_preferences() {
+        let data = temp_data_dir("skill-delete-data");
+        let proj = temp_data_dir("skill-delete-proj");
+        let pinned_dir = seed_project_skill(&proj, ".dingo", "custom-craft", "custom-craft");
+        let expected_deleted_path = pinned_dir.canonicalize().unwrap().display().to_string();
+        let disabled_dir = seed_project_skill(&proj, ".agents", "hidden-craft", "hidden-craft");
+        save_project_skill_preferences(
+            &data,
+            &proj,
+            &SkillPreferences {
+                pinned: vec!["CUSTOM-CRAFT".to_owned(), "other".to_owned()],
+                disabled: vec!["hidden-craft".to_owned()],
+            },
+        )
+        .unwrap();
+
+        let addr = start_server(&data);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+
+        let deleted = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": proj.display().to_string(),
+                "name": "Custom-Craft",
+            })
+            .to_string(),
+        );
+        assert!(deleted.starts_with("HTTP/1.1 200 OK"), "{deleted}");
+        let deleted_json = json_body(&deleted);
+        assert_eq!(deleted_json["ok"], true);
+        assert_eq!(deleted_json["deleted"], "custom-craft");
+        assert_eq!(
+            deleted_json["path"].as_str(),
+            Some(expected_deleted_path.as_str())
+        );
+        assert_eq!(deleted_json["project_root"], proj.display().to_string());
+        assert!(!pinned_dir.exists());
+        assert!(disabled_dir.join("SKILL.md").exists());
+        let skills = deleted_json["skills"].as_array().unwrap();
+        assert!(skills.iter().all(|s| s["name"] != "custom-craft"));
+        assert!(skills.iter().any(|s| s["name"] == "hidden-craft"));
+        let prefs = load_project_skill_preferences(Some(&data), &proj);
+        assert_eq!(prefs.pinned, vec!["other".to_owned()]);
+        assert_eq!(prefs.disabled, vec!["hidden-craft".to_owned()]);
+        assert_eq!(deleted_json["pinned"], serde_json::json!(["other"]));
+
+        let deleted_disabled = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": proj.display().to_string(),
+                "name": "hidden-craft",
+            })
+            .to_string(),
+        );
+        assert!(
+            deleted_disabled.starts_with("HTTP/1.1 200 OK"),
+            "{deleted_disabled}"
+        );
+        assert!(!disabled_dir.exists());
+        let prefs = load_project_skill_preferences(Some(&data), &proj);
+        assert!(prefs.disabled.is_empty());
+        assert!(json_body(&deleted_disabled)["disabled"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let missing = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": proj.display().to_string(),
+                "name": "no-such-skill",
+            })
+            .to_string(),
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        let blank_name = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": proj.display().to_string(),
+                "name": "  ",
+            })
+            .to_string(),
+        );
+        assert!(blank_name.starts_with("HTTP/1.1 400"), "{blank_name}");
+
+        let bad_root = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": "/definitely/not/a/directory",
+                "name": "custom-craft",
+            })
+            .to_string(),
+        );
+        assert!(bad_root.starts_with("HTTP/1.1 400"), "{bad_root}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_delete_skill_refuses_global_symlink_and_outside_paths() {
+        let data = temp_data_dir("skill-delete-safety-data");
+        let proj = temp_data_dir("skill-delete-safety-proj");
+        let outside = temp_data_dir("skill-delete-safety-outside");
+        let outside_skill =
+            seed_project_skill(&outside, ".dingo", "outside-craft", "outside-craft");
+        let link_parent = proj.join(".dingo/skills");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        std::os::unix::fs::symlink(&outside_skill, link_parent.join("escape")).unwrap();
+
+        let addr = start_server(&data);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let escaped = raw_post(
+            addr,
+            &host,
+            Some(&origin),
+            "/api/skills/delete",
+            &serde_json::json!({
+                "project_root": proj.display().to_string(),
+                "name": "outside-craft",
+            })
+            .to_string(),
+        );
+        assert!(escaped.starts_with("HTTP/1.1 403"), "{escaped}");
+        assert!(outside_skill.join("SKILL.md").exists());
+        assert!(link_parent.join("escape").symlink_metadata().is_ok());
+
+        let global_skill = seed_project_skill(&outside, ".agents", "global-craft", "global-craft");
+        let err = resolve_deletable_skill_dir(&proj, &global_skill.join("SKILL.md")).unwrap_err();
+        assert_eq!(err.0, 403);
+        assert!(global_skill.join("SKILL.md").exists());
+
+        let traversal = proj.join(".dingo/skills/../../outside-craft/SKILL.md");
+        let err = resolve_deletable_skill_dir(&proj, &traversal).unwrap_err();
+        assert_eq!(err.0, 403);
+        assert!(outside_skill.join("SKILL.md").exists());
     }
 
     fn candidate_record(
@@ -7768,6 +9003,125 @@ mod tests {
     }
 
     #[test]
+    fn diff_endpoints_survive_a_deleted_base_branch() {
+        let dir = temp_data_dir("diff-base-data");
+        let repo = temp_data_dir("diff-base-repo");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Dingo Test"]);
+        git(&["commit", "--allow-empty", "-m", "initial"]);
+        git(&["branch", "phase-3"]);
+        git(&["checkout", "-b", "dingo/run"]);
+        std::fs::write(repo.join("notes.txt"), "line1\n").unwrap();
+        git(&["add", "notes.txt"]);
+        git(&["commit", "-m", "add notes"]);
+        git(&["checkout", "main"]);
+
+        let mut run = make_run();
+        run.project_root = repo.clone();
+        run.base_branch = Some("phase-3".to_owned());
+        run.branch_name = Some("dingo/run".to_owned());
+        SqliteStore::open(&dir.join("state.db"))
+            .and_then(|store| store.insert_run(&run))
+            .expect("insert run");
+
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let get = |suffix: &str| {
+            let path = format!("/api/runs/{}/{suffix}", run.id);
+            json_body(&raw_request(addr, &host, &path))
+        };
+        let views = ["diff", "diff?summary=1", "diff-review"];
+
+        for view in views {
+            let body = get(view);
+            assert_eq!(body["base"], "phase-3", "{view}: {body}");
+            assert!(body.get("base_missing").is_none(), "{view}: {body}");
+        }
+
+        git(&["branch", "-D", "phase-3"]);
+        for view in views {
+            let body = get(view);
+            assert_eq!(body["base"], "main", "{view}: {body}");
+            assert_eq!(body["base_missing"], "phase-3", "{view}: {body}");
+        }
+        assert!(get("diff")["diff"].as_str().unwrap().contains("+line1"));
+        assert_eq!(get("diff?summary=1")["files"][0]["name"], "notes.txt");
+        assert_eq!(get("diff-review")["files"][0]["path"], "notes.txt");
+
+        git(&["branch", "-D", "dingo/run"]);
+        for view in views {
+            let body = get(view);
+            assert_eq!(body["reason"], "branch_missing", "{view}: {body}");
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("dingo/run"), "{view}: {error}");
+            assert!(!error.contains("git "), "{view}: {error}");
+        }
+    }
+
+    #[test]
+    fn run_json_reports_context_and_only_known_costs() {
+        let mut run = make_run();
+        run.worker = CliKind::Claude;
+        run.context_used = None;
+        run.input_tokens = 1_000_000;
+        run.output_tokens = 0;
+        run.cache_read_tokens = 0;
+        run.cache_write_tokens = 0;
+        run.routing = None;
+        let body = run_json(&run);
+        assert!(body["context"].is_null(), "{body}");
+        assert!(body["cost_usd"].is_null(), "no routed model, no price");
+
+        run.context_used = Some(20_465);
+        assert_eq!(
+            run_json(&run)["context"],
+            serde_json::json!({ "used": 20_465, "window": null })
+        );
+
+        run.routing = Some(RoleModelConfig {
+            model: Some("claude-opus-5-6".to_owned()),
+            ..RoleModelConfig::default()
+        });
+        let body = run_json(&run);
+        assert_eq!(
+            body["context"],
+            serde_json::json!({ "used": 20_465, "window": 1_000_000 })
+        );
+        assert_eq!(
+            body["cost_usd"].as_f64(),
+            Some(estimate_run_cost(&run).estimated_usd)
+        );
+
+        run.worker = CliKind::OpenCode;
+        run.routing.as_mut().unwrap().model = Some("opencode-go/unpriced-model".to_owned());
+        assert!(run_json(&run)["cost_usd"].is_null());
+    }
+
+    #[test]
+    fn start_run_rejects_an_unknown_effort_before_reaching_the_daemon() {
+        let dir = temp_data_dir("start-effort");
+        for effort in [r#""turbo""#, "3"] {
+            let body = format!(r#"{{"prompt":"hi","effort":{effort}}}"#);
+            let (status, body) = api_start_run(&dir, &body);
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("invalid effort"), "{body}");
+        }
+        let parse = |raw: &str| parse_effort_field(&serde_json::from_str(raw).unwrap());
+        assert_eq!(parse("{}"), Ok(None));
+        assert_eq!(parse(r#"{"effort":null}"#), Ok(None));
+        assert_eq!(parse(r#"{"effort":"high"}"#), Ok(Some(EffortLevel::High)));
+    }
+
+    #[test]
     fn provider_catalog_exposes_auth_metadata() {
         let dir = temp_data_dir("provider-catalog");
         let payload = probe_providers_catalog(&dir);
@@ -7826,6 +9180,15 @@ mod tests {
         assert_eq!(claude["login_command"], "claude auth login");
         assert!(claude["cli_installed"].is_boolean());
         assert_eq!(claude["env_var"], serde_json::Value::Null);
+
+        for id in ["claude", "claude-oauth", "anthropic"] {
+            let entry = find(id);
+            let info = &entry["model_info"][entry["models"][0].as_str().unwrap()];
+            assert_eq!(info["context"], 1_000_000, "{id}: {info}");
+            assert_eq!(info["input"], 4.0, "{id}: {info}");
+            assert_eq!(info["default_effort"], "medium", "{id}: {info}");
+            assert!(info["efforts"].is_array(), "{id}: {info}");
+        }
 
         let claude_oauth = find("claude-oauth");
         assert_eq!(claude_oauth["auth_kind"], "oauth");
@@ -8083,27 +9446,35 @@ mod tests {
     }
 
     struct HomeEnvGuard {
-        previous: Option<std::ffi::OsString>,
+        previous_home: Option<std::ffi::OsString>,
+        previous_userprofile: Option<std::ffi::OsString>,
     }
 
     impl HomeEnvGuard {
         fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("HOME");
+            let previous_home = std::env::var_os("HOME");
+            let previous_userprofile = std::env::var_os("USERPROFILE");
             std::env::set_var("HOME", path);
-            Self { previous }
+            std::env::set_var("USERPROFILE", path);
+            Self {
+                previous_home,
+                previous_userprofile,
+            }
         }
     }
 
     impl Drop for HomeEnvGuard {
         fn drop(&mut self) {
-            match self.previous.take() {
+            match self.previous_home.take() {
                 Some(value) => std::env::set_var("HOME", value),
                 None => std::env::remove_var("HOME"),
             }
+            match self.previous_userprofile.take() {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
         }
     }
-
-    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn api_mcp_management_over_tcp_manages_global_servers() {

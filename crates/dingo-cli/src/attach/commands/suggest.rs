@@ -9,7 +9,7 @@ pub struct SlashSuggestion {
 }
 
 const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
-    ("/new", "/new ", "Start a fresh orchestrator session"),
+    ("/new", "/new ", "Start a fresh Alpha session"),
     (
         "/goal",
         "/goal ",
@@ -41,9 +41,9 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "Alias of /login (adapter status overlay)",
     ),
     (
-        "/worker",
-        "/worker ",
-        "Set default backend (antigravity/gemini, agy, claude-oauth, claude, opencode)",
+        "/alpha",
+        "/alpha ",
+        "Set default Alpha backend (antigravity/gemini, agy, claude-oauth, claude, opencode)",
     ),
     ("/spawn", "/spawn ", "Spawn subagent ([--role name] <task>)"),
     ("/plan", "/plan ", "Run read-only planner session"),
@@ -169,6 +169,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/replay",
         "/replay",
         "Show timestamped replay timeline of active session in chat",
+    ),
+    (
+        "/reload",
+        "/reload",
+        "Reload project config, roles, skills, and MCP servers",
     ),
     (
         "/web",
@@ -319,10 +324,10 @@ const BACKEND_CHOICES: &[(&str, &str)] = &[
 ];
 
 const ROLE_CHOICES: &[(&str, &str)] = &[
-    ("orchestrator", "Main chat & delegation role (default)"),
-    ("worker", "Implementation worker role"),
-    ("planner", "Read-only architect & planner role"),
-    ("reviewer", "Independent diff reviewer role"),
+    ("alpha", "Alpha — main chat & delegation role (default)"),
+    ("hunter", "Hunter — implementation role"),
+    ("scout", "Scout — read-only architect role"),
+    ("watchdog", "Watchdog — independent diff review role"),
 ];
 
 fn model_choices_for_backend(kind: CliKind) -> &'static [(&'static str, &'static str)] {
@@ -603,10 +608,11 @@ pub fn compute_input_suggestions(
         return Vec::new();
     }
 
-    // `/model` and `/worker` open their backend list right away, without a trailing space.
+    // `/model` and `/alpha` open their backend list right away, without a trailing space.
     // `/key` without a trailing space executes ShowApiKeys on Enter; `/key ` lists providers.
-    if input == "/model" || input == "/worker" {
-        return compute_input_suggestions(&format!("{input} "), quota, skills);
+    if input == "/model" || input == "/alpha" || input == "/worker" {
+        let normalized = if input == "/worker" { "/alpha" } else { input };
+        return compute_input_suggestions(&format!("{normalized} "), quota, skills);
     }
 
     if let Some(after) = input.strip_prefix("/key ") {
@@ -718,7 +724,7 @@ pub fn compute_input_suggestions(
         return Vec::new();
     }
 
-    if let Some(after) = input.strip_prefix("/worker ") {
+    if let Some(after) = input.strip_prefix("/alpha ") {
         let query = after.trim().to_ascii_lowercase();
         let exact_match = BACKEND_CHOICES
             .iter()
@@ -731,7 +737,7 @@ pub fn compute_input_suggestions(
             .filter(|(b, _)| query.is_empty() || b.starts_with(&query))
             .map(|(b, desc)| SlashSuggestion {
                 label: (*b).to_owned(),
-                insert_text: format!("/worker {b}"),
+                insert_text: format!("/alpha {b}"),
                 description: (*desc).to_owned(),
             })
             .collect();
@@ -770,9 +776,10 @@ pub fn compute_input_suggestions(
                 })
                 .collect();
             for (r, desc) in ROLE_CHOICES.iter().take(3) {
+                let display = dingo_core::role_display_name(r);
                 items.push(SlashSuggestion {
-                    label: format!("role:{r}"),
-                    insert_text: format!("/model {r} "),
+                    label: format!("role:{display}"),
+                    insert_text: format!("/model {display} "),
                     description: (*desc).to_owned(),
                 });
             }
@@ -791,10 +798,11 @@ pub fn compute_input_suggestions(
                 })
                 .collect();
             for (r, desc) in ROLE_CHOICES {
-                if r.starts_with(&q) {
+                let display = dingo_core::role_display_name(r);
+                if r.starts_with(&q) || display.to_ascii_lowercase().starts_with(&q) {
                     items.push(SlashSuggestion {
-                        label: format!("role:{r}"),
-                        insert_text: format!("/model {r} "),
+                        label: format!("role:{display}"),
+                        insert_text: format!("/model {display} "),
                         description: (*desc).to_owned(),
                     });
                 }

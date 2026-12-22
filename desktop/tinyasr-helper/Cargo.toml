@@ -1,0 +1,21 @@
+[package]
+name = "dictation-tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Standalone GPL-3.0-or-later TinyASR sidecar helper for Dingo local dictation and live transcription."
+
+# Kept outside the root Cargo workspace so Dingo's MIT/Apache-2.0 crates
+# stay cleanly separated from this GPL-3.0-or-later executable.
+[workspace]
+
+[dependencies]
+tinyasr = { path = "vendor/tinyasr" }
+tract-onnx = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

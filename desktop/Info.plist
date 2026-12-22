@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Dingo converts your speech into a message draft or local meeting transcript on this Mac.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Dingo captures system audio locally when you start Meeting Assistant to transcribe the other side of a call.</string>
+</dict>
+</plist>

@@ -1,3 +1,5 @@
+// Genuine Unix-only case: the bidirectional app-server mock is a POSIX shell
+// script that relies on executable script permissions and `read`/`case` builtins.
 #![cfg(unix)]
 
 use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CodexAdapter};
@@ -74,7 +76,7 @@ fn run_mock(
         cancel_flag: Some(cancel),
         permission_policy: Default::default(),
         approval_handler: Some(Arc::new(handler)),
-        delegate_only: false,
+        actor: dingo_core::actor::ActorContext::user(),
     });
     let mut events = Vec::new();
     let result = adapter.run_with_session(

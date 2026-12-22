@@ -1,17 +1,19 @@
 //! Token cost estimation and multi-dimensional cost dashboard aggregation.
 //!
 //! Converts persisted [`RunRecord`] token counters (`input_tokens`, `output_tokens`,
-//! `cache_read_tokens`, `cache_write_tokens`) into estimated USD costs using a
-//! per-model pricing table with provider-level [`CliKind`] fallbacks, then
-//! aggregates runs by project, model, agent role, and worker backend.
+//! `cache_read_tokens`, `cache_write_tokens`) into estimated USD costs, then aggregates
+//! runs by project, model, agent role, and worker backend. [`crate::model_catalog`] prices
+//! the models it knows; the table here covers other names by family, then by [`CliKind`].
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::CliKind;
+use crate::config::user_home_dir;
+use crate::model_catalog::model_info_with_home;
 use crate::store::RunRecord;
 
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
@@ -74,53 +76,109 @@ impl fmt::Display for PricingSource {
     }
 }
 
-const PRICING_CLAUDE_OPUS: ModelPricing = ModelPricing {
+// Claude list prices, platform.claude.com/docs/en/about-claude/pricing, 2026-12-22. Cache writes are
+// the five-minute rate. The names without a version are the current models.
+
+/// Opus 5.6 and 5.5.
+pub(crate) const PRICING_CLAUDE_OPUS: ModelPricing = ModelPricing {
+    input_per_mtok: 4.0,
+    output_per_mtok: 20.0,
+    cache_read_per_mtok: 0.20,
+    cache_write_per_mtok: 5.0,
+};
+
+/// Opus 4.5 to 5.
+const PRICING_CLAUDE_OPUS_4_5: ModelPricing = ModelPricing {
+    input_per_mtok: 5.0,
+    output_per_mtok: 25.0,
+    cache_read_per_mtok: 0.50,
+    cache_write_per_mtok: 6.25,
+};
+
+/// Opus 4 and 4.1.
+const PRICING_CLAUDE_OPUS_4: ModelPricing = ModelPricing {
     input_per_mtok: 15.0,
     output_per_mtok: 75.0,
     cache_read_per_mtok: 1.50,
     cache_write_per_mtok: 18.75,
 };
 
-const PRICING_CLAUDE_SONNET: ModelPricing = ModelPricing {
+/// Sonnet 5.6 and 5.5.
+pub(crate) const PRICING_CLAUDE_SONNET: ModelPricing = ModelPricing {
+    input_per_mtok: 2.0,
+    output_per_mtok: 10.0,
+    cache_read_per_mtok: 0.10,
+    cache_write_per_mtok: 2.50,
+};
+
+const PRICING_CLAUDE_SONNET_5: ModelPricing = ModelPricing {
+    input_per_mtok: 2.0,
+    output_per_mtok: 10.0,
+    cache_read_per_mtok: 0.20,
+    cache_write_per_mtok: 2.50,
+};
+
+/// Sonnet 4 to 4.6.
+const PRICING_CLAUDE_SONNET_4: ModelPricing = ModelPricing {
     input_per_mtok: 3.0,
     output_per_mtok: 15.0,
     cache_read_per_mtok: 0.30,
     cache_write_per_mtok: 3.75,
 };
 
-const PRICING_CLAUDE_HAIKU: ModelPricing = ModelPricing {
-    input_per_mtok: 0.80,
-    output_per_mtok: 4.0,
-    cache_read_per_mtok: 0.08,
-    cache_write_per_mtok: 1.00,
+/// Fable 5.2.
+pub(crate) const PRICING_CLAUDE_FABLE: ModelPricing = ModelPricing {
+    input_per_mtok: 8.0,
+    output_per_mtok: 40.0,
+    cache_read_per_mtok: 0.20,
+    cache_write_per_mtok: 10.0,
 };
 
+/// Haiku 5.5 for requests up to 100K prompt tokens. Longer ones cost five times as much, but
+/// Dingo stores run totals, not request sizes, so every run is priced at this tier.
+pub(crate) const PRICING_CLAUDE_HAIKU: ModelPricing = ModelPricing {
+    input_per_mtok: 0.10,
+    output_per_mtok: 0.50,
+    cache_read_per_mtok: 0.01,
+    cache_write_per_mtok: 0.125,
+};
+
+const PRICING_CLAUDE_HAIKU_4_5: ModelPricing = ModelPricing {
+    input_per_mtok: 1.0,
+    output_per_mtok: 5.0,
+    cache_read_per_mtok: 0.10,
+    cache_write_per_mtok: 1.25,
+};
+
+// Gemini list prices, aistudio.google.com/docs/pricing, 2026-12-22.
+
 const PRICING_GEMINI_HYDROGEN: ModelPricing = ModelPricing {
+    input_per_mtok: 1.50,
+    output_per_mtok: 7.50,
+    cache_read_per_mtok: 0.075,
+    cache_write_per_mtok: 1.50,
+};
+
+const PRICING_GEMINI_NEON: ModelPricing = ModelPricing {
+    input_per_mtok: 3.00,
+    output_per_mtok: 15.00,
+    cache_read_per_mtok: 0.15,
+    cache_write_per_mtok: 3.00,
+};
+
+const PRICING_GEMINI_PRO: ModelPricing = ModelPricing {
     input_per_mtok: 2.00,
     output_per_mtok: 12.00,
     cache_read_per_mtok: 0.20,
     cache_write_per_mtok: 2.00,
 };
 
-const PRICING_GEMINI_NEON: ModelPricing = ModelPricing {
-    input_per_mtok: 1.25,
-    output_per_mtok: 10.00,
-    cache_read_per_mtok: 0.125,
-    cache_write_per_mtok: 1.25,
-};
-
-const PRICING_GEMINI_PRO: ModelPricing = ModelPricing {
-    input_per_mtok: 1.25,
-    output_per_mtok: 10.00,
-    cache_read_per_mtok: 0.3125,
-    cache_write_per_mtok: 1.25,
-};
-
+/// Gemini 3.8 Flash. Google doubles this price on 2027-01-01.
 const PRICING_GEMINI_FLASH: ModelPricing = ModelPricing {
-    input_per_mtok: 0.30,
-    output_per_mtok: 2.50,
+    input_per_mtok: 0.75,
+    output_per_mtok: 3.75,
     cache_read_per_mtok: 0.075,
-    cache_write_per_mtok: 0.30,
+    cache_write_per_mtok: 0.75,
 };
 
 const PRICING_GPT_5: ModelPricing = ModelPricing {
@@ -186,11 +244,18 @@ const PRICING_DEEPSEEK_REASONER: ModelPricing = ModelPricing {
     cache_write_per_mtok: 0.55,
 };
 
+const PRICING_DEEPSEEK_PRO: ModelPricing = ModelPricing {
+    input_per_mtok: 0.66,
+    output_per_mtok: 1.98,
+    cache_read_per_mtok: 0.022,
+    cache_write_per_mtok: 0.66,
+};
+
 const PRICING_DEEPSEEK: ModelPricing = ModelPricing {
-    input_per_mtok: 0.27,
-    output_per_mtok: 1.10,
-    cache_read_per_mtok: 0.07,
-    cache_write_per_mtok: 0.27,
+    input_per_mtok: 0.15,
+    output_per_mtok: 0.60,
+    cache_read_per_mtok: 0.003,
+    cache_write_per_mtok: 0.15,
 };
 
 const PRICING_GENERIC_GATEWAY: ModelPricing = ModelPricing {
@@ -217,7 +282,31 @@ fn contains_token(haystack: &str, token: &str) -> bool {
     false
 }
 
-/// Looks up per-million-token USD pricing for a model identifier, or `None` if unrecognized.
+/// List price of a Claude model by family and version. A name without a version, or with one
+/// this table does not list, gets the family's current price.
+fn claude_family_pricing(name: &str) -> Option<ModelPricing> {
+    let mut parts = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty());
+    let family = parts.find(|part| matches!(*part, "opus" | "sonnet" | "haiku" | "fable"))?;
+    // Longer numbers are snapshot dates.
+    let version: Vec<&str> = parts
+        .take_while(|part| part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    Some(match (family, version.as_slice()) {
+        ("opus", ["4"] | ["4", "0" | "1"]) => PRICING_CLAUDE_OPUS_4,
+        ("opus", ["4", _] | ["5"]) => PRICING_CLAUDE_OPUS_4_5,
+        ("opus", _) => PRICING_CLAUDE_OPUS,
+        ("sonnet", ["4", ..]) => PRICING_CLAUDE_SONNET_4,
+        ("sonnet", ["5"]) => PRICING_CLAUDE_SONNET_5,
+        ("sonnet", _) => PRICING_CLAUDE_SONNET,
+        ("haiku", ["4", ..]) => PRICING_CLAUDE_HAIKU_4_5,
+        ("haiku", _) => PRICING_CLAUDE_HAIKU,
+        _ => PRICING_CLAUDE_FABLE,
+    })
+}
+
+/// Prices a model name the catalog does not know by its family, or `None` if unrecognized.
 pub fn lookup_model_pricing(model: &str) -> Option<ModelPricing> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -230,17 +319,14 @@ pub fn lookup_model_pricing(model: &str) -> Option<ModelPricing> {
         if contains_token(&lower, "r1") || contains_token(&lower, "reasoner") {
             return Some(PRICING_DEEPSEEK_REASONER);
         }
+        if contains_token(&lower, "pro") {
+            return Some(PRICING_DEEPSEEK_PRO);
+        }
         return Some(PRICING_DEEPSEEK);
     }
 
-    if contains_token(&lower, "opus") {
-        return Some(PRICING_CLAUDE_OPUS);
-    }
-    if contains_token(&lower, "sonnet") {
-        return Some(PRICING_CLAUDE_SONNET);
-    }
-    if contains_token(&lower, "haiku") {
-        return Some(PRICING_CLAUDE_HAIKU);
+    if let Some(pricing) = claude_family_pricing(&lower) {
+        return Some(pricing);
     }
 
     if contains_token(&lower, "hydrogen") {
@@ -301,14 +387,20 @@ pub const fn default_pricing_for_worker(worker: CliKind) -> ModelPricing {
     }
 }
 
-/// Resolves the effective pricing and source for a `(model, worker)` pair.
+/// Resolves the effective pricing and source for a `(model, worker)` pair, reading the catalog
+/// files under `home`. Without a home only built-in prices apply.
 ///
 /// Local [`CliKind::Ollama`] runs always resolve to zero cost.
-pub fn resolve_pricing(model: &str, worker: CliKind) -> (ModelPricing, PricingSource) {
+pub(crate) fn resolve_pricing(
+    home: Option<&Path>,
+    model: &str,
+    worker: CliKind,
+) -> (ModelPricing, PricingSource) {
     if worker == CliKind::Ollama {
         return (ModelPricing::ZERO, PricingSource::ProviderDefault);
     }
-    match lookup_model_pricing(model) {
+    let listed = model_info_with_home(home, worker, model).and_then(|info| info.pricing());
+    match listed.or_else(|| lookup_model_pricing(model)) {
         Some(pricing) => (pricing, PricingSource::ModelMatch),
         None => (
             default_pricing_for_worker(worker),
@@ -348,6 +440,13 @@ pub struct RunCostEstimate {
 
 /// Estimates the USD cost and normalized metadata for a single [`RunRecord`].
 pub fn estimate_run_cost(record: &RunRecord) -> RunCostEstimate {
+    estimate_run_cost_with_home(user_home_dir().as_deref(), record)
+}
+
+pub(crate) fn estimate_run_cost_with_home(
+    home: Option<&Path>,
+    record: &RunRecord,
+) -> RunCostEstimate {
     let explicit_model = record
         .routing
         .as_ref()
@@ -357,7 +456,7 @@ pub fn estimate_run_cost(record: &RunRecord) -> RunCostEstimate {
 
     let model = resolve_model_name(record);
     let (pricing, pricing_source) = match explicit_model {
-        Some(explicit) => resolve_pricing(explicit, record.worker),
+        Some(explicit) => resolve_pricing(home, explicit, record.worker),
         None => (
             default_pricing_for_worker(record.worker),
             PricingSource::ProviderDefault,
@@ -374,7 +473,7 @@ pub fn estimate_run_cost(record: &RunRecord) -> RunCostEstimate {
     let role_name = {
         let trimmed = record.role_name.trim();
         if trimmed.is_empty() {
-            "worker".to_owned()
+            "hunter".to_owned()
         } else {
             trimmed.to_owned()
         }
@@ -478,6 +577,14 @@ fn finalize_buckets(buckets: HashMap<String, CostBucket>) -> Vec<CostBucket> {
 
 /// Builds a complete [`CostDashboardReport`] from `runs`, retaining up to `top_limit` highest-cost runs.
 pub fn build_cost_dashboard(runs: &[RunRecord], top_limit: usize) -> CostDashboardReport {
+    build_cost_dashboard_with_home(user_home_dir().as_deref(), runs, top_limit)
+}
+
+fn build_cost_dashboard_with_home(
+    home: Option<&Path>,
+    runs: &[RunRecord],
+    top_limit: usize,
+) -> CostDashboardReport {
     let mut total_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
     let mut total_cache_read_tokens = 0u64;
@@ -491,7 +598,7 @@ pub fn build_cost_dashboard(runs: &[RunRecord], top_limit: usize) -> CostDashboa
     let mut estimates = Vec::with_capacity(runs.len());
 
     for record in runs {
-        let est = estimate_run_cost(record);
+        let est = estimate_run_cost_with_home(home, record);
 
         total_input_tokens = total_input_tokens.saturating_add(est.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(est.output_tokens);
@@ -554,6 +661,33 @@ mod tests {
     use crate::engine::RunStatus;
     use crate::workspace::MergePolicy;
 
+    // Built-in prices only, so no test reads this machine's model cache.
+    fn estimate_run_cost(record: &RunRecord) -> RunCostEstimate {
+        estimate_run_cost_with_home(None, record)
+    }
+
+    fn build_cost_dashboard(runs: &[RunRecord], top_limit: usize) -> CostDashboardReport {
+        build_cost_dashboard_with_home(None, runs, top_limit)
+    }
+
+    /// A home directory whose OpenCode cache holds `models_json`, removed on drop.
+    struct CatalogHome(PathBuf);
+
+    impl CatalogHome {
+        fn new(models_json: &str) -> Self {
+            let home = std::env::temp_dir().join(format!("dingo-cost-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(home.join(".cache/opencode")).unwrap();
+            std::fs::write(home.join(".cache/opencode/models.json"), models_json).unwrap();
+            Self(home)
+        }
+    }
+
+    impl Drop for CatalogHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn assert_close(actual: f64, expected: f64) {
         let diff = (actual - expected).abs();
         assert!(
@@ -571,6 +705,10 @@ mod tests {
         tokens: (u64, u64, u64, u64),
     ) -> RunRecord {
         RunRecord {
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             routing: model.map(|m| RoleModelConfig {
                 worker: Some(worker),
                 model: Some(m.to_owned()),
@@ -591,6 +729,7 @@ mod tests {
             cache_write_tokens: tokens.3,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
             summary: None,
@@ -604,19 +743,6 @@ mod tests {
 
     #[test]
     fn pricing_table_matches_all_supported_model_families() {
-        assert_eq!(
-            lookup_model_pricing("claude-opus-4-6"),
-            Some(PRICING_CLAUDE_OPUS)
-        );
-        assert_eq!(
-            lookup_model_pricing("anthropic/claude-sonnet-5-5"),
-            Some(PRICING_CLAUDE_SONNET)
-        );
-        assert_eq!(
-            lookup_model_pricing("claude-3-5-haiku-latest"),
-            Some(PRICING_CLAUDE_HAIKU)
-        );
-
         assert_eq!(
             lookup_model_pricing("gemini-2.5-pro"),
             Some(PRICING_GEMINI_PRO)
@@ -652,6 +778,10 @@ mod tests {
             Some(PRICING_DEEPSEEK)
         );
         assert_eq!(
+            lookup_model_pricing("deepseek-v4-pro"),
+            Some(PRICING_DEEPSEEK_PRO)
+        );
+        assert_eq!(
             lookup_model_pricing("deepseek-r1"),
             Some(PRICING_DEEPSEEK_REASONER)
         );
@@ -660,6 +790,141 @@ mod tests {
         assert_eq!(lookup_model_pricing("qwen3-coder-30b"), None);
         assert_eq!(lookup_model_pricing("video4-model"), None);
         assert_eq!(lookup_model_pricing("  "), None);
+    }
+
+    #[test]
+    fn claude_models_cost_their_published_price_per_version() {
+        // (names, input, cache write, cache read, output), as Anthropic's pricing page lists them.
+        let published: [(&[&str], [f64; 4]); 9] = [
+            (
+                &[
+                    "claude-opus-5-6",
+                    "claude-opus-5-5",
+                    "opus",
+                    "opus[1m]",
+                    "claude-opus-5-5-high",
+                    "Claude Opus 5.6 (High)",
+                ],
+                [4.0, 5.0, 0.20, 20.0],
+            ),
+            (
+                &[
+                    "claude-opus-5",
+                    "claude-opus-4-8",
+                    "anthropic/claude-opus-4.7",
+                    "claude-opus-4-6",
+                    "claude-opus-4-5-20251101",
+                ],
+                [5.0, 6.25, 0.50, 25.0],
+            ),
+            (
+                &["claude-opus-4-1", "claude-opus-4-20250514"],
+                [15.0, 18.75, 1.50, 75.0],
+            ),
+            (
+                &["claude-sonnet-5-6", "claude-sonnet-5-5", "sonnet"],
+                [2.0, 2.50, 0.10, 10.0],
+            ),
+            (&["claude-sonnet-5"], [2.0, 2.50, 0.20, 10.0]),
+            (
+                &["claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4"],
+                [3.0, 3.75, 0.30, 15.0],
+            ),
+            (&["claude-fable-5-2", "fable"], [8.0, 10.0, 0.20, 40.0]),
+            (&["claude-haiku-5-5", "haiku"], [0.10, 0.125, 0.01, 0.50]),
+            (&["claude-haiku-4-5"], [1.0, 1.25, 0.10, 5.0]),
+        ];
+        for (names, [input, cache_write, cache_read, output]) in published {
+            for name in names {
+                for worker in [CliKind::ClaudeOauth, CliKind::Agy, CliKind::OpenRouter] {
+                    assert_eq!(
+                        resolve_pricing(None, name, worker),
+                        (
+                            ModelPricing {
+                                input_per_mtok: input,
+                                output_per_mtok: output,
+                                cache_read_per_mtok: cache_read,
+                                cache_write_per_mtok: cache_write,
+                            },
+                            PricingSource::ModelMatch
+                        ),
+                        "{name} on {worker}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_prices_win_over_family_rules() {
+        let home = CatalogHome::new(
+            r#"{
+                "opencode-go": {"models": {
+                    "deepseek-v4.1-flash": {"cost": {"input": 0.2, "output": 0.8, "cache_read": 0.004}},
+                    "kimi-k3.1-pro": {"cost": {"input": 2, "output": 10}},
+                    "claude-opus-4-1": {"cost": {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4}},
+                    "beam-free": {"cost": {"input": 0, "output": 0, "cache_read": 0}},
+                    "deepseek-unpriced": {}
+                }},
+                "openai": {"models": {"gpt-6.3-astra": {"cost": {"input": 8, "output": 40, "cache_read": 0.4, "cache_write": 10}}}},
+                "google": {"models": {"gemini-4-neon": {"cost": {"input": 6, "output": 30, "cache_read": 0.3}}}}
+            }"#,
+        );
+        let tokens = (1_000_000, 100_000, 50_000_000, 1_000_000);
+        for (worker, model, expected) in [
+            // 1*0.2 + 0.1*0.8 + 50*0.004 + 1*0.2; without a listed write price, writes are input.
+            (CliKind::OpenCode, "opencode-go/deepseek-v4.1-flash", 0.68),
+            // 1*2 + 0.1*10 + 50*2 + 1*2: no listed cache price means no discount.
+            (CliKind::OpenCode, "opencode-go/kimi-k3.1-pro", 105.0),
+            (CliKind::OpenCode, "opencode-go/claude-opus-4-1", 155.2),
+            (CliKind::OpenCode, "opencode-go/beam-free", 0.0),
+            // 1*8 + 0.1*40 + 50*0.4 + 1*10
+            (CliKind::Codex, "gpt-6.3-astra", 42.0),
+            // 1*6 + 0.1*30 + 50*0.3 + 1*6
+            (CliKind::Agy, "gemini-4-neon-high", 30.0),
+            (CliKind::Antigravity, "gemini-4-neon", 30.0),
+            // Not the exact name, so the family rule: 1*3 + 0.1*15 + 50*0.15 + 1*3
+            (CliKind::Agy, "gemini-4.0-neon-tiered", 15.0),
+            // Listed without a price, so the family rule: 0.15 + 0.06 + 0.15 + 0.15
+            (CliKind::OpenCode, "opencode-go/deepseek-unpriced", 0.51),
+        ] {
+            let run = make_run("r", "/repo", worker, Some(model), "worker", tokens);
+            let est = estimate_run_cost_with_home(Some(&home.0), &run);
+            assert_close(est.estimated_usd, expected);
+            assert_eq!(est.pricing_source, PricingSource::ModelMatch, "{model}");
+        }
+
+        let unknown = make_run(
+            "u",
+            "/repo",
+            CliKind::OpenCode,
+            Some("opencode-go/unlisted"),
+            "worker",
+            tokens,
+        );
+        assert_eq!(
+            estimate_run_cost_with_home(Some(&home.0), &unknown).pricing_source,
+            PricingSource::ProviderDefault
+        );
+    }
+
+    #[test]
+    fn models_are_priced_by_family_without_a_catalog_file() {
+        let empty = std::env::temp_dir().join(format!("dingo-cost-{}", uuid::Uuid::new_v4()));
+        let run = make_run(
+            "r",
+            "/repo",
+            CliKind::OpenCode,
+            Some("opencode-go/deepseek-v4.1-flash"),
+            "worker",
+            (1_000_000, 100_000, 50_000_000, 0),
+        );
+        for home in [Some(empty.as_path()), None] {
+            let est = estimate_run_cost_with_home(home, &run);
+            // 1*0.15 + 0.1*0.60 + 50*0.003
+            assert_close(est.estimated_usd, 0.36);
+            assert_eq!(est.pricing_source, PricingSource::ModelMatch);
+        }
     }
 
     #[test]
@@ -703,7 +968,7 @@ mod tests {
 
     #[test]
     fn cache_discount_and_cache_write_calculation() {
-        // Claude Sonnet: $3/M in, $15/M out, $0.30/M cache_read (90% off), $3.75/M cache_write.
+        // Sonnet 5.5: $2/M in, $10/M out, $0.10/M cache_read (95% off), $2.50/M cache_write.
         let cached_run = make_run(
             "cached",
             "/repo/alpha",
@@ -724,10 +989,10 @@ mod tests {
         let est_cached = estimate_run_cost(&cached_run);
         let est_uncached = estimate_run_cost(&uncached_equivalent);
 
-        // 0.1*3 + 0.05*15 + 1.0*0.30 + 0.2*3.75 = 0.30 + 0.75 + 0.30 + 0.75 = 2.10
-        assert_close(est_cached.estimated_usd, 2.10);
-        // 1.3*3 + 0.05*15 = 3.90 + 0.75 = 4.65
-        assert_close(est_uncached.estimated_usd, 4.65);
+        // 0.1*2 + 0.05*10 + 1.0*0.10 + 0.2*2.50 = 0.20 + 0.50 + 0.10 + 0.50 = 1.30
+        assert_close(est_cached.estimated_usd, 1.30);
+        // 1.3*2 + 0.05*10 = 2.60 + 0.50 = 3.10
+        assert_close(est_uncached.estimated_usd, 3.10);
         assert!(est_cached.estimated_usd < est_uncached.estimated_usd);
         assert_eq!(est_cached.pricing_source, PricingSource::ModelMatch);
     }
@@ -757,7 +1022,7 @@ mod tests {
                 CliKind::ClaudeOauth,
                 Some("claude-opus-5-5"),
                 "reviewer",
-                (1_000_000, 0, 0, 0), // $15.00
+                (5_000_000, 0, 0, 0), // $20.00
             ),
             make_run(
                 "run-a",
@@ -765,7 +1030,7 @@ mod tests {
                 CliKind::ClaudeOauth,
                 Some("claude-opus-5-5"),
                 "worker",
-                (1_000_000, 0, 0, 0), // $15.00 (tie on USD & tokens -> run-a before run-b)
+                (5_000_000, 0, 0, 0), // $20.00 (tie on USD & tokens -> run-a before run-b)
             ),
             make_run(
                 "run-c",
@@ -773,7 +1038,7 @@ mod tests {
                 CliKind::Agy,
                 Some("gemini-4-neon-high"),
                 "planner",
-                (1_000_000, 100_000, 0, 0), // $1.25 + $1.00 = $2.25
+                (1_000_000, 0, 0, 0), // $3.00
             ),
             make_run(
                 "run-d",
@@ -787,34 +1052,34 @@ mod tests {
 
         let report = build_cost_dashboard(&runs, 2);
         assert_eq!(report.total_runs, 4);
-        assert_eq!(report.total_input_tokens, 4_000_000);
-        assert_eq!(report.total_output_tokens, 600_000);
-        assert_close(report.total_estimated_usd, 36.75);
+        assert_eq!(report.total_input_tokens, 12_000_000);
+        assert_eq!(report.total_output_tokens, 500_000);
+        assert_close(report.total_estimated_usd, 47.50);
 
-        // by_project: proj-a ($30.00) then proj-b ($6.75)
+        // by_project: proj-a ($40.00) then proj-b ($7.50)
         assert_eq!(report.by_project.len(), 2);
         assert_eq!(report.by_project[0].key, "/work/proj-a");
         assert_eq!(report.by_project[0].label, "proj-a");
         assert_eq!(report.by_project[0].runs, 2);
-        assert_close(report.by_project[0].estimated_usd, 30.0);
+        assert_close(report.by_project[0].estimated_usd, 40.0);
         assert_eq!(report.by_project[1].key, "/work/proj-b");
-        assert_close(report.by_project[1].estimated_usd, 6.75);
+        assert_close(report.by_project[1].estimated_usd, 7.50);
 
-        // by_model: claude-opus-5-5 ($30.00), codex ($4.50), gemini-4-neon-high ($2.25)
+        // by_model: claude-opus-5-5 ($40.00), codex ($4.50), gemini-4-neon-high ($3.00)
         assert_eq!(report.by_model.len(), 3);
         assert_eq!(report.by_model[0].key, "claude-opus-5-5");
         assert_eq!(report.by_model[1].key, "codex");
         assert_eq!(report.by_model[2].key, "gemini-4-neon-high");
 
-        // by_agent: worker ($19.50 = $15 + $4.50), reviewer ($15.00), planner ($2.25)
+        // by_agent: worker ($24.50 = $20 + $4.50), reviewer ($20.00), planner ($3.00)
         assert_eq!(report.by_agent.len(), 3);
         assert_eq!(report.by_agent[0].key, "worker");
         assert_eq!(report.by_agent[0].runs, 2);
-        assert_close(report.by_agent[0].estimated_usd, 19.50);
+        assert_close(report.by_agent[0].estimated_usd, 24.50);
         assert_eq!(report.by_agent[1].key, "reviewer");
         assert_eq!(report.by_agent[2].key, "planner");
 
-        // by_worker: claude-oauth ($30.00), codex ($4.50), agy ($2.25)
+        // by_worker: claude-oauth ($40.00), codex ($4.50), agy ($3.00)
         assert_eq!(report.by_worker.len(), 3);
         assert_eq!(report.by_worker[0].key, "claude-oauth");
         assert_eq!(report.by_worker[1].key, "codex");
@@ -956,7 +1221,7 @@ mod tests {
         assert!(zero_top.top_runs.is_empty());
         assert_eq!(zero_top.by_project[0].key, "/");
         assert_eq!(zero_top.by_project[0].label, "/");
-        assert_eq!(zero_top.by_agent[0].key, "worker");
+        assert_eq!(zero_top.by_agent[0].key, "hunter");
 
         let all_top = build_cost_dashboard(&runs, 10);
         assert_eq!(all_top.top_runs.len(), 3);

@@ -11,22 +11,23 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::adapter::CliKind;
+use crate::model_catalog::ModelInfo;
 use crate::sandbox::{SandboxMode, SandboxNetwork};
 
-const DEFAULT_WORKER_ROLE: &str = r#"---
-name: worker
+const DEFAULT_HUNTER_ROLE: &str = r#"---
+name: hunter
 description: Implements the assigned task cleanly inside the workspace and ensures tests pass.
 ---
 
-You are the Worker agent. Make focused, minimal changes that satisfy the prompt and verify your edits with tests before finishing.
+You are the Hunter agent. Make focused, minimal changes that satisfy the prompt and verify your edits with tests before finishing.
 "#;
 
-const DEFAULT_REVIEWER_ROLE: &str = r#"---
-name: reviewer
+const DEFAULT_WATCHDOG_ROLE: &str = r#"---
+name: watchdog
 description: Independently reviews diffs and verification results before merge.
 ---
 
-You are the Reviewer agent. Inspect the changes for correctness, edge cases, regressions, and adherence to project conventions.
+You are the Watchdog agent. Inspect the changes for correctness, edge cases, regressions, and adherence to project conventions.
 "#;
 
 /// Errors returned when loading configuration or resolving runtime directories.
@@ -88,7 +89,7 @@ fn default_agent_wall_secs() -> u64 {
 }
 
 fn default_agent_idle_secs() -> u64 {
-    300
+    900
 }
 
 fn default_verify_secs() -> u64 {
@@ -202,6 +203,8 @@ pub fn context_window_for_model(model: &str, fallback_default: u64) -> u64 {
 
 #[derive(Debug, Default)]
 struct ModelLimitsCatalog {
+    /// Lowercased `provider/model` keys.
+    info: HashMap<String, ModelInfo>,
     qualified: HashMap<String, u64>,
     bare: HashMap<String, (u8, u64)>,
     variants: ModelVariantsCatalog,
@@ -347,6 +350,19 @@ fn parse_models_dev_catalog(raw: &str) -> ModelLimitsCatalog {
                 continue;
             }
             let variants = opencode_effort_variants(meta);
+            catalog.info.insert(
+                format!("{prov_lower}/{bare_lower}"),
+                ModelInfo {
+                    name: meta["name"].as_str().map(ToOwned::to_owned),
+                    context: ctx,
+                    input: meta["cost"]["input"].as_f64(),
+                    output: meta["cost"]["output"].as_f64(),
+                    cache_read: meta["cost"]["cache_read"].as_f64(),
+                    cache_write: meta["cost"]["cache_write"].as_f64(),
+                    default_effort: None,
+                    efforts: (!variants.is_empty()).then(|| variants.clone()),
+                },
+            );
             let mut variant_keys = vec![bare_lower.clone()];
             for alias in [
                 meta.get("id").and_then(|v| v.as_str()),
@@ -446,10 +462,22 @@ fn ensure_cached_model_catalog<'a>(
     guard.as_ref()
 }
 
-fn load_cached_model_limits(home: &Path, model: &str) -> Option<u64> {
+/// Context window of the closest cached models.dev entry for `model`.
+pub(crate) fn load_cached_model_limits(home: &Path, model: &str) -> Option<u64> {
     let mut guard = model_limits_cache().lock().ok()?;
     let cached = ensure_cached_model_catalog(&mut guard, home)?;
     lookup_context_window_in_catalog(model, &cached.catalog)
+}
+
+/// models.dev facts for an exact `provider/model` id, ignoring an OpenCode `#variant`.
+pub(crate) fn models_dev_info_with_home(home: &Path, qualified: &str) -> Option<ModelInfo> {
+    let mut guard = model_limits_cache().lock().ok()?;
+    let info = &ensure_cached_model_catalog(&mut guard, home)?.catalog.info;
+    let id = qualified.split('#').next()?.trim().to_ascii_lowercase();
+    let (provider, model) = id.split_once('/')?;
+    opencode_provider_aliases(provider)
+        .into_iter()
+        .find_map(|alias| info.get(&format!("{alias}/{model}")).cloned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -767,7 +795,8 @@ pub struct RoleModelConfig {
 /// Loads persisted live role routing overrides from `<data_dir>/role-routing.json`.
 ///
 /// Missing or invalid files are treated as no overrides so callers can safely fall back to
-/// project configuration. Keys are normalized to lowercase role names.
+/// project configuration. Keys are normalized to canonical lowercase Pack role IDs, with
+/// canonical entries taking precedence over legacy aliases if both are present.
 pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
     let path = data_dir.join("role-routing.json");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -776,11 +805,24 @@ pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleMod
     let Ok(parsed) = serde_json::from_str::<HashMap<String, RoleModelConfig>>(&raw) else {
         return HashMap::new();
     };
-    parsed
-        .into_iter()
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
-        .filter(|(k, _)| !k.is_empty())
-        .collect()
+    let mut out = HashMap::new();
+    let mut canonical_entries = Vec::new();
+    for (k, v) in parsed {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let canonical = crate::role_id_for_name(&lower).to_ascii_lowercase();
+        if lower == canonical {
+            canonical_entries.push((canonical, v));
+        } else {
+            out.entry(canonical).or_insert(v);
+        }
+    }
+    for (canonical, v) in canonical_entries {
+        out.insert(canonical, v);
+    }
+    out
 }
 
 /// Resolves `(worker, optional_model)` for `role_name`, merging project/role-file config with
@@ -795,9 +837,13 @@ pub fn resolve_role_with_overrides(
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
 ) -> (CliKind, Option<String>) {
+    let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
     let (mut active_worker, mut active_model) =
-        config.resolve_role_with_file(project_root, role_name);
-    if let Some(ov) = overrides.get(&role_name.to_ascii_lowercase()) {
+        config.resolve_role_with_file(project_root, &canonical);
+    let override_cfg = overrides
+        .get(&canonical)
+        .or_else(|| crate::legacy_role_alias(&canonical).and_then(|alias| overrides.get(alias)));
+    if let Some(ov) = override_cfg {
         if let Some(w) = ov.worker {
             if w != active_worker && ov.model.is_none() {
                 active_model = None;
@@ -834,11 +880,15 @@ pub fn resolve_effort_with_overrides(
     live: Option<EffortLevel>,
     role_name: &str,
 ) -> Option<EffortLevel> {
+    let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
     role_overrides
-        .get(&role_name.to_ascii_lowercase())
+        .get(&canonical)
+        .or_else(|| {
+            crate::legacy_role_alias(&canonical).and_then(|alias| role_overrides.get(alias))
+        })
         .and_then(|ov| ov.effort)
         .or(live)
-        .or_else(|| config.resolve_effort(role_name))
+        .or_else(|| config.resolve_effort(&canonical))
 }
 
 /// Optional lifecycle hooks and diagnostics configured under `[hooks]` in `.dingo/config.toml`.
@@ -923,8 +973,7 @@ impl Default for DocsConfig {
 }
 
 /// Built-in roles that always exist even without a role markdown file.
-pub const BUILTIN_ROLE_NAMES: &[&str] =
-    &["orchestrator", "worker", "reviewer", "planner", "adviser"];
+pub const BUILTIN_ROLE_NAMES: &[&str] = &["alpha", "hunter", "watchdog", "scout", "adviser"];
 
 /// Permission profile declared in role frontmatter (`permission: read-only|write`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,14 +1152,18 @@ impl Default for SkillsConfig {
 
 impl ProjectConfig {
     /// Resolves `(worker, optional_model)` for `role_name`, merging `[roles.<name>]` over defaults.
+    /// Checks the canonical Pack role ID first, then falls back to its legacy config alias.
     pub fn resolve_role(&self, role_name: &str) -> (CliKind, Option<String>) {
-        let fallback_worker = if role_name == "reviewer" {
+        let canonical = crate::role_id_for_name(role_name);
+        let fallback_worker = if canonical == "watchdog" {
             self.defaults.reviewer.unwrap_or(self.defaults.worker)
         } else {
             self.defaults.worker
         };
 
-        let Some(cfg) = self.roles.get(role_name) else {
+        let Some(cfg) = self.roles.get(&canonical).or_else(|| {
+            crate::legacy_role_alias(&canonical).and_then(|alias| self.roles.get(alias))
+        }) else {
             return (fallback_worker, None);
         };
 
@@ -1133,9 +1186,13 @@ impl ProjectConfig {
         project_root: &Path,
         role_name: &str,
     ) -> (CliKind, Option<String>) {
-        let (mut worker, mut model) = self.resolve_role(role_name);
-        if !self.roles.contains_key(role_name) {
-            if let Some(md) = load_role_summary(project_root, role_name) {
+        let canonical = crate::role_id_for_name(role_name);
+        let (mut worker, mut model) = self.resolve_role(&canonical);
+        let has_config_entry = self.roles.contains_key(&canonical)
+            || crate::legacy_role_alias(&canonical)
+                .is_some_and(|alias| self.roles.contains_key(alias));
+        if !has_config_entry {
+            if let Some(md) = load_role_summary(project_root, &canonical) {
                 if let Some(w) = md.worker {
                     worker = w;
                 }
@@ -1151,8 +1208,12 @@ impl ProjectConfig {
     /// wins over `[defaults].effort`. `None` leaves the backend's own default in place.
     /// A live `/effort` or `--effort` override still beats this; see [`resolve_effort_with_overrides`].
     pub fn resolve_effort(&self, role_name: &str) -> Option<EffortLevel> {
+        let canonical = crate::role_id_for_name(role_name);
         self.roles
-            .get(role_name)
+            .get(&canonical)
+            .or_else(|| {
+                crate::legacy_role_alias(&canonical).and_then(|alias| self.roles.get(alias))
+            })
             .and_then(|cfg| cfg.effort)
             .or(self.defaults.effort)
     }
@@ -1190,6 +1251,8 @@ pub struct DefaultsConfig {
     pub default_workflow: Option<String>,
     #[serde(default)]
     pub fallback_workers: Vec<String>,
+    /// Ordered, user-configured backend:model choices, keyed by canonical role.
+    pub role_fallbacks: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub effort: Option<EffortLevel>,
     #[serde(default = "default_mcp_tool_token_threshold")]
@@ -1200,7 +1263,7 @@ pub struct DefaultsConfig {
     pub sandbox_extra_writable: Vec<String>,
     #[serde(default)]
     pub sandbox_network: SandboxNetwork,
-    /// Explicit Solo escape hatch for the Alpha orchestrator: when true, the
+    /// Explicit Solo escape hatch for Alpha: when true, the
     /// delegate-only write lock is disabled and Alpha may edit files directly.
     #[serde(default)]
     pub alpha_solo: bool,
@@ -1219,6 +1282,7 @@ impl Default for DefaultsConfig {
             max_concurrent_runs: default_max_concurrent_runs(),
             default_workflow: None,
             fallback_workers: Vec::new(),
+            role_fallbacks: BTreeMap::new(),
             effort: None,
             mcp_tool_token_threshold: default_mcp_tool_token_threshold(),
             sandbox: SandboxMode::Off,
@@ -1230,6 +1294,28 @@ impl Default for DefaultsConfig {
 }
 
 impl DefaultsConfig {
+    /// An explicit list (even an empty one) replaces the legacy global list.
+    pub(crate) fn approved_fallbacks(&self, role: &str) -> Vec<String> {
+        let canonical = crate::role_id_for_name(role);
+        let Some(routes) = self.role_fallbacks.get(&canonical).or_else(|| {
+            self.role_fallbacks
+                .iter()
+                .find(|(name, _)| crate::role_id_for_name(name) == canonical)
+                .map(|(_, v)| v)
+        }) else {
+            return self.fallback_workers.clone();
+        };
+        routes
+            .iter()
+            .filter(|raw| {
+                raw.split_once(':').is_some_and(|(kind, model)| {
+                    !model.trim().is_empty() && kind.trim().parse::<CliKind>().is_ok()
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Effective concurrent-run cap: `max_concurrent_runs` with `0` clamped to `1`.
     pub fn effective_max_concurrent_runs(&self) -> usize {
         self.max_concurrent_runs.max(1)
@@ -1289,8 +1375,8 @@ pub fn init_project(project_dir: &Path, force: bool) -> Result<PathBuf, ConfigEr
 
     fs::create_dir_all(&roles_dir)?;
     fs::write(&config_path, ProjectConfig::default_toml())?;
-    fs::write(roles_dir.join("worker.md"), DEFAULT_WORKER_ROLE)?;
-    fs::write(roles_dir.join("reviewer.md"), DEFAULT_REVIEWER_ROLE)?;
+    fs::write(roles_dir.join("hunter.md"), DEFAULT_HUNTER_ROLE)?;
+    fs::write(roles_dir.join("watchdog.md"), DEFAULT_WATCHDOG_ROLE)?;
 
     Ok(config_path)
 }
@@ -1309,11 +1395,49 @@ pub fn validate_role_name(role_name: &str) -> Result<String, ConfigError> {
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
-    env::var("HOME")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    {
+        home_dir_from_parts(
+            env::var("USERPROFILE").ok().as_deref(),
+            env::var("HOME").ok().as_deref(),
+            env::var("HOMEDRIVE").ok().as_deref(),
+            env::var("HOMEPATH").ok().as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        home_dir_from_parts(None, env::var("HOME").ok().as_deref(), None, None)
+    }
+}
+
+/// Resolves a home directory from explicit environment values. Windows prefers
+/// `USERPROFILE`, then `HOME`, then `HOMEDRIVE` + `HOMEPATH`; Unix only passes `HOME`.
+fn home_dir_from_parts(
+    userprofile: Option<&str>,
+    home: Option<&str>,
+    homedrive: Option<&str>,
+    homepath: Option<&str>,
+) -> Option<PathBuf> {
+    let clean = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = clean(userprofile) {
+        return Some(path);
+    }
+    if let Some(path) = clean(home) {
+        return Some(path);
+    }
+    match (clean(homedrive), clean(homepath)) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive.into_os_string();
+            combined.push(path);
+            Some(PathBuf::from(combined))
+        }
+        _ => None,
+    }
 }
 
 /// Loads `.dingo/roles/<role_name>.md` (falling back to `$HOME/.dingo/roles/<role_name>.md`)
@@ -1571,10 +1695,19 @@ pub fn discover_roles_with(project_root: &Path, user_home: Option<&Path>) -> Vec
 }
 
 /// Loads metadata for a single role by name (project overrides global).
+/// Matches the exact/canonical name first, then legacy role aliases (e.g. `worker.md` for `hunter`).
 pub fn load_role_summary(project_root: &Path, role_name: &str) -> Option<RoleSummary> {
-    discover_roles(project_root)
-        .into_iter()
-        .find(|r| r.name == role_name)
+    let canonical = crate::role_id_for_name(role_name);
+    let roles = discover_roles(project_root);
+    roles
+        .iter()
+        .find(|r| r.name == canonical || r.name == role_name)
+        .cloned()
+        .or_else(|| {
+            roles
+                .into_iter()
+                .find(|r| crate::role_id_for_name(&r.name) == canonical)
+        })
 }
 
 /// Formats discovered roles into a concise bulleted catalog for system instructions.
@@ -1583,17 +1716,18 @@ pub fn format_roles_catalog(roles: &[RoleSummary], limit: usize) -> String {
     for role in roles.iter().take(limit) {
         let mut suffix = Vec::new();
         if let Some(worker) = role.worker {
-            suffix.push(format!("worker={worker}"));
+            suffix.push(format!("backend={worker}"));
         }
         if let Some(model) = &role.model {
             suffix.push(format!("model={model}"));
         }
+        let display = crate::role_display_name(&role.name);
         if suffix.is_empty() {
-            lines.push(format!("- `{}`: {}", role.name, role.description));
+            lines.push(format!("- `{display}`: {}", role.description));
         } else {
             lines.push(format!(
                 "- `{}` ({}): {}",
-                role.name,
+                display,
                 suffix.join(", "),
                 role.description
             ));
@@ -1671,17 +1805,19 @@ pub fn is_known_role(project_root: &Path, role_name: &str) -> bool {
     let Ok(valid) = validate_role_name(role_name) else {
         return false;
     };
-    BUILTIN_ROLE_NAMES.contains(&valid.as_str())
-        || load_role_summary(project_root, &valid).is_some()
+    let canonical = crate::role_id_for_name(&valid);
+    BUILTIN_ROLE_NAMES.contains(&canonical.as_str())
+        || load_role_summary(project_root, &canonical).is_some()
 }
 
 /// Validates that `role_name` is safe and known (built-in or discovered custom role).
 pub fn validate_known_role(project_root: &Path, role_name: &str) -> Result<String, ConfigError> {
     let valid = validate_role_name(role_name)?;
-    if BUILTIN_ROLE_NAMES.contains(&valid.as_str())
-        || load_role_summary(project_root, &valid).is_some()
+    let canonical = crate::role_id_for_name(&valid);
+    if BUILTIN_ROLE_NAMES.contains(&canonical.as_str())
+        || load_role_summary(project_root, &canonical).is_some()
     {
-        Ok(valid)
+        Ok(canonical)
     } else {
         Err(ConfigError::RoleNotFound(valid))
     }
@@ -1933,6 +2069,20 @@ pub fn resolve_data_dir_with(
     dingo_home: Option<&str>,
     home_dir: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
+    resolve_data_dir_inner(
+        dingo_home,
+        home_dir,
+        env::var("LOCALAPPDATA").ok().as_deref(),
+        cfg!(windows),
+    )
+}
+
+fn resolve_data_dir_inner(
+    dingo_home: Option<&str>,
+    home_dir: Option<&str>,
+    local_appdata: Option<&str>,
+    windows: bool,
+) -> Result<PathBuf, ConfigError> {
     if let Some(custom) = dingo_home.map(str::trim).filter(|val| !val.is_empty()) {
         return Ok(PathBuf::from(custom));
     }
@@ -1941,18 +2091,26 @@ pub fn resolve_data_dir_with(
         .map(str::trim)
         .filter(|val| !val.is_empty())
         .ok_or(ConfigError::MissingHomeDir)?;
+    let home = Path::new(home);
 
-    Ok(PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("dingo"))
+    if windows {
+        if let Some(local) = local_appdata.map(str::trim).filter(|val| !val.is_empty()) {
+            return Ok(Path::new(local).join("dingo"));
+        }
+        return Ok(home.join("AppData").join("Local").join("dingo"));
+    }
+
+    Ok(home.join(".local").join("share").join("dingo"))
 }
 
-/// Resolves the local runtime data directory from `DINGO_HOME` or `HOME`.
+/// Resolves the local runtime data directory from `DINGO_HOME` or the platform home:
+/// `$HOME/.local/share/dingo` on Unix, `%LOCALAPPDATA%\dingo` (or `%USERPROFILE%\AppData\Local\dingo`)
+/// on Windows.
 pub fn resolve_data_dir() -> Result<PathBuf, ConfigError> {
     let dingo_home = env::var("DINGO_HOME").ok();
-    let home_dir = env::var("HOME").ok();
-    resolve_data_dir_with(dingo_home.as_deref(), home_dir.as_deref())
+    let home = user_home_dir();
+    let home_str = home.as_ref().and_then(|path| path.to_str());
+    resolve_data_dir_with(dingo_home.as_deref(), home_str)
 }
 
 /// Validates a Dingo profile name (`-p <name>` / `DINGO_PROFILE`).
@@ -2075,7 +2233,8 @@ mod tests {
         let dir = TempDirGuard::new("dingo-role-routing");
         let payload = serde_json::json!({
             "planner": {"worker": "opencode", "model": "planner-model"},
-            "worker": {"worker": "codex"}
+            "worker": {"worker": "codex"},
+            "hunter": {"worker": "claude", "model": "hunter-model"}
         });
         fs::write(
             dir.0.join("role-routing.json"),
@@ -2084,18 +2243,23 @@ mod tests {
         .expect("write role-routing.json");
         let overrides = load_persisted_role_overrides(&dir.0);
         assert_eq!(overrides.len(), 2);
+        assert!(overrides.contains_key("scout"));
+        assert!(overrides.contains_key("hunter"));
+        assert!(!overrides.contains_key("planner"));
+        assert!(!overrides.contains_key("worker"));
         let cfg = ProjectConfig::from_toml_str(
             "[defaults]\nworker = \"claude\"\n[roles.worker]\nworker = \"claude\"\nmodel = \"stale-model\"\n",
         )
         .unwrap();
-        let (planner_worker, planner_model) =
+        let (scout_worker, scout_model) =
             resolve_role_with_overrides(&cfg, &dir.0, &overrides, "planner");
-        assert_eq!(planner_worker, CliKind::OpenCode);
-        assert_eq!(planner_model.as_deref(), Some("planner-model"));
-        let (worker_worker, worker_model) =
-            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "worker");
-        assert_eq!(worker_worker, CliKind::Codex);
-        assert_eq!(worker_model, None);
+        assert_eq!(scout_worker, CliKind::OpenCode);
+        assert_eq!(scout_model.as_deref(), Some("planner-model"));
+        // Canonical `hunter` overrides legacy `worker` when both are in role-routing.json.
+        let (hunter_worker, hunter_model) =
+            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "hunter");
+        assert_eq!(hunter_worker, CliKind::Claude);
+        assert_eq!(hunter_model.as_deref(), Some("hunter-model"));
     }
 
     #[test]
@@ -2194,6 +2358,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         assert_eq!(dir, PathBuf::from("/tmp/custom-dingo"));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn resolves_default_xdg_style_data_dir() {
         let dir = resolve_data_dir_with(None, Some("/Users/alice")).expect("resolve default dir");
@@ -2207,13 +2372,63 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     }
 
     #[test]
+    fn home_dir_from_parts_prefers_userprofile_then_home_then_drive() {
+        assert_eq!(
+            home_dir_from_parts(Some("C:\\Users\\alice"), Some("/home/alice"), None, None),
+            Some(PathBuf::from("C:\\Users\\alice"))
+        );
+        assert_eq!(
+            home_dir_from_parts(Some("  "), Some("/home/alice"), None, None),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            home_dir_from_parts(None, None, Some("C:"), Some("\\Users\\bob")),
+            Some(PathBuf::from("C:\\Users\\bob"))
+        );
+        assert_eq!(home_dir_from_parts(None, Some(" "), None, None), None);
+    }
+
+    #[test]
+    fn resolve_data_dir_uses_localappdata_on_windows() {
+        assert_eq!(
+            resolve_data_dir_inner(None, Some("C:\\Users\\alice"), Some("D:\\Local"), true)
+                .expect("windows data dir"),
+            PathBuf::from("D:\\Local").join("dingo")
+        );
+        assert_eq!(
+            resolve_data_dir_inner(None, Some("C:\\Users\\alice"), None, true)
+                .expect("windows default data dir"),
+            PathBuf::from("C:\\Users\\alice")
+                .join("AppData")
+                .join("Local")
+                .join("dingo")
+        );
+        assert_eq!(
+            resolve_data_dir_inner(
+                Some("E:\\dingo"),
+                Some("C:\\Users\\alice"),
+                Some("D:\\Local"),
+                true
+            )
+            .expect("explicit dingo home"),
+            PathBuf::from("E:\\dingo")
+        );
+        // Unix default is unchanged.
+        assert_eq!(
+            resolve_data_dir_inner(None, Some("/Users/alice"), Some("/ignored"), false)
+                .expect("unix data dir"),
+            PathBuf::from("/Users/alice/.local/share/dingo")
+        );
+    }
+
+    #[test]
     fn init_creates_files_and_refuses_overwrite_without_force() {
         let temp = TempDirGuard::new("dingo-init-test");
         let config_path = init_project(&temp.0, false).expect("initial init");
 
         assert!(config_path.exists());
-        assert!(temp.0.join(".dingo/roles/worker.md").exists());
-        assert!(temp.0.join(".dingo/roles/reviewer.md").exists());
+        assert!(temp.0.join(".dingo/roles/hunter.md").exists());
+        assert!(temp.0.join(".dingo/roles/watchdog.md").exists());
 
         let loaded = ProjectConfig::load_from_dir(&temp.0)
             .expect("load config")
@@ -2243,9 +2458,9 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let temp = TempDirGuard::new("dingo-role-load");
         init_project(&temp.0, false).expect("init project");
         let instructions =
-            load_role_instructions(&temp.0, "worker").expect("worker instructions present");
+            load_role_instructions(&temp.0, "hunter").expect("hunter instructions present");
         assert!(!instructions.starts_with("---"));
-        assert!(instructions.contains("You are the Worker agent."));
+        assert!(instructions.contains("You are the Hunter agent."));
         assert!(load_role_instructions(&temp.0, "missing").is_none());
     }
 
@@ -2588,7 +2803,7 @@ install_git_hook = false
     fn timeouts_config_defaults_and_overrides() {
         let default_cfg = ProjectConfig::from_toml_str("").expect("parse empty config");
         assert_eq!(default_cfg.timeouts.agent_wall_secs, 1800);
-        assert_eq!(default_cfg.timeouts.agent_idle_secs, 300);
+        assert_eq!(default_cfg.timeouts.agent_idle_secs, 900);
         assert_eq!(default_cfg.timeouts.verify_secs, 300);
         assert_eq!(default_cfg.timeouts.hook_secs, 60);
         assert_eq!(default_cfg.timeouts.mcp_secs, 30);
@@ -2906,6 +3121,42 @@ http_read_secs = 180
             .warning
             .as_deref()
             .is_some_and(|w| w.contains("no effort variants")));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn models_dev_info_matches_exact_ids_and_ignores_the_variant() {
+        let home = std::env::temp_dir().join(format!("dingo-mdev-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(home.join(".cache/opencode")).unwrap();
+        fs::write(
+            home.join(".cache/opencode/models.json"),
+            r#"{"opencode-go":{"models":{"glm-5.4":{"name":"GLM-5.4","limit":{"context":1000000},
+                "cost":{"input":1.4,"output":4.4,"cache_read":0.26},"reasoning_options":[{"type":"effort","values":["low","max"]}]}}}}"#,
+        )
+        .unwrap();
+        let expected = ModelInfo {
+            name: Some("GLM-5.4".into()),
+            context: Some(1_000_000),
+            input: Some(1.4),
+            output: Some(4.4),
+            cache_read: Some(0.26),
+            efforts: Some(vec!["low".into(), "max".into()]),
+            ..ModelInfo::default()
+        };
+        for id in [
+            "opencode-go/glm-5.4",
+            "opencode-go/GLM-5.4#max",
+            "opencode/glm-5.4",
+        ] {
+            assert_eq!(
+                models_dev_info_with_home(&home, id).as_ref(),
+                Some(&expected),
+                "{id}"
+            );
+        }
+        for id in ["opencode-go/glm-5", "glm-5.4", ""] {
+            assert_eq!(models_dev_info_with_home(&home, id), None, "{id}");
+        }
         let _ = fs::remove_dir_all(&home);
     }
 }

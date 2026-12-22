@@ -271,7 +271,7 @@ pub fn format_utc(unix_secs: i64) -> String {
 
 /// Decomposes a Unix timestamp into `(year, month, day, hour, minute, dow)` in
 /// UTC, with `dow` 0-based Sunday = 0.
-fn utc_parts(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn utc_parts(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(86_400);
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);

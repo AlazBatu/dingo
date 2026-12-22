@@ -385,7 +385,7 @@ pub fn normalize_pairing_code(raw: &str) -> Option<String> {
 // Events and payloads
 // ---------------------------------------------------------------------------
 
-/// Notifications emitted by the orchestrator.
+/// Notifications emitted by Alpha.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotificationEvent {
@@ -441,7 +441,7 @@ fn event_body_raw(event: &NotificationEvent) -> String {
         } => {
             let mut parts = Vec::new();
             push_field(&mut parts, "Run", run_id);
-            push_field(&mut parts, "Role", role);
+            push_field(&mut parts, "Role", &crate::role_display_name(role));
             push_field(&mut parts, "Status", status);
             push_block(&mut parts, summary);
             parts.join("\n")
@@ -1245,7 +1245,7 @@ webhook_env = "CUSTOM_DISCORD_HOOK"
         let text = event_text(&run_event());
         assert!(text.starts_with("Dingo: run completed"), "{text}");
         assert!(text.contains("Run: run-42"), "{text}");
-        assert!(text.contains("Role: worker"), "{text}");
+        assert!(text.contains("Role: Hunter"), "{text}");
         assert!(text.contains("Status: completed"), "{text}");
         assert!(text.contains("All tests passed."), "{text}");
     }

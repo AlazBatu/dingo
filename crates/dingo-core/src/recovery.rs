@@ -247,6 +247,7 @@ pub fn extract_recovery_checkpoint(run_id: &str, events: &[EventRecord]) -> Reco
             AgentEvent::Failed { .. } => saw_failed = true,
             AgentEvent::Started { .. }
             | AgentEvent::TextDelta { .. }
+            | AgentEvent::Thinking { .. }
             | AgentEvent::Usage { .. }
             | AgentEvent::Unknown => {}
         }

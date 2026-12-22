@@ -42,7 +42,7 @@ fn classify_write_error(err: std::io::Error) -> SendFailure {
 }
 
 /// Applies the bounded write timeout to a daemon namespace socket.
-pub(crate) fn configure_write_timeout(stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn configure_write_timeout(stream: &LocalStream) -> Result<(), String> {
     stream
         .set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
         .map_err(|e| format!("cannot set daemon socket write timeout: {e}"))
@@ -50,7 +50,7 @@ pub(crate) fn configure_write_timeout(stream: &UnixStream) -> Result<(), String>
 
 /// Serializes `req` inside a [`ClientEnvelope`] and writes it as one NDJSON line.
 pub(crate) fn send_request_checked(
-    writer: &mut UnixStream,
+    writer: &mut LocalStream,
     req: &ClientRequest,
 ) -> Result<(), SendFailure> {
     let envelope = ClientEnvelope {

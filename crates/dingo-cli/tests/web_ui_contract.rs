@@ -73,7 +73,6 @@ fn external_subagent_spawns_are_named_as_untracked() {
     assert!(span.contains("EXTERNAL_SPAWN_TOOLS"));
     assert!(span.contains("Subagent not tracked"));
     assert!(span.contains("Spawn via Dingo"));
-    assert!(span.contains("Tracked agents"));
 }
 
 #[test]
@@ -83,7 +82,30 @@ fn completed_agents_can_be_folded_away() {
     assert!(span.contains("function visibleAgentMembers("));
     assert!(span.contains("done hidden"));
     assert!(span.contains("childrenOf[target].push(m.run)"));
-    assert!(span.contains("state.mapMode !== 'chat' && state.mapHideDone"));
+}
+
+#[test]
+fn markdown_tables_keep_table_layout_and_scroll_horizontally() {
+    let span = script();
+    assert!(
+        span.contains("var tableWrap = el('div', 'table-scroll');"),
+        "markdown tables must render inside a horizontal scroll wrapper"
+    );
+    let table_start = UI.find(".msg-body table {").expect(".msg-body table rule");
+    let table_end = table_start + UI[table_start..].find('}').expect("table rule end");
+    let table_rule = &UI[table_start..table_end];
+    assert!(
+        !table_rule.contains("display: block") && !table_rule.contains("display:block"),
+        "table must keep table layout: {table_rule}"
+    );
+    assert!(
+        UI.contains(".msg-body .table-scroll {"),
+        "scroll wrapper CSS must exist"
+    );
+    assert!(
+        !UI.contains(".msg-body table { display: block; }"),
+        "display:block breaks shared table layout across thead/tbody"
+    );
 }
 
 #[test]
@@ -177,7 +199,6 @@ fn settings_page_has_left_nav_and_all_sections() {
         );
     }
     assert!(UI.contains("for=\"perm-mode-select\""));
-    assert!(UI.contains("for=\"effort-select\""));
     assert!(UI.contains("for=\"accent-select\""));
     assert!(UI.contains("id=\"settings-setup-wizard-btn\""));
     assert!(UI.contains("id=\"settings-pane-merge\""));
@@ -214,7 +235,7 @@ fn learning_settings_exposes_provider_model_and_save_controls() {
         "Model for /learn, /learn explore and background learning.",
         "for=\"learning-worker-select\"",
         "id=\"learning-worker-select\"",
-        "Use worker model",
+        "Use default model",
         "id=\"learning-model-select\"",
         "id=\"learning-model-input\"",
         "id=\"learning-save-btn\"",
@@ -355,16 +376,15 @@ fn auth_badge_uses_theme_tokens() {
 }
 
 #[test]
-fn merge_queue_modal_scrolls_its_body_only() {
+fn merge_queue_page_scrolls_its_body_only() {
     let span = script();
-    assert!(span.contains("box.classList.add('modal-mq')"));
     assert!(span.contains("el('div', 'mq-body')"));
     assert!(span.contains("body.appendChild(list)"));
-    let modal_start = UI.find(".modal.modal-mq {").expect("merge modal rule");
-    let modal_end = modal_start + UI[modal_start..].find('}').expect("merge modal rule end");
-    let modal_rule = &UI[modal_start..modal_end];
-    assert!(modal_rule.contains("max-height: 90vh"));
-    assert!(modal_rule.contains("overflow: hidden"));
+    let shell_start = UI
+        .find(".settings-merge-shell {")
+        .expect("merge queue shell rule");
+    let shell_end = shell_start + UI[shell_start..].find('}').expect("shell rule end");
+    assert!(UI[shell_start..shell_end].contains("overflow: hidden"));
     let body_start = UI.find(".mq-body {").expect("mq-body rule");
     let body_end = body_start + UI[body_start..].find('}').expect("mq-body rule end");
     assert!(UI[body_start..body_end].contains("overflow-y: auto"));
@@ -421,36 +441,35 @@ fn composer_images_keep_chips_and_insert_inline_path_resolved_references() {
 #[test]
 fn user_messages_offer_undo_with_revert_files_choice() {
     let span = script();
-    assert!(span.contains("undoBtn = el('button', 'undo-text', '↶')"));
-    assert!(span.contains("undoBtn.title = 'Undo to this point'"));
-    assert!(span.contains("function confirmUndoMessage("));
-    assert!(span.contains("openModal('Confirm Undo'"));
+    assert!(span.contains("undoBtn.append(icon('undo')"));
+    assert!(span.contains("editBtn.append(icon('pencil')"));
+    assert!(!span.contains("reuse-text"));
     assert!(span.contains("checkbox.id = 'undo-revert-files'"));
-    assert!(span.contains("checkbox.checked = true"));
-    assert!(span.contains("' Revert file changes'"));
-    assert!(span.contains("function rewindStepsForUserTurn("));
-    assert!(span.contains("function doUndoToTurn("));
-    assert!(span.contains("revert_files: !!revertFiles"));
+    assert!(span.contains("before_seq: target.seq"));
+    assert!(span.contains("last_seq: lastSeq"));
+    assert!(span.contains("Rewound here"));
 }
 
 #[test]
 fn run_header_uses_dingo_character_instead_of_status_pill() {
     let span = script();
     assert!(!span.contains("el('span', 'status-pill ' + cur.status"));
-    assert!(span.contains("renderRunDingo(cur.status)"));
-    assert!(span.contains("var RUN_DINGO_RUNNING_FRAMES"));
-    assert!(span.contains("RUN_DINGO_POSES[mood]"));
-    assert!(span.contains("if (status === 'failed') return 'failed';"));
-    assert!(span.contains("if (status === 'cancelled') return 'cancelled';"));
-    assert!(span.contains("pet.title = label;"));
-    assert!(span.contains("pet.setAttribute('aria-label', label);"));
-    assert!(UI.contains(".run-dingo.is-running .run-dingo-frame"));
-    assert!(UI.contains("@keyframes dingo-run-frame"));
-    assert!(UI.contains(".run-dingo.is-running .run-dingo-frame { animation: none; }"));
+    assert!(span.contains("function buildDingoAvatar("));
+    assert!(span.contains("function runSign(run)"));
+    // Every mood also has words, so the state never depends on the drawing alone.
+    for word in [
+        "'Needs you'",
+        "'Failed'",
+        "'Stopped'",
+        "'Thinking'",
+        "'Done'",
+    ] {
+        assert!(span.contains(word), "run state must be named: {word}");
+    }
 }
 
 #[test]
-fn run_dingo_is_a_braille_side_profile_animation() {
+fn run_dingo_is_an_animated_svg_dingo_avatar_with_states() {
     let span = script();
     assert!(
         !span.contains('\u{15d2}'),
@@ -462,39 +481,25 @@ fn run_dingo_is_a_braille_side_profile_animation() {
     );
     assert!(!span.contains(":>"));
     assert!(
-        span.contains('\u{2800}'),
-        "frames use Braille dot-matrix art"
+        !span.contains("RUN_DINGO_RUNNING_FRAMES"),
+        "old Braille frame animation is superseded by the SVG Dingo avatar"
     );
-    let run_start = span
-        .find("var RUN_DINGO_RUNNING_FRAMES = [")
-        .expect("running frame table");
-    let run_end = run_start
-        + span[run_start..]
-            .find("];")
-            .expect("running frame table end");
-    let running = &span[run_start..run_end];
-    assert_eq!(
-        running.matches(".join('\\n')").count(),
-        6,
-        "running animation ships six frames: {running}"
+    assert!(span.contains("class: 'dg-tile'"));
+    assert!(span.contains("class: 'dg-ring'"));
+    assert!(
+        UI.contains("stroke: var(--agent)"),
+        "the ring around a face must use that agent's own colour"
     );
-    let poses = &span[run_end..];
-    let poses_end = poses.find("};").expect("pose table end");
-    let poses = &poses[..poses_end];
-    let waiting_start = poses.find("waiting: [").expect("waiting poses");
-    let waiting_end = waiting_start
-        + poses[waiting_start..]
-            .find("],")
-            .expect("waiting poses end");
-    let waiting = &poses[waiting_start..waiting_end];
-    assert_eq!(
-        waiting.matches(".join('\\n')").count(),
-        2,
-        "idle waiting ships a two-frame sitting tail-wag: {waiting}"
+    assert!(
+        span.contains("matchMedia('(prefers-reduced-motion: reduce)')"),
+        "faces must hold still when reduced motion is requested"
     );
-    assert!(UI.contains(".run-dingo.is-waiting .run-dingo-frame"));
-    assert!(UI.contains("@keyframes dingo-wag-frame"));
-    assert!(UI.contains(".run-dingo.is-waiting .run-dingo-frame { animation: none; }"));
+    assert!(UI.contains("id=\"ui-mode-simple-btn\""));
+    assert!(UI.contains("id=\"ui-mode-advanced-btn\""));
+    assert!(UI.contains("id=\"sb-mode-projects\""));
+    assert!(UI.contains("id=\"sb-mode-bots\""));
+    assert!(span.contains("apiGet('/api/bots')"));
+    assert!(span.contains("trigger = 'bot_chat'"));
 }
 
 #[test]
@@ -533,25 +538,38 @@ fn user_facing_role_labels_use_pack_display_names() {
     let span = script();
     for needle in [
         "var PACK_ROLE_LABELS = {",
+        "alpha: 'Alpha'",
+        "hunter: 'Hunter'",
+        "scout: 'Scout'",
+        "watchdog: 'Watchdog'",
         "orchestrator: 'Alpha'",
         "worker: 'Hunter'",
         "planner: 'Scout'",
         "reviewer: 'Watchdog'",
         "function packRoleLabel(role)",
+        "var PACK_ROLE_IDS = {",
+        "function packRoleId(role)",
+        "var requestedRole = packRoleId(mp[0])",
+        "search: display + ' role ' + r",
         "renderCostBreakdownCard('By Agent', cost.by_agent, true)",
         "packRoleLabel(bucketLabel)",
-        "packRoleLabel(r.role_name || 'worker')",
+        "packRoleLabel(r.role_name || 'hunter')",
         "packRoleLabel(m.source_run.role || '')",
         "packRoleLabel(role) + ' <backend> [model]`'",
         "packRoleLabel(r.role_name || 'session')",
         "packRoleLabel(m.role || 'msg')",
-        "toast('Watchdog worker: '",
     ] {
         assert!(span.contains(needle), "role labels must include: {needle}");
     }
-    assert!(UI.contains("for=\"reviewer-worker-select\">Watchdog worker</label>"));
-    assert!(UI.contains("assigned to the Watchdog role."));
+    assert!(UI.contains("role_name: planMode ? 'scout' : 'alpha'"));
     assert!(!UI.contains("Reviewer worker"));
+    assert!(!UI.contains("Watchdog worker"));
+    assert!(!UI.contains("Worker Backend"));
+    assert!(!UI.contains("Worker backend"));
+    assert!(!UI.contains("Use worker model"));
+    assert!(!UI.contains("By Worker"));
+    assert!(span.contains("{ cmd: '/alpha'"));
+    assert!(!span.contains("{ cmd: '/worker'"));
     assert!(!UI.contains("reviewer role"));
 }
 
@@ -697,15 +715,15 @@ fn learn_skill_suggestion_card_contract() {
         "function openSkillCandidateModal(",
         "function triggerSkillExplore(",
         "function decideSkillCandidate(",
-        "skill önerisi",
-        "detay gör",
+        "Suggested skill",
+        "'Review'",
         "id = 'skill-candidate-open-btn'",
         "id = 'skill-candidate-modal'",
         "id = 'skill-candidate-modal-body'",
         "id = 'skill-candidate-approve-btn'",
         "id = 'skill-candidate-reject-btn'",
-        "Dismiss / Reject",
-        "Approve",
+        "'Dismiss'",
+        "'Save skill'",
     ] {
         assert!(
             UI.contains(needle) || span.contains(needle),
@@ -715,60 +733,5 @@ fn learn_skill_suggestion_card_contract() {
     assert!(
         !UI.contains("innerHTML"),
         "learn V2b UI must not use innerHTML"
-    );
-}
-
-#[test]
-fn composer_shows_dismissible_quick_tips_for_real_features() {
-    for needle in [
-        "id=\"composer-tips\"",
-        "id=\"composer-tip-text\"",
-        "id=\"composer-tip-dismiss\"",
-        "aria-live=\"polite\"",
-        "aria-label=\"Dismiss feature tips\"",
-    ] {
-        assert!(
-            UI.contains(needle),
-            "composer tips markup must include: {needle}"
-        );
-    }
-    assert!(
-        UI.contains(".composer-tip-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"),
-        "composer tip text must fit narrow screens without overflowing"
-    );
-    assert!(
-        UI.contains("prefers-reduced-motion: reduce"),
-        "composer tips must respect reduced-motion preferences"
-    );
-    let span = script();
-    for needle in [
-        "var COMPOSER_TIPS = [",
-        "Use /learn explore to scan this session for reusable skills",
-        "Press Up/Down to browse previous prompts",
-        "/workflow starts a DAG workflow",
-        "type @file to add context",
-        "\u{2318}K opens the command palette",
-        "var COMPOSER_TIPS_KEY = 'dingo.composerTips.dismissed';",
-        "function updateComposerTips()",
-        "function dismissComposerTips()",
-        "var show = !typing && !composerTipsDismissed();",
-        "function rotateComposerTips()",
-        "matchMedia('(prefers-reduced-motion: reduce)')",
-        "setInterval(rotateComposerTips, 8000);",
-        "composerTipDismiss.addEventListener('click', dismissComposerTips);",
-        "localStorage.setItem(COMPOSER_TIPS_KEY, '1');",
-    ] {
-        assert!(
-            span.contains(needle),
-            "composer tips script must include: {needle}"
-        );
-    }
-    assert!(
-        !UI.contains("composerChatIsEmpty"),
-        "composer tips must not gate on an empty chat"
-    );
-    assert!(
-        !UI.contains("innerHTML"),
-        "composer tips must not use innerHTML"
     );
 }

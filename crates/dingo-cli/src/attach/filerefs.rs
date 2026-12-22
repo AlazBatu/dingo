@@ -95,7 +95,7 @@ pub fn expand_at_file_references(project_root: &Path, input: &str) -> (String, V
 
 /// Expands `$skill-name` tokens into appended `<active_skill>` blocks using discovered skills.
 pub fn expand_skill_references(project_root: &Path, input: &str) -> (String, Vec<String>) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::home_dir();
     expand_skill_references_with(project_root, home.as_deref(), input)
 }
 

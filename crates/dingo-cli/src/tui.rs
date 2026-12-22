@@ -281,11 +281,12 @@ impl TuiState {
                 ));
             }
             RunProgress::Agent { role, event } => {
-                let tag = if role == "reviewer" {
+                let tag = if dingo_core::role_id_for_name(&role) == "watchdog" {
                     LogTag::Reviewer
                 } else {
                     LogTag::Worker
                 };
+                let role = dingo_core::role_display_name(&role);
                 match event {
                     AgentEvent::Started { cli, model, .. } => {
                         let detail = match model {
@@ -313,6 +314,7 @@ impl TuiState {
                         output_tokens,
                         cache_read_tokens,
                         cache_write_tokens,
+                        ..
                     } => {
                         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
                         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
@@ -334,7 +336,7 @@ impl TuiState {
                         self.logs
                             .push((LogTag::Error, format!("[{role}] failed: {message}")));
                     }
-                    AgentEvent::Unknown => {}
+                    AgentEvent::Thinking { .. } | AgentEvent::Unknown => {}
                 }
             }
             RunProgress::Verification(res) => {
@@ -571,7 +573,7 @@ pub fn run_with_tui(
         return Err("run aborted by user".to_owned());
     }
 
-    Err("worker thread exited without returning a run record".to_owned())
+    Err("run thread exited without returning a run record".to_owned())
 }
 
 fn footer_text(state: &TuiState) -> String {
@@ -619,7 +621,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, state: &mut TuiState) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                "  status: {} (attempt {}/{})  |  worker: {}  |  reviewer: {}",
+                "  status: {} (attempt {}/{})  |  backend: {}  |  reviewer: {}",
                 status_label, state.attempt, state.max_attempts, state.worker, reviewer_label
             )),
         ]),
@@ -715,6 +717,7 @@ mod tests {
 
     fn sample_options() -> RunOptions {
         RunOptions {
+            actor: dingo_core::actor::ActorContext::user(),
             project_root: PathBuf::from("/tmp/project"),
             data_dir: PathBuf::from("/tmp/data"),
             parent_run_id: None,

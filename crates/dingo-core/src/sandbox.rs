@@ -275,6 +275,155 @@ fn allow_direct_cli_opt_out() -> bool {
         })
 }
 
+/// Returns `Ok(())` when `mode` can be enforced on this platform and an error when
+/// sandboxing was explicitly requested but cannot be enforced. Isolation never silently
+/// degrades to unsandboxed execution: unsupported platforms and a missing macOS
+/// `sandbox-exec` are hard errors.
+pub fn ensure_sandbox_supported(mode: SandboxMode) -> Result<(), String> {
+    if mode == SandboxMode::Off {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !sandbox_exec_available() {
+            return Err(format!(
+                "sandbox mode '{}' requested but {SANDBOX_EXEC} is not available",
+                mode_str(mode)
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(format!(
+            "sandbox mode '{}' is not supported on this platform; refusing to run unsandboxed (set sandbox = \"off\" explicitly to opt out)",
+            mode_str(mode)
+        ))
+    }
+}
+
+fn mode_str(mode: SandboxMode) -> &'static str {
+    match mode {
+        SandboxMode::Off => "off",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::ReadOnly => "read_only",
+    }
+}
+
+/// Fallible variant of [`wrap_command_with_denied_exec`] that fails closed when isolation
+/// cannot be enforced instead of returning the command unchanged.
+pub fn try_wrap_command_with_denied_exec(
+    mode: SandboxMode,
+    network: SandboxNetwork,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    program: &str,
+    args: &[String],
+    denied_process_exec: &[PathBuf],
+) -> Result<(String, Vec<String>), String> {
+    if mode == SandboxMode::Off && !needs_database_guard() {
+        return Ok((program.to_owned(), args.to_vec()));
+    }
+    ensure_sandbox_supported(mode)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut profile = build_profile_with_denied_exec(
+            mode,
+            network,
+            workspace_root,
+            extra_writable,
+            denied_process_exec,
+        );
+        if let Some(ctx) = crate::tools::current_run_context() {
+            if !sandbox_exec_available() {
+                return Err(
+                    "cannot enforce Dingo database isolation: sandbox-exec unavailable".into(),
+                );
+            }
+            protect_database(&mut profile, &ctx.data_dir)?;
+        }
+        let mut wrapped = Vec::with_capacity(args.len() + 3);
+        wrapped.push("-p".to_owned());
+        wrapped.push(profile);
+        wrapped.push(program.to_owned());
+        wrapped.extend_from_slice(args);
+        Ok((SANDBOX_EXEC.to_owned(), wrapped))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (workspace_root, extra_writable, denied_process_exec);
+        #[cfg(target_os = "linux")]
+        if network == SandboxNetwork::Deny {
+            return Err(
+                "sandbox network deny is not supported on Linux; refusing to run without network isolation"
+                    .to_owned(),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = network;
+        // Linux Landlock restrictions are installed in `apply_process_sandbox` (pre_exec)
+        // and fail closed at spawn time if the kernel cannot enforce them.
+        Ok((program.to_owned(), args.to_vec()))
+    }
+}
+
+// Even with the optional workspace sandbox off, a model-controlled subprocess
+// must not inherit the daemon's access to SQLite. Keep the daemon itself outside
+// Seatbelt so its scoped session tools can still perform authorized operations.
+fn needs_database_guard() -> bool {
+    cfg!(target_os = "macos") && crate::tools::current_run_context().is_some()
+}
+
+const STATE_FILES: [&str; 4] = [
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "state.db-journal",
+];
+
+pub(crate) fn database_files(
+    data_dir: &Path,
+) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    let mut roots = vec![data_dir.to_path_buf()];
+    if let Ok(base) = crate::config::resolve_data_dir() {
+        if base != data_dir && base.is_dir() {
+            roots.push(base);
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    for root in roots {
+        let root = std::fs::canonicalize(&root)
+            .map_err(|e| format!("cannot resolve Dingo data directory: {e}"))?;
+        for name in STATE_FILES {
+            let file = root.join(name);
+            files.insert(canonicalize(&file));
+            files.insert(file);
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(target_os = "macos")]
+fn protect_database(profile: &mut String, data_dir: &Path) -> Result<(), String> {
+    // Append denies last: worktrees, scratch directories and user write grants
+    // may all contain the runtime directory. Include files SQLite creates later.
+    for file in database_files(data_dir)? {
+        let path = file
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("cannot encode Dingo database path in sandbox profile")?;
+        profile.push_str(&format!(
+            "(deny file-read* file-write* (literal \"{}\"))\n",
+            escape_path_str(path)
+        ));
+    }
+    Ok(())
+}
+
 pub fn wrap_shell_command(
     mode: SandboxMode,
     network: SandboxNetwork,
@@ -282,12 +431,12 @@ pub fn wrap_shell_command(
     extra_writable: &[PathBuf],
     program: &str,
     args: &[String],
-) -> (String, Vec<String>) {
+) -> Result<(String, Vec<String>), String> {
     // Deliberate opt-out: the user exported this in Dingo's own environment. It is checked here,
     // not inside the sandbox, so an agent cannot disable the hard boundary by exporting it in a
     // command of its own.
     if allow_direct_cli_opt_out() {
-        return wrap_command_with_denied_exec(
+        return try_wrap_command_with_denied_exec(
             mode,
             network,
             workspace_root,
@@ -298,7 +447,7 @@ pub fn wrap_shell_command(
         );
     }
     let denied = crate::cli_shims::agent_cli_paths();
-    wrap_command_with_denied_exec(
+    try_wrap_command_with_denied_exec(
         mode,
         network,
         workspace_root,
@@ -458,18 +607,19 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
 }
 
 /// Wraps an external CLI `Command` (such as `claude`, `opencode`, `agy`) in the OS sandbox
-/// when `mode != SandboxMode::Off`, preserving network access, working directory, environment
+/// (including mandatory macOS database isolation during runs), preserving network access, working directory, environment
 /// variables, and stdio piping while confining filesystem writes to `workspace_root`,
 /// `extra_writable`, and the vendor CLI's own state directories.
 pub fn sandbox_external_cli_command(
     mut cmd: std::process::Command,
     binary: &str,
     workspace_root: &Path,
-) -> std::process::Command {
+) -> Result<std::process::Command, String> {
     let cfg = global_sandbox();
-    if cfg.mode == SandboxMode::Off {
-        return cmd;
+    if cfg.mode == SandboxMode::Off && !needs_database_guard() {
+        return Ok(cmd);
     }
+    ensure_sandbox_supported(cfg.mode)?;
 
     let mut writable = cfg.extra_writable.clone();
     if let Some(target) = command_env_cargo_target_dir(&cmd) {
@@ -480,23 +630,21 @@ pub fn sandbox_external_cli_command(
     if let Some(home) = crate::config::user_home_dir() {
         writable.extend(cli_state_writable_paths(&home, binary));
     }
-    if let Some(ctx) = crate::tools::current_run_context() {
-        writable.push(ctx.data_dir);
-    }
 
     let program = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let (wrapped_prog, wrapped_args) = wrap_command(
+    let (wrapped_prog, wrapped_args) = try_wrap_command_with_denied_exec(
         cfg.mode,
         SandboxNetwork::Allow,
         workspace_root,
         &writable,
         &program,
         &args,
-    );
+        &[],
+    )?;
 
     if wrapped_prog != program {
         let mut rebuilt = std::process::Command::new(wrapped_prog);
@@ -524,13 +672,15 @@ pub fn sandbox_external_cli_command(
     }
 
     apply_process_sandbox(&mut cmd, cfg.mode, workspace_root, &writable);
-    cmd
+    Ok(cmd)
 }
 
 /// Applies in-process OS sandbox restrictions to `cmd` before `exec`.
 ///
-/// On Linux this installs a Landlock ABI v1 filesystem ruleset (`pre_exec`); on macOS
-/// sandboxing is already applied via [`wrap_command`] (`sandbox-exec`), so this is a no-op.
+/// On Linux this installs a Landlock ABI v1 filesystem ruleset (`pre_exec`) and fails the
+/// spawn when the kernel cannot enforce it; on macOS sandboxing is already applied via
+/// [`wrap_command`] (`sandbox-exec`), so this is a no-op. Other platforms reject sandboxed
+/// execution in [`ensure_sandbox_supported`].
 #[cfg(not(target_os = "linux"))]
 pub fn apply_process_sandbox(
     _cmd: &mut std::process::Command,
@@ -568,10 +718,7 @@ pub fn apply_process_sandbox(
 
     // SAFETY: only async-signal-safe syscalls (prctl, open, syscall, close) run inside pre_exec.
     unsafe {
-        cmd.pre_exec(move || {
-            linux_landlock::enforce(&root_cstr, &writable);
-            Ok(())
-        });
+        cmd.pre_exec(move || linux_landlock::enforce(&root_cstr, &writable));
     }
 }
 
@@ -623,29 +770,48 @@ mod linux_landlock {
         parent_fd: i32,
     }
 
-    unsafe fn add_path_rule(ruleset_fd: i32, path: &CStr, allowed_access: u64) {
+    unsafe fn add_path_rule(
+        ruleset_fd: i32,
+        path: &CStr,
+        allowed_access: u64,
+    ) -> std::io::Result<()> {
         let fd = libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
         if fd < 0 {
-            return;
+            // Missing allowlisted paths are harmless (e.g. nonexistent device/scratch path),
+            // but the root ruleset path is not a rule and is handled by the caller.
+            return Ok(());
         }
         let rule = PathBeneathAttr {
             allowed_access,
             parent_fd: fd,
         };
-        let _ = libc::syscall(
+        let rc = libc::syscall(
             libc::SYS_landlock_add_rule,
             ruleset_fd,
             RULE_PATH_BENEATH,
             &rule as *const PathBeneathAttr,
             0u32,
         );
+        let err = if rc == 0 {
+            None
+        } else {
+            Some(std::io::Error::last_os_error())
+        };
         libc::close(fd);
+        match err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
-    /// Best-effort Landlock enforcement: silently no-ops on kernels without Landlock support.
-    pub(super) unsafe fn enforce(root: &CStr, writable: &[(std::ffi::CString, bool)]) {
+    /// Landlock enforcement used in `pre_exec`. Returns an error instead of degrading to
+    /// unsandboxed execution when the kernel cannot enforce the requested ruleset.
+    pub(super) unsafe fn enforce(
+        root: &CStr,
+        writable: &[(std::ffi::CString, bool)],
+    ) -> std::io::Result<()> {
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-            return;
+            return Err(sandbox_unavailable_error());
         }
         let attr = RulesetAttr {
             handled_access_fs: HANDLED_ACCESS_FS_V1,
@@ -657,19 +823,38 @@ mod linux_landlock {
             0u32,
         ) as i32;
         if ruleset_fd < 0 {
-            return;
+            return Err(sandbox_unavailable_error());
         }
-        add_path_rule(ruleset_fd, root, READ_ONLY_ACCESS);
-        for (path, is_dir) in writable {
-            let access = if *is_dir {
-                HANDLED_ACCESS_FS_V1
-            } else {
-                FILE_WRITE_ACCESS
-            };
-            add_path_rule(ruleset_fd, path, access);
+        let mut result = add_path_rule(ruleset_fd, root, READ_ONLY_ACCESS);
+        if result.is_ok() {
+            for (path, is_dir) in writable {
+                let access = if *is_dir {
+                    HANDLED_ACCESS_FS_V1
+                } else {
+                    FILE_WRITE_ACCESS
+                };
+                if let Err(err) = add_path_rule(ruleset_fd, path, access) {
+                    result = Err(err);
+                    break;
+                }
+            }
         }
-        let _ = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32);
+        if result.is_ok() {
+            let rc = libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32);
+            if rc != 0 {
+                result = Err(std::io::Error::last_os_error());
+            }
+        }
         libc::close(ruleset_fd);
+        result
+    }
+
+    unsafe fn sandbox_unavailable_error() -> std::io::Error {
+        let err = std::io::Error::last_os_error();
+        std::io::Error::new(
+            err.kind(),
+            format!("required sandbox cannot be enforced (Landlock unavailable): {err}"),
+        )
     }
 }
 
@@ -836,6 +1021,64 @@ mod tests {
             &[],
         );
         assert!(!plain.contains("(deny process-exec"));
+    }
+
+    #[test]
+    fn sandbox_off_is_always_supported() {
+        assert!(ensure_sandbox_supported(SandboxMode::Off).is_ok());
+    }
+
+    #[test]
+    fn try_wrap_off_returns_unchanged() {
+        let args = vec!["-c".to_owned(), "echo hi".to_owned()];
+        let (program, wrapped) = try_wrap_command_with_denied_exec(
+            SandboxMode::Off,
+            SandboxNetwork::Allow,
+            Path::new("/x"),
+            &[],
+            "sh",
+            &args,
+            &[],
+        )
+        .expect("off mode");
+        assert_eq!(program, "sh");
+        assert_eq!(wrapped, args);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn required_sandbox_fails_closed_when_platform_unsupported() {
+        for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+            assert!(ensure_sandbox_supported(mode).is_err());
+            assert!(wrap_shell_command(
+                mode,
+                SandboxNetwork::Allow,
+                Path::new("/ws"),
+                &[],
+                "cmd.exe",
+                &["/D".to_owned(), "/C".to_owned(), "echo hi".to_owned()],
+            )
+            .is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_network_deny_fails_closed() {
+        let err = try_wrap_command_with_denied_exec(
+            SandboxMode::ReadOnly,
+            SandboxNetwork::Deny,
+            Path::new("/ws"),
+            &[],
+            "sh",
+            &["-c".to_owned(), "echo hi".to_owned()],
+            &[],
+        )
+        .expect_err("network deny must not silently degrade on Linux");
+        assert!(
+            err.contains("network deny is not supported on Linux"),
+            "{err}"
+        );
     }
 
     #[test]

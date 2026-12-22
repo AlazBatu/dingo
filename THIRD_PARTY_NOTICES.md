@@ -1,0 +1,22 @@
+# Third-Party Notices
+
+Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop shell (`desktop/src`) are licensed under **MIT OR Apache-2.0**.
+
+## `dictation-tinyasr` (`desktop/tinyasr-helper/`)
+
+- **License:** **GPL-3.0-or-later** (see `desktop/tinyasr-helper/LICENSE`)
+- **Upstream library:** [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (pinned commit `27a9038d667b49350b529dfcadb45c210f98be75`, source vendored under `desktop/tinyasr-helper/vendor/tinyasr/` without model binaries)
+- **Models:** [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (`tr-az.tzf`, `en-es-it-pt.tzf`, `silero_vad.onnx`, `tinylid.bin`) — downloaded separately to the user's local application data directory (`~/Library/Application Support/Dingo/Models/tinyasr/` on macOS).
+- **Isolation:** `dictation-tinyasr` is built as a standalone executable outside the root Cargo workspace and invoked solely via stdin/stdout IPC. Dingo core crates do not link against `tinyasr`.
+- **Source availability:** If you distribute binaries that include `dictation-tinyasr`, you must comply with GPL-3.0-or-later for that helper binary (include its license text and corresponding source offer/access).
+
+## Optional Local Speaker Identification (`speaker-id`)
+
+- **Model license:** **Apache-2.0** — WeSpeaker ResNet-34 LM (`wespeaker_en_voxceleb_resnet34_LM.onnx`, published via [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models), verified by SHA-256 and downloaded on demand to `~/Library/Application Support/Dingo/Models/speaker/`).
+- **Inference engine:** [sonos/tract](https://github.com/sonos/tract) (`tract-onnx`, Apache-2.0 / MIT), compiled only inside the isolated `dictation-tinyasr` sidecar.
+
+## Supertonic 3 (optional local Read Aloud TTS)
+
+- **Code license:** MIT ([supertone-oss-archive/supertonic](https://github.com/supertone-oss-archive/supertonic))
+- **Model weights license:** OpenRAIL-M (cached separately under `~/.cache/supertonic3/`, not committed to this repository)
+- **Integration:** Invoked on demand via an isolated local Python venv (`~/Library/Application Support/Dingo/tts-venv` or `DINGO_TTS_PYTHON`) over stdin/stdout without writing audio to disk.

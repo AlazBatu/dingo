@@ -133,29 +133,34 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Finds the first executable named `dingo` on `PATH`.
+/// Finds the first executable named `dingo` on `PATH` (`.exe`/`.cmd` on Windows).
 fn dingo_binary_on_path() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("dingo"))
-        .find(|candidate| is_executable_file(candidate))
+    let names: &[&str] = if cfg!(windows) {
+        &["dingo.exe", "dingo.cmd", "dingo.bat"]
+    } else {
+        &["dingo"]
+    };
+    std::env::split_paths(&path).find_map(|dir| {
+        names
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|candidate| is_executable_file(candidate))
+    })
 }
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -511,7 +516,9 @@ pub fn execute_contribute(
         });
     }
 
-    let output = Command::new("gh").args(&args).output().map_err(|error| {
+    let mut gh_cmd = Command::new("gh");
+    gh_cmd.args(&args);
+    let output = crate::process::command_output(gh_cmd).map_err(|error| {
         format!("failed to run gh ({error}); install GitHub CLI from https://cli.github.com")
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();

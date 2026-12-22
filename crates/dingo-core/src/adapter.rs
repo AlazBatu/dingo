@@ -122,7 +122,7 @@ impl FromStr for CliKind {
 ///
 /// Additive changes bump minor; removals/renames bump major. See
 /// `docs/event-schema.md`.
-pub const EVENT_SCHEMA_VERSION: &str = "1.0";
+pub const EVENT_SCHEMA_VERSION: &str = "1.1";
 
 fn parse_schema_version(v: &str) -> Option<(u32, u32)> {
     let (major, minor) = v.trim().split_once('.')?;
@@ -150,6 +150,12 @@ pub enum AgentEvent {
     TextDelta {
         text: String,
     },
+    /// Model reasoning, shown to people only. It is never part of the answer, a prompt, a
+    /// summary, memory or search. Empty `text` means the model thought but the provider does
+    /// not share the content.
+    Thinking {
+        text: String,
+    },
     ToolCall {
         name: String,
         input: Value,
@@ -164,6 +170,10 @@ pub enum AgentEvent {
         output_tokens: u64,
         cache_read_tokens: u64,
         cache_write_tokens: u64,
+        /// `true` when the counts sum several model requests, so they say nothing about how
+        /// full the context is. Absent (per request) in events written before schema 1.1.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cumulative: bool,
     },
     Completed {
         summary: Option<String>,
@@ -183,6 +193,7 @@ impl AgentEvent {
         match self {
             Self::Started { .. } => "started",
             Self::TextDelta { .. } => "text_delta",
+            Self::Thinking { .. } => "thinking",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
             Self::Usage { .. } => "usage",
@@ -297,9 +308,21 @@ pub(crate) fn effort_cli_arg(effort: Option<EffortLevel>) -> Option<&'static str
 }
 
 /// Builds `OPENCODE_CONFIG_CONTENT` with Dingo's mandatory denies merged in.
-/// When `delegate_only` is true (Alpha orchestrator without Solo mode), file
+/// When `delegate_only` is true (Alpha without Solo mode), file
 /// mutation tools `edit`/`write`/`patch` are denied while shell stays available.
+#[cfg(test)]
 pub(crate) fn opencode_permission_config(existing: Option<&str>, delegate_only: bool) -> String {
+    let empty = std::collections::BTreeMap::new();
+    opencode_runtime_config(existing, delegate_only, &empty)
+}
+
+/// Builds `OPENCODE_CONFIG_CONTENT` with Dingo's mandatory permission denies and
+/// discovered MCP servers merged into any existing user config.
+pub(crate) fn opencode_runtime_config(
+    existing: Option<&str>,
+    delegate_only: bool,
+    servers: &std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
+) -> String {
     let mut root = existing
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .and_then(|v| match v {
@@ -320,16 +343,167 @@ pub(crate) fn opencode_permission_config(existing: Option<&str>, delegate_only: 
             for tool in ["edit", "write", "patch"] {
                 perm_obj.insert(tool.to_owned(), Value::String("deny".to_owned()));
             }
+            // OpenCode's bash patterns ignore redirections, so no shell pattern is provably
+            // read-only: deny bash and delegate through the dingo_session MCP tools.
+            perm_obj.insert("bash".to_owned(), Value::String("deny".to_owned()));
+        }
+    }
+    if !servers.is_empty() {
+        let mcp_val = root
+            .entry("mcp")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !mcp_val.is_object() {
+            *mcp_val = Value::Object(serde_json::Map::new());
+        }
+        if let Value::Object(mcp_obj) = mcp_val {
+            for (name, cfg) in servers {
+                let entry = match cfg
+                    .resolved_transport()
+                    .unwrap_or(crate::mcp::McpTransportKind::Stdio)
+                {
+                    crate::mcp::McpTransportKind::Stdio => {
+                        let mut command = Vec::new();
+                        if !cfg.command.trim().is_empty() {
+                            command.push(Value::String(cfg.command.clone()));
+                        }
+                        command.extend(cfg.args.iter().cloned().map(Value::String));
+                        serde_json::json!({
+                            "type": "local",
+                            "command": command,
+                            "enabled": true,
+                            "environment": cfg.env,
+                        })
+                    }
+                    crate::mcp::McpTransportKind::Http | crate::mcp::McpTransportKind::Sse => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_owned(), Value::String("remote".to_owned()));
+                        if let Some(url) = cfg.url.as_deref() {
+                            obj.insert("url".to_owned(), Value::String(url.to_owned()));
+                        }
+                        obj.insert("enabled".to_owned(), Value::Bool(true));
+                        if !cfg.headers.is_empty() {
+                            obj.insert(
+                                "headers".to_owned(),
+                                serde_json::to_value(&cfg.headers)
+                                    .unwrap_or_else(|_| serde_json::json!({})),
+                            );
+                        }
+                        Value::Object(obj)
+                    }
+                };
+                mcp_obj.insert(name.clone(), entry);
+            }
         }
     }
     Value::Object(root).to_string()
 }
 
-/// Claude Code CLI flags that enforce the Alpha delegate-only lock.
-pub(crate) const CLAUDE_DELEGATE_DISALLOWED_TOOLS: &str = "Edit,Write,NotebookEdit";
+/// Claude Code tools denied to delegate-only Alpha. Native `Bash` is denied outright:
+/// Claude/OpenCode command patterns cannot see redirections or dangerous flags, so Alpha
+/// delegates through the scoped `dingo_session` MCP tools, which run Dingo's own gate.
+pub(crate) const CLAUDE_DELEGATE_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,MultiEdit,NotebookEdit";
+
+/// MCP server name for the scoped Dingo delegation tools.
+pub(crate) const DELEGATE_SESSION_SERVER: &str = "dingo_session";
+
+/// Asks Claude Code for readable reasoning. Without it `thinking` blocks arrive empty.
+const CLAUDE_RUN_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
 fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'static str)> {
     delegate_only.then_some(("--disallowedTools", CLAUDE_DELEGATE_DISALLOWED_TOOLS))
+}
+
+/// Pre-approves the scoped delegation tools for delegate-only Claude in `-p` mode.
+fn claude_allowed_tools_arg(delegate_only: bool) -> Option<(&'static str, String)> {
+    delegate_only.then(|| {
+        (
+            "--allowedTools",
+            format!(
+                "mcp__{DELEGATE_SESSION_SERVER}__spawn_subagent,mcp__{DELEGATE_SESSION_SERVER}__read_subagent"
+            ),
+        )
+    })
+}
+
+/// For delegate-only Alpha, returns the MCP server that exposes `spawn_subagent`/
+/// `read_subagent` through Dingo's gate. Under the daemon it registers a scoped session that
+/// must stay alive for the whole CLI turn; without one it serves the daemon-less
+/// `delegate-tools` endpoint, which runs tracked `dingo dispatch --parent` calls.
+fn delegate_session_server(
+    working_dir: &std::path::Path,
+) -> Option<(
+    Option<crate::session_tools::Registration>,
+    crate::mcp::McpServerConfig,
+)> {
+    let ctx = crate::tools::current_run_context().filter(|c| {
+        c.actor.delegate_only || (c.actor.bot_id.is_some() && c.approval_handler.is_some())
+    })?;
+    let exe = std::env::current_exe().ok()?;
+    delegate_endpoint(&ctx, &exe, working_dir)
+}
+
+fn delegate_endpoint(
+    ctx: &crate::tools::ToolRunContext,
+    exe: &std::path::Path,
+    working_dir: &std::path::Path,
+) -> Option<(
+    Option<crate::session_tools::Registration>,
+    crate::mcp::McpServerConfig,
+)> {
+    let command = exe.to_string_lossy().into_owned();
+    if ctx.approval_handler.is_some() {
+        let registration =
+            if ctx.actor.delegate_only || ctx.actor.bot_id.as_deref() == Some("alpha") {
+                crate::session_tools::register(ctx, working_dir)
+            } else {
+                None
+            };
+        if let Some(registration) =
+            registration.or_else(|| crate::session_tools::register_board(ctx, working_dir))
+        {
+            let socket = crate::server::socket_path(&ctx.data_dir);
+            let server = crate::mcp::McpServerConfig {
+                command,
+                args: vec![
+                    "session-tools".to_owned(),
+                    socket.to_string_lossy().into_owned(),
+                    registration.0.clone(),
+                ],
+                ..Default::default()
+            };
+            return Some((Some(registration), server));
+        }
+    }
+    crate::session_tools::dispatch_allowed(ctx).then(|| {
+        let server = crate::mcp::McpServerConfig {
+            command,
+            args: vec!["delegate-tools".to_owned(), ctx.run_id.clone()],
+            env: [(
+                "DINGO_DATA_DIR".to_owned(),
+                ctx.data_dir.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        (None, server)
+    })
+}
+
+/// `codex -c` override that mounts a delegation MCP server as `dingo_session`.
+fn codex_delegate_config(server: &crate::mcp::McpServerConfig) -> String {
+    let tools =
+        r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"}}"#;
+    let env = server
+        .env
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, serde_json::json!(v)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"mcp_servers.{DELEGATE_SESSION_SERVER}={{command={},args={},env={{{env}}},tool_timeout_sec=3600,tools={tools}}}"#,
+        serde_json::json!(server.command),
+        serde_json::json!(server.args),
+    )
 }
 
 /// Value passed to `opencode run --variant` for a resolved effort.
@@ -387,7 +561,8 @@ pub fn adapter_for_with_effort(
         .filter(|m| !m.is_empty())
         .map(ToOwned::to_owned);
     let wall = Some(Duration::from_secs(timeouts.agent_wall_secs));
-    let idle = Some(Duration::from_secs(timeouts.agent_idle_secs));
+    let idle =
+        (timeouts.agent_idle_secs > 0).then(|| Duration::from_secs(timeouts.agent_idle_secs));
 
     match kind {
         CliKind::Claude => {
@@ -454,7 +629,6 @@ pub fn adapter_for_with_effort(
 
 fn agent_command(binary: &str) -> Result<Command, AdapterError> {
     let program = crate::cli_shims::resolve_cli_binary(binary);
-    #[cfg(unix)]
     if program == std::path::Path::new(binary) && crate::cli_shims::SHIMMED_CLIS.contains(&binary) {
         return Err(AdapterError::SpawnFailed {
             binary: binary.to_owned(),
@@ -484,7 +658,11 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
             &ctx.run_id,
             &ctx.data_dir,
             path.as_deref(),
-        );
+        )
+        .map_err(|source| AdapterError::SpawnFailed {
+            binary: binary.to_owned(),
+            source,
+        })?;
     }
     Ok(cmd)
 }
@@ -514,6 +692,7 @@ fn approve_cli(
         tool_name:"external_cli".into(),
         summary:format!("Allow one {binary} turn in {}? The CLI may edit files and run commands under its own policy.",workspace.display()),
         input_preview:workspace.display().to_string(),
+        input_json: String::new(),
     });
     if approved {
         Ok(())
@@ -611,8 +790,12 @@ impl CliAdapter for ClaudeAdapter {
         let mcp_root = crate::tools::current_run_context()
             .map(|c| c.project_root)
             .unwrap_or_else(|| request.working_dir.clone());
-        let mcp_json =
-            crate::mcp::to_claude_mcp_config_json(&crate::mcp::discover_mcp_servers(&mcp_root));
+        let mut mcp_servers = crate::mcp::discover_mcp_servers(&mcp_root);
+        let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
+            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
+            reg
+        });
+        let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
 
         let mut cmd = agent_command(self.binary())?;
         cmd.arg("-p")
@@ -621,15 +804,32 @@ impl CliAdapter for ClaudeAdapter {
             .arg("--verbose")
             .arg("--strict-mcp-config")
             .arg("--mcp-config")
-            .arg(&mcp_json);
+            .arg(&mcp_json)
+            .arg("--settings")
+            .arg(CLAUDE_RUN_SETTINGS);
 
         if let Some(ctx) = crate::tools::current_run_context() {
             cmd.arg("--permission-mode").arg(match cli_mode(&ctx) {
                 PermissionMode::ReadOnly => "plan",
                 PermissionMode::Auto | PermissionMode::Ask => "acceptEdits",
             });
-            if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.delegate_only) {
+            if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.actor.delegate_only) {
                 cmd.arg(flag).arg(tools);
+            }
+            let mut allowed = claude_allowed_tools_arg(ctx.actor.delegate_only)
+                .map(|(_, s)| vec![s])
+                .unwrap_or_default();
+            if ctx.actor.bot_id.as_deref() == Some("alpha") {
+                allowed.push(format!("mcp__{DELEGATE_SESSION_SERVER}__create_routine"));
+            }
+            if ctx.actor.bot_id.is_some() {
+                allowed.extend(
+                    crate::store::board::TOOLS
+                        .map(|t| format!("mcp__{DELEGATE_SESSION_SERVER}__{t}")),
+                );
+            }
+            if !allowed.is_empty() {
+                cmd.arg("--allowedTools").arg(allowed.join(","));
             }
         }
         if let Some(ref model) = self.model_override {
@@ -801,17 +1001,27 @@ impl CliAdapter for OpenCodeAdapter {
             }
         };
 
+        let mcp_root = crate::tools::current_run_context()
+            .map(|c| c.project_root)
+            .unwrap_or_else(|| request.working_dir.clone());
+        let mut mcp_servers = crate::mcp::discover_mcp_servers(&mcp_root);
+        let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
+            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
+            reg
+        });
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
             .arg("run")
             .arg("--standalone")
             .arg("--format")
             .arg("json")
+            .arg("--thinking")
             .env(
                 "OPENCODE_CONFIG_CONTENT",
-                opencode_permission_config(
+                opencode_runtime_config(
                     std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
-                    crate::tools::current_run_context().is_some_and(|ctx| ctx.delegate_only),
+                    crate::tools::current_run_context().is_some_and(|ctx| ctx.actor.delegate_only),
+                    &mcp_servers,
                 ),
             );
         if let Some(ctx) = crate::tools::current_run_context() {
@@ -952,11 +1162,31 @@ fn agy_permission_args(
     }
 }
 
+/// Adds the tracked delegation instruction for delegate-only Alpha on Agy. Agy has no
+/// per-session MCP config or tool allowlist, so its `run_command` tool calling Dingo's
+/// dispatch CLI is the supported non-blocking delegation path.
+pub(crate) fn agy_delegate_prompt(prompt: &str) -> String {
+    format!(
+        "Delegate-only mode: do not edit files directly. Delegate every task by calling run_command with:\n\
+         \"${{DINGO_BIN:-dingo}}\" dispatch --parent \"$DINGO_RUN_ID\" --role worker --wait -- \"<task>\"\n\
+         This is the supported delegation path in this session.\n\n{prompt}"
+    )
+}
+
 /// Resolves `agy` CLI permission flags from an optional [`crate::tools::ToolRunContext`].
 /// Defaults safely to `PermissionMode::Ask` (never `--dangerously-skip-permissions`) when absent.
+/// Delegate-only Alpha always runs in plan mode and never gets `--dangerously-skip-permissions`.
+/// agy has no per-session tool allowlist or MCP config, so plan mode keeps its `run_command`
+/// tool and Alpha delegates with `dingo dispatch --parent "$DINGO_RUN_ID"` from the shell.
+/// Plan mode is a planning hint, not a write barrier: agy cannot enforce delegate-only.
 fn resolve_agy_permission_args(ctx: Option<&crate::tools::ToolRunContext>) -> Vec<&'static str> {
     let (read_only, mode) = ctx
-        .map(|c| (c.read_only, c.permission_policy.mode))
+        .map(|c| {
+            (
+                c.read_only || c.actor.delegate_only,
+                c.permission_policy.mode,
+            )
+        })
         .unwrap_or((false, crate::permissions::PermissionMode::Ask));
     agy_permission_args(read_only, mode)
 }
@@ -995,6 +1225,11 @@ impl CliAdapter for AgyAdapter {
                 Some(instructions) => format!("{instructions}\n\n{}", request.prompt),
                 None => request.prompt.clone(),
             }
+        };
+        let prompt = if crate::tools::current_run_context().is_some_and(|c| c.actor.delegate_only) {
+            agy_delegate_prompt(&prompt)
+        } else {
+            prompt
         };
 
         let ctx = crate::tools::current_run_context();
@@ -1094,7 +1329,7 @@ impl CodexAdapter {
 
 // Only these turn-scoped MCP operations delegate their permission checks to Dingo.
 fn codex_session_config(exe: &std::path::Path, socket: &std::path::Path, turn: &str) -> String {
-    let tools = r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"}}"#;
+    let tools = r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"}}"#;
     format!(
         r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}],tool_timeout_sec=620,tools={tools}}}"#,
         serde_json::json!(exe.to_string_lossy()),
@@ -1143,32 +1378,51 @@ impl CliAdapter for CodexAdapter {
             .stderr(Stdio::piped());
 
         if let Some(context) = &ctx {
-            if let Some(scope) = crate::session_tools::register(context, &request.working_dir) {
-                let exe = std::env::current_exe()?;
-                let socket = crate::server::socket_path(&context.data_dir);
-                cmd.arg("app-server")
-                    .args(["-c", "approvals_reviewer=\"user\""])
-                    .arg("-c")
-                    .arg(codex_session_config(&exe, &socket, &scope.0));
-                prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
-                let mut turn =
-                    codex_app::Turn::new(self, &request.working_dir, resume_session_id, prompt);
-                return run_cli_stream(
-                    self.binary(),
-                    cmd,
-                    self.wall_timeout,
-                    self.idle_timeout,
-                    Stream::Codex(&mut turn),
-                    on_event,
-                );
+            if context.approval_handler.is_some() {
+                if let Some(scope) = crate::session_tools::register(context, &request.working_dir)
+                    .or_else(|| crate::session_tools::register_board(context, &request.working_dir))
+                {
+                    let exe = std::env::current_exe()?;
+                    let socket = crate::server::socket_path(&context.data_dir);
+                    cmd.arg("app-server")
+                        .args(["-c", "approvals_reviewer=\"user\""])
+                        .arg("-c")
+                        .arg(codex_session_config(&exe, &socket, &scope.0));
+                    if !scope.0.starts_with("board-") {
+                        prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
+                    }
+                    let mut turn =
+                        codex_app::Turn::new(self, &request.working_dir, resume_session_id, prompt);
+                    return run_cli_stream(
+                        self.binary(),
+                        cmd,
+                        self.wall_timeout,
+                        self.idle_timeout,
+                        Stream::Codex(&mut turn),
+                        on_event,
+                    );
+                }
             }
         }
 
-        cmd.args(["exec", "--json", "--sandbox"]).arg(if read_only {
-            "read-only"
-        } else {
-            "workspace-write"
-        });
+        let delegate_only = ctx.as_ref().is_some_and(|c| c.actor.delegate_only);
+        // The read-only sandbox blocks `dingo dispatch` from the shell, so delegate-only
+        // Alpha delegates through the daemon-less MCP endpoint instead.
+        let _delegate_session = ctx
+            .as_ref()
+            .filter(|c| c.actor.delegate_only)
+            .and_then(|c| delegate_endpoint(c, &std::env::current_exe().ok()?, &request.working_dir))
+            .map(|(registration, server)| {
+                cmd.arg("-c").arg(codex_delegate_config(&server));
+                prompt = format!("For delegation use the {DELEGATE_SESSION_SERVER} MCP tools spawn_subagent and read_subagent; the shell is read-only.\n\n{prompt}");
+                registration
+            });
+        cmd.args(["exec", "--json", "--sandbox"])
+            .arg(if read_only || delegate_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            });
         if let Some(effort) = self.effort {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
@@ -1233,6 +1487,7 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
                     output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
                     cache_read_tokens: cached,
                     cache_write_tokens: 0,
+                    cumulative: true,
                 });
             }
             events.push(AgentEvent::Completed { summary: None });
@@ -1251,6 +1506,23 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
     events
 }
 
+/// `codex exec` puts the summary in `text`, app-server in `summary` as strings or
+/// `summary_text` parts. Encrypted reasoning has neither.
+fn codex_reasoning_text(item: &Value) -> String {
+    if let Some(text) = item["text"].as_str() {
+        return text.trim().to_owned();
+    }
+    item["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
     match item.get("type").and_then(Value::as_str).unwrap_or("") {
         "agent_message" | "agentMessage" => {
@@ -1264,6 +1536,9 @@ fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
                 });
             }
         }
+        "reasoning" => emit(AgentEvent::Thinking {
+            text: codex_reasoning_text(item),
+        }),
         "mcp_tool_call" | "mcpToolCall" if item["server"] == "dingo_session" => {
             let name = item["tool"].as_str().unwrap_or("dingo_session").to_owned();
             emit(AgentEvent::ToolCall {
@@ -1376,6 +1651,7 @@ pub fn parse_agy_line(line: &str) -> Vec<AgentEvent> {
                     output_tokens: num("output_tokens") + num("thinking_tokens"),
                     cache_read_tokens: num("cache_read_tokens"),
                     cache_write_tokens: 0,
+                    cumulative: true,
                 });
             }
             if result.get("status").and_then(Value::as_str) == Some("SUCCESS") {
@@ -1453,6 +1729,7 @@ fn extract_agy_usage(usage: &Value) -> Option<AgentEvent> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cumulative: false,
     })
 }
 
@@ -1615,20 +1892,37 @@ fn run_cli_stream(
         }
         approve_cli(&ctx, binary, &workspace_root)?;
     }
-    cmd = crate::sandbox::sandbox_external_cli_command(cmd, binary, &workspace_root);
+    cmd = crate::sandbox::sandbox_external_cli_command(cmd, binary, &workspace_root)
+        .map_err(AdapterError::ExecutionFailed)?;
     if matches!(stream, Stream::Codex(_)) {
         // Sandbox wrappers may have rebuilt the command with stdin closed.
         cmd.stdin(Stdio::piped());
     }
     configure_process_group(&mut cmd);
 
-    let child = cmd.spawn().map_err(|source| AdapterError::SpawnFailed {
+    let wants_stdin = matches!(stream, Stream::Codex(_));
+    let child = crate::process::spawn_command(
+        cmd,
+        if wants_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        },
+        Stdio::piped(),
+        Stdio::piped(),
+    )
+    .map_err(|source| AdapterError::SpawnFailed {
         binary: binary.to_owned(),
         source,
     })?;
 
     // Guard guarantees the child's entire process group is terminated and reaped on any early return.
-    let mut guard = ChildProcessGroupGuard::new(child).with_grace(DEFAULT_KILL_GRACE);
+    let mut guard = ChildProcessGroupGuard::try_new(child)
+        .map_err(|source| AdapterError::SpawnFailed {
+            binary: binary.to_owned(),
+            source,
+        })?
+        .with_grace(DEFAULT_KILL_GRACE);
     let pid = guard.id().unwrap_or(0);
 
     let stdout = guard
@@ -1672,8 +1966,10 @@ fn run_cli_stream(
     };
     let stop_reason: Arc<Mutex<Option<WatchdogStop>>> = Arc::new(Mutex::new(None));
 
+    let pending_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let awaiting_approval = Arc::new(AtomicBool::new(false));
     let watchdog = {
+        let pending_tools = pending_tools.clone();
         let awaiting_approval = Arc::clone(&awaiting_approval);
         let done = Arc::clone(&done);
         let cancel_flag = cancel_flag.clone();
@@ -1710,6 +2006,11 @@ fn run_cli_stream(
                         terminate_process_group(pid, DEFAULT_KILL_GRACE);
                         return;
                     }
+                }
+                // Long tools still count against the wall deadline, but silence while
+                // waiting for a tool result does not indicate a stalled model.
+                if pending_tools.load(Ordering::Relaxed) > 0 {
+                    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 }
                 if let Some(idle) = idle_timeout {
                     let last = last_activity_ms.load(Ordering::Relaxed);
@@ -1750,6 +2051,17 @@ fn run_cli_stream(
                 match &mut stream {
                     Stream::Lines(parse_line) => {
                         for event in parse_line(&line) {
+                            match &event {
+                                AgentEvent::ToolCall { .. } => {
+                                    pending_tools.fetch_add(1, Ordering::Relaxed);
+                                }
+                                AgentEvent::ToolResult { .. } => {
+                                    // Only this stream reader updates the counter.
+                                    let count = pending_tools.load(Ordering::Relaxed);
+                                    pending_tools.store(count.saturating_sub(1), Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
                             if let AgentEvent::Failed { ref message } = event {
                                 last_failed_event = Some(message.clone());
                             }
@@ -1892,7 +2204,7 @@ impl ClaudeStreamParser {
                     .map(ToOwned::to_owned);
                 let msg_usage = msg
                     .and_then(|m| m.get("usage"))
-                    .and_then(extract_claude_usage);
+                    .and_then(|usage| extract_claude_usage(usage, false));
 
                 if let Some(usage_ev) = msg_usage {
                     self.seen_assistant_usage = true;
@@ -1935,7 +2247,7 @@ impl ClaudeStreamParser {
     }
 }
 
-fn extract_claude_usage(usage: &Value) -> Option<AgentEvent> {
+fn extract_claude_usage(usage: &Value, cumulative: bool) -> Option<AgentEvent> {
     let input_tokens = usage
         .get("input_tokens")
         .and_then(Value::as_u64)
@@ -1959,6 +2271,7 @@ fn extract_claude_usage(usage: &Value) -> Option<AgentEvent> {
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            cumulative,
         })
     } else {
         None
@@ -1971,6 +2284,13 @@ pub fn parse_claude_line(line: &str) -> Vec<AgentEvent> {
         return Vec::new();
     };
     parse_claude_line_inner(&val, true)
+}
+
+/// Converts a `thinking` or `redacted_thinking` content block. Redacted blocks have no text.
+pub(crate) fn claude_thinking_event(block: &Value) -> AgentEvent {
+    AgentEvent::Thinking {
+        text: block["thinking"].as_str().unwrap_or("").trim().to_owned(),
+    }
 }
 
 fn parse_claude_line_inner(val: &Value, include_usage: bool) -> Vec<AgentEvent> {
@@ -2004,7 +2324,7 @@ fn parse_claude_line_inner(val: &Value, include_usage: bool) -> Vec<AgentEvent> 
                 if let Some(usage_ev) = val
                     .get("message")
                     .and_then(|m| m.get("usage"))
-                    .and_then(extract_claude_usage)
+                    .and_then(|usage| extract_claude_usage(usage, false))
                 {
                     events.push(usage_ev);
                 }
@@ -2025,6 +2345,9 @@ fn parse_claude_line_inner(val: &Value, include_usage: bool) -> Vec<AgentEvent> 
                                 text: text.to_owned(),
                             });
                         }
+                    }
+                    Some("thinking" | "redacted_thinking") => {
+                        events.push(claude_thinking_event(block));
                     }
                     Some("tool_use") => {
                         if let Some(name) = block.get("name").and_then(Value::as_str) {
@@ -2074,7 +2397,10 @@ fn parse_claude_line_inner(val: &Value, include_usage: bool) -> Vec<AgentEvent> 
         "result" => {
             let mut events = Vec::new();
             if include_usage {
-                if let Some(usage_ev) = val.get("usage").and_then(extract_claude_usage) {
+                if let Some(usage_ev) = val
+                    .get("usage")
+                    .and_then(|usage| extract_claude_usage(usage, true))
+                {
                     events.push(usage_ev);
                 }
             }
@@ -2170,6 +2496,9 @@ pub fn parse_opencode_line(line: &str) -> Vec<AgentEvent> {
                 Vec::new()
             }
         }
+        "reasoning" => vec![AgentEvent::Thinking {
+            text: val["part"]["text"].as_str().unwrap_or("").trim().to_owned(),
+        }],
         "tool_use" => {
             let Some(part) = val.get("part") else {
                 return Vec::new();
@@ -2226,6 +2555,7 @@ pub fn parse_opencode_line(line: &str) -> Vec<AgentEvent> {
                         output_tokens,
                         cache_read_tokens,
                         cache_write_tokens,
+                        cumulative: false,
                     });
                 }
             }
@@ -2324,7 +2654,12 @@ mod tests {
                     output_tokens: 2,
                     cache_read_tokens: 3,
                     cache_write_tokens: 4,
+                    cumulative: false,
                 },
+            ),
+            (
+                r#"{"type":"thinking","text":"hmm"}"#,
+                E::Thinking { text: "hmm".into() },
             ),
             (
                 r#"{"type":"completed","summary":"done"}"#,
@@ -2383,6 +2718,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     fn recorded_args_with_opencode(
         adapter_kind: CliKind,
         effort: Option<EffortLevel>,
@@ -2440,10 +2776,12 @@ mod tests {
         args
     }
 
+    #[cfg(unix)]
     fn recorded_args(adapter_kind: CliKind, effort: Option<EffortLevel>) -> String {
         recorded_args_with_opencode(adapter_kind, effort, "opencode/test-model", None)
     }
 
+    #[cfg(unix)]
     fn model_arg_from_recorded(args: &str) -> String {
         let lines: Vec<&str> = args.lines().collect();
         let pos = lines
@@ -2464,7 +2802,7 @@ mod tests {
             cancel_flag: None,
             permission_policy: Default::default(),
             approval_handler: None,
-            delegate_only: false,
+            actor: crate::actor::ActorContext::user(),
         };
         let cwd = std::path::Path::new(".");
         assert!(approve_cli(&ctx, "codex", cwd).is_ok());
@@ -2482,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn exec_delegates_only_three_session_tools_to_dingo() {
+    fn exec_delegates_only_scoped_session_and_board_tools_to_dingo() {
         let config = codex_session_config(
             std::path::Path::new("/tmp/with spaces/dingo"),
             std::path::Path::new("/tmp/dingo.sock"),
@@ -2492,8 +2830,16 @@ mod tests {
         let server = &parsed["mcp_servers"]["dingo_session"];
         assert!(server.get("default_tools_approval_mode").is_none());
         let tools = server["tools"].as_table().unwrap();
-        assert_eq!(tools.len(), 3);
-        for name in ["spawn_subagent", "read_subagent", "project_tests"] {
+        assert_eq!(tools.len(), 4 + crate::store::board::TOOLS.len());
+        for name in [
+            "spawn_subagent",
+            "read_subagent",
+            "project_tests",
+            "create_routine",
+        ]
+        .into_iter()
+        .chain(crate::store::board::TOOLS)
+        {
             assert_eq!(tools[name]["approval_mode"].as_str(), Some("approve"));
         }
     }
@@ -2508,6 +2854,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_resume_receives_session_model_and_optional_effort() {
         let args = recorded_args(CliKind::Codex, Some(EffortLevel::High));
@@ -2520,6 +2867,7 @@ mod tests {
         assert!(!recorded_args(CliKind::Codex, None).contains("model_reasoning_effort"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn opencode_passes_effort_as_variant() {
         let home =
@@ -2553,20 +2901,16 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
         write_opencode_models_cache(&home);
-        let args = recorded_args_with_opencode(
-            CliKind::OpenCode,
-            Some(EffortLevel::Medium),
-            "opencode-go/deepseek-v4.1-flash",
-            Some(&home),
-        );
-        assert_eq!(
-            model_arg_from_recorded(&args),
-            "opencode-go/deepseek-v4.1-flash#high"
-        );
         let adapter = OpenCodeAdapter::new()
             .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
             .with_effort(Some(EffortLevel::Medium))
             .with_home(home.clone());
+        assert_eq!(
+            adapter
+                .resolve_model_arg("opencode-go/deepseek-v4.1-flash")
+                .model_arg,
+            "opencode-go/deepseek-v4.1-flash#high"
+        );
         let notices = adapter.preflight_notices();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("medium"), "{notices:?}");
@@ -2579,14 +2923,14 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
         write_opencode_models_cache(&home);
-        let args = recorded_args_with_opencode(
-            CliKind::OpenCode,
-            Some(EffortLevel::Medium),
-            "opencode-go/deepseek-v4.1-flash#low",
-            Some(&home),
-        );
+        let adapter = OpenCodeAdapter::new()
+            .with_model("opencode-go/deepseek-v4.1-flash#low".to_owned())
+            .with_effort(Some(EffortLevel::Medium))
+            .with_home(home.clone());
         assert_eq!(
-            model_arg_from_recorded(&args),
+            adapter
+                .resolve_model_arg("opencode-go/deepseek-v4.1-flash#low")
+                .model_arg,
             "opencode-go/deepseek-v4.1-flash#low"
         );
         let _ = std::fs::remove_dir_all(&home);
@@ -2597,20 +2941,16 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-empty-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
-        let args = recorded_args_with_opencode(
-            CliKind::OpenCode,
-            Some(EffortLevel::Medium),
-            "opencode-go/deepseek-v4.1-flash",
-            Some(&home),
-        );
-        assert_eq!(
-            model_arg_from_recorded(&args),
-            "opencode-go/deepseek-v4.1-flash"
-        );
         let adapter = OpenCodeAdapter::new()
             .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
             .with_effort(Some(EffortLevel::Medium))
             .with_home(home.clone());
+        assert_eq!(
+            adapter
+                .resolve_model_arg("opencode-go/deepseek-v4.1-flash")
+                .model_arg,
+            "opencode-go/deepseek-v4.1-flash"
+        );
         let notices = adapter.preflight_notices();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("cached model metadata"), "{notices:?}");
@@ -2643,7 +2983,7 @@ mod tests {
         ))
         .expect("parse delegate config");
         assert_eq!(cfg["theme"], "dark");
-        assert_eq!(cfg["permission"]["bash"], "allow");
+        assert_eq!(cfg["permission"]["bash"], "deny");
         assert_eq!(cfg["permission"]["subagent"], "deny");
         assert_eq!(cfg["permission"]["task"], "deny");
         assert_eq!(cfg["permission"]["edit"], "deny");
@@ -2658,14 +2998,142 @@ mod tests {
     }
 
     #[test]
-    fn claude_delegate_only_disallows_edit_write_notebook() {
-        assert_eq!(
-            claude_disallowed_tools_arg(true),
-            Some(("--disallowedTools", "Edit,Write,NotebookEdit"))
+    fn opencode_runtime_config_translates_local_and_remote_mcp_servers() {
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "local-srv".to_owned(),
+            crate::mcp::McpServerConfig {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), "server".to_owned()],
+                env: std::collections::BTreeMap::from([("TOKEN".to_owned(), "x".to_owned())]),
+                ..Default::default()
+            },
         );
-        assert_eq!(claude_disallowed_tools_arg(false), None);
+        servers.insert(
+            "http-srv".to_owned(),
+            crate::mcp::McpServerConfig {
+                transport: Some("http".to_owned()),
+                url: Some("https://example.test/mcp".to_owned()),
+                headers: std::collections::BTreeMap::from([(
+                    "Authorization".to_owned(),
+                    "Bearer t".to_owned(),
+                )]),
+                ..Default::default()
+            },
+        );
+        servers.insert(
+            "sse-srv".to_owned(),
+            crate::mcp::McpServerConfig {
+                transport: Some("sse".to_owned()),
+                url: Some("https://example.test/sse".to_owned()),
+                ..Default::default()
+            },
+        );
+        let cfg: Value =
+            serde_json::from_str(&opencode_runtime_config(None, false, &servers)).expect("parse");
+
+        assert_eq!(cfg["mcp"]["local-srv"]["type"], "local");
+        assert_eq!(
+            cfg["mcp"]["local-srv"]["command"],
+            serde_json::json!(["npx", "-y", "server"])
+        );
+        assert_eq!(cfg["mcp"]["local-srv"]["enabled"], true);
+        assert_eq!(cfg["mcp"]["local-srv"]["environment"]["TOKEN"], "x");
+
+        assert_eq!(cfg["mcp"]["http-srv"]["type"], "remote");
+        assert_eq!(cfg["mcp"]["http-srv"]["url"], "https://example.test/mcp");
+        assert_eq!(cfg["mcp"]["http-srv"]["enabled"], true);
+        assert_eq!(
+            cfg["mcp"]["http-srv"]["headers"]["Authorization"],
+            "Bearer t"
+        );
+
+        assert_eq!(cfg["mcp"]["sse-srv"]["type"], "remote");
+        assert_eq!(cfg["mcp"]["sse-srv"]["url"], "https://example.test/sse");
+        assert_eq!(cfg["mcp"]["sse-srv"]["enabled"], true);
+        assert!(cfg["mcp"]["sse-srv"]["headers"].is_null());
     }
 
+    #[test]
+    fn opencode_runtime_config_preserves_existing_permissions_and_mcp_entries() {
+        let servers = std::collections::BTreeMap::from([(
+            "dingo-srv".to_owned(),
+            crate::mcp::McpServerConfig {
+                url: Some("https://example.test/dingo".to_owned()),
+                transport: Some("http".to_owned()),
+                ..Default::default()
+            },
+        )]);
+        let cfg: Value = serde_json::from_str(&opencode_runtime_config(
+            Some(r#"{"theme":"dark","permission":{"bash":"allow"},"mcp":{"keep":{"type":"local","command":["x"],"enabled":true}}}"#),
+            false,
+            &servers,
+        ))
+        .expect("parse merged");
+        assert_eq!(cfg["theme"], "dark");
+        assert_eq!(cfg["permission"]["bash"], "allow");
+        assert_eq!(cfg["permission"]["subagent"], "deny");
+        assert_eq!(cfg["permission"]["task"], "deny");
+        assert_eq!(cfg["mcp"]["keep"]["type"], "local");
+        assert_eq!(cfg["mcp"]["dingo-srv"]["type"], "remote");
+        assert_eq!(cfg["mcp"]["dingo-srv"]["url"], "https://example.test/dingo");
+    }
+
+    #[test]
+    fn opencode_runtime_config_delegate_only_denies_mutations_with_servers() {
+        let servers = std::collections::BTreeMap::from([(
+            "dingo-srv".to_owned(),
+            crate::mcp::McpServerConfig {
+                command: "echo".to_owned(),
+                ..Default::default()
+            },
+        )]);
+        let cfg: Value = serde_json::from_str(&opencode_runtime_config(
+            Some(r#"{"permission":{"bash":"allow"}}"#),
+            true,
+            &servers,
+        ))
+        .expect("parse delegate config");
+        assert_eq!(cfg["permission"]["bash"], "deny");
+        assert_eq!(cfg["permission"]["subagent"], "deny");
+        assert_eq!(cfg["permission"]["task"], "deny");
+        assert_eq!(cfg["permission"]["edit"], "deny");
+        assert_eq!(cfg["permission"]["write"], "deny");
+        assert_eq!(cfg["permission"]["patch"], "deny");
+        assert_eq!(cfg["mcp"]["dingo-srv"]["type"], "local");
+    }
+
+    #[test]
+    fn opencode_runtime_config_empty_servers_adds_no_mcp_key() {
+        let empty = std::collections::BTreeMap::new();
+        let cfg: Value = serde_json::from_str(&opencode_runtime_config(None, false, &empty))
+            .expect("parse empty");
+        assert!(cfg.get("mcp").is_none());
+        assert_eq!(cfg["permission"]["subagent"], "deny");
+    }
+
+    #[test]
+    fn claude_delegate_only_disallows_edit_write_notebook() {
+        let (flag, tools) = claude_disallowed_tools_arg(true).expect("delegate-only flags");
+        assert_eq!(flag, "--disallowedTools");
+        for tool in ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(
+                tools.split(',').any(|t| t == tool),
+                "{tool} missing: {tools}"
+            );
+        }
+        assert_eq!(claude_disallowed_tools_arg(false), None);
+        let (flag, allowed) = claude_allowed_tools_arg(true).expect("delegate allowlist");
+        assert_eq!(flag, "--allowedTools");
+        assert!(!allowed.contains("Bash"), "{allowed}");
+        assert!(
+            allowed.contains("mcp__dingo_session__spawn_subagent"),
+            "{allowed}"
+        );
+        assert_eq!(claude_allowed_tools_arg(false), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn claude_and_agy_pass_configured_effort_flag() {
         for kind in [CliKind::Claude, CliKind::Agy] {
@@ -2722,6 +3190,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 5,
                     cache_write_tokens: 0,
+                    cumulative: true,
                 },
                 AgentEvent::Completed {
                     summary: Some("DONE".to_owned())
@@ -2834,6 +3303,7 @@ mod tests {
                 output_tokens: 350,
                 cache_read_tokens: 40_000,
                 cache_write_tokens: 500,
+                cumulative: false,
             },
             AgentEvent::Completed {
                 summary: Some("Done".to_owned()),
@@ -2907,6 +3377,7 @@ mod tests {
                     output_tokens: 84,
                     cache_read_tokens: 0,
                     cache_write_tokens: 52_713,
+                    cumulative: true,
                 },
                 AgentEvent::Completed {
                     summary: Some("OK".to_owned()),
@@ -2965,6 +3436,7 @@ mod tests {
                     output_tokens: 2,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    cumulative: false,
                 },
                 AgentEvent::Completed { summary: None }
             ]
@@ -2985,6 +3457,134 @@ mod tests {
         let args = resolve_agy_permission_args(None);
         assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert_eq!(args, vec!["--mode", "accept-edits"]);
+    }
+
+    #[test]
+    fn agy_delegate_only_alpha_runs_in_plan_mode_even_in_auto() {
+        let ctx = |actor: crate::actor::ActorContext| crate::tools::ToolRunContext {
+            run_id: "agy".to_owned(),
+            data_dir: std::path::PathBuf::from("."),
+            project_root: std::path::PathBuf::from("."),
+            read_only: false,
+            actor,
+            max_tool_calls: 1,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler: None,
+        };
+        let alpha = resolve_agy_permission_args(Some(&ctx(crate::actor::ActorContext::alpha())));
+        assert_eq!(alpha, vec!["--mode", "plan"]);
+        let user = resolve_agy_permission_args(Some(&ctx(crate::actor::ActorContext::user())));
+        assert_eq!(user, vec!["--dangerously-skip-permissions"]);
+    }
+
+    fn delegate_ctx(handler: bool) -> crate::tools::ToolRunContext {
+        let approval_handler: Option<crate::permissions::ApprovalCallback> =
+            handler.then(|| Arc::new(|_: crate::permissions::ApprovalRequest| true) as _);
+        crate::tools::ToolRunContext {
+            run_id: "alpha-run".to_owned(),
+            data_dir: PathBuf::from("/data/dingo"),
+            project_root: PathBuf::from("."),
+            read_only: false,
+            actor: crate::actor::ActorContext::alpha(),
+            max_tool_calls: 4,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler,
+        }
+    }
+
+    #[test]
+    fn delegate_only_alpha_gets_dispatch_endpoint_without_daemon() {
+        let exe = std::path::Path::new("/bin/dingo");
+        let cwd = std::path::Path::new(".");
+        let (registration, server) = delegate_endpoint(&delegate_ctx(false), exe, cwd)
+            .expect("daemon-less Alpha must keep a delegation endpoint");
+        assert!(registration.is_none());
+        assert_eq!(server.command, "/bin/dingo");
+        assert_eq!(server.args, vec!["delegate-tools", "alpha-run"]);
+        assert_eq!(server.env["DINGO_DATA_DIR"], "/data/dingo");
+
+        let codex = codex_delegate_config(&server);
+        assert!(codex.starts_with("mcp_servers.dingo_session={command=\"/bin/dingo\""));
+        assert!(codex.contains(r#"args=["delegate-tools","alpha-run"]"#));
+        assert!(codex.contains(r#"env={DINGO_DATA_DIR="/data/dingo"}"#));
+        assert!(codex.contains(r#"spawn_subagent={approval_mode="approve"}"#));
+
+        // Daemon turns keep the scoped session registry when the socket is live.
+        #[cfg(unix)]
+        {
+            let short = uuid::Uuid::new_v4().simple().to_string();
+            let socket_dir =
+                std::path::PathBuf::from("/tmp").join(format!("dg-del-{}", &short[..8]));
+            std::fs::create_dir_all(&socket_dir).unwrap();
+            let _listener =
+                std::os::unix::net::UnixListener::bind(crate::server::socket_path(&socket_dir))
+                    .unwrap();
+            let mut daemon_ctx = delegate_ctx(true);
+            daemon_ctx.data_dir = socket_dir.clone();
+            let (registration, server) = delegate_endpoint(&daemon_ctx, exe, cwd).unwrap();
+            assert!(registration.is_some());
+            assert_eq!(server.args[0], "session-tools");
+            // A local turn (no approval handler) must not be routed to the daemon socket even
+            // when one is running: its scoped session lives in this process.
+            let mut local_ctx = delegate_ctx(false);
+            local_ctx.data_dir = socket_dir.clone();
+            let (registration, server) = delegate_endpoint(&local_ctx, exe, cwd).unwrap();
+            assert!(registration.is_none());
+            assert_eq!(server.args[0], "delegate-tools");
+            let _ = std::fs::remove_dir_all(&socket_dir);
+        }
+
+        // Read-only and Ask-without-approver runs get no unattended spawn path.
+        let mut read_only = delegate_ctx(false);
+        read_only.read_only = true;
+        assert!(delegate_endpoint(&read_only, exe, cwd).is_none());
+        let mut ask = delegate_ctx(false);
+        ask.permission_policy.mode = PermissionMode::Ask;
+        assert!(delegate_endpoint(&ask, exe, cwd).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_delegate_only_prompt_uses_tracked_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dingo-agy-delegate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("args.txt");
+        let bin = dir.join("fake-agy");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = crate::tools::ToolRunContext {
+            run_id: "alpha-agy".to_owned(),
+            data_dir: dir.join("data"),
+            project_root: dir.clone(),
+            read_only: false,
+            max_tool_calls: 4,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler: None,
+            actor: crate::actor::ActorContext::alpha(),
+        };
+        let _guard = crate::tools::enter_run_context(ctx);
+        let req = AdapterRequest {
+            prompt: "TASK".to_owned(),
+            working_dir: dir.clone(),
+            role_instructions: None,
+        };
+        let _ = AgyAdapter::with_binary(bin).run(&req, &mut |_| {});
+        let args = std::fs::read_to_string(&out).unwrap();
+        assert!(args.contains("--mode\nplan\n"), "{args}");
+        assert!(
+            args.contains(r#"${DINGO_BIN:-dingo}" dispatch --parent "$DINGO_RUN_ID""#),
+            "{args}"
+        );
+        assert!(args.contains("TASK"), "{args}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3009,6 +3609,7 @@ mod tests {
                     output_tokens,
                     cache_read_tokens,
                     cache_write_tokens,
+                    ..
                 } => Some((
                     *input_tokens,
                     *output_tokens,
@@ -3044,6 +3645,7 @@ mod tests {
         assert!(matches!(pf, AdapterError::ProcessFailed { .. }));
     }
 
+    #[cfg(unix)]
     #[test]
     fn streaming_command_handles_invalid_utf8_without_dropping_events() {
         let mut cmd = Command::new("sh");
@@ -3073,6 +3675,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn streaming_command_enforces_wall_timeout_and_cleans_up_children() {
         let mut cmd = Command::new("sh");
@@ -3096,6 +3699,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
+    #[cfg(unix)]
     #[test]
     fn streaming_command_enforces_idle_timeout() {
         let mut cmd = Command::new("sh");
@@ -3136,5 +3740,133 @@ mod tests {
         let _a = adapter_for_with_model(CliKind::Antigravity, Some("gemini-4-neon-high"));
         assert_eq!(std::env::var("DINGO_CLAUDE_MODEL").ok(), before_claude);
         assert_eq!(std::env::var("DINGO_ANTIGRAVITY_MODEL").ok(), before_ag);
+    }
+
+    fn thinking(text: &str) -> AgentEvent {
+        AgentEvent::Thinking {
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn claude_thinking_blocks_become_thinking_events_beside_the_answer() {
+        let events = parse_claude_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":" Weigh both. ","signature":"s"},{"type":"thinking","thinking":"","signature":"s"},{"type":"redacted_thinking","data":"x"},{"type":"text","text":"OK"}]}}"#,
+        );
+        assert_eq!(
+            events,
+            vec![
+                thinking("Weigh both."),
+                thinking(""),
+                thinking(""),
+                AgentEvent::TextDelta {
+                    text: "OK".to_owned()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_and_codex_reasoning_become_thinking_events() {
+        assert_eq!(
+            parse_opencode_line(
+                r#"{"type":"reasoning","part":{"type":"reasoning","text":"Mixed box is AA."}}"#
+            ),
+            vec![thinking("Mixed box is AA.")]
+        );
+        for (item, expected) in [
+            (r#"{"type":"reasoning","text":"**Plan**"}"#, "**Plan**"),
+            (
+                r#"{"type":"reasoning","summary":["One","Two"]}"#,
+                "One\n\nTwo",
+            ),
+            (
+                r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"One"}]}"#,
+                "One",
+            ),
+            (
+                r#"{"type":"reasoning","summary":[],"encrypted_content":"gAAAA"}"#,
+                "",
+            ),
+        ] {
+            let line = format!(r#"{{"type":"item.completed","item":{item}}}"#);
+            assert_eq!(parse_codex_line(&line), vec![thinking(expected)], "{item}");
+        }
+    }
+
+    #[test]
+    fn usage_says_whether_it_sums_several_requests() {
+        let cumulative = |events: &[AgentEvent]| {
+            events.iter().find_map(|e| match e {
+                AgentEvent::Usage { cumulative, .. } => Some(*cumulative),
+                _ => None,
+            })
+        };
+        let assistant = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":2,"cache_read_input_tokens":100,"output_tokens":5},"content":[]}}"#;
+        let result = r#"{"type":"result","result":"OK","usage":{"input_tokens":9,"cache_read_input_tokens":900,"output_tokens":50}}"#;
+        assert_eq!(cumulative(&parse_claude_line(assistant)), Some(false));
+        assert_eq!(cumulative(&parse_claude_line(result)), Some(true));
+
+        let mut parser = ClaudeStreamParser::default();
+        let mut events = parser.parse_line(assistant);
+        events.extend(parser.parse_line(result));
+        let usage: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+            .collect();
+        assert_eq!(
+            usage.len(),
+            1,
+            "the turn total must not replace the request"
+        );
+        assert_eq!(cumulative(&events), Some(false));
+
+        assert_eq!(
+            cumulative(&parse_codex_line(
+                r#"{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":25}}"#
+            )),
+            Some(true)
+        );
+        // Per-request usage keeps the JSON that older readers know.
+        let json = serde_json::to_string(
+            events
+                .iter()
+                .find(|e| matches!(e, AgentEvent::Usage { .. }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!json.contains("cumulative"), "{json}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_and_opencode_are_asked_for_readable_thinking() {
+        let claude = recorded_args(CliKind::Claude, None);
+        let lines: Vec<&str> = claude.lines().collect();
+        let at = lines.iter().position(|l| *l == "--settings").expect("flag");
+        assert_eq!(lines[at + 1], r#"{"showThinkingSummaries":true}"#);
+        let opencode = recorded_args(CliKind::OpenCode, None);
+        assert!(opencode.lines().any(|l| l == "--thinking"), "{opencode}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thinking_counts_as_activity_for_the_idle_timeout() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"for i in 1 2 3 4 5; do echo '{"type":"reasoning","part":{"text":"still on it"}}'; sleep 0.3; done"#)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut thoughts = 0;
+        run_streaming_command_with_timeouts(
+            "sh",
+            cmd,
+            None,
+            Some(Duration::from_millis(900)),
+            parse_opencode_line,
+            &mut |event| thoughts += usize::from(event == thinking("still on it")),
+        )
+        .expect("a model that keeps thinking is not idle");
+        assert_eq!(thoughts, 5);
     }
 }

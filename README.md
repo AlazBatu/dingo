@@ -1,15 +1,10 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dingo-mark-dark.svg" />
-  <img src="docs/assets/dingo-mark-light.svg" alt="Dingo logo" width="172" />
-</picture>
-
 # dingo
 
 <p>
   <strong>Run multiple coding agents in parallel from one local daemon.</strong><br />
-  Claude Code, Codex, OpenCode, Antigravity, and direct API models in isolated git worktrees, with a native TUI and a local Web UI.
+  Claude Code, Codex, OpenCode, Antigravity, and direct API models in isolated git worktrees, with a native TUI, a desktop app, and a local Web UI.
 </p>
 
 [![Last Commit](https://img.shields.io/github/last-commit/AlazBatu/dingo/main?style=flat-square&logo=github)](https://github.com/AlazBatu/dingo/commits/main)
@@ -18,17 +13,12 @@
 
 </div>
 
-<div align="center">
-  <img src="docs/assets/web-ui-light.png" alt="Dingo Web UI showing light theme, project backlog rail, session todo rail, live transcript, and multi-role agent graph" width="100%" />
-  <p><em>Local Web UI (<code>dingo web</code>) in light theme with the project backlog rail, session todos, and the multi-role agent graph.</em></p>
-</div>
-
-Dingo is a local orchestrator for coding CLIs. It runs Claude Code, OpenCode, Codex, Antigravity/`agy`, and direct provider backends behind one adapter contract, each task in its own git worktree with per-turn checkpoints. A project test and lint gate must exit `0` before a branch becomes eligible for review or merge. State lives in SQLite on your machine, and you drive the work from a native `ratatui` TUI or a loopback-only Web UI. The goal is simple: hand several agents real tasks in one repository, inspect the diff, and keep the changes that passed.
+Alpha coordinates coding agents locally in Dingo. It runs Claude Code, OpenCode, Codex, Antigravity/`agy`, and direct provider backends behind one adapter contract, each task in its own git worktree with per-turn checkpoints. A project test and lint gate must exit `0` before a branch becomes eligible for review or merge. State lives in SQLite on your machine, and you drive the work from the Dingo Desktop app, a native `ratatui` TUI, a loopback-only Web UI, or the CLI. The goal is simple: hand several agents real tasks in one repository, inspect the diff, and keep the changes that passed.
 
 ## How it works
 
 ```
-task (TUI, Web UI, CLI, schedule, or workflow)
+task (Desktop UI, TUI, Web UI, CLI, schedule, or workflow)
   │
   ▼
 .dingo/config.toml ──► role routing: worker / planner / reviewer
@@ -44,19 +34,78 @@ run test + lint commands ──► exit 0 gate ──► review ──► merge 
 dingo merge <run-id> · dingo pr create <run-id> · --auto-merge (opt-in)
 ```
 
-Runtime data and worktrees go to `~/.local/share/dingo/` unless `DINGO_HOME` points elsewhere. The daemon listens on a Unix socket; `dingo web` binds only to `127.0.0.1`.
+Runtime data and worktrees go to `~/.local/share/dingo/` unless `DINGO_HOME` points elsewhere. The daemon listens on a local IPC endpoint: a Unix socket on macOS/Linux and a local named pipe on Windows. `dingo web` binds only to `127.0.0.1` (default port `7878`).
 
-## Quick start
+## Quick start: Desktop app
 
-Requirements: Rust 1.80 or newer, Git, and at least one installed coding CLI or configured provider API key. Release tarballs are not published yet, so build from a checkout:
+The Desktop app is a Tauri shell that ships Dingo's CLI as a sidecar. Installed users do **not** need Rust, `dingo` on `PATH`, or `DINGO_BIN`: the app starts `dingo web` on loopback and opens it in a native window. You still need Git and at least one agent backend (an installed coding CLI or a provider API key).
+
+### 1. Get a build
+
+No releases are published yet. Build artifacts are **not** downloadable from GitHub Releases, and installers are unsigned by default.
+
+- **Use a CI artifact:** open the repository's **Actions** tab, run the manual **Package (manual)** workflow (`package.yml`) from `main`, then download the `dingo-packages-all` artifact from that run. Artifacts are kept for 14 days and contain desktop bundles (`-unsigned` or `-signed` in the filename), CLI archives, `SIGNING-STATUS.txt`, and `SHA256SUMS.txt`. The workflow uploads artifacts only; it never creates a release or tag.
+- **Build locally:** requires Rust 1.92+ and Tauri CLI v2. From the repository root run:
+
+  ```sh
+  cd desktop
+  cargo tauri build
+  ```
+
+  Output paths and platform prerequisites are listed in [Desktop app](desktop/README.md#package).
+
+### 2. Install and launch
+
+- **macOS:** open the `.dmg`, drag `Dingo.app` to Applications, and launch it. Distributors should sign and notarize macOS builds; unsigned builds are blocked by Gatekeeper. Intel and Apple Silicon bundles are built per architecture; there is no universal bundle.
+- **Windows:** run the NSIS `-setup.exe` installer. It uses the WebView2 bootstrapper if the runtime is missing. Distributors should code-sign Windows installers; unsigned installers can trigger SmartScreen. Windows packaging and launch have not been exercised on a real Windows machine in this workspace; CI only formats, checks, and tests the desktop crate on `windows-latest`.
+- **Linux:** install the `.deb` with your package manager, or make the `.AppImage` executable and run it. Linux packaging and launch have not been exercised on a real Linux machine in this workspace; CI only formats, checks, and tests the desktop crate on `ubuntu-latest`.
+
+### 3. First project and agent
+
+On first launch the **Welcome to Dingo** wizard opens:
+
+1. **Project:** enter the absolute path to a local git repository. Worktrees and merges require git.
+2. **Agent:** choose a configured backend. If none is ready, open **Provider setup** and either **Sign in** with an installed CLI or use **Add API key** for a supported provider, then click **Check status** or **Refresh**. Missing CLIs must be installed first.
+3. Click a scenario card or **Open workspace**, then describe the task in the composer and send it. Later sessions can be started from the welcome view or **New session**.
+
+### 4. Recovery
+
+- If the app shows **Dingo başlatılamadı**, read the hint and click **Yeniden Dene** (Retry). **Tanılamayı Kopyala** copies diagnostics, and **Teknik ayrıntılar** shows the server output, resolved sidecar path, `PATH`, and discovered `git`.
+- If the sidecar did not start, inspect the server output, close any other Dingo processes, and relaunch the app.
+- Closing the window terminates the sidecar. Daemon runs otherwise survive disconnects: closing a TUI or browser leaves daemon runs alive, and startup recovers stale runs. Run `dingo doctor` if you also have the CLI installed on `PATH`.
+
+### Desktop limitations
+
+- No published releases, code-signed installers (unless the package workflow is run with signing secrets), notarization, auto-update, tray icon, native menu extras, deep links, or protocol handlers.
+- Checksums in the artifact verify integrity only, not authenticity. Linux packages and CLI archives are always unsigned.
+- External CLI adapters keep their own approval modes; they do not inherit Dingo's `deny_bash` or `deny_paths` rules.
+- The desktop window only talks to loopback `dingo web`; it never exposes the server on the network.
+
+## Quick start: CLI
+
+Requirements: Rust 1.80 or newer, Git, and at least one installed coding CLI or configured provider API key. Release tarballs are not published yet, so build from a checkout.
+
+macOS / Linux:
 
 ```bash
 ./scripts/install-local.sh    # builds release binary into ~/.cargo/bin/dingo
-dingo init                    # create .dingo/config.toml
+dingo init                    # create .dingo/config.toml and role templates
 dingo                         # start the daemon if needed, open the TUI
 dingo web                     # serve the Web UI on http://127.0.0.1:7878/
 dingo doctor                  # check CLIs, OAuth tokens, daemon, SQLite, config, Git
 ```
+
+Windows (PowerShell):
+
+```powershell
+cargo build --release -p dingo-cli
+.\target\release\dingo.exe init
+.\target\release\dingo.exe
+.\target\release\dingo.exe web
+.\target\release\dingo.exe doctor
+```
+
+Or install the CLI with `cargo install --path crates/dingo-cli` and run `dingo` from `%USERPROFILE%\.cargo\bin`. On Windows, Dingo runs shell commands through `cmd.exe /D /C`; hooks use `cmd /C` instead of `sh -c`.
 
 `dingo doctor` reports failures across adapter binaries, OAuth credentials, daemon state, the SQLite store, project config, and whether the main checkout has uncommitted paths.
 
@@ -86,6 +135,34 @@ External CLI adapters (`claude`, `opencode`, `codex`, `agy`) run the vendor CLI'
 
 Defaults favor the external CLIs: `worker = OpenCode`, `reviewer = Claude`. External CLI subprocesses do not inherit Dingo's `deny_bash` or `deny_paths` rules; containment there relies on the worktree, the vendor approval mode, and the sandbox when enabled.
 
+### Compatible providers and role routing
+
+In Settings, open Providers and expand **OpenAI-compatible profiles**. Choose Groq, Gemini, LM Studio, Ollama, vLLM or a custom Chat Completions server that supports tools. Enter the API base URL and an exact model ID. Dingo appends `/chat/completions`. HTTP is allowed only on loopback. A profile ID stays bound to its address, so use a new ID when moving servers.
+
+For a profile named `team`, store the key in macOS Keychain through the form or set `DINGO_TEAM_API_KEY` in the daemon environment. Dingo keeps profile credentials separate from the default OpenAI key. In Pack routing, choose OpenAI and select `@team/vendor/model` for a profile whose model ID is `vendor/model`.
+
+Delegated tasks use the selected role's default. To approve ordered backups, add a table like this to `.dingo/config.toml` and replace the example routes with your own.
+
+```toml
+[defaults.role_fallbacks]
+Hunter = ["openai:@team/vendor/model", "ollama:local-model"]
+Alpha = []
+```
+
+A role list replaces the legacy `defaults.fallback_workers` list. An empty list disables fallback for that role. Dingo tries backups for eligible provider failures, including rate limits and timeouts. Cancellation stops the run. The sidebar shows local input and output tokens for the last five hours and seven days. Live provider quotas appear separately where supported.
+
+### Bot profiles and memory
+
+Use the local web API to create a profile via `POST /api/bots` with a body such as
+
+```json
+{"action":"save","id":"audit","profile":{"name":"Audit","role":"planner","read_only":true,"instructions":"Check for regressions."}}
+```
+
+Pass `"bot_id":"audit"` with `prompt` and `project_root` to `POST /api/runs` to start independent sessions with that identity. `GET /api/bots?id=audit` returns its revisions. Include the active revision ID as `base` when saving changes. A running turn keeps its revision. The next turn picks up new instructions.
+
+Project notes are shared by bots in the project. Bot notes follow one identity across projects. Bot-project notes apply only to that identity in that project. Global notes are shared everywhere. When automatic capture is enabled, Dingo extracts lessons locally and labels them in Memory. The default character budget is 6,000. Dingo archives older unpinned lessons as the budget fills.
+
 ## CLI
 
 `dingo --help` lists every command. The main surface:
@@ -103,7 +180,7 @@ Built-in workflow templates include `egm`, `plan-build`, `council`, `best-of-n`,
 
 The Web UI (`dingo web`) serves an embedded three-column workspace with sessions, chat, agents, branch diff, checks, memory, merge queue, permission approvals, provider keys, and workflow template editing. It binds to `127.0.0.1`, validates `Host` and `Origin` headers, and renders dynamic text without `innerHTML`.
 
-## Verification
+## Contributor verification
 
 Run before sending a change:
 
@@ -112,10 +189,25 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 crates/dingo-cli/tests/workspace.py   # optional Playwright Web UI check
+python3 scripts/ci/check_web_ui.py            # static Web UI check (no innerHTML)
 ```
+
+Desktop crate checks:
+
+```bash
+cargo fmt --manifest-path desktop/Cargo.toml -- --check
+cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path desktop/Cargo.toml
+```
+
+CI runs the root checks and native CLI/daemon/web/sidecar smoke tests on Linux, macOS, and Windows, plus the desktop checks and Web UX regression. See [CI and packaging workflows](.github/workflows/README.md) for jobs, artifact names, and signing gates.
 
 ## Documentation
 
+- [Desktop app](desktop/README.md)
+- [CI and packaging workflows](.github/workflows/README.md)
+- [Website](website/README.md)
+- [Agent instructions](AGENTS.md)
 - [Architecture: Core](docs/decisions/0001-core-architecture.md)
 - [Architecture: Subscription OAuth Providers](docs/decisions/0002-subscription-oauth-providers.md)
 - [Architecture: Daemon and Subagent TUI](docs/decisions/0003-daemon-and-subagent-tui.md)

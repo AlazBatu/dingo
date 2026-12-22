@@ -7,7 +7,7 @@ use dingo_core::engine::RunStatus;
 use dingo_core::server::compute_cache_hit_pct;
 use dingo_core::store::{RunRecord, TodoItem, TodoStatus, UsageRow, UsageScope};
 
-use std::os::unix::net::UnixStream;
+use dingo_core::transport::LocalStream;
 
 use dingo_core::config::{
     clamp_auto_compact_threshold_pct, load_role_instructions, resolve_context_window_for_model,
@@ -99,7 +99,7 @@ pub(crate) fn format_tasks_lines(
     )];
     lines.push(format!(
         "  {:<9} {:<8} {:<16} {:<13} {:<9} TASK",
-        "KIND", "ID", "ROLE", "WORKER", "STATUS"
+        "KIND", "ID", "ROLE", "BACKEND", "STATUS"
     ));
     let mut rows = 0usize;
     for (run, depth) in descendants {
@@ -109,7 +109,10 @@ pub(crate) fn format_tasks_lines(
             "  {:<9} {:<8} {:<16} {:<13} {:<9} {}",
             "subagent",
             short_id(&run.id),
-            truncate(&format!("{indent}{}", run.role_name), 16),
+            truncate(
+                &format!("{indent}{}", dingo_core::role_display_name(&run.role_name)),
+                16
+            ),
             run.worker.to_string(),
             run_state_label(run.status),
             truncate(&run.prompt, 48),
@@ -175,7 +178,7 @@ pub(crate) fn push_usage_lines(state: &mut AttachState, scope: UsageScope, rows:
 }
 
 /// `/tasks`: renders from cached runs/todos immediately; requests todos when not cached yet.
-pub(crate) fn show_tasks(state: &mut AttachState, writer: &mut UnixStream) {
+pub(crate) fn show_tasks(state: &mut AttachState, writer: &mut LocalStream) {
     let Some((root_idx, descendants)) =
         collect_root_and_descendants(&state.runs, state.selected_idx)
     else {
@@ -464,6 +467,10 @@ mod tests {
     fn run(id: &str, parent: Option<&str>, status: RunStatus) -> RunRecord {
         RunRecord {
             routing: None,
+            bot_id: None,
+            bot_revision_id: None,
+            project_id: None,
+            trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(ToOwned::to_owned),
             role_name: "worker".to_owned(),
@@ -479,6 +486,7 @@ mod tests {
             cache_write_tokens: 0,
             session_id: None,
             compacted_context: None,
+            context_used: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,

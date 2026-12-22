@@ -16,39 +16,34 @@ need() {
   command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"
 }
 
-detect_target() {
+detect_platform() {
   os="$(uname -s)"
-  arch="$(uname -m)"
-
   case "$os" in
-    Darwin)
-      case "$arch" in
-        arm64|aarch64) printf '%s' 'aarch64-apple-darwin' ;;
-        x86_64|amd64) printf '%s' 'x86_64-apple-darwin' ;;
-        *) fail "unsupported macOS architecture: $arch" ;;
-      esac
-      ;;
-    Linux)
-      case "$arch" in
-        aarch64|arm64) printf '%s' 'aarch64-unknown-linux-musl' ;;
-        x86_64|amd64) printf '%s' 'x86_64-unknown-linux-musl' ;;
-        *) fail "unsupported Linux architecture: $arch" ;;
-      esac
-      ;;
-    *)
-      fail "unsupported operating system: $os (macOS and Linux only)"
-      ;;
+    Darwin) printf '%s' 'macos' ;;
+    Linux) printf '%s' 'linux' ;;
+    *) fail "unsupported operating system: $os (macOS and Linux only)" ;;
   esac
 }
 
-target="$(detect_target)"
+detect_arch() {
+  arch="$(uname -m)"
+  case "$arch" in
+    arm64|aarch64) printf '%s' 'aarch64' ;;
+    x86_64|amd64) printf '%s' 'x86_64' ;;
+    *) fail "unsupported architecture: $arch (arm64 and x86_64 only)" ;;
+  esac
+}
+
+platform="$(detect_platform)"
+arch="$(detect_arch)"
+archive_name="dingo-cli-${VERSION}-${platform}-${arch}-unsigned.tar.gz"
 
 if [ -n "${DINGO_TARBALL_URL:-}" ]; then
   url="$DINGO_TARBALL_URL"
 elif [ "$VERSION" = "latest" ]; then
-  url="$BASE_URL/latest/dingo-${target}.tar.gz"
+  url="$BASE_URL/latest/$archive_name"
 else
-  url="$BASE_URL/download/v${VERSION}/dingo-${VERSION}-${target}.tar.gz"
+  url="$BASE_URL/download/v${VERSION}/$archive_name"
 fi
 
 if [ -n "${DINGO_INSTALL_DIR:-}" ]; then
