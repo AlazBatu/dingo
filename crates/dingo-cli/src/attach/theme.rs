@@ -271,16 +271,19 @@ mod tests {
         .unwrap();
 
         assert!(load_collapsed_projects(&dir).is_empty());
-        let roots = HashSet::from([
-            PathBuf::from("/tmp/beta"),
-            PathBuf::from("/tmp/alpha"),
-            PathBuf::from("relative/path"),
-        ]);
+        let alpha = std::env::temp_dir().join("dingo-alpha");
+        let beta = std::env::temp_dir().join("dingo-beta");
+        let mut expected_sorted = vec![
+            alpha.to_string_lossy().into_owned(),
+            beta.to_string_lossy().into_owned(),
+        ];
+        expected_sorted.sort();
+        let roots = HashSet::from([beta.clone(), alpha.clone(), PathBuf::from("relative/path")]);
         save_collapsed_projects(&dir, &roots);
 
         assert_eq!(
             load_collapsed_projects(&dir),
-            HashSet::from([PathBuf::from("/tmp/alpha"), PathBuf::from("/tmp/beta")]),
+            HashSet::from([alpha.clone(), beta.clone()]),
             "only absolute project roots survive"
         );
         let raw = fs::read_to_string(dir.join("ui-state.json")).unwrap();
@@ -290,8 +293,11 @@ mod tests {
         assert_eq!(
             map.get(COLLAPSED_PROJECTS_KEY)
                 .and_then(|v| v.as_array())
-                .map(|items| items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()),
-            Some(vec!["/tmp/alpha", "/tmp/beta"])
+                .map(|items| items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()),
+            Some(expected_sorted)
         );
 
         // Saving again keeps the other keys and can clear the collapse set.
@@ -314,11 +320,9 @@ mod tests {
         assert!(load_collapsed_projects(&dir).is_empty());
         assert_eq!(load_theme(&dir), None);
         // Writing over a corrupt file starts from an empty map instead of failing.
-        save_collapsed_projects(&dir, &HashSet::from([PathBuf::from("/tmp/alpha")]));
-        assert_eq!(
-            load_collapsed_projects(&dir),
-            HashSet::from([PathBuf::from("/tmp/alpha")])
-        );
+        let alpha = std::env::temp_dir().join("dingo-alpha");
+        save_collapsed_projects(&dir, &HashSet::from([alpha.clone()]));
+        assert_eq!(load_collapsed_projects(&dir), HashSet::from([alpha]));
         let _ = fs::remove_dir_all(&dir);
     }
 

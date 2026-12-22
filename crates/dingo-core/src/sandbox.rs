@@ -306,6 +306,7 @@ pub fn ensure_sandbox_supported(mode: SandboxMode) -> Result<(), String> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn mode_str(mode: SandboxMode) -> &'static str {
     match mode {
         SandboxMode::Off => "off",

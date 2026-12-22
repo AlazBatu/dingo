@@ -4,8 +4,8 @@ set -eu
 # Dingo installer for macOS and Linux (arm64 and x86_64).
 # Downloads a release tarball and installs the dingo binary atomically.
 
-BASE_URL="${DINGO_BASE_URL:-https://dingo.baturella.com/releases}"
-VERSION="${DINGO_VERSION:-latest}"
+BASE_URL="${DINGO_BASE_URL:-https://github.com/AlazBatu/dingo/releases}"
+VERSION="${DINGO_VERSION:-0.1.0-beta.1}"
 
 fail() {
   printf 'dingo-install: %s\n' "$1" >&2
@@ -28,7 +28,7 @@ detect_platform() {
 detect_arch() {
   arch="$(uname -m)"
   case "$arch" in
-    arm64|aarch64) printf '%s' 'aarch64' ;;
+    arm64|aarch64) printf '%s' 'arm64' ;;
     x86_64|amd64) printf '%s' 'x86_64' ;;
     *) fail "unsupported architecture: $arch (arm64 and x86_64 only)" ;;
   esac
