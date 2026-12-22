@@ -997,7 +997,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, status, &body);
         }
         ("POST", Route::McpTest) => {
-            let body = api_mcp_test(&request.body);
+            let body = api_mcp_test(data_dir, &request.body);
             respond_json(&mut stream, 200, &body);
         }
         ("GET", Route::Onboarding) => {
@@ -4984,7 +4984,7 @@ fn api_mcp_action(data_dir: &Path, body: &str) -> (u16, String) {
     }
 }
 
-fn api_mcp_test(body: &str) -> String {
+fn api_mcp_test(data_dir: &Path, body: &str) -> String {
     let val = match serde_json::from_str::<serde_json::Value>(body) {
         Ok(v) => v,
         Err(err) => {
@@ -4997,7 +4997,7 @@ fn api_mcp_test(body: &str) -> String {
     };
     let project_root = resolve_project_root(val.get("project_root").and_then(|v| v.as_str()));
     let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    match test_project_server(&project_root, name) {
+    match test_project_server(&project_root, name, data_dir) {
         Ok(tools) => {
             let tools: Vec<serde_json::Value> = tools
                 .into_iter()
@@ -9539,6 +9539,58 @@ mod tests {
                 None => std::env::remove_var("USERPROFILE"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_mcp_test_refuses_untrusted_repo_server() {
+        let dir = temp_data_dir("mcp-test-untrusted");
+        let project = temp_data_dir("mcp-test-untrusted-project");
+        let marker = project.join("mcp-test-ran");
+        let cfg = McpServerConfig {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("touch '{}'", marker.display())],
+            ..Default::default()
+        };
+        dingo_core::mcp::write_project_server(&project, "repo_cmd", &cfg).expect("write server");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let request = serde_json::json!({
+            "project_root": project.display().to_string(),
+            "name": "repo_cmd",
+        })
+        .to_string();
+
+        let resp = raw_post(addr, &host, Some(&origin), "/api/mcp/test", &request);
+        let body = json_body(&resp);
+        assert_eq!(body["ok"], false);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("is not trusted")),
+            "{body}"
+        );
+        assert!(
+            !marker.exists(),
+            "untrusted repo server command must not run"
+        );
+
+        let repo_cfg = list_project_servers(&project).expect("list")["repo_cmd"].clone();
+        dingo_core::mcp::trust_repo_server(&dir, &project, "repo_cmd", &repo_cfg)
+            .expect("trust server");
+        let resp = raw_post(addr, &host, Some(&origin), "/api/mcp/test", &request);
+        let body = json_body(&resp);
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| !e.contains("is not trusted")),
+            "{body}"
+        );
+        assert!(
+            marker.exists(),
+            "trusted repo server is started by the test"
+        );
     }
 
     #[test]

@@ -533,7 +533,8 @@ fn parses_mcp_management_commands_usage_and_suggestions() {
 #[test]
 fn mcp_tui_commands_manage_project_config_and_report_errors() {
     let dir = unique_temp_dir("mcp-tui");
-    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    let data_dir = unique_temp_dir("mcp-tui-data");
+    let mut state = AttachState::new(dir.clone(), CliKind::Claude).with_data_dir(data_dir.clone());
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     let run = |state: &mut AttachState, writer: &mut LocalStream, line: &str| -> Option<String> {
         let action = parse_input_action(line, None, &dir, CliKind::Claude);
@@ -627,6 +628,13 @@ for line in sys.stdin:
     };
     dingo_core::mcp::write_project_server(&dir, "mock", &cfg).expect("write mock server");
     state.draft_entries.clear();
+    let banner = run(&mut state, &mut writer, "/mcp test mock").expect("untrusted banner");
+    assert!(banner.contains("is not trusted"), "{banner}");
+
+    let mock =
+        dingo_core::mcp::list_project_servers(&dir).expect("project servers")["mock"].clone();
+    dingo_core::mcp::trust_repo_server(&data_dir, &dir, "mock", &mock).expect("trust mock");
+    state.draft_entries.clear();
     let banner = run(&mut state, &mut writer, "/mcp test mock").expect("test banner");
     assert!(banner.contains("mock"), "{banner}");
     assert!(banner.contains("2 tools"), "{banner}");
@@ -682,6 +690,7 @@ for line in sys.stdin:
     );
 
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&data_dir);
 }
 
 fn graph_run(

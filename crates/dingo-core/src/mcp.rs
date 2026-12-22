@@ -472,7 +472,14 @@ pub fn remove_global_server(name: &str) -> Result<(), McpError> {
 }
 
 /// Connects to a configured server and returns its `tools/list` result with a bounded timeout.
-pub fn test_project_server(project_root: &Path, name: &str) -> Result<Vec<McpToolDef>, McpError> {
+///
+/// Repo-defined servers must be trusted in `data_dir`; otherwise this returns
+/// [`McpError::UntrustedServer`] without starting the server.
+pub fn test_project_server(
+    project_root: &Path,
+    name: &str,
+    data_dir: &Path,
+) -> Result<Vec<McpToolDef>, McpError> {
     let name = validate_project_server_name(name)?;
     let discovered = discover_mcp_servers(project_root);
     let mut cfg = if let Some(cfg) = discovered.get(&name) {
@@ -492,10 +499,10 @@ pub fn test_project_server(project_root: &Path, name: &str) -> Result<Vec<McpToo
     let options = McpConnectOptions {
         timeout: Some(timeout),
         cancel: None,
-        data_dir: resolve_data_dir().ok(),
+        data_dir: Some(data_dir.to_path_buf()),
         project_root: Some(project_root.to_path_buf()),
         server_name: Some(name),
-        allow_untrusted_repo: true,
+        allow_untrusted_repo: false,
     };
     let mut client = McpClient::connect_with_options(&cfg, project_root, options)?;
     client.list_tools_with_options(Some(timeout), None)
@@ -2656,7 +2663,7 @@ for line in sys.stdin:
         };
         write_project_server(&project.0, "repo_cmd", &cfg).expect("write repo server");
 
-        let err = test_project_server(&project.0, "repo_cmd")
+        let err = test_project_server(&project.0, "repo_cmd", &project.0)
             .expect_err("untrusted repo server must not be tested");
 
         assert!(
@@ -2673,7 +2680,7 @@ for line in sys.stdin:
     fn test_project_server_reports_missing_and_connection_errors() {
         let project = TempDirGuard::new("dingo-mcp-proj-test");
         assert!(matches!(
-            test_project_server(&project.0, "does-not-exist"),
+            test_project_server(&project.0, "does-not-exist", &project.0),
             Err(McpError::ServerNotFound(_))
         ));
 
@@ -2682,8 +2689,11 @@ for line in sys.stdin:
             ..Default::default()
         };
         write_project_server(&project.0, "broken", &cfg).expect("write broken server");
-        let err = test_project_server(&project.0, "broken")
+        let broken = list_project_servers(&project.0).expect("list")["broken"].clone();
+        trust_repo_server(&project.0, &project.0, "broken", &broken).expect("trust broken");
+        let err = test_project_server(&project.0, "broken", &project.0)
             .expect_err("missing binary must fail to connect");
+        assert!(!matches!(err, McpError::UntrustedServer { .. }), "{err}");
         assert!(!err.to_string().is_empty());
     }
 }
