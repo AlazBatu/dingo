@@ -6,8 +6,8 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 #[cfg(unix)]
@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(120);
-pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
-pub const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
 pub const LOG_CAPACITY: usize = 16 * 1024;
 /// Default loopback port for the embedded web UI, matching `dingo web`.
 pub const DEFAULT_WEB_PORT: u16 = 7878;
@@ -651,24 +649,13 @@ where
     }
 }
 
-pub fn is_http_ready(port: u16) -> bool {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, HTTP_CONNECT_TIMEOUT) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-
-    let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
-
-    let mut buffer = [0_u8; 64];
-    match stream.read(&mut buffer) {
-        Ok(read) if read > 0 => buffer[..read].starts_with(b"HTTP/"),
-        _ => false,
-    }
+/// Whether the sidecar's own output says that it bound `port`.
+///
+/// Only the sidecar can write to this pipe. An HTTP answer on the port could
+/// come from another local process that took it first, and that process would
+/// then receive the access key.
+pub fn reports_listening(output: &str, port: u16) -> bool {
+    output.contains(&format!("listening on {}", web_url(port)))
 }
 
 pub fn describe_exit_status(status: &ExitStatus) -> String {
@@ -1162,26 +1149,14 @@ mod tests {
     }
 
     #[test]
-    fn http_probe_rejects_closed_port() {
-        let port = find_free_port().unwrap();
-        assert!(!is_http_ready(port));
-    }
-
-    #[test]
-    fn http_probe_accepts_http_response() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buffer = [0_u8; 512];
-                let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
-        });
-        assert!(is_http_ready(port));
-        server.join().unwrap();
+    fn only_the_sidecars_own_report_makes_a_port_ready() {
+        let report = "Dingo web UI listening on http://127.0.0.1:7878/ (Ctrl-C to stop)";
+        assert!(reports_listening(report, 7878));
+        assert!(!reports_listening(report, 787));
+        // Another process took the port between the scan and the sidecar's bind.
+        let bind_error = "error: cannot bind 127.0.0.1:7878: Address already in use";
+        assert!(!reports_listening(bind_error, 7878));
+        assert!(!reports_listening("", 7878));
     }
 
     #[test]
