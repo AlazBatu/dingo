@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use runtime::{
-    binary_name, build_web_command, bundled_binary_path, classify_spawn_error, is_http_ready,
-    normalize_web_url, prepare_child_environment, resolve_binary, select_web_port,
+    binary_name, build_web_command, bundled_binary_path, classify_spawn_error, normalize_web_url,
+    prepare_child_environment, reports_listening, resolve_binary, select_web_port,
     spawn_log_reader, wait_until_ready, web_url, ChildEnvironment, ChildGuard, Failure, LogBuffer,
     ResolvedBinary, WaitOutcome, DEFAULT_WEB_PORT, LOG_CAPACITY, POLL_INTERVAL, WAIT_TIMEOUT,
     WEB_PORT_SCAN_ATTEMPTS,
@@ -242,7 +242,8 @@ fn launch(
             )
         })?;
         update_attempt(shared, generation, |inner| {
-            inner.web_url = Some(url.clone());
+            // The fragment can hold the access key, and diagnostics are meant to be shared.
+            inner.web_url = url.split('#').next().map(str::to_owned);
         });
         if !attempt_is_current(shared, generation) {
             return Ok(());
@@ -326,7 +327,7 @@ fn launch(
     let outcome = wait_until_ready(
         WAIT_TIMEOUT,
         POLL_INTERVAL,
-        || is_http_ready(port),
+        || reports_listening(&log_text(log), port),
         || {
             let mut inner = lock_inner(shared);
             if inner.generation != generation {
