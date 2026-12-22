@@ -26,7 +26,7 @@ pub enum TrustKind {
     Hook,
     Mcp,
     Skill,
-    /// `<project>/.dingo/config.toml`: its hook commands and sandbox loosening.
+    /// `<project>/.dingo/config.toml`: its hook and verify commands and sandbox loosening.
     Config,
     /// `<project>/.dingo/permissions.toml`: rules that loosen the user's policy.
     Permissions,

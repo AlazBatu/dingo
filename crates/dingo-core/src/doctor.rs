@@ -279,6 +279,20 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
 
     // 5. Project config & permissions
     match ProjectConfig::load_from_dir(project_root) {
+        Ok(Some(_))
+            if ProjectConfig::load_for_run(project_root, data_dir)
+                .verify
+                .require_approved()
+                .is_err() =>
+        {
+            checks.push(DoctorCheck {
+                category: "project".to_owned(),
+                name: "config.toml".to_owned(),
+                status: DoctorStatus::Warn,
+                detail: "not approved; its [verify] commands do not run".to_owned(),
+                hint: Some("review it, then run `dingo trust approve config`".to_owned()),
+            })
+        }
         Ok(Some(cfg)) => checks.push(DoctorCheck {
             category: "project".to_owned(),
             name: "config.toml".to_owned(),

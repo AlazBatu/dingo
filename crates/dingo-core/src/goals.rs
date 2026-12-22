@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{adapter_for_with_model_effort, CliKind};
 use crate::config::{
     effort_for_role, load_role_instructions, load_role_summary, ProjectConfig, RoleModelConfig,
+    VerifyConfig,
 };
 use crate::engine::{execute_run, RunOptions, RunStatus};
 use crate::permissions::load_permission_policy;
@@ -90,6 +91,22 @@ pub fn resolve_goal_verify_commands(
             .map(ToOwned::to_owned)
             .collect(),
     }
+}
+
+/// Checks, before a goal starts, that it has a verification command it may run: `explicit`
+/// from the user, or the project's own once the user approved them. Skipped commands would
+/// otherwise count as passed, so `allow_no_verify` does not waive the approval.
+pub fn validate_goal_start(
+    explicit: Option<&str>,
+    project: &VerifyConfig,
+    allow_no_verify: bool,
+) -> Result<(), String> {
+    if explicit.map_or("", str::trim).is_empty() {
+        project
+            .require_approved()
+            .map_err(|err| format!("{err}, or pass --verify \"<cmd>\""))?;
+    }
+    validate_goal_verify_config(explicit, &project.commands, allow_no_verify).map(|_| ())
 }
 
 /// Ensures at least one verification command is configured unless `allow_no_verify` is explicitly enabled.
@@ -844,12 +861,11 @@ pub fn execute_goal_direct_cancellable(
     parent_run_id: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<GoalResult, String> {
-    let config = ProjectConfig::load_from_dir(project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    validate_goal_verify_config(
+    let config =
+        ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
+    validate_goal_start(
         options.verify_command.as_deref(),
-        &config.verify.commands,
+        &config.verify,
         options.allow_no_verify,
     )?;
 
@@ -907,7 +923,7 @@ pub fn execute_goal_direct_cancellable(
                 isolated_worktree: false,
                 max_retries: config.defaults.max_retries,
                 max_tool_calls: config.defaults.max_tool_calls,
-                verify_commands: Vec::new(),
+                verify: Default::default(),
                 role_instructions: load_role_instructions(project_root, &options.role),
                 reviewer_instructions: None,
                 cancel_flag: runner_cancel.clone(),

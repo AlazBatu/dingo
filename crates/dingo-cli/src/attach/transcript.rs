@@ -174,6 +174,13 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
 }
 
 pub(crate) fn push_verification(entries: &mut Vec<ChatEntry>, res: &VerificationResult) {
+    if res.not_run {
+        entries.push(ChatEntry::Status {
+            tag: StatusTag::Error,
+            text: format!("verify not run: {} ({})", res.command, res.detail()),
+        });
+        return;
+    }
     entries.push(ChatEntry::Verify {
         command: res.command.clone(),
         exit_code: res.exit_code,

@@ -340,7 +340,6 @@ impl TuiState {
                 }
             }
             RunProgress::Verification(res) => {
-                let outcome = if res.passed { "PASS" } else { "FAIL" };
                 let tag = if res.passed {
                     LogTag::Verify
                 } else {
@@ -349,8 +348,10 @@ impl TuiState {
                 self.logs.push((
                     tag,
                     format!(
-                        "[verify] [{outcome}] {} (exit {})",
-                        res.command, res.exit_code
+                        "[verify] [{}] {} ({})",
+                        res.label(),
+                        res.command,
+                        res.detail()
                     ),
                 ));
             }
@@ -729,7 +730,7 @@ mod tests {
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 10,
-            verify_commands: Vec::new(),
+            verify: Default::default(),
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,

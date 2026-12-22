@@ -1328,11 +1328,40 @@ impl DefaultsConfig {
     }
 }
 
-/// Deterministic verification commands executed before review or merge.
+/// Deterministic verification commands executed before review or merge. They run shell
+/// commands, so a repo's entries run only once the user approves the file; read them through
+/// [`ProjectConfig::load_for_run`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct VerifyConfig {
     pub commands: Vec<String>,
+    /// Commands of a repo config the user has not approved. They never run, and what they
+    /// guard (auto-merge, the merge queue, a goal) must not proceed as if they had passed.
+    #[serde(skip)]
+    pub unapproved: Vec<String>,
+}
+
+/// Commands the user picked for this run, which need no approval.
+impl From<Vec<String>> for VerifyConfig {
+    fn from(commands: Vec<String>) -> Self {
+        Self {
+            commands,
+            unapproved: Vec::new(),
+        }
+    }
+}
+
+impl VerifyConfig {
+    /// Fails when commands are waiting for approval, for callers that act on the result.
+    pub fn require_approved(&self) -> Result<(), String> {
+        if self.unapproved.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "verification did not run: {}",
+            crate::workspace::VERIFY_NOT_APPROVED
+        ))
+    }
 }
 
 /// Project config file, relative to the project root. `$HOME/.dingo/config.toml` is the
@@ -1463,7 +1492,8 @@ impl ProjectConfig {
     /// Loads the config a run in `project_root` uses, with its safety settings (sandbox,
     /// `alpha_solo`, `[hooks]`) resolved in layers: built-in defaults, then the user's
     /// `$HOME/.dingo/config.toml`, then the repo's `.dingo/config.toml`. The repo layer may
-    /// only tighten them (see `Safety::tighten`) until the user approves its exact bytes with
+    /// only tighten them (see `Safety::tighten`), and its `[verify]` commands are held back in
+    /// [`VerifyConfig::unapproved`], until the user approves its exact bytes with
     /// `dingo trust approve config`. A missing, unreadable, or malformed repo config yields
     /// the defaults plus the user's safety settings, so a broken repo file never drops them.
     pub fn load_for_run(project_root: &Path, data_dir: &Path) -> Self {
@@ -1473,6 +1503,13 @@ impl ProjectConfig {
             user_home_dir().as_deref(),
             data_dir,
         )
+    }
+
+    /// [`ProjectConfig::load_for_run`] for callers that start work: a repo config that exists
+    /// but cannot be read or parsed is an error instead of a warning.
+    pub fn load_for_new_run(project_root: &Path, data_dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_from_dir(project_root)?;
+        Ok(Self::load_for_run(project_root, data_dir))
     }
 
     /// [`ProjectConfig::load_for_run`] reading the repo config from `config_dir` (such as a
@@ -1531,10 +1568,11 @@ impl ProjectConfig {
                 let mut approved = safety.clone();
                 approved.apply(layer);
                 safety.tighten(layer);
-                if approved != safety {
+                config.verify.unapproved = std::mem::take(&mut config.verify.commands);
+                if approved != safety || !config.verify.unapproved.is_empty() {
                     crate::trust::warn_once(
                         &format!(
-                            "ignoring hook commands and sandbox loosening in {} (not approved); review it, then run `dingo trust approve config` from {}",
+                            "ignoring hook commands, verify commands, and sandbox loosening in {} (not approved); review it, then run `dingo trust approve config` from {}",
                             repo_path.display(),
                             project_root.display()
                         ),
@@ -1553,7 +1591,8 @@ impl ProjectConfig {
     }
 
     /// Loads `<project_dir>/.dingo/config.toml` if it exists, as written: its safety
-    /// settings are not resolved, so a run reads them through [`ProjectConfig::load_for_run`].
+    /// settings and `[verify]` commands are not checked against the user's approval, so a run
+    /// reads them through [`ProjectConfig::load_for_run`].
     pub fn load_from_dir(project_dir: &Path) -> Result<Option<Self>, ConfigError> {
         let config_path = project_dir.join(".dingo").join("config.toml");
         if !config_path.exists() {

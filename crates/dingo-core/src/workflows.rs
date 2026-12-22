@@ -2263,10 +2263,10 @@ fn build_workflow_step_run_options(
             config.defaults.max_retries
         },
         max_tool_calls: config.defaults.max_tool_calls,
-        verify_commands: if review_step {
-            Vec::new()
+        verify: if review_step {
+            Default::default()
         } else {
-            config.verify.commands.clone()
+            config.verify.clone()
         },
         role_instructions: load_role_instructions(project_root, &step.role)
             .or_else(|| load_role_instructions(project_root, "hunter")),
@@ -2308,9 +2308,8 @@ pub fn execute_workflow_direct_cancellable(
 ) -> Result<WorkflowRunResult, WorkflowError> {
     let spec = load_workflow(project_root, workflow_name)
         .ok_or_else(|| WorkflowError::NotFound(workflow_name.to_owned()))?;
-    let config = ProjectConfig::load_from_dir(project_root)
-        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
-        .unwrap_or_default();
+    let config = ProjectConfig::load_for_new_run(project_root, data_dir)
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?;
     let role_overrides = load_persisted_role_overrides(data_dir);
     let preflight =
         preflight_with_profiles(&config, project_root, &spec, &role_overrides, data_dir)?;
@@ -2369,7 +2368,7 @@ pub fn execute_workflow_direct_cancellable(
             );
             if spec.name == "council" {
                 options.permission_policy.mode = PermissionMode::ReadOnly;
-                options.verify_commands.clear();
+                options.verify = Default::default();
             }
             let worker_adapter = adapter_for_with_model_effort(
                 options.worker,
@@ -2887,9 +2886,8 @@ pub fn execute_retry_workflow_step_direct(
     }
     let spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
         .ok_or_else(|| WorkflowError::NotFound(ctx.workflow_name.clone()))?;
-    let config = ProjectConfig::load_from_dir(&ctx.project_root)
-        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
-        .unwrap_or_default();
+    let config = ProjectConfig::load_for_new_run(&ctx.project_root, data_dir)
+        .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?;
     let role_overrides = load_persisted_role_overrides(data_dir);
     let preflight =
         preflight_with_profiles(&config, &ctx.project_root, &spec, &role_overrides, data_dir)?;
@@ -2943,7 +2941,7 @@ pub fn execute_retry_workflow_step_direct(
             );
             if spec.name == "council" {
                 options.permission_policy.mode = PermissionMode::ReadOnly;
-                options.verify_commands.clear();
+                options.verify = Default::default();
             }
             let worker_adapter = adapter_for_with_model_effort(
                 options.worker,
@@ -3676,7 +3674,7 @@ mod tests {
             None,
         );
         assert_eq!(rev_opts.permission_policy.mode, PermissionMode::ReadOnly);
-        assert!(rev_opts.verify_commands.is_empty());
+        assert!(rev_opts.verify.commands.is_empty());
         assert!(rev_opts.reviewer.is_none());
         assert!(rev_adapter.is_none());
         assert_eq!(rev_opts.max_retries, 0);
@@ -3703,7 +3701,7 @@ mod tests {
             None,
         );
         assert_eq!(worker_opts.permission_policy.mode, PermissionMode::Auto);
-        assert_eq!(worker_opts.verify_commands, vec!["cargo test".to_owned()]);
+        assert_eq!(worker_opts.verify.commands, vec!["cargo test".to_owned()]);
         assert_eq!(worker_opts.max_retries, 3);
     }
 

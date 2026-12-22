@@ -1889,6 +1889,7 @@ impl SqliteStore {
                 stdout,
                 stderr,
                 passed: exit_code == 0,
+                not_run: exit_code == VerificationResult::NOT_RUN_EXIT_CODE,
             })
         })?;
 
@@ -4833,6 +4834,7 @@ mod tests {
                     stdout: "ok".to_owned(),
                     stderr: String::new(),
                     passed: true,
+                    not_run: false,
                 },
             )
             .expect("record verification");
