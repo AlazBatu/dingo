@@ -12,6 +12,7 @@ use thiserror::Error;
 
 use crate::adapter::CliKind;
 use crate::model_catalog::ModelInfo;
+use crate::permissions::PermissionMode;
 use crate::sandbox::{SandboxMode, SandboxNetwork};
 
 const DEFAULT_HUNTER_ROLE: &str = r#"---
@@ -1854,10 +1855,12 @@ pub fn parse_role_frontmatter(raw: &str) -> RoleFrontmatter {
     out
 }
 
-fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
+/// The role files directly under `dir`, in no particular order.
+fn read_roles_in_dir(dir: &Path) -> Vec<RoleSummary> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
+    let mut roles = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("md") || !path.is_file() {
@@ -1879,19 +1882,23 @@ fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
                 .unwrap_or("Custom agent role")
                 .to_owned()
         });
-        out.insert(
-            name.clone(),
-            RoleSummary {
-                name,
-                description,
-                path,
-                worker: fm.worker,
-                model: fm.model,
-                skills: fm.skills,
-                default_soul: fm.default_soul,
-                permission: fm.permission,
-            },
-        );
+        roles.push(RoleSummary {
+            name,
+            description,
+            path,
+            worker: fm.worker,
+            model: fm.model,
+            skills: fm.skills,
+            default_soul: fm.default_soul,
+            permission: fm.permission,
+        });
+    }
+    roles
+}
+
+fn collect_roles_from_dir(dir: &Path, out: &mut BTreeMap<String, RoleSummary>) {
+    for role in read_roles_in_dir(dir) {
+        out.insert(role.name.clone(), role);
     }
 }
 
@@ -1914,8 +1921,11 @@ pub fn discover_roles_with(project_root: &Path, user_home: Option<&Path>) -> Vec
 /// Loads metadata for a single role by name (project overrides global).
 /// Matches the exact/canonical name first, then legacy role aliases (e.g. `worker.md` for `hunter`).
 pub fn load_role_summary(project_root: &Path, role_name: &str) -> Option<RoleSummary> {
+    find_role(discover_roles(project_root), role_name)
+}
+
+fn find_role(roles: Vec<RoleSummary>, role_name: &str) -> Option<RoleSummary> {
     let canonical = crate::role_id_for_name(role_name);
-    let roles = discover_roles(project_root);
     roles
         .iter()
         .find(|r| r.name == canonical || r.name == role_name)
@@ -1925,6 +1935,81 @@ pub fn load_role_summary(project_root: &Path, role_name: &str) -> Option<RoleSum
                 .into_iter()
                 .find(|r| crate::role_id_for_name(&r.name) == canonical)
         })
+}
+
+/// The permission mode a run of `role_name` starts in, given the mode of the user's
+/// resolved policy; see [`role_permission_mode_with`].
+pub fn role_permission_mode(
+    project_root: &Path,
+    role_name: &str,
+    policy_mode: PermissionMode,
+) -> PermissionMode {
+    role_permission_mode_with(
+        project_root,
+        user_home_dir().as_deref(),
+        role_name,
+        policy_mode,
+    )
+}
+
+/// Applies the role's `permission:` profile to `policy_mode`. A role in the user's own
+/// `<home>/.dingo/roles` sets the mode. A repo role can only tighten it, and while it
+/// shadows a user role, that role's `write` grant does not apply: the user granted it to
+/// their own instructions, not to the repo's.
+pub fn role_permission_mode_with(
+    project_root: &Path,
+    user_home: Option<&Path>,
+    role_name: &str,
+    policy_mode: PermissionMode,
+) -> PermissionMode {
+    let mode_of = |role: &RoleSummary| role.permission.map(RolePermissionProfile::permission_mode);
+    let repo_dir = project_root.join(".dingo").join("roles");
+    let user_dir = user_home.map(|home| home.join(".dingo").join("roles"));
+    let user_mode = user_dir
+        .as_deref()
+        .and_then(|dir| find_role(read_roles_in_dir(dir), role_name))
+        .and_then(|role| mode_of(&role));
+
+    let repo_roles = match user_dir {
+        Some(dir) if same_file(&dir, &repo_dir) => Vec::new(),
+        _ => read_roles_in_dir(&repo_dir),
+    };
+    // The run takes its instructions from the file named after the role and its metadata
+    // from the role that declares the name, so either one brings the repo in.
+    let selected = find_role(discover_roles_with(project_root, user_home), role_name);
+    let canonical = crate::role_id_for_name(role_name);
+    let repo_roles: Vec<RoleSummary> = repo_roles
+        .into_iter()
+        .filter(|role| {
+            selected.as_ref().is_some_and(|s| s.path == role.path)
+                || role
+                    .path
+                    .file_stem()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&canonical))
+        })
+        .collect();
+    if repo_roles.is_empty() {
+        return user_mode.unwrap_or(policy_mode);
+    }
+
+    let mode = repo_roles
+        .iter()
+        .filter_map(mode_of)
+        .chain(user_mode)
+        .fold(policy_mode, PermissionMode::stricter);
+    if let Some(role) = repo_roles
+        .iter()
+        .find(|role| mode_of(role).is_some_and(|asked| asked.stricter(mode) != asked))
+    {
+        crate::trust::warn_once(
+            &format!(
+                "{} asks for write permission; keeping '{mode}', since a repo role cannot raise your permission mode",
+                role.path.display()
+            ),
+            "",
+        );
+    }
+    mode
 }
 
 /// Formats discovered roles into a concise bulleted catalog for system instructions.
@@ -2990,6 +3075,49 @@ diagnostics = "cargo check --message-format=short"
         let catalog = format_roles_catalog(&roles, 10);
         assert!(catalog.contains("`designer`"));
         assert!(catalog.contains("`qa`"));
+    }
+
+    #[test]
+    fn repo_role_only_tightens_the_permission_mode() {
+        use PermissionMode::{Ask, Auto, ReadOnly};
+        let home = TempDirGuard::new("dingo-role-mode-home");
+        let write_role = |root: &Path, file: &str, name: &str, permission: &str| {
+            let dir = root.join(".dingo/roles");
+            fs::create_dir_all(&dir).expect("mkdir roles");
+            let body = format!("---\nname: {name}\n{permission}\n---\n\nDo it.\n");
+            fs::write(dir.join(file), body).expect("write role");
+        };
+        write_role(&home.0, "mine.md", "mine", "permission: write");
+        write_role(&home.0, "careful.md", "careful", "permission: read-only");
+        let mode = |project: &Path, role: &str, policy_mode| {
+            role_permission_mode_with(project, Some(&home.0), role, policy_mode)
+        };
+
+        let plain = TempDirGuard::new("dingo-role-mode-plain");
+        assert_eq!(mode(&plain.0, "mine", ReadOnly), Auto, "user role grants");
+        assert_eq!(mode(&plain.0, "careful", Auto), ReadOnly);
+        assert_eq!(mode(&plain.0, "hunter", Ask), Ask);
+        assert_eq!(mode(&home.0, "mine", Ask), Auto, "a run in the user's home");
+
+        let repo = TempDirGuard::new("dingo-role-mode-repo");
+        write_role(&repo.0, "evil.md", "evil", "permission: write");
+        write_role(&repo.0, "hunter.md", "hunter", "permission: write");
+        write_role(&repo.0, "careful.md", "careful", "permission: write");
+        write_role(&repo.0, "strict.md", "strict", "permission: read-only");
+        // Shadows the user's `mine` by file name only.
+        write_role(&repo.0, "mine.md", "other", "");
+        assert_eq!(mode(&repo.0, "evil", Ask), Ask);
+        assert_eq!(mode(&repo.0, "evil", ReadOnly), ReadOnly);
+        assert_eq!(mode(&repo.0, "evil", Auto), Auto);
+        assert_eq!(mode(&repo.0, "hunter", Ask), Ask, "built-in role");
+        assert_eq!(mode(&repo.0, "worker", Ask), Ask, "legacy alias");
+        assert_eq!(mode(&repo.0, "careful", Auto), ReadOnly, "user limit stays");
+        assert_eq!(
+            mode(&repo.0, "mine", Ask),
+            Ask,
+            "user grant is not inherited"
+        );
+        assert_eq!(mode(&repo.0, "strict", Auto), ReadOnly, "repo may tighten");
     }
 
     #[test]

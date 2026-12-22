@@ -28,9 +28,9 @@ use dingo_core::adapter::{
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
-    resolve_data_dir, resolve_profile_data_dir, validate_known_role, validate_role_name,
-    write_role_definition, ProjectConfig, RoleDefinition, RolePermissionProfile,
-    BUILTIN_ROLE_NAMES,
+    resolve_data_dir, resolve_profile_data_dir, role_permission_mode, validate_known_role,
+    validate_role_name, write_role_definition, ProjectConfig, RoleDefinition,
+    RolePermissionProfile, BUILTIN_ROLE_NAMES,
 };
 use dingo_core::docs::{
     check_project_docs, evaluate_and_record_docs_gate, init_project_docs,
@@ -2895,9 +2895,7 @@ fn handle_dispatch_with_soul(
         selected_soul.as_ref(),
     );
     let mut permission_policy = load_permission_policy(cwd, data_dir);
-    if let Some(profile) = role_summary.as_ref().and_then(|summary| summary.permission) {
-        permission_policy.mode = profile.permission_mode();
-    }
+    permission_policy.mode = role_permission_mode(cwd, &active_role, permission_policy.mode);
     let options = RunOptions {
         actor: dingo_core::actor::ActorContext::for_parent_run(
             data_dir,
