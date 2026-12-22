@@ -5558,6 +5558,18 @@ mod tests {
         }
     }
 
+    /// Approves `<dir>/.dingo/config.toml` in the trust store `test_run_context` points at.
+    fn approve_project_config(dir: &Path) {
+        crate::trust::approve_project_file(
+            dir,
+            crate::trust::TrustKind::Config,
+            dir,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve project config");
+    }
+
     /// Approves `<dir>/.dingo/hooks.toml` in the trust store `test_run_context` points at.
     fn approve_project_hooks(dir: &Path) {
         crate::hooks::approve_project_hooks(dir, dir, None, 1_700_000_000_000)
@@ -5865,25 +5877,40 @@ for line in sys.stdin:
         assert!(listed.output.contains("UI/UX designer role"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn post_edit_hook_runs_after_write() {
+    fn post_edit_hook_runs_only_after_config_approval() {
         let dir = TempDirGuard::new("dingo-tools-hook");
         fs::create_dir_all(dir.0.join(".dingo")).expect("create .dingo");
         fs::write(
             dir.0.join(".dingo/config.toml"),
             r#"
 [hooks]
-post_edit = ["echo HOOK_RAN:{file}"]
+post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
 "#,
         )
         .expect("write config.toml");
+        let _guard = enter_run_context(test_run_context(&dir.0, "post-edit-trust"));
+        let marker = dir.0.join("post-edit-ran");
+        let write = || {
+            execute_tool(
+                &dir.0,
+                "write",
+                &json!({ "path": "hello.txt", "content": "hi\n" }),
+            )
+        };
 
-        let out = execute_tool(
-            &dir.0,
-            "write",
-            &json!({ "path": "hello.txt", "content": "hi\n" }),
-        );
+        let out = write();
         assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !marker.exists(),
+            "an unapproved repo post_edit hook must not execute"
+        );
+
+        approve_project_config(&dir.0);
+        let out = write();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(marker.exists(), "an approved post_edit hook must run");
         assert!(out.output.contains("HOOK_RAN:"), "{}", out.output);
         assert!(out.output.contains("hello.txt"), "{}", out.output);
     }
@@ -6392,6 +6419,8 @@ post_edit = ["echo HOOK_RAN:{file}"]
             "[hooks]\npost_edit = [\"echo HOOK_SAW:{file}\"]\n",
         )
         .unwrap();
+        let _guard = enter_run_context(test_run_context(&ws.0, "hook-quote"));
+        approve_project_config(&ws.0);
 
         let marker = ws.0.join("INJECTED");
         let nasty_name = format!("a$(touch {}).txt", marker.display());

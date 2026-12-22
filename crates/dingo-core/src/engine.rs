@@ -6559,7 +6559,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn execute_run_runs_on_finish_hooks() {
+    fn on_finish_hooks_run_only_after_config_approval() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let project_dir = TempDirGuard::new("dingo-hook-proj");
         let data_dir = TempDirGuard::new("dingo-hook-data");
@@ -6574,43 +6574,59 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         )
         .expect("write config.toml");
 
-        let worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
-            vec![vec![AgentEvent::TextDelta {
-                text: "Done".to_owned(),
-            }]],
+        let marker_path = project_dir.0.join("finish_marker.txt");
+        let run_once = || {
+            let worker = ScriptedAdapter::new(
+                CliKind::OpenCode,
+                vec![vec![AgentEvent::TextDelta {
+                    text: "Done".to_owned(),
+                }]],
+            );
+            execute_run(
+                &store,
+                &worker,
+                None,
+                &RunOptions {
+                    actor: crate::actor::ActorContext::user(),
+                    project_root: project_dir.0.clone(),
+                    data_dir: data_dir.0.clone(),
+                    parent_run_id: None,
+                    role_name: "orchestrator".to_owned(),
+                    prompt: "Say hi".to_owned(),
+                    worker: CliKind::OpenCode,
+                    reviewer: None,
+                    merge_policy: MergePolicy::ManualApproval,
+                    isolated_worktree: false,
+                    max_retries: 0,
+                    max_tool_calls: 20,
+                    verify_commands: vec![],
+                    role_instructions: None,
+                    reviewer_instructions: None,
+                    cancel_flag: None,
+                    permission_policy: PermissionPolicy::default(),
+                    approval_handler: None,
+                },
+                &mut |_| {},
+            )
+            .expect("run")
+        };
+
+        run_once();
+        assert!(
+            !marker_path.exists(),
+            "an unapproved repo on_finish hook must not execute"
         );
 
-        let run = execute_run(
-            &store,
-            &worker,
+        crate::trust::approve_project_file(
+            &data_dir.0,
+            crate::trust::TrustKind::Config,
+            &project_dir.0,
             None,
-            &RunOptions {
-                actor: crate::actor::ActorContext::user(),
-                project_root: project_dir.0.clone(),
-                data_dir: data_dir.0.clone(),
-                parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
-                prompt: "Say hi".to_owned(),
-                worker: CliKind::OpenCode,
-                reviewer: None,
-                merge_policy: MergePolicy::ManualApproval,
-                isolated_worktree: false,
-                max_retries: 0,
-                max_tool_calls: 20,
-                verify_commands: vec![],
-                role_instructions: None,
-                reviewer_instructions: None,
-                cancel_flag: None,
-                permission_policy: PermissionPolicy::default(),
-                approval_handler: None,
-            },
-            &mut |_| {},
+            1_700_000_000_000,
         )
-        .expect("run");
-
-        let marker = fs::read_to_string(project_dir.0.join("finish_marker.txt"))
-            .expect("finish marker created");
+        .expect("approve project config");
+        let run = run_once();
+        let marker = fs::read_to_string(&marker_path).expect("finish marker created");
         assert_eq!(marker, format!("orchestrator:{}", run.id));
     }
 
@@ -7636,6 +7652,15 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 "init",
             ],
         );
+
+        crate::trust::approve_project_file(
+            &data_dir.0,
+            crate::trust::TrustKind::Config,
+            &repo_dir.0,
+            None,
+            1_700_000_000_000,
+        )
+        .expect("approve project config");
 
         let mut worker = ScriptedAdapter::new(
             CliKind::OpenCode,
