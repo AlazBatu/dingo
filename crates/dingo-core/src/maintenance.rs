@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::clock;
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::schedule::{self, CronSpec};
+use crate::trust::{approve_project_file, read_approved_project_file, TrustKind};
 
 const MAX_OUTPUT_TAIL_BYTES: usize = 4000;
 const MAX_SUMMARY_DETAIL_CHARS: usize = 140;
@@ -297,6 +298,43 @@ pub fn load_maintenance_config(project_root: &Path) -> Result<MaintenanceConfig,
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))
+}
+
+/// [`load_maintenance_config`] for running its checks: an error unless the user approved the
+/// file, since each check is a shell command. The detected defaults need no approval.
+pub fn load_approved_maintenance_config(
+    project_root: &Path,
+    data_dir: &Path,
+) -> Result<MaintenanceConfig, String> {
+    match read_approved_project_file(data_dir, TrustKind::Maintenance, project_root)? {
+        Some(raw) => toml::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid {}: {e}",
+                maintenance_config_path(project_root).display()
+            )
+        }),
+        None => Ok(MaintenanceConfig {
+            checks: detect_maintenance_checks(project_root),
+        }),
+    }
+}
+
+/// [`save_maintenance_config`] for checks the user submitted, which approves the file.
+pub fn save_approved_maintenance_config(
+    project_root: &Path,
+    data_dir: &Path,
+    config: &MaintenanceConfig,
+) -> Result<(), String> {
+    save_maintenance_config(project_root, config)?;
+    approve_project_file(
+        data_dir,
+        TrustKind::Maintenance,
+        project_root,
+        None,
+        clock::now_ms(),
+    )
+    .map(|_| ())
+    .map_err(|e| format!("cannot approve maintenance checks: {e}"))
 }
 
 /// Validates every cron schedule in `config` and writes `.dingo/maintenance.toml`

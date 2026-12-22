@@ -27,20 +27,21 @@ pub(crate) fn handle_schedule(
     action: ScheduleAction,
 ) -> Result<ExitCode, String> {
     match action {
-        ScheduleAction::List { json } => schedule_list(cwd, json),
+        ScheduleAction::List { json } => schedule_list(cwd, data_dir, json),
         ScheduleAction::RunDue => schedule_run_due(cwd, data_dir),
     }
 }
 
-fn schedule_list(cwd: &Path, json: bool) -> Result<ExitCode, String> {
+fn schedule_list(cwd: &Path, data_dir: &Path, json: bool) -> Result<ExitCode, String> {
     let jobs = schedule::load_jobs(cwd)?;
+    let blocked = schedule::load_approved_jobs(cwd, data_dir).err();
     let now = now_ms() / 1000;
 
     if json {
         let items: Vec<_> = jobs.iter().map(|job| job_json(job, now)).collect();
         println!(
             "{}",
-            serde_json::json!({"count": items.len(), "jobs": items})
+            serde_json::json!({"count": items.len(), "jobs": items, "approved": blocked.is_none()})
         );
         return Ok(exit_code(EXIT_OK));
     }
@@ -55,6 +56,9 @@ fn schedule_list(cwd: &Path, json: bool) -> Result<ExitCode, String> {
         let next = next_run_label(&job.cron, now);
         let role = dingo_core::role_display_name(job.role.as_deref().unwrap_or("hunter"));
         println!("{:<24} {:<16} {:<16} {}", job.name, job.cron, role, next);
+    }
+    if let Some(reason) = blocked {
+        println!("These jobs do not run: {reason}");
     }
     Ok(exit_code(EXIT_OK))
 }
@@ -83,7 +87,7 @@ fn job_json(job: &Job, now: i64) -> serde_json::Value {
 }
 
 fn schedule_run_due(cwd: &Path, data_dir: &Path) -> Result<ExitCode, String> {
-    let jobs = schedule::load_jobs(cwd)?;
+    let jobs = schedule::load_approved_jobs(cwd, data_dir)?;
     let now = now_ms() / 1000;
     let last_check = schedule::read_last_check(data_dir).unwrap_or(now);
     let due = schedule::due_jobs(&jobs, last_check, now);

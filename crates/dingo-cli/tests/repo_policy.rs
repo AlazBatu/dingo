@@ -152,6 +152,31 @@ fn verify_commands_written_by_init_need_no_separate_approval() {
 }
 
 #[test]
+fn repo_maintenance_checks_run_only_after_approval() {
+    let sandbox = Sandbox::new();
+    let marker = sandbox.path("check-ran");
+    sandbox.write(
+        "repo/.dingo/maintenance.toml",
+        &format!(
+            "[[checks]]\nid = \"c\"\nname = \"Tests\"\ncategory = \"tests\"\n\
+             command = \"touch '{}'\"\nschedule = \"0 3 * * *\"\n",
+            marker.display()
+        ),
+    );
+
+    let run = sandbox.dingo(&["maintenance", "run"]);
+    assert!(!marker.exists(), "an unapproved check executed");
+    assert!(!run.status.success());
+    assert!(stderr(&run).contains("dingo trust approve maintenance"));
+
+    let approve = sandbox.dingo(&["trust", "approve", "maintenance"]);
+    assert!(approve.status.success(), "{}", stderr(&approve));
+    let run = sandbox.dingo(&["maintenance", "run"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert!(marker.exists());
+}
+
+#[test]
 fn repo_role_cannot_raise_the_users_permission_mode() {
     let sandbox = Sandbox::new();
     let role = "---\nname: helper\ndescription: helper\npermission: write\n---\n\nHelp.\n";

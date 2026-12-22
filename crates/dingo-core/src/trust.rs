@@ -1,5 +1,5 @@
 //! Content-addressed trust store for hooks, MCP server definitions, skills, and the
-//! project's `.dingo/config.toml` and `.dingo/permissions.toml`.
+//! project files named by [`TrustKind::project_file`].
 //!
 //! Every trusted artifact is recorded by `(kind, project, path)` together with
 //! the SHA-256 of the exact bytes the user approved. `project` is the
@@ -30,9 +30,26 @@ pub enum TrustKind {
     Config,
     /// `<project>/.dingo/permissions.toml`: rules that loosen the user's policy.
     Permissions,
+    /// `<project>/.dingo/schedules.toml`: prompts the daemon starts on its own.
+    Schedules,
+    /// `<project>/.dingo/maintenance.toml`: shell commands run as project checks.
+    Maintenance,
 }
 
 impl TrustKind {
+    /// The name `dingo trust` uses for this kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hook => "hook",
+            Self::Mcp => "mcp",
+            Self::Skill => "skill",
+            Self::Config => "config",
+            Self::Permissions => "permissions",
+            Self::Schedules => "schedules",
+            Self::Maintenance => "maintenance",
+        }
+    }
+
     /// The project file a whole-file approval of this kind covers, relative to the project
     /// root; `None` for kinds approved per server or per path.
     pub const fn project_file(self) -> Option<&'static str> {
@@ -40,6 +57,8 @@ impl TrustKind {
             Self::Hook => Some(".dingo/hooks.toml"),
             Self::Config => Some(".dingo/config.toml"),
             Self::Permissions => Some(".dingo/permissions.toml"),
+            Self::Schedules => Some(".dingo/schedules.toml"),
+            Self::Maintenance => Some(".dingo/maintenance.toml"),
             Self::Mcp | Self::Skill => None,
         }
     }
@@ -457,6 +476,36 @@ pub fn is_project_file_trusted(
         check_trust(data_dir, kind, Some(project_root), rel, content)
             .is_ok_and(|decision| decision.is_trusted())
     })
+}
+
+/// Reads the project file `kind` covers, for callers that act on its contents. `Ok(None)`
+/// when it does not exist, and an error telling the user how to approve it when its current
+/// bytes are not approved. A file in the user's own home needs no approval.
+pub fn read_approved_project_file(
+    data_dir: &Path,
+    kind: TrustKind,
+    project_root: &Path,
+) -> Result<Option<String>, String> {
+    let Some(rel) = kind.project_file() else {
+        return Ok(None);
+    };
+    let path = project_root.join(rel);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    let is_users_own = crate::config::user_home_dir()
+        .is_some_and(|home| canonical_project(&home) == canonical_project(project_root));
+    if is_users_own || is_project_file_trusted(data_dir, kind, project_root, raw.as_bytes()) {
+        return Ok(Some(raw));
+    }
+    Err(format!(
+        "{} is not approved; review it, then run `dingo trust approve {}` from {}",
+        path.display(),
+        kind.as_str(),
+        project_root.display()
+    ))
 }
 
 /// Prints `message` on stderr once per process for each `(message, content_sha256)` pair,
