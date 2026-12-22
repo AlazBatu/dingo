@@ -1440,13 +1440,12 @@ fn load_effective_project_config(working_dir: &Path) -> Option<ProjectConfig> {
     } else {
         &project_root
     };
-    ProjectConfig::load_for_run_with(
+    Some(ProjectConfig::load_for_run_with(
         config_dir,
         &project_root,
         crate::config::user_home_dir().as_deref(),
         &data_dir,
-    )
-    .ok()
+    ))
 }
 
 const POST_EDIT_HOOK_TIMEOUT_SECS: u64 = 30;

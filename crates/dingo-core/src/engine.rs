@@ -2996,8 +2996,7 @@ pub fn execute_queued_run_with_routing(
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run_id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
-    let config =
-        ProjectConfig::load_for_run(&options.project_root, &options.data_dir).unwrap_or_default();
+    let config = ProjectConfig::load_for_run(&options.project_root, &options.data_dir);
 
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
@@ -3504,8 +3503,7 @@ pub fn continue_run(
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run.id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
-    let config =
-        ProjectConfig::load_for_run(&run.project_root, &options.data_dir).unwrap_or_default();
+    let config = ProjectConfig::load_for_run(&run.project_root, &options.data_dir);
 
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
