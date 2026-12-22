@@ -5,6 +5,7 @@
 //! low latency; mutating endpoints bridge to the Dingo daemon over `dingo.sock`
 //! (auto-starting the daemon when needed).
 
+mod access;
 mod dictation;
 mod meetings;
 mod rooms;
@@ -68,6 +69,9 @@ use dingo_core::workspace::{
     branch_file_stats, diff_worktree_branch, resolve_diff_base, DiffBase, DiffBaseError,
     WorkspaceError,
 };
+
+pub(crate) use access::KEY_STDIN_ENV;
+use access::{AccessKey, WebAccess, WebHost};
 
 use crate::attach::{save_image_bytes, PasteImageError, MAX_IMAGE_BYTES};
 
@@ -134,21 +138,7 @@ pub fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
 pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
     let listener = bind_listener(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("Dingo web UI listening on http://{local}/ (Ctrl-C to stop)");
-    use std::io::IsTerminal;
-    let key = if std::env::var_os("DINGO_EDITOR_STDIN").is_some() {
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        uuid::Uuid::parse_str(line.trim()).map_err(|_| "invalid editor credential")?
-    } else {
-        let key = uuid::Uuid::new_v4();
-        if std::io::stderr().is_terminal() {
-            eprintln!("Bot editor (private): http://{local}/#bot-editor={key}");
-        }
-        key
-    };
+    let access = WebAccess::for_command(local)?;
     if crate::open_store(data_dir).is_ok_and(|db| db.has_enabled_routines().unwrap_or(false)) {
         if let Err(e) = ensure_daemon(data_dir) {
             eprintln!("Routine scheduler unavailable: {e}");
@@ -167,14 +157,15 @@ pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
                 }
             });
     }
-    serve_with_stop(listener, data_dir, None, key);
+    serve_with_stop(listener, data_dir, None, access);
     Ok(())
 }
 
 /// A background web server bound in this process, with the flag its accept
 /// loop polls so `/web stop` can retire it.
 struct BgWeb {
-    key: uuid::Uuid,
+    key: AccessKey,
+    data_dir: PathBuf,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     /// Signalled once the accept loop has exited and the listener is dropped.
@@ -225,10 +216,10 @@ pub fn ensure_background_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_loop = Arc::clone(&stop);
     let dir = data_dir.to_path_buf();
-    let key = uuid::Uuid::new_v4();
+    let access = WebAccess::new(WebHost::Tui);
     let (done_tx, done) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        serve_with_stop(listener, &dir, Some(stop_for_loop), key);
+        serve_with_stop(listener, &dir, Some(stop_for_loop), access);
         let _ = done_tx.send(());
     });
 
@@ -237,7 +228,8 @@ pub fn ensure_background_server(
         .map_err(|_| "web server state lock poisoned".to_owned())?;
     *guard = Some(BgWeb {
         addr: local,
-        key,
+        key: access.key,
+        data_dir: data_dir.to_path_buf(),
         stop,
         done,
     });
@@ -260,6 +252,7 @@ pub fn stop_background_server() -> Result<bool, String> {
         return Ok(false);
     };
     server.stop.store(true, Ordering::SeqCst);
+    access::forget_browser_link(&server.data_dir);
     let _ = TcpStream::connect_timeout(&server.addr, Duration::from_millis(500));
     // Wait until the accept loop has dropped the listener, so an immediate
     // `/web` on the same port does not race the old socket.
@@ -267,36 +260,16 @@ pub fn stop_background_server() -> Result<bool, String> {
     Ok(true)
 }
 
-/// Best-effort open of `url` in the system default browser (detached).
-pub fn open_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let cmd = ("open", vec![url]);
-    #[cfg(target_os = "linux")]
-    let cmd = ("xdg-open", vec![url]);
-    #[cfg(windows)]
-    let cmd = ("cmd", vec!["/C", "start", "", url]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let cmd: (&str, Vec<&str>) = ("", vec![]);
-
-    if cmd.0.is_empty() {
-        return;
-    }
-    let _ = Command::new(cmd.0)
-        .args(&cmd.1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+/// The private link of the background server, or `None` when it is not running.
+pub fn background_link() -> Option<String> {
+    let slot = bg_web_slot().lock().ok()?;
+    slot.as_ref().map(|bg| bg.key.private_link(bg.addr))
 }
 
-pub fn open_background_editor(addr: SocketAddr) {
-    if let Some(key) = bg_web_slot()
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().filter(|bg| bg.addr == addr).map(|bg| bg.key))
-    {
-        open_in_browser(&format!("http://{addr}/#bot-editor={key}"));
-    }
+/// Opens the background server's private link in the default browser.
+pub fn open_background_link(data_dir: &Path) -> Result<(), String> {
+    let link = background_link().ok_or("web server is not running")?;
+    access::open_in_browser(data_dir, &link).map_err(|e| format!("cannot open the browser: {e}"))
 }
 
 struct WebConnGuard {
@@ -314,7 +287,7 @@ fn serve_with_stop(
     listener: TcpListener,
     data_dir: &Path,
     stop: Option<Arc<AtomicBool>>,
-    key: uuid::Uuid,
+    access: WebAccess,
 ) {
     let port = listener
         .local_addr()
@@ -348,12 +321,12 @@ fn serve_with_stop(
         thread::spawn(move || {
             let _guard = guard;
             let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-            handle_connection(stream, &data_dir, port, key);
+            handle_connection(stream, &data_dir, port, access);
         });
     }
 }
 
-fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uuid::Uuid) {
+fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, access: WebAccess) {
     let request = match read_http_request(&mut stream) {
         ReadRequestResult::Ok(req) => req,
         ReadRequestResult::PayloadTooLarge => {
@@ -400,6 +373,20 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
         }
     }
 
+    let route = route(&request.path);
+    if !is_public(&route)
+        && !request
+            .access_key
+            .is_some_and(|key| access.key.matches(key))
+    {
+        respond_json(
+            &mut stream,
+            401,
+            &json_error("Open Dingo from its private link"),
+        );
+        return;
+    }
+
     if !matches!(request.method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
         respond(
             &mut stream,
@@ -411,7 +398,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
         return;
     }
 
-    match (request.method.as_str(), route(&request.path)) {
+    match (request.method.as_str(), route) {
         ("GET", Route::Index) => {
             respond(
                 &mut stream,
@@ -431,7 +418,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             );
         }
         ("GET", Route::Status) => {
-            respond_json(&mut stream, 200, &api_status(data_dir));
+            respond_json(&mut stream, 200, &api_status(data_dir, access.host));
         }
         ("GET", Route::Config) => {
             respond_json(&mut stream, 200, &api_config(data_dir, &request.query));
@@ -542,11 +529,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Dictation) => {
-            let engine = if request.editor_key == Some(key) {
-                dictation::engine()
-            } else {
-                None
-            };
+            let engine = dictation::engine();
             respond_json(
                 &mut stream,
                 200,
@@ -554,19 +537,11 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             );
         }
         ("POST", Route::Dictation) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = dictation::transcribe(&request.body_bytes);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = dictation::transcribe(&request.body_bytes);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Tts) => {
-            let available = request.editor_key == Some(key) && tts::available();
+            let available = tts::available();
             respond_json(
                 &mut stream,
                 200,
@@ -578,216 +553,78 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
                 .to_string(),
             );
         }
-        ("POST", Route::Tts) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                match tts::synthesize(&request.body) {
-                    Ok(wav) => respond_bytes(&mut stream, 200, "OK", "audio/wav", &wav),
-                    Err((status, body)) => respond_json(&mut stream, status, &body),
-                }
-            }
-        }
+        ("POST", Route::Tts) => match tts::synthesize(&request.body) {
+            Ok(wav) => respond_bytes(&mut stream, 200, "OK", "audio/wav", &wav),
+            Err((status, body)) => respond_json(&mut stream, status, &body),
+        },
         ("GET", Route::VoicePacks) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                respond_json(&mut stream, 200, &voice_packs::list_packs());
-            }
+            respond_json(&mut stream, 200, &voice_packs::list_packs());
         }
         ("POST", Route::VoicePackInstall) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::start_install(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::start_install(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::VoicePackRemove) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::remove_pack(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::remove_pack(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::VoicePackWords) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::save_custom_words_api(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::save_custom_words_api(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Meetings) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                respond_json(
-                    &mut stream,
-                    200,
-                    &meetings::status(data_dir, &request.query),
-                );
-            }
+            respond_json(
+                &mut stream,
+                200,
+                &meetings::status(data_dir, &request.query),
+            );
         }
         ("GET", Route::MeetingFile) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::read_file(data_dir, &request.query);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::read_file(data_dir, &request.query);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingStart) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::start(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::start(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingStop) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::stop(data_dir);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::stop(data_dir);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingSettings) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::update_settings(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::update_settings(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingPickFolder) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::pick_folder(data_dir);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::pick_folder(data_dir);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingReveal) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::reveal(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::reveal(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingRename) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::rename_meeting(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::rename_meeting(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingDelete) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::delete_meeting(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::delete_meeting(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingRenameSpeaker) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::rename_speaker(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::rename_speaker(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingBookmark) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::add_bookmark(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::add_bookmark(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Caffeinate) => {
             respond_json(&mut stream, 200, &api_caffeinate_status());
         }
         ("POST", Route::Caffeinate) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = api_caffeinate_set(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = api_caffeinate_set(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::DraftAttachment) => {
             let (status, body) = api_draft_attachment(data_dir, &request.body_bytes);
@@ -826,9 +663,17 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, 200, &api_list_files(&request.query));
         }
         ("POST", Route::Reload) => {
-            respond_json(&mut stream, 200, r#"{"ok":true,"reloading":true}"#);
-            drop(stream);
-            schedule_web_self_reload(port);
+            if access.host.can_restart() {
+                respond_json(&mut stream, 200, r#"{"ok":true,"reloading":true}"#);
+                drop(stream);
+                access::schedule_restart(access, port);
+            } else {
+                respond_json(
+                    &mut stream,
+                    409,
+                    &json_error("Restart Dingo itself to load the new build"),
+                );
+            }
         }
         ("POST", Route::Keys) => {
             let (status, body) = api_set_key(&request.body);
@@ -842,78 +687,46 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, code, &body);
         }
         ("GET" | "POST", Route::Routines) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                )
-            } else {
-                let result = (|| -> Result<_, String> {
-                    let db = crate::open_store(data_dir)?;
-                    if request.method == "POST" {
-                        let action =
-                            serde_json::from_str(&request.body).map_err(|e| e.to_string())?;
-                        ensure_daemon(data_dir)?;
-                        db.routine_action(action).map_err(|e| e.to_string())?;
-                    }
-                    db.routines().map_err(|e| e.to_string())
-                })();
-                match result {
-                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
+            let result = (|| -> Result<_, String> {
+                let db = crate::open_store(data_dir)?;
+                if request.method == "POST" {
+                    let action = serde_json::from_str(&request.body).map_err(|e| e.to_string())?;
+                    ensure_daemon(data_dir)?;
+                    db.routine_action(action).map_err(|e| e.to_string())?;
                 }
+                db.routines().map_err(|e| e.to_string())
+            })();
+            match result {
+                Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
         }
         ("GET" | "POST", Route::Rooms) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                )
-            } else {
-                match rooms::api(
-                    data_dir,
-                    &request.query,
-                    (request.method == "POST").then_some(request.body.as_str()),
-                ) {
-                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
-                }
+            match rooms::api(
+                data_dir,
+                &request.query,
+                (request.method == "POST").then_some(request.body.as_str()),
+            ) {
+                Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
         }
         ("GET" | "POST", Route::Board) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open Dingo using the private editor link"),
-                );
-            } else {
-                let result = (|| -> Result<_, String> {
-                    let id = query_param(&request.query, "run_id").ok_or("Select a session")?;
-                    let note = if request.method == "POST" {
-                        Some(serde_json::from_str(&request.body).map_err(|e| e.to_string())?)
-                    } else {
-                        None
-                    };
-                    crate::open_store(data_dir)?
-                        .editor_board(&id, note, parse_before(&request.query))
-                        .map_err(|e| e.to_string())
-                })();
-                match result {
-                    Ok(data) => respond_json(&mut stream, 200, &data.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
-                }
+            let result = (|| -> Result<_, String> {
+                let id = query_param(&request.query, "run_id").ok_or("Select a session")?;
+                let note = if request.method == "POST" {
+                    Some(serde_json::from_str(&request.body).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                crate::open_store(data_dir)?
+                    .editor_board(&id, note, parse_before(&request.query))
+                    .map_err(|e| e.to_string())
+            })();
+            match result {
+                Ok(data) => respond_json(&mut stream, 200, &data.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
-        }
-        ("POST", Route::Bots) if request.editor_key != Some(key) => {
-            respond_json(
-                &mut stream,
-                403,
-                &json_error("Open the private bot editor link to edit bots"),
-            );
         }
         ("GET" | "POST", Route::Bots) => {
             let (status, body) = api_bots(
@@ -1073,6 +886,7 @@ fn respond_json(stream: &mut TcpStream, status: u16, body: &str) {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -1129,7 +943,7 @@ enum ReadRequestResult {
 }
 
 struct Request {
-    editor_key: Option<uuid::Uuid>,
+    access_key: Option<AccessKey>,
     method: String,
     /// Path component with the query string stripped.
     path: String,
@@ -1215,7 +1029,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
         None => (target, String::new()),
     };
 
-    let mut editor_key = None;
+    let mut access_key = None;
     let mut host = None;
     let mut origin = None;
     let mut content_length = 0usize;
@@ -1230,10 +1044,10 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
                 }
                 host = Some(value.to_owned());
             } else if name.eq_ignore_ascii_case("x-dingo-editor") {
-                if editor_key.is_some() {
+                if access_key.is_some() {
                     return None;
                 }
-                editor_key = Some(uuid::Uuid::parse_str(value).ok()?);
+                access_key = Some(AccessKey::parse(value)?);
             } else if name.eq_ignore_ascii_case("origin") {
                 if origin.is_some() {
                     return None;
@@ -1251,7 +1065,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
 
     Some((
         Request {
-            editor_key,
+            access_key,
             method,
             path,
             query,
@@ -1536,6 +1350,12 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
         Some(Route::Approve(p[0].to_owned()))
     }),
 ];
+
+/// The only routes that answer without the access key. They serve fixed files,
+/// because the browser cannot attach the key to a page or script load.
+fn is_public(route: &Route) -> bool {
+    matches!(route, Route::Index | Route::MicScript)
+}
 
 fn route(path: &str) -> Route {
     ROUTES
@@ -1861,7 +1681,7 @@ fn count_active_runs(data_dir: &Path) -> usize {
         .count()
 }
 
-fn api_status(data_dir: &Path) -> String {
+fn api_status(data_dir: &Path, host: WebHost) -> String {
     let (daemon_running, pending_approvals, active_mode) = fetch_pending_approvals(data_dir);
     let pending_approvals: Vec<_> = pending_approvals
         .into_iter()
@@ -1907,9 +1727,7 @@ fn api_status(data_dir: &Path) -> String {
         .map(|exe| {
             let startup_id = STARTUP_BUILD_ID
                 .get_or_init(|| dingo_core::selfdev::build_id_for_path(&exe).unwrap_or_default());
-            !startup_id.is_empty()
-                && dingo_core::selfdev::check_installed_binary_update(&exe, startup_id)
-                    .is_update_available()
+            host.update_available(&exe, startup_id)
         })
         .unwrap_or(false);
     let daemon_stale = daemon_running && crate::is_daemon_stale(data_dir);
@@ -1922,6 +1740,7 @@ fn api_status(data_dir: &Path) -> String {
         "cwd": cwd,
         "git_hash": env!("DINGO_GIT_HASH"),
         "update_available": update_available,
+        "can_reload": host.can_restart(),
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
         "expired_approvals": expired_approvals,
@@ -3195,42 +3014,6 @@ fn api_get_attachment_file(stream: &mut TcpStream, data_dir: &Path, bucket: &str
             "attachment not found",
         ),
     }
-}
-
-fn schedule_web_self_reload(port: u16) {
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(180));
-        let target_exe = std::env::current_exe().ok().map(|cur| {
-            match dingo_core::selfdev::check_installed_binary_update(&cur, "") {
-                dingo_core::selfdev::BuildStatus::Updated { path, .. } => path,
-                _ => cur,
-            }
-        });
-        let Some(exe) = target_exe else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let _ = std::process::Command::new(exe)
-                .args(["web", "--port", &port.to_string()])
-                .exec();
-        }
-        #[cfg(windows)]
-        {
-            if std::process::Command::new(exe)
-                .args(["web", "--port", &port.to_string()])
-                .spawn()
-                .is_ok()
-            {
-                std::process::exit(0);
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = exe;
-        }
-    });
 }
 
 struct CaffeinateGuard {
@@ -6834,6 +6617,21 @@ mod tests {
         assert!(started_now, "first start must spawn a server");
         assert!(addr.port() > 0);
 
+        // Reload must leave this process, and so the terminal session, alone.
+        let link = background_link().expect("private link");
+        let (_, key) = link.split_once("#bot-editor=").expect("key in link");
+        let call = |request: &str| {
+            send(
+                addr,
+                &format!("{request} HTTP/1.1\r\nHost: {addr}\r\nX-Dingo-Editor: {key}\r\n\r\n"),
+            )
+        };
+        assert_eq!(json_body(&call("GET /api/status"))["can_reload"], false);
+        let reload = call("POST /api/reload");
+        assert!(reload.starts_with("HTTP/1.1 409"), "{reload}");
+        thread::sleep(Duration::from_millis(400));
+        assert!(call("GET /api/status").starts_with("HTTP/1.1 200"));
+
         assert!(
             stop_background_server().expect("stop running server"),
             "running server must report stopped"
@@ -6983,24 +6781,37 @@ mod tests {
             .clone()
     }
 
+    const TEST_KEY: &str = "12345678-1234-4321-8123-123456789abc";
+
+    /// Uses the TUI host, so no test can replace the test process by reloading.
+    fn test_access() -> WebAccess {
+        WebAccess {
+            key: AccessKey::parse(TEST_KEY).unwrap(),
+            host: WebHost::Tui,
+        }
+    }
+
     fn start_server(data_dir: &Path) -> SocketAddr {
         let listener = bind_listener(0).expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
         let data_dir = data_dir.to_path_buf();
-        thread::spawn(move || serve_with_stop(listener, &data_dir, None, uuid::Uuid::new_v4()));
+        thread::spawn(move || serve_with_stop(listener, &data_dir, None, test_access()));
         addr
     }
 
     fn raw_request(addr: SocketAddr, host: &str, path: &str) -> String {
+        send(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Dingo-Editor: {TEST_KEY}\r\n\r\n"),
+        )
+    }
+
+    fn send(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set timeout");
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
-        .expect("write request");
+        stream.write_all(request.as_bytes()).expect("write request");
         let mut out = String::new();
         stream.read_to_string(&mut out).expect("read response");
         out
@@ -7039,7 +6850,7 @@ mod tests {
             .map(|o| format!("Origin: {o}\r\n"))
             .unwrap_or_default();
         let mut payload = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{origin_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nX-Dingo-Editor: {TEST_KEY}\r\n{origin_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -7360,51 +7171,57 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 403"), "resp: {resp}");
     }
 
+    /// Walks the route table, so a new route is covered without editing this test.
     #[test]
-    fn bot_writes_require_this_servers_editor_key() {
-        let dir = temp_data_dir("editor-key");
-        let listener = bind_listener(0).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let key = uuid::Uuid::new_v4();
-        thread::spawn(move || serve_with_stop(listener, &dir, None, key));
-        let create = r#"{"action":"save","id":"atlas","profile":{"name":"Atlas","role":"Hunter"}}"#;
-        let post = |extra: &str| {
-            raw_post(
-                addr,
-                &addr.to_string(),
-                Some(&format!("http://{addr}{extra}")),
-                "/api/bots",
-                create,
-            )
-        };
-        assert!(post("").starts_with("HTTP/1.1 403"));
-        let header = format!("\r\nX-Dingo-Editor: {key}");
-        assert!(
-            post(&format!("\r\nX-Dingo-Editor: {}", uuid::Uuid::new_v4()))
-                .starts_with("HTTP/1.1 403")
-        );
-        assert!(post(&header.repeat(2)).starts_with("HTTP/1.1 400"));
-        assert!(post(&header).starts_with("HTTP/1.1 200"));
-        let read = raw_request(addr, &addr.to_string(), "/api/bots");
-        assert!(read.contains("atlas"));
-        assert!(!read.contains(&key.to_string()));
-    }
-
-    #[test]
-    fn another_local_user_cannot_read_or_start_runs() {
+    fn every_route_except_the_page_needs_this_servers_key() {
         let dir = temp_data_dir("no-key");
         seed_run(&dir);
         let addr = start_server(&dir);
-        let host = addr.to_string();
+        let public = ["/", "/mic.js"];
+        let other_key = format!("X-Dingo-Editor: {}\r\n", uuid::Uuid::new_v4());
+        let mut protected = 0;
+        for (pattern, _) in ROUTES {
+            let path = pattern
+                .split('/')
+                .map(|segment| match segment {
+                    ":id" if pattern.starts_with("/api/memory/") => "1",
+                    ":id" => "run12345",
+                    param if param.starts_with(':') => "sample",
+                    fixed => fixed,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert!(
+                !matches!(route(&path), Route::NotFound),
+                "{pattern} is unreachable as {path}"
+            );
+            for method in ["GET", "POST", "PUT", "DELETE"] {
+                for key in ["", other_key.as_str()] {
+                    let resp = send(
+                        addr,
+                        &format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{key}\r\n"),
+                    );
+                    if public.contains(pattern) {
+                        assert!(!resp.starts_with("HTTP/1.1 401"), "{method} {path}: {resp}");
+                        assert!(!resp.contains(TEST_KEY), "{method} {path} reveals the key");
+                    } else {
+                        assert!(resp.starts_with("HTTP/1.1 401"), "{method} {path}: {resp}");
+                        protected += 1;
+                    }
+                }
+            }
+        }
+        assert!(protected > 0);
         for path in ["/api/status", "/api/runs", "/api/runs/run12345/events"] {
-            let resp = raw_request(addr, &host, path);
-            assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp}");
-            assert!(!resp.contains("test prompt"), "{path}: {resp}");
+            let resp = raw_request(addr, &addr.to_string(), path);
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
         }
-        for path in ["/api/runs", "/api/mcp", "/api/approvals/request"] {
-            let resp = raw_post(addr, &host, None, path, "{}");
-            assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp}");
-        }
+        let repeated = format!("X-Dingo-Editor: {TEST_KEY}\r\n").repeat(2);
+        let resp = send(
+            addr,
+            &format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\n{repeated}\r\n"),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
     }
 
     #[test]
@@ -9545,7 +9362,8 @@ mod tests {
         let expired = store.expire_orphaned_runtime_requests(2).expect("expire");
         assert_eq!(expired.len(), 1);
 
-        let body: serde_json::Value = serde_json::from_str(&api_status(&dir)).expect("status json");
+        let body: serde_json::Value =
+            serde_json::from_str(&api_status(&dir, WebHost::Terminal)).expect("status json");
         let rows = body["expired_approvals"]
             .as_array()
             .expect("expired_approvals array");

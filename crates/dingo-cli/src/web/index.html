@@ -842,6 +842,12 @@
     .conn-pill.idle .conn-dot { background: var(--faint); }
     .conn-pill.offline { color: var(--red); }
     .conn-pill.offline .conn-dot { background: var(--red); }
+    .locked-page { max-width: 560px; margin: 12vh auto 0; padding: 0 24px; line-height: 1.6; }
+    .locked-page h1 { font-size: 22px; line-height: 1.3; outline: none; }
+    .locked-page li { margin: 8px 0; }
+    .locked-page code { font-family: var(--font-mono); }
+    body.locked { overflow: auto; }
+    body.locked > :not(#locked) { display: none !important; }
     .reload-build-btn { height: 26px; padding: 0 9px; border: 0; border-radius: var(--r1); background: var(--bg-selected-soft); color: var(--accent-text); font-size: var(--t2); font-weight: 500; }
 
     /* ---------- Header ---------- */
@@ -1492,6 +1498,16 @@
   </style>
 </head>
 <body>
+  <main id="locked" class="locked-page" hidden>
+    <h1 id="locked-title" tabindex="-1">Open Dingo from its private link</h1>
+    <p>This tab has no access key, or its key is from an earlier start. Dingo answers only the person who started it.</p>
+    <ul>
+      <li><strong>Terminal:</strong> open the link that <code>dingo web</code> printed. It ends with <code>#bot-editor=</code> and a key.</li>
+      <li><strong>Terminal app:</strong> type <code>/web</code>.</li>
+      <li><strong>Desktop app:</strong> quit Dingo and open it again.</li>
+    </ul>
+    <p>The key changes each time Dingo starts, so a bookmark or an old link does not open it.</p>
+  </main>
   <div class="app">
     <div id="poll-offline" class="poll-offline" role="status" aria-live="polite" hidden></div>
     <div id="config-error-banner" class="config-error-banner" role="status" aria-live="polite" hidden></div>
@@ -2472,13 +2488,51 @@
       setTimeout(function () { t.remove(); }, isError ? 7000 : 3200);
     }
 
+    /* Every API call needs the access key. It arrives in the URL fragment, which
+       browsers never send to a server, and stays in this tab. */
+    var ACCESS_KEY = 'dingo.botEditor';
+
+    function takeAccessKey() {
+      var match = /^#bot-editor=([a-f0-9-]{36})$/.exec(window.location.hash);
+      if (!match) return false;
+      history.replaceState(null, '', location.pathname + location.search);
+      sessionStorage.setItem(ACCESS_KEY, match[1]);
+      return true;
+    }
+    takeAccessKey();
+    /* Pasting the private link into an open tab only changes the fragment. */
+    window.addEventListener('hashchange', function () {
+      if (takeAccessKey()) window.location.reload();
+    });
+
+    function showLocked() {
+      if (document.body.classList.contains('locked')) return;
+      document.body.classList.add('locked');
+      document.getElementById('locked').hidden = false;
+      document.getElementById('locked-title').focus();
+    }
+
+    function apiFetch(path, init) {
+      var key = sessionStorage.getItem(ACCESS_KEY);
+      if (!key) {
+        showLocked();
+        return Promise.reject(new Error('Open Dingo from its private link'));
+      }
+      var opts = Object.assign({}, init);
+      opts.headers = Object.assign({ 'X-Dingo-Editor': key }, opts.headers);
+      return fetch(path, opts).then(function (r) {
+        if (r.status === 401) {
+          if (sessionStorage.getItem(ACCESS_KEY) === key) sessionStorage.removeItem(ACCESS_KEY);
+          showLocked();
+        }
+        return r;
+      });
+    }
+
     function apiGet(path, opts) {
       var init = { cache: 'no-store' };
-      if ((path === '/api/dictation' || path === '/api/tts' || path === '/api/voice-packs' || path === '/api/meetings' || path.startsWith('/api/meetings/') || path === '/api/routines' || path.startsWith('/api/board?') || path.startsWith('/api/rooms?')) && sessionStorage.getItem('dingo.botEditor')) {
-        init.headers = { 'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') };
-      }
       if (opts && opts.signal) init.signal = opts.signal;
-      return fetch(path, init).then(function (r) {
+      return apiFetch(path, init).then(function (r) {
         return r.json().then(function (data) {
           if (!r.ok || data.error) throw new Error(data.error || ('HTTP ' + r.status));
           return data;
@@ -2486,22 +2540,10 @@
       });
     }
 
-    // The URL fragment stays client-side. Keep the credential scoped to this tab.
-    var editorMatch = /^#bot-editor=([a-f0-9-]{36})$/.exec(window.location.hash);
-    if (editorMatch) {
-      history.replaceState(null, '', location.pathname + location.search);
-      sessionStorage.setItem('dingo.botEditor', editorMatch[1]);
-    }
-
     function apiPost(path, payload) {
-      var headers = { 'Content-Type': 'application/json' };
-      if (path === '/api/routines' || path === '/api/rooms' || path === '/api/bots' || path.startsWith('/api/board?')) {
-        var key = sessionStorage.getItem('dingo.botEditor');
-        if (key) headers['X-Dingo-Editor'] = key;
-      }
-      return fetch(path, {
+      return apiFetch(path, {
         method: 'POST',
-        headers: headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload || {})
       }).then(function (r) {
         return r.json().then(function (data) {
@@ -2509,6 +2551,19 @@
           return data;
         });
       });
+    }
+
+    /* An <img> request cannot carry the key, so load the bytes and show a blob. */
+    var apiImages = new Map();
+    function setApiImage(img, url) {
+      if (!apiImages.has(url)) {
+        apiImages.set(url, apiFetch(url).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.blob();
+        }).then(function (blob) { return URL.createObjectURL(blob); }));
+      }
+      apiImages.get(url).then(function (src) { img.src = src; })
+        .catch(function () { apiImages.delete(url); /* The alt text stays visible. */ });
     }
 
     /* -------------------------------------------------------------------
@@ -2598,7 +2653,7 @@
         var wrap = el('div', 'img-preview-wrap');
         if (url) {
           var img = el('img', 'img-preview-full');
-          img.src = url;
+          setApiImage(img, url);
           img.alt = label || 'Attached image';
           wrap.appendChild(img);
         } else {
@@ -2627,7 +2682,7 @@
         openBtn.title = 'Preview ' + label;
         if (att.previewUrl) {
           var thumb = el('img', 'img-chip-thumb');
-          thumb.src = att.previewUrl;
+          setApiImage(thumb, att.previewUrl);
           thumb.alt = label;
           openBtn.appendChild(thumb);
         }
@@ -2901,7 +2956,7 @@
         ? '/api/runs/' + encodeURIComponent(state.selectedId) + '/attachments'
         : '/api/attachments';
       var isMain = textarea && textarea.id === 'main-input';
-      return fetch(path, {
+      return apiFetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: blob
@@ -3571,7 +3626,7 @@
           chip.setAttribute('aria-label', 'Preview ' + label);
           if (url) {
             var thumb = el('img', 'img-chip-thumb');
-            thumb.src = url;
+            setApiImage(thumb, url);
             thumb.alt = label;
             chip.appendChild(thumb);
           }
@@ -3909,7 +3964,7 @@
         state.daemonStale = !!st.daemon_stale;
         state.activeRuns = Math.max(0, Number(st.active_runs) || 0);
         if (reloadBtn) {
-          reloadBtn.hidden = !st.update_available;
+          reloadBtn.hidden = !st.update_available || st.can_reload === false;
           if (state.daemonStale && state.activeRuns > 0) {
             reloadBtn.title = state.activeRuns + ' active run(s) are blocking the daemon restart; reload the web UI now and the daemon restarts when they finish';
           } else {
@@ -5007,14 +5062,12 @@
         var plan = document.getElementById('composer-plan-mode');
         list.append(optionButton(el('span', '', 'Attach an image'), '', false, function () { closePopover(false); file.click(); }));
         list.firstChild.id = 'attach-btn';
-        if (sessionStorage.getItem('dingo.botEditor')) {
-          var mtgRow = optionButton(el('span', '', 'Attach a meeting note'), '@', false, function () {
-            openAttachMeetingMenu(anchor);
-          });
-          mtgRow.id = 'attach-meeting-btn';
-          delete mtgRow.dataset.first;
-          list.append(mtgRow);
-        }
+        var mtgRow = optionButton(el('span', '', 'Attach a meeting note'), '@', false, function () {
+          openAttachMeetingMenu(anchor);
+        });
+        mtgRow.id = 'attach-meeting-btn';
+        delete mtgRow.dataset.first;
+        list.append(mtgRow);
         var planRow = optionButton(el('span', '', 'Plan mode'), '⇧ Tab', plan.checked, function () { closePopover(true); setPlanMode(!plan.checked); });
         planRow.id = 'plan-mode-btn';
         delete planRow.dataset.first;
@@ -11757,7 +11810,7 @@
               state.projectFilesLoading = false;
             });
           }
-          if (sessionStorage.getItem('dingo.botEditor') && !state.meetingFilesLoaded && !state.meetingFilesLoading) {
+          if (!state.meetingFilesLoaded && !state.meetingFilesLoading) {
             state.meetingFilesLoading = true;
             apiGet('/api/meetings').then(function (m) {
               state.meetingFiles = (m && Array.isArray(m.recent_files)) ? m.recent_files : [];
@@ -12752,7 +12805,7 @@
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(payload);
       }
-      return fetch(path, opts).then(function (r) {
+      return apiFetch(path, opts).then(function (r) {
         return r.text().then(function (text) {
           var data = null;
           try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
@@ -18370,7 +18423,7 @@
       if (roomMic) roomMic.hidden = hidden;
     }
 
-    if (sessionStorage.getItem('dingo.botEditor') && navigator.mediaDevices &&
+    if (navigator.mediaDevices &&
         navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
       apiGet('/api/dictation').then(function (info) {
         setDictationButtonsHidden(!info.available);
@@ -18448,10 +18501,9 @@
         for (var i = 0; i < samples.length; i++) {
           pcm[i] = Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767);
         }
-        var response = await fetch('/api/dictation', {
+        var response = await apiFetch('/api/dictation', {
           method: 'POST', body: pcm, signal: job.controller.signal,
-          headers: { 'Content-Type': 'application/octet-stream',
-            'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') }
+          headers: { 'Content-Type': 'application/octet-stream' }
         });
         var result = await response.json();
         if (dictation !== job) return;
@@ -18537,14 +18589,12 @@
 
     var ttsAvailable = false;
     var activeSpeech = null;
-    if (sessionStorage.getItem('dingo.botEditor')) {
-      apiGet('/api/tts').then(function (info) {
-        ttsAvailable = !!info.available;
-        if (ttsAvailable) {
-          document.querySelectorAll('.speak-text').forEach(function (btn) { btn.hidden = false; });
-        }
-      }).catch(function () { /* Optional local TTS helper. */ });
-    }
+    apiGet('/api/tts').then(function (info) {
+      ttsAvailable = !!info.available;
+      if (ttsAvailable) {
+        document.querySelectorAll('.speak-text').forEach(function (btn) { btn.hidden = false; });
+      }
+    }).catch(function () { /* Optional local TTS helper. */ });
 
     function stopReadAloud() {
       if (!activeSpeech) return;
@@ -18581,12 +18631,11 @@
         var AudioCtx = window.AudioContext || window.webkitAudioContext;
         job.ctx = new AudioCtx();
         var ctxReady = job.ctx.resume().catch(function () {});
-        var response = await fetch('/api/tts', {
+        var response = await apiFetch('/api/tts', {
           method: 'POST',
           signal: job.controller.signal,
           headers: {
-            'Content-Type': 'application/json',
-            'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') || ''
+            'Content-Type': 'application/json'
           },
           body: JSON.stringify({ text: text, voice: 'F1', lang: 'auto' })
         });
@@ -18617,7 +18666,6 @@
     var voicePackQuery = '';
     var voiceAddLangOpen = false;
     function refreshVoiceCapabilities() {
-      if (!sessionStorage.getItem('dingo.botEditor')) return;
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
         apiGet('/api/dictation').then(function (info) {
           setDictationButtonsHidden(!info.available);
@@ -18872,11 +18920,10 @@
     }
 
     function saveCustomWordsList(words) {
-      return fetch('/api/voice-packs/words', {
+      return apiFetch('/api/voice-packs/words', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') || ''
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ words: words })
       }).then(function (r) {
@@ -18901,10 +18948,6 @@
     }
 
     function openCustomWordsModal(prefill) {
-      if (!sessionStorage.getItem('dingo.botEditor')) {
-        toast('Open the private editor link to manage custom words', 'error');
-        return;
-      }
       var load = voicePackData
         ? Promise.resolve((voicePackData.custom_words || []).slice())
         : apiGet('/api/voice-packs').then(function (d) { voicePackData = d; return (d.custom_words || []).slice(); });
@@ -19039,23 +19082,16 @@
 
     function loadVoicePacks() {
       var host = document.getElementById('settings-voice-host');
-      if (!sessionStorage.getItem('dingo.botEditor')) {
-        if (host) {
-          host.replaceChildren(el('p', 'settings-section-sub', 'Open the private editor link to manage optional voice packs.'));
-        }
-        return;
-      }
       apiGet('/api/voice-packs').then(renderVoicePacks).catch(function (err) {
         if (host) host.replaceChildren(el('p', 'rewind-error', err.message || 'Could not load voice packs.'));
       });
     }
 
     function mutateVoicePack(action, id) {
-      fetch('/api/voice-packs/' + action, {
+      apiFetch('/api/voice-packs/' + action, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') || ''
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ id: id })
       }).then(function (r) {
@@ -19163,11 +19199,10 @@
     };
 
     function meetingsPost(subpath, payload) {
-      return fetch('/api/meetings/' + subpath, {
+      return apiFetch('/api/meetings/' + subpath, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') || ''
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload || {})
       }).then(function (r) {
@@ -19734,12 +19769,6 @@
 
     function loadMeetings(silent) {
       var readerEl = document.getElementById('meetings-reader');
-      if (!sessionStorage.getItem('dingo.botEditor')) {
-        if (readerEl) {
-          readerEl.replaceChildren(el('p', 'meetings-empty', 'Open the private editor link to use Meetings.'));
-        }
-        return;
-      }
       var q = (meetingState.query || '').trim();
       var url = '/api/meetings' + (q ? ('?q=' + encodeURIComponent(q)) : '');
       apiGet(url).then(function (data) {
@@ -19889,15 +19918,10 @@
       pill.textContent = '☕ Awake' + rem;
     }
     function toggleCaffeinate(payload) {
-      if (!sessionStorage.getItem('dingo.botEditor')) {
-        toast('Open the private editor link to use /caffeinate', 'error');
-        return;
-      }
-      fetch('/api/caffeinate', {
+      apiFetch('/api/caffeinate', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Dingo-Editor': sessionStorage.getItem('dingo.botEditor') || ''
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload || { action: 'toggle' })
       }).then(function (r) {

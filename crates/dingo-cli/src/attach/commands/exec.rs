@@ -283,22 +283,22 @@ pub(crate) fn execute_input_action(
             };
             match crate::web::ensure_background_server(data_dir, port) {
                 Ok((addr, started_now)) => {
-                    let url = format!("http://{addr}/");
+                    let status = if started_now { "started" } else { "running" };
+                    let mut note = format!("Web UI {status} on {addr}");
                     if open_browser {
-                        crate::web::open_background_editor(addr);
+                        if let Err(err) = crate::web::open_background_link(data_dir) {
+                            note = format!("{note}, but {err}");
+                        }
                     }
-                    let note = if started_now {
-                        format!("Web UI started at {url}")
-                    } else {
-                        format!("Web UI running at {url}")
-                    };
-                    push_system_entries(
-                        state,
-                        vec![ChatEntry::AgentText {
-                            role: "system".to_owned(),
-                            text: note.clone(),
-                        }],
-                    );
+                    if let Some(link) = crate::web::background_link() {
+                        push_system_entries(
+                            state,
+                            vec![ChatEntry::AgentText {
+                                role: "system".to_owned(),
+                                text: format!("{note}\n\nPrivate link, only for you: {link}"),
+                            }],
+                        );
+                    }
                     state.banner = Some(note);
                 }
                 Err(err) => {
