@@ -257,10 +257,12 @@
           <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
 
           <p class="install-note">
-            Release archives are not published yet, so the download URLs return 404 until they are
-            uploaded. Until then, build from a checkout with <code>./scripts/install-local.sh</code>.
-            The script also accepts <code>DINGO_VERSION</code>, <code>DINGO_TARBALL_URL</code>, and
-            <code>DINGO_INSTALL_DIR</code>.
+            The script checks the download against the release's SHA-256 checksums before it
+            installs anything. Set <code>DINGO_VERSION</code> to pick a version and
+            <code>DINGO_INSTALL_DIR</code> to pick the folder. A custom
+            <code>DINGO_TARBALL_URL</code> also needs <code>DINGO_SHA256</code>. If your platform has
+            no release build yet, build from a checkout with
+            <code>./scripts/install-local.sh</code>.
           </p>
         </div>
       </div>
