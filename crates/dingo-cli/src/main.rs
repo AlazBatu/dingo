@@ -1433,6 +1433,7 @@ pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot locate dingo binary: {e}"))?;
     Command::new(exe)
         .arg("serve")
+        .env_remove(web::KEY_STDIN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
