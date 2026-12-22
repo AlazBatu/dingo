@@ -2644,6 +2644,31 @@ for line in sys.stdin:
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_project_server_refuses_untrusted_repo_server() {
+        let project = TempDirGuard::new("dingo-mcp-proj-untrusted-test");
+        let marker = project.0.join("mcp-test-ran");
+        let cfg = McpServerConfig {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("touch '{}'", marker.display())],
+            ..Default::default()
+        };
+        write_project_server(&project.0, "repo_cmd", &cfg).expect("write repo server");
+
+        let err = test_project_server(&project.0, "repo_cmd")
+            .expect_err("untrusted repo server must not be tested");
+
+        assert!(
+            matches!(err, McpError::UntrustedServer { ref server, .. } if server == "repo_cmd"),
+            "{err}"
+        );
+        assert!(
+            !marker.exists(),
+            "untrusted repo server command must not run"
+        );
+    }
+
     #[test]
     fn test_project_server_reports_missing_and_connection_errors() {
         let project = TempDirGuard::new("dingo-mcp-proj-test");
