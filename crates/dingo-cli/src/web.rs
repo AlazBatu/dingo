@@ -7623,6 +7623,7 @@ mod tests {
                 &checkpoint.ref_name,
                 &checkpoint.commit_sha,
                 "turn 1",
+                &repo,
             )
             .expect("record checkpoint");
         store

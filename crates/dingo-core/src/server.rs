@@ -5591,6 +5591,7 @@ mod tests {
                     commit_sha: "0123456789abcdef".to_owned(),
                     label: "turn 2".to_owned(),
                     created_at_ms: 1_700_000_000_000,
+                    exec_dir: None,
                 }],
             },
             ServerMessage::Memories {
