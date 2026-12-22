@@ -1421,16 +1421,32 @@ fn tool_edit(working_dir: &Path, input: &Value) -> Result<String, String> {
     Ok(msg)
 }
 
+/// The run's config: `working_dir`'s copy when it has one (a worktree), else the project
+/// root's, with hooks and sandbox settings resolved against the project's approval.
 fn load_effective_project_config(working_dir: &Path) -> Option<ProjectConfig> {
-    if let Ok(Some(cfg)) = ProjectConfig::load_from_dir(working_dir) {
-        return Some(cfg);
-    }
-    if let Some(ctx) = current_run_context() {
-        if let Ok(Some(cfg)) = ProjectConfig::load_from_dir(&ctx.project_root) {
-            return Some(cfg);
-        }
-    }
-    None
+    let ctx = current_run_context();
+    let project_root = ctx
+        .as_ref()
+        .map_or_else(|| working_dir.to_path_buf(), |c| c.project_root.clone());
+    let data_dir = match ctx {
+        Some(ctx) => ctx.data_dir,
+        None => resolve_data_dir().ok()?,
+    };
+    let config_dir = if working_dir
+        .join(crate::config::PROJECT_CONFIG_REL_PATH)
+        .exists()
+    {
+        working_dir
+    } else {
+        &project_root
+    };
+    ProjectConfig::load_for_run_with(
+        config_dir,
+        &project_root,
+        crate::config::user_home_dir().as_deref(),
+        &data_dir,
+    )
+    .ok()
 }
 
 const POST_EDIT_HOOK_TIMEOUT_SECS: u64 = 30;
