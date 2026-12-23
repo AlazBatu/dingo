@@ -1,5 +1,7 @@
 {
   "bundle": {
+    "externalBin": ["binaries/dingo", "binaries/dictation-tinyasr"],
+    "resources": { "tinyasr-helper/LICENSE": "licenses/dictation-tinyasr-GPL-3.0.txt" },
     "targets": ["nsis"],
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },

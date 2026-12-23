@@ -131,6 +131,7 @@ pub(super) fn synthesize(body: &str) -> Result<Vec<u8>, (u16, String)> {
 
     let failed = || (503, json_error("Local speech synthesis failed. Try again."));
     let mut child = Command::new(python)
+        .env("PYTHONUTF8", "1")
         .args(["-c", HELPER_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

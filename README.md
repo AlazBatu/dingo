@@ -94,15 +94,15 @@ Download the installer for your platform from [**GitHub Releases (`v0.1.2`)**](h
 
 > Desktop bundles ship the `dingo` CLI inside the app — you do **not** need Rust, Visual Studio Build Tools, or `dingo` on `PATH`.
 
-### CLI Quick Install
+### Quick Install
 
-**macOS / Linux:**
+**macOS / Linux** (command line tool):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows PowerShell** (desktop app and command line tool; set `$env:DINGO_CLI_ONLY = '1'` first to leave the app out):
 
 ```powershell
 irm https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.ps1 | iex
@@ -139,7 +139,7 @@ Make a new key for every start. While Dingo is stopped, another account can take
 
 Requires **Rust 1.92+**, **Git**, and at least one coding CLI or provider API key (plus Visual Studio C++ Build Tools on Windows).
 
-**macOS / Linux:**
+**macOS / Linux** (command line tool):
 
 ```bash
 git clone https://github.com/AlazBatu/dingo.git
@@ -258,11 +258,11 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
   <img src="assets/readme/voice-packs.png" alt="Dingo Modular Voice Packs" width="960" />
 </div>
 
-- **75 local speech languages:** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
+- **75 local speech languages (macOS and Windows desktop app):** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
 - **Dual-channel Meeting Assistant (macOS):** Captures your microphone (`AVAudioEngine`) and remote call audio (`ScreenCaptureKit`) in parallel, with automatic built-in speaker echo cancellation and open-speaker echo deduplication.
 - **Speaker identification & Custom words:** Optional on-device speaker labeling (`Speaker 1`, `Speaker 2`, clickable rename across the note — 25 MB Apache-2.0 WeSpeaker model) plus custom vocabulary biasing for product names, acronyms, and teammates.
 - **One-click Summarize:** Pick any bot and launch a clean, isolated chat session pre-loaded with the meeting transcript — or attach any meeting note in any chat via `@`.
-- **Optional Read Aloud:** Local Supertonic 3 TTS for reading assistant replies aloud without cloud voice APIs.
+- **Optional Read Aloud:** Local Supertonic 3 TTS for reading assistant replies aloud without cloud voice APIs. It runs in its own Python environment; Dingo downloads [uv](https://docs.astral.sh/uv/) to create it when the computer has none.
 
 ---
 

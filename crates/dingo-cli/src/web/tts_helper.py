@@ -4,7 +4,8 @@ import json
 import sys
 
 def main():
-    payload = json.loads(sys.stdin.read())
+    # Bytes, because Windows would decode the text with the system code page.
+    payload = json.loads(sys.stdin.buffer.read())
     text = payload["text"]
     voice = payload.get("voice", "F1")
     lang = payload.get("lang", "tr")

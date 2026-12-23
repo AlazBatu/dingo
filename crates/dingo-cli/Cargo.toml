@@ -15,6 +15,7 @@ uuid.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 dingo-core = { path = "../dingo-core" }
+flate2.workspace = true
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde_json.workspace = true
 unicode-segmentation.workspace = true

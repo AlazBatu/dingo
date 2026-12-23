@@ -13,7 +13,7 @@ and JavaScript; the desert scene uses three.js, which is served from `vendor/`.
 | `vendor/three.js` | The parts of three.js 0.186.1 the scene uses, as one minified module. |
 | `vendor/gabarito.woff2` | Heading font, Latin letters only (SIL Open Font License). |
 | `install.sh` | Installer for macOS and Linux on arm64 or x86_64. |
-| `install.ps1` | Installer for Windows. |
+| `install.ps1` | Installer for Windows: the command line tool and, on x64, the desktop app. |
 | `README.md` | This deployment and maintenance note. Not required at runtime. |
 
 Everything here except `README.md` is published. Keep `install.sh` and
@@ -103,6 +103,8 @@ DINGO_INSTALL_DIR="$HOME/bin" ./install.sh
 - `DINGO_INSTALL_DIR` overrides the destination directory. Without it the
   installer uses `~/.cargo/bin`, creating that directory when needed, and falls
   back to `/usr/local/bin`.
+- `DINGO_CLI_ONLY=1` (`install.ps1`) leaves the desktop app out. So does
+  `DINGO_ZIP_URL`. The app is installed silently with its own installer.
 - `DINGO_BASE_URL` overrides `https://github.com/AlazBatu/dingo/releases`. The
   mirror must serve `download/v<version>/SHA256SUMS.txt` next to the archives.
   With `DINGO_VERSION=latest` it also needs `DINGO_API_URL`, a URL that returns

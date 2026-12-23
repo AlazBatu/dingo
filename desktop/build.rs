@@ -45,21 +45,21 @@ fn main() {
         panic!("Could not prepare the Dingo CLI sidecar: {error}");
     }
 
+    // Linux is left out: its web view does not record from the microphone.
+    if target.ends_with("-apple-darwin") || target.contains("-windows-") {
+        bundle_tinyasr_helper(desktop_dir, &binaries_dir, target);
+    }
+
     if target.ends_with("-apple-darwin") {
         println!("cargo:rerun-if-changed=voice");
-        println!("cargo:rerun-if-changed=tinyasr-helper");
         println!("cargo:rerun-if-changed=meeting-capture");
         println!("cargo:rerun-if-changed=Info.plist");
         let destination = binaries_dir.join(format!("dictation-{target}"));
-        let tinyasr_dest = binaries_dir.join(format!("dictation-tinyasr-{target}"));
         let mc_dest = binaries_dir.join(format!("meeting-capture-{target}"));
         if env::var("PROFILE").as_deref() == Ok("debug") {
             // Never package a placeholder as a working transcription helper.
             if !destination.exists() {
                 std::fs::write(destination, []).expect("dictation placeholder");
-            }
-            if !tinyasr_dest.exists() {
-                std::fs::write(tinyasr_dest, []).expect("dictation-tinyasr placeholder");
             }
             if !mc_dest.exists() {
                 std::fs::write(mc_dest, []).expect("meeting-capture placeholder");
@@ -90,31 +90,6 @@ fn main() {
             let binary = desktop_dir.join("target/voice/release/dictation");
             std::fs::copy(binary, destination).expect("bundle dictation");
 
-            let tinyasr_status = std::process::Command::new("cargo")
-                .current_dir(desktop_dir)
-                .env_remove("CARGO_TARGET_DIR")
-                .env_remove("CARGO_BUILD_TARGET")
-                .args([
-                    "build",
-                    "--manifest-path",
-                    "tinyasr-helper/Cargo.toml",
-                    "--release",
-                    "--locked",
-                    "--target",
-                    target,
-                ])
-                .status()
-                .expect("Cargo is required to build TinyASR dictation helper");
-            assert!(
-                tinyasr_status.success(),
-                "Failed to build TinyASR dictation helper"
-            );
-            let tinyasr_bin = desktop_dir
-                .join("tinyasr-helper/target")
-                .join(target)
-                .join("release/dictation-tinyasr");
-            std::fs::copy(tinyasr_bin, tinyasr_dest).expect("bundle dictation-tinyasr");
-
             let mc_status = std::process::Command::new("swift")
                 .current_dir(desktop_dir)
                 .args([
@@ -136,4 +111,45 @@ fn main() {
         }
     }
     tauri_build::build()
+}
+
+fn bundle_tinyasr_helper(desktop_dir: &Path, binaries_dir: &Path, target: &str) {
+    println!("cargo:rerun-if-changed=tinyasr-helper/Cargo.toml");
+    println!("cargo:rerun-if-changed=tinyasr-helper/Cargo.lock");
+    println!("cargo:rerun-if-changed=tinyasr-helper/src");
+    println!("cargo:rerun-if-changed=tinyasr-helper/vendor");
+    let suffix = if target.contains("-windows-") {
+        ".exe"
+    } else {
+        ""
+    };
+    let destination = binaries_dir.join(format!("dictation-tinyasr-{target}{suffix}"));
+    if env::var("PROFILE").as_deref() == Ok("debug") {
+        // Never package a placeholder as a working transcription helper.
+        if !destination.exists() {
+            std::fs::write(destination, []).expect("dictation-tinyasr placeholder");
+        }
+        return;
+    }
+    let status = std::process::Command::new("cargo")
+        .current_dir(desktop_dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
+        .args([
+            "build",
+            "--manifest-path",
+            "tinyasr-helper/Cargo.toml",
+            "--release",
+            "--locked",
+            "--target",
+            target,
+        ])
+        .status()
+        .expect("Cargo is required to build TinyASR dictation helper");
+    assert!(status.success(), "Failed to build TinyASR dictation helper");
+    let binary = desktop_dir
+        .join("tinyasr-helper/target")
+        .join(target)
+        .join(format!("release/dictation-tinyasr{suffix}"));
+    std::fs::copy(binary, destination).expect("bundle dictation-tinyasr");
 }
