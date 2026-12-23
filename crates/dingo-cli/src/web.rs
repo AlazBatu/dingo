@@ -7195,7 +7195,7 @@ mod tests {
                 !matches!(route(&path), Route::NotFound),
                 "{pattern} is unreachable as {path}"
             );
-            for method in ["GET", "POST", "PUT", "DELETE"] {
+            for method in ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"] {
                 for key in ["", other_key.as_str()] {
                     let resp = send(
                         addr,
@@ -7222,6 +7222,89 @@ mod tests {
             &format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\n{repeated}\r\n"),
         );
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    }
+
+    #[test]
+    fn a_request_without_the_key_is_refused_before_its_body_arrives() {
+        let dir = temp_data_dir("no-key-body");
+        let addr = start_server(&dir);
+        let announced = MAX_ATTACHMENT_BODY_BYTES;
+        for headers in [
+            format!("Host: {addr}\r\n"),
+            "Host: evil.example.com\r\n".to_owned(),
+            format!("Host: {addr}\r\nOrigin: http://evil.example.com\r\n"),
+        ] {
+            let asked = Instant::now();
+            let resp = send(
+                addr,
+                &format!(
+                    "POST /api/attachments HTTP/1.1\r\n{headers}Content-Length: {announced}\r\n\r\n"
+                ),
+            );
+            assert!(resp.starts_with("HTTP/1.1 40"), "{headers}: {resp:?}");
+            assert!(
+                asked.elapsed() < READ_TIMEOUT / 2,
+                "{headers}: the server waited for the body"
+            );
+        }
+    }
+
+    /// The browser gets a file, because its command line is public. This needs
+    /// its own PATH, so the test runs itself again in a child process.
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_opener_never_sees_the_private_link() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "DINGO_TEST_OPENER_DIR";
+        let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = temp_data_dir("opener");
+            for opener in ["open", "xdg-open"] {
+                let script = dir.join(opener);
+                let record = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/argv.tmp'\nmv '{0}/argv.tmp' '{0}/argv'\n",
+                    dir.display()
+                );
+                std::fs::write(&script, record).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "web::tests::the_browser_opener_never_sees_the_private_link",
+                ])
+                .env(CHILD, &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{report}");
+            assert!(report.contains("1 passed"), "{report}");
+            return;
+        };
+
+        ensure_background_server(&dir, Some(0)).expect("start bg web");
+        let link = background_link().expect("private link");
+        let (_, key) = link.split_once("#bot-editor=").expect("key in link");
+        open_background_link(&dir).expect("open the browser");
+
+        let argv = dir.join("argv");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !argv.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let argv = std::fs::read_to_string(argv).expect("the opener ran");
+        assert!(!argv.contains(key), "the key is in argv: {argv}");
+        let page = PathBuf::from(argv.trim_end_matches('\n'));
+        let mode = std::fs::metadata(&page).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "other accounts can read {argv}");
+        let text = std::fs::read_to_string(&page).unwrap();
+        assert!(
+            text.contains(&format!("location.replace(\"{link}\")")),
+            "{text}"
+        );
+
+        stop_background_server().expect("stop bg web");
+        assert!(!page.exists(), "the link outlived its server");
     }
 
     #[test]
