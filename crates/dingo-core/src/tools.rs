@@ -5583,6 +5583,7 @@ mod tests {
     }
 
     /// Approves `<dir>/.dingo/config.toml` in the trust store `test_run_context` points at.
+    #[cfg(unix)]
     fn approve_project_config(dir: &Path) {
         crate::trust::approve_project_file(
             dir,
@@ -5595,6 +5596,7 @@ mod tests {
     }
 
     /// Approves `<dir>/.dingo/hooks.toml` in the trust store `test_run_context` points at.
+    #[cfg(unix)]
     fn approve_project_hooks(dir: &Path) {
         crate::hooks::approve_project_hooks(dir, dir, None, 1_700_000_000_000)
             .expect("approve project hooks");

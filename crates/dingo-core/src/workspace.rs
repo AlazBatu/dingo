@@ -1529,7 +1529,12 @@ mod tests {
         git(&["init", "-b", "main"]);
         git(&["commit", "--allow-empty", "-m", "init"]);
         git(&["checkout", "-b", "feat"]);
-        let path = "line\nwith\ttabs and spaces.txt";
+        // Windows allows no control characters in a file name.
+        let path = if cfg!(windows) {
+            "with spaces.txt"
+        } else {
+            "line\nwith\ttabs and spaces.txt"
+        };
         fs::write(repo.0.join(path), "a\nb\n").unwrap();
         fs::write(repo.0.join("binary"), [0, 1, 2]).unwrap();
         git(&["add", "."]);

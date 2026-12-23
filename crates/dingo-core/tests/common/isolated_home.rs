@@ -1,6 +1,8 @@
 //! Points `HOME` at an empty per-process directory before any test runs, so no test reads
 //! or runs what the developer keeps in the real `~/.dingo`, and drops `DINGO_RUN_ID`, so tests
-//! behave the same when an agent runs them. Include it once per test binary.
+//! behave the same when an agent runs them. It also turns off `core.autocrlf`, which Git for
+//! Windows switches on, so a file that git writes back is the file a test committed. Include it
+//! once per test binary.
 //!
 //! The test harness has no global setup, so this uses the platform's initializer section,
 //! which runs while the process still has one thread.
@@ -18,6 +20,9 @@ extern "C" fn isolate_home() {
     std::env::set_var("HOME", &home);
     std::env::set_var("USERPROFILE", &home);
     std::env::remove_var("DINGO_RUN_ID");
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_KEY_0", "core.autocrlf");
+    std::env::set_var("GIT_CONFIG_VALUE_0", "false");
 }
 
 #[used]

@@ -7080,7 +7080,7 @@ mod tests {
                 run.id = format!("active-run-{index}");
                 run.status = status;
                 run.created_at_ms = index as i64;
-                run.updated_at_ms = index as i64;
+                run.updated_at_ms = crate::now_ms();
                 store.insert_run(&run).expect("insert run");
             }
         }

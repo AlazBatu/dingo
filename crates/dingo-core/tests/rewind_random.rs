@@ -55,6 +55,12 @@ impl Rng {
     }
 }
 
+/// Windows allows no quotes in a file name.
+const ODD_NAME: &str = if cfg!(windows) {
+    "new dir/ü q.txt"
+} else {
+    "new dir/ü \"q\".txt"
+};
 const PATHS: [&str; 9] = [
     "app.txt",
     "b.txt",
@@ -64,7 +70,7 @@ const PATHS: [&str; 9] = [
     "d/one.txt",
     "d/two.log",
     "packages/app/lib.txt",
-    "new dir/ü \"q\".txt",
+    ODD_NAME,
 ];
 const IGNORES: [&str; 5] = ["", "*.log\n", ".env\n", "d/\n", "*.log\n.env\nnew dir/\n"];
 

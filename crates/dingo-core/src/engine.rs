@@ -4472,7 +4472,7 @@ mod tests {
         assert_eq!(second.status, RunStatus::ReadyForMerge);
         assert!(!repo.0.join("second.txt").exists(), "merged unchecked work");
 
-        let approved = vec!["true".to_owned()].into();
+        let approved = vec![if cfg!(windows) { "exit 0" } else { "true" }.to_owned()].into();
         assert_eq!(
             follow_up("third.txt", approved).status,
             RunStatus::Completed

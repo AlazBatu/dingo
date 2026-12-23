@@ -1433,7 +1433,8 @@ mod tests {
             Path::new("/ws"),
             &[],
         );
-        let expected = format!("(allow file-write* (subpath \"{target_str}\"))\n");
+        let escaped = target_str.replace('\\', r"\\");
+        let expected = format!("(allow file-write* (subpath \"{escaped}\"))\n");
         assert!(
             profile.contains(&expected),
             "profile should allow CARGO_TARGET_DIR, got:\n{profile}"
