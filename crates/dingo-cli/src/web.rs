@@ -7,6 +7,7 @@
 
 mod access;
 mod dictation;
+mod handover;
 mod meetings;
 mod rooms;
 mod tts;
@@ -134,9 +135,17 @@ pub fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port))
 }
 
+/// Takes the port for `dingo web`, from the process that Reload replaced or from
+/// the system. Call it first: clients wait from here on, and no thread or child
+/// process exists yet that could inherit the socket.
+pub fn claim_port(port: u16) -> Result<TcpListener, String> {
+    handover::inherited_listener(port)
+        .map_or_else(|| bind_listener(port), Ok)
+        .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))
+}
+
 /// Serves the Dingo web UI until the process is stopped.
-pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
-    let listener = bind_listener(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
+pub fn run_web(data_dir: &Path, listener: TcpListener) -> Result<(), String> {
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let access = WebAccess::for_command(local)?;
     if crate::open_store(data_dir).is_ok_and(|db| db.has_enabled_routines().unwrap_or(false)) {
@@ -282,7 +291,11 @@ impl Drop for WebConnGuard {
     }
 }
 
-/// Accept loop variant that exits once `stop` is set (background server).
+/// How long Reload waits for requests that are still being answered.
+const RELOAD_WAIT: Duration = Duration::from_secs(2);
+
+/// Accept loop. It ends when `stop` is set (background server), or when Reload
+/// replaces the process.
 fn serve_with_stop(
     listener: TcpListener,
     data_dir: &Path,
@@ -293,7 +306,9 @@ fn serve_with_stop(
         .local_addr()
         .map(|a| a.port())
         .unwrap_or(DEFAULT_PORT);
+    access::running_binary();
     let active = Arc::new(AtomicUsize::new(0));
+    let reload = Arc::new(AtomicBool::new(false));
     for incoming in listener.incoming() {
         if stop
             .as_ref()
@@ -301,32 +316,60 @@ fn serve_with_stop(
         {
             break;
         }
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let prev = active.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_WEB_REQUESTS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            respond_json(
-                &mut stream,
-                503,
-                &json_error("web server busy; retry shortly"),
-            );
-            continue;
+        if let Ok(stream) = incoming {
+            start_handler(stream, data_dir, port, access, &active, &reload);
         }
-        let guard = WebConnGuard {
-            active: Arc::clone(&active),
-        };
-        let data_dir = data_dir.to_path_buf();
-        thread::spawn(move || {
-            let _guard = guard;
-            let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-            handle_connection(stream, &data_dir, port, access);
-        });
+        // Checked after the accepted connection has its handler, so no request is
+        // lost. Later ones wait in the listener's queue for the next process.
+        if reload.swap(false, Ordering::SeqCst) {
+            let deadline = Instant::now() + RELOAD_WAIT;
+            while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let err = access.restart(&listener);
+            eprintln!("Dingo web UI could not restart: {err}");
+        }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, access: WebAccess) {
+/// Answers one connection on its own thread, or refuses it when too many are open.
+fn start_handler(
+    mut stream: TcpStream,
+    data_dir: &Path,
+    port: u16,
+    access: WebAccess,
+    active: &Arc<AtomicUsize>,
+    reload: &Arc<AtomicBool>,
+) {
+    let prev = active.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_WEB_REQUESTS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        respond_json(
+            &mut stream,
+            503,
+            &json_error("web server busy; retry shortly"),
+        );
+        return;
+    }
+    let guard = WebConnGuard {
+        active: Arc::clone(active),
+    };
+    let data_dir = data_dir.to_path_buf();
+    let reload = Arc::clone(reload);
+    thread::spawn(move || {
+        let _guard = guard;
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        handle_connection(stream, &data_dir, port, access, &reload);
+    });
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    data_dir: &Path,
+    port: u16,
+    access: WebAccess,
+    reload: &AtomicBool,
+) {
     let request = match read_http_request(&mut stream) {
         ReadRequestResult::Ok(req) => req,
         ReadRequestResult::PayloadTooLarge => {
@@ -666,7 +709,9 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, access: 
             if access.host.can_restart() {
                 respond_json(&mut stream, 200, r#"{"ok":true,"reloading":true}"#);
                 drop(stream);
-                access::schedule_restart(access, port);
+                reload.store(true, Ordering::SeqCst);
+                // The accept loop sees the flag at its next connection.
+                let _ = TcpStream::connect(("127.0.0.1", port));
             } else {
                 respond_json(
                     &mut stream,
@@ -1721,17 +1766,8 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
         })
         .unwrap_or_default();
     let cwd = current_cwd();
-    static STARTUP_BUILD_ID: OnceLock<String> = OnceLock::new();
-    let web_update_available = std::env::current_exe()
-        .ok()
-        .map(|exe| {
-            let startup_id = STARTUP_BUILD_ID
-                .get_or_init(|| dingo_core::selfdev::build_id_for_path(&exe).unwrap_or_default());
-            host.update_available(&exe, startup_id)
-        })
-        .unwrap_or(false);
     let daemon_stale = daemon_running && crate::is_daemon_stale(data_dir);
-    let update_available = web_update_available || daemon_stale;
+    let update_available = host.update_available() || daemon_stale;
     let active_runs = count_active_runs(data_dir);
     serde_json::json!({
         "daemon_running": daemon_running,

@@ -290,6 +290,7 @@ dependencies = [
  "clap",
  "crossterm",
  "dingo-core",
+ "libc",
  "ratatui",
  "serde_json",
  "unicode-segmentation",
