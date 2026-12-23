@@ -58,5 +58,5 @@ jobs:
         run: |
           for i in 1 2 3 4 5; do cargo test -q -p dingo-core --test transport || exit 1; done
       - run: cargo test -q -p dingo-core --lib download
-      - run: cargo test -q -p dingo-cli --bin dingo -- web::
+      - run: 'cargo test -q -p dingo-cli --bin dingo -- web::'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
