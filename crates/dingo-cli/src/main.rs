@@ -1339,11 +1339,12 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Version { json }) => handle_version(&data_dir, json),
         Some(Commands::Update { check, json }) => handle_update(&data_dir, check, json),
         Some(Commands::Web { port }) => {
+            let listener = web::claim_port(port)?;
             spawn_background_update_check(&data_dir);
             if is_daemon_running(&data_dir) {
                 let _ = ensure_current_daemon(&data_dir);
             }
-            web::run_web(&data_dir, port)?;
+            web::run_web(&data_dir, listener)?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::Schedule { action }) => {
@@ -1472,6 +1473,7 @@ fn dingo_for(data_dir: &Path) -> Result<Command, String> {
 pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     dingo_for(data_dir)?
         .arg("serve")
+        .env_remove(web::KEY_STDIN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

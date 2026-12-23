@@ -5,7 +5,9 @@
 //! low latency; mutating endpoints bridge to the Dingo daemon over `dingo.sock`
 //! (auto-starting the daemon when needed).
 
+mod access;
 mod dictation;
+mod handover;
 mod meetings;
 mod rooms;
 mod tts;
@@ -68,6 +70,9 @@ use dingo_core::workspace::{
     WorkspaceError,
 };
 
+pub(crate) use access::KEY_STDIN_ENV;
+use access::{AccessKey, WebAccess, WebHost};
+
 use crate::attach::{save_image_bytes, PasteImageError, MAX_IMAGE_BYTES};
 
 /// Default loopback TCP port for the web UI.
@@ -129,25 +134,19 @@ pub fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(("127.0.0.1", port))
 }
 
+/// Takes the port for `dingo web`, from the process that Reload replaced or from
+/// the system. Call it first: clients wait from here on, and no thread or child
+/// process exists yet that could inherit the socket.
+pub fn claim_port(port: u16) -> Result<TcpListener, String> {
+    handover::inherited_listener(port)
+        .map_or_else(|| bind_listener(port), Ok)
+        .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))
+}
+
 /// Serves the Dingo web UI until the process is stopped.
-pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
-    let listener = bind_listener(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
+pub fn run_web(data_dir: &Path, listener: TcpListener) -> Result<(), String> {
     let local = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("Dingo web UI listening on http://{local}/ (Ctrl-C to stop)");
-    use std::io::IsTerminal;
-    let key = if std::env::var_os("DINGO_EDITOR_STDIN").is_some() {
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        uuid::Uuid::parse_str(line.trim()).map_err(|_| "invalid editor credential")?
-    } else {
-        let key = uuid::Uuid::new_v4();
-        if std::io::stderr().is_terminal() {
-            eprintln!("Bot editor (private): http://{local}/#bot-editor={key}");
-        }
-        key
-    };
+    let access = WebAccess::for_command(local)?;
     if crate::open_store(data_dir).is_ok_and(|db| db.has_enabled_routines().unwrap_or(false)) {
         if let Err(e) = ensure_daemon(data_dir) {
             eprintln!("Routine scheduler unavailable: {e}");
@@ -166,14 +165,15 @@ pub fn run_web(data_dir: &Path, port: u16) -> Result<(), String> {
                 }
             });
     }
-    serve_with_stop(listener, data_dir, None, key);
+    serve_with_stop(listener, data_dir, None, access);
     Ok(())
 }
 
 /// A background web server bound in this process, with the flag its accept
 /// loop polls so `/web stop` can retire it.
 struct BgWeb {
-    key: uuid::Uuid,
+    key: AccessKey,
+    data_dir: PathBuf,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     /// Signalled once the accept loop has exited and the listener is dropped.
@@ -224,10 +224,10 @@ pub fn ensure_background_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_loop = Arc::clone(&stop);
     let dir = data_dir.to_path_buf();
-    let key = uuid::Uuid::new_v4();
+    let access = WebAccess::new(WebHost::Tui);
     let (done_tx, done) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        serve_with_stop(listener, &dir, Some(stop_for_loop), key);
+        serve_with_stop(listener, &dir, Some(stop_for_loop), access);
         let _ = done_tx.send(());
     });
 
@@ -236,7 +236,8 @@ pub fn ensure_background_server(
         .map_err(|_| "web server state lock poisoned".to_owned())?;
     *guard = Some(BgWeb {
         addr: local,
-        key,
+        key: access.key,
+        data_dir: data_dir.to_path_buf(),
         stop,
         done,
     });
@@ -259,6 +260,7 @@ pub fn stop_background_server() -> Result<bool, String> {
         return Ok(false);
     };
     server.stop.store(true, Ordering::SeqCst);
+    access::forget_browser_link(&server.data_dir);
     let _ = TcpStream::connect_timeout(&server.addr, Duration::from_millis(500));
     // Wait until the accept loop has dropped the listener, so an immediate
     // `/web` on the same port does not race the old socket.
@@ -266,36 +268,16 @@ pub fn stop_background_server() -> Result<bool, String> {
     Ok(true)
 }
 
-/// Best-effort open of `url` in the system default browser (detached).
-pub fn open_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    let cmd = ("open", vec![url]);
-    #[cfg(target_os = "linux")]
-    let cmd = ("xdg-open", vec![url]);
-    #[cfg(windows)]
-    let cmd = ("cmd", vec!["/C", "start", "", url]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let cmd: (&str, Vec<&str>) = ("", vec![]);
-
-    if cmd.0.is_empty() {
-        return;
-    }
-    let _ = Command::new(cmd.0)
-        .args(&cmd.1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+/// The private link of the background server, or `None` when it is not running.
+pub fn background_link() -> Option<String> {
+    let slot = bg_web_slot().lock().ok()?;
+    slot.as_ref().map(|bg| bg.key.private_link(bg.addr))
 }
 
-pub fn open_background_editor(addr: SocketAddr) {
-    if let Some(key) = bg_web_slot()
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().filter(|bg| bg.addr == addr).map(|bg| bg.key))
-    {
-        open_in_browser(&format!("http://{addr}/#bot-editor={key}"));
-    }
+/// Opens the background server's private link in the default browser.
+pub fn open_background_link(data_dir: &Path) -> Result<(), String> {
+    let link = background_link().ok_or("web server is not running")?;
+    access::open_in_browser(data_dir, &link).map_err(|e| format!("cannot open the browser: {e}"))
 }
 
 struct WebConnGuard {
@@ -308,18 +290,24 @@ impl Drop for WebConnGuard {
     }
 }
 
-/// Accept loop variant that exits once `stop` is set (background server).
+/// How long Reload waits for requests that are still being answered.
+const RELOAD_WAIT: Duration = Duration::from_secs(2);
+
+/// Accept loop. It ends when `stop` is set (background server), or when Reload
+/// replaces the process.
 fn serve_with_stop(
     listener: TcpListener,
     data_dir: &Path,
     stop: Option<Arc<AtomicBool>>,
-    key: uuid::Uuid,
+    access: WebAccess,
 ) {
     let port = listener
         .local_addr()
         .map(|a| a.port())
         .unwrap_or(DEFAULT_PORT);
+    access::running_binary();
     let active = Arc::new(AtomicUsize::new(0));
+    let reload = Arc::new(AtomicBool::new(false));
     for incoming in listener.incoming() {
         if stop
             .as_ref()
@@ -327,76 +315,89 @@ fn serve_with_stop(
         {
             break;
         }
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let prev = active.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_CONCURRENT_WEB_REQUESTS {
-            active.fetch_sub(1, Ordering::AcqRel);
-            respond_json(
-                &mut stream,
-                503,
-                &json_error("web server busy; retry shortly"),
-            );
-            continue;
+        if let Ok(stream) = incoming {
+            start_handler(stream, data_dir, port, access, &active, &reload);
         }
-        let guard = WebConnGuard {
-            active: Arc::clone(&active),
-        };
-        let data_dir = data_dir.to_path_buf();
-        thread::spawn(move || {
-            let _guard = guard;
-            let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-            handle_connection(stream, &data_dir, port, key);
-        });
+        // Checked after the accepted connection has its handler, so no request is
+        // lost. Later ones wait in the listener's queue for the next process.
+        if reload.swap(false, Ordering::SeqCst) {
+            let deadline = Instant::now() + RELOAD_WAIT;
+            while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let err = access.restart(&listener);
+            eprintln!("Dingo web UI could not restart: {err}");
+        }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uuid::Uuid) {
-    let request = match read_http_request(&mut stream) {
-        ReadRequestResult::Ok(req) => req,
-        ReadRequestResult::PayloadTooLarge => {
-            respond_json(
-                &mut stream,
-                413,
-                &json_error("request payload exceeds maximum allowed size"),
-            );
-            return;
-        }
-        ReadRequestResult::BadRequest => {
-            respond_json(&mut stream, 400, &json_error("malformed HTTP request"));
-            return;
-        }
-        ReadRequestResult::Closed => return,
-    };
-
-    // DNS-rebinding protection: only our own loopback host may address this server.
-    let host = request.host.as_deref().unwrap_or("");
-    if !host_is_allowed(host, port) {
-        respond(
+/// Answers one connection on its own thread, or refuses it when too many are open.
+fn start_handler(
+    mut stream: TcpStream,
+    data_dir: &Path,
+    port: u16,
+    access: WebAccess,
+    active: &Arc<AtomicUsize>,
+    reload: &Arc<AtomicBool>,
+) {
+    let prev = active.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_WEB_REQUESTS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        respond_json(
             &mut stream,
-            403,
-            "Forbidden",
-            "text/plain; charset=utf-8",
-            "forbidden",
+            503,
+            &json_error("web server busy; retry shortly"),
         );
         return;
     }
+    let guard = WebConnGuard {
+        active: Arc::clone(active),
+    };
+    let data_dir = data_dir.to_path_buf();
+    let reload = Arc::clone(reload);
+    thread::spawn(move || {
+        let _guard = guard;
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        handle_connection(stream, &data_dir, port, access, &reload);
+    });
+}
 
-    // CSRF protection for mutating requests: if Origin is present, it must match our loopback origin.
-    if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
-        if let Some(ref origin) = request.origin {
-            if !origin_is_allowed(origin, port) {
-                respond(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "application/json; charset=utf-8",
-                    &json_error("cross-origin request blocked"),
-                );
-                return;
-            }
+fn handle_connection(
+    mut stream: TcpStream,
+    data_dir: &Path,
+    port: u16,
+    access: WebAccess,
+    reload: &AtomicBool,
+) {
+    let (mut request, content_length) = match read_request_head(&mut stream) {
+        Ok(head) => head,
+        Err(ReadError::Malformed) => {
+            respond_json(&mut stream, 400, &json_error("malformed HTTP request"));
+            return;
         }
+        Err(ReadError::Closed) => return,
+    };
+    let route = route(&request.path);
+
+    // The body is read only after these checks, so that another account cannot
+    // make the server buffer uploads or wait for them.
+    if let Some((status, message)) = refusal(&request, &route, port, access) {
+        respond_json(&mut stream, status, &json_error(message));
+        if content_length > request.body_bytes.len() {
+            discard_body(&mut stream);
+        }
+        return;
+    }
+    if content_length > body_limit_for(&route) {
+        respond_json(
+            &mut stream,
+            413,
+            &json_error("request payload exceeds maximum allowed size"),
+        );
+        return;
+    }
+    if read_request_body(&mut stream, &mut request, content_length).is_err() {
+        return;
     }
 
     if !matches!(request.method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
@@ -410,7 +411,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
         return;
     }
 
-    match (request.method.as_str(), route(&request.path)) {
+    match (request.method.as_str(), route) {
         ("GET", Route::Index) => {
             respond(
                 &mut stream,
@@ -430,7 +431,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             );
         }
         ("GET", Route::Status) => {
-            respond_json(&mut stream, 200, &api_status(data_dir));
+            respond_json(&mut stream, 200, &api_status(data_dir, access.host));
         }
         ("GET", Route::Config) => {
             respond_json(&mut stream, 200, &api_config(data_dir, &request.query));
@@ -541,11 +542,7 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Dictation) => {
-            let engine = if request.editor_key == Some(key) {
-                dictation::engine()
-            } else {
-                None
-            };
+            let engine = dictation::engine();
             respond_json(
                 &mut stream,
                 200,
@@ -553,19 +550,11 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             );
         }
         ("POST", Route::Dictation) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = dictation::transcribe(&request.body_bytes);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = dictation::transcribe(&request.body_bytes);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Tts) => {
-            let available = request.editor_key == Some(key) && tts::available();
+            let available = tts::available();
             respond_json(
                 &mut stream,
                 200,
@@ -577,216 +566,78 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
                 .to_string(),
             );
         }
-        ("POST", Route::Tts) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                match tts::synthesize(&request.body) {
-                    Ok(wav) => respond_bytes(&mut stream, 200, "OK", "audio/wav", &wav),
-                    Err((status, body)) => respond_json(&mut stream, status, &body),
-                }
-            }
-        }
+        ("POST", Route::Tts) => match tts::synthesize(&request.body) {
+            Ok(wav) => respond_bytes(&mut stream, 200, "OK", "audio/wav", &wav),
+            Err((status, body)) => respond_json(&mut stream, status, &body),
+        },
         ("GET", Route::VoicePacks) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                respond_json(&mut stream, 200, &voice_packs::list_packs());
-            }
+            respond_json(&mut stream, 200, &voice_packs::list_packs());
         }
         ("POST", Route::VoicePackInstall) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::start_install(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::start_install(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::VoicePackRemove) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::remove_pack(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::remove_pack(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::VoicePackWords) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = voice_packs::save_custom_words_api(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = voice_packs::save_custom_words_api(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Meetings) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                respond_json(
-                    &mut stream,
-                    200,
-                    &meetings::status(data_dir, &request.query),
-                );
-            }
+            respond_json(
+                &mut stream,
+                200,
+                &meetings::status(data_dir, &request.query),
+            );
         }
         ("GET", Route::MeetingFile) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::read_file(data_dir, &request.query);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::read_file(data_dir, &request.query);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingStart) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::start(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::start(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingStop) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::stop(data_dir);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::stop(data_dir);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingSettings) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::update_settings(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::update_settings(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingPickFolder) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::pick_folder(data_dir);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::pick_folder(data_dir);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingReveal) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::reveal(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::reveal(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingRename) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::rename_meeting(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::rename_meeting(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingDelete) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::delete_meeting(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::delete_meeting(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingRenameSpeaker) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::rename_speaker(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::rename_speaker(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::MeetingBookmark) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = meetings::add_bookmark(data_dir, &request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = meetings::add_bookmark(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Caffeinate) => {
             respond_json(&mut stream, 200, &api_caffeinate_status());
         }
         ("POST", Route::Caffeinate) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                );
-            } else {
-                let (status, body) = api_caffeinate_set(&request.body);
-                respond_json(&mut stream, status, &body);
-            }
+            let (status, body) = api_caffeinate_set(&request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("POST", Route::DraftAttachment) => {
             let (status, body) = api_draft_attachment(data_dir, &request.body_bytes);
@@ -825,9 +676,19 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, 200, &api_list_files(&request.query));
         }
         ("POST", Route::Reload) => {
-            respond_json(&mut stream, 200, r#"{"ok":true,"reloading":true}"#);
-            drop(stream);
-            schedule_web_self_reload(port);
+            if access.host.can_restart() {
+                respond_json(&mut stream, 200, r#"{"ok":true,"reloading":true}"#);
+                drop(stream);
+                reload.store(true, Ordering::SeqCst);
+                // The accept loop sees the flag at its next connection.
+                let _ = TcpStream::connect(("127.0.0.1", port));
+            } else {
+                respond_json(
+                    &mut stream,
+                    409,
+                    &json_error("Restart Dingo itself to load the new build"),
+                );
+            }
         }
         ("POST", Route::Keys) => {
             let (status, body) = api_set_key(&request.body);
@@ -841,78 +702,46 @@ fn handle_connection(mut stream: TcpStream, data_dir: &Path, port: u16, key: uui
             respond_json(&mut stream, code, &body);
         }
         ("GET" | "POST", Route::Routines) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                )
-            } else {
-                let result = (|| -> Result<_, String> {
-                    let db = crate::open_store(data_dir)?;
-                    if request.method == "POST" {
-                        let action =
-                            serde_json::from_str(&request.body).map_err(|e| e.to_string())?;
-                        ensure_daemon(data_dir)?;
-                        db.routine_action(action).map_err(|e| e.to_string())?;
-                    }
-                    db.routines().map_err(|e| e.to_string())
-                })();
-                match result {
-                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
+            let result = (|| -> Result<_, String> {
+                let db = crate::open_store(data_dir)?;
+                if request.method == "POST" {
+                    let action = serde_json::from_str(&request.body).map_err(|e| e.to_string())?;
+                    ensure_daemon(data_dir)?;
+                    db.routine_action(action).map_err(|e| e.to_string())?;
                 }
+                db.routines().map_err(|e| e.to_string())
+            })();
+            match result {
+                Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
         }
         ("GET" | "POST", Route::Rooms) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open the private editor link"),
-                )
-            } else {
-                match rooms::api(
-                    data_dir,
-                    &request.query,
-                    (request.method == "POST").then_some(request.body.as_str()),
-                ) {
-                    Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
-                }
+            match rooms::api(
+                data_dir,
+                &request.query,
+                (request.method == "POST").then_some(request.body.as_str()),
+            ) {
+                Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
         }
         ("GET" | "POST", Route::Board) => {
-            if request.editor_key != Some(key) {
-                respond_json(
-                    &mut stream,
-                    403,
-                    &json_error("Open Dingo using the private editor link"),
-                );
-            } else {
-                let result = (|| -> Result<_, String> {
-                    let id = query_param(&request.query, "run_id").ok_or("Select a session")?;
-                    let note = if request.method == "POST" {
-                        Some(serde_json::from_str(&request.body).map_err(|e| e.to_string())?)
-                    } else {
-                        None
-                    };
-                    crate::open_store(data_dir)?
-                        .editor_board(&id, note, parse_before(&request.query))
-                        .map_err(|e| e.to_string())
-                })();
-                match result {
-                    Ok(data) => respond_json(&mut stream, 200, &data.to_string()),
-                    Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
-                }
+            let result = (|| -> Result<_, String> {
+                let id = query_param(&request.query, "run_id").ok_or("Select a session")?;
+                let note = if request.method == "POST" {
+                    Some(serde_json::from_str(&request.body).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                crate::open_store(data_dir)?
+                    .editor_board(&id, note, parse_before(&request.query))
+                    .map_err(|e| e.to_string())
+            })();
+            match result {
+                Ok(data) => respond_json(&mut stream, 200, &data.to_string()),
+                Err(e) => respond_json(&mut stream, 400, &json_error(&e)),
             }
-        }
-        ("POST", Route::Bots) if request.editor_key != Some(key) => {
-            respond_json(
-                &mut stream,
-                403,
-                &json_error("Open the private bot editor link to edit bots"),
-            );
         }
         ("GET" | "POST", Route::Bots) => {
             let (status, body) = api_bots(
@@ -1072,6 +901,7 @@ fn respond_json(stream: &mut TcpStream, status: u16, body: &str) {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -1115,20 +945,60 @@ fn respond_bytes(
     let _ = stream.flush();
 }
 
+/// Why the head of a request already rules it out, as a status and a message.
+fn refusal(
+    request: &Request,
+    route: &Route,
+    port: u16,
+    access: WebAccess,
+) -> Option<(u16, &'static str)> {
+    // DNS-rebinding protection: only our own loopback host may address this server.
+    if !host_is_allowed(request.host.as_deref().unwrap_or(""), port) {
+        return Some((403, "forbidden"));
+    }
+    // CSRF protection for mutating requests: if Origin is present, it must match our loopback origin.
+    if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE")
+        && request
+            .origin
+            .as_deref()
+            .is_some_and(|origin| !origin_is_allowed(origin, port))
+    {
+        return Some((403, "cross-origin request blocked"));
+    }
+    let has_key = request
+        .access_key
+        .is_some_and(|key| access.key.matches(key));
+    if !has_key && !is_public(route) {
+        return Some((401, "Open Dingo from its private link"));
+    }
+    None
+}
+
+/// Reads on for a moment after refusing a request. Closing the connection with
+/// unread data resets it, and the client could then lose the answer.
+fn discard_body(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut chunk = [0u8; 8 * 1024];
+    for _ in 0..16 {
+        if !matches!(stream.read(&mut chunk), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
 /// Writes a full HTTP/1.1 response and closes the connection.
 fn respond(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &str) {
     respond_bytes(stream, status, reason, content_type, body.as_bytes());
 }
 
-enum ReadRequestResult {
-    Ok(Request),
-    PayloadTooLarge,
-    BadRequest,
+enum ReadError {
+    Malformed,
     Closed,
 }
 
 struct Request {
-    editor_key: Option<uuid::Uuid>,
+    access_key: Option<AccessKey>,
     method: String,
     /// Path component with the query string stripped.
     path: String,
@@ -1142,62 +1012,54 @@ struct Request {
     body: String,
 }
 
-/// Reads an HTTP/1.1 request head plus optional `Content-Length` body.
-fn read_http_request(stream: &mut TcpStream) -> ReadRequestResult {
+/// Reads an HTTP/1.1 request head. Returns it with the announced body length;
+/// `body_bytes` holds only the part of the body that arrived with the head.
+fn read_request_head(stream: &mut TcpStream) -> Result<(Request, usize), ReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    let header_end;
-    loop {
+    let header_end = loop {
         if buf.len() > MAX_HEADER_BYTES {
-            return ReadRequestResult::BadRequest;
+            return Err(ReadError::Malformed);
         }
-        let Ok(n) = stream.read(&mut chunk) else {
-            return ReadRequestResult::Closed;
-        };
-        if n == 0 {
-            return ReadRequestResult::Closed;
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return Err(ReadError::Closed),
         }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
+            break pos + 4;
         }
-    }
-
-    let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
-        return ReadRequestResult::BadRequest;
     };
-    let Some((mut req, content_length)) = parse_request_head(head) else {
-        return ReadRequestResult::BadRequest;
-    };
-    if content_length > body_limit_for(&req.path) {
-        return ReadRequestResult::PayloadTooLarge;
-    }
 
-    let mut body_bytes = buf[header_end..].to_vec();
-    while body_bytes.len() < content_length {
-        let remaining = content_length - body_bytes.len();
-        let to_read = remaining.min(chunk.len());
-        let Ok(n) = stream.read(&mut chunk[..to_read]) else {
-            return ReadRequestResult::Closed;
-        };
-        if n == 0 {
-            break;
-        }
-        body_bytes.extend_from_slice(&chunk[..n]);
-    }
-    body_bytes.truncate(content_length);
-    req.body_bytes = body_bytes;
-    req.body = std::str::from_utf8(&req.body_bytes)
+    let (mut request, content_length) = std::str::from_utf8(&buf[..header_end])
+        .ok()
+        .and_then(parse_request_head)
+        .ok_or(ReadError::Malformed)?;
+    request.body_bytes = buf.split_off(header_end);
+    Ok((request, content_length))
+}
+
+/// Reads the rest of the body that [`read_request_head`] announced.
+fn read_request_body(
+    stream: &mut TcpStream,
+    request: &mut Request,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let body = &mut request.body_bytes;
+    let missing = content_length.saturating_sub(body.len()) as u64;
+    stream.take(missing).read_to_end(body)?;
+    body.truncate(content_length);
+    request.body = std::str::from_utf8(body)
         .map(str::to_owned)
         .unwrap_or_default();
-    ReadRequestResult::Ok(req)
+    Ok(())
 }
 
 /// Attachment routes accept raw image bodies up to 10 MiB; everything else is JSON-sized.
-fn body_limit_for(path: &str) -> usize {
-    match route(path) {
+/// The routes that need no key take no body, so nobody can make the server wait for one.
+fn body_limit_for(route: &Route) -> usize {
+    match route {
         Route::Attachments(_) | Route::DraftAttachment => MAX_ATTACHMENT_BODY_BYTES,
+        public if is_public(public) => 0,
         _ => MAX_BODY_BYTES,
     }
 }
@@ -1214,7 +1076,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
         None => (target, String::new()),
     };
 
-    let mut editor_key = None;
+    let mut access_key = None;
     let mut host = None;
     let mut origin = None;
     let mut content_length = 0usize;
@@ -1229,10 +1091,10 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
                 }
                 host = Some(value.to_owned());
             } else if name.eq_ignore_ascii_case("x-dingo-editor") {
-                if editor_key.is_some() {
+                if access_key.is_some() {
                     return None;
                 }
-                editor_key = Some(uuid::Uuid::parse_str(value).ok()?);
+                access_key = Some(AccessKey::parse(value)?);
             } else if name.eq_ignore_ascii_case("origin") {
                 if origin.is_some() {
                     return None;
@@ -1250,7 +1112,7 @@ fn parse_request_head(head: &str) -> Option<(Request, usize)> {
 
     Some((
         Request {
-            editor_key,
+            access_key,
             method,
             path,
             query,
@@ -1370,174 +1232,207 @@ enum Route {
     NotFound,
 }
 
+/// Builds a route from the `:param` segments of its path pattern; `None` when
+/// a parameter is not valid for that route.
+type RouteBuilder = fn(&[&str]) -> Option<Route>;
+
+/// Every path the server answers. The first match wins, so fixed paths come
+/// before patterns that would also match them.
+static ROUTES: &[(&str, RouteBuilder)] = &[
+    ("/", |_| Some(Route::Index)),
+    ("/mic.js", |_| Some(Route::MicScript)),
+    ("/api/status", |_| Some(Route::Status)),
+    ("/api/config", |_| Some(Route::Config)),
+    ("/api/runs", |_| Some(Route::Runs)),
+    ("/api/runs/search", |_| Some(Route::RunsSearch)),
+    ("/api/merge-queue", |_| Some(Route::MergeQueue)),
+    ("/api/goal", |_| Some(Route::GoalRun)),
+    ("/api/settings", |_| Some(Route::Settings)),
+    ("/api/memory", |_| Some(Route::Memory)),
+    ("/api/keys", |_| Some(Route::Keys)),
+    ("/api/files", |_| Some(Route::Files)),
+    ("/api/reload", |_| Some(Route::Reload)),
+    ("/api/skills", |_| Some(Route::Skills)),
+    ("/api/endpoints", |_| Some(Route::Endpoints)),
+    ("/api/bots", |_| Some(Route::Bots)),
+    ("/api/routines", |_| Some(Route::Routines)),
+    ("/api/rooms", |_| Some(Route::Rooms)),
+    ("/api/board", |_| Some(Route::Board)),
+    ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
+    ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
+    ("/api/skills/candidates", |_| Some(Route::SkillsCandidates)),
+    ("/api/skills/candidates/approve", |_| {
+        Some(Route::SkillsCandidatesApprove)
+    }),
+    ("/api/skills/candidates/reject", |_| {
+        Some(Route::SkillsCandidatesReject)
+    }),
+    ("/api/skills/explore", |_| Some(Route::SkillsExplore)),
+    ("/api/maintenance", |_| Some(Route::Maintenance)),
+    ("/api/maintenance/run", |_| Some(Route::MaintenanceRun)),
+    ("/api/maintenance/config", |_| {
+        Some(Route::MaintenanceConfig)
+    }),
+    ("/api/providers", |_| Some(Route::Providers)),
+    ("/api/providers/verify", |_| Some(Route::ProvidersVerify)),
+    ("/api/providers/login", |_| Some(Route::ProvidersLogin)),
+    ("/api/quota", |_| Some(Route::Quota)),
+    ("/api/backlog", |_| Some(Route::Backlog)),
+    ("/api/mcp", |_| Some(Route::Mcp)),
+    ("/api/mcp/test", |_| Some(Route::McpTest)),
+    ("/api/onboarding", |_| Some(Route::Onboarding)),
+    ("/api/update", |_| Some(Route::Update)),
+    ("/api/costs", |_| Some(Route::Costs)),
+    ("/api/performance", |_| Some(Route::Performance)),
+    ("/api/workflows/validate", |_| Some(Route::WorkflowValidate)),
+    ("/api/workflows/preflight", |_| {
+        Some(Route::WorkflowPreflight)
+    }),
+    ("/api/workflows/retry-step", |_| {
+        Some(Route::WorkflowRetryStep)
+    }),
+    ("/api/dictation", |_| Some(Route::Dictation)),
+    ("/api/tts", |_| Some(Route::Tts)),
+    ("/api/voice-packs", |_| Some(Route::VoicePacks)),
+    ("/api/voice-packs/install", |_| {
+        Some(Route::VoicePackInstall)
+    }),
+    ("/api/voice-packs/remove", |_| Some(Route::VoicePackRemove)),
+    ("/api/voice-packs/words", |_| Some(Route::VoicePackWords)),
+    ("/api/meetings", |_| Some(Route::Meetings)),
+    ("/api/meetings/file", |_| Some(Route::MeetingFile)),
+    ("/api/meetings/start", |_| Some(Route::MeetingStart)),
+    ("/api/meetings/stop", |_| Some(Route::MeetingStop)),
+    ("/api/meetings/settings", |_| Some(Route::MeetingSettings)),
+    ("/api/meetings/pick-folder", |_| {
+        Some(Route::MeetingPickFolder)
+    }),
+    ("/api/meetings/reveal", |_| Some(Route::MeetingReveal)),
+    ("/api/meetings/rename", |_| Some(Route::MeetingRename)),
+    ("/api/meetings/delete", |_| Some(Route::MeetingDelete)),
+    ("/api/meetings/rename-speaker", |_| {
+        Some(Route::MeetingRenameSpeaker)
+    }),
+    ("/api/meetings/bookmark", |_| Some(Route::MeetingBookmark)),
+    ("/api/caffeinate", |_| Some(Route::Caffeinate)),
+    ("/api/attachments", |_| Some(Route::DraftAttachment)),
+    ("/api/memory/:id", |p| {
+        Some(Route::MemoryDetail(p[0].parse().ok()?))
+    }),
+    ("/api/memory/:id/update", |p| {
+        Some(Route::MemoryUpdate(p[0].parse().ok()?))
+    }),
+    ("/api/memory/:id/delete", |p| {
+        Some(Route::MemoryDelete(p[0].parse().ok()?))
+    }),
+    ("/api/attachments/:bucket/:file", |p| {
+        Some(Route::AttachmentFile(p[0].to_owned(), p[1].to_owned()))
+    }),
+    ("/api/workflows/:name", |p| {
+        Some(Route::WorkflowDetail(workflow_name(p[0])?))
+    }),
+    ("/api/workflows/:name/save", |p| {
+        Some(Route::WorkflowEdit(
+            workflow_name(p[0])?,
+            WorkflowAction::Save,
+        ))
+    }),
+    ("/api/workflows/:name/revert", |p| {
+        Some(Route::WorkflowEdit(
+            workflow_name(p[0])?,
+            WorkflowAction::Revert,
+        ))
+    }),
+    ("/api/runs/:id/attachments", |p| {
+        Some(Route::Attachments(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/events", |p| {
+        Some(Route::Events(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/diff-review", |p| {
+        Some(Route::DiffReview(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/diff", |p| Some(Route::Diff(p[0].to_owned()))),
+    ("/api/runs/:id/retrospective/save", |p| {
+        Some(Route::RetrospectiveSave(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/retrospective", |p| {
+        Some(Route::Retrospective(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/details", |p| {
+        Some(Route::Details(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/workflow", |p| {
+        Some(Route::RunWorkflow(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/follow", |p| {
+        Some(Route::Follow(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/cancel", |p| {
+        Some(Route::Cancel(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/merge", |p| {
+        Some(Route::Merge(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/compact", |p| {
+        Some(Route::Compact(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/rewind", |p| {
+        Some(Route::Rewind(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/fork", |p| Some(Route::Fork(p[0].to_owned()))),
+    ("/api/runs/:id/rename", |p| {
+        Some(Route::Rename(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/delete", |p| {
+        Some(Route::Delete(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/inbox", |p| {
+        Some(Route::Inbox(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/steer", |p| {
+        Some(Route::Steer(p[0].to_owned()))
+    }),
+    ("/api/approvals/:id", |p| {
+        Some(Route::Approve(p[0].to_owned()))
+    }),
+];
+
+/// The only routes that answer without the access key. They serve fixed files,
+/// because the browser cannot attach the key to a page or script load.
+fn is_public(route: &Route) -> bool {
+    matches!(route, Route::Index | Route::MicScript)
+}
+
 fn route(path: &str) -> Route {
-    match path {
-        "/" => return Route::Index,
-        "/api/status" => return Route::Status,
-        "/api/config" => return Route::Config,
-        "/api/runs" => return Route::Runs,
-        "/api/runs/search" => return Route::RunsSearch,
-        "/api/merge-queue" => return Route::MergeQueue,
-        "/api/goal" => return Route::GoalRun,
-        "/api/settings" => return Route::Settings,
-        "/api/memory" => return Route::Memory,
-        "/api/keys" => return Route::Keys,
-        "/api/files" => return Route::Files,
-        "/api/reload" => return Route::Reload,
-        "/api/skills" => return Route::Skills,
-        "/api/endpoints" => return Route::Endpoints,
-        "/api/bots" => return Route::Bots,
-        "/api/routines" => return Route::Routines,
-        "/api/rooms" => return Route::Rooms,
-        "/api/board" => return Route::Board,
-        "/api/skills/delete" => return Route::SkillsDelete,
-        "/api/skills/recommend" => return Route::SkillsRecommend,
-        "/api/skills/candidates" => return Route::SkillsCandidates,
-        "/api/skills/candidates/approve" => return Route::SkillsCandidatesApprove,
-        "/api/skills/candidates/reject" => return Route::SkillsCandidatesReject,
-        "/api/skills/explore" => return Route::SkillsExplore,
-        "/api/maintenance" => return Route::Maintenance,
-        "/api/maintenance/run" => return Route::MaintenanceRun,
-        "/api/maintenance/config" => return Route::MaintenanceConfig,
-        "/api/providers" => return Route::Providers,
-        "/api/providers/verify" => return Route::ProvidersVerify,
-        "/api/providers/login" => return Route::ProvidersLogin,
-        "/api/quota" => return Route::Quota,
-        "/api/backlog" => return Route::Backlog,
-        "/api/mcp" => return Route::Mcp,
-        "/api/mcp/test" => return Route::McpTest,
-        "/api/onboarding" => return Route::Onboarding,
-        "/api/update" => return Route::Update,
-        "/api/costs" => return Route::Costs,
-        "/api/performance" => return Route::Performance,
-        "/api/workflows/validate" => return Route::WorkflowValidate,
-        "/api/workflows/preflight" => return Route::WorkflowPreflight,
-        "/api/workflows/retry-step" => return Route::WorkflowRetryStep,
-        "/mic.js" => return Route::MicScript,
-        "/api/dictation" => return Route::Dictation,
-        "/api/tts" => return Route::Tts,
-        "/api/voice-packs" => return Route::VoicePacks,
-        "/api/voice-packs/install" => return Route::VoicePackInstall,
-        "/api/voice-packs/remove" => return Route::VoicePackRemove,
-        "/api/voice-packs/words" => return Route::VoicePackWords,
-        "/api/meetings" => return Route::Meetings,
-        "/api/meetings/file" => return Route::MeetingFile,
-        "/api/meetings/start" => return Route::MeetingStart,
-        "/api/meetings/stop" => return Route::MeetingStop,
-        "/api/meetings/settings" => return Route::MeetingSettings,
-        "/api/meetings/pick-folder" => return Route::MeetingPickFolder,
-        "/api/meetings/reveal" => return Route::MeetingReveal,
-        "/api/meetings/rename" => return Route::MeetingRename,
-        "/api/meetings/delete" => return Route::MeetingDelete,
-        "/api/meetings/rename-speaker" => return Route::MeetingRenameSpeaker,
-        "/api/meetings/bookmark" => return Route::MeetingBookmark,
-        "/api/caffeinate" => return Route::Caffeinate,
-        "/api/attachments" => return Route::DraftAttachment,
-        _ => {}
-    }
-    if let Some(rest) = path.strip_prefix("/api/memory/") {
-        let mut parts = rest.split('/');
-        let id_str = parts.next().unwrap_or_default();
-        if let Ok(id) = id_str.parse::<i64>() {
-            return match (parts.next(), parts.next()) {
-                (None, _) => Route::MemoryDetail(id),
-                (Some("update"), None) => Route::MemoryUpdate(id),
-                (Some("delete"), None) => Route::MemoryDelete(id),
-                _ => Route::NotFound,
-            };
-        }
-        return Route::NotFound;
-    }
-    if let Some(rest) = path.strip_prefix("/api/attachments/") {
-        let mut parts = rest.split('/');
-        let bucket = parts.next().unwrap_or_default();
-        let file = parts.next().unwrap_or_default();
-        if !bucket.is_empty() && !file.is_empty() && parts.next().is_none() {
-            return Route::AttachmentFile(bucket.to_owned(), file.to_owned());
-        }
-        return Route::NotFound;
-    }
-    if let Some(rest) = path.strip_prefix("/api/workflows/") {
-        let mut parts = rest.split('/');
-        let name = parts.next().unwrap_or_default();
-        if dingo_core::config::validate_role_name(name).is_err() {
-            return Route::NotFound;
-        }
-        return match (parts.next(), parts.next()) {
-            (None, _) => Route::WorkflowDetail(name.to_owned()),
-            (Some("save"), None) => Route::WorkflowEdit(name.to_owned(), WorkflowAction::Save),
-            (Some("revert"), None) => Route::WorkflowEdit(name.to_owned(), WorkflowAction::Revert),
-            _ => Route::NotFound,
-        };
-    }
-    if let Some(rest) = path.strip_prefix("/api/runs/") {
-        if let Some(run_id) = rest.strip_suffix("/attachments") {
-            return Route::Attachments(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/events") {
-            return Route::Events(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/diff-review") {
-            return Route::DiffReview(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/diff") {
-            return Route::Diff(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/retrospective/save") {
-            return Route::RetrospectiveSave(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/retrospective") {
-            return Route::Retrospective(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/details") {
-            return Route::Details(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/workflow") {
-            return Route::RunWorkflow(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/follow") {
-            return Route::Follow(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/cancel") {
-            return Route::Cancel(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/merge") {
-            return Route::Merge(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/compact") {
-            return Route::Compact(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/rewind") {
-            return Route::Rewind(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/fork") {
-            return Route::Fork(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/rename") {
-            return Route::Rename(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/delete") {
-            return Route::Delete(run_id.to_owned());
-        }
-        if let Some(run_id) = rest.strip_suffix("/inbox") {
-            if !run_id.is_empty() {
-                return Route::Inbox(run_id.to_owned());
+    ROUTES
+        .iter()
+        .find_map(|(pattern, build)| build(&path_params(pattern, path)?))
+        .unwrap_or(Route::NotFound)
+}
+
+/// Matches `path` against `pattern` and returns its `:param` segments.
+fn path_params<'p>(pattern: &str, path: &'p str) -> Option<Vec<&'p str>> {
+    let mut params = Vec::new();
+    let mut segments = path.split('/');
+    for expected in pattern.split('/') {
+        let segment = segments.next()?;
+        if !expected.starts_with(':') {
+            if segment != expected {
+                return None;
             }
-            return Route::NotFound;
-        }
-        if let Some(run_id) = rest.strip_suffix("/steer") {
-            if !run_id.is_empty() {
-                return Route::Steer(run_id.to_owned());
-            }
-            return Route::NotFound;
+        } else if segment.is_empty() {
+            return None;
+        } else {
+            params.push(segment);
         }
     }
-    if let Some(req_id) = path.strip_prefix("/api/approvals/") {
-        if !req_id.is_empty() && !req_id.contains('/') {
-            return Route::Approve(req_id.to_owned());
-        }
-    }
-    Route::NotFound
+    segments.next().is_none().then_some(params)
+}
+
+fn workflow_name(name: &str) -> Option<String> {
+    dingo_core::config::validate_role_name(name).ok()?;
+    Some(name.to_owned())
 }
 
 /// Decodes a basic percent-encoded query value (`+` -> space, `%XX` -> byte).
@@ -1833,7 +1728,7 @@ fn count_active_runs(data_dir: &Path) -> usize {
         .count()
 }
 
-fn api_status(data_dir: &Path) -> String {
+fn api_status(data_dir: &Path, host: WebHost) -> String {
     let (daemon_running, pending_approvals, active_mode) = fetch_pending_approvals(data_dir);
     let pending_approvals: Vec<_> = pending_approvals
         .into_iter()
@@ -1873,19 +1768,8 @@ fn api_status(data_dir: &Path) -> String {
         })
         .unwrap_or_default();
     let cwd = current_cwd();
-    static STARTUP_BUILD_ID: OnceLock<String> = OnceLock::new();
-    let web_update_available = std::env::current_exe()
-        .ok()
-        .map(|exe| {
-            let startup_id = STARTUP_BUILD_ID
-                .get_or_init(|| dingo_core::selfdev::build_id_for_path(&exe).unwrap_or_default());
-            !startup_id.is_empty()
-                && dingo_core::selfdev::check_installed_binary_update(&exe, startup_id)
-                    .is_update_available()
-        })
-        .unwrap_or(false);
     let daemon_stale = daemon_running && crate::is_daemon_stale(data_dir);
-    let update_available = web_update_available || daemon_stale;
+    let update_available = host.update_available() || daemon_stale;
     let active_runs = count_active_runs(data_dir);
     serde_json::json!({
         "daemon_running": daemon_running,
@@ -1894,6 +1778,7 @@ fn api_status(data_dir: &Path) -> String {
         "cwd": cwd,
         "git_hash": env!("DINGO_GIT_HASH"),
         "update_available": update_available,
+        "can_reload": host.can_restart(),
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
         "expired_approvals": expired_approvals,
@@ -3167,42 +3052,6 @@ fn api_get_attachment_file(stream: &mut TcpStream, data_dir: &Path, bucket: &str
             "attachment not found",
         ),
     }
-}
-
-fn schedule_web_self_reload(port: u16) {
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(180));
-        let target_exe = std::env::current_exe().ok().map(|cur| {
-            match dingo_core::selfdev::check_installed_binary_update(&cur, "") {
-                dingo_core::selfdev::BuildStatus::Updated { path, .. } => path,
-                _ => cur,
-            }
-        });
-        let Some(exe) = target_exe else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let _ = std::process::Command::new(exe)
-                .args(["web", "--port", &port.to_string()])
-                .exec();
-        }
-        #[cfg(windows)]
-        {
-            if std::process::Command::new(exe)
-                .args(["web", "--port", &port.to_string()])
-                .spawn()
-                .is_ok()
-            {
-                std::process::exit(0);
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = exe;
-        }
-    });
 }
 
 struct CaffeinateGuard {
@@ -6806,6 +6655,21 @@ mod tests {
         assert!(started_now, "first start must spawn a server");
         assert!(addr.port() > 0);
 
+        // Reload must leave this process, and so the terminal session, alone.
+        let link = background_link().expect("private link");
+        let (_, key) = link.split_once("#bot-editor=").expect("key in link");
+        let call = |request: &str| {
+            send(
+                addr,
+                &format!("{request} HTTP/1.1\r\nHost: {addr}\r\nX-Dingo-Editor: {key}\r\n\r\n"),
+            )
+        };
+        assert_eq!(json_body(&call("GET /api/status"))["can_reload"], false);
+        let reload = call("POST /api/reload");
+        assert!(reload.starts_with("HTTP/1.1 409"), "{reload}");
+        thread::sleep(Duration::from_millis(400));
+        assert!(call("GET /api/status").starts_with("HTTP/1.1 200"));
+
         assert!(
             stop_background_server().expect("stop running server"),
             "running server must report stopped"
@@ -6955,24 +6819,37 @@ mod tests {
             .clone()
     }
 
+    const TEST_KEY: &str = "12345678-1234-4321-8123-123456789abc";
+
+    /// Uses the TUI host, so no test can replace the test process by reloading.
+    fn test_access() -> WebAccess {
+        WebAccess {
+            key: AccessKey::parse(TEST_KEY).unwrap(),
+            host: WebHost::Tui,
+        }
+    }
+
     fn start_server(data_dir: &Path) -> SocketAddr {
         let listener = bind_listener(0).expect("bind ephemeral");
         let addr = listener.local_addr().expect("local addr");
         let data_dir = data_dir.to_path_buf();
-        thread::spawn(move || serve_with_stop(listener, &data_dir, None, uuid::Uuid::new_v4()));
+        thread::spawn(move || serve_with_stop(listener, &data_dir, None, test_access()));
         addr
     }
 
     fn raw_request(addr: SocketAddr, host: &str, path: &str) -> String {
+        send(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Dingo-Editor: {TEST_KEY}\r\n\r\n"),
+        )
+    }
+
+    fn send(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set timeout");
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
-        .expect("write request");
+        stream.write_all(request.as_bytes()).expect("write request");
         let mut out = String::new();
         stream.read_to_string(&mut out).expect("read response");
         out
@@ -7011,7 +6888,7 @@ mod tests {
             .map(|o| format!("Origin: {o}\r\n"))
             .unwrap_or_default();
         let mut payload = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{origin_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nX-Dingo-Editor: {TEST_KEY}\r\n{origin_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -7332,34 +7209,160 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 403"), "resp: {resp}");
     }
 
+    /// Walks the route table, so a new route is covered without editing this test.
     #[test]
-    fn bot_writes_require_this_servers_editor_key() {
-        let dir = temp_data_dir("editor-key");
-        let listener = bind_listener(0).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let key = uuid::Uuid::new_v4();
-        thread::spawn(move || serve_with_stop(listener, &dir, None, key));
-        let create = r#"{"action":"save","id":"atlas","profile":{"name":"Atlas","role":"Hunter"}}"#;
-        let post = |extra: &str| {
-            raw_post(
-                addr,
-                &addr.to_string(),
-                Some(&format!("http://{addr}{extra}")),
-                "/api/bots",
-                create,
-            )
-        };
-        assert!(post("").starts_with("HTTP/1.1 403"));
-        let header = format!("\r\nX-Dingo-Editor: {key}");
-        assert!(
-            post(&format!("\r\nX-Dingo-Editor: {}", uuid::Uuid::new_v4()))
-                .starts_with("HTTP/1.1 403")
+    fn every_route_except_the_page_needs_this_servers_key() {
+        let dir = temp_data_dir("no-key");
+        seed_run(&dir);
+        let addr = start_server(&dir);
+        let public = ["/", "/mic.js"];
+        let other_key = format!("X-Dingo-Editor: {}\r\n", uuid::Uuid::new_v4());
+        let mut protected = 0;
+        for (pattern, _) in ROUTES {
+            let path = pattern
+                .split('/')
+                .map(|segment| match segment {
+                    ":id" if pattern.starts_with("/api/memory/") => "1",
+                    ":id" => "run12345",
+                    param if param.starts_with(':') => "sample",
+                    fixed => fixed,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            assert!(
+                !matches!(route(&path), Route::NotFound),
+                "{pattern} is unreachable as {path}"
+            );
+            for method in ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"] {
+                for key in ["", other_key.as_str()] {
+                    let resp = send(
+                        addr,
+                        &format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{key}\r\n"),
+                    );
+                    if public.contains(pattern) {
+                        assert!(!resp.starts_with("HTTP/1.1 401"), "{method} {path}: {resp}");
+                        assert!(!resp.contains(TEST_KEY), "{method} {path} reveals the key");
+                    } else {
+                        assert!(resp.starts_with("HTTP/1.1 401"), "{method} {path}: {resp}");
+                        protected += 1;
+                    }
+                }
+            }
+        }
+        assert!(protected > 0);
+        for path in ["/api/status", "/api/runs", "/api/runs/run12345/events"] {
+            let resp = raw_request(addr, &addr.to_string(), path);
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+        }
+        let repeated = format!("X-Dingo-Editor: {TEST_KEY}\r\n").repeat(2);
+        let resp = send(
+            addr,
+            &format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\n{repeated}\r\n"),
         );
-        assert!(post(&header.repeat(2)).starts_with("HTTP/1.1 400"));
-        assert!(post(&header).starts_with("HTTP/1.1 200"));
-        let read = raw_request(addr, &addr.to_string(), "/api/bots");
-        assert!(read.contains("atlas"));
-        assert!(!read.contains(&key.to_string()));
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+    }
+
+    #[test]
+    fn a_request_without_the_key_is_refused_before_its_body_arrives() {
+        let dir = temp_data_dir("no-key-body");
+        let addr = start_server(&dir);
+        let announced = MAX_BODY_BYTES;
+        let own_host = format!("Host: {addr}\r\n");
+        for (path, headers) in [
+            ("/api/attachments", own_host.clone()),
+            ("/", own_host.clone()),
+            ("/api/attachments", "Host: evil.example.com\r\n".to_owned()),
+            (
+                "/api/attachments",
+                format!("{own_host}Origin: http://evil.example.com\r\n"),
+            ),
+        ] {
+            let asked = Instant::now();
+            let resp = send(
+                addr,
+                &format!("POST {path} HTTP/1.1\r\n{headers}Content-Length: {announced}\r\n\r\n"),
+            );
+            assert!(resp.starts_with("HTTP/1.1 4"), "{path} {headers}: {resp:?}");
+            assert!(
+                asked.elapsed() < READ_TIMEOUT / 2,
+                "{path} {headers}: the server waited for the body"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_upload_still_gets_its_answer() {
+        let dir = temp_data_dir("no-key-upload");
+        let addr = start_server(&dir);
+        let body = "x".repeat(100 * 1024);
+        for _ in 0..20 {
+            let resp = send(
+                addr,
+                &format!(
+                    "POST /api/attachments HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        }
+    }
+
+    /// The browser gets a file, because its command line is public. This needs
+    /// its own PATH, so the test runs itself again in a child process.
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_opener_never_sees_the_private_link() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "DINGO_TEST_OPENER_DIR";
+        let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = temp_data_dir("opener");
+            for opener in ["open", "xdg-open"] {
+                let script = dir.join(opener);
+                let record = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/argv.tmp'\nmv '{0}/argv.tmp' '{0}/argv'\n",
+                    dir.display()
+                );
+                std::fs::write(&script, record).unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "web::tests::the_browser_opener_never_sees_the_private_link",
+                ])
+                .env(CHILD, &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{report}");
+            assert!(report.contains("1 passed"), "{report}");
+            return;
+        };
+
+        ensure_background_server(&dir, Some(0)).expect("start bg web");
+        let link = background_link().expect("private link");
+        let (_, key) = link.split_once("#bot-editor=").expect("key in link");
+        open_background_link(&dir).expect("open the browser");
+
+        let argv = dir.join("argv");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !argv.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let argv = std::fs::read_to_string(argv).expect("the opener ran");
+        assert!(!argv.contains(key), "the key is in argv: {argv}");
+        let page = PathBuf::from(argv.trim_end_matches('\n'));
+        let mode = std::fs::metadata(&page).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "other accounts can read {argv}");
+        let text = std::fs::read_to_string(&page).unwrap();
+        assert!(
+            text.contains(&format!("location.replace(\"{link}\")")),
+            "{text}"
+        );
+
+        stop_background_server().expect("stop bg web");
+        assert!(!page.exists(), "the link outlived its server");
     }
 
     #[test]
@@ -9515,7 +9518,8 @@ mod tests {
         let expired = store.expire_orphaned_runtime_requests(2).expect("expire");
         assert_eq!(expired.len(), 1);
 
-        let body: serde_json::Value = serde_json::from_str(&api_status(&dir)).expect("status json");
+        let body: serde_json::Value =
+            serde_json::from_str(&api_status(&dir, WebHost::Terminal)).expect("status json");
         let rows = body["expired_approvals"]
             .as_array()
             .expect("expired_approvals array");

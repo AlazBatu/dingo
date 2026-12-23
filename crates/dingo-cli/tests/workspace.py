@@ -10,6 +10,8 @@ from playwright.sync_api import sync_playwright, expect
 
 HTML = Path(__file__).resolve().parents[1] / "src/web/index.html"
 NOW = int(time.time() * 1000)
+ACCESS_KEY = "12345678-1234-4321-8123-123456789abc"
+PRIVATE_LINK = f"http://localhost/#bot-editor={ACCESS_KEY}"
 RAW_ALPHA = re.compile(r"orchestrator|orkestrat", re.IGNORECASE)
 
 
@@ -424,6 +426,9 @@ def respond(route):
     url = request.url
     path = url.split("?")[0]
     data = {}
+    if "/api/" in path:
+        assert request.headers.get("x-dingo-editor") == ACCESS_KEY, path
+        assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
     if path.endswith("/api/caffeinate"):
@@ -538,7 +543,6 @@ def respond(route):
         saved_path = f"/Users/me/.local/share/dingo/attachments/zephyr/{name}"
         return route.fulfill(json=dict(path=saved_path, reference=f"[image: {saved_path}] "))
     if path.endswith("/api/board"):
-        assert request.headers.get("x-dingo-editor") == "12345678-1234-4321-8123-123456789abc"
         if request.method == "POST":
             assert request.post_data_json == {"body":"Hello team"}
             return route.fulfill(json=dict(id=2))
@@ -1524,7 +1528,7 @@ def check_workflow_retry_session_switch(browser):
     retry_workflow_state.update(on=True, retried=False, pending_graphs=0)
     page.route("**/*", handler)
     try:
-        page.goto("http://localhost/")
+        page.goto(PRIVATE_LINK)
         expect(get(".run-title")).to_have_text("Zephyr")
         with page.expect_response(lambda r: "/api/runs/zephyr/workflow" in r.url):
             page.click("#tab-map")
@@ -2451,7 +2455,7 @@ def check_bots_and_simple_mode(page):
     hunter.locator(".bot-row-edit").click()
     with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/bots")) as write:
         page.get_by_role("button", name="Save", exact=True).click()
-    assert write.value.headers["x-dingo-editor"] == "12345678-1234-4321-8123-123456789abc"
+    assert write.value.headers["x-dingo-editor"] == ACCESS_KEY
     # Selecting a bot opens its dedicated direct bot chat (separate from project sessions)
     get("#bot-list .bot-row[data-bot-id='hunter']").click()
     expect(get("#bot-chat-empty")).to_be_visible()
@@ -2552,7 +2556,7 @@ def check_edit_message(browser):
         return respond(route)
 
     page.route("**/*", intercept)
-    page.goto("http://localhost/")
+    page.goto(PRIVATE_LINK)
     get = page.locator
     get("#main-input").fill("Unrelated draft")
     get("#timeline .edit-text").nth(1).click()
@@ -2576,6 +2580,48 @@ def check_edit_message(browser):
     page.close()
 
 
+def check_image_memory(browser):
+    """Images can be 10 MiB each, so a long chat must not keep them all."""
+    page = browser.new_page(viewport={"width": 1280, "height": 860})
+    page.set_default_timeout(5000)
+    count = 40
+    name = "shot{}.png".format
+    chat = [dict(seq=1, role="user", created_at_ms=NOW, event=dict(type="text_delta", user=True, text=" ".join(
+        f"[image: /Users/me/.local/share/dingo/attachments/zephyr/{name(i)}]" for i in range(count))))]
+    loads = {}
+    def intercept(route):
+        path = route.request.url.split("?")[0]
+        if path.endswith("/zephyr/events"):
+            return route.fulfill(json=dict(events=chat, truncated=False))
+        if "/api/attachments/" in path:
+            shot = path.rsplit("/", 1)[1]
+            loads[shot] = loads.get(shot, 0) + 1
+        return respond(route)
+    page.route("**/*", intercept)
+    page.goto(PRIVATE_LINK)
+    page.click('[data-run-id="zephyr"]')
+    thumbs = page.locator("#timeline .img-chip-thumb")
+    expect(thumbs).to_have_count(count)
+    page.wait_for_function("""() => [...document.querySelectorAll('#timeline .img-chip-thumb')]
+        .every(img => img.complete && img.naturalWidth)""")
+    released = thumbs.evaluate_all("""imgs => Promise.all(imgs.map(
+        img => fetch(img.src).then(() => false, () => true)))""")
+    assert all(released), f"{released.count(False)} of {count} blob URLs are still alive"
+
+    def loads_after_preview(index):
+        thumbs.nth(index).click()
+        full = page.locator("#modal-box .img-preview-full")
+        expect(full).to_have_js_property("naturalWidth", 1)
+        page.keyboard.press("Escape")
+        expect(page.locator("#modal-box")).to_be_hidden()
+        return loads[name(index)]
+    newest = loads[name(count - 1)]
+    assert loads_after_preview(count - 1) == newest, "a recent image is loaded once"
+    oldest = loads[name(0)]
+    assert loads_after_preview(0) == oldest + 1, "an old image is still cached"
+    page.close()
+
+
 def check_image_attachments(page):
     get = page.locator
     inp = get("#main-input")
@@ -2585,6 +2631,7 @@ def check_image_attachments(page):
     page.set_input_files("#image-file", files=[dict(name="one.png", mimeType="image/png", buffer=PNG_BYTES)])
     expect(bar).to_be_visible()
     expect(bar.locator(".composer-att-item")).to_have_count(1)
+    expect(bar.locator("img")).to_have_attribute("src", re.compile("^blob:"))
     expect(bar).to_contain_text("Image 1")
     expect(inp).to_have_value(re.compile(r"^Check \[image 1\] +here$"))
 
@@ -2646,7 +2693,6 @@ def check_settings_and_mcp(page):
     expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(11)
     get("#settings-nav-voice").click()
     expect(get("#settings-pane-voice")).to_be_visible()
-    page.evaluate("sessionStorage.setItem('dingo.botEditor', '11111111-1111-1111-1111-111111111111')")
     get("#settings-nav-voice").click()
     expect(get("#settings-voice-host")).to_contain_text("Identify different speakers")
     expect(get("#voice-words-manage-btn")).to_be_visible()
@@ -2797,7 +2843,6 @@ def check_settings_and_mcp(page):
     expect(get("#main-input")).to_have_value(re.compile(r"Summarize this meeting"))
     get("#composer-quotes .composer-quote-remove").click()
     get("#main-input").fill("")
-    page.evaluate("sessionStorage.removeItem('dingo.botEditor')")
 
     errors[:] = [e for e in errors if "400 (Bad Request)" not in e]
 
@@ -3158,6 +3203,47 @@ def check_room(page):
     page.unroute("**/api/rooms*",respond_room)
 
 
+def check_access_key(browser):
+    """A tab without a valid key says how to get in, and sends nothing useful."""
+    page = browser.new_page()
+    calls, page_errors = [], []
+    valid = [ACCESS_KEY]
+
+    def server(route):
+        request = route.request
+        if "/api/" in request.url:
+            calls.append(request.url)
+            if request.headers.get("x-dingo-editor") != valid[0]:
+                return route.fulfill(status=401, json={"error": "Open Dingo from its private link"})
+        return respond(route)
+
+    page.on("pageerror", lambda e: page_errors.append(str(e)))
+    page.route("**/*", server)
+    locked = page.locator("#locked")
+
+    page.goto("http://localhost/")
+    expect(locked).to_contain_text("dingo web")
+    expect(page.locator(".app")).to_be_hidden()
+    assert calls == [], calls
+
+    # Pasting the private link into that same tab is enough.
+    page.goto(PRIVATE_LINK)
+    expect(page.locator(".run-title")).to_have_text("Zephyr")
+    expect(locked).to_be_hidden()
+    assert ACCESS_KEY not in page.url
+    page.reload()
+    expect(page.locator(".run-title")).to_have_text("Zephyr")
+    assert not any(ACCESS_KEY in url for url in calls)
+
+    # A new server start has a new key, so the old tab locks.
+    valid[0] = "another-key"
+    page.locator("#refresh-btn").dispatch_event("click")
+    expect(locked).to_be_visible()
+    assert page.evaluate("sessionStorage.getItem('dingo.botEditor')") is None
+    assert page_errors == [], page_errors
+    page.close()
+
+
 def check_dictation(browser):
     page = browser.new_page()
     page.set_default_timeout(5000)
@@ -3191,7 +3277,7 @@ def check_dictation_draft(page, port):
 
     def voice(route):
         request = route.request
-        assert request.headers.get("x-dingo-editor") == "12345678-1234-4321-8123-123456789abc"
+        assert request.headers.get("x-dingo-editor") == ACCESS_KEY
         if request.method == "GET":
             return route.fulfill(json={"available": True})
         recordings.append(request.post_data_buffer)
@@ -3209,7 +3295,7 @@ def check_dictation_draft(page, port):
         window.testTrack = out.stream.getAudioTracks()[0];
         return out.stream;
     }""")
-    page.goto(f"http://127.0.0.1:{port}/#bot-editor=12345678-1234-4321-8123-123456789abc")
+    page.goto(f"http://127.0.0.1:{port}/#bot-editor={ACCESS_KEY}")
     expect(page.locator(".run-title")).to_have_text("Zephyr")
     box = page.locator("#main-input")
     mic = page.locator("#dictate-btn")
@@ -3425,13 +3511,14 @@ def check_thinking_and_titles(page):
 def test_workspace():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
+        check_access_key(browser)
         check_dictation(browser)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(4000)
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
         page.route("**/*", respond)
-        page.goto("http://localhost/#bot-editor=12345678-1234-4321-8123-123456789abc")
+        page.goto(PRIVATE_LINK)
         get = page.locator
         expect(get(".run-title")).to_have_text("Zephyr")
         # The side panel stays closed until somebody asks for it.
@@ -3568,6 +3655,7 @@ def test_workspace():
         check_undo_message(page)
         check_edit_message(browser)
         check_image_attachments(page)
+        check_image_memory(browser)
         # @file autocomplete lists project files and inserts @path.
         get("#main-input").fill("@hooks")
         expect(get("#slash-popup")).to_be_visible()
@@ -3860,6 +3948,11 @@ def test_workspace():
         reload_btn.click()
         expect(get("#toast-host")).to_contain_text("daemon will restart once 3 active run(s) finish")
         posts.pop()
+        # Inside the terminal app, Reload would end the session, so it is not offered.
+        status_state.update(can_reload=False)
+        refresh(page)
+        expect(reload_btn).to_be_hidden()
+        status_state.pop("can_reload")
         status_state.update(daemon_stale=False, active_runs=0, update_available=False)
         runs.clear()
         page.reload()
