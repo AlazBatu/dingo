@@ -16,7 +16,7 @@ and JavaScript; the desert scene uses three.js, which is served from `vendor/`.
 | `install.ps1` | Installer for Windows. |
 | `README.md` | This deployment and maintenance note. Not required at runtime. |
 
-Upload everything except `README.md` to the site root. Keep `install.sh` and
+Everything here except `README.md` is published. Keep `install.sh` and
 `install.ps1` in this folder: the install commands on the page and in the main
 README fetch them from GitHub at this path.
 
@@ -31,24 +31,33 @@ python3 -m http.server 8080 --directory website
 
 Open <http://localhost:8080/>. Stop the server with `Ctrl+C`.
 
-## Publish to Hostinger
+## Publish
 
-This site has not been deployed from this workspace. Publishing needs Hostinger
-access (hPanel File Manager or FTP/SFTP); that access is not part of the
-repository.
+The site is live at <https://dingo.baturella.com>. A push to `main` does not
+update it. After the change is on `main`, run:
 
-1. Open hPanel → **Files** → **File Manager** (or connect with FTP/SFTP).
-2. Open `public_html` for `dingo.baturella.com`.
-3. Upload the contents of `website/` into `public_html` itself. Do not create a
-   nested `website/` directory. Keep `img/` and `vendor/` next to `index.html`.
-4. Confirm the installer is reachable at
-   `https://dingo.baturella.com/install.sh`.
-5. In hPanel, open **Security** → **SSL** and enable **Force HTTPS**. Wait for
-   the certificate to become active before testing.
-6. Visit the domain in a private window and check the scene, the mobile layout,
-   and the copy buttons.
+```sh
+DINGO_SITE_HOST=<ssh host> ./scripts/deploy-site.sh
+```
 
-`README.md` does not need to be public.
+`DINGO_SITE_HOST` is the web server's name in your `~/.ssh/config`. The login
+must be able to write `/srv/dingo-site` and run Docker. The script publishes the
+committed files of `origin/main`, or of the ref you pass, and checks that the
+live page matches. The site is unavailable for a few seconds while its container
+restarts. If the new version does not start, the script restores the previous
+one.
+
+To go back to an older version, pass a commit that has `scripts/site/`:
+`./scripts/deploy-site.sh <commit>`.
+
+| Path | Purpose |
+|---|---|
+| `scripts/deploy-site.sh` | Uploads the site and restarts its container. |
+| `scripts/site/compose.yaml` | The container: nginx behind the server's Traefik, which also gets and renews the certificate. |
+| `scripts/site/nginx.conf` | Caching, compression and security headers. |
+
+The security headers allow only files from the site itself. To load something
+from another host, change `Content-Security-Policy` in `nginx.conf` too.
 
 ## Release archives
 
