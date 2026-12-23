@@ -577,15 +577,19 @@ pub fn build_profile_with_denied_exec(
         out.push_str("(deny network*)\n");
     }
 
+    let mut roots = Vec::new();
     if mode == SandboxMode::WorkspaceWrite {
-        push_subpath_allow(&mut out, workspace_root);
-        for path in with_cargo_target_dir_writable(extra_writable) {
-            push_subpath_allow(&mut out, &path);
-        }
+        roots.push(workspace_root.to_path_buf());
+        roots.extend(with_cargo_target_dir_writable(extra_writable));
     }
-
+    for root in &roots {
+        push_subpath_allow(&mut out, root);
+    }
     for dir in SCRATCH_DIRS {
         push_subpath_allow(&mut out, Path::new(dir));
+    }
+    for root in &roots {
+        push_symlink_deny(&mut out, root);
     }
     for dev in DEVICE_FILES {
         out.push_str(&format!(
@@ -628,6 +632,22 @@ fn push_subpath_allow(out: &mut String, path: &Path) {
         "(allow file-write* (subpath \"{}\"))\n",
         escape_path_str(&canonical.to_string_lossy())
     ));
+}
+
+/// Forbids replacing the writable directory `root` with a symlink. Every command builds a new
+/// profile from resolved paths, so the link's target would become writable for the next one.
+/// Landlock needs no equivalent: it refuses to replace a directory whose parent is read-only.
+fn push_symlink_deny(out: &mut String, root: &Path) {
+    let mut names = std::collections::BTreeSet::from([canonicalize(root)]);
+    if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+        names.insert(canonicalize(parent).join(name));
+    }
+    for path in names.iter().filter(|path| path.is_absolute()) {
+        out.push_str(&format!(
+            "(deny file-write-create (require-all (literal \"{}\") (vnode-type SYMLINK)))\n",
+            escape_path_str(&path.to_string_lossy())
+        ));
+    }
 }
 
 fn sandbox_exec_available() -> bool {
