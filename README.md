@@ -117,6 +117,21 @@ dingo            # launch the native ratatui TUI
 dingo doctor     # inspect installed CLIs, credentials, daemon, Git, and SQLite
 ```
 
+#### Web UI without a local terminal
+
+Every web request needs the key in the private link, because other accounts on the machine can reach the port too. `dingo web` prints that link only in a terminal, never in a log.
+
+- **Over SSH:** run `ssh -t -L 7878:127.0.0.1:7878 <host> dingo web` and open the link it prints. Use the same port number on both sides.
+- **In the background** (`nohup`, a service, a script): make the key yourself and send it on stdin. Then open the printed link.
+
+```bash
+key=$(uuidgen)
+DINGO_EDITOR_STDIN=1 nohup dingo web <<< "$key" > dingo-web.log 2>&1 &
+echo "http://127.0.0.1:7878/#bot-editor=$key"
+```
+
+Make a new key for every start. While Dingo is stopped, another account can take the port and collect the key from a tab that is still open. **Reload** in the Web UI keeps the port and the key, so your tabs stay open. On Windows, stop and start `dingo web` to load a new build.
+
 ### Build from Source
 
 Requires **Rust 1.92+**, **Git**, and at least one coding CLI or provider API key (plus Visual Studio C++ Build Tools on Windows).
