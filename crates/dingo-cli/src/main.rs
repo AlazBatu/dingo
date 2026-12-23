@@ -57,9 +57,9 @@ use dingo_core::replay::{
 };
 use dingo_core::selfdev;
 use dingo_core::server::{
-    compute_cache_hit_pct, current_build_id, is_daemon_running, merge_project_runs,
-    merge_run_git_state, plan_merge_queue, reconcile_stale_merge_runs, run_server, socket_path,
-    ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    compute_cache_hit_pct, current_build_id, eligible_merge_runs, is_daemon_running,
+    merge_queued_runs, reconcile_stale_merge_runs, run_server, socket_path, ClientEnvelope,
+    ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
 use dingo_core::skill_learning::run_idle_explore_with_options;
 use dingo_core::skills::discover_skills;
@@ -77,8 +77,8 @@ use dingo_core::workflows::{
     preflight_workflow_live,
 };
 use dingo_core::workspace::{
-    diff_worktree_branch, merge_worktree_branch_with_options, MergePolicy, MergeQueueStatus,
-    VerificationResult,
+    diff_worktree_branch, merge_worktree_branch_with_options, MergePolicy, MergeQueueOutcome,
+    MergeQueueStatus, VerificationResult,
 };
 
 /// Successful command completion.
@@ -95,6 +95,8 @@ const EXIT_CANCELLED: u8 = 4;
 const EXIT_TIMEOUT: u8 = 5;
 /// A merge conflict, dirty worktree, or busy daemon/run blocked the operation.
 const EXIT_CONFLICT_OR_BUSY: u8 = 6;
+/// The work finished, but its verification did not run, so nothing checked it.
+const EXIT_NOT_VERIFIED: u8 = 7;
 
 fn exit_code(code: u8) -> ExitCode {
     ExitCode::from(code)
@@ -215,7 +217,8 @@ fn status_exit_code(status: RunStatus) -> u8 {
     }
 }
 
-/// Maps a finished run plus its verifications to the documented exit code.
+/// Maps a finished run plus its verifications to the documented exit code. A skipped check
+/// is not a success: scripts chain `dingo run ... && dingo merge` on it.
 fn run_exit_code(record: &RunRecord, verifications: &[VerificationResult]) -> u8 {
     if record.status == RunStatus::Failed {
         if verifications.iter().any(VerificationResult::failed) {
@@ -224,7 +227,10 @@ fn run_exit_code(record: &RunRecord, verifications: &[VerificationResult]) -> u8
             EXIT_ERROR
         }
     } else {
-        status_exit_code(record.status)
+        match status_exit_code(record.status) {
+            EXIT_OK if verifications.iter().any(|v| v.not_run) => EXIT_NOT_VERIFIED,
+            code => code,
+        }
     }
 }
 
@@ -2385,18 +2391,7 @@ fn handle_merge_queue(
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let _ = reconcile_stale_merge_runs(&store, &HashSet::new());
-    let mut runs = store.list_runs(100).map_err(|e| e.to_string())?;
-    runs.reverse();
-    let queued: Vec<RunRecord> = runs
-        .into_iter()
-        .filter(|r| {
-            matches!(r.status, RunStatus::ReadyForMerge | RunStatus::Completed)
-                && r.branch_name.is_some()
-                && r.base_branch.is_some()
-                && r.worktree_path.is_some()
-                && merge_run_git_state(r).is_mergeable()
-        })
-        .collect();
+    let queued = eligible_merge_runs(&store, &HashSet::new())?;
 
     if queued.is_empty() {
         if json_output {
@@ -2407,67 +2402,64 @@ fn handle_merge_queue(
         return Ok(exit_code(EXIT_OK));
     }
 
-    let mut outcomes = Vec::with_capacity(queued.len());
-    for (project_root, runs) in plan_merge_queue(queued, data_dir)? {
-        outcomes.extend(merge_project_runs(&project_root, data_dir, &runs, squash)?);
-    }
     let mut had_conflict = false;
     let mut had_verify_failure = false;
     let mut had_error = false;
-    let mut json_outcomes = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
-        let short = &outcome.run_id[..outcome.run_id.len().min(8)];
-        let (status_label, detail) = match &outcome.status {
-            MergeQueueStatus::Merged => {
-                let _ = store.clear_worktree(&outcome.run_id);
-                let _ =
-                    store.transition_run_status(&outcome.run_id, RunStatus::Completed, None, None);
-                ("merged", serde_json::Value::Null)
-            }
+    let mut had_not_verified = false;
+    let mut json_outcomes = Vec::with_capacity(queued.len());
+    let report = |project_root: &Path, outcome: &MergeQueueOutcome| {
+        let (status, tag, detail) = match &outcome.status {
+            MergeQueueStatus::Merged => ("merged", "MERGED", None),
             MergeQueueStatus::Conflict(msg) => {
                 had_conflict = true;
-                ("conflict", serde_json::json!(msg))
+                ("conflict", "CONFLICT", Some(msg.clone()))
             }
             MergeQueueStatus::VerificationFailed(cmd) => {
                 had_verify_failure = true;
-                ("verification_failed", serde_json::json!(cmd))
+                ("verification_failed", "VERIFY FAILED", Some(cmd.clone()))
+            }
+            MergeQueueStatus::NotVerified(reason) => {
+                had_not_verified = true;
+                ("not_verified", "NOT VERIFIED", Some(reason.clone()))
             }
             MergeQueueStatus::Error(msg) => {
                 had_error = true;
-                ("error", serde_json::json!(msg))
+                ("error", "ERROR", Some(msg.clone()))
             }
         };
         if json_output {
             json_outcomes.push(serde_json::json!({
                 "run_id": outcome.run_id,
+                "project_root": project_root,
                 "branch": outcome.branch_name,
-                "status": status_label,
+                "status": status,
                 "detail": detail,
             }));
-        } else {
-            match &outcome.status {
-                MergeQueueStatus::Merged => {
-                    println!("[MERGED] {short} ({})", outcome.branch_name);
-                }
-                MergeQueueStatus::Conflict(msg) => {
-                    println!("[CONFLICT] {short} ({}): {msg}", outcome.branch_name);
-                }
-                MergeQueueStatus::VerificationFailed(cmd) => {
-                    println!("[VERIFY FAILED] {short} ({}): `{cmd}`", outcome.branch_name);
-                }
-                MergeQueueStatus::Error(msg) => {
-                    println!("[ERROR] {short} ({}): {msg}", outcome.branch_name);
-                }
-            }
+            return;
         }
-    }
+        let short = &outcome.run_id[..outcome.run_id.len().min(8)];
+        let run = format!(
+            "[{tag}] {short} ({}) in {}",
+            outcome.branch_name,
+            project_root.display()
+        );
+        match (&outcome.status, detail) {
+            (MergeQueueStatus::VerificationFailed(cmd), _) => println!("{run}: `{cmd}`"),
+            (MergeQueueStatus::NotVerified(_), Some(reason)) => {
+                println!("{run}: not merged, {reason}")
+            }
+            (_, Some(detail)) => println!("{run}: {detail}"),
+            (_, None) => println!("{run}"),
+        }
+    };
+    merge_queued_runs(&store, data_dir, queued, squash, |_, _| Ok(()), report);
 
     if json_output {
         println!(
             "{}",
             serde_json::json!({
                 "outcomes": json_outcomes,
-                "failed": had_conflict || had_verify_failure || had_error,
+                "failed": had_conflict || had_verify_failure || had_error || had_not_verified,
             })
         );
     }
@@ -2478,6 +2470,8 @@ fn handle_merge_queue(
         EXIT_VERIFY_OR_REVIEW_FAILED
     } else if had_error {
         EXIT_ERROR
+    } else if had_not_verified {
+        EXIT_NOT_VERIFIED
     } else {
         EXIT_OK
     };
@@ -2597,7 +2591,9 @@ fn handle_compare(
             "ID", "BACKEND", "STATUS", "TOKENS(I/O)"
         );
     }
+    let store = open_store(data_dir)?;
     let mut all_ok = true;
+    let mut skipped_checks = Vec::new();
     let mut json_results = Vec::with_capacity(handles.len());
     for handle in handles {
         match handle
@@ -2608,7 +2604,21 @@ fn handle_compare(
                 if run.status == RunStatus::Failed {
                     all_ok = false;
                 }
+                let verifications = store.list_verifications(&run.id).unwrap_or_default();
+                let skipped = verifications.iter().find(|v| v.not_run);
+                let verification = if skipped.is_some() {
+                    "not_run"
+                } else if verifications.iter().any(VerificationResult::failed) {
+                    "failed"
+                } else if verifications.is_empty() {
+                    "none"
+                } else {
+                    "passed"
+                };
                 let short = &run.id[..run.id.len().min(8)];
+                if let Some(skipped) = skipped {
+                    skipped_checks.push(format!("{short}: {}", skipped.detail()));
+                }
                 let tokens = format!("{}/{}", run.input_tokens, run.output_tokens);
                 let stat = match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
                     (Some(base), Some(branch)) => {
@@ -2624,6 +2634,7 @@ fn handle_compare(
                         "status": run.status,
                         "input_tokens": run.input_tokens,
                         "output_tokens": run.output_tokens,
+                        "verification": verification,
                         "diff_stat": stat,
                     }));
                 } else {
@@ -2647,11 +2658,24 @@ fn handle_compare(
     if json_output {
         println!(
             "{}",
-            serde_json::json!({"ok": all_ok, "results": json_results})
+            serde_json::json!({
+                "ok": all_ok && skipped_checks.is_empty(),
+                "results": json_results,
+            })
         );
+    } else {
+        for skipped in &skipped_checks {
+            println!("verification did not run for {skipped}");
+        }
     }
 
-    Ok(exit_code(if all_ok { EXIT_OK } else { EXIT_ERROR }))
+    Ok(exit_code(if !all_ok {
+        EXIT_ERROR
+    } else if !skipped_checks.is_empty() {
+        EXIT_NOT_VERIFIED
+    } else {
+        EXIT_OK
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

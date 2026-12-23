@@ -870,6 +870,8 @@ pub enum MergeQueueStatus {
     Merged,
     Conflict(String),
     VerificationFailed(String),
+    /// Left unmerged because its checks could not run; says why.
+    NotVerified(String),
     Error(String),
 }
 
@@ -881,7 +883,18 @@ pub struct MergeQueueOutcome {
     pub status: MergeQueueStatus,
 }
 
-/// Sequentially rebases each worktree onto `base_branch`, runs verification commands, and merges cleanly.
+/// Why the merge queue cannot verify a branch whose worktree directory is gone.
+pub(crate) fn missing_worktree(worktree_path: &Path, branch_name: &str) -> Option<String> {
+    (!worktree_path.exists()).then(|| {
+        format!(
+            "its worktree is missing, so its checks cannot run; restore it with `git worktree add --force '{}' {branch_name}`",
+            worktree_path.display()
+        )
+    })
+}
+
+/// Sequentially rebases each worktree onto `base_branch`, runs verification commands, and merges
+/// cleanly. A branch whose worktree is gone can be neither rebased nor verified, so it is not merged.
 pub fn process_merge_queue(
     repo_root: &Path,
     items: &[MergeQueueItem],
@@ -901,53 +914,54 @@ pub fn process_merge_queue(
                 continue;
             }
         };
-        if item.worktree_path.exists() {
-            if let Err(err) = run_git(
+        if let Some(reason) = missing_worktree(&item.worktree_path, &item.branch_name) {
+            outcomes.push(MergeQueueOutcome {
+                run_id: item.run_id.clone(),
+                branch_name: item.branch_name.clone(),
+                status: MergeQueueStatus::NotVerified(reason),
+            });
+            continue;
+        }
+        if let Err(err) = run_git(
+            &item.worktree_path,
+            &[
+                "-c",
+                "user.name=dingo",
+                "-c",
+                "user.email=dingo@local",
+                "rebase",
+                &item.base_branch,
+            ],
+        ) {
+            let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
+            outcomes.push(MergeQueueOutcome {
+                run_id: item.run_id.clone(),
+                branch_name: item.branch_name.clone(),
+                status: MergeQueueStatus::Conflict(err.to_string()),
+            });
+            continue;
+        }
+        if !verify_commands.is_empty() {
+            let results = run_verification_commands_with_options_in_project(
                 &item.worktree_path,
-                &[
-                    "-c",
-                    "user.name=dingo",
-                    "-c",
-                    "user.email=dingo@local",
-                    "rebase",
-                    &item.base_branch,
-                ],
-            ) {
-                let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
+                repo_root,
+                verify_commands,
+                DEFAULT_VERIFY_TIMEOUT,
+                None,
+            );
+            if let Some(failed) = results.into_iter().find(|r| !r.passed) {
                 outcomes.push(MergeQueueOutcome {
                     run_id: item.run_id.clone(),
                     branch_name: item.branch_name.clone(),
-                    status: MergeQueueStatus::Conflict(err.to_string()),
+                    status: MergeQueueStatus::VerificationFailed(failed.command),
                 });
                 continue;
             }
-            if !verify_commands.is_empty() {
-                let results = run_verification_commands_with_options_in_project(
-                    &item.worktree_path,
-                    repo_root,
-                    verify_commands,
-                    DEFAULT_VERIFY_TIMEOUT,
-                    None,
-                );
-                if let Some(failed) = results.into_iter().find(|r| !r.passed) {
-                    outcomes.push(MergeQueueOutcome {
-                        run_id: item.run_id.clone(),
-                        branch_name: item.branch_name.clone(),
-                        status: MergeQueueStatus::VerificationFailed(failed.command),
-                    });
-                    continue;
-                }
-            }
         }
 
-        let wt_opt = if item.worktree_path.exists() {
-            Some(item.worktree_path.as_path())
-        } else {
-            None
-        };
         match merge_locked(
             repo_root,
-            wt_opt,
+            Some(&item.worktree_path),
             &item.branch_name,
             &item.base_branch,
             squash,

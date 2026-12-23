@@ -519,10 +519,6 @@ fn merge_queue_reports_each_project_as_it_finishes() {
 #[test]
 fn merge_queue_does_not_merge_a_branch_whose_worktree_is_gone_unverified() {
     let sandbox = Sandbox::new();
-    let delete_worktree = |result: &serde_json::Value| {
-        let worktree = result["worktree_path"].as_str().expect("worktree path");
-        fs::remove_dir_all(worktree).expect("delete worktree");
-    };
     let result = sandbox.run(&[]);
     sandbox.write(
         "repo/.dingo/config.toml",
@@ -530,7 +526,8 @@ fn merge_queue_does_not_merge_a_branch_whose_worktree_is_gone_unverified() {
     );
     sandbox.commit_config("repo");
     stdout(&sandbox.dingo(&["trust", "approve", "config"]));
-    delete_worktree(&result);
+    let worktree = result["worktree_path"].as_str().expect("worktree path");
+    fs::remove_dir_all(worktree).expect("delete worktree");
 
     let queue = sandbox.dingo(&["merge-queue"]);
     assert_eq!(queue.status.code(), Some(NOT_VERIFIED), "{queue:?}");
@@ -538,9 +535,12 @@ fn merge_queue_does_not_merge_a_branch_whose_worktree_is_gone_unverified() {
     assert!(report.contains("[NOT VERIFIED]"), "{report}");
     assert!(!sandbox.path("repo/work.txt").exists(), "{report}");
 
-    // Without checks there is nothing to skip.
-    sandbox.write("repo/.dingo/config.toml", "");
-    sandbox.commit_config("repo");
+    let branch = format!("dingo/{}", worktree.rsplit('/').next().expect("name"));
+    assert!(report.contains("git worktree add --force"), "{report}");
+    sandbox.git(
+        "repo",
+        &["worktree", "add", "-q", "--force", worktree, &branch],
+    );
     stdout(&sandbox.dingo(&["merge-queue"]));
     assert!(sandbox.path("repo/work.txt").exists());
 }
