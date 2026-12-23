@@ -15,8 +15,8 @@ use thiserror::Error;
 use crate::actor::ActorContext;
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
-    load_role_instructions, load_role_summary, resolve_effort_with_overrides, role_permission_mode,
-    DefaultsConfig, EffortLevel, ProjectConfig, RoleModelConfig,
+    load_role_instructions, load_role_summary, resolve_effort_with_overrides, DefaultsConfig,
+    EffortLevel, ProjectConfig, RoleModelConfig,
 };
 use crate::engine::{
     compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
@@ -28,8 +28,8 @@ use crate::goals::{
 };
 use crate::memory::{capture_merge_memory, capture_run_handoff};
 use crate::permissions::{
-    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy, ApprovalCallback,
-    ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
+    actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
+    ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::store::{
@@ -2555,8 +2555,7 @@ fn prepare_start_run_options(
             .as_ref()
             .and_then(|role| role.default_soul.as_deref()),
     )?;
-    let mut policy = load_permission_policy(&project_root, data_dir);
-    policy.mode = role_permission_mode(&project_root, &active_role, policy.mode);
+    let mut policy = load_role_permission_policy(&project_root, data_dir, &active_role);
     let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
         b.apply_policy(&mut policy);
         (b.role_overrides.clone(), b.reviewer_disabled)
@@ -3873,7 +3872,7 @@ fn spawn_follow_run(
         ));
     }
 
-    let mut policy = load_permission_policy(&run.project_root, data_dir);
+    let mut policy = load_role_permission_policy(&run.project_root, data_dir, &run.role_name);
     let (role_overrides, compact_override, live_effort) = {
         let b = broker
             .lock()
@@ -4836,7 +4835,7 @@ impl ApprovalScope {
         );
         Self {
             actor,
-            base_policy: load_permission_policy(&run.project_root, data_dir),
+            base_policy: load_role_permission_policy(&run.project_root, data_dir, &run.role_name),
             workspace: run
                 .worktree_path
                 .clone()

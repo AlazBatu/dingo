@@ -28,9 +28,9 @@ use dingo_core::adapter::{
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
-    resolve_data_dir, resolve_profile_data_dir, role_permission_mode, validate_known_role,
-    validate_role_name, write_role_definition, ProjectConfig, RoleDefinition,
-    RolePermissionProfile, BUILTIN_ROLE_NAMES,
+    resolve_data_dir, resolve_profile_data_dir, validate_known_role, validate_role_name,
+    write_role_definition, ProjectConfig, RoleDefinition, RolePermissionProfile,
+    BUILTIN_ROLE_NAMES,
 };
 use dingo_core::docs::{
     check_project_docs, evaluate_and_record_docs_gate, init_project_docs,
@@ -49,7 +49,7 @@ use dingo_core::mcp::{discover_mcp_servers, McpClient, McpConnectOptions};
 use dingo_core::memory::capture_run_handoff;
 use dingo_core::notify;
 use dingo_core::perm_store::{self, RuleEffect};
-use dingo_core::permissions::load_permission_policy;
+use dingo_core::permissions::load_role_permission_policy;
 use dingo_core::quota::{collect_quota_snapshot, format_quota_lines};
 use dingo_core::replay::{
     build_replay_timeline, build_sharegpt_trajectory, format_replay_markdown,
@@ -1828,7 +1828,7 @@ fn handle_run(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let mut permission_policy = load_permission_policy(cwd, data_dir);
+    let mut permission_policy = load_role_permission_policy(cwd, data_dir, "hunter");
     if !tools.is_empty() {
         permission_policy.enabled_tools = Some(
             tools
@@ -2544,7 +2544,7 @@ fn handle_compare(
     };
 
     let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
-    let policy = load_permission_policy(cwd, data_dir);
+    let policy = load_role_permission_policy(cwd, data_dir, "hunter");
     let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
         None
@@ -2919,8 +2919,7 @@ fn handle_dispatch_with_soul(
         load_role_instructions(cwd, &active_role),
         selected_soul.as_ref(),
     );
-    let mut permission_policy = load_permission_policy(cwd, data_dir);
-    permission_policy.mode = role_permission_mode(cwd, &active_role, permission_policy.mode);
+    let permission_policy = load_role_permission_policy(cwd, data_dir, &active_role);
     let options = RunOptions {
         actor: dingo_core::actor::ActorContext::for_parent_run(
             data_dir,

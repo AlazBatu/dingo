@@ -427,6 +427,19 @@ pub fn load_permission_policy(project_root: &Path, data_dir: &Path) -> Permissio
     )
 }
 
+/// Loads the policy a run of `role_name` starts with: the project's policy with the role's
+/// `permission:` profile applied. Use this for every turn, so a follow-up or a delegated run
+/// has the same limits as the first one.
+pub fn load_role_permission_policy(
+    project_root: &Path,
+    data_dir: &Path,
+    role_name: &str,
+) -> PermissionPolicy {
+    let mut policy = load_permission_policy(project_root, data_dir);
+    policy.mode = crate::config::role_permission_mode(project_root, role_name, policy.mode);
+    policy
+}
+
 /// Resolves the permission policy in layers: the built-in defaults, then the user's
 /// `<home>/.dingo/permissions.toml`, then `<project_root>/.dingo/permissions.toml`.
 ///

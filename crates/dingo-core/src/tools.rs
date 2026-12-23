@@ -32,7 +32,7 @@ use crate::hooks::{
 };
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
-    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy,
+    actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
     preview_tool_input, ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision,
     PermissionMode, PermissionPolicy,
 };
@@ -2186,7 +2186,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         role_instructions: load_role_instructions(&project_root, &role_name)
             .or_else(|| load_role_instructions(&project_root, "hunter")),
         reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
-        permission_policy: load_permission_policy(&project_root, &data_dir),
+        permission_policy: load_role_permission_policy(&project_root, &data_dir, &role_name),
         approval_handler: active_approval,
         project_root,
         data_dir: data_dir.clone(),
