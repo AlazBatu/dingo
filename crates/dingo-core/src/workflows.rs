@@ -26,8 +26,8 @@ use crate::adapter::{adapter_for_with_model_effort, CliAdapter, CliKind};
 use crate::clock::now_ms;
 use crate::config::{
     effort_for_role, load_persisted_role_overrides, load_role_instructions,
-    resolve_role_with_overrides, role_permission_mode, user_home_dir, validate_role_name,
-    ProjectConfig, RoleModelConfig,
+    load_run_role_instructions, resolve_role_with_overrides, role_permission_mode, user_home_dir,
+    validate_role_name, ProjectConfig, RoleModelConfig,
 };
 use crate::engine::{execute_run, parse_review_verdict, ReviewVerdict, RunOptions, RunStatus};
 use crate::permissions::{load_permission_policy, PermissionMode, PermissionPolicy};
@@ -2270,8 +2270,7 @@ fn build_workflow_step_run_options(
         } else {
             config.verify.clone()
         },
-        role_instructions: load_role_instructions(project_root, &step.role)
-            .or_else(|| load_role_instructions(project_root, "hunter")),
+        role_instructions: load_run_role_instructions(project_root, &step.role),
         reviewer_instructions: load_role_instructions(project_root, "watchdog"),
         cancel_flag,
         permission_policy: step_policy,

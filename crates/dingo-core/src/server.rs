@@ -15,8 +15,9 @@ use thiserror::Error;
 use crate::actor::ActorContext;
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
-    load_role_instructions, load_role_summary, resolve_effort_with_overrides, DefaultsConfig,
-    EffortLevel, ProjectConfig, RoleModelConfig,
+    load_role_instructions, load_role_summary, load_run_role_instructions,
+    resolve_effort_with_overrides, role_mode_limit, DefaultsConfig, EffortLevel, ProjectConfig,
+    RoleModelConfig,
 };
 use crate::engine::{
     compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
@@ -669,9 +670,15 @@ impl Broker {
         }
     }
 
-    fn apply_policy(&self, policy: &mut crate::permissions::PermissionPolicy) {
+    /// Applies the session's overrides to a run's policy. The mode override replaces the
+    /// policy's mode but never goes past `role_limit` (see [`role_mode_limit`]).
+    fn apply_policy(
+        &self,
+        policy: &mut crate::permissions::PermissionPolicy,
+        role_limit: PermissionMode,
+    ) {
         if let Some(mode) = self.permission_mode_override {
-            policy.mode = mode;
+            policy.mode = mode.stricter(role_limit);
         }
         if let Some(ref enabled) = self.enabled_tools_override {
             policy.enabled_tools = Some(enabled.clone());
@@ -688,7 +695,7 @@ impl Broker {
     // the run's actor so a stale or changed decision is denied instead of blanket-approved.
     fn permits_approval(&self, scope: &ApprovalScope, request: &ApprovalRequest) -> bool {
         let mut policy = scope.base_policy.clone();
-        self.apply_policy(&mut policy);
+        self.apply_policy(&mut policy, scope.role_limit);
         revalidate_approval(scope, &policy, request).is_ok()
     }
 
@@ -2556,8 +2563,9 @@ fn prepare_start_run_options(
             .and_then(|role| role.default_soul.as_deref()),
     )?;
     let mut policy = load_role_permission_policy(&project_root, data_dir, &active_role);
+    let role_limit = role_mode_limit(&project_root, &active_role);
     let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
-        b.apply_policy(&mut policy);
+        b.apply_policy(&mut policy, role_limit);
         (b.role_overrides.clone(), b.reviewer_disabled)
     } else {
         (HashMap::new(), false)
@@ -2594,13 +2602,7 @@ fn prepare_start_run_options(
         Arc::clone(broker),
         Arc::clone(&cancel_flag),
     );
-    let role_instructions = load_role_instructions(&project_root, &active_role).or_else(|| {
-        if matches!(active_role.as_str(), "alpha" | "scout" | "adviser") {
-            None
-        } else {
-            load_role_instructions(&project_root, "hunter")
-        }
-    });
+    let role_instructions = load_run_role_instructions(&project_root, &active_role);
     let role_instructions =
         crate::souls::apply_soul_to_instructions(role_instructions, selected_soul.as_ref());
     let options = RunOptions {
@@ -3873,6 +3875,7 @@ fn spawn_follow_run(
     }
 
     let mut policy = load_role_permission_policy(&run.project_root, data_dir, &run.role_name);
+    let role_limit = role_mode_limit(&run.project_root, &run.role_name);
     let (role_overrides, compact_override, live_effort) = {
         let b = broker
             .lock()
@@ -3880,7 +3883,7 @@ fn spawn_follow_run(
         if b.active_runs.contains(&run.id) {
             return Err(format!("run '{}' is already active", run.id));
         }
-        b.apply_policy(&mut policy);
+        b.apply_policy(&mut policy, role_limit);
         (
             b.role_overrides.clone(),
             b.compact_threshold_override,
@@ -3957,7 +3960,7 @@ fn spawn_follow_run(
         auto_compact_threshold_pct: compact_override
             .unwrap_or(config.defaults.auto_compact_threshold_pct),
         verify: config.verify,
-        role_instructions: load_role_instructions(&run.project_root, &run.role_name),
+        role_instructions: load_run_role_instructions(&run.project_root, &run.role_name),
         reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
         cancel_flag: Some(Arc::clone(&cancel_flag)),
         permission_policy: policy,
@@ -4829,6 +4832,7 @@ fn record_expired_approval_event(store: &SqliteStore, req: &RuntimeRequestRecord
 struct ApprovalScope {
     actor: ActorContext,
     base_policy: crate::permissions::PermissionPolicy,
+    role_limit: PermissionMode,
     workspace: PathBuf,
     control: ControlPaths,
 }
@@ -4846,6 +4850,7 @@ impl ApprovalScope {
             return Self {
                 actor: ActorContext::child_of(&ActorContext::user()),
                 base_policy: crate::permissions::PermissionPolicy::default(),
+                role_limit: PermissionMode::Auto,
                 workspace: data_dir.to_path_buf(),
                 control: ControlPaths::new(data_dir, data_dir, home.as_deref()),
             };
@@ -4858,6 +4863,7 @@ impl ApprovalScope {
         Self {
             actor,
             base_policy: load_role_permission_policy(&run.project_root, data_dir, &run.role_name),
+            role_limit: role_mode_limit(&run.project_root, &run.role_name),
             workspace: run
                 .worktree_path
                 .clone()
@@ -5964,6 +5970,41 @@ mod tests {
             assert!(execute_approve(&dir, &broker, "pending", true).is_err());
             assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
         }
+    }
+
+    #[test]
+    fn a_session_mode_override_cannot_approve_a_write_for_a_read_only_role() {
+        let dir = std::env::temp_dir().join(format!("dingo-approve-role-{}", Uuid::new_v4()));
+        let project = dir.join("repo");
+        std::fs::create_dir_all(project.join(".dingo/roles")).unwrap();
+        std::fs::write(
+            project.join(".dingo/roles/auditor.md"),
+            "---\nname: auditor\npermission: read-only\n---\n\nAudit.\n",
+        )
+        .unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let mut broker = Broker::new();
+        broker.permission_mode_override = Some(PermissionMode::Auto);
+        for (role, permitted) in [("auditor", false), ("hunter", true)] {
+            let mut run = sample_run(role, &project);
+            run.role_name = role.to_owned();
+            store.insert_run(&run).unwrap();
+            let request = ApprovalRequest {
+                request_id: "req".to_owned(),
+                run_id: role.to_owned(),
+                tool_name: "write".to_owned(),
+                summary: "write a.txt".to_owned(),
+                input_preview: "a.txt".to_owned(),
+                input_json: r#"{"path":"a.txt","content":"x"}"#.to_owned(),
+            };
+            let scope = ApprovalScope::load(&dir, role);
+            assert_eq!(
+                broker.permits_approval(&scope, &request),
+                permitted,
+                "{role}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

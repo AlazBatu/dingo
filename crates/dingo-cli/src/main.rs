@@ -28,9 +28,9 @@ use dingo_core::adapter::{
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
-    resolve_data_dir, resolve_profile_data_dir, validate_known_role, validate_role_name,
-    write_role_definition, ProjectConfig, RoleDefinition, RolePermissionProfile,
-    BUILTIN_ROLE_NAMES,
+    load_run_role_instructions, resolve_data_dir, resolve_profile_data_dir, validate_known_role,
+    validate_role_name, write_role_definition, ProjectConfig, RoleDefinition,
+    RolePermissionProfile, BUILTIN_ROLE_NAMES,
 };
 use dingo_core::docs::{
     check_project_docs, evaluate_and_record_docs_gate, init_project_docs,
@@ -2902,7 +2902,7 @@ fn handle_dispatch_with_soul(
         config.defaults.reviewer.map(|_| rev_worker)
     };
     let role_instructions = apply_soul_to_instructions(
-        load_role_instructions(cwd, &active_role),
+        load_run_role_instructions(cwd, &active_role),
         selected_soul.as_ref(),
     );
     let permission_policy = load_role_permission_policy(cwd, data_dir, &active_role);

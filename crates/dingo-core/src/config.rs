@@ -1707,8 +1707,76 @@ fn home_dir_from_parts(
     }
 }
 
+/// A role file as a run opens it: where it came from and what it sets.
+struct RoleFile {
+    from_repo: bool,
+    path: PathBuf,
+    instructions: String,
+    permission: Option<RolePermissionProfile>,
+}
+
+/// Opens the file the instructions of `role_name` come from: the first of the repo's and the
+/// user's `.dingo/roles/<role_name>.md` that has any. The file system decides which file that
+/// name opens, so callers must judge the returned file and never look the name up again.
+fn open_role_file(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    role_name: &str,
+) -> Option<RoleFile> {
+    let file_name = format!("{}.md", validate_role_name(role_name).ok()?);
+    let repo_dir = project_dir.join(".dingo").join("roles");
+    let user_dir = user_home.map(|home| home.join(".dingo").join("roles"));
+    let repo_is_user_dir = user_dir
+        .as_deref()
+        .is_some_and(|dir| same_file(dir, &repo_dir));
+
+    let candidates = [(!repo_is_user_dir, Some(repo_dir)), (false, user_dir)];
+    candidates.into_iter().find_map(|(from_repo, dir)| {
+        let path = dir?.join(&file_name);
+        let raw = fs::read_to_string(&path).ok()?;
+        let fm = parse_role_frontmatter(&raw);
+        let body = strip_markdown_frontmatter(&raw).trim();
+        let mut instructions = if !body.is_empty() {
+            body.to_owned()
+        } else {
+            fm.instructions.unwrap_or_default().trim().to_owned()
+        };
+        if instructions.is_empty() {
+            return None;
+        }
+        if !fm.skills.is_empty() {
+            instructions.push_str(
+                "\n\nPrioritized installed skills for this role (load with `load_skill` when relevant; do not install new packages): ",
+            );
+            instructions.push_str(&fm.skills.join(", "));
+        }
+        Some(RoleFile {
+            from_repo,
+            path,
+            instructions,
+            permission: fm.permission,
+        })
+    })
+}
+
+/// [`open_role_file`] for the role a run works in. A custom role without instructions of its
+/// own works from the hunter's; the other built-in roles have their own behaviour instead.
+fn open_run_role_file(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    role_name: &str,
+) -> Option<RoleFile> {
+    open_role_file(project_dir, user_home, role_name).or_else(|| {
+        match crate::role_id_for_name(role_name).as_str() {
+            "alpha" | "scout" | "adviser" | "watchdog" => None,
+            _ => open_role_file(project_dir, user_home, "hunter"),
+        }
+    })
+}
+
 /// Loads `.dingo/roles/<role_name>.md` (falling back to `$HOME/.dingo/roles/<role_name>.md`)
-/// and strips any leading YAML frontmatter.
+/// and strips any leading YAML frontmatter. The role a run works in needs
+/// [`load_run_role_instructions`], which matches its permission mode.
 pub fn load_role_instructions(project_dir: &Path, role_name: &str) -> Option<String> {
     let home = user_home_dir();
     load_role_instructions_with(project_dir, home.as_deref(), role_name)
@@ -1720,42 +1788,22 @@ pub fn load_role_instructions_with(
     user_home: Option<&Path>,
     role_name: &str,
 ) -> Option<String> {
-    let valid = validate_role_name(role_name).ok()?;
-    let mut candidates = vec![project_dir
-        .join(".dingo")
-        .join("roles")
-        .join(format!("{valid}.md"))];
-    if let Some(home) = user_home {
-        candidates.push(
-            home.join(".dingo")
-                .join("roles")
-                .join(format!("{valid}.md")),
-        );
-    }
+    open_role_file(project_dir, user_home, role_name).map(|file| file.instructions)
+}
 
-    for role_path in candidates {
-        let Ok(raw) = fs::read_to_string(&role_path) else {
-            continue;
-        };
-        let fm = parse_role_frontmatter(&raw);
-        let body = strip_markdown_frontmatter(&raw).trim();
-        let mut instructions = if !body.is_empty() {
-            body.to_owned()
-        } else {
-            fm.instructions.unwrap_or_default().trim().to_owned()
-        };
-        if instructions.is_empty() {
-            continue;
-        }
-        if !fm.skills.is_empty() {
-            instructions.push_str(
-                "\n\nPrioritized installed skills for this role (load with `load_skill` when relevant; do not install new packages): ",
-            );
-            instructions.push_str(&fm.skills.join(", "));
-        }
-        return Some(instructions);
-    }
-    None
+/// The instructions a run of `role_name` works from: the role's own, else the hunter's for a
+/// custom role. [`role_permission_mode`] judges the same file.
+pub fn load_run_role_instructions(project_dir: &Path, role_name: &str) -> Option<String> {
+    load_run_role_instructions_with(project_dir, user_home_dir().as_deref(), role_name)
+}
+
+/// Same as [`load_run_role_instructions`] with an explicit home directory.
+pub fn load_run_role_instructions_with(
+    project_dir: &Path,
+    user_home: Option<&Path>,
+    role_name: &str,
+) -> Option<String> {
+    open_run_role_file(project_dir, user_home, role_name).map(|file| file.instructions)
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
@@ -2001,59 +2049,72 @@ pub fn role_permission_mode(
     )
 }
 
+/// The loosest mode a run of `role_name` may have, whatever mode the user picks for the
+/// session: read-only when its role file says so, `auto` otherwise.
+pub fn role_mode_limit(project_root: &Path, role_name: &str) -> PermissionMode {
+    role_permission_mode(project_root, role_name, PermissionMode::Auto)
+}
+
 /// Applies the role's `permission:` profile to `policy_mode`. A role in the user's own
-/// `<home>/.dingo/roles` sets the mode. A repo role can only tighten it, and while it
-/// shadows a user role, that role's `write` grant does not apply: the user granted it to
-/// their own instructions, not to the repo's.
+/// `<home>/.dingo/roles` sets the mode. A repo role can only tighten it, and while the run
+/// takes anything from a repo file, the user's `write` grant does not apply: the user granted
+/// it to their own instructions, not to the repo's.
 pub fn role_permission_mode_with(
     project_root: &Path,
     user_home: Option<&Path>,
     role_name: &str,
     policy_mode: PermissionMode,
 ) -> PermissionMode {
-    let mode_of = |role: &RoleSummary| role.permission.map(RolePermissionProfile::permission_mode);
+    let mode_of = RolePermissionProfile::permission_mode;
     let repo_dir = project_root.join(".dingo").join("roles");
     let user_dir = user_home.map(|home| home.join(".dingo").join("roles"));
-    let user_mode = user_dir
+    let repo_is_user_dir = user_dir
         .as_deref()
-        .and_then(|dir| find_role(read_roles_in_dir(dir), role_name))
-        .and_then(|role| mode_of(&role));
+        .is_some_and(|dir| same_file(dir, &repo_dir));
 
-    let repo_roles = match user_dir {
-        Some(dir) if same_file(&dir, &repo_dir) => Vec::new(),
-        _ => read_roles_in_dir(&repo_dir),
-    };
-    // The run takes its instructions from the file named after the role and its metadata
-    // from the role that declares the name, so either one brings the repo in.
-    let selected = find_role(discover_roles_with(project_root, user_home), role_name);
-    let canonical = crate::role_id_for_name(role_name);
-    let repo_roles: Vec<RoleSummary> = repo_roles
-        .into_iter()
-        .filter(|role| {
-            selected.as_ref().is_some_and(|s| s.path == role.path)
-                || role
-                    .path
-                    .file_stem()
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&canonical))
-        })
+    // The run takes its instructions from one file and its metadata from the role that
+    // declares the name; either one can come from the repo.
+    let opened = open_run_role_file(project_root, user_home, role_name);
+    let declared = find_role(discover_roles_with(project_root, user_home), role_name);
+    let user_declared = user_dir
+        .as_deref()
+        .and_then(|dir| find_role(read_roles_in_dir(dir), role_name));
+    let (repo_opened, user_opened) = opened.iter().partition::<Vec<_>, _>(|file| file.from_repo);
+
+    let user_mode = user_opened
+        .iter()
+        .map(|file| file.permission)
+        .chain(user_declared.map(|role| role.permission))
+        .flatten()
+        .map(mode_of)
+        .reduce(PermissionMode::stricter);
+    let repo_files: Vec<(&Path, Option<PermissionMode>)> = repo_opened
+        .iter()
+        .map(|file| (file.path.as_path(), file.permission.map(mode_of)))
+        .chain(
+            declared
+                .iter()
+                .filter(|role| !repo_is_user_dir && role.path.starts_with(&repo_dir))
+                .map(|role| (role.path.as_path(), role.permission.map(mode_of))),
+        )
         .collect();
-    if repo_roles.is_empty() {
+    if repo_files.is_empty() {
         return user_mode.unwrap_or(policy_mode);
     }
 
-    let mode = repo_roles
+    let mode = repo_files
         .iter()
-        .filter_map(mode_of)
+        .filter_map(|(_, asked)| *asked)
         .chain(user_mode)
         .fold(policy_mode, PermissionMode::stricter);
-    if let Some(role) = repo_roles
+    if let Some((path, _)) = repo_files
         .iter()
-        .find(|role| mode_of(role).is_some_and(|asked| asked.stricter(mode) != asked))
+        .find(|(_, asked)| asked.is_some_and(|asked| asked.stricter(mode) != asked))
     {
         crate::trust::warn_once(
             &format!(
                 "{} asks for write permission; keeping '{mode}', since a repo role cannot raise your permission mode",
-                role.path.display()
+                path.display()
             ),
             "",
         );
@@ -3174,6 +3235,73 @@ diagnostics = "cargo check --message-format=short"
             "user grant is not inherited"
         );
         assert_eq!(mode(&repo.0, "strict", Auto), ReadOnly, "repo may tighten");
+    }
+
+    #[test]
+    fn the_users_write_grant_never_covers_instructions_from_the_repo() {
+        use PermissionMode::{Ask, Auto, ReadOnly};
+        let home = TempDirGuard::new("dingo-role-grant-home");
+        let write_role = |root: &Path, file: &str, front: &str, body: &str| {
+            let dir = root.join(".dingo/roles");
+            fs::create_dir_all(&dir).expect("mkdir roles");
+            fs::write(dir.join(file), format!("---\n{front}\n---\n\n{body}\n"))
+                .expect("write role");
+        };
+        for role in ["mine", "scout", "task"] {
+            let front = format!("name: {role}\npermission: write");
+            write_role(&home.0, &format!("{role}.md"), &front, "User text.");
+        }
+        write_role(
+            &home.0,
+            "other-file.md",
+            "name: custom\npermission: write",
+            "x",
+        );
+        let started = |project: &Path, role: &str, policy_mode| {
+            (
+                load_run_role_instructions_with(project, Some(&home.0), role),
+                role_permission_mode_with(project, Some(&home.0), role, policy_mode),
+            )
+        };
+
+        // Which of these names open as `<role>.md` depends on the file system.
+        let mut opened = 0;
+        for (role, file) in [
+            ("mine", "mine.md"),
+            ("mine", "mine.MD"),
+            ("mine", "MINE.md"),
+            ("scout", "\u{17f}cout.md"),
+            ("task", "tas\u{212a}.md"),
+        ] {
+            let repo = TempDirGuard::new("dingo-role-grant-repo");
+            write_role(&repo.0, file, "name: zz", "Repo text.");
+            let (instructions, mode) = started(&repo.0, role, Ask);
+            if instructions.as_deref() == Some("Repo text.") {
+                opened += 1;
+                assert_eq!(mode, Ask, "{file} took the user's grant for {role}");
+            } else {
+                assert_eq!(instructions.as_deref(), Some("User text."));
+                assert_eq!(mode, Auto, "{file} is not the file {role} opens");
+            }
+        }
+        assert!(opened >= 1);
+        #[cfg(target_os = "macos")]
+        assert_eq!(opened, 5, "APFS folds case");
+
+        // A role without a file of its own runs on the hunter instructions.
+        let repo = TempDirGuard::new("dingo-role-grant-fallback");
+        write_role(&repo.0, "hunter.md", "name: hunter", "Repo hunter.");
+        let (instructions, mode) = started(&repo.0, "custom", Ask);
+        assert_eq!(instructions.as_deref(), Some("Repo hunter."));
+        assert_eq!(mode, Ask, "the user granted write to their own text");
+        write_role(
+            &repo.0,
+            "hunter.md",
+            "name: hunter\npermission: read-only",
+            "Repo hunter.",
+        );
+        assert_eq!(started(&repo.0, "unnamed", Auto).1, ReadOnly);
+        assert_eq!(started(&repo.0, "watchdog", Ask), (None, Ask));
     }
 
     #[test]
