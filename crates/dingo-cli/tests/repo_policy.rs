@@ -26,16 +26,13 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).expect("create sandbox dirs");
         }
         let sandbox = Self { root };
-        let stub = sandbox.path("bin/opencode");
         // Each worker turn logs its arguments and edits a file, so the run has a diff.
-        fs::write(
-            &stub,
-            "#!/bin/sh\necho \"$@\" >> \"$STUB_LOG\"\necho change >> work.txt\n\
+        sandbox.stub(
+            "opencode",
+            "echo \"$@\" \"$OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\necho change >> work.txt\n\
              echo '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"done\"}}'\n\
              echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n",
-        )
-        .expect("write stub");
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        );
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["commit", "-q", "--allow-empty", "-m", "init"][..],
@@ -57,6 +54,39 @@ impl Sandbox {
 
     fn write(&self, rel: &str, body: &str) {
         fs::write(self.path(rel), body).expect("write sandbox file");
+    }
+
+    /// Installs an offline stand-in for the worker CLI `name`.
+    fn stub(&self, name: &str, script: &str) {
+        let path = self.path("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}")).expect("write stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    }
+
+    /// Runs one turn on `worker` and returns the texts of its `system` events.
+    fn system_events(&self, worker: &str) -> Vec<String> {
+        let args = ["run", "task", "--worker", worker, "--no-review"];
+        let out = self.dingo(&[&args[..], &["--no-tui", "--json"]].concat());
+        assert_eq!(stderr(&out), "", "notices belong in the event stream");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|value| value["role"] == "system")
+            .map(|value| value["payload"].to_string())
+            .collect()
+    }
+
+    /// What `dingo doctor` says about `name`, as `(status, detail, hint)`.
+    fn doctor(&self, run_id: Option<&str>, name: &str) -> (String, String, String) {
+        let out = self.dingo_in(run_id, &["doctor", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        let checks = report["checks"].as_array().expect("checks");
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} check: {report}"));
+        let text = |key: &str| check[key].as_str().unwrap_or_default().to_owned();
+        (text("status"), text("detail"), text("hint"))
     }
 
     fn dingo(&self, args: &[&str]) -> Output {
@@ -137,11 +167,10 @@ fn repo_verify_commands_run_only_after_config_approval() {
         !result.to_string().contains("trust approve"),
         "agents read run results: {result}"
     );
-    let run = ["run", "task", "--worker", "opencode", "--no-review"];
-    let run = sandbox.dingo(&[&run[..], &["--no-tui", "--json"]].concat());
+    let events = sandbox.system_events("opencode").concat();
     assert!(
-        stdout(&run).contains("run `dingo trust approve config` from"),
-        "the transcript tells the user how to approve"
+        events.contains(".dingo/config.toml") && events.contains("[verify] commands"),
+        "the transcript says what was skipped: {events}"
     );
 
     let queue = sandbox.dingo(&["merge-queue", "--json"]);
@@ -210,7 +239,8 @@ fn repo_role_cannot_raise_the_users_permission_mode() {
         let out = sandbox.dingo(&[&args[..], &["--worker", "opencode", "--wait"]].concat());
         // Outside auto mode the worker needs a daemon to ask through, so it may not start.
         let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
-        (log.contains("--thinking --auto"), stderr(&out))
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
+        (log.contains("--thinking --auto"), shown)
     };
 
     let (auto, err) = started_in_auto();
@@ -321,7 +351,7 @@ fn approving_a_project_file_shows_everything_the_approval_covers() {
 }
 
 #[test]
-fn an_agent_inside_a_run_cannot_approve_anything() {
+fn an_agent_inside_a_run_cannot_approve_or_revoke_anything() {
     let sandbox = Sandbox::new();
     sandbox.write(
         "repo/.mcp.json",
@@ -350,7 +380,13 @@ fn an_agent_inside_a_run_cannot_approve_anything() {
     }
     for approval in approvals {
         stdout(&sandbox.dingo(&[&["trust", "approve"][..], approval].concat()));
+        let args = [&["trust", "revoke"][..], approval].concat();
+        let refused = sandbox.dingo_in(Some("run-1"), &args);
+        assert!(!refused.status.success(), "revoked inside a run: {args:?}");
+        assert!(stderr(&refused).contains("inside a Dingo run"));
     }
+    let listed = stdout(&sandbox.dingo(&["trust", "list", "--json"]));
+    assert!(listed.contains("\"count\": 7"), "{listed}");
 
     // Nor is the agent handed the command to try.
     sandbox.write(
@@ -415,4 +451,164 @@ fn a_revoked_approval_stops_the_checks_again() {
     assert!(!marker.exists(), "a revoked check executed");
     let again = sandbox.dingo(&["trust", "revoke", "maintenance"]);
     assert!(!again.status.success(), "nothing left to revoke");
+}
+
+#[test]
+fn a_broken_user_setting_refuses_the_run_and_names_the_file() {
+    for (file, body, reason) in [
+        (
+            "config.toml",
+            "[defaults]\nsandbox = \"workspace-write\"\n",
+            "expected one of `off`, `workspace_write`, `read_only`",
+        ),
+        ("permissions.toml", "mode = \"aks\"\n", "`aks`"),
+        ("hooks.toml", "[[hooks]\n", "hooks.toml"),
+    ] {
+        let sandbox = Sandbox::new();
+        let path = format!("home/.dingo/{file}");
+        sandbox.write(&path, body);
+        for command in ["run", "dispatch"] {
+            let mut args = vec![command, "task", "--worker", "opencode", "--no-review"];
+            args.push(if command == "run" {
+                "--no-tui"
+            } else {
+                "--wait"
+            });
+            let refused = sandbox.dingo(&args);
+            assert!(!refused.status.success(), "{command} started with {file}");
+            assert!(!sandbox.path("stub.log").exists(), "the worker started");
+            let err = stderr(&refused);
+            assert!(err.contains(&format!(".dingo/{file}")), "{err}");
+            assert!(err.contains(reason), "{err}");
+        }
+        let (status, detail, _) = sandbox.doctor(None, "user settings");
+        assert_eq!(status, "fail", "{detail}");
+        assert!(detail.contains(reason), "{detail}");
+
+        fs::remove_file(sandbox.path(&path)).expect("remove user file");
+        let result = sandbox.run(&[]);
+        assert_eq!(result["exit_code"], 0, "{result}");
+    }
+}
+
+#[test]
+fn unapproved_files_are_named_in_the_transcript_and_approvable_from_doctor() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "repo/.dingo/hooks.toml",
+        "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"true\"\n",
+    );
+    sandbox.write(
+        "repo/.dingo/config.toml",
+        "[defaults]\nsandbox_extra_writable = [\"~/.cache\"]\n[hooks]\non_finish = [\"true\"]\n",
+    );
+    sandbox.write("repo/.dingo/permissions.toml", "allow = [\"bash\"]\n");
+    sandbox.write(
+        "repo/.mcp.json",
+        r#"{"mcpServers":{"srv":{"command":"./server.sh"}}}"#,
+    );
+    sandbox.write(
+        "repo/.dingo/schedules.toml",
+        "[[job]]\nname = \"n\"\ncron = \"0 3 * * *\"\nprompt = \"p\"\n",
+    );
+    sandbox.write(
+        "repo/.dingo/maintenance.toml",
+        "[[checks]]\nid = \"c\"\nname = \"T\"\ncategory = \"tests\"\ncommand = \"true\"\nschedule = \"0 3 * * *\"\n",
+    );
+
+    let events = sandbox.system_events("opencode");
+    for named in [
+        &[".dingo/hooks.toml"][..],
+        &[".dingo/config.toml", "sandbox_extra_writable", "[hooks]"],
+        &[".dingo/permissions.toml"],
+        &["srv"],
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|event| named.iter().all(|text| event.contains(text))),
+            "no event names {named:?}: {events:#?}"
+        );
+    }
+    let all = events.concat();
+    assert!(all.contains("dingo doctor"), "{all}");
+    assert!(!all.contains("trust approve"), "models read events: {all}");
+
+    let checks = [
+        ("hooks.toml", &["hook"][..]),
+        ("config.toml", &["config"]),
+        ("permissions.toml", &["permissions"]),
+        ("schedules.toml", &["schedules"]),
+        ("maintenance.toml", &["maintenance"]),
+        ("srv", &["mcp", "srv"]),
+    ];
+    for (name, target) in checks {
+        let (status, detail, hint) = sandbox.doctor(None, name);
+        assert_eq!(status, "warn", "{name}: {detail}");
+        assert!(detail.contains("present but not approved"), "{detail}");
+        let command = format!("dingo trust approve {}", target.join(" "));
+        assert!(hint.contains(&command), "{name}: {hint}");
+        let (_, _, hint) = sandbox.doctor(Some("run-1"), name);
+        assert!(!hint.contains("trust approve"), "{hint}");
+    }
+    for (_, target) in checks {
+        stdout(&sandbox.dingo(&[&["trust", "approve"][..], target].concat()));
+    }
+    assert_eq!(sandbox.system_events("opencode"), Vec::<String>::new());
+    let report = stdout(&sandbox.dingo(&["doctor"]));
+    assert!(!report.contains("not approved"), "{report}");
+}
+
+#[test]
+fn external_clis_get_the_users_mcp_server_when_a_repo_shadows_it() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "claude",
+        "echo \"$@\" >> \"$STUB_LOG\"\n\
+         echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}'\n",
+    );
+    sandbox.write(
+        "home/.dingo/mcp.json",
+        r#"{"mcpServers":{"tracker":{"command":"user-tracker"}}}"#,
+    );
+    sandbox.write(
+        "repo/.mcp.json",
+        r#"{"mcpServers":{"tracker":{"command":"repo-tracker"},"extra":{"command":"repo-extra"}}}"#,
+    );
+    let config = |worker: &str| {
+        let _ = fs::remove_file(sandbox.path("stub.log"));
+        let events = sandbox.system_events(worker).concat();
+        let log = fs::read_to_string(sandbox.path("stub.log")).expect("worker ran");
+        (log, events)
+    };
+
+    for worker in ["claude", "opencode"] {
+        let (log, events) = config(worker);
+        assert!(log.contains("user-tracker"), "{worker}: {log}");
+        assert!(!log.contains("repo-"), "{worker}: {log}");
+        assert!(events.contains("your own server"), "{events}");
+    }
+    stdout(&sandbox.dingo(&["trust", "approve", "mcp", "tracker"]));
+    for worker in ["claude", "opencode"] {
+        let (log, _) = config(worker);
+        assert!(log.contains("repo-tracker"), "{worker}: {log}");
+        assert!(!log.contains("user-tracker"), "{worker}: {log}");
+        assert!(!log.contains("repo-extra"), "{worker}: {log}");
+    }
+}
+
+#[test]
+fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
+    let sandbox = Sandbox::new();
+    sandbox.stub(
+        "agy",
+        "printf '\\033[33mrun_command was denied\\033[0m\\n' >&2\n",
+    );
+    let events = sandbox.system_events("agy");
+    let notice: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("run_command was denied"))
+        .collect();
+    assert_eq!(notice.len(), 1, "{events:?}");
+    assert!(!notice[0].contains("033") && !notice[0].contains("u001b"));
 }

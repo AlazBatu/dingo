@@ -5929,6 +5929,35 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         assert!(out.output.contains("hello.txt"), "{}", out.output);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_uses_the_hooks_approved_in_the_project_root() {
+        let project = TempDirGuard::new("dingo-tools-hook-root");
+        let worktree = TempDirGuard::new("dingo-tools-hook-worktree");
+        for dir in [&project.0, &worktree.0] {
+            fs::create_dir_all(dir.join(".dingo")).expect("create .dingo");
+        }
+        fs::write(
+            project.0.join(".dingo/config.toml"),
+            "[hooks]\npost_edit = [\"echo ROOT_HOOK\"]\ndiagnostics = \"echo ROOT_CHECK\"\n",
+        )
+        .expect("write project config");
+        fs::write(
+            worktree.0.join(".dingo/config.toml"),
+            "[hooks]\npost_edit = [\"echo COPY_HOOK\"]\ndiagnostics = \"echo COPY_CHECK\"\n",
+        )
+        .expect("write worktree copy");
+        approve_project_config(&project.0);
+        let _guard = enter_run_context(test_run_context(&project.0, "worktree-hooks"));
+
+        let edit = json!({ "path": "a.txt", "content": "hi\n" });
+        let edit = execute_tool(&worktree.0, "write", &edit);
+        assert!(edit.output.contains("ROOT_HOOK"), "{}", edit.output);
+        let check = execute_tool(&worktree.0, "diagnostics", &json!({}));
+        assert!(check.output.contains("ROOT_CHECK"), "{}", check.output);
+        assert!(!(edit.output + &check.output).contains("COPY_"));
+    }
+
     #[test]
     fn web_fetch_rejects_non_http_and_strips_html() {
         let dir = TempDirGuard::new("dingo-tools-fetch");

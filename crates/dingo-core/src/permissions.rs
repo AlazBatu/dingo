@@ -3474,6 +3474,121 @@ mod tests {
         }
     }
 
+    /// How much a decision holds back: allow, ask, deny.
+    fn strictness(decision: &PermissionDecision) -> u8 {
+        match decision {
+            PermissionDecision::Allow => 0,
+            PermissionDecision::Ask(_) => 1,
+            PermissionDecision::Deny(_) => 2,
+        }
+    }
+
+    /// One call per way the evaluator treats a tool: every effect class, inside and outside
+    /// the workspace, `ask_bash`, and a tool it does not know.
+    fn sample_calls() -> Vec<(&'static str, Value)> {
+        let bash = |command: &str| ("bash", json!({ "command": command }));
+        vec![
+            ("read", json!({ "path": "a.txt" })),
+            ("web_fetch", json!({ "url": "https://example.com" })),
+            bash("ls"),
+            bash("touch a.txt"),
+            bash("touch /etc/a.txt"),
+            bash("rm old.txt"),
+            bash("rm -rf build"),
+            bash("git push origin main"),
+            bash("python3 x.py"),
+            ("write", json!({ "path": "a.txt" })),
+            ("write", json!({ "path": "/etc/a.txt" })),
+            ("todo_write", json!({})),
+            ("memory_delete", json!({})),
+            ("mcp_call_tool", json!({ "server": "s", "tool": "t" })),
+            ("create_role", json!({})),
+            ("unknown_tool", json!({})),
+        ]
+    }
+
+    #[test]
+    fn tightening_the_mode_never_loosens_a_decision() {
+        let workspace = std::env::temp_dir();
+        let calls = sample_calls();
+        let mut compared = 0;
+        for user_mode in [
+            "",
+            "mode = \"auto\"",
+            "mode = \"ask\"",
+            "mode = \"read-only\"",
+        ] {
+            for (allowed, _) in &calls {
+                for allow in [String::new(), format!("allow = [\"{allowed}\"]")] {
+                    let user = format!("{user_mode}\n{allow}\n");
+                    let home = repo_with_permissions("mono-home", &user);
+                    let plain = repo_with_permissions("mono-plain", "");
+                    let before = load_permission_policy_with(&plain, Some(&home), &plain);
+                    let mut tightened = Vec::new();
+                    for repo_file in [
+                        "mode = \"auto\"",
+                        "mode = \"ask\"",
+                        "mode = \"read-only\"",
+                        "mode = \"broken\"",
+                    ] {
+                        let repo = repo_with_permissions("mono-repo", repo_file);
+                        let policy = load_permission_policy_with(&repo, Some(&home), &repo);
+                        tightened.push((format!("repo {repo_file}"), policy));
+                        let _ = fs::remove_dir_all(repo);
+                    }
+                    // A bot, a role, or the live `/permissions` switch sets the mode directly.
+                    for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+                        let mut policy = before.clone();
+                        policy.mode = policy.mode.stricter(mode);
+                        tightened.push((format!("live {mode}"), policy));
+                    }
+                    for (tool, input) in &calls {
+                        let decide = |policy: &PermissionPolicy| {
+                            evaluate_permission_in_workspace(policy, &workspace, tool, input)
+                        };
+                        let was = decide(&before);
+                        for (how, policy) in &tightened {
+                            let now = decide(policy);
+                            assert!(
+                                strictness(&now) >= strictness(&was),
+                                "{how} loosened {tool} {input} from {was:?} to {now:?} for user:\n{user}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                    for dir in [home, plain] {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 4 * 16 * 2 * 6 * 16);
+    }
+
+    #[test]
+    fn the_users_own_ask_mode_runs_the_tools_it_allows_without_a_prompt() {
+        let push = json!({ "command": "git push origin main" });
+        let decide = |user: &str, repo: &str| {
+            let home = repo_with_permissions("own-ask-home", user);
+            let repo = repo_with_permissions("own-ask-repo", repo);
+            let policy = load_permission_policy_with(&repo, Some(&home), &repo);
+            for dir in [home, repo] {
+                let _ = fs::remove_dir_all(dir);
+            }
+            evaluate_permission(&policy, "bash", &push)
+        };
+        let own_ask = "mode = \"ask\"\nallow = [\"bash\"]\n";
+        assert_eq!(decide(own_ask, ""), PermissionDecision::Allow);
+        assert_eq!(
+            decide(own_ask, "mode = \"ask\"\n"),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            decide("allow = [\"bash\"]\n", "mode = \"ask\"\n"),
+            PermissionDecision::Ask(_)
+        ));
+    }
+
     #[test]
     fn command_basename_handles_windows_paths_and_wrapper_extensions() {
         assert_eq!(command_basename(r"C:\Program Files\Git\bin\git.exe"), "git");
