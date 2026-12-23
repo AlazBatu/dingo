@@ -220,6 +220,15 @@ jobs:
           --suite sidecar
           --package-root desktop/target/release
 
+      # As on a new computer: no Git, uv or Python on PATH. Needs the network (about 500 MB).
+      - name: Install voice packs with the packaged app (macOS)
+        if: runner.os == 'macOS'
+        run: python scripts/ci/probe_voice.py --dingo desktop/target/release/bundle/macos/Dingo.app/Contents/MacOS/dingo
+
+      - name: Install voice packs with the packaged app (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/ci/probe_voice.py --dingo desktop/target/release/dingo.exe
+
       - name: Collect DMG
         if: runner.os == 'macOS'
         run: >

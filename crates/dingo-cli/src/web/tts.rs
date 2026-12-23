@@ -1,6 +1,6 @@
 use super::voice_packs::venv_python;
 use super::{json_error, Command, Stdio, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static BUSY: Mutex<()> = Mutex::new(());
@@ -26,6 +26,15 @@ fn python_bin() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     let candidates = [venv_python(&home.join(".local/share/dingo/tts-venv"))];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Python in isolated mode. Without `-I` it imports modules from the working directory first,
+/// which is the open repository, so a `json.py` there would run.
+pub(super) fn python_command(python: &Path) -> Command {
+    let mut command = Command::new(python);
+    // Windows would use the system code page for text.
+    command.args(["-I", "-X", "utf8"]);
+    command
 }
 
 fn model_present() -> bool {
@@ -130,8 +139,7 @@ pub(super) fn synthesize(body: &str) -> Result<Vec<u8>, (u16, String)> {
     .to_string();
 
     let failed = || (503, json_error("Local speech synthesis failed. Try again."));
-    let mut child = Command::new(python)
-        .env("PYTHONUTF8", "1")
+    let mut child = python_command(&python)
         .args(["-c", HELPER_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -164,6 +172,24 @@ mod tests {
     fn detects_turkish_and_english() {
         assert_eq!(detect_lang("Mikrofon testi geçti."), "tr");
         assert_eq!(detect_lang("Build finished cleanly."), "en");
+    }
+
+    #[test]
+    fn python_does_not_import_from_the_open_repository() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let repo = std::env::temp_dir().join(format!("dingo-tts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("wave.py"), "open('ran', 'w').close()").unwrap();
+        let Ok(output) = python_command(Path::new(python))
+            .args(["-c", "import wave"])
+            .current_dir(&repo)
+            .output()
+        else {
+            return; // No Python on this computer.
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert!(!repo.join("ran").exists());
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
