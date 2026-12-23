@@ -429,3 +429,44 @@ fn cargo_builds_a_new_dependency_in_a_relocated_cargo_home() {
         assert!(!home.can_write(&format!("tools/cargo/{rel}")), "{rel}");
     }
 }
+
+#[test]
+fn writable_directory_cannot_become_a_link_to_a_read_only_one() {
+    if !sandbox_exec_present() {
+        return;
+    }
+    let home = FakeHome::new("link-swap", None);
+    let victim = home.path.join("victim");
+    fs::create_dir_all(&victim).expect("victim");
+    let cache = home.path.join(".cargo/registry");
+    fs::create_dir_all(&cache).expect("registry");
+
+    for root in [&cache, &home.workspace] {
+        // Twice, because the second command resolves its writable paths through the link.
+        let swap = format!(
+            "rmdir {root}; ln -s {victim} {root}; echo x > {victim}/planted",
+            root = sh_quote(root),
+            victim = sh_quote(&victim)
+        );
+        let _ = home
+            .sandboxed("sh", &["-c", &swap])
+            .current_dir("/")
+            .output();
+        let _ = home
+            .sandboxed("sh", &["-c", &swap])
+            .current_dir("/")
+            .output();
+        assert!(
+            !victim.join("planted").exists(),
+            "escaped through {}",
+            root.display()
+        );
+        let recreate = format!("mkdir -p {root} && touch {root}/ok", root = sh_quote(root));
+        let out = home
+            .sandboxed("sh", &["-c", &recreate])
+            .current_dir("/")
+            .output()
+            .expect("recreate");
+        assert!(out.status.success(), "{out:?}");
+    }
+}
