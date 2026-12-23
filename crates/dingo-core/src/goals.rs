@@ -1585,4 +1585,43 @@ mod tests {
         handle.join().expect("join cancel thread");
         assert!(err.contains("cancelled"), "unexpected error: {err}");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancellable_goal_verification_stays_inside_the_sandbox() {
+        // Temporary directories stay writable in the sandbox, so work next to the build output.
+        let exe = env::current_exe().expect("test binary path");
+        let dir =
+            TempDirGuard(exe.with_file_name(format!("dingo-goal-sandbox-{}", std::process::id())));
+        fs::create_dir_all(&dir.0).expect("create work dir");
+        let db_path = dir.0.join("state.db");
+        let store = SqliteStore::open(&db_path).expect("open db");
+        let rec = insert_dummy_run(&store, "run-v-sandbox", None);
+        let marker = dir.0.join("written");
+        let command = format!("touch '{}'", marker.display());
+        let verify = || {
+            let flag = Arc::new(AtomicBool::new(false));
+            verify_goal_record_cancellable(
+                &db_path,
+                &dir.0,
+                &rec,
+                Some(&command),
+                &[],
+                false,
+                Some(&flag),
+            )
+        };
+
+        {
+            let _sandbox = crate::sandbox::enter_sandbox(
+                crate::sandbox::SandboxMode::ReadOnly,
+                Vec::new(),
+                Default::default(),
+            );
+            verify().expect_err("a read-only sandbox must stop the write");
+        }
+        assert!(!marker.exists(), "verification ran outside the sandbox");
+        verify().expect("the command itself works");
+        assert!(marker.exists());
+    }
 }
