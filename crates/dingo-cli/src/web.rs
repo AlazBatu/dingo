@@ -3728,7 +3728,9 @@ fn api_list_memory(data_dir: &Path, query: &str) -> String {
         .unwrap_or(50)
         .min(200);
 
-    let result = if let Some(bot) = query_param(query, "bot_id") {
+    let result = if query_param(query, "notes").as_deref() == Some("true") {
+        store.list_notes(&project_root, limit)
+    } else if let Some(bot) = query_param(query, "bot_id") {
         store.recall(&project_root, Some(&bot), &q, kind, limit, false)
     } else if q.trim().is_empty() {
         store.list_memories(&project_root, kind, limit)
@@ -3741,9 +3743,15 @@ fn api_list_memory(data_dir: &Path, query: &str) -> String {
                 .iter()
                 .map(|m| enrich_memory_json(&store, m))
                 .collect();
+            let memory = dingo_core::config::ProjectConfig::load_from_dir(&project_root)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .memory;
             serde_json::json!({
                 "project_root": project_root,
                 "memories": enriched,
+                "headline_limit": memory.inject_limit.clamp(1, 12),
             })
             .to_string()
         }
@@ -7393,6 +7401,27 @@ mod tests {
         let get_resp = raw_request(addr, &host, "/api/memory?project_root=/tmp/dummy");
         assert!(get_resp.starts_with("HTTP/1.1 200"), "resp: {get_resp}");
         assert!(get_resp.contains("Use 3-col layout"), "resp: {get_resp}");
+
+        // The Memory page asks for notes only: run summaries stay with their session.
+        crate::open_store(&dir)
+            .unwrap()
+            .upsert_run_handoff(
+                Path::new("/tmp/dummy"),
+                "run12345",
+                "Finished run",
+                "Done",
+                &[],
+                &[],
+            )
+            .unwrap();
+        let notes = raw_request(
+            addr,
+            &host,
+            "/api/memory?notes=true&project_root=/tmp/dummy",
+        );
+        assert!(notes.contains("Use 3-col layout"), "resp: {notes}");
+        assert!(!notes.contains("Finished run"), "resp: {notes}");
+        assert!(notes.contains("\"headline_limit\":12"), "resp: {notes}");
     }
 
     #[test]

@@ -4229,14 +4229,14 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "memory_save",
-            "description": "Save or consolidate a persistent cross-session observation, architectural decision, gotcha, or preference. Pass optional 'id' to update/merge an existing entry when approaching the curated memory budget.",
+            "description": "Save a note that future agents and the user will read. Save only what would change how someone works here next time: a decision, a preference, or a trap and how to avoid it. Never save raw error text, tool or run IDs, or a summary of what you did. Pass 'id' to update an existing note instead of adding a near-duplicate.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "scope":{"type":"string","enum":["bot","project","bot_project"],"description":"Default bot_project. Use bot for portable expertise, project to share with teammates."},
                     "id": { "type": "integer", "description": "Optional existing memory ID to update/consolidate in place." },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
+                    "title": { "type": "string", "description": "One plain sentence that is useful on its own, under 100 characters. Agents see only this until they open the note. Example: 'Install local builds with ./scripts/install-local.sh, never with cp'." },
+                    "body": { "type": "string", "description": "Why it matters and what to do, in words a new teammate would understand." },
                     "kind": { "type": "string", "description": "observation | decision | gotcha | handoff | preference (default observation)." },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "files": { "type": "array", "items": { "type": "string" } },
@@ -4575,7 +4575,7 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
         ),
         gemini_def(
             "memory_save",
-            "Save or consolidate a persistent cross-session observation, architectural decision, gotcha, or preference. Pass optional 'id' to update/merge an existing entry when approaching the curated memory budget.",
+            "Save a note that future agents and the user will read. Save only what would change how someone works here next time: a decision, a preference, or a trap and how to avoid it. Never save raw error text, tool or run IDs, or a summary of what you did. Pass 'id' to update an existing note instead of adding a near-duplicate.",
             json!({
                 "id": { "type": "integer" },
                 "title": { "type": "string" },
