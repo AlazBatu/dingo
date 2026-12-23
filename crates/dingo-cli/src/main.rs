@@ -6179,10 +6179,17 @@ fn trust_key(
     }
 }
 
+fn printable_path(path: &Path) -> String {
+    trust::printable(&path.to_string_lossy())
+}
+
 fn describe_trust_entry(entry: &TrustEntry) -> String {
     let path = trust::printable(&entry.path);
     match &entry.project {
-        Some(project) => format!("{} {path} in {project}", entry.kind.as_str()),
+        Some(project) => {
+            let project = trust::printable(project);
+            format!("{} {path} in {project}", entry.kind.as_str())
+        }
         None => format!("{} {path}", entry.kind.as_str()),
     }
 }
@@ -6244,10 +6251,11 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             let (covered, entry) = match (kind, project) {
                 (kind, Some(project)) if kind.project_file().is_some() => {
                     let file = project.join(&path);
-                    let content = fs::read(&file)
-                        .map_err(|e| format!("cannot approve {}: {e}", file.display()))?;
+                    let name = printable_path(&file);
+                    let content =
+                        fs::read(&file).map_err(|e| format!("cannot approve {name}: {e}"))?;
                     let covered = trust::describe_project_file(&content)
-                        .map_err(|e| format!("cannot approve {}: {e}", file.display()))?;
+                        .map_err(|e| format!("cannot approve {name}: {e}"))?;
                     let entry = trust::approve_trust(
                         data_dir,
                         kind,
@@ -6261,11 +6269,11 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                 }
                 (TrustKind::Mcp, Some(project)) => {
                     let cfg = dingo_core::mcp::find_server(&project, &path)
-                        .map_err(|e| format!("{e} in {}", project.display()))?;
+                        .map_err(|e| format!("{e} in {}", printable_path(&project)))?;
                     if !cfg.from_repo {
                         return Err(format!(
                             "MCP server '{path}' comes from your user config, not {}; it needs no approval",
-                            project.display()
+                            printable_path(&project)
                         ));
                     }
                     let covered =
@@ -6314,7 +6322,7 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             println!(
                 "Not what you reviewed? Run `{}` from {}.",
                 trust::trust_command(data_dir, "revoke", kind, target),
-                entry.project.as_deref().unwrap_or("any directory")
+                trust::printable(entry.project.as_deref().unwrap_or("any directory"))
             );
             Ok(exit_code(EXIT_OK))
         }
@@ -6329,9 +6337,10 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             let (project, path) = trust_key(kind, target, project, cwd)?;
             let what = match &project {
                 Some(project) => {
-                    format!("{} {path} in {}", kind.as_str(), project.display())
+                    let (path, project) = (trust::printable(&path), printable_path(project));
+                    format!("{} {path} in {project}", kind.as_str())
                 }
-                None => format!("{} {path}", kind.as_str()),
+                None => format!("{} {}", kind.as_str(), trust::printable(&path)),
             };
             if !trust::revoke_trust(data_dir, kind, project.as_deref(), &path)
                 .map_err(|e| e.to_string())?

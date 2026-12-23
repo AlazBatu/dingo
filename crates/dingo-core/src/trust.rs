@@ -119,7 +119,7 @@ pub fn approval_hint(
     format!(
         "review it, then run `{}` from {}",
         trust_command(data_dir, "approve", kind, target),
-        project_root.display()
+        printable(&project_root.to_string_lossy())
     )
 }
 
@@ -167,6 +167,12 @@ pub fn printable(text: &str) -> String {
     out
 }
 
+/// [`printable`] for a message of several lines, such as a TOML error that quotes its source.
+pub(crate) fn printable_lines(text: &str) -> String {
+    let lines: Vec<String> = text.trim_end().lines().map(printable).collect();
+    lines.join("\n")
+}
+
 /// A setting's name as [`describe_project_file`] writes it: quoted unless it is a plain word,
 /// so a key cannot pose as the path of another setting.
 pub(crate) fn setting_name(key: &str) -> String {
@@ -180,6 +186,7 @@ pub(crate) fn setting_name(key: &str) -> String {
 
 /// Lists every setting of a TOML project file, one `path = value` line each. An approval
 /// covers the whole file, so this is all that it lets run or loosen; comments are left out.
+/// The lines and the error are safe to print.
 pub fn describe_project_file(content: &[u8]) -> Result<Vec<String>, String> {
     fn walk(path: &str, value: &toml::Value, lines: &mut Vec<String>) {
         match value {
@@ -203,7 +210,8 @@ pub fn describe_project_file(content: &[u8]) -> Result<Vec<String>, String> {
         }
     }
     let text = std::str::from_utf8(content).map_err(|err| err.to_string())?;
-    let table: toml::Table = toml::from_str(text).map_err(|err| err.to_string())?;
+    let table: toml::Table =
+        toml::from_str(text).map_err(|err| printable_lines(&err.to_string()))?;
     let mut lines = Vec::new();
     walk("", &toml::Value::Table(table), &mut lines);
     Ok(lines)
