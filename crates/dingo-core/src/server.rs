@@ -4814,11 +4814,13 @@ fn execute_delete(
         .contains(&run.id);
     if is_active {
         return Err(format!(
-            "run '{}' is active; cancel it before deleting",
-            run.display_name()
+            "run '{}' is active; {}",
+            run.display_name(),
+            crate::store::HOW_TO_STOP_A_RUN
         ));
     }
 
+    let _ = store.recover_unstarted_runs(crate::engine::DEFAULT_STALE_HEARTBEAT_MS);
     let is_shared = store
         .worktree_shared_for_delete(&run)
         .map_err(|err| err.to_string())?;
@@ -5905,6 +5907,53 @@ mod tests {
             .expect("finish child");
         execute_delete(&data, &broker, "parent", true).expect("delete parent");
         assert!(!worktree.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_child_that_never_started_does_not_keep_its_parent() {
+        let root = std::env::temp_dir().join(format!("dg-del-queued-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let store = SqliteStore::open(&data.join("state.db")).expect("store");
+        let repo = add_queued_project(&root, "parent", &store);
+        let mut child = sample_run("child", &repo);
+        child.parent_run_id = Some("parent".to_owned());
+        child.status = RunStatus::Queued;
+        child.worktree_path = None;
+        child.branch_name = None;
+        child.base_branch = None;
+        let mut queued_at = |updated_at_ms: i64| {
+            let _ = store.delete_run("child");
+            child.updated_at_ms = updated_at_ms;
+            store.insert_run(&child).expect("insert child");
+        };
+        let long_ago = now_ms() - 10 * 60 * 1000;
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        queued_at(now_ms());
+        let err = execute_delete(&data, &broker, "parent", true).expect_err("it may still start");
+        assert!(err.contains("child"), "{err}");
+
+        // It waits for a worktree in a live process, which the computer kept asleep.
+        queued_at(long_ago);
+        store
+            .set_run_pid("child", Some(std::process::id()))
+            .expect("set pid");
+        rusqlite::Connection::open(data.join("state.db"))
+            .and_then(|conn| {
+                conn.execute(
+                    "UPDATE runs SET updated_at_ms = ?1, heartbeat_at_ms = ?1 WHERE id = 'child'",
+                    [long_ago],
+                )
+            })
+            .expect("backdate");
+        execute_delete(&data, &broker, "parent", true).expect_err("a live process has it");
+
+        queued_at(long_ago);
+        execute_delete(&data, &broker, "parent", true).expect("delete parent");
+        assert!(!root.join("wt-parent").exists());
+        let child = store.get_run("child").expect("get").expect("child");
+        assert_eq!(child.status, RunStatus::Failed);
         let _ = fs::remove_dir_all(&root);
     }
 

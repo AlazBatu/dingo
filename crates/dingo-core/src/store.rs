@@ -664,6 +664,10 @@ pub struct UsageRow {
     pub tool_calls: u64,
 }
 
+/// What to do about a run that is in the way because it still works.
+pub const HOW_TO_STOP_A_RUN: &str = "wait for it, or stop it with /cancel in `dingo`, Cancel in \
+     the web UI, or Ctrl-C in the terminal it runs in";
+
 /// Errors returned by [`SqliteStore`].
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -682,7 +686,7 @@ pub enum StoreError {
     #[error("run '{0}' was not found")]
     RunNotFound(String),
 
-    #[error("run '{0}' is active in this session's worktree; cancel it before deleting")]
+    #[error("run '{0}' is active in this session's worktree; {HOW}", HOW = HOW_TO_STOP_A_RUN)]
     WorktreeInUse(String),
 
     #[error("run '{run_id}': {source}")]
@@ -1398,6 +1402,38 @@ impl SqliteStore {
             recovered.push(run_id);
         }
 
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    /// Marks `queued` runs `failed` that no live process has, when nothing has touched them for
+    /// `stale_ms`: the process that was to start them is gone. Returns their ids.
+    pub fn recover_unstarted_runs(&self, stale_ms: i64) -> Result<Vec<String>, StoreError> {
+        const NEVER_STARTED: &str =
+            "crash recovery: the process that was to start this run is gone";
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let untouched: Vec<(String, Option<u32>)> = tx
+            .prepare("SELECT id, pid FROM runs WHERE status = 'queued' AND updated_at_ms < ?1")?
+            .query_map([now.saturating_sub(stale_ms)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut recovered = Vec::new();
+        for (run_id, pid) in untouched {
+            if pid.is_some_and(crate::process::is_process_alive) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE runs SET status = 'failed', error = COALESCE(error, ?2), pid = NULL,
+                    updated_at_ms = ?3 WHERE id = ?1",
+                params![run_id, NEVER_STARTED, now],
+            )?;
+            let message = NEVER_STARTED.to_owned();
+            append_event_conn(&tx, &run_id, 0, "system", &AgentEvent::Failed { message })?;
+            recovered.push(run_id);
+        }
         tx.commit()?;
         Ok(recovered)
     }
