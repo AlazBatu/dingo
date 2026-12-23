@@ -261,7 +261,11 @@ pub(crate) fn execute_input_action(
                 state.banner = Some("Doctor unavailable: data_dir missing".to_owned());
                 return false;
             };
-            let report = dingo_core::doctor::run_doctor(&state.project_root, data_dir);
+            let report = dingo_core::doctor::run_doctor(
+                &state.project_root,
+                data_dir,
+                crate::is_daemon_stale(data_dir),
+            );
             let text = dingo_core::doctor::format_doctor_report(&report);
             push_system_entries(
                 state,

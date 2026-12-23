@@ -263,8 +263,17 @@ fn probe_adapter_capabilities() -> DoctorCheck {
     }
 }
 
-/// Runs end-to-end diagnostics across CLIs, OAuth providers, daemon, SQLite store, and project config.
-pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
+/// What it means that the running daemon is not the installed build.
+pub const OLDER_DAEMON: &str = "the running daemon is an older build than this `dingo`, so its \
+     runs still follow the rules of that build, such as which project files need your approval";
+
+/// How to end the state [`OLDER_DAEMON`] describes.
+pub const REPLACE_OLDER_DAEMON: &str =
+    "Run `dingo` once its runs are finished; that starts the installed build";
+
+/// Runs end-to-end diagnostics across CLIs, OAuth providers, daemon, SQLite store, and project
+/// config. `daemon_is_older` says that the running daemon is not the installed build.
+pub fn run_doctor(project_root: &Path, data_dir: &Path, daemon_is_older: bool) -> DoctorReport {
     let mut checks = vec![
         // 1. CLI binaries
         probe_cli_version("claude", &["--version"]),
@@ -279,7 +288,15 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
 
     // 3. Daemon & socket
     let sock = socket_path(data_dir);
-    if is_daemon_running(data_dir) {
+    if daemon_is_older {
+        checks.push(DoctorCheck {
+            category: "daemon".to_owned(),
+            name: "dingo-serve".to_owned(),
+            status: DoctorStatus::Warn,
+            detail: format!("{OLDER_DAEMON} ({})", sock.display()),
+            hint: Some(REPLACE_OLDER_DAEMON.to_owned()),
+        });
+    } else if is_daemon_running(data_dir) {
         checks.push(DoctorCheck {
             category: "daemon".to_owned(),
             name: "dingo-serve".to_owned(),
@@ -478,7 +495,7 @@ mod tests {
             "init",
         ]);
 
-        let clean = run_doctor(&dir, &data_dir)
+        let clean = run_doctor(&dir, &data_dir, false)
             .checks
             .into_iter()
             .find(|c| c.name == "git-worktree")
@@ -486,7 +503,7 @@ mod tests {
         assert_eq!(clean.status, DoctorStatus::Ok, "{clean:?}");
 
         fs::write(dir.join("tracked.txt"), "two\n").unwrap();
-        let dirty = run_doctor(&dir, &data_dir)
+        let dirty = run_doctor(&dir, &data_dir, false)
             .checks
             .into_iter()
             .find(|c| c.name == "git-worktree")
@@ -504,7 +521,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dingo-doc-caps-{}", Uuid::new_v4()));
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
-        let report = run_doctor(&dir, &data_dir);
+        let report = run_doctor(&dir, &data_dir, false);
         let check = report
             .checks
             .iter()
@@ -535,7 +552,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dingo-doc-{}", Uuid::new_v4()));
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
-        let report = run_doctor(&dir, &data_dir);
+        let report = run_doctor(&dir, &data_dir, false);
         assert!(report.ok, "fresh temp dir should have no FAIL checks");
         assert!(report.checks.iter().any(|c| c.name == "state.db"));
         assert!(report.checks.iter().any(|c| c.name == "config.toml"));

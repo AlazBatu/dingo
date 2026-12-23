@@ -1250,3 +1250,71 @@ fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
     assert!(events[0].starts_with("[warning] Hunter: "), "{events:?}");
     assert!(events[0].ends_with("run_command was denied"), "{events:?}");
 }
+
+/// A daemon on the sandbox's data dir that ends with the test.
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn start(sandbox: &Sandbox, program: &std::path::Path) -> Self {
+        let mut command = Command::new(program);
+        let like = sandbox.command("repo", &["serve"]);
+        command.arg("serve").current_dir(sandbox.path("repo"));
+        for (key, value) in like.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        let child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start daemon");
+        let daemon = Self(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !dingo_core::server::is_daemon_running(&sandbox.path("data")) {
+            assert!(std::time::Instant::now() < deadline, "no daemon");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        daemon
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn doctor_and_dispatch_say_when_the_daemon_is_an_older_build() {
+    let sandbox = Sandbox::new();
+    let dispatch = || {
+        let args = ["dispatch", "task", "--worker", "opencode", "--no-review"];
+        let out = sandbox.dingo(&[&args[..], &["--wait"]].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        stderr(&out)
+    };
+    {
+        let _daemon = Daemon::start(&sandbox, env!("CARGO_BIN_EXE_dingo").as_ref());
+        let (status, detail, _) = sandbox.doctor(None, "dingo-serve");
+        assert_eq!(status, "ok", "{detail}");
+        assert_eq!(dispatch(), "");
+    }
+
+    let older = sandbox.path("older-dingo");
+    fs::copy(env!("CARGO_BIN_EXE_dingo"), &older).expect("copy dingo");
+    fs::File::options()
+        .write(true)
+        .open(&older)
+        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+        .expect("age the build");
+    let _daemon = Daemon::start(&sandbox, &older);
+    let (status, detail, hint) = sandbox.doctor(None, "dingo-serve");
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("older build"), "{detail}");
+    assert!(hint.contains("dingo"), "{hint}");
+    let warning = dispatch();
+    assert!(warning.contains("older build"), "{warning}");
+}
