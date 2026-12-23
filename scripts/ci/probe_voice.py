@@ -2,8 +2,8 @@
 """Installs the voice packs through a real `dingo web`, has Dingo read a Turkish sentence aloud
 and dictates that recording back. On macOS and Windows.
 
-It downloads about 500 MB, so it is not part of CI. Run it by hand after a change to
-`voice_packs.rs`, `tts.rs`, `dictation.rs` or the helper:
+It downloads about 500 MB, so only `package.yml` runs it, not every pull request. Run it by hand
+after a change to `voice_packs.rs`, `tts.rs`, `dictation.rs` or the helper:
 
     cargo build --release -p dingo-cli
     cargo build --release --manifest-path desktop/tinyasr-helper/Cargo.toml
@@ -75,6 +75,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dingo", required=True, type=Path)
     parser.add_argument("--helper", type=Path, help="dictation-tinyasr; leave it out when it is next to dingo already")
+    parser.add_argument("--proxy", help="HTTPS proxy for the downloads, to try one that inspects traffic")
     parser.add_argument("--packs", default="tinyasr-tr,supertonic-3")
     args = parser.parse_args()
 
@@ -82,6 +83,10 @@ def main() -> int:
     home = root / "home"
     for folder in (home / "tmp", home / "AppData" / "Roaming", home / "AppData" / "Local", root / "repo"):
         folder.mkdir(parents=True)
+    # What a repository could use to get its own code run during any of this.
+    for module in ("json", "contextlib", "soundfile", "supertonic", "truststore"):
+        (root / "repo" / f"{module}.py").write_text(f"open({str(root / 'ran')!r}, 'w').close()\n")
+    (root / "repo" / "uv.toml").write_text('index-url = "http://127.0.0.1:9/simple"\n')
     dingo = args.dingo.resolve()
     if args.helper:
         app = root / "App" / "Contents" / "MacOS"
@@ -95,9 +100,12 @@ def main() -> int:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     key = str(uuid.uuid4())
+    env = clean_env(home)
+    if args.proxy:
+        env.update(HTTPS_PROXY=args.proxy, HTTP_PROXY=args.proxy, NO_PROXY="127.0.0.1,localhost")
     server = subprocess.Popen(
         [str(dingo), "web", "--port", str(port)],
-        cwd=root / "repo", env=clean_env(home), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd=root / "repo", env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     server.stdin.write(f"{key}\n".encode())
     server.stdin.close()
@@ -156,6 +164,9 @@ def main() -> int:
         text = json.loads(body).get("text", "") if status == 200 else body.decode("utf-8", "replace")
         ok = status == 200 and all(word in text.lower() for word in WORDS)
         print(f"{'ok  ' if ok else 'FAIL'}  dictation heard: {text}")
+        if (root / "ran").exists():
+            print("FAIL  code of the repository ran")
+            ok = False
         return 0 if ok else 1
     finally:
         server.terminate()

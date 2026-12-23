@@ -1,5 +1,6 @@
 use super::{json_error, Command, Stdio};
 use crate::attach::sha256_hex;
+use dingo_core::download::download;
 use flate2::read::MultiGzDecoder;
 use std::collections::BTreeMap;
 use std::fs;
@@ -1032,26 +1033,22 @@ fn run_step(command: &mut Command, failure: &str) -> Result<(), String> {
 /// Downloads `url` to `dest` and keeps it only when its size and SHA-256 match.
 fn download_verified(url: &str, dest: &Path, size: u64, sha256: &str) -> Result<(), String> {
     let _ = fs::remove_file(dest);
-    let result = run_step(
-        Command::new("curl")
-            .args(["-fsSL", "--retry", "2", "-o"])
-            .arg(dest)
-            .arg(url),
-        "Download failed. Check your network connection.",
-    )
-    .and_then(|()| {
-        let bytes = fs::read(dest).map_err(|e| format!("Cannot read the download: {e}"))?;
-        if bytes.len() as u64 != size {
-            return Err(format!(
-                "Download size mismatch (got {}, expected {size}).",
-                bytes.len()
-            ));
-        }
-        if sha256_hex(&bytes) != sha256 {
-            return Err("Download checksum mismatch.".to_owned());
-        }
-        Ok(())
-    });
+    // One byte over, so that a file that grew does not pass as the right size.
+    let result = download(url, dest, size + 1)
+        .map_err(|error| format!("Download failed. Check your network connection. ({error})"))
+        .and_then(|()| {
+            let bytes = fs::read(dest).map_err(|e| format!("Cannot read the download: {e}"))?;
+            if bytes.len() as u64 != size {
+                return Err(format!(
+                    "Download size mismatch (got {}, expected {size}).",
+                    bytes.len()
+                ));
+            }
+            if sha256_hex(&bytes) != sha256 {
+                return Err("Download checksum mismatch.".to_owned());
+            }
+            Ok(())
+        });
     if result.is_err() {
         let _ = fs::remove_file(dest);
     }
@@ -1285,6 +1282,34 @@ fn install_uv(data_dir: &Path) -> Result<PathBuf, String> {
 // not pinned or hash-checked.
 const SUPERTONIC_REQUIREMENT: &str = "supertonic==1.3.1";
 
+/// `uv` that keeps its Python in Dingo's folder. The computer's own `uv` can be set up to
+/// put it somewhere that does not work, and a Python of the user can be removed at any time.
+/// It runs outside the open repository, whose `uv.toml` could name another package index.
+fn uv_command(uv: &Path, data_dir: &Path) -> Command {
+    let mut command = Command::new(uv);
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("UV_PYTHON") || upper.ends_with("MANAGED_PYTHON") {
+            command.env_remove(&name);
+        }
+    }
+    command
+        .current_dir(data_dir)
+        .env_remove("VIRTUAL_ENV")
+        .env("UV_PYTHON_PREFERENCE", "only-managed")
+        .env("UV_PYTHON_DOWNLOADS", "automatic")
+        .env("UV_PYTHON_INSTALL_DIR", python_dir(data_dir))
+        // Company networks that inspect traffic sign it with a certificate that only the
+        // system knows. The second name is the one that `uv` had before 0.11.
+        .env("UV_SYSTEM_CERTS", "true")
+        .env("UV_NATIVE_TLS", "true");
+    command
+}
+
+fn python_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("tts-python")
+}
+
 fn install_supertonic() -> Result<(), String> {
     let venv = supertonic_venv_dir().ok_or_else(|| "Home folder not found".to_owned())?;
     let data_dir = venv
@@ -1301,24 +1326,27 @@ fn install_supertonic() -> Result<(), String> {
         // `uv venv` refuses a folder that an interrupted install left behind.
         let _ = fs::remove_dir_all(&venv);
         run_step(
-            Command::new(&uv)
+            uv_command(&uv, data_dir)
                 .args(["venv", "--python", "3.13"])
                 .arg(&venv),
             "Could not create the Python environment for read aloud.",
         )?;
     }
     run_step(
-        Command::new(&uv)
+        uv_command(&uv, data_dir)
             .args(["pip", "install", "--python"])
             .arg(&py)
-            .arg(SUPERTONIC_REQUIREMENT),
+            .args([SUPERTONIC_REQUIREMENT, "truststore>=0.10"]),
         "Could not install the read aloud package.",
     )?;
     run_step(
-        Command::new(&py).env("PYTHONUTF8", "1").args([
-            "-c",
-            "from supertonic import TTS; TTS(model='supertonic-3', auto_download=True)",
-        ]),
+        super::tts::python_command(&py)
+            // The Xet downloader brings its own certificates, see `uv_command`.
+            .env("HF_HUB_DISABLE_XET", "1")
+            .args([
+                "-c",
+                "import truststore; truststore.inject_into_ssl(); from supertonic import TTS; TTS(model='supertonic-3', auto_download=True)",
+            ]),
         "Could not download the read aloud voices.",
     )
 }
@@ -1453,6 +1481,9 @@ pub(super) fn remove_pack(body: &str) -> (u16, String) {
         }
         InstallKind::Supertonic => {
             if let Some(venv) = supertonic_venv_dir() {
+                if let Some(data_dir) = venv.parent() {
+                    let _ = fs::remove_dir_all(python_dir(data_dir));
+                }
                 let _ = fs::remove_dir_all(venv);
             }
             if let Some(cache) = supertonic_cache_dir() {
@@ -1575,6 +1606,16 @@ mod tests {
         assert!(error.contains("no-such-command"), "{error}");
         let error = run_step(&mut Command::new("dingo-no-such-tool"), "It broke.").unwrap_err();
         assert!(error.starts_with("It broke. ("), "{error}");
+    }
+
+    #[test]
+    fn python_goes_to_the_dingo_folder() {
+        let command = uv_command(Path::new("uv"), Path::new("data"));
+        let folder = command
+            .get_envs()
+            .find(|(name, _)| *name == "UV_PYTHON_INSTALL_DIR")
+            .and_then(|(_, value)| value);
+        assert_eq!(folder, Some(python_dir(Path::new("data")).as_os_str()));
     }
 
     #[test]

@@ -31,6 +31,10 @@ ports, and a closed loopback update URL so nothing touches the network.
   limits `PATH` to that prefix, and runs the CLI plus the web server from an
   empty directory outside the repository.
 
+Voice packs: `package.yml` also runs `scripts/ci/probe_voice.py` with the packaged macOS and
+Windows apps. It installs a language and read aloud with only the folders of the operating system
+on `PATH`, reads a sentence aloud and dictates it back.
+
 Local helper checks (host):
 
 ```sh
