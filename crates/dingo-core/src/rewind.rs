@@ -8,16 +8,22 @@
 //! - A file is put back only while it still holds what the turn left in it. If one was changed
 //!   since, the undo is refused, names it, and changes nothing. So nobody has to be asked who
 //!   else worked in the directory since.
-//! - Files with unknown old content are never touched: ignored ones, those in submodules and
-//!   nested repositories, and those git is told to assume unchanged.
+//! - What comes back are the exact bytes, whatever git filters or line-ending rules say. A
+//!   file Dingo has no copy of, such as a very large one, refuses the undo by name if the turn
+//!   changed it.
+//! - Files with unknown old content are never touched: ignored ones and those in submodules
+//!   and nested repositories.
 //! - The user's own branch never moves. A turn during which it did move cannot be undone. In a
 //!   worktree Dingo created, the branch goes back if only commits of the undone turns are
 //!   dropped, and gets a commit that takes the changes back otherwise.
 //! - The replaced files stay recoverable under `refs/dingo/trash/undo-*`.
+//! - A turn that could not be recorded has a checkpoint that says so, and refuses.
 
 mod changes;
+mod exact;
 mod git;
 mod live_turns;
+mod swap;
 mod undo;
 
 use std::fmt::Write as _;
@@ -34,12 +40,14 @@ use crate::workspace::WorkspaceError;
 use changes::OpenTurn;
 use undo::LockedWorkTree;
 
-/// Records what a turn changes in its work tree, from [`Self::start`] until it is dropped.
-/// A turn that dies in between leaves a checkpoint without an end, which cannot restore files.
+/// Records what a turn changes in its work tree, from [`Self::start`] to [`Self::finish`] or
+/// until it is dropped. A turn that dies in between leaves a checkpoint without an end, which
+/// cannot restore files.
 pub struct TurnRecorder<'a> {
     store: &'a SqliteStore,
     checkpoint_id: i64,
-    turn: Option<OpenTurn>,
+    turn: Result<OpenTurn, EngineError>,
+    finished: bool,
 }
 
 impl<'a> TurnRecorder<'a> {
@@ -52,56 +60,133 @@ impl<'a> TurnRecorder<'a> {
         turn_seq: Option<u32>,
         writes: Writes,
     ) -> Option<Self> {
-        let (checkpoint_id, turn) = match turn_seq {
-            Some(turn_seq) => {
-                let short_id: String = run_id.chars().take(8).collect();
-                let ref_name = format!(
-                    "refs/dingo/checkpoints/{short_id}/{turn_seq}-{}",
-                    Uuid::new_v4()
-                );
-                let turn = OpenTurn::begin(dir, &ref_name, writes, None).ok()?;
-                let checkpoint = store.record_checkpoint(
-                    run_id,
-                    turn_seq,
-                    &ref_name,
-                    &turn.start,
-                    &format!("turn {turn_seq}"),
-                    &turn.work_tree,
-                );
-                (checkpoint.ok()?.id, turn)
-            }
-            None => {
-                let newest = store.list_checkpoints(run_id).ok()?.into_iter().next()?;
-                let (end, taken_in) = (newest.end_sha?, newest.exec_dir?);
-                store.set_checkpoint_end(newest.id, None).ok()?;
-                // In another directory the turn cannot continue its record, and stays open.
-                if std::fs::canonicalize(taken_in).ok()? != std::fs::canonicalize(dir).ok()? {
-                    return None;
-                }
-                let turn = OpenTurn::begin(dir, &newest.ref_name, writes, Some(&end)).ok()?;
-                (newest.id, turn)
-            }
-        };
-        Some(Self {
-            store,
-            checkpoint_id,
-            turn: Some(turn),
+        let recorder = Self::try_start(store, dir, run_id, turn_seq, writes);
+        recorder.unwrap_or_else(|err| {
+            eprintln!(
+                "dingo: the files of this turn cannot be undone later: {}",
+                reason(&err)
+            );
+            None
         })
+    }
+
+    fn try_start(
+        store: &'a SqliteStore,
+        dir: &Path,
+        run_id: &str,
+        turn_seq: Option<u32>,
+        writes: Writes,
+    ) -> Result<Option<Self>, EngineError> {
+        let newest = store.list_checkpoints(run_id)?.into_iter().next();
+        let started = |checkpoint_id, turn: Result<OpenTurn, EngineError>| {
+            if let Err(err) = &turn {
+                store.set_checkpoint_problem(checkpoint_id, &reason(err))?;
+            }
+            Ok(Some(Self {
+                store,
+                checkpoint_id,
+                turn,
+                finished: false,
+            }))
+        };
+        let turn_seq = match (turn_seq, &newest) {
+            (Some(turn_seq), _) => turn_seq,
+            (None, Some(newest)) => {
+                let Some(end) = &newest.end_sha else {
+                    // Its changes are unknown already, and stay so.
+                    return Ok(None);
+                };
+                store.set_checkpoint_end(newest.id, None)?;
+                let taken_in = newest.exec_dir.as_deref().map(std::fs::canonicalize);
+                if !matches!((taken_in, std::fs::canonicalize(dir)), (Some(Ok(a)), Ok(b)) if a == b)
+                {
+                    let moved = "it went on in another directory".to_owned();
+                    return started(newest.id, Err(refused(moved)));
+                }
+                let turn = OpenTurn::begin(dir, &newest.ref_name, writes, Some(end));
+                return started(newest.id, turn.map_err(Into::into));
+            }
+            (None, None) => turns_so_far(store, run_id)?,
+        };
+        let is_git = git::Git::at(dir).line(&["rev-parse", "--git-dir"]).is_ok();
+        if !is_git && newest.is_none() {
+            return Ok(None);
+        }
+        let short_id: String = run_id.chars().take(8).collect();
+        let ref_name = format!(
+            "refs/dingo/checkpoints/{short_id}/{turn_seq}-{}",
+            Uuid::new_v4()
+        );
+        let turn = OpenTurn::begin(dir, &ref_name, writes, None).map_err(EngineError::from);
+        let (start, work_tree) = match &turn {
+            Ok(turn) => (Some(turn.start.as_str()), turn.work_tree.as_path()),
+            Err(_) => (None, dir),
+        };
+        let label = format!("turn {turn_seq}");
+        let checkpoint =
+            store.record_checkpoint(run_id, turn_seq, &ref_name, start, &label, work_tree)?;
+        started(checkpoint.id, turn)
+    }
+
+    /// Ends the record. Returns what the user has to know about undoing this turn, if anything.
+    pub fn finish(mut self) -> Option<String> {
+        self.close()
+    }
+
+    fn close(&mut self) -> Option<String> {
+        if std::mem::replace(&mut self.finished, true) {
+            return None;
+        }
+        let turn = std::mem::replace(&mut self.turn, Err(refused(String::new())));
+        let ended = turn.and_then(|turn| {
+            let closed = turn.finish().map_err(EngineError::from);
+            closed
+                .and_then(|closed| {
+                    self.store
+                        .set_checkpoint_end(self.checkpoint_id, Some(&closed.end))?;
+                    Ok(closed.without_copy)
+                })
+                .inspect_err(|err| {
+                    let _ = self
+                        .store
+                        .set_checkpoint_problem(self.checkpoint_id, &reason(err));
+                })
+        });
+        match ended {
+            Ok(without_copy) if without_copy.is_empty() => None,
+            Ok(without_copy) => Some(format!(
+                "this turn changed files that Dingo keeps no copy of, too large or not readable: {}. Its file changes cannot be undone while they are changed",
+                undo::listed(&without_copy)
+            )),
+            Err(err) => Some(format!("the file changes of this turn cannot be undone: {}", reason(&err))),
+        }
     }
 }
 
 impl Drop for TurnRecorder<'_> {
     fn drop(&mut self) {
-        let Some(turn) = self.turn.take() else {
-            return;
-        };
-        let recorded = turn.finish().map_err(EngineError::from).and_then(|end| {
-            Ok(self
-                .store
-                .set_checkpoint_end(self.checkpoint_id, Some(&end))?)
-        });
-        if let Err(err) = recorded {
-            eprintln!("dingo: the files of this turn cannot be undone later: {err}");
+        if let Some(notice) = self.close() {
+            eprintln!("dingo: {notice}");
+        }
+    }
+}
+
+/// How many user messages a run had.
+fn turns_so_far(store: &SqliteStore, run_id: &str) -> Result<u32, EngineError> {
+    let (prompt, events) = active_transcript(store.list_events(run_id)?);
+    let prompt = prompt
+        && store
+            .get_run(run_id)?
+            .is_some_and(|run| !run.prompt.is_empty());
+    let messages = events.iter().filter(|event| user_message(event)).count();
+    Ok(messages as u32 + u32::from(prompt))
+}
+
+/// Takes back the undos that a dead process left halfway, wherever Dingo recorded turns.
+pub fn settle_interrupted_undos(store: &SqliteStore) {
+    for dir in store.checkpoint_dirs().unwrap_or_default() {
+        if let Err(err) = swap::settle_if_idle(&dir) {
+            eprintln!("dingo: {}: {err}", dir.display());
         }
     }
 }
@@ -169,7 +254,9 @@ pub(crate) fn rewind_message(
         created_at_ms: now_ms(),
         exec_dir: None,
         end_sha: None,
+        problem: None,
     };
+    let mut notice = None;
     if let Some(id) = checkpoint_id {
         cp = store
             .list_checkpoints(&run.id)?
@@ -178,14 +265,17 @@ pub(crate) fn rewind_message(
             .ok_or_else(|| {
                 StoreError::InvalidData("No matching file checkpoint for this message".into())
             })?;
-        undo_files(store, &cp)?;
+        notice = undo_files(store, &cp)?;
     }
     let files = if checkpoint_id.is_some() {
         "restored"
     } else {
         "kept"
     };
-    let marker = format!("[rewound before message {before_seq}; files {files}]");
+    let notice = notice
+        .map(|notice| format!("; {notice}"))
+        .unwrap_or_default();
+    let marker = format!("[rewound before message {before_seq}; files {files}{notice}]");
     store.record_message_rewind(&run.id, last_seq, &context, &marker, turn)?;
     Ok(cp)
 }
@@ -218,16 +308,17 @@ pub fn rewind_run_with_options(
         Some(checkpoints[idx].clone())
     };
 
+    let mut notice = None;
     if revert_files {
         let cp = selected.as_ref().expect("checkpoints checked above");
-        undo_files(store, cp)?;
+        notice = undo_files(store, cp)?;
         store.delete_checkpoints_since(&run.id, cp.id)?;
     }
     store.clear_run_session_id(&run.id)?;
     store.clear_conversation_history(&run.id)?;
 
     let seq = store.next_event_seq(&run.id)?;
-    let summary = match (&selected, revert_files) {
+    let mut summary = match (&selected, revert_files) {
         (Some(cp), true) => {
             let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
             format!(
@@ -245,6 +336,9 @@ pub fn rewind_run_with_options(
         }
         (None, true) => unreachable!("revert_files requires a checkpoint"),
     };
+    if let Some(notice) = notice {
+        summary.push_str(&format!("\n[{notice}]"));
+    }
     store.append_event(
         &run.id,
         seq,
@@ -264,11 +358,21 @@ pub fn rewind_run_with_options(
         created_at_ms: now_ms(),
         exec_dir: None,
         end_sha: None,
+        problem: None,
     }))
 }
 
 fn refused(why: String) -> EngineError {
     WorkspaceError::RewindRefused(why).into()
+}
+
+/// What went wrong, without the advice of [`WorkspaceError::RewindRefused`].
+fn reason(err: &EngineError) -> String {
+    match err {
+        EngineError::Workspace(WorkspaceError::RewindRefused(why)) => why.clone(),
+        EngineError::Workspace(err) => err.to_string(),
+        err => err.to_string(),
+    }
 }
 
 fn refuse_working_run(store: &SqliteStore, run: &RunRecord) -> Result<(), EngineError> {
@@ -282,43 +386,61 @@ fn refuse_working_run(store: &SqliteStore, run: &RunRecord) -> Result<(), Engine
     Ok(())
 }
 
-/// Puts back the files that the turn of `cp` and all later turns of its run changed.
-fn undo_files(store: &SqliteStore, cp: &CheckpointRecord) -> Result<(), EngineError> {
+/// Puts back the files that the turn of `cp` and all later turns of its run changed. Returns
+/// what the user has to know about an undo that worked.
+fn undo_files(store: &SqliteStore, cp: &CheckpointRecord) -> Result<Option<String>, EngineError> {
     let Some(dir) = cp.exec_dir.as_deref() else {
         return Err(refused(
-            "an older Dingo recorded this turn, without its changes".to_owned(),
+            "an older Dingo ran this turn and did not record its file changes".to_owned(),
         ));
     };
+    let recorded = |turns: &[CheckpointRecord]| -> Result<Vec<String>, EngineError> {
+        turns.iter().map(|turn| recorded_end(turn, cp)).collect()
+    };
+    let turns_since = || -> Result<Vec<CheckpointRecord>, EngineError> {
+        let mut turns = store.list_checkpoints(&cp.run_id)?;
+        turns.retain(|turn| turn.id >= cp.id);
+        Ok(turns)
+    };
+    // The directory may be gone, and nothing has to be locked to see that a record is missing.
+    recorded(&turns_since()?)?;
     let locked = LockedWorkTree::lock(dir)?;
     // Read again under the locks: a turn may have started in between.
     if let Some(run) = store.get_run(&cp.run_id)? {
         refuse_working_run(store, &run)?;
     }
-    let turns: Vec<CheckpointRecord> = store
-        .list_checkpoints(&cp.run_id)?
-        .into_iter()
-        .filter(|turn| turn.id >= cp.id)
-        .collect();
+    let turns = turns_since()?;
     if turns.last().map(|turn| turn.id) != Some(cp.id) {
         return Err(refused("the checkpoint no longer exists".to_owned()));
     }
-    let mut ends = Vec::new();
-    for turn in turns {
-        if turn.exec_dir != cp.exec_dir {
-            return Err(refused(format!(
-                "{} worked in another directory; undo the newer turns first",
-                turn.label
-            )));
-        }
-        let start = turn.commit_sha.get(..8).unwrap_or(&turn.commit_sha);
-        ends.push(turn.end_sha.ok_or_else(|| {
-            refused(format!(
-                "the changes of {} are not known: it was interrupted, moved to another directory, or ran on an older Dingo (`git diff {start}` compares with the files before it)",
-                turn.label
-            ))
-        })?);
+    Ok(locked.undo(&recorded(&turns)?)?)
+}
+
+/// The commit that lists what `turn` changed, for an undo that goes back to `cp`.
+fn recorded_end(turn: &CheckpointRecord, cp: &CheckpointRecord) -> Result<String, EngineError> {
+    let CheckpointRecord { label, .. } = turn;
+    if turn.exec_dir.is_none() {
+        return Err(refused(format!(
+            "an older Dingo ran {label} and did not record its file changes, so files cannot go back past it"
+        )));
     }
-    Ok(locked.undo(&ends)?)
+    if let Some(end) = &turn.end_sha {
+        if turn.exec_dir == cp.exec_dir {
+            return Ok(end.clone());
+        }
+        return Err(refused(format!(
+            "{label} worked in another directory; undo the turns from {label} on first"
+        )));
+    }
+    let why = turn.problem.as_deref();
+    let why = why.unwrap_or("it was interrupted before its end was recorded");
+    let hint = match turn.commit_sha.get(..8) {
+        Some(start) => format!(". `git diff {start}` compares with the files before it"),
+        None => String::new(),
+    };
+    Err(refused(format!(
+        "the file changes of {label} are not known: {why}{hint}"
+    )))
 }
 
 #[cfg(test)]

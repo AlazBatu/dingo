@@ -26,8 +26,12 @@ pub(crate) fn checkpoint_lines(items: &[CheckpointRecord], now_ms: i64) -> Vec<S
     ));
     for (i, cp) in items.iter().enumerate() {
         let sha: String = cp.commit_sha.chars().take(8).collect();
+        let note = match cp.problem {
+            Some(_) => "  (file changes not recorded)",
+            None => "",
+        };
         lines.push(format!(
-            "  {:>2}  turn {:<3} {:<9} {}  {sha}",
+            "  {:>2}  turn {:<3} {:<9} {}  {sha}{note}",
             i + 1,
             cp.turn_seq,
             format_age(cp.created_at_ms, now_ms),
@@ -60,6 +64,7 @@ mod tests {
             created_at_ms: 1_000_000 - age_ms,
             exec_dir: None,
             end_sha: None,
+            problem: None,
         }
     }
 

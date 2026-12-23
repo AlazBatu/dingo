@@ -673,6 +673,7 @@ struct RunContext<'a> {
     store: &'a SqliteStore,
     config: &'a ProjectConfig,
     run_id: &'a str,
+    role_name: &'a str,
     data_dir: &'a Path,
     project_root: &'a Path,
     seq: i64,
@@ -690,7 +691,19 @@ struct RunContext<'a> {
     fallback_adapter_factory: Option<FallbackAdapterFactory<'a>>,
     alpha_delegate_only: bool,
     actor: ActorContext,
+    turn_end: TurnEnd<'a>,
     on_progress: &'a mut dyn FnMut(RunProgress),
+}
+
+/// What is left to do for a turn before its run may show an end status: what the user edits
+/// once they see one is theirs.
+#[derive(Default)]
+struct TurnEnd<'a> {
+    recorder: Option<TurnRecorder<'a>>,
+    /// Directory to run the `on_finish` hooks in, unless the role has none.
+    hook_dir: Option<PathBuf>,
+    /// The hooks wait for the merge, when one follows.
+    merges: bool,
 }
 
 /// Roles whose runs must never mutate the repository (read-only tool enforcement).
@@ -860,6 +873,9 @@ impl<'a> RunContext<'a> {
                 from: e.from,
                 to: e.to,
             })?;
+        if to.is_terminal() || to == RunStatus::ReadyForMerge {
+            self.close_turn(to);
+        }
         // Checked against the persisted status so a stale in-memory `from` can never overwrite
         // a status written elsewhere.
         self.store
@@ -870,6 +886,19 @@ impl<'a> RunContext<'a> {
             max_attempts: self.max_attempts,
         });
         Ok(to)
+    }
+
+    /// Runs the `on_finish` hooks and ends the record of the turn, once.
+    fn close_turn(&mut self, status: RunStatus) {
+        let end = std::mem::take(&mut self.turn_end);
+        if end.merges && status == RunStatus::ReadyForMerge {
+            self.turn_end.hook_dir = end.hook_dir;
+        } else if let Some(dir) = end.hook_dir {
+            run_on_finish_hooks(self, &dir);
+        }
+        if let Some(notice) = end.recorder.and_then(TurnRecorder::finish) {
+            self.emit_system_notice(warning(&notice));
+        }
     }
 
     fn run_agent(
@@ -1407,6 +1436,8 @@ fn run_execution_loop(
         }
         Err(err) => {
             let err_msg = crate::security::format_safe_provider_error(&err.to_string());
+            ctx.turn_end.hook_dir = None;
+            ctx.close_turn(RunStatus::Failed);
             let final_status = mark_run_failed(ctx.store, ctx.run_id, &err_msg);
             (ctx.on_progress)(RunProgress::StatusChanged {
                 status: final_status,
@@ -3033,6 +3064,7 @@ pub fn execute_queued_run_with_routing(
     };
 
     let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
+    let merge_policy = merge_policy_after(options.merge_policy, &options.verify);
     let recorder = if read_only {
         None
     } else {
@@ -3051,6 +3083,7 @@ pub fn execute_queued_run_with_routing(
         store,
         config: &config,
         run_id: &run_id,
+        role_name: &options.role_name,
         data_dir: &options.data_dir,
         project_root: &options.project_root,
         seq: 0,
@@ -3071,6 +3104,11 @@ pub fn execute_queued_run_with_routing(
             ActorContext::for_execution(&initial, alpha_delegate_only)
         } else {
             options.actor.clone()
+        },
+        turn_end: TurnEnd {
+            recorder,
+            hook_dir: may_run_finish_hooks(&options.role_name, &policy).then(|| exec_dir.clone()),
+            merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
         },
         on_progress,
     };
@@ -3104,8 +3142,6 @@ pub fn execute_queued_run_with_routing(
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
     );
-    // Before the writer lock goes: what changes later is not this turn's.
-    drop(recorder);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -3120,10 +3156,8 @@ pub fn execute_queued_run_with_routing(
         &config,
         &outcome,
         is_direct_mode,
-        merge_policy_after(options.merge_policy, &options.verify),
+        merge_policy,
         worktree_handle.as_ref(),
-        &exec_dir,
-        &options.role_name,
         max_attempts,
     ) {
         notify_parent_best_effort(store, &options.data_dir, &run_id);
@@ -3159,69 +3193,69 @@ fn finalize_run(
     is_direct_mode: bool,
     merge_policy: MergePolicy,
     worktree_handle: Option<&WorktreeHandle>,
-    exec_dir: &Path,
-    role_name: &str,
     max_attempts: u32,
 ) -> Result<(), EngineError> {
-    let mut worktree_removed = false;
-    if outcome.ready_for_merge
+    let waiting_hooks = ctx.turn_end.hook_dir.take();
+    let merges = outcome.ready_for_merge
         && !is_direct_mode
         && merge_policy == MergePolicy::AutoMerge
-        && auto_merge_approved(ctx, worktree_handle)
-    {
-        let merge_result = match worktree_handle {
-            Some(handle) => merge_worktree_branch(
-                &handle.repo_root,
-                Some(&handle.worktree_path),
-                &handle.branch_name,
-                &handle.base_branch,
-            ),
-            None => Ok(()),
-        };
-
-        match merge_result {
-            Ok(()) => {
-                let _ = ctx.store.clear_worktree(ctx.run_id);
-                if let Some(handle) = worktree_handle {
-                    // A child's row does not name the session worktree it merged.
-                    let _ = ctx.store.delete_checkpoints_in_dir(&handle.worktree_path);
-                }
-                worktree_removed = worktree_handle.is_some();
-                ctx.transition(
-                    outcome.status,
-                    RunStatus::Completed,
-                    max_attempts,
-                    outcome.final_summary.as_deref(),
-                    None,
-                )?;
-            }
-            Err(err) => {
-                let err_msg = format!("auto-merge failed: {err}");
-                ctx.transition(
-                    outcome.status,
-                    RunStatus::Failed,
-                    max_attempts,
-                    outcome.final_summary.as_deref(),
-                    Some(&err_msg),
-                )?;
-            }
+        && auto_merge_approved(ctx, worktree_handle);
+    let merge_result = merges.then(|| match worktree_handle {
+        Some(handle) => merge_worktree_branch(
+            &handle.repo_root,
+            Some(&handle.worktree_path),
+            &handle.branch_name,
+            &handle.base_branch,
+        ),
+        None => Ok(()),
+    });
+    if let Some(Ok(())) = merge_result {
+        let _ = ctx.store.clear_worktree(ctx.run_id);
+        if let Some(handle) = worktree_handle {
+            // A child's row does not name the session worktree it merged.
+            let _ = ctx.store.delete_checkpoints_in_dir(&handle.worktree_path);
+        }
+        ctx.transition(
+            outcome.status,
+            RunStatus::Completed,
+            max_attempts,
+            outcome.final_summary.as_deref(),
+            None,
+        )?;
+        if let Some(dir) = waiting_hooks {
+            run_on_finish_hooks(ctx, &dir);
+        }
+    } else {
+        if let Some(dir) = waiting_hooks {
+            // What they change belongs to the turn that is recorded already.
+            let writes = turn_writes(ctx.alpha_delegate_only, worktree_handle);
+            ctx.turn_end = TurnEnd {
+                recorder: TurnRecorder::start(ctx.store, &dir, ctx.run_id, None, writes),
+                hook_dir: Some(dir),
+                merges: false,
+            };
+            ctx.close_turn(outcome.status);
+        }
+        if let Some(Err(err)) = merge_result {
+            let err_msg = format!("auto-merge failed: {err}");
+            ctx.transition(
+                outcome.status,
+                RunStatus::Failed,
+                max_attempts,
+                outcome.final_summary.as_deref(),
+                Some(&err_msg),
+            )?;
         }
     }
-
-    let hook_dir = if worktree_removed || !exec_dir.exists() {
-        ctx.project_root
-    } else {
-        exec_dir
-    };
-
-    if !is_read_only_role(role_name)
-        && ctx.permission_policy.mode != crate::permissions::PermissionMode::ReadOnly
-    {
-        run_on_finish_hooks(ctx, config, hook_dir, role_name);
-        evaluate_run_docs_gate(ctx, config, role_name);
+    if may_run_finish_hooks(ctx.role_name, ctx.permission_policy) {
+        evaluate_run_docs_gate(ctx, config, ctx.role_name);
     }
     let _ = crate::memory::capture_run_handoff(ctx.store, ctx.run_id, "run_finished");
     Ok(())
+}
+
+fn may_run_finish_hooks(role_name: &str, policy: &PermissionPolicy) -> bool {
+    !is_read_only_role(role_name) && policy.mode != crate::permissions::PermissionMode::ReadOnly
 }
 
 /// Whether an `AutoMerge` policy may merge without asking anyone.
@@ -3264,15 +3298,16 @@ fn auto_merge_approved(ctx: &RunContext<'_>, worktree_handle: Option<&WorktreeHa
     })
 }
 
-fn run_on_finish_hooks(
-    ctx: &mut RunContext<'_>,
-    cfg: &ProjectConfig,
-    work_dir: &Path,
-    role_name: &str,
-) {
+fn run_on_finish_hooks(ctx: &mut RunContext<'_>, work_dir: &Path) {
+    let (cfg, role_name) = (ctx.config, ctx.role_name);
     if cfg.hooks.on_finish.is_empty() {
         return;
     }
+    // A merge removes the worktree of the run.
+    let work_dir = match work_dir.exists() {
+        true => work_dir,
+        false => ctx.project_root,
+    };
 
     let hook_timeout = Duration::from_secs(cfg.timeouts.hook_secs);
     let opts = RunCommandOptions {
@@ -3544,6 +3579,7 @@ pub fn continue_run(
 
     let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
     let alpha_delegate_only = alpha_delegate_only_for(&run.role_name, &config);
+    let merge_policy = merge_policy_after(run.merge_policy, &options.verify);
     let recorder = if read_only {
         None
     } else {
@@ -3692,6 +3728,7 @@ pub fn continue_run(
         store,
         config: &config,
         run_id: &run.id,
+        role_name: &run.role_name,
         data_dir: &options.data_dir,
         project_root: &run.project_root,
         seq,
@@ -3709,6 +3746,11 @@ pub fn continue_run(
         fallback_adapter_factory: None,
         alpha_delegate_only,
         actor: ActorContext::for_execution(&run, alpha_delegate_only),
+        turn_end: TurnEnd {
+            recorder,
+            hook_dir: may_run_finish_hooks(&run.role_name, &policy).then(|| exec_dir.clone()),
+            merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
+        },
         on_progress,
     };
 
@@ -3741,8 +3783,6 @@ pub fn continue_run(
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
     );
-    // Before the writer lock goes: what changes later is not this turn's.
-    drop(recorder);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -3757,10 +3797,8 @@ pub fn continue_run(
         &config,
         &outcome,
         is_direct_mode,
-        merge_policy_after(run.merge_policy, &options.verify),
+        merge_policy,
         worktree_handle.as_ref(),
-        &exec_dir,
-        &run.role_name,
         max_attempts,
     ) {
         notify_parent_best_effort(store, &options.data_dir, &run.id);
@@ -6880,6 +6918,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             store: &store,
             config: &cfg,
             run_id: &run_id,
+            role_name: "worker",
             data_dir: &data_dir.0,
             project_root: &work_dir.0,
             seq: 0,
@@ -6897,6 +6936,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             fallback_adapter_factory: None,
             alpha_delegate_only: false,
             actor: ActorContext::user(),
+            turn_end: TurnEnd::default(),
             on_progress: &mut on_prog,
         };
         let req = AdapterRequest {
@@ -6913,6 +6953,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             *retry_adapter.seen_sessions.borrow(),
             vec![None, Some("sess-preserve-me".to_owned())]
         );
+
+        drop(ctx);
 
         // 3b. Exhausted retries fail over to healthy fallback worker and switch to full prompt.
         cfg.defaults.fallback_workers = vec!["claude-oauth".to_owned(), "antigravity".to_owned()];
@@ -6966,6 +7008,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             store: &store,
             config: &cfg,
             run_id: &run_id,
+            role_name: "worker",
             data_dir: &data_dir.0,
             project_root: &work_dir.0,
             seq: store.next_event_seq(&run_id).unwrap(),
@@ -6983,6 +7026,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             fallback_adapter_factory: Some(&factory),
             alpha_delegate_only: false,
             actor: ActorContext::user(),
+            turn_end: TurnEnd::default(),
             on_progress: &mut on_prog_fb,
         };
         let delta_req = AdapterRequest {
@@ -7008,6 +7052,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             .session_id
             .is_none());
         assert_eq!(fb_res.output_text, "Completed via antigravity");
+        drop(ctx_fb);
         let captured = captured_fallback_prompts.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, CliKind::Antigravity);
