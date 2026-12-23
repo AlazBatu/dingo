@@ -370,63 +370,34 @@ fn handle_connection(
     access: WebAccess,
     reload: &AtomicBool,
 ) {
-    let request = match read_http_request(&mut stream) {
-        ReadRequestResult::Ok(req) => req,
-        ReadRequestResult::PayloadTooLarge => {
-            respond_json(
-                &mut stream,
-                413,
-                &json_error("request payload exceeds maximum allowed size"),
-            );
-            return;
-        }
-        ReadRequestResult::BadRequest => {
+    let (mut request, content_length) = match read_request_head(&mut stream) {
+        Ok(head) => head,
+        Err(ReadError::Malformed) => {
             respond_json(&mut stream, 400, &json_error("malformed HTTP request"));
             return;
         }
-        ReadRequestResult::Closed => return,
+        Err(ReadError::Closed) => return,
     };
+    let route = route(&request.path);
 
-    // DNS-rebinding protection: only our own loopback host may address this server.
-    let host = request.host.as_deref().unwrap_or("");
-    if !host_is_allowed(host, port) {
-        respond(
+    // The body is read only after these checks, so that another account cannot
+    // make the server buffer uploads or wait for them.
+    if let Some((status, message)) = refusal(&request, &route, port, access) {
+        respond_json(&mut stream, status, &json_error(message));
+        if content_length > request.body_bytes.len() {
+            discard_body(&mut stream);
+        }
+        return;
+    }
+    if content_length > body_limit_for(&route) {
+        respond_json(
             &mut stream,
-            403,
-            "Forbidden",
-            "text/plain; charset=utf-8",
-            "forbidden",
+            413,
+            &json_error("request payload exceeds maximum allowed size"),
         );
         return;
     }
-
-    // CSRF protection for mutating requests: if Origin is present, it must match our loopback origin.
-    if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
-        if let Some(ref origin) = request.origin {
-            if !origin_is_allowed(origin, port) {
-                respond(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "application/json; charset=utf-8",
-                    &json_error("cross-origin request blocked"),
-                );
-                return;
-            }
-        }
-    }
-
-    let route = route(&request.path);
-    if !is_public(&route)
-        && !request
-            .access_key
-            .is_some_and(|key| access.key.matches(key))
-    {
-        respond_json(
-            &mut stream,
-            401,
-            &json_error("Open Dingo from its private link"),
-        );
+    if read_request_body(&mut stream, &mut request, content_length).is_err() {
         return;
     }
 
@@ -975,15 +946,55 @@ fn respond_bytes(
     let _ = stream.flush();
 }
 
+/// Why the head of a request already rules it out, as a status and a message.
+fn refusal(
+    request: &Request,
+    route: &Route,
+    port: u16,
+    access: WebAccess,
+) -> Option<(u16, &'static str)> {
+    // DNS-rebinding protection: only our own loopback host may address this server.
+    if !host_is_allowed(request.host.as_deref().unwrap_or(""), port) {
+        return Some((403, "forbidden"));
+    }
+    // CSRF protection for mutating requests: if Origin is present, it must match our loopback origin.
+    if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE")
+        && request
+            .origin
+            .as_deref()
+            .is_some_and(|origin| !origin_is_allowed(origin, port))
+    {
+        return Some((403, "cross-origin request blocked"));
+    }
+    let has_key = request
+        .access_key
+        .is_some_and(|key| access.key.matches(key));
+    if !has_key && !is_public(route) {
+        return Some((401, "Open Dingo from its private link"));
+    }
+    None
+}
+
+/// Reads on for a moment after refusing a request. Closing the connection with
+/// unread data resets it, and the client could then lose the answer.
+fn discard_body(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut chunk = [0u8; 8 * 1024];
+    for _ in 0..16 {
+        if !matches!(stream.read(&mut chunk), Ok(n) if n > 0) {
+            return;
+        }
+    }
+}
+
 /// Writes a full HTTP/1.1 response and closes the connection.
 fn respond(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &str) {
     respond_bytes(stream, status, reason, content_type, body.as_bytes());
 }
 
-enum ReadRequestResult {
-    Ok(Request),
-    PayloadTooLarge,
-    BadRequest,
+enum ReadError {
+    Malformed,
     Closed,
 }
 
@@ -1002,62 +1013,54 @@ struct Request {
     body: String,
 }
 
-/// Reads an HTTP/1.1 request head plus optional `Content-Length` body.
-fn read_http_request(stream: &mut TcpStream) -> ReadRequestResult {
+/// Reads an HTTP/1.1 request head. Returns it with the announced body length;
+/// `body_bytes` holds only the part of the body that arrived with the head.
+fn read_request_head(stream: &mut TcpStream) -> Result<(Request, usize), ReadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    let header_end;
-    loop {
+    let header_end = loop {
         if buf.len() > MAX_HEADER_BYTES {
-            return ReadRequestResult::BadRequest;
+            return Err(ReadError::Malformed);
         }
-        let Ok(n) = stream.read(&mut chunk) else {
-            return ReadRequestResult::Closed;
-        };
-        if n == 0 {
-            return ReadRequestResult::Closed;
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return Err(ReadError::Closed),
         }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
+            break pos + 4;
         }
-    }
-
-    let Ok(head) = std::str::from_utf8(&buf[..header_end]) else {
-        return ReadRequestResult::BadRequest;
     };
-    let Some((mut req, content_length)) = parse_request_head(head) else {
-        return ReadRequestResult::BadRequest;
-    };
-    if content_length > body_limit_for(&req.path) {
-        return ReadRequestResult::PayloadTooLarge;
-    }
 
-    let mut body_bytes = buf[header_end..].to_vec();
-    while body_bytes.len() < content_length {
-        let remaining = content_length - body_bytes.len();
-        let to_read = remaining.min(chunk.len());
-        let Ok(n) = stream.read(&mut chunk[..to_read]) else {
-            return ReadRequestResult::Closed;
-        };
-        if n == 0 {
-            break;
-        }
-        body_bytes.extend_from_slice(&chunk[..n]);
-    }
-    body_bytes.truncate(content_length);
-    req.body_bytes = body_bytes;
-    req.body = std::str::from_utf8(&req.body_bytes)
+    let (mut request, content_length) = std::str::from_utf8(&buf[..header_end])
+        .ok()
+        .and_then(parse_request_head)
+        .ok_or(ReadError::Malformed)?;
+    request.body_bytes = buf.split_off(header_end);
+    Ok((request, content_length))
+}
+
+/// Reads the rest of the body that [`read_request_head`] announced.
+fn read_request_body(
+    stream: &mut TcpStream,
+    request: &mut Request,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let body = &mut request.body_bytes;
+    let missing = content_length.saturating_sub(body.len()) as u64;
+    stream.take(missing).read_to_end(body)?;
+    body.truncate(content_length);
+    request.body = std::str::from_utf8(body)
         .map(str::to_owned)
         .unwrap_or_default();
-    ReadRequestResult::Ok(req)
+    Ok(())
 }
 
 /// Attachment routes accept raw image bodies up to 10 MiB; everything else is JSON-sized.
-fn body_limit_for(path: &str) -> usize {
-    match route(path) {
+/// The routes that need no key take no body, so nobody can make the server wait for one.
+fn body_limit_for(route: &Route) -> usize {
+    match route {
         Route::Attachments(_) | Route::DraftAttachment => MAX_ATTACHMENT_BODY_BYTES,
+        public if is_public(public) => 0,
         _ => MAX_BODY_BYTES,
     }
 }
@@ -7264,24 +7267,44 @@ mod tests {
     fn a_request_without_the_key_is_refused_before_its_body_arrives() {
         let dir = temp_data_dir("no-key-body");
         let addr = start_server(&dir);
-        let announced = MAX_ATTACHMENT_BODY_BYTES;
-        for headers in [
-            format!("Host: {addr}\r\n"),
-            "Host: evil.example.com\r\n".to_owned(),
-            format!("Host: {addr}\r\nOrigin: http://evil.example.com\r\n"),
+        let announced = MAX_BODY_BYTES;
+        let own_host = format!("Host: {addr}\r\n");
+        for (path, headers) in [
+            ("/api/attachments", own_host.clone()),
+            ("/", own_host.clone()),
+            ("/api/attachments", "Host: evil.example.com\r\n".to_owned()),
+            (
+                "/api/attachments",
+                format!("{own_host}Origin: http://evil.example.com\r\n"),
+            ),
         ] {
             let asked = Instant::now();
             let resp = send(
                 addr,
-                &format!(
-                    "POST /api/attachments HTTP/1.1\r\n{headers}Content-Length: {announced}\r\n\r\n"
-                ),
+                &format!("POST {path} HTTP/1.1\r\n{headers}Content-Length: {announced}\r\n\r\n"),
             );
-            assert!(resp.starts_with("HTTP/1.1 40"), "{headers}: {resp:?}");
+            assert!(resp.starts_with("HTTP/1.1 4"), "{path} {headers}: {resp:?}");
             assert!(
                 asked.elapsed() < READ_TIMEOUT / 2,
-                "{headers}: the server waited for the body"
+                "{path} {headers}: the server waited for the body"
             );
+        }
+    }
+
+    #[test]
+    fn a_refused_upload_still_gets_its_answer() {
+        let dir = temp_data_dir("no-key-upload");
+        let addr = start_server(&dir);
+        let body = "x".repeat(100 * 1024);
+        for _ in 0..20 {
+            let resp = send(
+                addr,
+                &format!(
+                    "POST /api/attachments HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         }
     }
 
