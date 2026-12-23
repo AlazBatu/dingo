@@ -1,3 +1,4 @@
+use super::voice_packs::venv_python;
 use super::{json_error, Command, Stdio, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -16,19 +17,19 @@ fn python_bin() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = crate::home_dir()?;
     #[cfg(target_os = "macos")]
     let candidates = [
-        home.join("Library/Application Support/Dingo/tts-venv/bin/python"),
-        home.join(".local/share/dingo/tts-venv/bin/python"),
+        venv_python(&home.join("Library/Application Support/Dingo/tts-venv")),
+        venv_python(&home.join(".local/share/dingo/tts-venv")),
     ];
     #[cfg(not(target_os = "macos"))]
-    let candidates = [home.join(".local/share/dingo/tts-venv/bin/python")];
+    let candidates = [venv_python(&home.join(".local/share/dingo/tts-venv"))];
     candidates.into_iter().find(|p| p.is_file())
 }
 
 fn model_present() -> bool {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = crate::home_dir() else {
         return false;
     };
     home.join(".cache/supertonic3/onnx/tts.json").is_file()
