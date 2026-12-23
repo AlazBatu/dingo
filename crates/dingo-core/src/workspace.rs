@@ -1,7 +1,5 @@
 //! Git worktree isolation, merge policy contracts, and deterministic verification.
 
-use std::collections::HashSet;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +10,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use uuid::Uuid;
 
 use crate::process::{run_command_capture, RunCommandOptions};
 
@@ -140,7 +137,7 @@ pub enum WorkspaceError {
     #[error("{0} is not inside a git repository")]
     NotAGitRepo(PathBuf),
 
-    /// Restoring a checkpoint's files would discard work the checkpoint does not cover.
+    /// Undoing a turn's files could lose work that is not the turn's.
     #[error("cannot restore files: {0}. No files were changed. To rewind only the conversation, use `dingo rewind <run> --keep-files` or clear \"Revert file changes\" in the Undo dialog")]
     RewindRefused(String),
 }
@@ -480,22 +477,34 @@ fn summarize_porcelain(porcelain: &str) -> String {
     out
 }
 
-// Keep locks outside tracked files. Linked worktrees have distinct git dirs and
-// share one common dir. Closing the file releases the OS lock even after a crash.
-fn git_lock(dir: &Path, flag: &str, name: &str) -> Result<fs::File, WorkspaceError> {
+/// A lock file outside the tracked files: which git directory holds it, and its name. Linked
+/// worktrees have distinct git dirs and share one common dir. Closing the file releases the OS
+/// lock even after a crash.
+pub(crate) type GitLock = (&'static str, &'static str);
+
+/// Held by the one run or merge that works in a Dingo worktree.
+pub(crate) const WRITER_LOCK: GitLock = ("--absolute-git-dir", "dingo-writer.lock");
+/// Held while a branch is merged into the repository's checkout.
+pub(crate) const MERGE_LOCK: GitLock = ("--git-common-dir", "dingo-merge.lock");
+
+pub(crate) fn open_git_lock(dir: &Path, (flag, name): GitLock) -> Result<fs::File, WorkspaceError> {
     let git_dir = run_git(dir, &["rev-parse", flag])?;
-    let file = fs::OpenOptions::new()
+    Ok(fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(git_dir).join(name))?;
+        .open(dir.join(git_dir).join(name))?)
+}
+
+fn git_lock(dir: &Path, lock: GitLock) -> Result<fs::File, WorkspaceError> {
+    let file = open_git_lock(dir, lock)?;
     crate::process::lock_file_exclusive(&file)?;
     Ok(file)
 }
 
 pub(crate) fn lock_writer(path: &Path) -> Result<fs::File, WorkspaceError> {
-    git_lock(path, "--absolute-git-dir", "dingo-writer.lock")
+    git_lock(path, WRITER_LOCK)
 }
 
 fn merge_locks(
@@ -503,10 +512,7 @@ fn merge_locks(
     wt: Option<&Path>,
 ) -> Result<(Option<fs::File>, fs::File), WorkspaceError> {
     let writer = wt.filter(|p| p.exists()).map(lock_writer).transpose()?;
-    Ok((
-        writer,
-        git_lock(repo, "--git-common-dir", "dingo-merge.lock")?,
-    ))
+    Ok((writer, git_lock(repo, MERGE_LOCK)?))
 }
 
 /// Merges `branch_name` into `base_branch` (optionally squashing commits), then cleans up worktree and branch.
@@ -628,230 +634,6 @@ fn merge_locked(
         run_git(repo_root, &["branch", delete_flag, branch_name])?;
     }
 
-    Ok(())
-}
-
-/// Snapshot metadata produced by [`create_checkpoint`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckpointInfo {
-    pub ref_name: String,
-    pub commit_sha: String,
-    /// Top level of the work tree the snapshot covers.
-    pub work_tree: PathBuf,
-}
-
-/// Message line of a snapshot commit naming what `HEAD` pointed at: a branch ref, or `HEAD`
-/// itself when it was detached.
-const CHECKPOINT_HEAD_KEY: &str = "Checkpoint-Head: ";
-
-fn run_git_with_index(
-    dir: &Path,
-    index_file: &Path,
-    args: &[&str],
-) -> Result<String, WorkspaceError> {
-    let output = Command::new("git")
-        .args(args)
-        .env("GIT_INDEX_FILE", index_file)
-        .current_dir(dir)
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        return Err(WorkspaceError::GitFailed {
-            action: args.join(" "),
-            stderr: detail,
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// The branch ref `HEAD` points at, or `HEAD` when it is detached.
-fn head_ref(dir: &Path) -> String {
-    run_git(dir, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_else(|_| "HEAD".to_owned())
-}
-
-/// The commit `HEAD` points at.
-pub(crate) fn head_commit(dir: &Path) -> Result<String, WorkspaceError> {
-    run_git(dir, &["rev-parse", "--verify", "HEAD"])
-}
-
-/// Snapshots the whole work tree that contains `work_dir` (including untracked files) as a
-/// commit whose only parent is the current `HEAD`, without touching `HEAD`, the index, or the
-/// working tree.
-pub fn create_checkpoint(
-    work_dir: &Path,
-    run_id: &str,
-    turn_seq: u32,
-) -> Result<CheckpointInfo, WorkspaceError> {
-    let Some(repo) = detect_git_repo(work_dir) else {
-        return Err(WorkspaceError::NotAGitRepo(work_dir.to_path_buf()));
-    };
-    let (work_tree, head_sha) = (repo.repo_root, repo.base_commit);
-
-    let short_id = &run_id[..run_id.len().min(8)];
-    let ref_name = format!("refs/dingo/checkpoints/{short_id}/{turn_seq}");
-    let msg = format!(
-        "dingo checkpoint {short_id}#{turn_seq}\n\n{CHECKPOINT_HEAD_KEY}{}",
-        head_ref(&work_tree)
-    );
-    let commit_sha = snapshot_commit(&work_tree, &head_sha, &msg)?;
-    run_git(&work_tree, &["update-ref", &ref_name, &commit_sha])?;
-    Ok(CheckpointInfo {
-        ref_name,
-        commit_sha,
-        work_tree,
-    })
-}
-
-/// Commits the current files of `work_tree` on top of `parent` without moving any branch.
-fn snapshot_commit(
-    work_tree: &Path,
-    parent: &str,
-    message: &str,
-) -> Result<String, WorkspaceError> {
-    let tree = snapshot_tree(work_tree)?;
-    run_git(
-        work_tree,
-        &[
-            "-c",
-            "user.name=dingo",
-            "-c",
-            "user.email=dingo@local",
-            "commit-tree",
-            &tree,
-            "-p",
-            parent,
-            "-m",
-            message,
-        ],
-    )
-}
-
-/// Writes the files of `work_tree`, including untracked ones, as a tree object.
-fn snapshot_tree(work_tree: &Path) -> Result<String, WorkspaceError> {
-    // The flags override user config that hides changes. A clean tree needs no re-hashing.
-    let status = run_git(
-        work_tree,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=dirty",
-        ],
-    )?;
-    if status.is_empty() {
-        return run_git(work_tree, &["rev-parse", "HEAD^{tree}"]);
-    }
-    let idx_path = env::temp_dir().join(format!("dingo-idx-{}", Uuid::new_v4()));
-    let tree = run_git_with_index(work_tree, &idx_path, &["read-tree", "HEAD"])
-        .and_then(|_| run_git_with_index(work_tree, &idx_path, &["add", "-A"]))
-        .and_then(|_| run_git_with_index(work_tree, &idx_path, &["write-tree"]));
-    let _ = fs::remove_file(&idx_path);
-    tree
-}
-
-/// Deletes a checkpoint's ref in `repo`, unless a newer snapshot has taken the name over.
-pub(crate) fn delete_checkpoint_ref(repo: &Path, ref_name: &str, commit_sha: &str) {
-    let _ = run_git(repo, &["update-ref", "-d", ref_name, commit_sha]);
-}
-
-/// The commits one turn made: everything reachable from `head_after` but not from the commit
-/// `checkpoint_sha` was taken on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnCommits {
-    pub checkpoint_sha: String,
-    pub head_after: String,
-}
-
-/// Restores the files of `work_dir` to a [`create_checkpoint`] snapshot, removes untracked
-/// files created after it, and puts `HEAD` back on the commit the snapshot was taken from.
-/// The branch never points at the snapshot commit itself. The state it discards, commits
-/// included, is first saved under `refs/dingo/trash/rewind-*`.
-///
-/// A snapshot belongs to one work tree, one branch, and the history it was taken on, so this
-/// changes nothing and fails when:
-/// - `work_dir` is not the top level of a git work tree (a stale directory must never resolve
-///   to an enclosing repository);
-/// - another branch is checked out;
-/// - the snapshot's base commit is no longer in the branch's history;
-/// - the branch has a newer commit that no turn in `own_turns` made.
-pub fn rewind_to_checkpoint(
-    work_dir: &Path,
-    commit_sha: &str,
-    own_turns: &[TurnCommits],
-) -> Result<(), WorkspaceError> {
-    let base = format!("{commit_sha}^");
-    ensure_rewind_is_safe(work_dir, commit_sha, &base, own_turns)?;
-    let discarded = snapshot_commit(work_dir, "HEAD", "dingo: state discarded by a rewind")?;
-    let trash_ref = format!("refs/dingo/trash/rewind-{}", Uuid::new_v4());
-    run_git(work_dir, &["update-ref", &trash_ref, &discarded])?;
-    run_git(work_dir, &["read-tree", "-u", "--reset", commit_sha])?;
-    // One undeletable file must not leave `HEAD` and the index on the later commits.
-    let cleaned = run_git(work_dir, &["clean", "-fd"]);
-    run_git(work_dir, &["reset", "-q", "--mixed", &base])?;
-    cleaned.map(drop)
-}
-
-fn ensure_rewind_is_safe(
-    work_dir: &Path,
-    commit_sha: &str,
-    base: &str,
-    own_turns: &[TurnCommits],
-) -> Result<(), WorkspaceError> {
-    let refuse = |why: String| Err(WorkspaceError::RewindRefused(why));
-    let toplevel = run_git(work_dir, &["rev-parse", "--show-toplevel"])?;
-    if fs::canonicalize(&toplevel)? != fs::canonicalize(work_dir)? {
-        return refuse(format!(
-            "{} is not the root of a git work tree",
-            work_dir.display()
-        ));
-    }
-
-    let message = run_git(work_dir, &["show", "-s", "--format=%B", commit_sha])?;
-    let Some(taken_on) = message
-        .lines()
-        .find_map(|line| line.strip_prefix(CHECKPOINT_HEAD_KEY))
-    else {
-        return refuse("the checkpoint does not record its branch".to_owned());
-    };
-    let current = head_ref(work_dir);
-    if current != taken_on {
-        let name = |head: &str| match head.strip_prefix("refs/heads/") {
-            Some(branch) => format!("branch '{branch}'"),
-            None => "a detached HEAD".to_owned(),
-        };
-        return refuse(format!(
-            "the checkpoint was taken on {}, but {} is checked out",
-            name(taken_on),
-            name(&current)
-        ));
-    }
-
-    if run_git(work_dir, &["merge-base", "--is-ancestor", base, "HEAD"]).is_err() {
-        return refuse("the branch history was rewritten after the checkpoint".to_owned());
-    }
-    let commits_since = |from: &str, to: &str| {
-        run_git(work_dir, &["rev-list", to, &format!("^{from}")])
-            .map(|out| out.lines().map(str::to_owned).collect::<Vec<_>>())
-    };
-    let own: HashSet<String> = own_turns
-        .iter()
-        .filter_map(|turn| {
-            commits_since(&format!("{}^", turn.checkpoint_sha), &turn.head_after).ok()
-        })
-        .flatten()
-        .collect();
-    let mut foreign = commits_since(base, "HEAD")?;
-    foreign.retain(|sha| !own.contains(sha));
-    if let Some(newest) = foreign.first() {
-        let subject = run_git(work_dir, &["show", "-s", "--format=%h %s", newest])?;
-        return refuse(format!(
-            "{} commit(s) made after the checkpoint would be lost, the newest being \"{subject}\"",
-            foreign.len()
-        ));
-    }
     Ok(())
 }
 
@@ -1724,144 +1506,6 @@ mod tests {
         assert_eq!(plain, hostile);
         assert!(!plain.contains('\u{1b}'));
         assert!(plain.contains("--- a/old.txt") && plain.contains("+++ b/new.txt"));
-    }
-
-    #[test]
-    fn checkpoint_and_rewind_restores_modified_and_removes_untracked_files() {
-        let repo_dir = TempDirGuard::new("dingo-cp-repo");
-        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
-        fs::write(repo_dir.0.join("a.txt"), "v1\n").expect("write a.txt");
-        run_git(&repo_dir.0, &["add", "."]).expect("git add");
-        run_git(
-            &repo_dir.0,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "init",
-            ],
-        )
-        .expect("init commit");
-
-        fs::write(repo_dir.0.join("a.txt"), "v2\n").expect("modify a.txt");
-        fs::write(repo_dir.0.join("keep.txt"), "kept\n").expect("write keep.txt");
-
-        let cp = create_checkpoint(&repo_dir.0, "run-cp-1234", 1).expect("create checkpoint");
-        assert!(cp.ref_name.contains("refs/dingo/checkpoints/run-cp-1/1"));
-
-        fs::write(repo_dir.0.join("a.txt"), "bad-edit\n").expect("corrupt a.txt");
-        fs::write(repo_dir.0.join("junk.txt"), "remove me\n").expect("write junk");
-
-        rewind_to_checkpoint(&repo_dir.0, &cp.commit_sha, &[]).expect("rewind");
-        assert_eq!(
-            fs::read_to_string(repo_dir.0.join("a.txt")).unwrap(),
-            "v2\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo_dir.0.join("keep.txt")).unwrap(),
-            "kept\n"
-        );
-        assert!(!repo_dir.0.join("junk.txt").exists());
-    }
-
-    #[test]
-    fn checkpoint_keeps_untracked_files_that_user_config_hides_from_status() {
-        let repo = TempDirGuard::new("dingo-cp-hidden");
-        let git = |args: &[&str]| run_git(&repo.0, args).expect("git");
-        git(&["init", "-b", "main"]);
-        git(&["config", "status.showUntrackedFiles", "no"]);
-        git(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@local",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "init",
-        ]);
-        fs::write(repo.0.join("notes.txt"), "mine\n").expect("write notes");
-
-        let cp = create_checkpoint(&repo.0, "run-hidden-1", 1).expect("checkpoint");
-        rewind_to_checkpoint(&repo.0, &cp.commit_sha, &[]).expect("rewind");
-        assert_eq!(
-            fs::read_to_string(repo.0.join("notes.txt")).expect("notes survive"),
-            "mine\n"
-        );
-    }
-
-    #[test]
-    fn rewind_restores_dirty_checkpoint_files_without_moving_the_branch_onto_it() {
-        let repo = TempDirGuard::new("dingo-cp-head");
-        let git = |args: &[&str]| {
-            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
-            full.extend_from_slice(args);
-            run_git(&repo.0, &full).expect("git")
-        };
-        git(&["init", "-b", "main"]);
-        fs::write(repo.0.join("a.txt"), "v1\n").expect("write");
-        git(&["add", "."]);
-        git(&["commit", "-m", "init"]);
-        let base = git(&["rev-parse", "HEAD"]);
-
-        fs::write(repo.0.join("a.txt"), "v2\n").expect("modify");
-        fs::write(repo.0.join("new.txt"), "untracked\n").expect("untracked");
-        let cp = create_checkpoint(&repo.0, "run-head-1", 1).expect("checkpoint");
-
-        fs::write(repo.0.join("a.txt"), "agent\n").expect("agent edit");
-        fs::write(repo.0.join("junk.txt"), "junk\n").expect("agent file");
-        git(&["add", "-A"]);
-        git(&["commit", "-m", "agent turn"]);
-
-        assert!(rewind_to_checkpoint(&repo.0, &cp.commit_sha, &[]).is_err());
-        assert_eq!(fs::read_to_string(repo.0.join("a.txt")).unwrap(), "agent\n");
-        let own_turn = TurnCommits {
-            checkpoint_sha: cp.commit_sha.clone(),
-            head_after: git(&["rev-parse", "HEAD"]),
-        };
-        rewind_to_checkpoint(&repo.0, &cp.commit_sha, &[own_turn]).expect("rewind");
-
-        assert_eq!(fs::read_to_string(repo.0.join("a.txt")).unwrap(), "v2\n");
-        assert_eq!(
-            fs::read_to_string(repo.0.join("new.txt")).unwrap(),
-            "untracked\n"
-        );
-        assert!(!repo.0.join("junk.txt").exists());
-        assert_eq!(git(&["rev-parse", "HEAD"]), base);
-        assert!(!git(&["log", "--format=%s", "main"]).contains("dingo checkpoint"));
-        assert_eq!(
-            git(&["status", "--porcelain"]),
-            "M a.txt\n?? new.txt".to_owned()
-        );
-    }
-
-    #[test]
-    fn rewind_refuses_a_directory_that_is_not_the_worktree_root() {
-        let repo = TempDirGuard::new("dingo-cp-subdir");
-        let git = |args: &[&str]| {
-            let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@local"];
-            full.extend_from_slice(args);
-            run_git(&repo.0, &full).expect("git")
-        };
-        git(&["init", "-b", "main"]);
-        fs::write(repo.0.join("a.txt"), "v1\n").expect("write");
-        git(&["add", "."]);
-        git(&["commit", "-m", "init"]);
-        let cp = create_checkpoint(&repo.0, "run-sub-1", 1).expect("checkpoint");
-        fs::write(repo.0.join("a.txt"), "user work\n").expect("user edit");
-        fs::write(repo.0.join("mine.txt"), "mine\n").expect("user file");
-        let stale = repo.0.join("stale-worktree");
-        fs::create_dir(&stale).expect("stale dir");
-
-        assert!(rewind_to_checkpoint(&stale, &cp.commit_sha, &[]).is_err());
-        assert_eq!(
-            fs::read_to_string(repo.0.join("a.txt")).unwrap(),
-            "user work\n"
-        );
-        assert!(repo.0.join("mine.txt").exists());
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 19;
+const CURRENT_SCHEMA_VERSION: i32 = 20;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     label TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     exec_dir TEXT,
-    head_after TEXT
+    end_sha TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, id DESC);
@@ -414,14 +414,13 @@ pub struct CheckpointRecord {
     pub commit_sha: String,
     pub label: String,
     pub created_at_ms: i64,
-    /// Work tree the snapshot was taken in; the only place it may be restored. `None` for
-    /// checkpoints recorded before this was tracked, which cannot restore files.
+    /// Work tree the turn worked in; the only place its files may be restored.
     #[serde(default)]
     pub exec_dir: Option<PathBuf>,
-    /// `HEAD` when the turn ended, so a rewind can tell the turn's own commits from others.
-    /// `None` while the turn runs, and always in a checkout other people commit to.
+    /// Commit that lists what the turn changed. `None` while the turn runs, after a crash, and
+    /// for turns recorded by an older version. Such a turn cannot restore files.
     #[serde(default)]
-    pub head_after: Option<String>,
+    pub end_sha: Option<String>,
 }
 
 /// Completion state of a persistent session checklist item.
@@ -1320,6 +1319,20 @@ impl SqliteStore {
         Ok(pid_opt.flatten().and_then(|p| u32::try_from(p).ok()))
     }
 
+    /// Whether a turn of `run_id` is under way in a live process.
+    pub fn is_run_working(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let cutoff = now_ms() - crate::engine::DEFAULT_STALE_HEARTBEAT_MS;
+        let pid: Option<u32> = conn
+            .query_row(
+                "SELECT pid FROM runs WHERE id = ?1 AND pid IS NOT NULL AND heartbeat_at_ms >= ?2",
+                params![run_id, cutoff],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(pid.is_some_and(crate::process::is_process_alive))
+    }
+
     /// Recovers direct CLI runs stuck in active non-terminal statuses (`running`, `verifying`,
     /// `reviewing`) whose recorded process is no longer alive or whose heartbeat is older than
     /// `stale_heartbeat_ms`. Marks each recovered run `failed`, appends a crash recovery event,
@@ -2009,50 +2022,18 @@ impl SqliteStore {
             label: label.to_owned(),
             created_at_ms,
             exec_dir: Some(exec_dir.to_path_buf()),
-            head_after: None,
+            end_sha: None,
         })
     }
 
-    /// Records where `HEAD` stood when the turn that took checkpoint `id` ended.
-    pub fn set_checkpoint_head_after(&self, id: i64, head: &str) -> Result<(), StoreError> {
+    /// Records the commit that lists what the turn of checkpoint `id` changed, or that the
+    /// turn is under way again.
+    pub fn set_checkpoint_end(&self, id: i64, end_sha: Option<&str>) -> Result<(), StoreError> {
         self.lock_conn()?.execute(
-            "UPDATE checkpoints SET head_after = ?2 WHERE id = ?1",
-            params![id, head],
+            "UPDATE checkpoints SET end_sha = ?2 WHERE id = ?1",
+            params![id, end_sha],
         )?;
         Ok(())
-    }
-
-    /// Name of another run that has written, or may be writing, in `cp`'s directory since `cp`
-    /// was taken. Its uncommitted edits cannot be told apart from those of `cp`'s own run.
-    pub fn later_writer_in_checkpoint_dir(
-        &self,
-        cp: &CheckpointRecord,
-    ) -> Result<Option<String>, StoreError> {
-        let Some(dir) = &cp.exec_dir else {
-            return Ok(None);
-        };
-        let conn = self.lock_conn()?;
-        let name = conn
-            .query_row(
-                r#"
-                SELECT COALESCE(r.name, r.id)
-                FROM runs r
-                JOIN checkpoints c ON c.run_id = r.id
-                WHERE r.id != ?1
-                  AND c.exec_dir = ?2
-                  AND (c.id > ?3
-                       OR r.status IN ('running', 'reviewing', 'verifying')
-                       OR EXISTS (SELECT 1 FROM events e
-                                  WHERE e.run_id = r.id
-                                    AND e.role != 'system'
-                                    AND e.created_at_ms >= ?4))
-                LIMIT 1
-                "#,
-                params![cp.run_id, dir.to_string_lossy(), cp.id, cp.created_at_ms],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(name)
     }
 
     /// Lists recorded git checkpoints for `run_id`, newest first (`id DESC`).
@@ -2061,7 +2042,7 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             r#"
             SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir,
-                   head_after
+                   end_sha
             FROM checkpoints
             WHERE run_id = ?1
             ORDER BY id DESC
@@ -2078,7 +2059,7 @@ impl SqliteStore {
                 label: row.get(5)?,
                 created_at_ms: row.get(6)?,
                 exec_dir: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
-                head_after: row.get(8)?,
+                end_sha: row.get(8)?,
             })
         })?;
 
@@ -4013,10 +3994,10 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(BACKFILL_CONTEXT_USED)?;
         set_user_version(&tx, 18)?;
     }
-    // A checkpoint restores only into the directory it snapshotted; older rows have none.
-    if version < 19 {
+    // No release had version 19. Development builds made it with or without `exec_dir`.
+    if version < 20 {
         let columns = table_columns(&tx, "checkpoints")?;
-        for column in ["exec_dir", "head_after"] {
+        for column in ["exec_dir", "end_sha"] {
             if !columns.contains(column) {
                 tx.execute(
                     &format!("ALTER TABLE checkpoints ADD COLUMN {column} TEXT"),
@@ -4024,7 +4005,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
                 )?;
             }
         }
-        set_user_version(&tx, 19)?;
+        set_user_version(&tx, 20)?;
     }
 
     tx.commit()?;
@@ -4313,7 +4294,6 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
 struct DeletedCheckpoint {
     project_root: PathBuf,
     ref_name: String,
-    commit_sha: String,
 }
 
 /// Deletes the matching checkpoint rows. Every deletion goes through here so that the caller
@@ -4325,7 +4305,7 @@ fn delete_checkpoints_where(
 ) -> Result<Vec<DeletedCheckpoint>, StoreError> {
     let mut stmt = conn.prepare(&format!(
         "DELETE FROM checkpoints WHERE {condition}
-         RETURNING (SELECT project_root FROM runs WHERE id = run_id), ref_name, commit_sha"
+         RETURNING (SELECT project_root FROM runs WHERE id = run_id), ref_name"
     ))?;
     let rows = stmt.query_map(params, |row| {
         Ok(DeletedCheckpoint {
@@ -4335,7 +4315,6 @@ fn delete_checkpoints_where(
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             ref_name: row.get(1)?,
-            commit_sha: row.get(2)?,
         })
     })?;
     rows.collect::<Result<_, _>>().map_err(Into::into)
@@ -4376,7 +4355,7 @@ fn delete_checkpoints_in(
 /// gone, and a leftover ref only costs disk space.
 fn delete_checkpoint_refs(deleted: &[DeletedCheckpoint]) {
     for cp in deleted {
-        crate::workspace::delete_checkpoint_ref(&cp.project_root, &cp.ref_name, &cp.commit_sha);
+        crate::rewind::delete_ref(&cp.project_root, &cp.ref_name);
     }
 }
 
@@ -4392,7 +4371,7 @@ pub fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::env;
     use uuid::Uuid;
@@ -4421,7 +4400,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let undo = |target, last, cp| crate::engine::rewind_message(&store, &run, target, last, cp);
+        let undo = |target, last, cp| crate::rewind::rewind_message(&store, &run, target, last, cp);
         assert!(undo(1, 1, None).is_err());
         assert!(undo(1, 2, Some(123)).is_err());
         assert!(undo(0, 2, None).is_err());
@@ -4554,7 +4533,7 @@ mod tests {
         assert_eq!(db.routines().unwrap()["routines"][0]["author"], "alpha");
     }
 
-    fn sample_run(id: &str, created_at_ms: i64) -> RunRecord {
+    pub(crate) fn sample_run(id: &str, created_at_ms: i64) -> RunRecord {
         RunRecord {
             routing: None,
             bot_id: None,

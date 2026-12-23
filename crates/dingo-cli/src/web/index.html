@@ -11586,7 +11586,7 @@
         var note = el('div', 'tl-meta');
         function updateNote() {
           note.textContent = checkbox.checked
-            ? 'Restores the checkpoint before this message. Later file changes, untracked files, and commits this session made in its worktree will be lost.'
+            ? 'Puts back the files changed while these turns ran, your own edits in that time included. If one of them was changed since, nothing is undone.'
             : cp ? 'Your files will stay as they are.' : 'Files kept. No matching checkpoint available.';
         }
         checkbox.onchange = updateNote;
@@ -11704,7 +11704,7 @@
       var label = cp.label || 'checkpoint';
       openDangerConfirm({
         title: 'Rewind here',
-        intro: 'Newer commits and changes after this checkpoint will be rewound.',
+        intro: 'Puts back the files changed while the turns after this checkpoint ran. If one of them was changed since, nothing is undone.',
         rows: [
           ['Session', runName(run)],
           ['Target checkpoint', (sha ? sha + ' · ' : '') + label],

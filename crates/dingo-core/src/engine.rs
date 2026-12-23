@@ -31,18 +31,18 @@ use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_worker_exhausted, QuotaSnapshot};
+use crate::rewind::{TurnRecorder, Writes};
 use crate::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
 };
-use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError, StoredEvent};
+use crate::store::{now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::tools::{enter_run_context, ToolRunContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
-    commit_worktree_changes, create_checkpoint, create_worktree, detect_git_repo,
-    diff_worktree_branch, head_commit, merge_worktree_branch, reconstruct_worktree_handle,
-    rewind_to_checkpoint, run_verification_commands_with_options_in_project,
-    worktree_changed_paths, GitRepoInfo, MergePolicy, TurnCommits, VerificationResult,
-    WorkspaceError, WorktreeHandle,
+    commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch,
+    merge_worktree_branch, reconstruct_worktree_handle,
+    run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
+    MergePolicy, VerificationResult, WorkspaceError, WorktreeHandle,
 };
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
@@ -2483,7 +2483,7 @@ fn summarize_with_adapter(
 
 // A negative sequence denotes the initial prompt stored on the run. Only
 // system markers affect the transcript, never text produced by a model.
-fn active_transcript(events: Vec<StoredEvent>) -> (bool, Vec<StoredEvent>) {
+pub(crate) fn active_transcript(events: Vec<StoredEvent>) -> (bool, Vec<StoredEvent>) {
     let mut prompt = true;
     let mut active: Vec<StoredEvent> = Vec::with_capacity(events.len());
     for ev in events {
@@ -2509,273 +2509,16 @@ fn active_transcript(events: Vec<StoredEvent>) -> (bool, Vec<StoredEvent>) {
     (prompt, active)
 }
 
-fn user_message(ev: &StoredEvent) -> bool {
+pub(crate) fn user_message(ev: &StoredEvent) -> bool {
     ev.role == "user" && matches!(&ev.event,AgentEvent::TextDelta{text} if !text.is_empty())
 }
 
-pub(crate) fn rewind_message(
-    store: &SqliteStore,
-    run: &RunRecord,
-    before_seq: i64,
-    last_seq: i64,
-    checkpoint_id: Option<i64>,
-) -> Result<CheckpointRecord, EngineError> {
-    let events = store.list_events(&run.id)?;
-    let stale = || StoreError::InvalidData("Conversation changed. Refresh before undoing.".into());
-    if events.last().map_or(-1, |e| e.seq) != last_seq {
-        return Err(stale().into());
-    }
-    let (prompt, active) = active_transcript(events);
-    let prompt = prompt && !run.prompt.is_empty();
-    if !(before_seq == -1 && prompt
-        || active
-            .iter()
-            .any(|e| e.seq == before_seq && user_message(e)))
-    {
-        return Err(stale().into());
-    }
-    let mut turn = 1;
-    let mut context = String::new();
-    if before_seq >= 0 {
-        if prompt {
-            turn += 1;
-            let _ = writeln!(context, "user: {}", run.prompt);
-        }
-        for ev in active.iter().take_while(|e| e.seq < before_seq) {
-            if user_message(ev) {
-                turn += 1;
-            }
-            if let AgentEvent::TextDelta { text } = &ev.event {
-                let _ = writeln!(context, "{}: {}", ev.role, text);
-            }
-        }
-    }
-    // Keep the most recent context within a bounded budget, without a model call.
-    if context.len() > 32000 {
-        let mut start = context.len() - 32000;
-        while !context.is_char_boundary(start) {
-            start += 1;
-        }
-        context.drain(..start);
-    }
-    let mut cp = CheckpointRecord {
-        id: 0,
-        run_id: run.id.clone(),
-        turn_seq: turn,
-        ref_name: String::new(),
-        commit_sha: String::new(),
-        label: format!("turn {turn}"),
-        created_at_ms: now_ms(),
-        exec_dir: None,
-        head_after: None,
-    };
-    if let Some(id) = checkpoint_id {
-        cp = store
-            .list_checkpoints(&run.id)?
-            .into_iter()
-            .find(|c| c.id == id && c.turn_seq == turn)
-            .ok_or_else(|| {
-                StoreError::InvalidData("No matching file checkpoint for this message".into())
-            })?;
-        restore_checkpoint_files(store, &cp)?;
-    }
-    let files = if checkpoint_id.is_some() {
-        "restored"
-    } else {
-        "kept"
-    };
-    let marker = format!("[rewound before message {before_seq}; files {files}]");
-    store.record_message_rewind(&run.id, last_seq, &context, &marker, turn)?;
-    Ok(cp)
-}
-
-/// Restores a run's working directory to a recorded pre-turn checkpoint (`steps = 1` = latest checkpoint).
-pub fn rewind_run(
-    store: &SqliteStore,
-    run_id_or_prefix: &str,
-    steps: usize,
-) -> Result<CheckpointRecord, EngineError> {
-    rewind_run_with_options(store, run_id_or_prefix, steps, true)
-}
-
-/// Rewinds a run with an explicit file-restore choice. `revert_files = true`
-/// restores the worktree checkpoint exactly like [`rewind_run`], and fails without changing
-/// anything when that would discard someone else's work; `false` resets
-/// only the conversation history and provider session while leaving worktree
-/// files and recorded checkpoints untouched.
-pub fn rewind_run_with_options(
-    store: &SqliteStore,
-    run_id_or_prefix: &str,
-    steps: usize,
-    revert_files: bool,
-) -> Result<CheckpointRecord, EngineError> {
-    let run = store
-        .find_run_by_prefix(run_id_or_prefix)?
-        .ok_or_else(|| StoreError::RunNotFound(run_id_or_prefix.to_owned()))?;
-    let checkpoints = store.list_checkpoints(&run.id)?;
-    if revert_files && checkpoints.is_empty() {
-        return Err(WorkspaceError::GitFailed {
-            action: "rewind".to_owned(),
-            stderr: format!("no checkpoints recorded for run '{}'", run.id),
-        }
-        .into());
-    }
-
-    let selected = if checkpoints.is_empty() {
-        None
-    } else {
-        let idx = steps.saturating_sub(1).min(checkpoints.len() - 1);
-        Some(checkpoints[idx].clone())
-    };
-
-    if revert_files {
-        let cp = selected.as_ref().expect("checkpoints checked above");
-        restore_checkpoint_files(store, cp)?;
-        store.delete_checkpoints_since(&run.id, cp.id)?;
-    }
-    store.clear_run_session_id(&run.id)?;
-    store.clear_conversation_history(&run.id)?;
-
-    let seq = store.next_event_seq(&run.id)?;
-    let summary = match (&selected, revert_files) {
-        (Some(cp), true) => {
-            let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
-            format!(
-                "[rewound to {} ({short_sha}); session reset so next turn starts fresh]",
-                cp.label
-            )
-        }
-        (Some(cp), false) => format!(
-            "[rewound conversation to {} (files kept); session reset so next turn starts fresh]",
-            cp.label
-        ),
-        (None, false) => {
-            "[rewound conversation (files kept); session reset so next turn starts fresh]"
-                .to_owned()
-        }
-        (None, true) => unreachable!("revert_files requires a checkpoint"),
-    };
-    store.append_event(
-        &run.id,
-        seq,
-        "system",
-        &AgentEvent::Completed {
-            summary: Some(summary),
-        },
-    )?;
-
-    Ok(selected.unwrap_or_else(|| CheckpointRecord {
-        id: 0,
-        run_id: run.id.clone(),
-        turn_seq: 0,
-        ref_name: String::new(),
-        commit_sha: String::new(),
-        label: "conversation".to_owned(),
-        created_at_ms: now_ms(),
-        exec_dir: None,
-        head_after: None,
-    }))
-}
-
-/// Restores the files `cp` snapshotted, undoing what its run did since.
-///
-/// The rule: a rewind may discard the run's own later work and nothing else.
-/// - The checkpoint is bound to its work tree, its branch, and that branch's history (see
-///   [`rewind_to_checkpoint`]).
-/// - In a worktree Dingo created, commits the run made in this turn or later ones are undone.
-///   Dingo's writer lock keeps other runs out while a turn runs, so `HEAD` before and after a
-///   turn tells whose commits they are. A commit the user makes there *during* a turn counts
-///   as the turn's.
-/// - In the user's own checkout nothing separates the agent's commits from the user's, so any
-///   newer commit refuses the rewind. Uncommitted edits made there by hand are discarded; the
-///   confirmation texts say so.
-/// - Work of another run in the same directory, committed or not, refuses the rewind.
-///
-/// Whatever is discarded stays recoverable from `refs/dingo/trash/rewind-*`.
-fn restore_checkpoint_files(store: &SqliteStore, cp: &CheckpointRecord) -> Result<(), EngineError> {
-    let refuse = |why: String| EngineError::from(WorkspaceError::RewindRefused(why));
-    let Some(dir) = cp.exec_dir.as_deref() else {
-        return Err(refuse(
-            "this checkpoint was recorded by an older Dingo, without its directory".to_owned(),
-        ));
-    };
-    if !dir.is_dir() {
-        return Err(refuse(format!(
-            "{} no longer exists (merged or removed)",
-            dir.display()
-        )));
-    }
-    let ensure_no_later_writer = || match store.later_writer_in_checkpoint_dir(cp)? {
-        Some(name) => Err(refuse(format!(
-            "session '{name}' has worked in {} since the checkpoint",
-            dir.display()
-        ))),
-        None => Ok(()),
-    };
-    // Checked before the lock to answer at once while that session holds it, and again after,
-    // since one may have started in between.
-    ensure_no_later_writer()?;
-    let _guard = crate::workspace::lock_writer(dir)?;
-    ensure_no_later_writer()?;
-    let checkpoints = store.list_checkpoints(&cp.run_id)?;
-    if !checkpoints.iter().any(|c| c.id == cp.id) {
-        return Err(refuse("the checkpoint no longer exists".to_owned()));
-    }
-    let own_turns: Vec<TurnCommits> = checkpoints
-        .into_iter()
-        .filter(|c| c.id >= cp.id && c.exec_dir == cp.exec_dir)
-        .filter_map(|c| {
-            Some(TurnCommits {
-                checkpoint_sha: c.commit_sha,
-                head_after: c.head_after?,
-            })
-        })
-        .collect();
-    Ok(rewind_to_checkpoint(dir, &cp.commit_sha, &own_turns)?)
-}
-
-/// Snapshots the work tree before a turn, returning the checkpoint's id.
-fn record_pre_turn_checkpoint(
-    store: &SqliteStore,
-    exec_dir: &Path,
-    run_id: &str,
-    turn_seq: u32,
-    label: &str,
-) -> Option<i64> {
-    let info = create_checkpoint(exec_dir, run_id, turn_seq).ok()?;
-    store
-        .record_checkpoint(
-            run_id,
-            turn_seq,
-            &info.ref_name,
-            &info.commit_sha,
-            label,
-            &info.work_tree,
-        )
-        .ok()
-        .map(|cp| cp.id)
-}
-
-/// The run's newest checkpoint, when nothing was committed in `worktree` since the turn that
-/// took it. A turn without a user message takes no checkpoint, so its commits count to that one.
-fn checkpoint_to_extend(store: &SqliteStore, worktree: &Path, run_id: &str) -> Option<i64> {
-    let head = head_commit(worktree).ok()?;
-    let newest = store.list_checkpoints(run_id).ok()?.into_iter().next()?;
-    (newest.head_after? == head).then_some(newest.id)
-}
-
-/// Records which commits a finished turn made. Only for a worktree whose writer lock is still
-/// held: anywhere else they could be someone else's.
-fn record_turn_commits(
-    store: &SqliteStore,
-    worktree: Option<&WorktreeHandle>,
-    checkpoint_id: Option<i64>,
-) {
-    let (Some(worktree), Some(id)) = (worktree, checkpoint_id) else {
-        return;
-    };
-    if let Ok(head) = head_commit(&worktree.worktree_path) {
-        let _ = store.set_checkpoint_head_after(id, &head);
+/// Where a turn may write, for recording what it changed.
+fn turn_writes(delegate_only: bool, worktree: Option<&WorktreeHandle>) -> Writes {
+    match worktree {
+        _ if delegate_only => Writes::Nothing,
+        Some(_) => Writes::DingoWorktree,
+        None => Writes::UserCheckout,
     }
 }
 
@@ -3286,10 +3029,12 @@ pub fn execute_queued_run_with_routing(
         None
     };
 
-    let checkpoint_id = if read_only {
+    let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
+    let recorder = if read_only {
         None
     } else {
-        record_pre_turn_checkpoint(store, &exec_dir, &run_id, 1, "turn 1")
+        let writes = turn_writes(alpha_delegate_only, worktree_handle.as_ref());
+        TurnRecorder::start(store, &exec_dir, &run_id, Some(1), writes)
     };
 
     let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
@@ -3299,7 +3044,6 @@ pub fn execute_queued_run_with_routing(
         options.role_instructions.as_deref(),
     );
 
-    let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
     let mut ctx = RunContext {
         store,
         config: &config,
@@ -3357,7 +3101,8 @@ pub fn execute_queued_run_with_routing(
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
     );
-    record_turn_commits(store, worktree_handle.as_ref(), checkpoint_id);
+    // Before the writer lock goes: what changes later is not this turn's.
+    drop(recorder);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -3795,22 +3540,18 @@ pub fn continue_run(
     );
 
     let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
-    let checkpoint_id = if read_only {
+    let alpha_delegate_only = alpha_delegate_only_for(&run.role_name, &config);
+    let recorder = if read_only {
         None
-    } else if options.follow_up_prompt.trim().is_empty() {
-        checkpoint_to_extend(store, &exec_dir, &run.id)
     } else {
         // Notifications are not user turns. Missing checkpoints must not shift later turns.
-        let next_cp = existing_events.iter().filter(|e| user_message(e)).count() as u32
-            + u32::from(include_prompt && !run.prompt.is_empty())
-            + 1;
-        record_pre_turn_checkpoint(
-            store,
-            &exec_dir,
-            &run.id,
-            next_cp,
-            &format!("turn {next_cp}"),
-        )
+        let turn_seq = (!options.follow_up_prompt.trim().is_empty()).then(|| {
+            existing_events.iter().filter(|e| user_message(e)).count() as u32
+                + u32::from(include_prompt && !run.prompt.is_empty())
+                + 1
+        });
+        let writes = turn_writes(alpha_delegate_only, worktree_handle.as_ref());
+        TurnRecorder::start(store, &exec_dir, &run.id, turn_seq, writes)
     };
 
     let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
@@ -3891,7 +3632,6 @@ pub fn continue_run(
             "Subagent notification (at {now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
         )
     };
-    let alpha_delegate_only = alpha_delegate_only_for(&run.role_name, &config);
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
         (true, Some(digest)) if !digest.trim().is_empty() => format!(
             "Compacted context from earlier turns:\n{}\n\n{}",
@@ -3998,7 +3738,8 @@ pub fn continue_run(
             reviewer_instructions: options.reviewer_instructions.as_deref(),
         },
     );
-    record_turn_commits(store, worktree_handle.as_ref(), checkpoint_id);
+    // Before the writer lock goes: what changes later is not this turn's.
+    drop(recorder);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -6188,296 +5929,6 @@ mod tests {
     }
 
     #[test]
-    fn message_rewind_restores_only_the_selected_checkpoint() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        let repo = TempDirGuard::new("dingo-message-undo");
-        let file = repo.0.join("message.txt");
-        git_ok(&repo.0, &["init", "-b", "main"]);
-        fs::write(&file, "before").unwrap();
-        git_ok(&repo.0, &["add", "message.txt"]);
-        git_ok(
-            &repo.0,
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@localhost",
-                "commit",
-                "-m",
-                "init",
-            ],
-        );
-        let mut run = guard_test_run("edit", None, &repo.0, Some(&repo.0));
-        run.status = RunStatus::Completed;
-        store.insert_run(&run).unwrap();
-        record_pre_turn_checkpoint(&store, &repo.0, &run.id, 1, "turn 1");
-        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
-        fs::write(&file, "after").unwrap();
-        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint + 1)).is_err());
-        assert_eq!(fs::read_to_string(&file).unwrap(), "after");
-        rewind_message(&store, &run, -1, -1, Some(checkpoint)).unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
-        assert!(store.list_checkpoints(&run.id).unwrap().is_empty());
-        let events = store.list_events(&run.id).unwrap();
-        assert!(!active_transcript(events).0);
-    }
-
-    #[test]
-    fn rewind_run_restores_pre_turn_checkpoint() {
-        let store = SqliteStore::open_in_memory().expect("open store");
-        let repo_dir = TempDirGuard::new("dingo-rew-repo");
-        let data_dir = TempDirGuard::new("dingo-rew-data");
-
-        git_ok(&repo_dir.0, &["init", "-b", "main"]);
-        fs::write(repo_dir.0.join("app.txt"), "initial\n").expect("write app.txt");
-        git_ok(&repo_dir.0, &["add", "."]);
-        git_ok(
-            &repo_dir.0,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "init",
-            ],
-        );
-
-        let mut worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
-            vec![vec![AgentEvent::TextDelta {
-                text: "Modified app.txt".to_owned(),
-            }]],
-        );
-        worker.write_file_on_call = Some(("app.txt", "changed\n"));
-
-        let run = execute_run(
-            &store,
-            &worker,
-            None,
-            &RunOptions {
-                actor: crate::actor::ActorContext::user(),
-                project_root: repo_dir.0.clone(),
-                data_dir: data_dir.0.clone(),
-                parent_run_id: None,
-                role_name: "worker".to_owned(),
-                prompt: "Modify app".to_owned(),
-                worker: CliKind::OpenCode,
-                reviewer: None,
-                merge_policy: MergePolicy::ManualApproval,
-                isolated_worktree: false,
-                max_retries: 0,
-                max_tool_calls: 80,
-                verify: Default::default(),
-                role_instructions: None,
-                reviewer_instructions: None,
-                cancel_flag: None,
-                permission_policy: PermissionPolicy::default(),
-                approval_handler: None,
-            },
-            &mut |_| {},
-        )
-        .expect("run");
-
-        let wt = run.worktree_path.as_ref().expect("worktree");
-        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
-
-        let cp = rewind_run(&store, &run.id, 1).expect("rewind");
-        assert_eq!(cp.turn_seq, 1);
-        assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "initial\n");
-    }
-
-    fn git_stdout(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("run git");
-        assert!(out.status.success(), "git {args:?} failed");
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    /// An isolated run whose worker edited `app.txt` in its worktree, with a turn-1 checkpoint.
-    fn isolated_run_with_checkpoint(
-        store: &SqliteStore,
-        repo: &Path,
-        data_dir: &Path,
-    ) -> RunRecord {
-        git_ok(repo, &["init", "-b", "main"]);
-        fs::write(repo.join("app.txt"), "initial\n").expect("write app.txt");
-        git_ok(repo, &["add", "."]);
-        git_ok(
-            repo,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "init",
-            ],
-        );
-        let mut worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
-            vec![vec![AgentEvent::TextDelta {
-                text: "Modified app.txt".to_owned(),
-            }]],
-        );
-        worker.write_file_on_call = Some(("app.txt", "changed\n"));
-        let run = execute_run(
-            store,
-            &worker,
-            None,
-            &RunOptions {
-                actor: crate::actor::ActorContext::user(),
-                project_root: repo.to_path_buf(),
-                data_dir: data_dir.to_path_buf(),
-                parent_run_id: None,
-                role_name: "worker".to_owned(),
-                prompt: "Modify app".to_owned(),
-                worker: CliKind::OpenCode,
-                reviewer: None,
-                merge_policy: MergePolicy::ManualApproval,
-                isolated_worktree: true,
-                max_retries: 0,
-                max_tool_calls: 80,
-                verify: Default::default(),
-                role_instructions: None,
-                reviewer_instructions: None,
-                cancel_flag: None,
-                permission_policy: PermissionPolicy::default(),
-                approval_handler: None,
-            },
-            &mut |_| {},
-        )
-        .expect("run");
-        assert!(run.worktree_path.is_some(), "run must be isolated");
-        assert!(!store.list_checkpoints(&run.id).unwrap().is_empty());
-        run
-    }
-
-    /// User state in the main checkout that a rewind must never touch.
-    fn dirty_project_root(repo: &Path) -> (String, String) {
-        fs::write(repo.join("later.txt"), "later\n").expect("write later");
-        git_ok(repo, &["add", "later.txt"]);
-        git_ok(
-            repo,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "later user commit",
-            ],
-        );
-        fs::write(repo.join("app.txt"), "uncommitted user edit\n").expect("edit app");
-        fs::write(repo.join("notes.txt"), "untracked notes\n").expect("write notes");
-        (
-            git_stdout(repo, &["rev-parse", "HEAD"]),
-            git_stdout(repo, &["status", "--porcelain"]),
-        )
-    }
-
-    fn assert_project_root_untouched(repo: &Path, head: &str, status: &str) {
-        assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git_stdout(repo, &["status", "--porcelain"]), status);
-        assert_eq!(
-            fs::read_to_string(repo.join("app.txt")).unwrap(),
-            "uncommitted user edit\n"
-        );
-        assert_eq!(
-            fs::read_to_string(repo.join("notes.txt")).unwrap(),
-            "untracked notes\n"
-        );
-        assert!(repo.join("later.txt").exists());
-    }
-
-    #[test]
-    fn rewinding_a_merged_run_refuses_and_leaves_the_main_checkout_alone() {
-        let store = SqliteStore::open_in_memory().expect("open store");
-        let repo = TempDirGuard::new("dingo-rew-merged-repo");
-        let data = TempDirGuard::new("dingo-rew-merged-data");
-        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
-        let cp = store.list_checkpoints(&run.id).unwrap().remove(0);
-
-        crate::workspace::merge_worktree_branch_with_options(
-            &repo.0,
-            run.worktree_path.as_deref(),
-            run.branch_name.as_deref().unwrap(),
-            run.base_branch.as_deref().unwrap(),
-            false,
-        )
-        .expect("merge");
-        store.clear_worktree(&run.id).expect("clear worktree");
-        assert!(store.list_checkpoints(&run.id).unwrap().is_empty());
-        // Even a row that outlived the merge must not restore into another directory.
-        let checkpoint = store
-            .record_checkpoint(
-                &run.id,
-                cp.turn_seq,
-                &cp.ref_name,
-                &cp.commit_sha,
-                &cp.label,
-                cp.exec_dir.as_deref().unwrap(),
-            )
-            .expect("record checkpoint")
-            .id;
-        let (head, status) = dirty_project_root(&repo.0);
-        let run = store.get_run(&run.id).unwrap().unwrap();
-
-        assert!(rewind_run_with_options(&store, &run.id, 1, true).is_err());
-        assert_project_root_untouched(&repo.0, &head, &status);
-        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint)).is_err());
-        assert_project_root_untouched(&repo.0, &head, &status);
-    }
-
-    #[test]
-    fn rewinding_a_run_whose_worktree_was_deleted_refuses() {
-        let store = SqliteStore::open_in_memory().expect("open store");
-        let repo = TempDirGuard::new("dingo-rew-gone-repo");
-        let data = TempDirGuard::new("dingo-rew-gone-data");
-        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
-        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
-        fs::remove_dir_all(run.worktree_path.as_ref().unwrap()).expect("delete worktree");
-        let (head, status) = dirty_project_root(&repo.0);
-
-        assert!(rewind_run_with_options(&store, &run.id, 1, true).is_err());
-        assert_project_root_untouched(&repo.0, &head, &status);
-        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint)).is_err());
-        assert_project_root_untouched(&repo.0, &head, &status);
-    }
-
-    #[test]
-    fn a_file_rewind_waits_for_the_worktrees_writer() {
-        let store = SqliteStore::open_in_memory().expect("open store");
-        let repo = TempDirGuard::new("dingo-rew-lock-repo");
-        let data = TempDirGuard::new("dingo-rew-lock-data");
-        let run = isolated_run_with_checkpoint(&store, &repo.0, &data.0);
-        let worktree = run.worktree_path.clone().unwrap();
-        let writer = crate::workspace::lock_writer(&worktree).expect("hold the writer lock");
-
-        std::thread::scope(|scope| {
-            let rewind = scope.spawn(|| rewind_run_with_options(&store, &run.id, 1, true));
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(
-                fs::read_to_string(worktree.join("app.txt")).unwrap(),
-                "changed\n",
-                "files changed under an active writer"
-            );
-            drop(writer);
-            rewind.join().unwrap().expect("rewind once it is free");
-        });
-        assert_eq!(
-            fs::read_to_string(worktree.join("app.txt")).unwrap(),
-            "initial\n"
-        );
-    }
-
-    #[test]
     fn rewind_run_with_options_chat_only_keeps_files_and_revert_restores_them() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let repo_dir = TempDirGuard::new("dingo-rew-files-repo");
@@ -6549,7 +6000,8 @@ mod tests {
             .expect("save conversation history");
 
         // Chat-only rewind clears provider context but preserves worktree files and checkpoints.
-        let cp = rewind_run_with_options(&store, &run.id, 1, false).expect("chat-only rewind");
+        let cp = crate::rewind::rewind_run_with_options(&store, &run.id, 1, false)
+            .expect("chat-only rewind");
         assert_eq!(cp.turn_seq, 1);
         assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
         let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
@@ -6584,7 +6036,8 @@ mod tests {
             }));
 
         // With revert_files = true the same checkpoint restores the file.
-        let cp = rewind_run_with_options(&store, &run.id, 1, true).expect("file rewind");
+        let cp =
+            crate::rewind::rewind_run_with_options(&store, &run.id, 1, true).expect("file rewind");
         assert_eq!(cp.turn_seq, 1);
         assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "initial\n");
         assert!(
@@ -7189,7 +6642,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conversation history");
 
-        let cp = rewind_run(&store, &run.id, 1).expect("rewind");
+        let cp = crate::rewind::rewind_run_with_options(&store, &run.id, 1, true).expect("rewind");
         assert_eq!(cp.label, "turn 1");
 
         let reloaded = store.get_run(&run.id).expect("get run").expect("exists");

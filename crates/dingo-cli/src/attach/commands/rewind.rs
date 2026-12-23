@@ -41,7 +41,7 @@ pub(crate) fn checkpoint_lines(items: &[CheckpointRecord], now_ms: i64) -> Vec<S
 /// Warning shown while the user is asked to confirm a rewind.
 pub(crate) fn confirm_text(session_label: &str, steps: usize) -> String {
     format!(
-        " Rewind {session_label} to checkpoint {steps}? Later file changes (including untracked files), commits this session made in its worktree, and the provider session are discarded. Press 'y' to confirm, any other key to cancel"
+        " Rewind {session_label} to checkpoint {steps}? Puts back the files changed while those turns ran, your own edits in that time included, and starts a fresh provider session. If one of them was changed since, nothing happens. Press 'y' to confirm, any other key to cancel"
     )
 }
 
@@ -59,7 +59,7 @@ mod tests {
             label: label.to_owned(),
             created_at_ms: 1_000_000 - age_ms,
             exec_dir: None,
-            head_after: None,
+            end_sha: None,
         }
     }
 
@@ -95,11 +95,10 @@ mod tests {
     }
 
     #[test]
-    fn confirm_text_warns_about_data_loss() {
+    fn confirm_text_says_what_is_put_back() {
         let text = confirm_text("abc123", 2);
         assert!(text.contains("checkpoint 2"));
-        assert!(text.contains("untracked"));
-        assert!(text.contains("commits"));
+        assert!(text.contains("your own edits in that time included"));
         assert!(text.contains("'y'"));
     }
 }

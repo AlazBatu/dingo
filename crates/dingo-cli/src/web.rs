@@ -7547,7 +7547,7 @@ mod tests {
                             let result = SqliteStore::open(&daemon_dir.join("state.db"))
                                 .map_err(|e| e.to_string())
                                 .and_then(|store| {
-                                    dingo_core::engine::rewind_run_with_options(
+                                    dingo_core::rewind::rewind_run_with_options(
                                         &store,
                                         &run_id,
                                         steps.max(1),
@@ -7617,18 +7617,16 @@ mod tests {
         run.worktree_path = Some(repo.clone());
         let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
         store.insert_run(&run).expect("insert run");
-        let checkpoint =
-            dingo_core::workspace::create_checkpoint(&repo, &run.id, 1).expect("checkpoint");
-        store
-            .record_checkpoint(
-                &run.id,
-                1,
-                &checkpoint.ref_name,
-                &checkpoint.commit_sha,
-                "turn 1",
-                &repo,
-            )
-            .expect("record checkpoint");
+        let recorder = dingo_core::rewind::TurnRecorder::start(
+            &store,
+            &repo,
+            &run.id,
+            Some(1),
+            dingo_core::rewind::Writes::UserCheckout,
+        )
+        .expect("record the turn");
+        std::fs::write(repo.join("app.txt"), "changed\n").expect("modify app.txt");
+        drop(recorder);
         store
             .set_session_id(&run.id, "sess-http")
             .expect("set session id");
@@ -7636,7 +7634,6 @@ mod tests {
             .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conversation history");
         drop(store);
-        std::fs::write(repo.join("app.txt"), "changed\n").expect("modify app.txt");
 
         start_fake_rewind_daemon(&dir);
         let addr = start_server(&dir);

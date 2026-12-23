@@ -7,10 +7,9 @@ use std::process::Command;
 use std::sync::Once;
 
 use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
-use dingo_core::engine::{
-    continue_run, execute_run, rewind_run_with_options, ContinueOptions, RunOptions,
-};
+use dingo_core::engine::{continue_run, execute_run, ContinueOptions, RunOptions};
 use dingo_core::permissions::PermissionPolicy;
+use dingo_core::rewind::rewind_run_with_options;
 use dingo_core::store::{RunRecord, SqliteStore};
 use dingo_core::workspace::{merge_worktree_branch, MergePolicy};
 

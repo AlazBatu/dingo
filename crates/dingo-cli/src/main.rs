@@ -38,8 +38,7 @@ use dingo_core::docs::{
 };
 use dingo_core::doctor::{format_doctor_report, run_doctor};
 use dingo_core::engine::{
-    compact_run, execute_run, recover_stale_direct_runs, rewind_run_with_options, RunOptions,
-    RunProgress, RunStatus,
+    compact_run, execute_run, recover_stale_direct_runs, RunOptions, RunProgress, RunStatus,
 };
 use dingo_core::goals::{
     execute_goal_direct, format_goal_iteration_summary, GoalIterationOutcome, GoalOptions,
@@ -353,21 +352,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Rewind a run's conversation and working directory to a previous pre-turn git checkpoint.
+    /// Undo a run's last turns: the conversation and the files those turns changed.
     ///
-    /// Restoring files discards uncommitted changes made after the checkpoint, untracked files
-    /// included, and commits the run itself made in its worktree. It is refused, with nothing
-    /// changed, when another branch is checked out, when the branch has newer commits the run
-    /// did not make (in your own checkout: any newer commit), or when another run has worked
-    /// in the same directory since. The discarded state is saved as a commit under
-    /// `refs/dingo/trash/` (`git for-each-ref refs/dingo/trash`).
+    /// Only files that changed while the turns ran are put back. If one of them was changed
+    /// since, the undo is refused, names it, and changes nothing. Ignored files, submodules,
+    /// and your branch are left alone. The replaced files are kept in the newest 50 commits
+    /// under `refs/dingo/trash/undo-*`.
     Rewind {
         /// Full ID or unique prefix of the run to rewind.
         run_id: String,
-        /// Number of checkpoints back to restore (1 = latest checkpoint).
+        /// Number of turns to undo.
         #[arg(long, default_value_t = 1)]
         steps: usize,
-        /// Rewind only the conversation and leave every file as it is.
+        /// Undo only the conversation and leave every file as it is.
         #[arg(long)]
         keep_files: bool,
         /// Emit a machine-readable JSON object.
@@ -2508,7 +2505,7 @@ fn handle_rewind(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
-    let cp = rewind_run_with_options(&store, run_id, steps.max(1), !keep_files)
+    let cp = dingo_core::rewind::rewind_run_with_options(&store, run_id, steps.max(1), !keep_files)
         .map_err(|e| e.to_string())?;
     let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(8)];
     if json_output {

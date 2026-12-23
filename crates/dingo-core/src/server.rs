@@ -20,8 +20,8 @@ use crate::config::{
     RoleModelConfig,
 };
 use crate::engine::{
-    compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
-    switch_run_backend, ContinueOptions, RunOptions, RunProgress, RunStatus,
+    compact_run, continue_run, execute_run_with_routing, switch_run_backend, ContinueOptions,
+    RunOptions, RunProgress, RunStatus,
 };
 use crate::goals::{
     execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
@@ -1738,7 +1738,7 @@ fn handle_client(
                 checkpoint_id,
             } => {
                 let result = execute_rewind(data_dir, broker, &run_id, |store, run| {
-                    crate::engine::rewind_message(store, run, before_seq, last_seq, checkpoint_id)
+                    crate::rewind::rewind_message(store, run, before_seq, last_seq, checkpoint_id)
                 });
                 if let Err(message) = result {
                     send_reply(
@@ -1754,7 +1754,12 @@ fn handle_client(
                 revert_files,
             } => {
                 if let Err(message) = execute_rewind(data_dir, broker, &run_id, |store, run| {
-                    rewind_run_with_options(store, &run.id, steps.max(1), revert_files)
+                    crate::rewind::rewind_run_with_options(
+                        store,
+                        &run.id,
+                        steps.max(1),
+                        revert_files,
+                    )
                 }) {
                     send_reply(
                         &mut writer,
@@ -5649,7 +5654,7 @@ mod tests {
                     label: "turn 2".to_owned(),
                     created_at_ms: 1_700_000_000_000,
                     exec_dir: None,
-                    head_after: None,
+                    end_sha: None,
                 }],
             },
             ServerMessage::Memories {
