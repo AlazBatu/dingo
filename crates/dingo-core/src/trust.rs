@@ -257,9 +257,9 @@ impl TrustDecision {
 
 /// On-disk document wrapper, so the file can grow without breaking readers.
 #[derive(Debug, Serialize, Deserialize)]
-struct TrustDocument {
+struct TrustDocument<Entry> {
     version: u32,
-    entries: Vec<TrustEntry>,
+    entries: Vec<Entry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -424,29 +424,45 @@ fn trust_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TRUST_FILE)
 }
 
-/// Loads all recorded approvals. A missing file means "nothing approved yet".
+/// Loads all recorded approvals of the kinds this version knows. A missing file means "nothing
+/// approved yet".
 pub fn load_trust_entries(data_dir: &Path) -> io::Result<Vec<TrustEntry>> {
+    Ok(read_store(data_dir)?.0)
+}
+
+/// The recorded approvals, and apart from them the entries of kinds that only a newer Dingo
+/// knows. Those must not hide the others, or get lost when the store is written.
+fn read_store(data_dir: &Path) -> io::Result<(Vec<TrustEntry>, Vec<serde_json::Value>)> {
     let path = trust_path(data_dir);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(err) => return Err(err),
+    };
+    let invalid = |err: serde_json::Error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid trust store {}: {err}", path.display()),
+        )
     };
 
     // Accept both the wrapped document and a bare array of entries.
-    let parsed: Result<TrustDocument, _> = serde_json::from_slice(&bytes);
-    match parsed {
-        Ok(doc) => Ok(doc.entries),
-        Err(doc_err) => serde_json::from_slice::<Vec<TrustEntry>>(&bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid trust store {}: {doc_err}", path.display()),
-            )
-        }),
-    }
+    let listed: Vec<serde_json::Value> =
+        match serde_json::from_slice::<TrustDocument<serde_json::Value>>(&bytes) {
+            Ok(doc) => doc.entries,
+            Err(err) => serde_json::from_slice(&bytes).map_err(|_| invalid(err))?,
+        };
+    let is_of_a_newer_kind = |entry: &serde_json::Value| {
+        let kind = entry.get("kind").filter(|kind| kind.is_string());
+        kind.is_some_and(|kind| TrustKind::deserialize(kind).is_err())
+    };
+    let (newer, known): (Vec<_>, Vec<_>) = listed.into_iter().partition(is_of_a_newer_kind);
+    let known: Result<_, _> = known.into_iter().map(serde_json::from_value).collect();
+    Ok((known.map_err(invalid)?, newer))
 }
 
-/// Replaces the trust store atomically (temp file + fsync + rename).
+/// Replaces the trust store atomically (temp file + fsync + rename). Entries of a kind this
+/// version does not know stay in it.
 pub fn save_trust_entries(data_dir: &Path, entries: &[TrustEntry]) -> io::Result<()> {
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| {
@@ -458,12 +474,15 @@ pub fn save_trust_entries(data_dir: &Path, entries: &[TrustEntry]) -> io::Result
     });
     sorted.dedup_by(|a, b| a.is_key(b.kind, b.project.as_deref(), &b.path));
 
+    let invalid = |err| io::Error::new(io::ErrorKind::InvalidData, err);
+    let known: Result<Vec<_>, _> = sorted.iter().map(serde_json::to_value).collect();
+    let mut entries = known.map_err(invalid)?;
+    entries.extend(read_store(data_dir)?.1);
     let doc = TrustDocument {
         version: TRUST_SCHEMA_VERSION,
-        entries: sorted,
+        entries,
     };
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
     write_atomic(&trust_path(data_dir), &bytes)
 }
 
@@ -1051,5 +1070,29 @@ mod tests {
         .expect("serialize");
         assert_eq!(json["status"], "changed");
         assert_eq!(json["previous_sha256"], "aa");
+    }
+
+    #[test]
+    fn an_approval_of_a_newer_kind_is_skipped_and_kept() {
+        let dir = TempDir::new("newer-kind");
+        let newer = r#"{"kind":"a_kind_of_the_future","path":"p","more":[1]}"#;
+        let hook = r#"{"kind":"hook","path":"h","sha256":"s","confirmed_at_ms":1,"label":null}"#;
+        let store = format!(r#"{{"version":1,"entries":[{newer},{hook}]}}"#);
+        fs::write(trust_path(dir.path()), store).expect("write store");
+        let entries = load_trust_entries(dir.path()).expect("load");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, TrustKind::Hook);
+
+        approve_trust(dir.path(), TrustKind::Mcp, None, "m", b"x", None, 2).expect("approve");
+        assert_eq!(load_trust_entries(dir.path()).expect("load").len(), 2);
+        let raw = fs::read(trust_path(dir.path())).expect("read store");
+        let doc: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+        let kept: serde_json::Value = serde_json::from_str(newer).expect("json");
+        let entries = doc["entries"].as_array().expect("entries");
+        assert!(entries.contains(&kept), "{entries:?}");
+
+        let broken = r#"{"version":1,"entries":[{"kind":"hook"}]}"#;
+        fs::write(trust_path(dir.path()), broken).expect("write store");
+        assert!(load_trust_entries(dir.path()).is_err(), "a known kind");
     }
 }
