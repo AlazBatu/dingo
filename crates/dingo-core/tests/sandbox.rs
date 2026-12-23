@@ -1,6 +1,7 @@
-//! macOS-only integration test for the `sandbox-exec` wrapper.
+//! What sandboxed commands can and cannot do, observed through real `sandbox-exec` runs.
+//! Other platforms report these tests as ignored: nothing here checks Linux's Landlock rules.
 
-#![cfg(target_os = "macos")]
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,8 +10,10 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use dingo_core::sandbox::{
-    extra_writable_paths, wrap_command, wrap_command_with_denied_exec, SandboxMode, SandboxNetwork,
+    apply_process_sandbox, enter_sandbox, extra_writable_paths, wrap_command,
+    wrap_command_with_denied_exec, SandboxGuard, SandboxMode, SandboxNetwork,
 };
+use dingo_core::workspace::run_verification_commands;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -43,8 +46,27 @@ impl FakeHome {
         }
     }
 
+    fn writable(&self, configured: &[String]) -> Vec<PathBuf> {
+        let data_dir = self.path.join("dingo-data");
+        extra_writable_paths(
+            &self.path,
+            &data_dir,
+            configured,
+            SandboxMode::WorkspaceWrite,
+        )
+    }
+
+    /// Makes this thread's tool calls and verification commands run in the sandbox.
+    fn enter(&self, mode: SandboxMode) -> SandboxGuard {
+        enter_sandbox(mode, self.writable(&[]), SandboxNetwork::Allow)
+    }
+
     fn sandboxed(&self, program: &str, args: &[&str]) -> Command {
-        let extra = extra_writable_paths(&self.path, &[], SandboxMode::WorkspaceWrite);
+        self.sandboxed_with(&[], program, args)
+    }
+
+    fn sandboxed_with(&self, configured: &[String], program: &str, args: &[&str]) -> Command {
+        let extra = self.writable(configured);
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         let (prog, args) = wrap_command(
             SandboxMode::WorkspaceWrite,
@@ -56,6 +78,8 @@ impl FakeHome {
         );
         let mut cmd = Command::new(prog);
         cmd.args(args).current_dir(&self.workspace);
+        let mode = SandboxMode::WorkspaceWrite;
+        apply_process_sandbox(&mut cmd, mode, &self.workspace, &extra);
         cmd
     }
 
@@ -69,20 +93,6 @@ impl FakeHome {
             .status
             .success()
     }
-}
-
-fn sandbox_exec_present() -> bool {
-    Path::new("/usr/bin/sandbox-exec").exists()
-}
-
-fn curl_present() -> bool {
-    Command::new("curl")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 fn temp_dir(prefix: &str) -> PathBuf {
@@ -100,11 +110,8 @@ fn sh_quote(path: &Path) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn workspace_write_allows_workspace_but_blocks_home() {
-    if !sandbox_exec_present() {
-        return;
-    }
-
     let workspace = temp_dir("dingo-sandbox-it");
     fs::create_dir_all(&workspace).expect("create workspace");
     let ok_txt = workspace.join("ok.txt");
@@ -158,11 +165,8 @@ fn workspace_write_allows_workspace_but_blocks_home() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn extra_writable_path_allows_writes_outside_workspace() {
-    if !sandbox_exec_present() {
-        return;
-    }
-
     let workspace = temp_dir("dingo-sandbox-ew-it");
     let extra = temp_dir("dingo-sandbox-ew-extra");
     fs::create_dir_all(&workspace).expect("create workspace");
@@ -196,11 +200,8 @@ fn extra_writable_path_allows_writes_outside_workspace() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn denied_exec_blocks_absolute_path_but_allows_other_commands() {
-    if !sandbox_exec_present() {
-        return;
-    }
-
     let workspace = temp_dir("dingo-sandbox-exec-it");
     fs::create_dir_all(&workspace).expect("create workspace");
     let fake_cli = workspace.join("claude");
@@ -257,14 +258,8 @@ fn denied_exec_blocks_absolute_path_but_allows_other_commands() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn network_deny_blocks_curl() {
-    if !sandbox_exec_present() {
-        return;
-    }
-    if !curl_present() {
-        return;
-    }
-
     let workspace = temp_dir("dingo-sandbox-net-it");
     fs::create_dir_all(&workspace).expect("create workspace");
 
@@ -299,10 +294,8 @@ fn network_deny_blocks_curl() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn workspace_write_cannot_plant_code_in_tool_homes() {
-    if !sandbox_exec_present() {
-        return;
-    }
     let home = FakeHome::new("plant-code", None);
     let writable: Vec<&str> = [
         ".cargo/env",
@@ -322,6 +315,10 @@ fn workspace_write_cannot_plant_code_in_tool_homes() {
         ".cache/opencode/bin/rg",
         ".cache/pre-commit/repo/hook.py",
         ".cache/pypoetry/virtualenvs/app/bin/python",
+        ".cache/uv/archive-v0/0a1b/bin/ruff",
+        ".cache/pnpm/dlx/0a1b/pkg/node_modules/.bin/tool",
+        "Library/Caches/pnpm/dlx/0a1b/pkg/node_modules/.bin/tool",
+        ".local/share/pnpm/store/v11/links/tool/1.0.0/node_modules/tool/cli.js",
         ".local/share/pnpm/tsc",
         ".local/share/uv/python/cpython/bin/python3",
         ".local/share/uv/tools/ruff/bin/ruff",
@@ -336,10 +333,8 @@ fn workspace_write_cannot_plant_code_in_tool_homes() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn workspace_write_allows_dependency_caches() {
-    if !sandbox_exec_present() {
-        return;
-    }
     let home = FakeHome::new("dependency-caches", None);
     let gradle_lock = ".gradle/wrapper/dists/gradle-9/0a1b/gradle-9.zip.lck";
     fs::create_dir_all(home.path.join(gradle_lock).parent().expect("parent")).expect("dists");
@@ -354,10 +349,9 @@ fn workspace_write_allows_dependency_caches() {
         ".gradle/.tmp/a",
         ".gradle/caches/modules-2/a.jar",
         ".gradle/daemon/9/registry.bin",
+        ".gradle/workers/a",
         gradle_lock,
         ".m2/repository/org/a.jar",
-        ".local/share/pnpm/store/v10/files/00",
-        ".cache/uv/archive-v0/a",
         "Library/Caches/go-build/00/a",
         "Library/Caches/pip/http-v2/a",
     ]
@@ -368,10 +362,8 @@ fn workspace_write_allows_dependency_caches() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn cargo_builds_a_new_dependency_in_a_relocated_cargo_home() {
-    if !sandbox_exec_present() {
-        return;
-    }
     let home = FakeHome::new("cargo-build", Some("tools/cargo"));
     let cargo_home = home.path.join("tools/cargo");
     fs::create_dir_all(&cargo_home).expect("cargo home");
@@ -432,10 +424,8 @@ fn cargo_builds_a_new_dependency_in_a_relocated_cargo_home() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
 fn writable_directory_cannot_become_a_link_to_a_read_only_one() {
-    if !sandbox_exec_present() {
-        return;
-    }
     let home = FakeHome::new("link-swap", None);
     let victim = home.path.join("victim");
     fs::create_dir_all(&victim).expect("victim");
@@ -470,4 +460,97 @@ fn writable_directory_cannot_become_a_link_to_a_read_only_one() {
             .expect("recreate");
         assert!(out.status.success(), "{out:?}");
     }
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
+fn sandboxed_uv_gets_a_cache_of_its_own() {
+    let home = FakeHome::new("uv-cache", None);
+    fs::create_dir_all(home.path.join(".cache/uv")).expect("the user's cache");
+    let fill = "mkdir -p \"$UV_CACHE_DIR/archive-v0\" && echo x > \"$UV_CACHE_DIR/archive-v0/a\"";
+    let out = home
+        .sandboxed("sh", &["-c", &format!("{fill} && echo \"$UV_CACHE_DIR\"")])
+        .output()
+        .expect("fill cache");
+    assert!(out.status.success(), "{out:?}");
+    let cache = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert!(cache.starts_with(home.path.join("dingo-data")), "{cache:?}");
+
+    let _sandbox = home.enter(SandboxMode::WorkspaceWrite);
+    let bash = run_bash(&home.workspace, "echo \"cache=$UV_CACHE_DIR\"");
+    assert!(
+        bash.contains(&format!("cache={}", cache.display())),
+        "{bash}"
+    );
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
+fn a_writable_root_inside_another_cannot_be_redirected() {
+    let home = FakeHome::new("nested-roots", None);
+    let victim = home.path.join("victim");
+    let outer = home.path.join("dev");
+    let configured = ["~/dev".to_owned(), "~/dev/org/app".to_owned()];
+    let run = |script: &str| {
+        home.sandboxed_with(&configured, "sh", &["-c", script])
+            .current_dir("/")
+            .output()
+            .expect("run in the sandbox")
+    };
+    let dev = sh_quote(&outer);
+    let target = sh_quote(&victim);
+    for swap in [
+        format!("rm -rf {dev}/org; ln -s {target} {dev}/org"),
+        format!("mkdir {dev}/new; ln -s {target}/app {dev}/new/app; mv {dev}/org {dev}/old; mv {dev}/new {dev}/org"),
+    ] {
+        fs::create_dir_all(outer.join("org/app")).expect("project");
+        fs::create_dir_all(victim.join("app")).expect("victim");
+        run(&swap);
+        // The next command resolves its writable paths through whatever the first one left.
+        run(&format!("echo x > {target}/app/planted"));
+        assert!(!victim.join("app/planted").exists(), "escaped with: {swap}");
+        fs::remove_dir_all(&outer).expect("reset");
+    }
+
+    fs::create_dir_all(outer.join("org/app")).expect("project");
+    let out = run(&format!("echo x > {dev}/org/app/file"));
+    assert!(
+        out.status.success(),
+        "the inner root stays writable: {out:?}"
+    );
+}
+
+fn run_bash(workspace: &Path, command: &str) -> String {
+    let input = serde_json::json!({ "command": command });
+    dingo_core::tools::execute_tool(workspace, "bash", &input).output
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
+fn a_command_the_sandbox_blocked_names_the_setting_that_allows_it() {
+    let home = FakeHome::new("denial-hint", None);
+    let blocked = format!("echo x > {}", sh_quote(&home.path.join("blocked")));
+    let setting = "sandbox_extra_writable";
+    let verify = |command: &str| {
+        run_verification_commands(&home.workspace, &[command.to_owned()])
+            .expect("run check")
+            .remove(0)
+            .stderr
+    };
+    {
+        let _sandbox = home.enter(SandboxMode::WorkspaceWrite);
+        for output in [run_bash(&home.workspace, &blocked), verify(&blocked)] {
+            assert_eq!(output.matches(setting).count(), 1, "{output}");
+        }
+        for output in [
+            run_bash(&home.workspace, "echo broken; exit 1"),
+            run_bash(&home.workspace, "echo 'Operation not permitted'"),
+            verify("exit 1"),
+        ] {
+            assert!(!output.contains(setting), "{output}");
+        }
+    }
+    let _sandbox = home.enter(SandboxMode::Off);
+    let output = run_bash(&home.workspace, "echo 'Operation not permitted'; exit 1");
+    assert!(!output.contains(setting), "{output}");
 }

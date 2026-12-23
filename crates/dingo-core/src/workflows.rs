@@ -540,7 +540,7 @@ pub fn resolve_workflow_step_worker(
     (role_worker, role_model)
 }
 
-fn cli_binary_on_path(name: &str) -> bool {
+pub(crate) fn cli_binary_on_path(name: &str) -> bool {
     let resolved = crate::cli_shims::resolve_cli_binary(name);
     resolved != Path::new(name)
 }

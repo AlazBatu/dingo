@@ -1644,12 +1644,14 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
         text.push_str("\n[stderr]\n");
         text.push_str(out.stderr.trim());
     }
-    if let Some(code) = out.exit_code {
-        if code != 0 {
-            text.push_str(&format!("\n[exit {code}]"));
+    let code = out.exit_code.unwrap_or(-1);
+    if code != 0 {
+        let hint = crate::sandbox::denial_hint(sandbox_cfg.mode, &text);
+        text.push_str(&format!("\n[exit {code}]"));
+        if let Some(hint) = hint {
+            text.push('\n');
+            text.push_str(hint);
         }
-    } else {
-        text.push_str("\n[exit -1]");
     }
     Ok(text)
 }

@@ -134,26 +134,18 @@ pub fn global_sandbox() -> SandboxConfig {
 /// list: executables (`~/.cargo/bin`, `~/.npm/_npx`, uv tools, mise installs), toolchains
 /// (`~/.rustup`, Gradle distributions), and configuration or init scripts. Landlock cannot deny
 /// a path inside an allowed directory, so list the cache itself and never its parent.
+///
+/// Two package managers are missing on purpose. uv runs `uvx` tools out of its cache, so
+/// sandboxed commands get a cache of their own ([`UV_CACHE`]). pnpm runs `dlx` and global
+/// installs out of its cache and store; it needs neither, because it keeps a store inside the
+/// project when it cannot link from the user's (checked with pnpm 9 to 12).
 const DEPENDENCY_CACHES: &[(&str, &[&str])] = &[
     (".npm", &["_cacache", "_logs"]),
-    (".gradle", &[".tmp", "caches", "daemon", "notifications"]),
-    (".m2", &["repository"]),
-    (".local/share/pnpm", &["store"]),
     (
-        ".cache",
-        &[
-            "ccache",
-            "deno",
-            "go-build",
-            "golangci-lint",
-            "node-gyp",
-            "pip",
-            "pnpm",
-            "sccache",
-            "uv",
-            "yarn",
-        ],
+        ".gradle",
+        &[".tmp", "caches", "daemon", "notifications", "workers"],
     ),
+    (".m2", &["repository"]),
     (".cache/pypoetry", &["artifacts", "cache"]),
     (
         "Library/Caches",
@@ -168,11 +160,26 @@ const DEPENDENCY_CACHES: &[(&str, &[&str])] = &[
             "node-gyp",
             "org.swift.swiftpm",
             "pip",
-            "pnpm",
         ],
     ),
     ("Library/Caches/pypoetry", &["artifacts", "cache"]),
 ];
+
+/// Caches in the `~/.cache` that many tools share, as `(program, entry)`. That directory says
+/// nothing about which tools exist, so an entry applies when it or its program does.
+const SHARED_CACHES: &[(&str, &str)] = &[
+    ("ccache", "ccache"),
+    ("deno", "deno"),
+    ("go", "go-build"),
+    ("golangci-lint", "golangci-lint"),
+    ("node", "node-gyp"),
+    ("python3", "pip"),
+    ("sccache", "sccache"),
+    ("yarn", "yarn"),
+];
+
+/// Dingo's own uv cache for sandboxed commands, relative to its data directory.
+const UV_CACHE: &str = "sandbox-cache/uv";
 
 /// Returns the dependency caches a [`SandboxMode::WorkspaceWrite`] command may fill.
 pub fn default_toolchain_writable(home: &Path, cargo_home: &Path) -> Vec<PathBuf> {
@@ -194,8 +201,20 @@ pub fn default_toolchain_writable(home: &Path, cargo_home: &Path) -> Vec<PathBuf
             }
         }
     }
+    if let Ok(dir) = home.join(".cache").canonicalize() {
+        paths.extend(shared_caches(&dir, crate::workflows::cli_binary_on_path));
+    }
     paths.extend(gradle_lock_files(&home.join(".gradle")));
     paths
+}
+
+fn shared_caches(dir: &Path, is_installed: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    SHARED_CACHES
+        .iter()
+        .map(|(program, entry)| (program, dir.join(entry)))
+        .filter(|(program, path)| path.exists() || is_installed(program))
+        .map(|(_, path)| landlock_ready(path, |p| std::fs::create_dir(p)))
+        .collect()
 }
 
 /// Landlock grants only paths that exist and the parent stays read-only, so on Linux a missing
@@ -250,11 +269,20 @@ pub fn expand_tilde(home: &Path, path: &str) -> PathBuf {
 
 /// Resolves the full extra-writable path list for a run: the user-configured
 /// `sandbox_extra_writable` entries (`~` expanded) plus, in [`SandboxMode::WorkspaceWrite`],
-/// the built-in dependency caches.
-pub fn extra_writable_paths(home: &Path, configured: &[String], mode: SandboxMode) -> Vec<PathBuf> {
+/// the built-in dependency caches and the uv cache under `data_dir`, which is created here.
+pub fn extra_writable_paths(
+    home: &Path,
+    data_dir: &Path,
+    configured: &[String],
+    mode: SandboxMode,
+) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = configured.iter().map(|s| expand_tilde(home, s)).collect();
     if mode == SandboxMode::WorkspaceWrite {
         paths.extend(default_toolchain_writable(home, &cargo_home(home)));
+        let uv_cache = data_dir.join(UV_CACHE);
+        if std::fs::create_dir_all(&uv_cache).is_ok() {
+            paths.push(uv_cache);
+        }
     }
     paths
 }
@@ -278,6 +306,26 @@ pub fn with_cargo_target_dir_writable(extra_writable: &[PathBuf]) -> Vec<PathBuf
         }
     }
     paths
+}
+
+/// The directories a [`SandboxMode::WorkspaceWrite`] command may write to: the workspace,
+/// `extra_writable`, and the process `CARGO_TARGET_DIR`.
+///
+/// A path inside another of them is left out. The outer one covers it, and a command could
+/// have replaced a folder on the way to it with a link, so resolving it here could grant any
+/// directory. To allow a link's target, list the target itself.
+fn writable_roots(workspace_root: &Path, extra_writable: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = vec![workspace_root.to_path_buf()];
+    roots.extend(with_cargo_target_dir_writable(extra_writable));
+    let resolved: Vec<PathBuf> = roots.iter().map(|root| canonicalize(root)).collect();
+    let is_inside_another = |root: &Path| {
+        root.ancestors()
+            .skip(1)
+            .filter_map(|parent| parent.canonicalize().ok())
+            .any(|parent| resolved.iter().any(|other| parent.starts_with(other)))
+    };
+    roots.retain(|root| !is_inside_another(root));
+    roots
 }
 
 /// Returns the `CARGO_TARGET_DIR` set on a command's environment, if any.
@@ -577,11 +625,10 @@ pub fn build_profile_with_denied_exec(
         out.push_str("(deny network*)\n");
     }
 
-    let mut roots = Vec::new();
-    if mode == SandboxMode::WorkspaceWrite {
-        roots.push(workspace_root.to_path_buf());
-        roots.extend(with_cargo_target_dir_writable(extra_writable));
-    }
+    let roots = match mode {
+        SandboxMode::WorkspaceWrite => writable_roots(workspace_root, extra_writable),
+        _ => Vec::new(),
+    };
     for root in &roots {
         push_subpath_allow(&mut out, root);
     }
@@ -636,7 +683,8 @@ fn push_subpath_allow(out: &mut String, path: &Path) {
 
 /// Forbids replacing the writable directory `root` with a symlink. Every command builds a new
 /// profile from resolved paths, so the link's target would become writable for the next one.
-/// Landlock needs no equivalent: it refuses to replace a directory whose parent is read-only.
+/// Landlock needs no equivalent: it refuses to replace a directory whose parent is read-only,
+/// and [`writable_roots`] leaves out any other.
 fn push_symlink_deny(out: &mut String, root: &Path) {
     let mut names = std::collections::BTreeSet::from([canonicalize(root)]);
     if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
@@ -665,9 +713,8 @@ pub fn landlock_writable_paths(
     }
     let mut paths = Vec::new();
     if mode == SandboxMode::WorkspaceWrite {
-        paths.push(canonicalize(workspace_root));
-        for p in with_cargo_target_dir_writable(extra_writable) {
-            paths.push(canonicalize(&p));
+        for root in writable_roots(workspace_root, extra_writable) {
+            paths.push(canonicalize(&root));
         }
     }
     for dir in ["/tmp", "/var/tmp"] {
@@ -779,6 +826,45 @@ pub fn sandbox_external_cli_command(
     Ok(cmd)
 }
 
+/// One line for the output of a failed command that the sandbox may have blocked, naming the
+/// sandbox and the setting that allows more. The OS reports a blocked write like any other
+/// permission error, so without it the user has no reason to suspect the sandbox.
+pub fn denial_hint(mode: SandboxMode, output: &str) -> Option<&'static str> {
+    let output = output.to_ascii_lowercase();
+    if !["operation not permitted", "permission denied"]
+        .iter()
+        .any(|error| output.contains(error))
+    {
+        return None;
+    }
+    match mode {
+        SandboxMode::Off => None,
+        SandboxMode::WorkspaceWrite => Some(
+            "[sandbox] Dingo's sandbox may have blocked this: commands can write only to the workspace, temporary files, and dependency caches. The user can allow another path with `sandbox_extra_writable` under [defaults] in ~/.dingo/config.toml.",
+        ),
+        SandboxMode::ReadOnly => Some(
+            "[sandbox] Dingo's sandbox may have blocked this: with `sandbox = \"read_only\"` commands can write only temporary files.",
+        ),
+    }
+}
+
+/// Prepares `cmd` to run in the sandbox: points uv at the cache Dingo keeps for sandboxed
+/// commands when `extra_writable` grants it, then applies the restrictions of
+/// [`restrict_child`].
+pub fn apply_process_sandbox(
+    cmd: &mut std::process::Command,
+    mode: SandboxMode,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+) {
+    if mode == SandboxMode::WorkspaceWrite {
+        if let Some(cache) = extra_writable.iter().find(|path| path.ends_with(UV_CACHE)) {
+            cmd.env("UV_CACHE_DIR", cache);
+        }
+    }
+    restrict_child(cmd, mode, workspace_root, extra_writable);
+}
+
 /// Applies in-process OS sandbox restrictions to `cmd` before `exec`.
 ///
 /// On Linux this installs a Landlock ABI v1 filesystem ruleset (`pre_exec`) and fails the
@@ -786,7 +872,7 @@ pub fn sandbox_external_cli_command(
 /// [`wrap_command`] (`sandbox-exec`), so this is a no-op. Other platforms reject sandboxed
 /// execution in [`ensure_sandbox_supported`].
 #[cfg(not(target_os = "linux"))]
-pub fn apply_process_sandbox(
+fn restrict_child(
     _cmd: &mut std::process::Command,
     _mode: SandboxMode,
     _workspace_root: &Path,
@@ -795,7 +881,7 @@ pub fn apply_process_sandbox(
 }
 
 #[cfg(target_os = "linux")]
-pub fn apply_process_sandbox(
+fn restrict_child(
     cmd: &mut std::process::Command,
     mode: SandboxMode,
     workspace_root: &Path,
@@ -1223,6 +1309,18 @@ mod tests {
     }
 
     #[test]
+    fn shared_cache_grants_only_what_the_users_tools_need() {
+        let dir = std::env::temp_dir().join(format!("dingo-shared-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ccache")).expect("existing cache");
+        assert_eq!(
+            shared_caches(&dir, |program| program == "go"),
+            vec![dir.join("ccache"), dir.join("go-build")]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn escape_path_str_escapes_backslashes_before_quotes() {
         assert_eq!(
             escape_path_str(r#"/tmp/a\"(allow default)"#),
@@ -1274,12 +1372,22 @@ mod tests {
         let home = home.canonicalize().expect("canonical home");
 
         let configured = vec!["~/extra".to_owned(), "/abs/other".to_owned()];
-        let ww = extra_writable_paths(&home, &configured, SandboxMode::WorkspaceWrite);
+        let ww = extra_writable_paths(
+            &home,
+            &home.join("data"),
+            &configured,
+            SandboxMode::WorkspaceWrite,
+        );
         assert!(ww.contains(&home.join("extra")));
         assert!(ww.contains(&PathBuf::from("/abs/other")));
         assert!(ww.contains(&home.join(".m2/repository")));
 
-        let ro = extra_writable_paths(&home, &configured, SandboxMode::ReadOnly);
+        let ro = extra_writable_paths(
+            &home,
+            &home.join("data"),
+            &configured,
+            SandboxMode::ReadOnly,
+        );
         assert!(ro.contains(&home.join("extra")));
         assert!(!ro.contains(&home.join(".m2/repository")));
 

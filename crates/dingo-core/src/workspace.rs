@@ -1319,6 +1319,13 @@ pub fn run_verification_commands_with_options_in_project(
                         format!("{}ms", timeout.as_millis())
                     };
                     stderr.push_str(&format!("verification command timed out after {dur_label}"));
+                } else if !passed {
+                    let hint = crate::sandbox::denial_hint(sandbox_cfg.mode, &stderr)
+                        .or_else(|| crate::sandbox::denial_hint(sandbox_cfg.mode, &out.stdout));
+                    if let Some(hint) = hint {
+                        stderr.push('\n');
+                        stderr.push_str(hint);
+                    }
                 }
 
                 results.push(VerificationResult {
