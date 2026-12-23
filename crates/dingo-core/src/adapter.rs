@@ -1875,7 +1875,7 @@ const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// `stderr` as text for a transcript: no terminal escapes, and clipped. `None` when blank.
 fn plain_notice(stderr: &str) -> Option<String> {
-    const MAX_NOTICE_CHARS: usize = 2_000;
+    const MAX_NOTICE_CHARS: usize = 400;
     let escapes =
         regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)").ok()?;
     let text = escapes.replace_all(stderr, "");

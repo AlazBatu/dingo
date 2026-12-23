@@ -3161,7 +3161,7 @@ fn summarize_events_for_fork(source: &RunRecord, events: &[StoredEvent]) -> Stri
     let recent: Vec<&StoredEvent> = events
         .iter()
         .rev()
-        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }))
+        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }) && !e.is_warning())
         .take(12)
         .collect();
     for ev in recent.into_iter().rev() {

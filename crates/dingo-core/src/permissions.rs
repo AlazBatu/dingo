@@ -420,13 +420,25 @@ impl PolicyLayer {
 /// Parses the bytes of a `permissions.toml`.
 fn parse_policy_layer(raw: &[u8]) -> Result<PolicyLayer, String> {
     let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
-    toml::from_str(text).map_err(|err| err.to_string())
+    toml::from_str(text).map_err(|err| crate::parse_error::toml(text, &err))
 }
 
-/// Checks that the user's own permissions file can be used; see
-/// [`crate::config::check_user_settings`].
+/// Checks that the user's own permissions file can be used, and that each bash rule can
+/// match; see [`crate::config::check_user_settings`].
 pub(crate) fn check_user_permissions(raw: &[u8]) -> Result<(), String> {
-    parse_policy_layer(raw).map(drop)
+    let layer = parse_policy_layer(raw)?;
+    for (key, rules) in [("deny_bash", layer.deny_bash), ("ask_bash", layer.ask_bash)] {
+        if let Some(rule) = rules
+            .iter()
+            .flatten()
+            .find(|r| parse_bash_rule(r).is_none())
+        {
+            return Err(format!(
+                "the {key} rule {rule:?} names no command, so it would never match"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why a project's `permissions.toml` does not apply in full.
@@ -450,7 +462,7 @@ pub fn load_permission_policy(project_root: &Path, data_dir: &Path) -> Permissio
 /// The repo file can only tighten the user's policy (see `PolicyLayer::tighten`) until the
 /// user approves its exact bytes with `dingo trust approve permissions`; after that, every
 /// key it sets replaces the user's value. A broken repo file raises the mode to at least
-/// `ask`. A broken user file yields `read-only`, and
+/// `ask`. A broken user file yields `read-only`, which no repo file loosens, and
 /// [`crate::config::check_user_settings`] keeps runs from starting at all.
 pub fn load_permission_policy_with(
     project_root: &Path,
@@ -472,12 +484,16 @@ pub(crate) fn resolve_permission_policy(
     let repo_is_user_file = user_path
         .as_deref()
         .is_some_and(|path| crate::config::same_file(path, &repo_path));
+    let mut user_file_works = true;
     if let Some(path) = user_path {
         let layer = crate::config::read_user_file(&path)
             .and_then(|raw| parse_policy_layer(&raw.unwrap_or_default()));
         match layer {
             Ok(layer) => layer.apply(&mut policy),
-            Err(_) => policy.mode = PermissionMode::ReadOnly,
+            Err(_) => {
+                user_file_works = false;
+                policy.mode = PermissionMode::ReadOnly;
+            }
         }
     }
     if repo_is_user_file {
@@ -497,12 +513,15 @@ pub(crate) fn resolve_permission_policy(
             return (policy, Some(RepoPermissionsIssue::Unusable(err)));
         }
     };
-    if crate::trust::is_project_file_trusted(
-        data_dir,
-        crate::trust::TrustKind::Permissions,
-        project_root,
-        &raw,
-    ) {
+    // The user approved the file on top of their own rules, not instead of them.
+    if user_file_works
+        && crate::trust::is_project_file_trusted(
+            data_dir,
+            crate::trust::TrustKind::Permissions,
+            project_root,
+            &raw,
+        )
+    {
         layer.apply(&mut policy);
         return (policy, None);
     }
@@ -513,11 +532,13 @@ pub(crate) fn resolve_permission_policy(
     (policy, issue)
 }
 
-/// Whether two policies hold the same mode and the same rules, ignoring list order.
+/// Whether two policies decide alike: the same mode and the same rules, ignoring list order.
 fn same_rules(a: &PermissionPolicy, b: &PermissionPolicy) -> bool {
     use std::collections::BTreeSet;
     let set = |list: &[String]| list.iter().cloned().collect::<BTreeSet<_>>();
+    let skips_prompts = |p: &PermissionPolicy| p.allow_skips_prompts && !p.allow.is_empty();
     a.mode == b.mode
+        && skips_prompts(a) == skips_prompts(b)
         && set(&a.allow) == set(&b.allow)
         && set(&a.deny_bash) == set(&b.deny_bash)
         && set(&a.ask_bash) == set(&b.ask_bash)

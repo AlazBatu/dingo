@@ -178,13 +178,13 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 | `config.toml` | `[verify]` and `[hooks]` commands, looser `sandbox*` settings, `alpha_solo` | `config` |
 | `permissions.toml` | a looser `mode`, new `allow` entries, dropped deny or ask rules | `permissions` |
 | `hooks.toml` | every hook | `hook` |
-| `mcp.json`, and `.mcp.json` in the root | every server; until then your own server of the same name is used | `mcp <name>` |
+| `mcp.json`, and `.mcp.json` in the root | every server, and `disabled` entries that would switch off your own; until then your own server of the same name is used | `mcp <name>` |
 | `schedules.toml` | every job | `schedules` |
 | `maintenance.toml` | every check | `maintenance` |
 
-- **See what was skipped.** The run's transcript names each skipped file. `dingo doctor` lists them all with the command that approves each one.
+- **See what was skipped.** The run's transcript names each skipped or broken file. `dingo doctor` lists them all with the command that approves each one.
 - **Upgrading.** Older versions used most of these repository files without asking. After an upgrade, run `dingo doctor` once in each project and approve what you trust. Until then hooks and `[verify]` commands do not run, and a sandboxed build may fail to write to a path that only the repository's `sandbox_extra_writable` allows.
-- **Broken settings stop the run.** If your own `config.toml`, `permissions.toml`, or `hooks.toml` cannot be read, Dingo refuses to start and names the file.
+- **Broken settings stop the run.** If your own `config.toml`, `permissions.toml`, or `hooks.toml` cannot be read, or holds a hook matcher or bash rule that can never match, Dingo refuses to start and names the file. A scheduled job that comes due meanwhile stays on record in `dingo schedule list` and starts once the file works.
 - **What `allow` means.** With `mode = "ask"` in a file you wrote or approved, the tools in its `allow` list run without a prompt. If something else raised the mode to `ask`, they keep the `auto` checks, so `git push` still asks.
 
 - **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit.
@@ -215,7 +215,7 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
 | `claude` | External CLI | Claude Code CLI |
 | `codex` | External CLI | Codex CLI (`codex exec --json` / App Server) |
 | `opencode` | External CLI | OpenCode CLI |
-| `agy` | External CLI | Antigravity CLI. In `auto` mode it edits files but cannot run commands unless its own settings allow them; the transcript shows what it refused |
+| `agy` | External CLI | Antigravity CLI. In `auto` mode it edits files but cannot run commands unless its own settings allow them; the transcript shows the first refusal of each session |
 | `anthropic` | Direct API | `ANTHROPIC_API_KEY` or local OAuth (opt-in) |
 | `openai`, `openrouter`, `deepseek` | Direct API | Provider API keys (macOS Keychain / env) |
 | `ollama`, `vllm`, `lm studio`, `groq`, `gemini` | OpenAI-compatible | Custom profiles in **Settings → Providers** |

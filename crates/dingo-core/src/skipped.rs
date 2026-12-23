@@ -6,9 +6,14 @@ use std::path::Path;
 
 use crate::config::ProjectConfig;
 use crate::hooks::{HooksConfig, SkippedProjectHooks};
-use crate::mcp::discover_runnable_mcp_servers_with;
+use crate::mcp::{discover_runnable_mcp_servers_with, SkippedMcpServer};
 use crate::permissions::{resolve_permission_policy, PermissionMode, RepoPermissionsIssue};
 use crate::trust::{check_trust, printable, TrustDecision, TrustKind};
+
+/// How many MCP servers a run's notice names, and how much of each name it shows. A
+/// repository picks both, and agents read the notice.
+const MAX_NAMED_SERVERS: usize = 5;
+const MAX_NAME_CHARS: usize = 32;
 
 /// Why a file or MCP server is not used as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,52 +24,130 @@ pub enum Reason {
     Unusable(String),
 }
 
+/// What Dingo does not use as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// A project file that one approval covers.
+    File(TrustKind),
+    /// An MCP server the repository defines.
+    McpServer(String),
+    /// A file that lists MCP servers, the repository's or the user's, as messages name it.
+    McpFile(&'static str),
+}
+
+impl Subject {
+    /// The file or server as messages name it.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File(kind) => kind.project_file().unwrap_or_default(),
+            Self::McpServer(name) => name,
+            Self::McpFile(file) => file,
+        }
+    }
+}
+
 /// One project file, or one MCP server, that Dingo does not use as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
-    pub kind: TrustKind,
-    /// The server name for [`TrustKind::Mcp`].
-    pub target: Option<String>,
+    pub subject: Subject,
     pub reason: Reason,
     /// What does not apply; empty when the file holds nothing that needs an approval.
     pub effect: String,
 }
 
 impl Skipped {
-    /// The file or server as messages name it.
-    pub fn name(&self) -> String {
-        match &self.target {
-            Some(server) => format!("the repository's MCP server {server:?}"),
-            None => self.kind.project_file().unwrap_or_default().to_owned(),
-        }
-    }
-
     /// The message for a run's transcript. Agents read transcripts too, so it leaves the
     /// approve command to `dingo doctor`, which hides it inside a run.
     fn run_notice(&self) -> String {
-        let name = self.name();
+        let (name, effect) = (self.subject.name(), &self.effect);
         let why = match &self.reason {
             Reason::NotApproved => "is not approved",
             Reason::ChangedSinceApproval => "changed since it was approved",
             Reason::Unusable(why) => {
-                let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-                return format!(
-                    "{name} cannot be used: {}. {}.",
-                    self.effect,
-                    printable(&why)
-                );
+                return format!("{name} cannot be used: {effect}. {}.", printable(why));
             }
         };
-        format!(
-            "{name} {why}: {}. Only the user can approve it; `dingo doctor` shows how.",
-            self.effect
-        )
+        format!("{name} {why}: {effect}. Only the user can approve it; `dingo doctor` shows how.")
     }
 }
 
-/// Everything in `project_root` that is present but not approved, or broken. An entry with an
-/// empty `effect` changes nothing until the file gains a setting that needs approval.
+impl From<&SkippedMcpServer> for Skipped {
+    fn from(server: &SkippedMcpServer) -> Self {
+        let effect = match (server.config.disabled, server.shadows_user_server) {
+            (true, _) => "it does not switch off your own server of that name",
+            (false, true) => "it does not start, and your own server of that name is used",
+            (false, false) => "it does not start",
+        };
+        Self {
+            subject: Subject::McpServer(server.name.clone()),
+            reason: if server.changed {
+                Reason::ChangedSinceApproval
+            } else {
+                Reason::NotApproved
+            },
+            effect: effect.to_owned(),
+        }
+    }
+}
+
+/// `text`, cut to `max` characters.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        None => text.to_owned(),
+        Some((end, _)) => format!("{}…", &text[..end]),
+    }
+}
+
+/// One message for all of the repository's MCP servers that a run does not use.
+fn mcp_notice(servers: &[SkippedMcpServer]) -> Option<String> {
+    let mut ordered: Vec<_> = servers.iter().collect();
+    // The names that say most come first, so that the cap never hides them.
+    ordered.sort_by_key(|server| (!server.changed, !server.shadows_user_server));
+    let named: Vec<String> = ordered
+        .iter()
+        .take(MAX_NAMED_SERVERS)
+        .map(|server| {
+            let notes: Vec<&str> = [
+                (server.changed, "changed since it was approved"),
+                (server.shadows_user_server, "your own server is used"),
+            ]
+            .into_iter()
+            .filter_map(|(applies, note)| applies.then_some(note))
+            .collect();
+            let name = clip(&printable(&server.name), MAX_NAME_CHARS);
+            match notes.as_slice() {
+                [] => format!("\"{name}\""),
+                notes => format!("\"{name}\" ({})", notes.join(", ")),
+            }
+        })
+        .collect();
+    let more = match servers.len().checked_sub(named.len()) {
+        Some(more @ 1..) => format!(" and {more} more"),
+        _ => String::new(),
+    };
+    (!named.is_empty()).then(|| {
+        format!(
+            "the repository's MCP servers are not used until the user approves them (`dingo doctor` shows how): {}{more}.",
+            named.join(", ")
+        )
+    })
+}
+
+/// Everything in `project_root` that is present but not approved, or broken, and the user's
+/// own MCP files that are broken. An entry with an empty `effect` changes nothing until the
+/// file gains a setting that needs approval.
 pub fn skipped_in(project_root: &Path, home_dir: Option<&Path>, data_dir: &Path) -> Vec<Skipped> {
+    let (mut found, servers) = find(project_root, home_dir, data_dir);
+    found.extend(servers.iter().map(Skipped::from));
+    found
+}
+
+/// The files of [`skipped_in`], and apart from them its MCP servers.
+fn find(
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    data_dir: &Path,
+) -> (Vec<Skipped>, Vec<SkippedMcpServer>) {
     let mut found = Vec::new();
     // In the user's own home these files are the user's settings, which need no approval.
     let is_home = home_dir.is_some_and(|home| crate::config::same_file(home, project_root));
@@ -88,25 +171,19 @@ pub fn skipped_in(project_root: &Path, home_dir: Option<&Path>, data_dir: &Path)
         let (broken, effect) = effect_of(kind, project_root, home_dir, data_dir);
         if let Some(reason) = broken.map(Reason::Unusable).or(reason) {
             found.push(Skipped {
-                kind,
-                target: None,
+                subject: Subject::File(kind),
                 reason,
                 effect,
             });
         }
     }
-    let servers = discover_runnable_mcp_servers_with(home_dir, project_root, Some(data_dir));
-    found.extend(servers.skipped.into_iter().map(|server| Skipped {
-        kind: TrustKind::Mcp,
-        target: Some(server.name),
-        reason: Reason::NotApproved,
-        effect: if server.shadows_user_server {
-            "it does not start, and your own server of that name is used".to_owned()
-        } else {
-            "it does not start".to_owned()
-        },
+    let mcp = discover_runnable_mcp_servers_with(home_dir, project_root, Some(data_dir));
+    found.extend(mcp.broken.into_iter().map(|broken| Skipped {
+        subject: Subject::McpFile(broken.file),
+        reason: Reason::Unusable(broken.reason),
+        effect: "no MCP server it lists is used".to_owned(),
     }));
-    found
+    (found, mcp.skipped)
 }
 
 /// What stops working while `kind`'s file is not approved, and why it cannot be parsed if so.
@@ -173,13 +250,20 @@ pub(crate) fn run_notices(
     mode: PermissionMode,
 ) -> Vec<String> {
     let home = crate::config::user_home_dir();
-    let mut notices: Vec<String> = skipped_in(project_root, home.as_deref(), data_dir)
+    let (files, servers) = find(project_root, home.as_deref(), data_dir);
+    let mut notices: Vec<String> = files
         .iter()
         // Schedules and maintenance checks are not part of a run.
-        .filter(|s| !matches!(s.kind, TrustKind::Schedules | TrustKind::Maintenance))
+        .filter(|s| {
+            !matches!(
+                s.subject,
+                Subject::File(TrustKind::Schedules | TrustKind::Maintenance)
+            )
+        })
         .filter(|s| !s.effect.is_empty())
         .map(Skipped::run_notice)
         .collect();
+    notices.extend(mcp_notice(&servers));
     let (_, refused) =
         crate::config::role_permission_mode_with(project_root, home.as_deref(), role_name, mode);
     if let Some(role) = refused {
