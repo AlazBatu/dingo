@@ -273,6 +273,20 @@ fn a_read_only_role_limits_every_direct_command() {
     assert!(writable.is_empty(), "worker could write in {writable:#?}");
 }
 
+#[test]
+fn eval_follows_the_users_permission_policy() {
+    let sandbox = Sandbox::new();
+    sandbox.write("home/.dingo/permissions.toml", "mode = \"read-only\"\n");
+    sandbox.write(
+        "suite.toml",
+        "name = \"s\"\n[[case]]\nname = \"c\"\nprompt = \"p\"\n",
+    );
+    let out = sandbox.dingo(&["eval", "run", "../suite.toml", "--worker", "opencode"]);
+    let log = fs::read_to_string(sandbox.path("stub.log"))
+        .unwrap_or_else(|_| panic!("no worker started: {}", stderr(&out)));
+    assert!(log.contains("--agent plan"), "the worker ran as: {log}");
+}
+
 const RUN: [&str; 6] = [
     "run",
     "task",
