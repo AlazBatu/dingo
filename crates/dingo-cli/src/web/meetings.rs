@@ -654,6 +654,18 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
         missing.push("dictation-tinyasr");
     }
 
+    // Why recording cannot start, for the message on the page.
+    let blocked_by = if !SUPPORTED {
+        Some("platform")
+    } else if helper_path("meeting-capture").is_none() || helper_path("dictation-tinyasr").is_none()
+    {
+        Some("app")
+    } else if !asr_ok {
+        Some("language")
+    } else {
+        None
+    };
+
     let installed_languages: Vec<serde_json::Value> = voice_packs::installed_stt_languages()
         .into_iter()
         .map(|(code, label)| serde_json::json!({"code": code, "label": label}))
@@ -725,6 +737,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     serde_json::json!({
         "available": capture_ok && asr_ok,
         "missing": missing,
+        "blocked_by": blocked_by,
         "output_dir": cfg.output_dir.display().to_string(),
         "lang": cfg.lang,
         "bot_id": cfg.bot_id,
@@ -1107,6 +1120,9 @@ pub(super) fn update_settings(data_dir: &Path, body: &str) -> (u16, String) {
 }
 
 pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
+    if !SUPPORTED {
+        return (501, json_error("Meetings can be recorded on macOS only"));
+    }
     let Some(capture_bin) = helper_path("meeting-capture") else {
         return (503, json_error("Meeting capture helper is unavailable"));
     };

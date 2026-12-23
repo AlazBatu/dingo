@@ -2903,6 +2903,20 @@ def check_settings_and_mcp(page):
 
     # In-app Meetings tab reads saved Markdown transcripts, exposes native folder picker,
     # and hands off to a dedicated Meetings session with the transcript as a quote chip.
+    # Without a recorder the page says so. It used to ask for a language that was installed.
+    def without_recorder(route):
+        route.fulfill(json={"available": False, "blocked_by": "platform", "active": None, "recent_files": [],
+                            "installed_languages": [{"code": "tr", "label": "Turkish (tr)"}]})
+
+    page.route("**/api/meetings", without_recorder)
+    get("#tab-meetings").click()
+    expect(get("#meetings-reader")).to_contain_text("Recording works on macOS only")
+    expect(get("#meetings-reader")).not_to_contain_text("Speech language required")
+    expect(get("#meetings-reader").get_by_role("button", name="Open Voice settings")).to_have_count(0)
+    expect(get("#meeting-toggle-btn")).to_be_disabled()
+    page.unroute("**/api/meetings", without_recorder)
+    get("#tab-chat").dispatch_event("click")
+
     get("#tab-meetings").click()
     expect(get("#pane-meetings")).to_be_visible()
     expect(get("#meetings-list")).to_contain_text("Weekly Sync")
