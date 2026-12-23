@@ -29,7 +29,7 @@ use crate::workspace::{open_git_lock, WorkspaceError, MERGE_LOCK, WRITER_LOCK};
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// Where the content an undo replaces is kept, newest name last.
-const TRASH_PREFIX: &str = "refs/dingo/trash/undo-";
+pub(super) const TRASH_PREFIX: &str = "refs/dingo/trash/undo-";
 const TRASH_KEPT: usize = 50;
 
 fn refused<T>(why: impl Into<String>) -> Result<T, WorkspaceError> {
