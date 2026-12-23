@@ -2524,23 +2524,23 @@ fn tool_save_bot(input: &Value) -> Result<String, String> {
     }
     let existing = store.bot_snapshot(&id, None).ok();
     let base = existing.as_ref().map(|r| r.id);
-    let mut profile =
-        existing
-            .map(|r| r.profile)
-            .unwrap_or_else(|| crate::store::profiles::Profile {
-                name: String::new(),
-                role: "hunter".to_owned(),
-                avatar: "none".to_owned(),
-                color: "#4a9eff".to_owned(),
-                instructions: String::new(),
-                soul: String::new(),
-                skills: Vec::new(),
-                routing: crate::config::RoleModelConfig::default(),
-                ask: false,
-                read_only: false,
-                projects: Vec::new(),
-                archived: false,
-            });
+    let mut profile = existing.map(|r| r.profile).unwrap_or_else(|| {
+        let (avatar, color) = crate::store::profiles::random_look();
+        crate::store::profiles::Profile {
+            name: String::new(),
+            role: "hunter".to_owned(),
+            avatar,
+            color,
+            instructions: String::new(),
+            soul: String::new(),
+            skills: Vec::new(),
+            routing: crate::config::RoleModelConfig::default(),
+            ask: false,
+            read_only: false,
+            projects: Vec::new(),
+            archived: false,
+        }
+    });
     if let Some(name) = input.get("name").and_then(Value::as_str) {
         profile.name = name.trim().to_owned();
     }
@@ -2556,8 +2556,13 @@ fn tool_save_bot(input: &Value) -> Result<String, String> {
     if let Some(color) = input.get("color").and_then(Value::as_str) {
         profile.color = color.trim().to_owned();
     }
+    // Only a face the UI can draw replaces the current one; anything else a model
+    // invents ("fox", an emoji) would throw away the look the bot already has.
     if let Some(avatar) = input.get("avatar").and_then(Value::as_str) {
-        profile.avatar = avatar.trim().to_owned();
+        let avatar = avatar.trim();
+        if avatar.starts_with("face:") || avatar.starts_with("seed:") {
+            profile.avatar = avatar.to_owned();
+        }
     }
     if let Some(soul) = input.get("soul").and_then(Value::as_str) {
         profile.soul = soul.to_owned();
@@ -4290,7 +4295,7 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                     "role": { "type": "string" },
                     "instructions": { "type": "string" },
                     "color": { "type": "string" },
-                    "avatar": { "type": "string" },
+                    "avatar": { "type": "string", "description": "Omit: a new bot gets a random dingo face. Only a value read from list_bots is accepted." },
                     "soul": { "type": "string" },
                     "skills": { "type": "array", "items": { "type": "string" } },
                     "read_only": { "type": "boolean" },
@@ -4626,7 +4631,7 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
                 "role": { "type": "string" },
                 "instructions": { "type": "string" },
                 "color": { "type": "string" },
-                "avatar": { "type": "string" },
+                "avatar": { "type": "string", "description": "Omit: a new bot gets a random dingo face. Only a value read from list_bots is accepted." },
                 "soul": { "type": "string" },
                 "skills": { "type": "array", "items": { "type": "string" } },
                 "read_only": { "type": "boolean" },

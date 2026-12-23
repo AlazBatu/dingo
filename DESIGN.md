@@ -16,7 +16,7 @@ If a screen could belong to a 2015 phone app or a generic admin template, it is 
 2. **Written for a person.** Every word on screen makes sense to someone who has never read the code. No storage terms, IDs, enum names or raw errors.
 3. **One of each.** One button, one field, one menu, one window. If a new part looks almost like an existing one, use the existing one.
 4. **Depth comes from light.** Surfaces are told apart by tone, a lit top edge and a soft shadow. Lines only separate rows.
-5. **Gold is rare.** It marks the dingo, the current choice and the single main action. When everything is gold, nothing is.
+5. **Teal is rare.** It is the color of the logo. It marks the current choice, the single main action and work in progress. When everything is teal, nothing is. The dingoes' own colors never leave their tiles.
 
 ## Surfaces
 
@@ -36,8 +36,9 @@ Elevation is a token, declared once per element: `--control` for buttons, `--sha
 ## Color
 
 - `--text` for what matters, `--text-2` for body, `--muted` for support, `--faint` for captions. All four reach 4.5:1 on desk, sheet and card in both themes.
-- `--accent` fills the one main action. `--accent-text` is gold as text. `--focus` is the keyboard ring.
-- Red means failure or destruction, green means success. Never decoration.
+- `--accent` fills the one main action. `--accent-text` is teal as text: links and work in progress. `--focus` is the keyboard ring. A button is lit from above, so its label has to reach 4.5:1 on the lighter top edge too, also under the pointer.
+- `--amber` means something waits for the person: an approval, a branch ready to merge, a limit that runs low. It is a state, never a button.
+- Red means failure or destruction, green means success. Never decoration. Green leans to yellow so that it does not read as teal.
 - Color never carries meaning alone. Pair it with a word or a drawn icon.
 - An error is a calm card with a red icon and normal text. It is not a red wall.
 
@@ -67,7 +68,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 
 | You need | Use | Not |
 | --- | --- | --- |
-| The main action | `.btn-primary`, one per view | Two gold buttons side by side |
+| The main action | `.btn-primary`, one per view | Two filled buttons side by side |
 | Any other action | `.btn-secondary` | Bare text that happens to be clickable |
 | A minor action in a row | `.quiet-btn`, or an action that appears on hover and on focus | Three buttons on every row |
 | An icon action | `iconButton(cls, name)` with an `aria-label` | `×`, `▾` or an emoji typed as text |
@@ -114,7 +115,7 @@ Buttons press to `.96`. Name the properties that change. Under reduced motion, k
 - [ ] Someone outside the project would understand every word.
 - [ ] I looked at it with **real data**, in dark and in light, at 1360, 768 and 320 wide.
 - [ ] I saw it empty, loading and failed.
-- [ ] There is one gold button at most.
+- [ ] There is one filled button at most.
 - [ ] I reached and used everything with the keyboard, and could see where I was.
 - [ ] I added no new color, size, height or component. If I had to, I changed this file first.
 - [ ] `cargo test -p dingo-cli --test design_contract --test web_ui_contract` and `python3 crates/dingo-cli/tests/workspace.py` pass.
