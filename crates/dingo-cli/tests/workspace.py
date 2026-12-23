@@ -2567,6 +2567,48 @@ def check_edit_message(browser):
     page.close()
 
 
+def check_image_memory(browser):
+    """Images can be 10 MiB each, so a long chat must not keep them all."""
+    page = browser.new_page(viewport={"width": 1280, "height": 860})
+    page.set_default_timeout(5000)
+    count = 40
+    name = "shot{}.png".format
+    chat = [dict(seq=1, role="user", created_at_ms=NOW, event=dict(type="text_delta", user=True, text=" ".join(
+        f"[image: /Users/me/.local/share/dingo/attachments/zephyr/{name(i)}]" for i in range(count))))]
+    loads = {}
+    def intercept(route):
+        path = route.request.url.split("?")[0]
+        if path.endswith("/zephyr/events"):
+            return route.fulfill(json=dict(events=chat, truncated=False))
+        if "/api/attachments/" in path:
+            shot = path.rsplit("/", 1)[1]
+            loads[shot] = loads.get(shot, 0) + 1
+        return respond(route)
+    page.route("**/*", intercept)
+    page.goto(PRIVATE_LINK)
+    page.click('[data-run-id="zephyr"]')
+    thumbs = page.locator("#timeline .img-chip-thumb")
+    expect(thumbs).to_have_count(count)
+    page.wait_for_function("""() => [...document.querySelectorAll('#timeline .img-chip-thumb')]
+        .every(img => img.complete && img.naturalWidth)""")
+    released = thumbs.evaluate_all("""imgs => Promise.all(imgs.map(
+        img => fetch(img.src).then(() => false, () => true)))""")
+    assert all(released), f"{released.count(False)} of {count} blob URLs are still alive"
+
+    def loads_after_preview(index):
+        thumbs.nth(index).click()
+        full = page.locator("#modal-box .img-preview-full")
+        expect(full).to_have_js_property("naturalWidth", 1)
+        page.keyboard.press("Escape")
+        expect(page.locator("#modal-box")).to_be_hidden()
+        return loads[name(index)]
+    newest = loads[name(count - 1)]
+    assert loads_after_preview(count - 1) == newest, "a recent image is loaded once"
+    oldest = loads[name(0)]
+    assert loads_after_preview(0) == oldest + 1, "an old image is still cached"
+    page.close()
+
+
 def check_image_attachments(page):
     get = page.locator
     inp = get("#main-input")
@@ -3600,6 +3642,7 @@ def test_workspace():
         check_undo_message(page)
         check_edit_message(browser)
         check_image_attachments(page)
+        check_image_memory(browser)
         # @file autocomplete lists project files and inserts @path.
         get("#main-input").fill("@hooks")
         expect(get("#slash-popup")).to_be_visible()
