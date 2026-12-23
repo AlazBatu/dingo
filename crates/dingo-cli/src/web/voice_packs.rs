@@ -1167,6 +1167,10 @@ fn install_direct_asset(root: &Path, asset: &DirectAssetSpec, force: bool) -> Re
     Ok(())
 }
 
+// Exact version, checked against the API `tts_helper.py` uses. Its dependencies are
+// not pinned or hash-checked.
+const SUPERTONIC_REQUIREMENT: &str = "supertonic==1.3.1";
+
 fn install_supertonic() -> Result<(), String> {
     let venv = supertonic_venv_dir().ok_or_else(|| "HOME directory is not set".to_owned())?;
     let py = venv.join("bin/python");
@@ -1195,7 +1199,7 @@ fn install_supertonic() -> Result<(), String> {
     let pip = Command::new("uv")
         .args(["pip", "install", "--python"])
         .arg(&py)
-        .arg("supertonic")
+        .arg(SUPERTONIC_REQUIREMENT)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
