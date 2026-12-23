@@ -325,7 +325,7 @@ fn serve_with_stop(
             while active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            let err = access.restart(&listener);
+            let err = access.restart(&listener, data_dir);
             eprintln!("Dingo web UI could not restart: {err}");
         }
     }

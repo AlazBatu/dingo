@@ -174,8 +174,8 @@ impl WebAccess {
     }
 
     /// Replaces this process with the newest build, on the same port and with the
-    /// same key. Returns only when that failed.
-    pub(super) fn restart(self, listener: &TcpListener) -> std::io::Error {
+    /// same key and `data_dir`. Returns only when that failed.
+    pub(super) fn restart(self, listener: &TcpListener, data_dir: &Path) -> std::io::Error {
         let port = match listener.local_addr() {
             Ok(addr) => addr.port(),
             Err(err) => return err,
@@ -183,7 +183,7 @@ impl WebAccess {
         let Some(program) = self.host.restart_binary() else {
             return std::io::Error::other("cannot locate the dingo binary");
         };
-        let mut command = Command::new(program);
+        let mut command = crate::dingo_at(program, data_dir);
         command.args(["web", "--port", &port.to_string()]).env(
             KEY_STDIN_ENV,
             if self.host == WebHost::Desktop {
