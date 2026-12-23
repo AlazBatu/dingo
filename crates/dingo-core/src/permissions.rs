@@ -840,15 +840,19 @@ fn write_target_leaves_workspace(target: &str, root: &Path) -> bool {
     if path_escapes_workspace(target, root) {
         return true;
     }
-    let root_real = fs::canonicalize(root).unwrap_or_else(|_| {
-        resolve_symlink_path(root, 0).unwrap_or_else(|| clean_lexical_path(root))
-    });
-    let Some(resolved) = resolve_symlink_path(&absolute, 0) else {
+    let (Some(resolved), Some(root_real)) = (real_path(&absolute), real_path(root)) else {
         return true;
     };
     !resolved.starts_with(&root_real)
         || ControlPaths::default().contains(&absolute)
         || ControlPaths::default().contains(&resolved)
+}
+
+/// Where `path` really is, even when it does not exist yet, in the one spelling that two such
+/// paths can be compared in: Windows has several names for the same folder, such as
+/// `C:\Users\RUNNER~1` and `\\?\C:\Users\runneradmin`. `None` when it cannot be told.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    resolve_symlink_path(path, 0).map(|resolved| canonicalize_existing_prefix(&resolved))
 }
 
 /// Resolves every symlink component in `path` without requiring the target to exist.
@@ -896,7 +900,7 @@ fn resolve_symlink_path(path: &Path, depth: usize) -> Option<PathBuf> {
     Some(out)
 }
 
-/// `true` when `raw_path` resolves lexically outside `workspace_root`.
+/// `true` when `raw_path` is outside `workspace_root`, as written and in fact.
 fn path_escapes_workspace(raw_path: &str, workspace_root: &Path) -> bool {
     let path = Path::new(raw_path);
     let joined = if path.is_absolute() {
@@ -906,7 +910,13 @@ fn path_escapes_workspace(raw_path: &str, workspace_root: &Path) -> bool {
     };
     let cleaned = clean_lexical_path(&joined);
     let root_cleaned = clean_lexical_path(workspace_root);
-    !cleaned.starts_with(&root_cleaned)
+    if cleaned.starts_with(&root_cleaned) {
+        return false;
+    }
+    match (real_path(&joined), real_path(workspace_root)) {
+        (Some(real), Some(root)) => !real.starts_with(root),
+        _ => true,
+    }
 }
 
 /// Produces a concise one-line summary for approval banners and logs.
@@ -3972,6 +3982,28 @@ mod tests {
                 matches!(decide(outside), PermissionDecision::Ask(_)),
                 "expected ASK for: {outside}"
             );
+        }
+        // The same workspace under another name, such as a resolved symlink or `\\?\C:\`.
+        let plain = dir.to_string_lossy().replace('\\', "/");
+        let real = fs::canonicalize(&dir).unwrap();
+        for (root, target, allowed) in [
+            (&real, format!("{plain}/src/new.rs"), true),
+            (&real, format!("{plain}/../outside.rs"), false),
+            (&dir, "src/new.rs".to_owned(), true),
+        ] {
+            let calls = [
+                ("bash", json!({ "command": format!("touch '{target}'") })),
+                ("write", json!({ "path": target })),
+            ];
+            for (tool, input) in calls {
+                let decision = evaluate_permission_in_workspace(&policy, root, tool, &input);
+                assert_eq!(
+                    decision == PermissionDecision::Allow,
+                    allowed,
+                    "{tool} {target} in {}: {decision:?}",
+                    root.display()
+                );
+            }
         }
         // No workspace root: absolute, parent and unresolved targets still ask.
         for outside in ["echo x > /tmp/out", "touch ../x", "echo x > $OUT"] {
