@@ -466,7 +466,11 @@ fn a_broken_user_setting_refuses_the_run_and_names_the_file() {
             "[defaults]\nsandbox = \"workspace-write\"\n",
             "expected one of `off`, `workspace_write`, `read_only`",
         ),
-        ("permissions.toml", "mode = \"aks\"\n", "`aks`"),
+        (
+            "permissions.toml",
+            "mode = \"aks\"\n",
+            "line 1, column 8: unknown variant, expected",
+        ),
         ("hooks.toml", "[[hooks]\n", "hooks.toml"),
     ] {
         let sandbox = Sandbox::new();
@@ -477,8 +481,22 @@ fn a_broken_user_setting_refuses_the_run_and_names_the_file() {
         let path = format!("home/.dingo/{file}");
         sandbox.write(&path, body);
         for args in [
-            &["run", "task", "--worker", "opencode", "--no-tui"][..],
-            &["dispatch", "task", "--worker", "opencode", "--wait"],
+            &[
+                "run",
+                "task",
+                "--worker",
+                "opencode",
+                "--no-review",
+                "--no-tui",
+            ][..],
+            &[
+                "dispatch",
+                "task",
+                "--worker",
+                "opencode",
+                "--no-review",
+                "--wait",
+            ],
             &["goal", "task", "--verify", "true", "--worker", "opencode"],
             &["workflow", "task", "--name", "solo"],
         ] {
@@ -697,7 +715,14 @@ fn user_rules_that_cannot_work_refuse_the_run() {
     for (file, body, named) in broken {
         let sandbox = Sandbox::new();
         sandbox.write(&format!("home/.dingo/{file}"), body);
-        let refused = sandbox.dingo(&["run", "task", "--worker", "opencode", "--no-tui"]);
+        let refused = sandbox.dingo(&[
+            "run",
+            "task",
+            "--worker",
+            "opencode",
+            "--no-review",
+            "--no-tui",
+        ]);
         let err = stderr(&refused);
         assert!(!refused.status.success(), "started with {body}");
         assert!(err.contains(file) && err.contains(named), "{err}");
@@ -712,7 +737,14 @@ fn a_settings_folder_that_points_nowhere_refuses_the_run() {
     fs::remove_dir_all(sandbox.path("home/.dingo")).expect("remove settings");
     std::os::unix::fs::symlink(sandbox.path("unmounted"), sandbox.path("home/.dingo"))
         .expect("link settings");
-    let refused = sandbox.dingo(&["run", "task", "--worker", "opencode", "--no-tui"]);
+    let refused = sandbox.dingo(&[
+        "run",
+        "task",
+        "--worker",
+        "opencode",
+        "--no-review",
+        "--no-tui",
+    ]);
     assert!(!refused.status.success(), "ran without the user's settings");
     assert!(stderr(&refused).contains(".dingo"), "{}", stderr(&refused));
     let (status, detail, _) = sandbox.doctor(None, "user settings");
