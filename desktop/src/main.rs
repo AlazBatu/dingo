@@ -4,7 +4,9 @@ mod runtime;
 
 use std::env;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -286,32 +288,8 @@ fn launch(
         inner.port = Some(port);
     });
 
-    let mut command = build_web_command(&binary.path, port, &child_env);
-    // Pass the bot editor credential over a private pipe, never in argv or logs.
-    use std::io::Write;
-    let key = uuid::Uuid::new_v4();
-    command
-        .env("DINGO_EDITOR_STDIN", "1")
-        .stdin(std::process::Stdio::piped());
-    let child = command
-        .spawn()
-        .map_err(|error| classify_spawn_error(&error, &binary.path, binary.source))?;
-    let mut guard = ChildGuard::new(child);
-
-    if let Some(mut pipe) = guard.child_mut().stdin.take() {
-        writeln!(pipe, "{key}").map_err(|_| {
-            Failure::new(
-                "Bot düzenleme oturumu başlatılamadı.".to_owned(),
-                "Dingo sürümünü kontrol edin.".to_owned(),
-            )
-        })?;
-    }
-    if let Some(stdout) = guard.child_mut().stdout.take() {
-        let _ = spawn_log_reader(stdout, Arc::clone(log));
-    }
-    if let Some(stderr) = guard.child_mut().stderr.take() {
-        let _ = spawn_log_reader(stderr, Arc::clone(log));
-    }
+    let command = build_web_command(&binary.path, port, &child_env);
+    let (mut guard, key) = start_sidecar(command, &binary, log)?;
 
     {
         let mut inner = lock_inner(shared);
@@ -324,23 +302,7 @@ fn launch(
         inner.stage = "waiting".to_owned();
     }
 
-    let outcome = wait_until_ready(
-        WAIT_TIMEOUT,
-        POLL_INTERVAL,
-        || reports_listening(&log_text(log), port),
-        || {
-            let mut inner = lock_inner(shared);
-            if inner.generation != generation {
-                return false;
-            }
-            match inner.child.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(None)),
-                None => false,
-            }
-        },
-    );
-
-    match outcome {
+    match wait_for_sidecar(shared, generation, log, port) {
         WaitOutcome::Ready => {
             if !attempt_is_current(shared, generation) {
                 return Ok(());
@@ -390,6 +352,62 @@ fn launch(
              ayrıntıları paylaşın.",
         )),
     }
+}
+
+/// Starts `dingo web` with a new access key. The key goes over a private pipe,
+/// never in argv or logs, because other accounts can read those.
+fn start_sidecar(
+    mut command: Command,
+    binary: &ResolvedBinary,
+    log: &Arc<Mutex<LogBuffer>>,
+) -> Result<(ChildGuard, uuid::Uuid), Failure> {
+    let key = uuid::Uuid::new_v4();
+    let child = command
+        .env("DINGO_EDITOR_STDIN", "desktop")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|error| classify_spawn_error(&error, &binary.path, binary.source))?;
+    let mut guard = ChildGuard::new(child);
+
+    if let Some(mut pipe) = guard.child_mut().stdin.take() {
+        writeln!(pipe, "{key}").map_err(|_| {
+            Failure::new(
+                "Bot düzenleme oturumu başlatılamadı.".to_owned(),
+                "Dingo sürümünü kontrol edin.".to_owned(),
+            )
+        })?;
+    }
+    if let Some(stdout) = guard.child_mut().stdout.take() {
+        let _ = spawn_log_reader(stdout, Arc::clone(log));
+    }
+    if let Some(stderr) = guard.child_mut().stderr.take() {
+        let _ = spawn_log_reader(stderr, Arc::clone(log));
+    }
+    Ok((guard, key))
+}
+
+/// Waits until the running sidecar reports that it owns `port`.
+fn wait_for_sidecar(
+    shared: &Shared,
+    generation: u64,
+    log: &Arc<Mutex<LogBuffer>>,
+    port: u16,
+) -> WaitOutcome {
+    wait_until_ready(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        || reports_listening(&log_text(log), port),
+        || {
+            let mut inner = lock_inner(shared);
+            if inner.generation != generation {
+                return false;
+            }
+            match inner.child.as_mut() {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            }
+        },
+    )
 }
 
 fn attempt_is_current(shared: &Shared, generation: u64) -> bool {
@@ -500,6 +518,79 @@ mod tests {
         assert!(failed.contains("try again"));
         assert!(failed.contains("sqlite error: disk full"));
         assert!(failed.contains("uygulamaya gömülü"));
+    }
+
+    /// A sidecar that runs `script` in place of the real `dingo web --port <port>`.
+    /// Returns how the wait for it ended, its output and the key it was given.
+    #[cfg(unix)]
+    fn start_fake_sidecar(name: &str, script: &str, port: u16) -> (WaitOutcome, String, String) {
+        let dir = env::temp_dir().join(format!("dingo-sidecar-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `sh web --port <port>` reads this file from the working directory.
+        std::fs::write(dir.join("web"), script).unwrap();
+        let binary = ResolvedBinary::new(PathBuf::from("/bin/sh"), BinarySource::Bundled);
+        let child_env = ChildEnvironment {
+            path: OsString::from("/usr/bin:/bin"),
+            working_dir: Some(dir.clone()),
+            git: None,
+        };
+
+        let log = Arc::new(Mutex::new(LogBuffer::new(LOG_CAPACITY)));
+        let command = build_web_command(&binary.path, port, &child_env);
+        let (guard, key) = start_sidecar(command, &binary, &log).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Inner::default()));
+        lock_inner(&shared).child = Some(guard);
+        let outcome = wait_for_sidecar(&shared, 0, &log, port);
+
+        stop_child(&shared);
+        let _ = std::fs::remove_dir_all(dir);
+        let output = log_text(&log);
+        (outcome, output, key.to_string())
+    }
+
+    /// Between the port scan and the sidecar's bind, another account can take the
+    /// port. The window must then not open, because its URL carries the key.
+    #[cfg(unix)]
+    #[test]
+    fn a_stranger_who_answers_on_the_port_does_not_make_the_sidecar_ready() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CONTACTS: AtomicUsize = AtomicUsize::new(0);
+        let stranger = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stranger.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut client in stranger.incoming().flatten() {
+                CONTACTS.fetch_add(1, Ordering::SeqCst);
+                let _ = client.read(&mut [0; 1024]);
+                let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let (outcome, output, _) = start_fake_sidecar(
+            "refused",
+            "echo \"error: cannot bind 127.0.0.1:$2: Address already in use\" >&2\n\
+             sleep 0.5\nexit 1\n",
+            port,
+        );
+
+        assert_eq!(outcome, WaitOutcome::Aborted, "{output}");
+        assert_eq!(CONTACTS.load(Ordering::SeqCst), 0, "the stranger was asked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sidecar_gets_its_key_on_stdin_and_reports_its_own_port() {
+        let (outcome, output, key) = start_fake_sidecar(
+            "ready",
+            "read -r key\necho \"key=$key argv=$* parent=$DINGO_EDITOR_STDIN\"\n\
+             echo \"Dingo web UI listening on http://127.0.0.1:$2/ (Ctrl-C to stop)\"\n\
+             exec sleep 30\n",
+            7878,
+        );
+
+        assert_eq!(outcome, WaitOutcome::Ready, "{output}");
+        let first = output.lines().next().unwrap();
+        assert_eq!(first, format!("key={key} argv=--port 7878 parent=desktop"));
     }
 
     #[test]

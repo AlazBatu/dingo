@@ -414,16 +414,17 @@ pub fn find_free_port() -> io::Result<u16> {
 /// Probes `start..start + attempts` sequentially and falls back to an
 /// OS-assigned ephemeral port only when the whole range is busy.
 pub fn select_web_port(start: u16, attempts: u16) -> io::Result<u16> {
-    for offset in 0..attempts {
-        let Some(port) = start.checked_add(offset) else {
-            break;
-        };
-        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-            drop(listener);
-            return Ok(port);
-        }
+    let is_free = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+    match first_free_port(start, attempts, is_free) {
+        Some(port) => Ok(port),
+        None => find_free_port(),
     }
-    find_free_port()
+}
+
+fn first_free_port(start: u16, attempts: u16, is_free: impl Fn(u16) -> bool) -> Option<u16> {
+    (0..attempts)
+        .map_while(|offset| start.checked_add(offset))
+        .find(|port| is_free(*port))
 }
 
 pub fn web_url(port: u16) -> String {
@@ -830,8 +831,12 @@ mod tests {
 
     #[test]
     fn web_port_prefers_first_free_candidate() {
-        let port = find_free_port().unwrap();
-        assert_eq!(select_web_port(port, WEB_PORT_SCAN_ATTEMPTS).unwrap(), port);
+        // Real ports would race with the other tests, which also take free ones.
+        let attempts = WEB_PORT_SCAN_ATTEMPTS;
+        assert_eq!(first_free_port(7878, attempts, |_| true), Some(7878));
+        assert_eq!(first_free_port(7878, attempts, |p| p >= 7880), Some(7880));
+        assert_eq!(first_free_port(7878, attempts, |p| p >= 7894), None);
+        assert_eq!(first_free_port(u16::MAX, attempts, |_| false), None);
     }
 
     #[test]
@@ -841,7 +846,6 @@ mod tests {
 
         let next = select_web_port(busy, WEB_PORT_SCAN_ATTEMPTS).unwrap();
         assert_ne!(next, busy);
-        TcpListener::bind((Ipv4Addr::LOCALHOST, next)).unwrap();
 
         let fallback = select_web_port(busy, 1).unwrap();
         assert_ne!(fallback, 0);
@@ -1209,7 +1213,8 @@ mod tests {
 
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "child process {pid} should be terminated");
-        assert_eq!(ACTIVE_CHILD_PROCESS_GROUP.load(Ordering::SeqCst), 0);
+        // Another test can have a child of its own by now.
+        assert_ne!(ACTIVE_CHILD_PROCESS_GROUP.load(Ordering::SeqCst), pid);
     }
 
     #[cfg(unix)]
