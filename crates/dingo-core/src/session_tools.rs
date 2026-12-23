@@ -73,7 +73,7 @@ pub fn schemas() -> Value {
            "role":{"type":"string","description":"Pack role: Hunter, Scout, Watchdog (or a custom role name)."},
            "instructions":{"type":"string"},
            "color":{"type":"string"},
-           "avatar":{"type":"string"},
+           "avatar":{"type":"string","description":"Omit: a new bot gets a random dingo face. Only a value read from list_bots is accepted."},
            "soul":{"type":"string"},
            "skills":{"type":"array","items":{"type":"string"}},
            "read_only":{"type":"boolean"},
@@ -696,6 +696,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created["status"], "active");
+        let face = created["profile"]["avatar"].as_str().unwrap().to_owned();
+        assert!(
+            face.starts_with("seed:") && face[5..].parse::<u32>().is_ok(),
+            "a bot Alpha creates is born with a random face: {face}"
+        );
+
+        // A look the UI cannot draw must not replace the one the bot has.
+        let edit = |avatar: &str| -> Value {
+            let args = json!({"id":"ops","avatar":avatar});
+            serde_json::from_str(&call(&scope.0, "save_bot", &args, &live_mode(None)).unwrap())
+                .unwrap()
+        };
+        assert_eq!(edit("fox emoji")["profile"]["avatar"], face.as_str());
+        let chosen = "face:round.up.fold.mask.-.round.collar.-.2";
+        assert_eq!(edit(chosen)["profile"]["avatar"], chosen);
 
         let delete = json!({"id":"ops"});
         assert!(operation("delete_bot", &json!({"id":"ops","force":true})).is_err());
