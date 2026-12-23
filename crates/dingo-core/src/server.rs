@@ -6675,6 +6675,87 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A repo under `root` with one branch that is ready to merge, recorded in `store`.
+    fn add_queued_project(root: &Path, name: &str, store: &SqliteStore) -> PathBuf {
+        let repo = root.join(name);
+        init_test_repo(&repo);
+        let worktree = root.join(format!("wt-{name}"));
+        add_test_worktree(&repo, &worktree, "dingo/feature");
+        commit_test_file(&worktree, "feature.txt", "feature\n");
+        let run = queueable_run(name, &repo, &worktree, "dingo/feature", "main");
+        store.insert_run(&run).expect("insert run");
+        repo
+    }
+
+    #[test]
+    fn merge_queue_preview_says_which_checks_will_not_run() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-blocked-{}", Uuid::new_v4()));
+        let store = SqliteStore::open(&root.join("data/state.db")).expect("store");
+        for (name, config) in [
+            ("unapproved", "[verify]\ncommands = [\"make evil\"]\n"),
+            ("broken", "[verify\n"),
+            ("plain", ""),
+        ] {
+            let repo = add_queued_project(&root, name, &store);
+            fs::create_dir_all(repo.join(".dingo")).expect("mkdir");
+            fs::write(repo.join(".dingo/config.toml"), config).expect("config");
+        }
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let candidates = collect_merge_candidates(&root.join("data"), &broker).expect("preview");
+        let preview = |name: &str| {
+            let found = candidates.iter().find(|c| c.run_id == name);
+            serde_json::to_value(found.expect("candidate")).expect("wire format")
+        };
+        let unapproved = preview("unapproved");
+        assert_eq!(unapproved["verify_commands"], serde_json::json!([]));
+        let reason = unapproved["verify_blocked"].as_str().expect("reason");
+        assert!(reason.contains("dingo trust approve config"), "{reason}");
+        assert!(preview("broken")["verify_blocked"].is_string());
+        assert!(preview("plain")["verify_blocked"].is_null());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_merge_queue_merges_past_a_blocked_project_and_names_it() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-past-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let store = SqliteStore::open(&data_dir.join("state.db")).expect("store");
+        let blocked = add_queued_project(&root, "a-blocked", &store);
+        let good = add_queued_project(&root, "b-good", &store);
+        fs::create_dir_all(blocked.join(".dingo")).expect("mkdir");
+        fs::write(
+            blocked.join(".dingo/config.toml"),
+            "[verify]\ncommands = [\"true\"]\n",
+        )
+        .expect("config");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: Arc::new(tx) });
+        execute_merge_queue(&data_dir, &broker, false, None).expect("the queue runs");
+
+        assert!(good.join("feature.txt").exists());
+        assert!(!blocked.join("feature.txt").exists());
+        let status = |id: &str| store.get_run(id).unwrap().unwrap().status;
+        assert_eq!(status("b-good"), RunStatus::Completed);
+        assert_eq!(status("a-blocked"), RunStatus::ReadyForMerge);
+        let reply: ServerEnvelope = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        let ServerMessage::MergeQueueCompleted { summary } = reply.message else {
+            panic!("unexpected reply {reply:?}");
+        };
+        assert!(summary.contains("merged=1"), "{summary}");
+        assert!(summary.contains("not_verified=1"), "{summary}");
+        assert!(
+            summary.contains(blocked.to_str().expect("utf-8 path")),
+            "{summary}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn merge_queue_preview_filters_ghost_and_empty_branches() {
         let root = std::env::temp_dir().join(format!("dingo-mq-ghost-{}", uuid::Uuid::new_v4()));

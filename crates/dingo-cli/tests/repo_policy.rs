@@ -3,12 +3,18 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dingo_core::store::{RunRecord, SqliteStore};
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The documented exit code for work whose verification did not run.
+const NOT_VERIFIED: i32 = 7;
 
 /// A git repo, a user home, and a Dingo data dir under one temporary root.
 struct Sandbox {
@@ -158,18 +164,20 @@ fn repo_verify_commands_run_only_after_config_approval() {
     let run = ["run", "task", "--worker", "opencode", "--no-review"];
     let run = sandbox.dingo(&[&run[..], &["--no-tui", "--json"]].concat());
     assert!(
-        stdout(&run).contains("run `dingo trust approve config` from"),
+        String::from_utf8_lossy(&run.stdout).contains("run `dingo trust approve config` from"),
         "the transcript tells the user how to approve"
     );
 
     let queue = sandbox.dingo(&["merge-queue", "--json"]);
-    assert!(!queue.status.success(), "merge queue must refuse");
+    assert_eq!(queue.status.code(), Some(NOT_VERIFIED), "{queue:?}");
     assert!(!marker.exists());
-    assert!(
-        stderr(&queue).contains("dingo trust approve config"),
-        "{}",
-        stderr(&queue)
-    );
+    let report: serde_json::Value = serde_json::from_slice(&queue.stdout).expect("queue JSON");
+    assert_eq!(report["failed"], true, "{report}");
+    for outcome in report["outcomes"].as_array().expect("outcomes") {
+        assert_eq!(outcome["status"], "not_verified", "{report}");
+        let detail = outcome["detail"].as_str().expect("detail");
+        assert!(detail.contains("dingo trust approve config"), "{report}");
+    }
 
     let goal = sandbox.dingo(&["goal", "task", "--allow-no-verify", "--worker", "opencode"]);
     assert!(!goal.status.success(), "goal must not count it as verified");
@@ -180,6 +188,41 @@ fn repo_verify_commands_run_only_after_config_approval() {
     let result = sandbox.run(&[]);
     assert!(marker.exists(), "an approved verify command must run");
     assert_eq!(result["verifications"][0]["passed"], true, "{result}");
+}
+
+#[test]
+fn skipped_verification_has_its_own_exit_code() {
+    let sandbox = Sandbox::new();
+    let commands = "[verify]\ncommands = [\"true\"]\n";
+    sandbox.write("repo/.dingo/config.toml", commands);
+    sandbox.commit_config("repo");
+    let dispatch = ["dispatch", "task", "--worker", "opencode", "--no-review"];
+    let dispatch = [&dispatch[..], &["--wait"]].concat();
+    let compare = ["compare", "task", "--workers", "opencode", "--no-review"];
+    let compare_json = [&compare[..], &["--json"]].concat();
+    let commands = [&RUN[..], &dispatch, &compare, &compare_json];
+
+    for args in commands {
+        let out = sandbox.dingo(args);
+        assert_eq!(out.status.code(), Some(NOT_VERIFIED), "{args:?}: {out:?}");
+    }
+    let out = sandbox.dingo(&compare);
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(report.contains("verification did not run"), "{report}");
+    let out = sandbox.dingo(&compare_json);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("compare JSON");
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["results"][0]["verification"], "not_run", "{report}");
+
+    stdout(&sandbox.dingo(&["trust", "approve", "config"]));
+    for args in commands {
+        let out = sandbox.dingo(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    }
+    let out = sandbox.dingo(&compare_json);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("compare JSON");
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["results"][0]["verification"], "passed", "{report}");
 }
 
 #[test]
@@ -397,6 +440,132 @@ fn merge_queue_verifies_inside_the_users_sandbox() {
     assert!(!marker.exists(), "a check wrote outside the sandbox");
     let report = String::from_utf8_lossy(&queue.stdout);
     assert!(report.contains("[VERIFY FAILED]"), "{queue:?}");
+}
+
+#[test]
+fn merge_queue_skips_a_blocked_project_and_merges_the_rest() {
+    let sandbox = Sandbox::new();
+    // Projects merge in path order, so both blocked ones come before `repo`.
+    for (repo, config) in [
+        ("a-broken", "[verify\n"),
+        ("b-unapproved", "[verify]\ncommands = [\"true\"]\n"),
+        ("repo", ""),
+    ] {
+        fs::create_dir_all(sandbox.path(repo).join(".dingo")).expect("create repo");
+        if repo != "repo" {
+            sandbox.init_repo(repo);
+        }
+        let out = sandbox.command(repo, &RUN).output().expect("run dingo");
+        assert!(out.status.success(), "{repo}: {}", stderr(&out));
+        sandbox.write(&format!("{repo}/.dingo/config.toml"), config);
+        sandbox.commit_config(repo);
+    }
+
+    let queue = sandbox.dingo(&["merge-queue"]);
+    assert_eq!(queue.status.code(), Some(NOT_VERIFIED), "{queue:?}");
+    let report = String::from_utf8_lossy(&queue.stdout).into_owned();
+    assert!(report.contains("[MERGED]"), "{report}");
+    for repo in ["a-broken", "b-unapproved"] {
+        assert!(!sandbox.path(repo).join("work.txt").exists(), "{repo}");
+        let path = fs::canonicalize(sandbox.path(repo)).expect("repo path");
+        assert!(
+            report.lines().any(|line| line.contains("[NOT VERIFIED]")
+                && line.contains(path.to_str().expect("utf-8 path"))),
+            "{repo} is not named: {report}"
+        );
+    }
+    assert!(sandbox.path("repo/work.txt").exists(), "{report}");
+}
+
+#[test]
+fn merge_queue_reports_each_project_as_it_finishes() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.path("slow/.dingo")).expect("create second repo");
+    sandbox.init_repo("slow");
+    assert!(sandbox.dingo(&RUN).status.success());
+    let first = sandbox.command("slow", &RUN).output().expect("run dingo");
+    assert!(first.status.success());
+    // The check of the later project passes only once the earlier merge was reported.
+    let reported = sandbox.path("reported");
+    let wait = format!(
+        "for i in $(seq 100); do test -e '{}' && exit 0; sleep 0.1; done; exit 1",
+        reported.display()
+    );
+    let config = format!("[verify]\ncommands = [{wait:?}]\n");
+    sandbox.write("slow/.dingo/config.toml", &config);
+    sandbox.commit_config("slow");
+    let approve = sandbox.command("slow", &["trust", "approve", "config"]);
+    stdout(&{ approve }.output().expect("approve"));
+
+    let mut queue = sandbox
+        .command("repo", &["merge-queue"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start merge queue");
+    let mut lines = BufReader::new(queue.stdout.take().expect("stdout")).lines();
+    let line = lines.next().expect("a report line").expect("read report");
+    assert!(line.contains("[MERGED]"), "{line}");
+    let store = SqliteStore::open(&sandbox.path("data/state.db")).expect("open store");
+    let runs = store.list_runs(10).expect("list runs");
+    let recorded = |run: &RunRecord| run.worktree_path.is_none();
+    assert_eq!(runs.iter().filter(|run| recorded(run)).count(), 1);
+    fs::write(&reported, "").expect("release the slow check");
+
+    let line = lines.next().expect("a report line").expect("read report");
+    assert!(line.contains("[MERGED]"), "the slow project: {line}");
+    assert!(queue.wait().expect("wait").success());
+}
+
+#[test]
+fn merge_queue_does_not_merge_a_branch_whose_worktree_is_gone_unverified() {
+    let sandbox = Sandbox::new();
+    let delete_worktree = |result: &serde_json::Value| {
+        let worktree = result["worktree_path"].as_str().expect("worktree path");
+        fs::remove_dir_all(worktree).expect("delete worktree");
+    };
+    let result = sandbox.run(&[]);
+    sandbox.write(
+        "repo/.dingo/config.toml",
+        "[verify]\ncommands = [\"true\"]\n",
+    );
+    sandbox.commit_config("repo");
+    stdout(&sandbox.dingo(&["trust", "approve", "config"]));
+    delete_worktree(&result);
+
+    let queue = sandbox.dingo(&["merge-queue"]);
+    assert_eq!(queue.status.code(), Some(NOT_VERIFIED), "{queue:?}");
+    let report = String::from_utf8_lossy(&queue.stdout).into_owned();
+    assert!(report.contains("[NOT VERIFIED]"), "{report}");
+    assert!(!sandbox.path("repo/work.txt").exists(), "{report}");
+
+    // Without checks there is nothing to skip.
+    sandbox.write("repo/.dingo/config.toml", "");
+    sandbox.commit_config("repo");
+    stdout(&sandbox.dingo(&["merge-queue"]));
+    assert!(sandbox.path("repo/work.txt").exists());
+}
+
+#[test]
+fn merge_queue_reaches_runs_older_than_the_latest_hundred() {
+    let sandbox = Sandbox::new();
+    sandbox.run(&[]);
+    let store = SqliteStore::open(&sandbox.path("data/state.db")).expect("open store");
+    let queued = store.list_runs(1).expect("list runs").remove(0);
+    for index in 0..150 {
+        let newer = RunRecord {
+            id: format!("newer-{index}"),
+            worktree_path: None,
+            branch_name: None,
+            base_branch: None,
+            created_at_ms: queued.created_at_ms + 1 + index,
+            ..queued.clone()
+        };
+        store.insert_run(&newer).expect("insert newer run");
+    }
+
+    let queue = sandbox.dingo(&["merge-queue"]);
+    assert!(stdout(&queue).contains("[MERGED]"), "{queue:?}");
+    assert!(sandbox.path("repo/work.txt").exists());
 }
 
 /// An MCP server that starts, creates `marker`, and offers one tool.
