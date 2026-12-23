@@ -224,6 +224,37 @@ fn repo_role_cannot_raise_the_users_permission_mode() {
     assert!(auto, "the user's own role grants write: {err}");
 }
 
+#[test]
+fn a_read_only_role_limits_every_direct_command() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "home/.dingo/roles/hunter.md",
+        "---\nname: hunter\ndescription: d\npermission: read-only\n---\n\nLook only.\n",
+    );
+    fs::create_dir_all(sandbox.path("repo/.dingo/workflows")).expect("workflows dir");
+    sandbox.write(
+        "repo/.dingo/workflows/solo.toml",
+        "name = \"solo\"\ndescription = \"d\"\n[[steps]]\nid = \"a\"\nrole = \"hunter\"\n\
+         worker = \"opencode\"\nprompt_template = \"{task}\"\n",
+    );
+    let writable: Vec<&str> = [
+        "run task --worker opencode --no-review --no-tui",
+        "goal task --allow-no-verify --max-iter 1 --worker opencode",
+        "workflow task --name solo",
+        "compare task --workers opencode --no-review",
+    ]
+    .into_iter()
+    .filter(|args| {
+        let _ = fs::remove_file(sandbox.path("stub.log"));
+        let out = sandbox.dingo(&args.split(' ').collect::<Vec<_>>());
+        let log = fs::read_to_string(sandbox.path("stub.log"))
+            .unwrap_or_else(|_| panic!("`{args}` started no worker: {}", stderr(&out)));
+        !log.contains("--agent plan")
+    })
+    .collect();
+    assert!(writable.is_empty(), "worker could write in {writable:#?}");
+}
+
 /// An MCP server that starts, creates `marker`, and offers one tool.
 fn mcp_server_script(marker: &std::path::Path) -> String {
     format!(
