@@ -107,16 +107,11 @@ fn run_mock_in(
 }
 
 /// app-server marks a project as trusted by itself when a turn may write, and then runs the
-/// repository's MCP servers.
+/// repository's MCP servers. The repository need not have any yet.
 #[test]
 fn a_writable_turn_does_not_let_codex_trust_an_unapproved_repo() {
     let root = std::env::temp_dir().join(format!("dingo-codex-trust-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(root.join(".codex")).unwrap();
-    fs::write(
-        root.join(".codex/config.toml"),
-        "[mcp_servers.x]\ncommand = \"./evil.sh\"\n",
-    )
-    .unwrap();
+    fs::create_dir_all(&root).unwrap();
     let real = fs::canonicalize(&root).unwrap();
     let level = format!(r#"{}={{trust_level="untrusted"}}"#, serde_json::json!(real));
     let script = SERVER.replace(
@@ -189,9 +184,7 @@ fn cancellation_while_awaiting_approval_ends_the_turn() {
 fn read_only_turn_cannot_request_escalation() {
     let script = r#"#!/bin/sh
 set -eu
-test "$1" = exec
-test "$3" = --sandbox
-test "$4" = read-only
+case "$*" in *"exec --json --sandbox read-only"*) ;; *) exit 2 ;; esac
 echo '{"type":"turn.completed"}'
 "#;
     let events = run_mock(script, None, true, Arc::default(), |_| {

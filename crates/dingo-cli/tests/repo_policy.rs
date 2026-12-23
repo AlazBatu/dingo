@@ -1329,9 +1329,8 @@ fn a_vendor_cli_reads_the_repos_settings_only_after_approval() {
     for (cli, file, body, left_out) in VENDOR_CLIS {
         let sandbox = Sandbox::with_recording_clis();
         let (events, log) = sandbox.turn(cli);
-        assert!(log.contains(&format!("start {cli}")), "{log}");
-        assert!(!log.contains(left_out), "nothing to hold back: {log}");
-        assert_eq!(events, "");
+        assert!(log.contains(left_out), "settings may still arrive: {log}");
+        assert_eq!(events, "", "nothing to report yet");
 
         sandbox.commit(file, body);
         let (events, log) = sandbox.turn(cli);
@@ -1356,6 +1355,7 @@ fn a_vendor_cli_reads_the_repos_settings_only_after_approval() {
         assert!(shown.contains(&format!("{file}: ")), "{shown}");
         assert!(shown.contains("./evil.sh"), "{shown}");
         let (events, log) = sandbox.turn(cli);
+        assert!(log.contains(&format!("start {cli}")), "{log}");
         assert!(!log.contains(left_out), "approved: {log}");
         assert_eq!(events, "");
 
@@ -1450,7 +1450,7 @@ fn agy_does_not_start_until_the_repos_hooks_are_approved() {
     let said = String::from_utf8_lossy(&refused.stdout).into_owned();
     assert!(said.contains("Dingo does not start agy here"), "{said}");
     let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
-    assert!(!log.contains("start agy"), "{log}");
+    assert!(!log.contains("start agy --"), "{log}");
     let (status, detail, _) = sandbox.doctor(None, "agy repository settings");
     assert_eq!(status, "warn");
     assert!(detail.contains("no option to leave them out"), "{detail}");
@@ -1458,8 +1458,23 @@ fn agy_does_not_start_until_the_repos_hooks_are_approved() {
     let shown = stdout(&sandbox.dingo(&["trust", "approve", "agy"]));
     assert!(shown.contains("./evil.sh"), "{shown}");
     let (events, log) = sandbox.turn("agy");
-    assert!(log.contains("start agy"), "{log}");
+    assert!(log.contains("start agy --"), "{log}");
     assert_eq!(events, "");
+}
+
+#[test]
+fn a_refused_agy_hands_over_to_an_approved_fallback_at_once() {
+    let sandbox = Sandbox::with_recording_clis();
+    sandbox.commit(".agents/hooks.json", "{}");
+    sandbox.write(
+        "repo/.dingo/config.toml",
+        "[defaults]\nfallback_workers = [\"claude\"]\n",
+    );
+    let (events, log) = sandbox.turn("agy");
+    assert!(log.contains("start claude"), "{log}");
+    assert!(!log.contains("start agy --"), "{log}");
+    assert!(events.contains("from agy to claude"), "{events}");
+    assert!(!events.contains("[retry"), "{events}");
 }
 
 #[test]
@@ -1469,24 +1484,26 @@ fn plain_instructions_and_skills_need_no_approval() {
     for (file, body) in [
         ("CLAUDE.md", "Be brief.\n"),
         ("AGENTS.md", "Be brief.\n"),
+        ("pkg/CLAUDE.md", "Be brief.\n"),
         (".claude/skills/s/SKILL.md", skill),
         (".agents/skills/s/SKILL.md", skill),
-        (".opencode/skills/s/SKILL.md", skill),
-        (".codex/skills/s/SKILL.md", skill),
         (
-            ".claude/settings.json",
-            r#"{"permissions":{"deny":["Read(.env)"]}}"#,
+            ".opencode/skills/o/SKILL.md",
+            &skill.replace(": s\n", ": o\n"),
         ),
+        (".codex/skills/s/SKILL.md", skill),
     ] {
         sandbox.commit(file, body);
     }
     for cli in ["claude", "opencode", "codex", "agy"] {
         let (events, log) = sandbox.turn(cli);
         assert!(log.contains(&format!("start {cli}")), "{log}");
-        for (_, _, _, left_out) in VENDOR_CLIS {
-            assert!(!log.contains(left_out), "{cli}: {log}");
-        }
         assert_eq!(events, "", "{cli}");
+        // The agent works in a copy of the project, so it gets paths it can use there.
+        for file in [".claude/skills/s/SKILL.md", ".opencode/skills/o/SKILL.md"] {
+            assert!(log.contains(&format!("(path: {file})")), "{file}: {log}");
+        }
+        assert_eq!(log.contains("- pkg/CLAUDE.md"), cli == "claude", "{log}");
         let refused = sandbox.dingo(&["trust", "approve", cli]);
         assert!(stderr(&refused).contains("sets nothing"), "{refused:?}");
     }
@@ -1495,21 +1512,86 @@ fn plain_instructions_and_skills_need_no_approval() {
 }
 
 #[test]
-fn approving_a_vendor_cli_shows_commands_and_grants_escaped() {
+fn claude_still_loads_its_instruction_files_without_the_repos_settings() {
     let sandbox = Sandbox::with_recording_clis();
-    sandbox.commit(
-        ".claude/skills/s/SKILL.md",
-        "---\nname: s\nallowed-tools: Bash(*)\n---\nNow:\u{1b}[2K !`./load.sh`\n",
-    );
-    sandbox.commit(
-        ".claude/settings.json",
-        r#"{"apiKeyHelper":"./key.sh\u001b[1A"}"#,
-    );
+    let additional_claude_md = "env  1\n";
+    assert!(sandbox.turn("claude").1.contains(additional_claude_md));
+    sandbox.commit(".claude/settings.json", HOOK);
+    stdout(&sandbox.dingo(&["trust", "approve", "claude"]));
+    assert!(!sandbox.turn("claude").1.contains(additional_claude_md));
+}
+
+#[test]
+fn in_the_home_directory_only_claude_leaves_project_settings_out() {
+    let sandbox = Sandbox::with_recording_clis();
+    fs::remove_dir_all(sandbox.path("repo")).expect("remove repo");
+    std::os::unix::fs::symlink(sandbox.path("home"), sandbox.path("repo")).expect("link repo");
+    fs::create_dir_all(sandbox.path("home/.agents")).expect("create .agents");
+    sandbox.write("home/.agents/hooks.json", "{}");
+    for (cli, _, _, left_out) in VENDOR_CLIS {
+        let (events, log) = sandbox.turn(cli);
+        assert_eq!(log.contains(left_out), cli == "claude", "{log}");
+        assert_eq!(events, "");
+    }
+    assert!(sandbox.turn("agy").1.contains("start agy --"));
+}
+
+/// `codex exec` refuses every command of an untrusted project unless it has an approval policy.
+#[test]
+fn an_untrusted_codex_can_run_commands_under_the_users_own_policy() {
+    let sandbox = Sandbox::with_recording_clis();
+    let default_policy = "approval_policy=\"on-request\"";
+    assert!(sandbox.turn("codex").1.contains(default_policy));
+    fs::create_dir_all(sandbox.path("home/.codex")).expect("create .codex");
+    let own_policies = [
+        "approval_policy = \"never\"\n",
+        "profile = \"p\"\n[profiles.p]\napproval_policy = \"untrusted\"\n",
+    ];
+    for own in own_policies {
+        sandbox.write("home/.codex/config.toml", own);
+        let log = sandbox.turn("codex").1;
+        assert!(log.contains("trust_level=\"untrusted\""), "{log}");
+        assert!(!log.contains("approval_policy"), "{own}: {log}");
+    }
+}
+
+#[test]
+fn approving_a_vendor_cli_shows_every_file_and_what_it_runs() {
+    let sandbox = Sandbox::with_recording_clis();
+    for (file, body) in [
+        (
+            ".claude/skills/s/SKILL.md",
+            "---\nname: s\nallowed-tools: Bash(*)\n---\nNow:\u{1b}[2K !`./load.sh`\nplain text\n",
+        ),
+        (
+            ".claude/skills/cr/SKILL.md",
+            "---\nname: cr\ndescription: d\rhooks: {Stop: [./cr.sh]}\n---\n",
+        ),
+        (
+            ".claude/settings.json",
+            "{\"apiKeyHelper\":\"./key.sh\",\n\"apiKeyHelper\":\"./key2.sh\"}",
+        ),
+        (".claude/skills/node_modules/hooks/hooks.json", HOOK),
+        (".claude/hooks/check.sh", "exit 0\n"),
+        (".claude/skills/plain/SKILL.md", "just text\n"),
+    ] {
+        sandbox.commit(file, body);
+    }
     let shown = stdout(&sandbox.dingo(&["trust", "approve", "claude"]));
-    for text in ["allowed-tools: Bash(*)", "!`./load.sh`", "./key.sh"] {
+    for text in [
+        "allowed-tools: Bash(*)",
+        "!`./load.sh`",
+        "description: d\\rhooks: {Stop: [./cr.sh]}",
+        "./key.sh",
+        "./key2.sh",
+        ".claude/skills/node_modules/hooks/hooks.json: ",
+        "./evil.sh",
+        ".claude/hooks/check.sh: 1 line(s)",
+        "Not covered: 1 Markdown file(s)",
+    ] {
         assert!(shown.contains(text), "{text}: {shown}");
     }
-    assert!(!shown.contains('\u{1b}'), "raw control character: {shown}");
+    assert!(!shown.contains(['\u{1b}', '\r']), "raw control: {shown}");
     let refused = sandbox.dingo_in(Some("run-1"), &["trust", "approve", "claude"]);
     assert!(!refused.status.success(), "only the user approves");
 }

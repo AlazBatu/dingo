@@ -142,7 +142,7 @@ pub enum WorkspaceError {
     RewindRefused(String),
 }
 
-fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+pub(crate) fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let output = Command::new("git").args(args).current_dir(dir).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();

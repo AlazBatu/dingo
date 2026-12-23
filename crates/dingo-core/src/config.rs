@@ -66,7 +66,7 @@ pub enum ConfigError {
 }
 
 const MAX_PROJECT_CONTEXT_BYTES: usize = 16 * 1024;
-const PROJECT_CONTEXT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".dingo/CONTEXT.md"];
+const PROJECT_CONTEXT_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".dingo/CONTEXT.md"];
 
 fn default_max_tool_calls() -> u32 {
     80
@@ -2498,11 +2498,20 @@ pub fn delete_role_with(
 }
 
 /// Loads static project instruction files (`AGENTS.md`, `CLAUDE.md`, `.dingo/CONTEXT.md`)
-/// in deterministic order for prompt-cache-friendly injection.
+/// in deterministic order for prompt-cache-friendly injection. For a project in a subfolder of
+/// its repository, `AGENTS.md` and `CLAUDE.md` of the folders above follow, since the vendor
+/// CLIs do not read those while the repository's settings are off.
 pub fn load_project_context(project_root: &Path) -> Option<String> {
+    let mut files: Vec<String> = PROJECT_CONTEXT_FILES.map(str::to_owned).to_vec();
+    let above = crate::cli_settings::checkout_of(project_root)
+        .and_then(|checkout| project_root.strip_prefix(checkout).ok())
+        .map_or(0, |below| below.components().count());
+    for level in 1..=above {
+        files.extend(["AGENTS.md", "CLAUDE.md"].map(|name| "../".repeat(level) + name));
+    }
     let mut sections = Vec::new();
-    for rel in PROJECT_CONTEXT_FILES {
-        let path = project_root.join(rel);
+    for rel in files {
+        let path = project_root.join(&rel);
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -2527,7 +2536,10 @@ pub fn load_project_context(project_root: &Path) -> Option<String> {
     while !joined.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!("{}\n… [project context truncated]", &joined[..end]))
+    Some(format!(
+        "{}\n… [project context truncated] Read the rest in the files.",
+        &joined[..end]
+    ))
 }
 
 /// Strips leading `--- ... ---` YAML frontmatter from a markdown document.
@@ -3103,6 +3115,24 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let clipped = load_project_context(&temp.0).expect("clipped context");
         assert!(clipped.contains("[project context truncated]"));
         assert!(clipped.len() <= MAX_PROJECT_CONTEXT_BYTES + 64);
+    }
+
+    #[test]
+    fn a_project_in_a_subfolder_gets_the_instructions_above_it() {
+        let temp = TempDirGuard::new("dingo-proj-ctx-above");
+        let project = temp.0.join("repo/apps/web");
+        fs::create_dir_all(&project).expect("create project");
+        fs::write(temp.0.join("AGENTS.md"), "Outside rule").expect("write outside");
+        fs::write(temp.0.join("repo/AGENTS.md"), "Repository rule").expect("write above");
+        fs::write(project.join("CLAUDE.md"), "Project rule").expect("write project");
+        let ctx = load_project_context(&project).expect("project context");
+        assert_eq!(ctx, "## CLAUDE.md\nProject rule", "no repository");
+        fs::create_dir(temp.0.join("repo/.git")).expect("create .git");
+        let ctx = load_project_context(&project).expect("project context");
+        assert_eq!(
+            ctx,
+            "## CLAUDE.md\nProject rule\n\n## ../../AGENTS.md\nRepository rule"
+        );
     }
 
     #[test]
