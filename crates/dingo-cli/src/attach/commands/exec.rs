@@ -291,11 +291,16 @@ pub(crate) fn execute_input_action(
                         }
                     }
                     if let Some(link) = crate::web::background_link() {
+                        let hint = if open_browser {
+                            "If the browser did not open Dingo, use this private link"
+                        } else {
+                            "Private link"
+                        };
                         push_system_entries(
                             state,
                             vec![ChatEntry::AgentText {
                                 role: "system".to_owned(),
-                                text: format!("{note}\n\nPrivate link, only for you: {link}"),
+                                text: format!("{note}\n\n{hint}, only for you: {link}"),
                             }],
                         );
                     }
