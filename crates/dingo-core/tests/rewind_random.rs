@@ -5,7 +5,12 @@
 //! - a path last changed by an undone turn is back to what it held before those turns, unless
 //!   somebody edited it between two of them;
 //! - no branch the user works on has moved, and no commit of the user is lost;
-//! - after a refused undo, files, index, `HEAD`, and refs are byte-identical.
+//! - after a refused undo, files, index, `HEAD`, and refs are byte-identical;
+//! - after an undo that died halfway, a retry or the next start of Dingo ends in one of the
+//!   two states above.
+//!
+//! Filters and line-ending rules come and go in between, and bytes are compared as they are
+//! on disk.
 //!
 //! `DINGO_REWIND_CASES` raises the number of cases and `DINGO_REWIND_SEED` sets the first one.
 
@@ -74,6 +79,16 @@ const PATHS: [&str; 9] = [
 ];
 const IGNORES: [&str; 5] = ["", "*.log\n", ".env\n", "d/\n", "*.log\n.env\nnew dir/\n"];
 
+/// Rules that let git store something else than what is on disk.
+const ATTRIBUTES: [&str; 6] = [
+    "",
+    "* text=auto\n",
+    "* text eol=crlf\n",
+    "*.txt filter=strip\n",
+    "*.txt filter=shout\n*.log ident\n",
+    "* -text\n",
+];
+
 /// Changes a few files of `dir`, each time with content nothing else has.
 fn change_files(rng: &mut Rng, dir: &Path, tag: &str, log: &mut Vec<String>) {
     for n in 0..=rng.below(3) {
@@ -92,7 +107,9 @@ fn change_files(rng: &mut Rng, dir: &Path, tag: &str, log: &mut Vec<String>) {
             }
             fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
             let _ = fs::remove_file(&path);
-            fs::write(&path, format!("{tag}.{n}\r\n")).expect("write");
+            let ending = *rng.pick(&["\r\n", "\n", "\r\nmixed\n", "\n$Id$\n"]);
+            let output = *rng.pick(&["", "OUTPUT 1\n"]);
+            fs::write(&path, format!("{tag}.{n}{ending}{output}")).expect("write");
             log.push(format!("{tag} writes {name}"));
         } else if what < 70 {
             let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
@@ -103,6 +120,10 @@ fn change_files(rng: &mut Rng, dir: &Path, tag: &str, log: &mut Vec<String>) {
                 fs::rename(&path, &to).expect("rename");
             }
             log.push(format!("{tag} renames {name} to {}", to.display()));
+        } else if what < 84 {
+            let rules = format!("# {tag}.{n}\n{}", rng.pick(&ATTRIBUTES));
+            write(dir, ".gitattributes", rules);
+            log.push(format!("{tag} changes the attributes"));
         } else if what < 90 {
             // The comment keeps two authors from writing the same bytes.
             let rules = format!("# {tag}.{n}\n{}", rng.pick(&IGNORES));
@@ -181,6 +202,7 @@ struct Turn {
 #[derive(Default)]
 struct Totals {
     undone: AtomicU64,
+    died: AtomicU64,
     changed_files: AtomicU64,
     refused: AtomicU64,
     reasons: Mutex<BTreeMap<String, u64>>,
@@ -387,7 +409,32 @@ impl Case<'_> {
         let dir = self.tree(in_worktree).dir.clone();
         let repo = self.project.repo.clone();
         let (state, repo_state) = (everything(&dir), everything(&repo));
-        let result = self.project.rewind(&run, steps);
+        let mut settled = None;
+        let mut done = false;
+        if self.rng.chance(50) {
+            let dies_at = 1 + self.rng.below(24);
+            match undo_that_dies(&self.project, &run, steps, dies_at) {
+                Some(0) => done = true,
+                Some(9) => {
+                    self.totals.died.fetch_add(1, Ordering::Relaxed);
+                    self.log.push(format!("which died at step {dies_at}"));
+                    if self.rng.chance(50) {
+                        dingo_core::rewind::settle_interrupted_undos(&self.project.store);
+                        settled = Some(files(&dir));
+                    }
+                }
+                // Refused, and a second try tells why.
+                _ => {}
+            }
+        }
+        let result = match done {
+            true => Ok(()),
+            false => self.project.rewind(&run, steps),
+        };
+        if let Some(settled) = settled {
+            let is_whole = settled == state.0 || settled == files(&dir);
+            assert!(is_whole, "a mix of old and new files: {settled:?}");
+        }
         if let Err(err) = result {
             assert_eq!(everything(&dir), state, "a refused undo changed something");
             assert_eq!(everything(&repo), repo_state, "in the user's checkout");
@@ -486,12 +533,59 @@ impl Case<'_> {
     }
 }
 
+fn commit_anyway(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+}
+
+/// Undoes in a process of its own that dies with code 9 at step `dies_at`, if it gets there.
+fn undo_that_dies(project: &Project, run: &RunRecord, steps: usize, dies_at: usize) -> Option<i32> {
+    let out = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "child_process", "--ignored"])
+        .env("CHILD_DB", project.data.join("state.db"))
+        .env("CHILD_RUN", &run.id)
+        .env("CHILD_STEPS", steps.to_string())
+        .env("DINGO_TEST_UNDO_DIES_AT", dies_at.to_string())
+        .output()
+        .expect("start child");
+    out.status.code()
+}
+
+#[test]
+#[ignore = "started by the other test"]
+fn child_process() {
+    let var = |name: &str| std::env::var(name).expect("set by the parent");
+    let store = dingo_core::store::SqliteStore::open(Path::new(&var("CHILD_DB"))).expect("open");
+    let steps = var("CHILD_STEPS").parse().expect("a number");
+    dingo_core::rewind::rewind_run_with_options(&store, &var("CHILD_RUN"), steps, true)
+        .expect("undo");
+}
+
 fn run_case(seed: u64, totals: &Totals) {
     let project = Project::new();
     write(&project.repo, "b.txt", "b\n");
     write(&project.repo, "x.log", "x\n");
     commit_all(&project.repo, "more files");
     let mut rng = Rng(seed);
+    for (name, clean, smudge) in [
+        ("strip", "sed /OUTPUT/d", "cat"),
+        ("shout", "tr a-z A-Z", "tr A-Z a-z"),
+    ] {
+        git(
+            &project.repo,
+            &["config", &format!("filter.{name}.clean"), clean],
+        );
+        git(
+            &project.repo,
+            &["config", &format!("filter.{name}.smudge"), smudge],
+        );
+    }
+    let endings = *rng.pick(&["false", "false", "true", "input"]);
+    git(&project.repo, &["config", "core.autocrlf", endings]);
+    if rng.chance(50) {
+        write(&project.repo, ".gitattributes", rng.pick(&ATTRIBUTES));
+        commit_anyway(&project.repo, "attributes");
+    }
     if rng.chance(40) {
         write(&project.repo, ".gitignore", rng.pick(&IGNORES[1..]));
         commit_all(&project.repo, "ignore rules");
@@ -555,8 +649,9 @@ fn random_undos_lose_no_ones_work() {
         }
     });
     println!(
-        "{cases} cases: {:?} undos done, {:?} files put back, {:?} refused {:?}",
+        "{cases} cases: {:?} undos done, {:?} died before, {:?} files put back, {:?} refused {:?}",
         totals.undone,
+        totals.died,
         totals.changed_files,
         totals.refused,
         totals.reasons.lock().unwrap()
