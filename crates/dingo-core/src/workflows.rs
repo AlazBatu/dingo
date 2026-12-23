@@ -580,7 +580,7 @@ fn probe_claude_cli_auth() -> ProviderAuthState {
             Some("install Claude Code CLI and run `claude auth login`".to_owned()),
         );
     }
-    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary("claude"));
+    let mut cmd = crate::cli_shims::probe_command("claude");
     cmd.args(["auth", "status"]);
     cmd.env_remove("DINGO_RUN_ID");
     let options = crate::process::RunCommandOptions {

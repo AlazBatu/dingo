@@ -158,7 +158,7 @@ fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
         .to_owned())
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     Ok(run_git_raw(dir, args)?.trim().to_owned())
 }
 

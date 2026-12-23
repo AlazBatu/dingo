@@ -309,7 +309,7 @@ fn cli_discovery_options() -> RunCommandOptions {
 }
 
 fn cli_discovery_command(name: &str) -> Command {
-    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary(name));
+    let mut cmd = crate::cli_shims::probe_command(name);
     cmd.env_remove("DINGO_RUN_ID");
     cmd
 }

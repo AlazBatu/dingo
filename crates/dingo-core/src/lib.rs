@@ -5,6 +5,7 @@ pub mod adapter;
 pub mod antigravity_client;
 pub mod bots;
 pub mod capabilities;
+pub mod cli_settings;
 pub mod cli_shims;
 pub mod clock;
 pub mod commit_message;

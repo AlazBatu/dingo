@@ -1,5 +1,5 @@
-//! Content-addressed trust store for hooks, MCP server definitions, skills, and the
-//! project files named by [`TrustKind::project_file`].
+//! Content-addressed trust store for hooks, MCP server definitions, skills, the project files
+//! named by [`TrustKind::project_file`], and what a repository sets for the vendor CLIs.
 //!
 //! Every trusted artifact is recorded by `(kind, project, path)` together with
 //! the SHA-256 of the exact bytes the user approved. `project` is the
@@ -35,6 +35,15 @@ pub enum TrustKind {
     Schedules,
     /// `<project>/.dingo/maintenance.toml`: shell commands run as project checks.
     Maintenance,
+    /// What the repository sets for Claude Code; see [`crate::cli_settings`].
+    Claude,
+    /// What the repository sets for OpenCode.
+    #[serde(rename = "opencode")]
+    OpenCode,
+    /// What the repository sets for the Codex CLI.
+    Codex,
+    /// What the repository sets for the Antigravity CLI.
+    Agy,
 }
 
 impl TrustKind {
@@ -47,6 +56,9 @@ impl TrustKind {
         Self::Maintenance,
     ];
 
+    /// The kinds approved as everything the repository sets for one vendor CLI.
+    pub const VENDOR_CLIS: [Self; 4] = [Self::Claude, Self::OpenCode, Self::Codex, Self::Agy];
+
     /// The name `dingo trust` uses for this kind.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -57,6 +69,10 @@ impl TrustKind {
             Self::Permissions => "permissions",
             Self::Schedules => "schedules",
             Self::Maintenance => "maintenance",
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
         }
     }
 
@@ -69,7 +85,9 @@ impl TrustKind {
             Self::Permissions => Some(".dingo/permissions.toml"),
             Self::Schedules => Some(".dingo/schedules.toml"),
             Self::Maintenance => Some(".dingo/maintenance.toml"),
-            Self::Mcp | Self::Skill => None,
+            Self::Mcp | Self::Skill | Self::Claude | Self::OpenCode | Self::Codex | Self::Agy => {
+                None
+            }
         }
     }
 }

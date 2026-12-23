@@ -204,12 +204,23 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 | `schedules.toml` | every job | `schedules` |
 | `maintenance.toml` | every check | `maintenance` |
 
+The external CLIs also read settings of their own from a repository, and without a terminal they run its hooks, MCP servers, and plugins without asking. Dingo starts them without these settings until you approve them, one kind per CLI:
+
+| CLI | What needs approval in a repository | Until then | Kind |
+| --- | --- | --- | --- |
+| Claude Code | `.claude/settings.json` and `settings.local.json`; skills, commands, and agents with hooks, MCP servers, tool grants, or shell commands that run on load | starts without the repository's settings, skills, commands, and agents; `CLAUDE.md` still applies, `CLAUDE.local.md` does not | `claude` |
+| OpenCode | `opencode.json(c)`; plugins, tools, commands with shell blocks, and agents with permissions in `.opencode/`; also in every parent folder below your home | starts without the repository's configuration and skills; `AGENTS.md` still applies | `opencode` |
+| Codex | `.codex/config.toml`, `hooks.json`, `rules/`, and `agents/` | starts with the repository marked as untrusted | `codex` |
+| agy | `hooks.json`, `mcp_config.json`, `plugins.json`, `plugins/`, `agents/`, and workflow scripts in `.agents/`; `.gemini/config.json` | does not start, because agy has no option to leave these out | `agy` |
+
+A repository with only instruction files, plain skills, or rules that only forbid something needs no approval. Dingo compares the copy in a run's worktree with what you approved, so an agent's edit to one of these files is held back too.
+
 - **See what was skipped.** The run's transcript names each skipped or broken file. `dingo doctor` lists them all with the command that approves each one.
-- **Upgrading.** Older versions used most of these repository files without asking. After an upgrade, run `dingo doctor` once in each project and approve what you trust. Until then hooks and `[verify]` commands do not run, and a sandboxed build may fail to write to a path that only the repository's `sandbox_extra_writable` allows.
+- **Upgrading.** Older versions used most of these repository files without asking. After an upgrade, run `dingo doctor` once in each project and approve what you trust. Until then hooks, `[verify]` commands, and the repository's settings for the external CLIs do not apply, and a sandboxed build may fail to write to a path that only the repository's `sandbox_extra_writable` allows.
 - **Broken settings stop the run.** If your own `config.toml`, `permissions.toml`, or `hooks.toml` cannot be read, or holds a hook matcher or bash rule that can never match, Dingo refuses to start and names the file. A scheduled job that comes due meanwhile stays on record in `dingo schedule list` and starts once the file works.
 - **What `allow` means.** With `mode = "ask"` in a file you wrote or approved, the tools in its `allow` list run without a prompt. If something else raised the mode to `ask`, they keep the `auto` checks, so `git push` still asks.
 
-- **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit.
+- **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for packages and folders outside the listed places that a plugin loads.
 - **Agents cannot approve or revoke by accident.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
 
 ### What the sandbox lets a command write

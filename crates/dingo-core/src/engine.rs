@@ -977,6 +977,17 @@ impl<'a> RunContext<'a> {
                         self.emit_system_notice(warning(&format!("{display}: {notice}")));
                     }
                 }
+                let held_back = crate::cli_settings::held_back_for_run(
+                    active_adapter.kind(),
+                    &active_request.working_dir,
+                )
+                // agy refuses to start then, and its error says the same.
+                .filter(|held| held.kind != crate::trust::TrustKind::Agy);
+                if let Some(held) = held_back {
+                    for text in unsaid_warnings(self.store, self.run_id, vec![held.notice()]) {
+                        self.emit_system_notice(text);
+                    }
+                }
                 let adapter_result = active_adapter.run_with_session(
                     &active_request,
                     current_resume.as_deref(),

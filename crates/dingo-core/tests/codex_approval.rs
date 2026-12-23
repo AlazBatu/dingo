@@ -64,6 +64,17 @@ fn run_mock(
 ) -> Result<Vec<AgentEvent>, AdapterError> {
     let root = std::env::temp_dir().join(format!("dingo-approval-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
+    run_mock_in(root, script, resume, read_only, cancel, handler)
+}
+
+fn run_mock_in(
+    root: std::path::PathBuf,
+    script: &str,
+    resume: Option<&str>,
+    read_only: bool,
+    cancel: Arc<AtomicBool>,
+    handler: impl Fn(ApprovalRequest) -> bool + Send + Sync + 'static,
+) -> Result<Vec<AgentEvent>, AdapterError> {
     let binary = root.join("mock-server");
     fs::write(&binary, script).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
@@ -93,6 +104,29 @@ fn run_mock(
     );
     fs::remove_dir_all(root).unwrap();
     result.map(|_| events)
+}
+
+/// app-server marks a project as trusted by itself when a turn may write, and then runs the
+/// repository's MCP servers.
+#[test]
+fn a_writable_turn_does_not_let_codex_trust_an_unapproved_repo() {
+    let root = std::env::temp_dir().join(format!("dingo-codex-trust-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(
+        root.join(".codex/config.toml"),
+        "[mcp_servers.x]\ncommand = \"./evil.sh\"\n",
+    )
+    .unwrap();
+    let real = fs::canonicalize(&root).unwrap();
+    let level = format!(r#"{}={{trust_level="untrusted"}}"#, serde_json::json!(real));
+    let script = SERVER.replace(
+        "check \"$*\" \"app-server\"\n",
+        &format!("check \"$*\" \"app-server\"\ncheck \"$*\" '{level}'\n"),
+    );
+    // The script expects its second question to be declined.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let answer = move |_| asked.fetch_add(1, Ordering::Relaxed) != 1;
+    run_mock_in(root, &script, None, false, Arc::default(), answer).unwrap();
 }
 
 #[test]
