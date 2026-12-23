@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use dingo_core::adapter::CliKind;
-use dingo_core::schedule::{self, Job};
+use dingo_core::config::ProjectConfig;
+use dingo_core::schedule::{self, Job, RefusedJob, StartError};
 
 use super::{exit_code, handle_dispatch, now_ms, EXIT_OK};
 
@@ -34,14 +35,29 @@ pub(crate) fn handle_schedule(
 
 fn schedule_list(cwd: &Path, data_dir: &Path, json: bool) -> Result<ExitCode, String> {
     let jobs = schedule::load_jobs(cwd)?;
-    let blocked = schedule::load_approved_jobs(cwd, data_dir).err();
+    let unapproved = schedule::load_approved_jobs(cwd, data_dir).err();
+    let approved = unapproved.is_none();
+    let blocked = unapproved.or_else(|| {
+        let config = ProjectConfig::load_for_new_run(cwd, data_dir);
+        config.err().map(|err| err.to_string())
+    });
+    let refused = schedule::refused_jobs(data_dir);
+    let refusal_of = |job: &Job| refused.iter().find(|refused| refused.is_for(cwd, job));
     let now = now_ms() / 1000;
 
     if json {
-        let items: Vec<_> = jobs.iter().map(|job| job_json(job, now)).collect();
+        let items: Vec<_> = jobs
+            .iter()
+            .map(|job| job_json(job, now, refusal_of(job)))
+            .collect();
         println!(
             "{}",
-            serde_json::json!({"count": items.len(), "jobs": items, "approved": blocked.is_none()})
+            serde_json::json!({
+                "count": items.len(),
+                "jobs": items,
+                "approved": approved,
+                "blocked": blocked,
+            })
         );
         return Ok(exit_code(EXIT_OK));
     }
@@ -56,6 +72,19 @@ fn schedule_list(cwd: &Path, data_dir: &Path, json: bool) -> Result<ExitCode, St
         let next = next_run_label(&job.cron, now);
         let role = dingo_core::role_display_name(job.role.as_deref().unwrap_or("hunter"));
         println!("{:<24} {:<16} {:<16} {}", job.name, job.cron, role, next);
+        if let Some(refused) = refusal_of(job) {
+            println!(
+                "  due {} but not started: {} (last tried {}{})",
+                schedule::format_utc(refused.due),
+                refused.error,
+                schedule::format_utc(refused.tried),
+                if refused.retry {
+                    ", tried again at every check"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     if let Some(reason) = blocked {
         println!("These jobs do not run: {reason}");
@@ -71,7 +100,7 @@ fn next_run_label(cron: &str, now: i64) -> String {
         .unwrap_or_else(|| "(invalid cron)".to_owned())
 }
 
-fn job_json(job: &Job, now: i64) -> serde_json::Value {
+fn job_json(job: &Job, now: i64, refused: Option<&RefusedJob>) -> serde_json::Value {
     let next = schedule::parse(&job.cron)
         .ok()
         .and_then(|spec| spec.next_after(now))
@@ -83,33 +112,33 @@ fn job_json(job: &Job, now: i64) -> serde_json::Value {
         "role": job.role,
         "worker": job.worker,
         "next_run_utc": next,
+        "refused": refused.map(|refused| serde_json::json!({
+            "due": refused.due,
+            "tried": refused.tried,
+            "error": refused.error,
+        })),
     })
 }
 
 fn schedule_run_due(cwd: &Path, data_dir: &Path) -> Result<ExitCode, String> {
-    let jobs = schedule::load_approved_jobs(cwd, data_dir)?;
-    let now = now_ms() / 1000;
-    let last_check = schedule::read_last_check(data_dir).unwrap_or(now);
-    let due = schedule::due_jobs(&jobs, last_check, now);
-
-    let mut dispatched = 0usize;
-    let mut errors: Vec<String> = Vec::new();
-    for job in &due {
-        match dispatch_job(cwd, data_dir, job) {
-            Ok(()) => dispatched += 1,
-            Err(e) => errors.push(format!("{}: {e}", job.name)),
-        }
-    }
-
-    schedule::write_last_check(data_dir, now)?;
-
-    for err in &errors {
-        eprintln!("error: {err}");
-    }
-    if dispatched == 0 {
-        println!("No scheduled jobs due.");
-    } else {
-        println!("Dispatched {dispatched} scheduled job(s).");
+    // Says why when the file is not approved; an empty tick would hide it.
+    schedule::load_approved_jobs(cwd, data_dir)?;
+    let mut refused = 0usize;
+    let start = |_: &Path, job: &Job| {
+        dispatch_job(cwd, data_dir, job).map_err(|err| {
+            refused += 1;
+            eprintln!("error: {}: {err}", job.name);
+            StartError::from(err)
+        })
+    };
+    let projects = [cwd.to_path_buf()];
+    let dispatched = schedule::start_due_jobs(data_dir, &projects, now_ms() / 1000, start);
+    match (dispatched, refused) {
+        (0, 0) => println!("No scheduled jobs due."),
+        (dispatched, 0) => println!("Dispatched {dispatched} scheduled job(s)."),
+        (dispatched, refused) => println!(
+            "Dispatched {dispatched} scheduled job(s); {refused} did not start; see `dingo schedule list`."
+        ),
     }
     Ok(exit_code(EXIT_OK))
 }
@@ -157,7 +186,7 @@ mod tests {
             role: Some("worker".to_owned()),
             worker: Some("claude".to_owned()),
         };
-        let value = job_json(&job, 100);
+        let value = job_json(&job, 100, None);
         assert_eq!(value["name"], "hourly");
         assert_eq!(value["cron"], "0 * * * *");
         assert_eq!(value["worker"], "claude");

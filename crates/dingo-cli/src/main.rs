@@ -55,6 +55,7 @@ use dingo_core::replay::{
     build_replay_timeline, build_sharegpt_trajectory, format_replay_markdown,
     format_replay_terminal, format_sharegpt_jsonl,
 };
+use dingo_core::schedule::START_UNCONFIRMED;
 use dingo_core::selfdev;
 use dingo_core::server::{
     compute_cache_hit_pct, current_build_id, is_daemon_running, merge_run_git_state,
@@ -1449,19 +1450,22 @@ fn daemon_request_once(data_dir: &Path, req: &ClientRequest) -> Option<ServerMes
     None
 }
 
-/// Arguments that start the daemon for `data_dir`, which `-p` may have chosen: the new process
-/// sees only the environment, so it needs the profile spelled out.
-fn serve_args(data_dir: &Path) -> Vec<String> {
-    let profile = dingo_core::config::profile_of_data_dir(data_dir);
-    let mut args: Vec<String> = profile.into_iter().flat_map(|p| ["-p".into(), p]).collect();
-    args.push("serve".into());
-    args
+/// A `dingo` process in the background that works in `data_dir`. `-p` may have chosen the
+/// profile here, or overruled `DINGO_PROFILE`, so the new process and the ones it starts get
+/// it spelled out.
+fn dingo_for(data_dir: &Path) -> Result<Command, String> {
+    let exe = env::current_exe().map_err(|e| format!("cannot locate dingo binary: {e}"))?;
+    let mut command = Command::new(exe);
+    match dingo_core::config::profile_of_data_dir(data_dir) {
+        Some(profile) => command.args(["-p", &profile]).env("DINGO_PROFILE", profile),
+        None => command.env_remove("DINGO_PROFILE"),
+    };
+    Ok(command)
 }
 
 pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
-    let exe = env::current_exe().map_err(|e| format!("cannot locate dingo binary: {e}"))?;
-    Command::new(exe)
-        .args(serve_args(data_dir))
+    dingo_for(data_dir)?
+        .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1702,9 +1706,16 @@ fn ensure_current_daemon(data_dir: &Path) -> Result<(), String> {
             spawn_daemon(data_dir)
         }
         DaemonBuild::Legacy => {
+            // It cannot say its process id, and its command line may name no profile.
+            let sock = socket_path(data_dir);
+            let stop = if cfg!(unix) {
+                format!(" with `kill $(lsof -t '{}')`", sock.display())
+            } else {
+                String::new()
+            };
             eprintln!(
                 "warning: Dingo daemon is from an older build and does not support new commands \
-                 (e.g. delete). Stop `dingo serve` (pkill -f 'dingo serve') and run `dingo` again."
+                 (e.g. delete). Stop it{stop} and run `dingo` again."
             );
             Ok(())
         }
@@ -2732,6 +2743,21 @@ fn handle_dispatch_with_soul(
     if queued_run_id.is_some() {
         env::remove_var("DINGO_QUEUED_RUN_ID");
     }
+    // What a detached process has to be told to execute this same dispatch.
+    let mut detached_args: Vec<String> = vec!["dispatch".to_owned()];
+    for (flag, value) in [
+        ("--parent", raw_parent.clone()),
+        ("--worker", worker.map(|w| w.to_string())),
+        ("--model", model.clone()),
+        ("--role", role.clone()),
+        ("--soul", soul.clone()),
+    ] {
+        detached_args.extend(value.map(|value| format!("{flag}={value}")));
+    }
+    if no_review {
+        detached_args.push("--no-review".to_owned());
+    }
+    detached_args.extend(["--".to_owned(), prompt.clone()]);
     let wait = wait || queued_run_id.is_some();
 
     if raw_parent.is_some() && (worker.is_some() || model.is_some()) {
@@ -2816,9 +2842,11 @@ fn handle_dispatch_with_soul(
             buf.clear();
             let n = reader
                 .read_line(&mut buf)
-                .map_err(|e| format!("failed reading daemon response: {e}"))?;
+                .map_err(|e| format!("{START_UNCONFIRMED}: failed reading daemon response: {e}"))?;
             if n == 0 {
-                return Err("daemon closed connection while dispatching run".to_owned());
+                return Err(format!(
+                    "{START_UNCONFIRMED}: daemon closed connection while dispatching run"
+                ));
             }
             let Some((rid, msg)) = parse_server_line(&buf) else {
                 continue;
@@ -2971,9 +2999,8 @@ fn handle_dispatch_with_soul(
         let initial =
             dingo_core::engine::create_queued_run(&store, &options, Some(routing.clone()))
                 .map_err(|e| e.to_string())?;
-        let exe = env::current_exe().map_err(|e| e.to_string())?;
-        let mut child = std::process::Command::new(exe);
-        child.args(env::args_os().skip(1));
+        let mut child = dingo_for(data_dir)?;
+        child.args(detached_args);
         child.env("DINGO_QUEUED_RUN_ID", &initial.id);
         child
             .stdin(Stdio::null())
@@ -7513,14 +7540,22 @@ mod tests {
     }
 
     #[test]
-    fn the_daemon_starts_under_the_profile_of_its_data_dir() {
+    fn a_background_dingo_keeps_the_profile_of_its_data_dir() {
         let base = resolve_data_dir().expect("data dir");
-        assert_eq!(serve_args(&base), ["serve"]);
+        let started = |dir: &Path| {
+            let command = dingo_for(dir).expect("command");
+            let args: Vec<_> = command.get_args().map(|arg| arg.to_owned()).collect();
+            let set = |(key, value): (&std::ffi::OsStr, Option<&std::ffi::OsStr>)| {
+                (key == "DINGO_PROFILE").then(|| value.map(|v| v.to_owned()))
+            };
+            (args, command.get_envs().find_map(set))
+        };
+        // `-p ""` picks the default profile even where the environment names another.
+        assert_eq!(started(&base), (vec![], Some(None)));
         let work = resolve_profile_data_dir(&base, Some("work")).expect("profile dir");
-        let args = serve_args(&work);
-        assert_eq!(args, ["-p", "work", "serve"]);
-        let cli = Cli::try_parse_from(std::iter::once("dingo".to_owned()).chain(args));
-        assert_eq!(cli.expect("parses").profile.as_deref(), Some("work"));
+        let (args, profile) = started(&work);
+        assert_eq!(args, ["-p", "work"]);
+        assert_eq!(profile, Some(Some("work".into())));
     }
 
     #[test]

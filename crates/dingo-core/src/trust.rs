@@ -441,11 +441,12 @@ pub fn save_trust_entries(data_dir: &Path, entries: &[TrustEntry]) -> io::Result
     write_atomic(&trust_path(data_dir), &bytes)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces `path` atomically with an owner-only file (temp file + fsync + rename).
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("trust store path has no parent: {}", path.display()),
+            format!("path has no parent: {}", path.display()),
         )
     })?;
     fs::create_dir_all(dir)?;
@@ -529,12 +530,17 @@ pub fn check_trust(
 /// Holds off other writers while the store is read, changed, and replaced. The lock lives in
 /// its own file because the store itself is replaced by a rename.
 fn lock_store(data_dir: &Path) -> io::Result<fs::File> {
+    lock_data_file(data_dir, TRUST_LOCK_FILE)
+}
+
+/// Waits for the lock file `name` under `data_dir` and holds it until the result is dropped.
+pub(crate) fn lock_data_file(data_dir: &Path, name: &str) -> io::Result<fs::File> {
     fs::create_dir_all(data_dir)?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(data_dir.join(TRUST_LOCK_FILE))?;
+        .open(data_dir.join(name))?;
     crate::process::lock_file_exclusive(&file)?;
     Ok(file)
 }

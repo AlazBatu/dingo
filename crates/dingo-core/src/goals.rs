@@ -732,35 +732,14 @@ where
     )
 }
 
-/// Verifies a run record against explicit `verify_command` or project `.dingo/config.toml` verify commands.
+/// Verifies a run record with the goal's `verify_command`, or else the `[verify]` commands of
+/// `config`, inside the sandbox `config` sets. Running commands stop once `cancel_flag` is set.
 pub fn verify_goal_record(
     store_path: &Path,
     project_root: &Path,
     record: &RunRecord,
-    explicit_verify: Option<&str>,
-    fallback_commands: &[String],
-    allow_no_verify: bool,
-) -> Result<(), String> {
-    verify_goal_record_cancellable(
-        store_path,
-        project_root,
-        record,
-        explicit_verify,
-        fallback_commands,
-        allow_no_verify,
-        None,
-    )
-}
-
-/// Verifies a run record against explicit `verify_command` or project `.dingo/config.toml` verify commands,
-/// terminating running verification subprocesses early if `cancel_flag` is set.
-pub fn verify_goal_record_cancellable(
-    store_path: &Path,
-    project_root: &Path,
-    record: &RunRecord,
-    explicit_verify: Option<&str>,
-    fallback_commands: &[String],
-    allow_no_verify: bool,
+    options: &GoalOptions,
+    config: &ProjectConfig,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Result<(), String> {
     if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -776,11 +755,15 @@ pub fn verify_goal_record_cancellable(
         return Err("run was cancelled".to_owned());
     }
 
-    let commands =
-        validate_goal_verify_config(explicit_verify, fallback_commands, allow_no_verify)?;
+    let commands = validate_goal_verify_config(
+        options.verify_command.as_deref(),
+        &config.verify.commands,
+        options.allow_no_verify,
+    )?;
     if commands.is_empty() {
         return Ok(());
     }
+    let _sandbox = config.defaults.enter_sandbox();
 
     let exec_dir = if let Some(ref wt) = record.worktree_path {
         wt.clone()
@@ -929,14 +912,12 @@ pub fn execute_goal_direct_cancellable(
                 .map_err(|e| e.to_string())
         },
         &|record| {
-            let _sandbox = config.defaults.enter_sandbox();
-            verify_goal_record_cancellable(
+            verify_goal_record(
                 &store_path,
                 project_root,
                 record,
-                options.verify_command.as_deref(),
-                &config.verify.commands,
-                options.allow_no_verify,
+                options,
+                &config,
                 verifier_cancel.as_ref(),
             )
         },
@@ -965,6 +946,13 @@ mod tests {
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn verified_by(command: &str) -> GoalOptions {
+        GoalOptions {
+            verify_command: Some(command.to_owned()),
+            ..GoalOptions::default()
         }
     }
 
@@ -1197,12 +1185,15 @@ mod tests {
         let store = SqliteStore::open(&db_path).expect("open db");
         let rec = insert_dummy_run(&store, "run-1", None);
 
-        let err = verify_goal_record(&db_path, &dir.0, &rec, None, &[], false)
+        let config = ProjectConfig::default();
+        let mut options = GoalOptions::default();
+        let err = verify_goal_record(&db_path, &dir.0, &rec, &options, &config, None)
             .expect_err("empty verify commands must fail unless allow_no_verify is set");
         assert!(err.contains("--verify"));
         assert!(err.contains("--allow-no-verify"));
 
-        verify_goal_record(&db_path, &dir.0, &rec, None, &[], true)
+        options.allow_no_verify = true;
+        verify_goal_record(&db_path, &dir.0, &rec, &options, &config, None)
             .expect("explicit allow_no_verify bypasses missing verify command");
     }
 
@@ -1358,7 +1349,10 @@ mod tests {
                 rec.worktree_path = Some(repo.clone());
                 Ok(rec)
             },
-            &|rec| verify_goal_record(&db_path, &repo, rec, Some(verify_ok), &[], false),
+            &|rec| {
+                let options = verified_by(verify_ok);
+                verify_goal_record(&db_path, &repo, rec, &options, &Default::default(), None)
+            },
         )
         .expect("goal run");
 
@@ -1545,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_goal_record_cancellable_terminates_running_command() {
+    fn verify_goal_record_terminates_running_command() {
         let dir = TempDirGuard::new("dingo-goal-verify-cancel");
         let db_path = dir.0.join("state.db");
         let store = SqliteStore::open(&db_path).expect("open db");
@@ -1563,13 +1557,12 @@ mod tests {
         } else {
             "sleep 10"
         };
-        let err = verify_goal_record_cancellable(
+        let err = verify_goal_record(
             &db_path,
             &dir.0,
             &rec,
-            Some(slow_command),
-            &[],
-            false,
+            &verified_by(slow_command),
+            &Default::default(),
             Some(&cancel_flag),
         )
         .expect_err("verification must fail when cancelled");
@@ -1590,29 +1583,18 @@ mod tests {
         let rec = insert_dummy_run(&store, "run-v-sandbox", None);
         let marker = dir.0.join("written");
         let command = format!("touch '{}'", marker.display());
-        let verify = || {
+        let verify = |sandbox| {
+            let mut config = ProjectConfig::default();
+            config.defaults.sandbox = sandbox;
             let flag = Arc::new(AtomicBool::new(false));
-            verify_goal_record_cancellable(
-                &db_path,
-                &dir.0,
-                &rec,
-                Some(&command),
-                &[],
-                false,
-                Some(&flag),
-            )
+            let options = verified_by(&command);
+            verify_goal_record(&db_path, &dir.0, &rec, &options, &config, Some(&flag))
         };
 
-        {
-            let _sandbox = crate::sandbox::enter_sandbox(
-                crate::sandbox::SandboxMode::ReadOnly,
-                Vec::new(),
-                Default::default(),
-            );
-            verify().expect_err("a read-only sandbox must stop the write");
-        }
+        verify(crate::sandbox::SandboxMode::ReadOnly)
+            .expect_err("a read-only sandbox must stop the write");
         assert!(!marker.exists(), "verification ran outside the sandbox");
-        verify().expect("the command itself works");
+        verify(crate::sandbox::SandboxMode::Off).expect("the command itself works");
         assert!(marker.exists());
     }
 }
