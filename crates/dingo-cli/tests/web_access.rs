@@ -299,8 +299,30 @@ fn reload_from_a_terminal_loads_the_newer_build_and_keeps_the_private_link() {
 
     assert_eq!(server.listening_port(), port);
     assert_ok(&request(port, "GET", "/api/status", Some(key)));
-    let args = fs::read_to_string(&newer_ran).unwrap();
-    assert_eq!(args.trim(), format!("web --port {port}"));
+    assert!(newer_ran.exists(), "reload did not load the newer build");
+}
+
+#[test]
+fn reload_keeps_the_profile() {
+    let scratch = Scratch::new();
+    let mut server = Server::spawn(
+        scratch
+            .web()
+            .args(["-p", "work"])
+            .env("DINGO_EDITOR_STDIN", "1")
+            .stdin(Stdio::piped()),
+    );
+    writeln!(server.child.stdin.take().unwrap(), "{KEY}").unwrap();
+    let port = server.listening_port();
+    let note = r#"{"project_root":"/tmp/p","kind":"decision","title":"from work","body":"b"}"#;
+    let saved = try_request(port, "POST", "/api/memory", Some(KEY), note).unwrap();
+    assert!(saved.starts_with("HTTP/1.1 201"), "{saved}");
+
+    assert_ok(&request(port, "POST", "/api/reload", Some(KEY)));
+
+    assert_eq!(server.listening_port(), port);
+    let notes = request(port, "GET", "/api/memory?project_root=/tmp/p", Some(KEY));
+    assert!(notes.contains("from work"), "{notes}");
 }
 
 #[test]

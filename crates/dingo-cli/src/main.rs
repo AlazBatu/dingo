@@ -1459,12 +1459,17 @@ fn daemon_request_once(data_dir: &Path, req: &ClientRequest) -> Option<ServerMes
 /// it spelled out.
 fn dingo_for(data_dir: &Path) -> Result<Command, String> {
     let exe = env::current_exe().map_err(|e| format!("cannot locate dingo binary: {e}"))?;
-    let mut command = Command::new(exe);
+    Ok(dingo_at(exe, data_dir))
+}
+
+/// Like [`dingo_for`], for the `dingo` binary at `program`.
+pub(crate) fn dingo_at(program: PathBuf, data_dir: &Path) -> Command {
+    let mut command = Command::new(program);
     match dingo_core::config::profile_of_data_dir(data_dir) {
         Some(profile) => command.args(["-p", &profile]).env("DINGO_PROFILE", profile),
         None => command.env_remove("DINGO_PROFILE"),
     };
-    Ok(command)
+    command
 }
 
 pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
