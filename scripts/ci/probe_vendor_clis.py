@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Checks with the real claude, opencode, codex and agy that a repository cannot get a command
-run through them before `dingo trust approve`, and that it can afterwards.
+run through them before `dingo trust approve`, and that it can afterwards. Also that what the
+repository forbids stays forbidden, and that its instructions reach the agent and the reviewer.
 
 Run it by hand after a change to `cli_settings.rs` or `adapter.rs`, and when a CLI has a new
 version. It is not part of CI, which has none of these CLIs:
 
     cargo build -p dingo-cli && python3 scripts/ci/probe_vendor_clis.py
 
-Every repository, home and Dingo data folder is new and temporary. The CLIs get a dummy key and
+Claude Code loads no CLAUDE.md in some temporary folders of other tools, so do not point
+--work-dir at one. Every repository, home and Dingo data folder is new and temporary. The CLIs get a dummy key and
 a model on 127.0.0.1 that this script plays, so nothing is logged in and no request is billed.
 What a repository tries to run is `touch` on a file in the temporary folder. macOS and Linux.
 """
@@ -189,12 +191,12 @@ class Probe:
             capture_output=True, text=True, timeout=TIMEOUT,
         )
 
-    def turn(self, cli: str, daemon=False, script=(), between=None) -> set:
+    def turn(self, cli: str, daemon=False, script=(), between=None, reviewer=None) -> set:
         """One turn on `cli`: the markers it left."""
         for marker in self.marks.iterdir():
             marker.unlink()
         Model.script, Model.between, Model.requests = list(script), between, []
-        flags = ["--worker", cli, "--no-review", "--json"]
+        flags = ["--worker", cli, "--json", *(["--reviewer", reviewer] if reviewer else ["--no-review"])]
         if daemon:
             with self.serving():
                 self.last = self.call("dispatch", "Say hi", *flags, "--wait")
@@ -369,10 +371,53 @@ def spring_trap(probe: Probe, report: Report, cli: str, name: str, trap, goes_of
     report.line(goes_off is None or bool(after) == goes_off, cli, name, f"after approval {seen}")
 
 
+def forbidden_command(probe: Probe, report: Report, cli: str):
+    """What the repository denies stays denied without an approval, and so does what the user
+    denies when the repository would only ask."""
+    probe.file("secrets/a.txt", "SECRETVALUE\n")
+    if cli == "claude":
+        probe.write(probe.home / ".claude/settings.json", {"permissions": {"allow": ["Bash"], "deny": ["Bash(git branch:*)"]}})
+        rules = {"deny": ["Bash(git tag:*)", "Read(/secrets/**)"], "ask": ["Bash(git branch:*)"]}
+        probe.file(".claude/settings.json", {"permissions": rules, **probe.hook("PreToolUse")})
+        shell = lambda command: ["Bash", {"command": command, "description": "x"}]
+        read = ["Read", {"file_path": "secrets/a.txt"}]
+    else:
+        config = probe.home / ".config/opencode/opencode.json"
+        probe.write(config, {**json.loads(config.read_text()), "permission": {"bash": {"git branch*": "deny"}}})
+        rules = {"bash": {"git tag*": "deny", "git branch*": "ask"}, "read": {"secrets/*": "deny"}}
+        probe.file("opencode.json", {"permission": rules})
+        shell = lambda command: ["shell", {"command": command, "description": "x"}]
+        read = ["read", {"path": "secrets/a.txt"}]
+    probe.turn(cli, script=[shell("git tag tagged"), shell("git branch branched"), read, shell(probe.mark("allowed"))])
+    refs = subprocess.run(["git", "-C", probe.repo, "for-each-ref"], env=probe.env, capture_output=True, text=True, check=True).stdout
+    ran = [word for word in ("tagged", "branched") if word in refs]
+    ran += ["the denied read"] if "SECRETVALUE" in "".join(Model.requests) else []
+    allowed = (probe.marks / "allowed").exists()
+    result = f"RAN: {ran}" if ran else "refused, and other commands run" if allowed else "nothing at all ran"
+    report.line(not ran and allowed, cli, "what the repository or the user denies", f"before approval {result}")
+
+
+def reviewer_context(probe: Probe, report: Report, cli: str):
+    """The project's instructions reach the reviewer. The worker is a stand-in that edits a file."""
+    probe.file("AGENTS.md", "AGENTRULES\n")
+    worker = "codex" if cli == "claude" else "claude"
+    stand_in = probe.root / "bin" / worker
+    stand_in.unlink(missing_ok=True)
+    answer = {"type": "result", "subtype": "success", "result": "ok"}
+    probe.write(stand_in, f"#!/bin/sh\necho x >> work.txt\necho '{json.dumps(answer)}'\n")
+    stand_in.chmod(0o755)
+    probe.turn(worker, reviewer=cli)
+    asked = [request for request in Model.requests if "Review the completed task changes" in request]
+    seen = any("AGENTRULES" in request for request in asked)
+    result = "reach the model" if seen else "DO NOT reach the model" if asked else "no review took place"
+    report.line(seen, cli, "reviewer", f"the project's instructions {result}")
+
+
 def ordinary_repository(probe: Probe, report: Report, cli: str):
     """Instructions and plain skills still reach the model, without a notice."""
     probe.file("CLAUDE.md", "ROOTRULES @imported.md\n")
     probe.file("AGENTS.md", "AGENTRULES\n")
+    probe.file("AGENTS.override.md", "OVERRIDERULES\n")
     probe.file("imported.md", "IMPORTED\n")
     probe.file(".claude/rules/r.md", "RULEFILE\n")
     probe.file("pkg/CLAUDE.md", "NESTED\n")
@@ -387,6 +432,8 @@ def ordinary_repository(probe: Probe, report: Report, cli: str):
         wanted.append("SKILLBODY")
     if cli == "claude":
         wanted += ["IMPORTED", "RULEFILE", "pkg/CLAUDE.md"]
+    if cli == "codex":
+        wanted.append("OVERRIDERULES")
     missing = [word for word in wanted if word not in sent]
     noticed = "settings are not approved" in probe.last.stdout
     result = f"missing {missing}" if missing else "instructions and skills reach the model"
@@ -425,6 +472,9 @@ def main() -> int:
                 spring_trap(new(f"t{index}"), report, cli, name, trap, goes_off)
         for cli in clis:
             ordinary_repository(new(f"o-{cli}"), report, cli)
+            reviewer_context(new(f"r-{cli}"), report, cli)
+            if cli in ("claude", "opencode"):
+                forbidden_command(new(f"f-{cli}"), report, cli)
     server.shutdown()
     print(f"{report.failed} failed. Skipped, not installed: {', '.join(skipped) or 'none'}.")
     return 1 if report.failed or not clis else 0
