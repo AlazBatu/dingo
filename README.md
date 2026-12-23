@@ -204,23 +204,25 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 | `schedules.toml` | every job | `schedules` |
 | `maintenance.toml` | every check | `maintenance` |
 
-The external CLIs also read settings of their own from a repository, and without a terminal they run its hooks, MCP servers, and plugins without asking. Dingo starts them without these settings until you approve them, one kind per CLI:
+**A repository's own Claude, OpenCode, Codex and agy settings are off until you approve them.** Without a terminal these CLIs run a repository's hooks, MCP servers, and plugins without asking, so Dingo starts them without its settings in every project. One approval per CLI turns them on. In your home folder these files are your own settings and need none.
 
-| CLI | What needs approval in a repository | Until then | Kind |
+| CLI | Files the approval covers | Until then | Kind |
 | --- | --- | --- | --- |
-| Claude Code | `.claude/settings.json` and `settings.local.json`; skills, commands, and agents with hooks, MCP servers, tool grants, or shell commands that run on load | starts without the repository's settings, skills, commands, and agents; `CLAUDE.md` still applies, `CLAUDE.local.md` does not | `claude` |
-| OpenCode | `opencode.json(c)`; plugins, tools, commands with shell blocks, and agents with permissions in `.opencode/`; also in every parent folder below your home | starts without the repository's configuration and skills; `AGENTS.md` still applies | `opencode` |
-| Codex | `.codex/config.toml`, `hooks.json`, `rules/`, and `agents/` | starts with the repository marked as untrusted | `codex` |
-| agy | `hooks.json`, `mcp_config.json`, `plugins.json`, `plugins/`, `agents/`, and workflow scripts in `.agents/`; `.gemini/config.json` | does not start, because agy has no option to leave these out | `agy` |
+| Claude Code | `.claude/` in the project, in the folders above it up to the repository root, and in subfolders; not `.claude/worktrees/` | no hooks, permission rules, commands, or agents of the repository | `claude` |
+| OpenCode | `opencode.json(c)`, `.opencode/`, `.claude/skills/`, and `.agents/skills/` in the project and in every folder above it below your home | no config, MCP servers, plugins, commands, or agents of the repository | `opencode` |
+| Codex | `.codex/` in the project and in the folders above it up to the repository root | the repository counts as untrusted, and Codex cannot mark it as trusted in your own Codex config | `codex` |
+| agy | `.agents/`, `.agent/`, `_agents/`, `_agent/`, and `.gemini/config.json` in the project and in the folders above it up to the repository root | does not start when there is such a file, because agy has no option to leave these out; an approved fallback takes over at once | `agy` |
 
-A repository with only instruction files, plain skills, or rules that only forbid something needs no approval. Dingo compares the copy in a run's worktree with what you approved, so an agent's edit to one of these files is held back too.
+- **What works without an approval.** `AGENTS.md`, `CLAUDE.md` with its imports, and `.claude/rules/` still reach the agent. Dingo lists the project's skills in its prompt and the agent reads them as plain instructions, so a skill's hooks, tool grants, and load commands have no effect. Claude Code does not load `CLAUDE.local.md`, rules limited to some paths, or the `CLAUDE.md` files and skills of subfolders by itself then. Dingo names them to the agent, which has to read them.
+- **What an approval covers.** The exact contents of every file in the listed places, up to 5000 files and 128 MB. Beyond that Dingo refuses the approval. Markdown files that hold only text (no frontmatter keys other than a name, a description, and the like, and no shell commands) are left out, so you can edit a plain skill without a new approval. Any other change in these folders, also to a script inside a skill, needs one.
+- **Edits by an agent.** At each start Dingo compares the copy in the run's worktree with what you approved. If an agent changed it, the CLI starts without the settings again. In a project you approved, Claude Code can pick up such an edit in the session that is already running. So can agy in any project, also from a file that was not there when it started.
 
 - **See what was skipped.** The run's transcript names each skipped or broken file. `dingo doctor` lists them all with the command that approves each one.
 - **Upgrading.** Older versions used most of these repository files without asking. After an upgrade, run `dingo doctor` once in each project and approve what you trust. Until then hooks, `[verify]` commands, and the repository's settings for the external CLIs do not apply, and a sandboxed build may fail to write to a path that only the repository's `sandbox_extra_writable` allows.
 - **Broken settings stop the run.** If your own `config.toml`, `permissions.toml`, or `hooks.toml` cannot be read, or holds a hook matcher or bash rule that can never match, Dingo refuses to start and names the file. A scheduled job that comes due meanwhile stays on record in `dingo schedule list` and starts once the file works.
 - **What `allow` means.** With `mode = "ask"` in a file you wrote or approved, the tools in its `allow` list run without a prompt. If something else raised the mode to `ask`, they keep the `auto` checks, so `git push` still asks.
 
-- **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for packages and folders outside the listed places that a plugin loads.
+- **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for files outside the listed folders that a vendor CLI's settings start or load.
 - **Agents cannot approve or revoke by accident.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
 
 ### What the sandbox lets a command write

@@ -403,13 +403,29 @@ fn truncate_single_line_desc(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Formats the system-prompt skill sections with pinned project skills highlighted first
-/// (including their exact `SKILL.md` paths) and disabled skills omitted.
+/// Formats the system-prompt skill sections with pinned project skills highlighted first,
+/// then the project's own ones, and disabled skills omitted. For a vendor CLI that starts
+/// without the repository's settings this list is the only way to the project's skills, so it
+/// names their paths relative to the project: the agent may work in a copy of it, and reading
+/// outside its directory can take an approval.
 pub fn format_prioritized_skills_prompt(
     skills: &[SkillSummary],
     prefs: &SkillPreferences,
-    max_other: usize,
+    project_root: &Path,
 ) -> String {
+    const MAX_OTHER: usize = 12;
+    const MAX_OWN: usize = 50;
+    let (mut skills, others): (Vec<_>, Vec<_>) = skills
+        .iter()
+        .cloned()
+        .partition(|skill| skill.path.starts_with(project_root));
+    let max_listed = skills.len().clamp(MAX_OTHER, MAX_OWN);
+    for skill in &mut skills {
+        if let Ok(rel) = skill.path.strip_prefix(project_root) {
+            skill.path = rel.to_path_buf();
+        }
+    }
+    skills.extend(others);
     let norm = prefs.normalized();
     let disabled_keys: HashSet<String> = norm
         .disabled
@@ -463,7 +479,7 @@ pub fn format_prioritized_skills_prompt(
         }
     }
 
-    let catalog = format_skills_catalog(&other_skills, max_other);
+    let catalog = format_skills_catalog(&other_skills, max_listed);
     if !catalog.is_empty() {
         if !out.is_empty() {
             out.push('\n');
@@ -583,10 +599,11 @@ pub fn format_skills_catalog(skills: &[SkillSummary], max_items: usize) -> Strin
     let shown = skills.len().min(max_items);
     for skill in &skills[..shown] {
         let desc = truncate_single_line_desc(&skill.description, MAX_DESC_CHARS);
+        let path = skill.path.display();
         if desc.is_empty() {
-            let _ = writeln!(out, "- {}", skill.name);
+            let _ = writeln!(out, "- {} (path: {path})", skill.name);
         } else {
-            let _ = writeln!(out, "- {}: {desc}", skill.name);
+            let _ = writeln!(out, "- {}: {desc} (path: {path})", skill.name);
         }
     }
     if skills.len() > max_items {
@@ -608,6 +625,7 @@ fn skill_search_roots(project_root: &Path, home_dir: Option<&Path>) -> Vec<PathB
     }
     roots.push(project_root.join(".agents").join("skills"));
     roots.push(project_root.join(".claude").join("skills"));
+    roots.push(project_root.join(".opencode").join("skills"));
     roots.push(project_root.join(".dingo").join("skills"));
     roots
 }
@@ -770,13 +788,30 @@ mod tests {
         let loaded = load_project_skill_preferences(Some(&data.0), &proj.0);
         assert_eq!(loaded, prefs);
 
-        let block = format_prioritized_skills_prompt(&skills, &loaded, 12);
+        let block = format_prioritized_skills_prompt(&skills, &loaded, &proj.0);
         assert!(block.contains("Priority skills for this project"));
         let p_pos = block.find("- poteto-mode:").expect("poteto-mode");
         let i_pos = block.find("- impeccable:").expect("impeccable");
         assert!(p_pos < i_pos, "pinned order must be preserved: {block}");
         assert!(block.contains("/global/impeccable/SKILL.md"));
         assert!(!block.contains("alpha"), "disabled skill must be omitted");
+
+        let mut skills: Vec<_> = (0..20)
+            .map(|n| SkillSummary {
+                name: format!("global-{n:02}"),
+                description: String::new(),
+                path: PathBuf::from(format!("/global/{n}/SKILL.md")),
+            })
+            .collect();
+        skills.push(SkillSummary {
+            name: "own".into(),
+            description: String::new(),
+            path: proj.0.join(".claude/skills/own/SKILL.md"),
+        });
+        let block = format_prioritized_skills_prompt(&skills, &prefs, &proj.0);
+        let own = PathBuf::from(".claude/skills/own/SKILL.md");
+        let first = format!("relevant):\n- own (path: {})\n", own.display());
+        assert!(block.contains(&first), "the project's skills lead: {block}");
     }
 
     #[test]

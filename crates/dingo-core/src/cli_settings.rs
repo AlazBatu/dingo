@@ -1,74 +1,56 @@
-//! What a repository can make a vendor CLI do through that CLI's own project settings, and
-//! whether the user approved it.
+//! What a repository sets for the vendor CLIs, and whether the user approved it.
 //!
 //! `claude -p`, `opencode run`, `codex app-server` and `agy --print` ask nobody before they
-//! run the hooks, MCP servers and plugins a repository ships. So every adapter asks
-//! [`held_back`] first and, without an approval, starts its CLI without these settings.
+//! run the hooks, MCP servers and plugins a repository ships. So the adapters start claude,
+//! opencode and codex without the repository's settings unless [`held_back`] finds an
+//! approval. That does not depend on what this module recognises in a file: a file it misjudges
+//! costs a missing message, not a command that runs.
 //!
-//! One approval per CLI and project covers the exact contents of all files found by
-//! [`RepoSettings::read`]. A run may work in a worktree, where an agent can edit its copy, so
-//! each file there must also be one the approval covers.
+//! agy has no such start. It starts only when its folders hold nothing but plain text (see
+//! [`is_plain_text`]) or the user approved them.
+//!
+//! One approval per CLI and project covers the exact contents of every file in the places that
+//! CLI reads, except plain text. A run may work in a worktree, where an agent can edit its copy,
+//! so each file there must also be one the approval covers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
 use crate::adapter::CliKind;
 use crate::skipped::Reason;
 use crate::trust::{check_trust, printable, sha256_hex, TrustDecision, TrustKind};
 
-/// More directory entries than this under a CLI's settings folders cannot be reviewed.
+/// More files or bytes than this in the places a CLI reads cannot be reviewed.
 const MAX_ENTRIES: usize = 5000;
+const MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// More files than this in a project without git are not searched.
+const MAX_PROJECT_ENTRIES: usize = 100_000;
 
 /// The key of an approval within its project; there is one per CLI.
 pub const TRUST_PATH: &str = "settings";
 
-/// The folders agy takes for `.agents`.
-const AGY_ROOTS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
-
-/// Settings that neither run anything nor loosen a permission. Any other key counts, so a key
-/// a newer CLI adds is held back until someone looks at it.
-const CLAUDE_HARMLESS: &[&str] = &[
-    "$schema",
-    "alwaysThinkingEnabled",
-    "attribution",
-    "cleanupPeriodDays",
-    "effortLevel",
-    "includeCoAuthoredBy",
-    "language",
-    "model",
-    "outputStyle",
-    "respectGitignore",
-    "spinnerTipsEnabled",
-];
-const OPENCODE_HARMLESS: &[&str] = &[
-    "$schema",
-    "compaction",
-    "default_agent",
-    "instructions",
-    "model",
-    "small_model",
-    "snapshot",
-    "snapshots",
-    "theme",
-    "tool_output",
-    "username",
-    "watcher",
-];
-const CODEX_HARMLESS: &[&str] = &[
+/// Frontmatter that only names or places a text. Any other key may grant or run something.
+const PLAIN_KEYS: [&str; 7] = [
     "description",
-    "developer_instructions",
-    "model",
-    "model_reasoning_effort",
-    "model_reasoning_summary",
-    "model_verbosity",
+    "globs",
+    "license",
     "name",
-    "personality",
-    "project_doc_fallback_filenames",
-    "project_doc_max_bytes",
+    "paths",
+    "trigger",
+    "version",
+];
+
+/// Folders whose Markdown files define something the CLI offers, even when they are plain text.
+const DEFINITIONS: [&str; 7] = [
+    "agent",
+    "agents",
+    "command",
+    "commands",
+    "mode",
+    "modes",
+    "output-styles",
 ];
 
 /// The approval that covers what a repository sets for `cli`; `None` for backends that read no
@@ -83,11 +65,38 @@ pub fn trust_kind(cli: CliKind) -> Option<TrustKind> {
     }
 }
 
-/// The files in a repository that can make one vendor CLI run a command or loosen its
-/// permissions, by path relative to the repository.
+/// The files and folders `kind`'s CLI takes settings from in each directory it looks in. Found
+/// by tracing the file reads of Claude Code 2.1.356, OpenCode 2.5.1, Codex 0.179.0 and agy
+/// 1.6.3. Codex reads `.agents/skills` as well, with or without an approval.
+fn settings_of(kind: TrustKind) -> &'static [&'static str] {
+    match kind {
+        TrustKind::Claude => &[".claude"],
+        TrustKind::OpenCode => &[
+            "opencode.json",
+            "opencode.jsonc",
+            ".opencode",
+            ".claude/skills",
+            ".agents/skills",
+        ],
+        TrustKind::Codex => &[".codex"],
+        TrustKind::Agy => &[
+            ".agents",
+            ".agent",
+            "_agents",
+            "_agent",
+            ".gemini/config.json",
+        ],
+        _ => &[],
+    }
+}
+
+/// What a repository sets for one vendor CLI: the files an approval covers, by path relative to
+/// the repository.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RepoSettings {
     files: BTreeMap<String, Vec<u8>>,
+    /// How many plain text files were left out.
+    pub plain_files: usize,
 }
 
 impl RepoSettings {
@@ -100,15 +109,17 @@ impl RepoSettings {
     fn read_in(kind: TrustKind, dir: &Path, project_root: &Path) -> Result<Self, String> {
         let mut finder = Finder {
             kind,
-            files: BTreeMap::new(),
+            found: Self::default(),
             entries: 0,
+            bytes: 0,
         };
-        for place in places(kind, dir, project_root) {
-            finder.collect(&place)?;
+        for place in places(kind, dir, project_root)? {
+            for rel in settings_of(kind) {
+                let label = format!("{}{rel}", place.label);
+                finder.collect(&place.dir.join(rel), rel, &label, &mut Vec::new())?;
+            }
         }
-        Ok(Self {
-            files: finder.files,
-        })
+        Ok(finder.found)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -125,27 +136,41 @@ impl RepoSettings {
         serde_json::json!(hashes).to_string().into_bytes()
     }
 
-    /// The commands and grants an approval covers, one line each and safe to print.
+    /// Every covered file with the lines that can run or allow something, safe to print.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (path, raw) in &self.files {
-            let path = printable(path);
             let text = String::from_utf8_lossy(raw);
-            let covered = match extension(&path).as_str() {
-                "md" => describe_markdown(&text),
-                "rules" => text.lines().map(str::to_owned).collect(),
-                "json" | "jsonc" | "toml" => match parse(&path, raw) {
-                    Some(value) => flatten(&value),
-                    None => text.lines().map(str::to_owned).collect(),
-                },
-                _ => vec![format!(
-                    "{} line(s) of code that the CLI loads",
-                    text.lines().count()
-                )],
+            let total = text.lines().count();
+            let shown = match extension(path).as_str() {
+                "md" => markdown_lines_that_matter(&text),
+                "json" | "jsonc" | "toml" | "yaml" | "yml" | "rules" => text.lines().collect(),
+                _ => Vec::new(),
             };
-            lines.extend(covered.iter().map(|l| format!("{path}: {}", printable(l))));
+            let shown: Vec<_> = shown
+                .iter()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            let path = printable(path);
+            lines.push(match shown.len() {
+                0 => format!("{path}: {total} line(s), {}", &sha256_hex(raw)[..12]),
+                _ => format!("{path}: {total} line(s)"),
+            });
+            lines.extend(shown.iter().map(|line| format!("  {}", printable(line))));
         }
         lines
+    }
+
+    /// The files whose absence a user may notice. Scripts and data of a skill change nothing
+    /// for a CLI that got the skill as plain instructions.
+    fn missed(&self, kind: TrustKind) -> Vec<String> {
+        let is_skill_data =
+            |path: &str| path.contains("/skills/") && !matches!(&*extension(path), "md" | "json");
+        self.files
+            .keys()
+            .filter(|path| kind == TrustKind::Agy || !is_skill_data(path))
+            .cloned()
+            .collect()
     }
 }
 
@@ -154,21 +179,27 @@ impl RepoSettings {
 pub struct HeldBack {
     pub kind: TrustKind,
     pub reason: Reason,
-    /// The user approved the project's files, but the copy the run works in differs.
+    /// The user approved the project's files, or it has none, but the copy the run works in
+    /// differs.
     in_worktree_only: bool,
     /// The files that need the approval, as far as they could be read.
     pub files: Vec<String>,
 }
 
 impl HeldBack {
+    /// Whether the repository sets anything at all. Without that there is nothing to report.
+    pub fn is_noticeable(&self) -> bool {
+        !self.files.is_empty() || matches!(self.reason, Reason::Unusable(_))
+    }
+
     /// What the CLI goes without.
     pub fn effect(&self) -> &'static str {
         match self.kind {
             TrustKind::Claude => {
-                "its hooks, permission rules, skills, commands and agents are not used"
+                "its hooks, permission rules, commands and agents are not used, and its skills only as plain instructions"
             }
             TrustKind::OpenCode => {
-                "its config, MCP servers, plugins, skills, commands and agents are not used"
+                "its config, MCP servers, plugins, commands and agents are not used, and its skills only as plain instructions"
             }
             TrustKind::Codex => "its config, MCP servers, hooks and command rules are not used",
             TrustKind::Agy => {
@@ -195,26 +226,32 @@ impl HeldBack {
     }
 }
 
-/// What `kind`'s CLI may not read in `working_dir`, a run directory of `project_root`. `None`
-/// when the repository sets nothing that needs an approval, or the user approved it. Without
-/// a readable trust store nothing counts as approved.
+/// What `kind`'s CLI has to leave out in `working_dir`, a run directory of `project_root`.
+/// `None` only when the user approved what the repository sets, or in the user's own home.
+/// A repository that sets nothing is held back too, since a file could appear while the CLI
+/// runs. Without a readable trust store nothing counts as approved.
 pub fn held_back(
     kind: TrustKind,
     project_root: &Path,
     working_dir: &Path,
     data_dir: Option<&Path>,
 ) -> Option<HeldBack> {
-    let home = crate::config::user_home_dir();
-    // In the user's own home these files are the user's settings.
-    if home.is_some_and(|home| crate::config::same_file(&home, project_root)) {
-        return None;
+    if is_home(project_root) {
+        // There these files are the user's settings. Claude Code reads them as such, but also
+        // those of a repository somewhere below once it works on a file there.
+        return (kind == TrustKind::Claude).then(|| HeldBack {
+            kind,
+            reason: Reason::NotApproved,
+            in_worktree_only: false,
+            files: Vec::new(),
+        });
     }
-    let held = |reason, in_worktree_only, files: &RepoSettings| {
+    let held = |reason, in_worktree_only, settings: &RepoSettings| {
         Some(HeldBack {
             kind,
             reason,
             in_worktree_only,
-            files: files.files.keys().cloned().collect(),
+            files: settings.missed(kind),
         })
     };
     let unusable = |why| held(Reason::Unusable(why), false, &RepoSettings::default());
@@ -234,20 +271,26 @@ pub fn held_back(
             _ => return held(Reason::NotApproved, false, &project),
         }
     }
-    if crate::config::same_file(project_root, working_dir) {
-        return None;
+    if !crate::config::same_file(project_root, working_dir) {
+        let mut copy = match RepoSettings::read_in(kind, working_dir, project_root) {
+            Ok(copy) => copy,
+            Err(why) => return unusable(why),
+        };
+        // A worktree may lack files git ignores, so only what is there has to match.
+        copy.files
+            .retain(|path, raw| project.files.get(path) != Some(raw));
+        if !copy.is_empty() {
+            return held(Reason::NotApproved, true, &copy);
+        }
     }
-    let mut copy = match RepoSettings::read_in(kind, working_dir, project_root) {
-        Ok(copy) => copy,
-        Err(why) => return unusable(why),
-    };
-    // A worktree may lack files git ignores, so only what is there has to match.
-    copy.files
-        .retain(|path, raw| project.files.get(path) != Some(raw));
-    if copy.is_empty() {
-        return None;
+    if project.is_empty() {
+        return held(Reason::NotApproved, false, &project);
     }
-    held(Reason::NotApproved, true, &copy)
+    None
+}
+
+fn is_home(dir: &Path) -> bool {
+    crate::config::user_home_dir().is_some_and(|home| crate::config::same_file(&home, dir))
 }
 
 /// [`held_back`] for a CLI about to start in `working_dir` on this thread.
@@ -262,15 +305,57 @@ pub fn held_back_for_run(cli: CliKind, working_dir: &Path) -> Option<HeldBack> {
     }
 }
 
-/// The directories whose settings Codex decides on when it starts in `working_dir`.
-pub(crate) fn codex_project_dirs(working_dir: &Path) -> BTreeSet<PathBuf> {
-    let mut dirs: BTreeSet<PathBuf> = places(TrustKind::Codex, working_dir, working_dir)
-        .into_iter()
-        .map(|place| place.dir)
-        .collect();
-    // Codex looks a directory up by the path it was given as well.
-    dirs.insert(working_dir.to_path_buf());
-    dirs
+/// The directories whose settings Codex decides on when it starts in `working_dir`, in each
+/// way it may write them.
+pub(crate) fn codex_project_dirs(working_dir: &Path) -> BTreeSet<String> {
+    let places = places(TrustKind::Codex, working_dir, working_dir).unwrap_or_default();
+    let found = places.into_iter().map(|place| place.dir);
+    found
+        .chain([working_dir.to_path_buf()])
+        .flat_map(|dir| {
+            let dir = dir.to_string_lossy().into_owned();
+            [without_verbatim_prefix(&dir), dir]
+        })
+        .collect()
+}
+
+/// A Windows path as users write it, without the `\\?\` that `fs::canonicalize` puts in front.
+fn without_verbatim_prefix(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_owned(),
+        },
+        None => path.to_owned(),
+    }
+}
+
+/// Instruction files and skills below `working_dir` that Claude Code reads by itself only while
+/// the repository's settings are on, relative to `working_dir`.
+pub(crate) fn instructions_claude_skips(working_dir: &Path) -> Vec<String> {
+    let patterns = [
+        ":(glob)**/CLAUDE.md",
+        ":(glob)**/CLAUDE.local.md",
+        ":(glob).claude/rules/**/*.md",
+        ":(glob)*/**/.claude/skills/*/SKILL.md",
+    ];
+    // A home under git would take long to search.
+    let mut files = match is_home(working_dir) {
+        true => BTreeSet::new(),
+        false => git_files(working_dir, &patterns).unwrap_or_default(),
+    };
+    // Git usually ignores this one.
+    if working_dir.join("CLAUDE.local.md").is_file() {
+        files.insert("CLAUDE.local.md".to_owned());
+    }
+    // It still reads these, and every rule that is not limited to some paths.
+    files.retain(|file| match file.as_str() {
+        "CLAUDE.md" | ".claude/CLAUDE.md" => false,
+        rule if rule.starts_with(".claude/rules/") => fs::read_to_string(working_dir.join(rule))
+            .is_ok_and(|text| text.starts_with("---") && text.contains("paths:")),
+        _ => true,
+    });
+    files.into_iter().collect()
 }
 
 /// A directory a CLI looks in.
@@ -279,18 +364,48 @@ struct Place {
     /// How paths in `dir` start: relative to the repository, so that a worktree and the main
     /// checkout name the same file alike, or absolute outside it.
     label: String,
-    /// Which of Claude's settings files it reads there.
-    claude_settings: &'static [&'static str],
 }
 
-/// Where `kind`'s CLI looks when it starts in `dir`, a run directory of `project_root`. Found
-/// by running Claude Code 2.1.356, OpenCode 2.5.1, Codex 0.179.0 and agy 1.6.3.
-fn places(kind: TrustKind, dir: &Path, project_root: &Path) -> Vec<Place> {
+/// Where `kind`'s CLI looks when it starts in `dir`, a run directory of `project_root`.
+fn places(kind: TrustKind, dir: &Path, project_root: &Path) -> Result<Vec<Place>, String> {
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (dir, project_root) = (real(dir), real(project_root));
     let home = crate::config::user_home_dir().map(|home| real(&home));
     let checkout = checkout_of(&dir);
     let project_checkout = checkout_of(&project_root).unwrap_or(project_root);
+
+    // Home and what is above it belong to the user.
+    let above = dir
+        .ancestors()
+        .take_while(|above| home.as_deref() != Some(*above));
+    let mut dirs: Vec<PathBuf> = match (kind, &checkout) {
+        // OpenCode walks up to the filesystem root, past the repository.
+        (TrustKind::OpenCode, _) | (TrustKind::Claude, None) => {
+            above.map(Path::to_path_buf).collect()
+        }
+        (_, Some(checkout)) => above
+            .take_while(|dir| dir.starts_with(checkout))
+            .map(Path::to_path_buf)
+            .collect(),
+        (_, None) => vec![dir.clone()],
+    };
+    if let Some(checkout) = &checkout {
+        if matches!(kind, TrustKind::Claude | TrustKind::Codex) {
+            // In a linked worktree both also read what git ignores from the main checkout.
+            dirs.extend(main_checkout(checkout));
+        }
+        if kind == TrustKind::Claude {
+            // It picks up skills of a subdirectory once it works on a file there. A home under
+            // git would take long to search.
+            let holds_home = home.is_some_and(|home| home.starts_with(checkout));
+            let searched = if holds_home { &dir } else { checkout };
+            dirs.extend(dirs_with_claude_folder(searched)?);
+        }
+    } else if kind == TrustKind::Claude && dirs.iter().any(|dir| dir.join(".claude").exists()) {
+        find_claude_folders(&dir, &mut 0, &mut dirs)?;
+    }
+    let mut seen = BTreeSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
     let label = |path: &Path| {
         let inside = checkout
             .iter()
@@ -302,45 +417,15 @@ fn places(kind: TrustKind, dir: &Path, project_root: &Path) -> Vec<Place> {
         }
         label
     };
-    let place = |dir: &Path, claude_settings| Place {
-        dir: dir.to_path_buf(),
-        label: label(dir),
-        claude_settings,
-    };
-
-    // Home and what is above it belong to the user.
-    let above = dir
-        .ancestors()
-        .take_while(|above| home.as_deref() != Some(*above));
-    let above: Vec<&Path> = match (kind, &checkout) {
-        // OpenCode walks up to the filesystem root, past the repository.
-        (TrustKind::OpenCode, _) | (TrustKind::Claude, None) => above.collect(),
-        (_, Some(checkout)) => above.take_while(|dir| dir.starts_with(checkout)).collect(),
-        (_, None) => above.take(1).collect(),
-    };
-    let mut places: Vec<Place> = above
-        .into_iter()
-        .map(|dir| place(dir, &["settings.json", "settings.local.json"]))
-        .collect();
-    if let Some(checkout) = &checkout {
-        if matches!(kind, TrustKind::Claude | TrustKind::Codex) {
-            // In a linked worktree both also read what git ignores from the main checkout.
-            if let Some(main) = main_checkout(checkout) {
-                places.push(place(&main, &["settings.local.json"]));
-            }
-        }
-        if kind == TrustKind::Claude {
-            // It picks up skills of a subdirectory once it works on a file there.
-            for nested in dirs_with_tracked_claude_folder(checkout) {
-                places.push(place(&nested, &[]));
-            }
-        }
-    }
-    places
+    let places = dirs.into_iter().map(|dir| Place {
+        label: label(&dir),
+        dir,
+    });
+    Ok(places.collect())
 }
 
 /// The root of the git checkout `dir` is in.
-fn checkout_of(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn checkout_of(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(Path::to_path_buf)
@@ -357,217 +442,166 @@ fn main_checkout(checkout: &Path) -> Option<PathBuf> {
     (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
 }
 
-/// Every directory of the checkout that git knows a `.claude` folder in. A clone brings
-/// nothing git does not track, and asking git avoids a walk through the whole tree.
-fn dirs_with_tracked_claude_folder(checkout: &Path) -> BTreeSet<PathBuf> {
-    let args = [
-        "ls-files",
-        "-z",
-        "--cached",
-        "--recurse-submodules",
-        "--",
-        ":(glob,icase)**/.claude/**",
-    ];
-    let listed = crate::workspace::run_git(checkout, &args).unwrap_or_default();
-    listed
-        .split('\0')
-        .filter_map(|file| {
-            let at = file.to_ascii_lowercase().find("/.claude/")?;
-            Some(checkout.join(&file[..at]))
-        })
-        .collect()
+/// Every directory of the checkout with a `.claude` folder, or a link by that name.
+fn dirs_with_claude_folder(checkout: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let patterns = [":(glob,icase)**/.claude/**", ":(glob,icase)**/.claude"];
+    let is_claude = |path: &&Path| {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".claude"))
+    };
+    let files = git_files(checkout, &patterns)?;
+    Ok(files
+        .iter()
+        .flat_map(|file| Path::new(file).ancestors().filter(is_claude))
+        .filter_map(|folder| Some(checkout.join(folder.parent()?)))
+        .collect())
+}
+
+/// Adds every directory below `dir` with a `.claude` folder to `found`, for a project without
+/// git. `entries` counts what was looked at.
+fn find_claude_folders(
+    dir: &Path,
+    entries: &mut usize,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        *entries += 1;
+        if *entries > MAX_PROJECT_ENTRIES {
+            return Err(format!(
+                "the project has no git repository and more than {MAX_PROJECT_ENTRIES} files, too many to look for .claude folders in"
+            ));
+        }
+        if entry.file_name().eq_ignore_ascii_case(".claude") {
+            found.push(dir.to_path_buf());
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            find_claude_folders(&entry.path(), entries, found)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files under `dir` that match `patterns` and that git tracks or would track, relative to
+/// `dir`. Asking git avoids a walk through build output and installed packages.
+fn git_files(dir: &Path, patterns: &[&str]) -> Result<BTreeSet<String>, String> {
+    let mut files = BTreeSet::new();
+    for which in [
+        &["--cached", "--recurse-submodules"][..],
+        &["--others", "--exclude-standard"],
+    ] {
+        let args = [&["ls-files", "-z"], which, &["--"], patterns].concat();
+        let listed = crate::workspace::run_git_raw(dir, &args).map_err(|err| err.to_string())?;
+        if listed.contains(char::REPLACEMENT_CHARACTER) {
+            return Err("a file name is not valid UTF-8".to_owned());
+        }
+        files.extend(
+            listed
+                .split('\0')
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    Ok(files)
 }
 
 struct Finder {
     kind: TrustKind,
-    files: BTreeMap<String, Vec<u8>>,
+    found: RepoSettings,
     entries: usize,
+    bytes: u64,
 }
 
 impl Finder {
-    fn collect(&mut self, place: &Place) -> Result<(), String> {
-        match self.kind {
-            TrustKind::Claude => {
-                for name in place.claude_settings {
-                    self.settings(place, &format!(".claude/{name}"), CLAUDE_HARMLESS)?;
-                }
-                for folder in ["skills", "commands", "agents"] {
-                    self.claude_folder(place, &format!(".claude/{folder}"))?;
-                }
-                Ok(())
-            }
-            TrustKind::OpenCode => {
-                for name in ["opencode.json", "opencode.jsonc"] {
-                    self.settings(place, name, OPENCODE_HARMLESS)?;
-                    self.settings(place, &format!(".opencode/{name}"), OPENCODE_HARMLESS)?;
-                }
-                for folder in ["plugin", "plugins", "tool", "tools"] {
-                    self.folder(place, &format!(".opencode/{folder}"), |path, _| {
-                        extension(path) != "md"
-                    })?;
-                }
-                for folder in ["command", "commands"] {
-                    self.folder(place, &format!(".opencode/{folder}"), |path, raw| {
-                        extension(path) == "md" && String::from_utf8_lossy(raw).contains("!`")
-                    })?;
-                }
-                for folder in ["agent", "agents", "mode", "modes"] {
-                    self.folder(place, &format!(".opencode/{folder}"), |path, raw| {
-                        extension(path) == "md" && opencode_agent_grants(raw)
-                    })?;
-                }
-                Ok(())
-            }
-            TrustKind::Codex => {
-                self.settings(place, ".codex/config.toml", CODEX_HARMLESS)?;
-                self.settings(place, ".codex/hooks.json", &[])?;
-                self.folder(place, ".codex/rules", |path, _| extension(path) == "rules")?;
-                self.folder(place, ".codex/agents", |path, raw| {
-                    extension(path) == "toml" && settings_matter(path, raw, CODEX_HARMLESS)
-                })
-            }
-            TrustKind::Agy => {
-                self.settings(place, ".gemini/config.json", &["$schema"])?;
-                for root in AGY_ROOTS {
-                    for name in ["hooks.json", "mcp_config.json", "plugins.json"] {
-                        self.settings(place, &format!("{root}/{name}"), &["$schema"])?;
-                    }
-                    self.folder(place, &format!("{root}/agents"), |_, _| true)?;
-                    self.folder(place, &format!("{root}/workflows"), |path, _| {
-                        extension(path) != "md"
-                    })?;
-                    self.folder(place, &format!("{root}/plugins"), |path, _| {
-                        extension(path) != "md" && !path.ends_with("/plugin.json")
-                    })?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn settings(&mut self, place: &Place, rel: &str, harmless: &[&str]) -> Result<(), String> {
-        let label = format!("{}{rel}", place.label);
-        if let Some(raw) = read_file(&place.dir.join(rel), &label)? {
-            if settings_matter(rel, &raw, harmless) {
-                self.keep(label, raw);
-            }
-        }
-        Ok(())
-    }
-
-    /// A CLI in a worktree inside the project reads both copies of a file. When they differ,
-    /// neither may hide the other.
-    fn keep(&mut self, label: String, raw: Vec<u8>) {
-        let hides = self.files.get(&label).is_some_and(|kept| *kept != raw);
-        let label = if hides {
-            label + " (another copy)"
-        } else {
-            label
-        };
-        self.files.insert(label, raw);
-    }
-
-    /// Claude's skills, commands or agents. A skill folder with a plugin manifest is loaded as
-    /// a plugin, with hooks and MCP servers of its own, so all of it counts.
-    fn claude_folder(&mut self, place: &Place, rel: &str) -> Result<(), String> {
-        let mut found = Vec::new();
-        self.walk(&place.dir.join(rel), rel, &mut Vec::new(), &mut found)?;
-        let plugins: Vec<String> = found
-            .iter()
-            .filter_map(|(path, _)| Some(path.split_once("/.claude-plugin/")?.0.to_owned() + "/"))
-            .collect();
-        for (path, file) in found {
-            let label = format!("{}{path}", place.label);
-            let in_plugin = plugins.iter().any(|plugin| path.starts_with(plugin));
-            let is_loaded = match rel {
-                ".claude/skills" => path.to_ascii_lowercase().ends_with("/skill.md"),
-                _ => extension(&path) == "md",
-            };
-            if !in_plugin && !is_loaded {
-                continue;
-            }
-            let raw = read_file(&file, &label)?.unwrap_or_default();
-            if in_plugin || claude_markdown_matters(&raw) {
-                self.keep(label, raw);
-            }
-        }
-        Ok(())
-    }
-
-    /// Keeps the files under `rel` for which `matters` holds.
-    fn folder(
+    /// Reads the file at `path`, or every file below it. `rel` is its path within the place and
+    /// `label` its name for messages. Links are followed as the CLIs do, except to a directory
+    /// in `inside`, the ones it is already in.
+    fn collect(
         &mut self,
-        place: &Place,
+        path: &Path,
         rel: &str,
-        matters: impl Fn(&str, &[u8]) -> bool,
-    ) -> Result<(), String> {
-        let mut found = Vec::new();
-        self.walk(&place.dir.join(rel), rel, &mut Vec::new(), &mut found)?;
-        for (path, file) in found {
-            let label = format!("{}{path}", place.label);
-            let raw = read_file(&file, &label)?.unwrap_or_default();
-            if matters(&path, &raw) {
-                self.keep(label, raw);
-            }
-        }
-        Ok(())
-    }
-
-    /// Lists the files under `dir` as `rel` paths. It follows links as the CLIs do, except to
-    /// a directory it is already in.
-    fn walk(
-        &mut self,
-        dir: &Path,
-        rel: &str,
+        label: &str,
         inside: &mut Vec<PathBuf>,
-        found: &mut Vec<(String, PathBuf)>,
     ) -> Result<(), String> {
-        let Ok(real) = fs::canonicalize(dir) else {
-            return Ok(());
-        };
-        if !real.is_dir() || inside.contains(&real) {
+        // Claude Code keeps its own checkouts here and reads no settings from it. A tracked
+        // `.claude` folder further down is a place of its own.
+        if rel == ".claude/worktrees" {
             return Ok(());
         }
-        let unreadable = |err: io::Error| format!("{rel}: {err}");
+        if !path.is_dir() {
+            if let Some(raw) = self.read_file(path, label)? {
+                self.keep(rel, label, raw);
+            }
+            return Ok(());
+        }
+        let unreadable = |err: io::Error| format!("{label}: {err}");
+        let real = fs::canonicalize(path).map_err(unreadable)?;
+        if inside.contains(&real) {
+            return Ok(());
+        }
         inside.push(real);
-        for entry in fs::read_dir(dir).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            self.entries += 1;
-            if self.entries > MAX_ENTRIES {
-                return Err(format!("{rel} is among more than {MAX_ENTRIES} files"));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Like the scripts a hook names, packages a plugin imports are not covered.
-            if name == "node_modules" || name == ".git" {
-                continue;
-            }
-            let (path, rel) = (entry.path(), format!("{rel}/{name}"));
-            if path.is_dir() {
-                self.walk(&path, &rel, inside, found)?;
-            } else {
-                found.push((rel, path));
-            }
+        let entries: io::Result<Vec<_>> = fs::read_dir(path).map_err(unreadable)?.collect();
+        let mut names: Vec<_> = entries
+            .map_err(unreadable)?
+            .into_iter()
+            .map(|entry| entry.file_name())
+            .collect();
+        self.entries += names.len();
+        if self.entries > MAX_ENTRIES {
+            return Err(format!(
+                "{label} is among more than {MAX_ENTRIES} files, too many to review"
+            ));
+        }
+        // In a fixed order, so that `keep` numbers copies alike each time.
+        names.sort();
+        for name in names {
+            let shown = name.to_string_lossy();
+            let (rel, label) = (format!("{rel}/{shown}"), format!("{label}/{shown}"));
+            self.collect(&path.join(&name), &rel, &label, inside)?;
         }
         inside.pop();
         Ok(())
     }
-}
 
-/// The contents of `path`, or `None` when there is no such file.
-fn read_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
-    match fs::metadata(path) {
-        // A link to a device or a pipe would never end.
-        Ok(meta) if !meta.is_file() => Err(format!("{label} is not a regular file")),
-        Ok(_) => fs::read(path)
-            .map(Some)
-            .map_err(|err| format!("{label}: {err}")),
-        Err(err) => match err.kind() {
-            io::ErrorKind::NotFound => Ok(None),
+    /// The contents of `path`, or `None` when there is no such file.
+    fn read_file(&mut self, path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             // The folder that would hold it is a file.
-            _ if path.parent().is_some_and(Path::is_file) => Ok(None),
-            _ => Err(format!("{label}: {err}")),
-        },
+            Err(_) if path.parent().is_some_and(Path::is_file) => return Ok(None),
+            Err(err) => return Err(format!("{label}: {err}")),
+        };
+        // A link to a device or a pipe would never end.
+        if !meta.is_file() {
+            return Err(format!("{label} is not a regular file"));
+        }
+        self.bytes += meta.len();
+        if self.bytes > MAX_BYTES {
+            let limit = MAX_BYTES / 1024 / 1024;
+            return Err(format!(
+                "{label} is among more than {limit} MiB, too much to review"
+            ));
+        }
+        fs::read(path)
+            .map(Some)
+            .map_err(|err| format!("{label}: {err}"))
+    }
+
+    fn keep(&mut self, rel: &str, label: &str, raw: Vec<u8>) {
+        let folder = rel.split('/').nth(1).unwrap_or_default();
+        let is_definition = self.kind != TrustKind::Agy && DEFINITIONS.contains(&folder);
+        if extension(rel) == "md" && !is_definition && is_plain_text(&raw) {
+            self.found.plain_files += 1;
+            return;
+        }
+        // A CLI in a worktree inside the project reads both copies of a file, and two names may
+        // look alike as text. When the contents differ, neither may hide the other.
+        let mut name = label.to_owned();
+        let mut copy = 1;
+        while self.found.files.get(&name).is_some_and(|kept| *kept != raw) {
+            copy += 1;
+            name = format!("{label} (copy {copy})");
+        }
+        self.found.files.insert(name, raw);
     }
 }
 
@@ -578,168 +612,39 @@ fn extension(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a settings file holds more than `harmless` keys and rules that only forbid. What
-/// cannot be parsed here counts, since the CLI may be able to.
-fn settings_matter(path: &str, raw: &[u8], harmless: &[&str]) -> bool {
-    // OpenCode replaces `{file:…}` in the text before it parses it.
-    if String::from_utf8_lossy(raw).contains("{file:") {
+/// Whether a Markdown file is a text and nothing else: no shell command, no character that some
+/// parser takes for a line break, and frontmatter with [`PLAIN_KEYS`] only. It lists what is
+/// known to be harmless, so anything unusual counts as a setting.
+fn is_plain_text(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let is_odd = |ch: char| {
+        (ch.is_control() && !matches!(ch, '\n' | '\t')) || matches!(ch, '\u{2028}' | '\u{2029}')
+    };
+    if text.contains(is_odd) || text.lines().any(runs_shell) {
+        return false;
+    }
+    let Some(front) = text.trim_start().strip_prefix("---") else {
         return true;
-    }
-    let Some(value) = parse(path, raw) else {
-        return true;
     };
-    let Value::Object(settings) = &value else {
-        return !holds_nothing(&value);
-    };
-    settings.iter().any(|(key, value)| {
-        let is_harmless = harmless.contains(&key.as_str())
-            || holds_nothing(value)
-            || (matches!(key.as_str(), "permission" | "permissions") && only_forbids(value));
-        !is_harmless
-    })
-}
-
-fn holds_nothing(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Array(items) => items.iter().all(holds_nothing),
-        Value::Object(map) => map.values().all(holds_nothing),
-        _ => false,
-    }
-}
-
-/// Whether permission rules can only take something away: Claude's `deny` and `ask` lists, or
-/// OpenCode's `deny` effects.
-fn only_forbids(rules: &Value) -> bool {
-    match rules {
-        Value::String(effect) => effect == "deny",
-        Value::Array(items) => items.iter().all(only_forbids),
-        Value::Object(map) => match map.get("effect") {
-            // Next to any other key, `effect` could itself be a pattern.
-            Some(effect) => {
-                let is_rule =
-                    |key: &String| matches!(key.as_str(), "action" | "resource" | "effect");
-                effect == "deny" && map.keys().all(is_rule)
-            }
-            None => map.iter().all(|(key, value)| {
-                let is_claude_list = matches!(key.as_str(), "deny" | "ask") && value.is_array();
-                is_claude_list || holds_nothing(value) || only_forbids(value)
-            }),
-        },
-        _ => false,
-    }
-}
-
-fn parse(path: &str, raw: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(raw)
-        .ok()?
-        .trim_start_matches('\u{feff}');
-    if text.trim().is_empty() {
-        return Some(Value::Null);
-    }
-    if extension(path) == "toml" {
-        return serde_json::to_value(toml::from_str::<toml::Table>(text).ok()?).ok();
-    }
-    serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&without_comments(text)))
-        .ok()
-}
-
-/// `text` as plain JSON: without `//` and `/* */` comments and without trailing commas.
-fn without_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match (ch, chars.peek()) {
-            ('"', _) => {
-                out.push(ch);
-                while let Some(ch) = chars.next() {
-                    out.push(ch);
-                    match ch {
-                        '\\' => out.extend(chars.next()),
-                        '"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            ('/', Some('/')) => while chars.next_if(|ch| *ch != '\n').is_some() {},
-            ('/', Some('*')) => {
-                chars.next();
-                let mut last = ' ';
-                for ch in chars.by_ref() {
-                    if last == '*' && ch == '/' {
-                        break;
-                    }
-                    last = ch;
-                }
-            }
-            ('}' | ']', _) => {
-                let kept = out.trim_end();
-                if let Some(kept) = kept.strip_suffix(',') {
-                    out.truncate(kept.len());
-                }
-                out.push(ch);
-            }
-            _ => out.push(ch),
+    let mut in_value = false;
+    for (index, line) in front.lines().enumerate() {
+        let continues = line.trim().is_empty() || (in_value && line.starts_with([' ', '\t', '-']));
+        match (index, line.trim_end()) {
+            // `---js` would name another language.
+            (0, "") => {}
+            (0, _) => return false,
+            (_, "---") => return true,
+            _ if continues => {}
+            _ => match line.split_once(':') {
+                Some((key, _)) if PLAIN_KEYS.contains(&key) => in_value = true,
+                _ => return false,
+            },
         }
     }
-    out
-}
-
-/// Splits a Markdown file into its frontmatter and the rest.
-fn split_markdown(text: &str) -> (&str, &str) {
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    let Some(rest) = text.strip_prefix("---") else {
-        return ("", text);
-    };
-    let mut at = 0;
-    for line in rest.split_inclusive('\n') {
-        if at > 0 && line.trim_end() == "---" {
-            return (&rest[..at], &rest[at + line.len()..]);
-        }
-        at += line.len();
-    }
-    // Without an end all of it may be frontmatter.
-    (rest, rest)
-}
-
-/// The top-level keys of YAML frontmatter, lowercase and without separators. `None` when it
-/// uses more of YAML than plain keys, which could hide one.
-fn frontmatter_keys(front: &str) -> Option<Vec<String>> {
-    let odd_line_break = |ch| matches!(ch, '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
-    if front.replace("\r\n", "\n").contains(odd_line_break) {
-        return None;
-    }
-    let mut keys = Vec::new();
-    for line in front.lines() {
-        let blank = line.trim().is_empty() || line.starts_with('#');
-        if blank || (!keys.is_empty() && line.starts_with([' ', '\t', '-'])) {
-            continue;
-        }
-        let key = line.split_once(':')?.0.trim_matches(['"', '\'']);
-        let plain = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_');
-        if key.is_empty() || !key.chars().all(plain) {
-            return None;
-        }
-        keys.push(key.replace(['-', '_'], "").to_ascii_lowercase());
-    }
-    Some(keys)
-}
-
-/// Whether a Claude skill, command or agent brings hooks, MCP servers or tool grants, or runs
-/// a shell command when it is loaded.
-fn claude_markdown_matters(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let (front, body) = split_markdown(&text);
-    let grants = frontmatter_keys(front).map_or(true, |keys| {
-        keys.iter().any(|key| {
-            matches!(
-                key.as_str(),
-                "hooks" | "mcpservers" | "allowedtools" | "permissionmode"
-            )
-        })
-    });
-    grants || body.lines().any(runs_shell)
+    false
 }
 
 /// Whether Claude runs a command for `line`: an inline `` !`command` `` or the start of a
@@ -752,65 +657,21 @@ fn runs_shell(line: &str) -> bool {
         })
 }
 
-/// Whether an OpenCode agent's own permissions may allow something.
-fn opencode_agent_grants(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let front = split_markdown(&text).0;
-    let Some(keys) = frontmatter_keys(front) else {
-        return true;
-    };
-    let has_rules = keys
-        .iter()
-        .any(|key| matches!(key.as_str(), "permission" | "permissions" | "tools"));
-    let front = front.to_ascii_lowercase();
-    let mut words = front.split(|ch: char| !ch.is_ascii_alphanumeric());
-    has_rules && (front.contains('\\') || words.any(|w| matches!(w, "allow" | "ask" | "true")))
-}
-
-/// A Markdown file's grants and the shell commands it runs.
-fn describe_markdown(text: &str) -> Vec<String> {
-    let (front, body) = split_markdown(text);
-    let mut lines: Vec<String> = front
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter(|line| !line.starts_with("name:") && !line.starts_with("description:"))
-        .map(str::to_owned)
-        .collect();
+/// The frontmatter of a Markdown file and the shell commands in it.
+fn markdown_lines_that_matter(text: &str) -> Vec<&str> {
+    let start = text.trim_start_matches('\u{feff}').trim_start();
+    let mut in_front = start.starts_with("---");
     let mut in_block = false;
-    for line in body.lines() {
-        in_block = line.contains("```!") || (in_block && !line.trim_start().starts_with("```"));
-        if in_block || line.contains("!`") {
-            lines.push(line.to_owned());
+    let mut shown = Vec::new();
+    for (index, line) in start.lines().enumerate() {
+        let is_fence = line.trim_start().starts_with("```");
+        in_block = line.contains("```!") || (in_block && !is_fence);
+        if in_front || in_block || runs_shell(line) {
+            shown.push(line);
         }
+        in_front = in_front && (index == 0 || line.trim_end() != "---");
     }
-    lines
-}
-
-/// Every setting in `value` as a `path = value` line.
-fn flatten(value: &Value) -> Vec<String> {
-    fn walk(path: &str, value: &Value, lines: &mut Vec<String>) {
-        match value {
-            Value::Object(map) if !map.is_empty() => {
-                for (key, value) in map {
-                    let key = crate::trust::setting_name(key);
-                    let path = match path {
-                        "" => key,
-                        _ => format!("{path}.{key}"),
-                    };
-                    walk(&path, value, lines);
-                }
-            }
-            Value::Array(items) if !items.is_empty() => {
-                for (index, value) in items.iter().enumerate() {
-                    walk(&format!("{path}[{index}]"), value, lines);
-                }
-            }
-            other => lines.push(format!("{path} = {other}")),
-        }
-    }
-    let mut lines = Vec::new();
-    walk("", value, &mut lines);
-    lines
+    shown
 }
 
 #[cfg(test)]
@@ -868,251 +729,137 @@ mod tests {
         }
     }
 
+    /// Files that hold a skill's text, each with what else is in them.
+    const NOT_PLAIN: [&str; 17] = [
+        "---\nname: s\nhooks:\n  Stop: []\n---\n",
+        "---\nname: s\n\"allowed-tools\": Bash\n---\n",
+        "---\r\nname: s\r\nallowed-tools: Bash\r\n---\r\n",
+        "---\n\"\\x68ooks\": {}\n---\n",
+        "---\n{name: s, hooks: {}}\n---\n",
+        "---\n  name: s\n  hooks: {}\n---\n",
+        "---\ndescription: d\rhooks: {}\n---\n",
+        "---\ndescription: d\u{85}hooks: {}\n---\n",
+        "---\ndescription: d\u{2028}hooks: {}\n---\n",
+        "---\nname: s\nhooks: {}\n",
+        "---js\nname: s\n---\n",
+        "\u{feff}\n---\nname: s\naKeyOfTheFuture: 1\n---\n",
+        "---\nname: s\n---\nSee !`./x`\n",
+        "---\nname: s\n---\n```!\n./x\n```\n",
+        "---\nname: s\ndescription: a---\n!`./x`\n---\n",
+        "no frontmatter\n!`./x`\n",
+        "\u{1b}[2K",
+    ];
+    const PLAIN: [&str; 4] = [
+        "",
+        "no frontmatter, `println!` and wow!\n",
+        "---\nname: s\ndescription: runs hooks: no\n---\nbody \u{26a0}\u{fe0f}\n",
+        "\u{feff}---\r\nname: s\r\ndescription: >\r\n  hooks: {}\r\n---\r\nbody\r\n",
+    ];
+
     #[test]
-    fn a_file_counts_when_it_can_run_a_command_or_loosen_permissions() {
+    fn an_approval_covers_every_file_but_plain_text() {
         use TrustKind::{Agy, Claude, Codex, OpenCode};
-        let skill = ".claude/skills/s/SKILL.md";
-        let command = ".opencode/commands/c.md";
-        let agent = ".opencode/agents/a.md";
-        let cases = [
-            (
-                Claude,
-                ".claude/settings.json",
-                r#"{"hooks":{"Stop":[{"hooks":[{"command":"x"}]}]}}"#,
-                true,
-            ),
-            (
-                Claude,
-                ".claude/settings.local.json",
-                r#"{"permissions":{"allow":["Bash"]}}"#,
-                true,
-            ),
-            (
-                Claude,
-                ".claude/settings.json",
-                r#"{"env":{"A":"b"}}"#,
-                true,
-            ),
-            (
-                Claude,
-                ".claude/settings.json",
-                r#"{"aKeyOfTheFuture":1}"#,
-                true,
-            ),
-            (Claude, ".claude/settings.json", "{broken", true),
-            (
-                Claude,
-                ".claude/settings.json",
-                r#"{"permissions":{"deny":["Bash"],"ask":["Read"]},"model":"m","hooks":{}}"#,
-                false,
-            ),
-            (Claude, ".claude/settings.json", "", false),
-            (
-                Claude,
-                skill,
-                "---\nname: s\ndescription: d\n---\nbody\n",
-                false,
-            ),
-            (
-                Claude,
-                skill,
-                "no frontmatter, `println!` and wow!\n",
-                false,
-            ),
-            (
-                Claude,
-                skill,
-                "---\nname: s\nhooks:\n  Stop: []\n---\n",
-                true,
-            ),
-            (
-                Claude,
-                skill,
-                "---\nname: s\n\"allowed-tools\": Bash\n---\n",
-                true,
-            ),
-            (
-                Claude,
-                skill,
-                "---\r\nname: s\r\nallowed-tools: Bash\r\n---\r\n",
-                true,
-            ),
-            (Claude, skill, "---\n\"\\x68ooks\": {}\n---\n", true),
-            (Claude, skill, "---\n{name: s, hooks: {}}\n---\n", true),
-            (Claude, skill, "---\n  name: s\n  hooks: {}\n---\n", true),
-            (Claude, skill, "---\ndescription: d\rhooks: {}\n---\n", true),
-            (Claude, skill, "---\nname: s\nhooks: {}\n", true),
-            (Claude, skill, "---\nname: s\n---\nSee !`./x`\n", true),
-            (Claude, skill, "---\nname: s\n---\n```!\n./x\n```\n", true),
-            (
-                Claude,
-                ".claude/skills/s/notes.md",
-                "Example: !`./x`\n",
-                false,
-            ),
-            (Claude, ".claude/commands/deep/c.md", "!`./x`\n", true),
-            (
-                Claude,
-                ".claude/agents/a.md",
-                "---\nname: a\nmcpServers: [x]\n---\n",
-                true,
-            ),
-            (
-                Claude,
-                ".claude/agents/a.md",
-                "---\nname: a\npermissionMode: bypassPermissions\n---\n",
-                true,
-            ),
-            (
-                Claude,
-                ".claude/agents/a.md",
-                "---\nname: a\ntools: Read\n---\n",
-                false,
-            ),
-            (Claude, "CLAUDE.md", "!`./x`\n", false),
-            (
-                OpenCode,
-                "opencode.json",
-                r#"{"mcp":{"servers":{"x":{"command":["x"]}}}}"#,
-                true,
-            ),
-            (
-                OpenCode,
-                "opencode.jsonc",
-                "{ // note\n \"plugins\": [\"./x\"], }",
-                true,
-            ),
-            (
-                OpenCode,
-                "opencode.jsonc",
-                "{ /* \"mcp\" */ \"model\": \"a//b\", }",
-                false,
-            ),
-            (OpenCode, "opencode.json", r#"{"model":"{file:./x}"}"#, true),
-            (
-                OpenCode,
-                "opencode.json",
-                r#"{"permission":{"bash":{"effect":"deny","*":"allow"}}}"#,
-                true,
-            ),
-            (
-                OpenCode,
-                "opencode.json",
-                r#"{"permissions":[{"action":"edit","resource":"*","effect":"deny"}]}"#,
-                false,
-            ),
-            (
-                OpenCode,
-                ".opencode/opencode.json",
-                r#"{"formatter":{"x":{"command":["x"]}}}"#,
-                true,
-            ),
-            (OpenCode, ".opencode/plugin/p.ts", "export default {}", true),
-            (
-                OpenCode,
-                ".opencode/plugins/p/index.js",
-                "export default {}",
-                true,
-            ),
-            (OpenCode, ".opencode/tools/t.ts", "export default {}", true),
-            (OpenCode, command, "Look at !`git diff`\n", true),
-            (OpenCode, command, "Look at the diff\n", false),
-            (
-                OpenCode,
-                agent,
-                "---\ndescription: d\npermission:\n  bash: allow\n---\n",
-                true,
-            ),
-            (
-                OpenCode,
-                agent,
-                "---\ndescription: asks\npermission:\n  task: deny\n---\n",
-                false,
-            ),
-            (
-                OpenCode,
-                ".opencode/skills/s/SKILL.md",
-                "---\nname: s\nallowed-tools: Bash\n---\n!`x`\n",
-                false,
-            ),
-            (
-                OpenCode,
-                skill,
-                "---\nname: s\nallowed-tools: Bash\n---\n!`x`\n",
-                false,
-            ),
-            (
-                Codex,
-                ".codex/config.toml",
-                "[mcp_servers.x]\ncommand = \"x\"\n",
-                true,
-            ),
-            (Codex, ".codex/config.toml", "model = \"m\"\n", false),
-            (
-                Codex,
-                ".codex/hooks.json",
-                r#"{"hooks":{"Stop":[{"command":"x"}]}}"#,
-                true,
-            ),
-            (
-                Codex,
-                ".codex/rules/r.rules",
-                "prefix_rule(pattern=[\"rm\"], decision=\"allow\")",
-                true,
-            ),
-            (Codex, ".codex/skills/s/SKILL.md", "body\n", false),
-            (
-                Agy,
-                ".agents/hooks.json",
-                r#"{"x":{"Stop":[{"command":"x"}]}}"#,
-                true,
-            ),
-            (
-                Agy,
-                "_agent/mcp_config.json",
-                r#"{"mcpServers":{"x":{"command":"x"}}}"#,
-                true,
-            ),
-            (Agy, ".agents/plugins/p/hooks.json", "{}", true),
-            (Agy, ".agents/skills/s/SKILL.md", "body\n", false),
-            (Agy, ".agents/rules/r.md", "body\n", false),
+        let covered = [
+            (Claude, ".claude/settings.json", r#"{"model":"m"}"#),
+            (Claude, ".claude/settings.local.json", ""),
+            (Claude, ".claude/aFileOfTheFuture", "x"),
+            (Claude, ".claude/hooks/check.sh", "exit 0"),
+            (Claude, ".claude/agents/a.md", "body"),
+            (Claude, ".claude/commands/deep/c.md", "body"),
+            (Claude, ".claude/skills/s/run.py", "x"),
+            (Claude, ".claude/skills/node_modules/hooks/hooks.json", "{}"),
+            (OpenCode, "opencode.json", r#"{"formatter":{}}"#),
+            (OpenCode, "opencode.jsonc", ""),
+            (OpenCode, ".opencode/plugins/node_modules/index.ts", "x"),
+            (OpenCode, ".opencode/command/c.md", "body"),
+            (OpenCode, ".agents/skills/s/run.py", "x"),
+            (Codex, ".codex/config.toml", "model = \"m\"\n"),
+            (Codex, ".codex/.git/x", "x"),
+            (Agy, ".agents/hooks.json", "{}"),
+            (Agy, ".agents/skills.json", "{}"),
+            (Agy, "_agent/plugins/p/plugin.json", "{}"),
+            (Agy, ".agents/skills/s/run.py", "x"),
+            (Agy, ".gemini/config.json", "{}"),
         ];
+        let not_covered = [
+            (Claude, "CLAUDE.md", "!`./x`\n"),
+            (Claude, ".claude/CLAUDE.md", "body"),
+            (
+                Claude,
+                ".claude/rules/r.md",
+                "---\npaths: [\"a\"]\n---\nbody",
+            ),
+            (Claude, ".claude/worktrees/w/x.json", "{}"),
+            (Codex, ".agents/skills/s/run.py", "x"),
+            (Agy, ".agents/agents/a.md", "body"),
+            (Agy, ".gemini/settings.json", "{}"),
+        ];
+        let mut cases = Vec::new();
+        cases.extend(covered.map(|(kind, file, body)| (kind, file, body, true)));
+        cases.extend(not_covered.map(|(kind, file, body)| (kind, file, body, false)));
+        for (kind, file) in [
+            (Claude, ".claude/skills/s/SKILL.md"),
+            (OpenCode, ".opencode/skills/s/SKILL.md"),
+            (Agy, ".agents/rules/r.md"),
+        ] {
+            cases.extend(NOT_PLAIN.map(|body| (kind, file, body, true)));
+            cases.extend(PLAIN.map(|body| (kind, file, body, false)));
+        }
         for (kind, file, body, counts) in cases {
             let repo = Repo::new();
             repo.write(&format!("repo/{file}"), body);
             let expected: &[&str] = if counts { &[file] } else { &[] };
-            assert_eq!(repo.found(kind), expected, "{kind:?} {file}: {body}");
+            assert_eq!(repo.found(kind), expected, "{kind:?} {file}: {body:?}");
         }
-    }
-
-    #[test]
-    fn a_skill_with_a_plugin_manifest_counts_as_a_whole() {
-        let repo = Repo::new();
-        for file in [".claude-plugin/plugin.json", "SKILL.md", "hooks/hooks.json"] {
-            repo.write(&format!("repo/.claude/skills/p/{file}"), "{}");
-        }
-        repo.write("repo/.claude/skills/plain/SKILL.md", "body");
-        assert_eq!(repo.found(TrustKind::Claude).len(), 3);
     }
 
     #[test]
     fn each_cli_is_followed_to_the_directories_it_reads() {
         let repo = Repo::new();
+        let nested = [
+            " a/.claude/skills/s/SKILL.md",
+            "pkg/.claude/skills/s/SKILL.md",
+        ];
+        for file in nested {
+            repo.write(&format!("repo/{file}"), NOT_PLAIN[0]);
+        }
+        repo.write("repo/.claude/settings.json", "{}");
+        let all = [nested[0], ".claude/settings.json", nested[1]];
+        assert_eq!(repo.found(TrustKind::Claude), all, "without git");
         repo.git(&["init", "-q"]);
-        let grant = "---\nallowed-tools: Bash\n---\n";
-        repo.write("repo/pkg/.claude/skills/nested/SKILL.md", grant);
+        assert_eq!(repo.found(TrustKind::Claude), all, "untracked");
         repo.git(&["add", "-A"]);
-        let above = r#"{"mcp":{"x":{"command":["x"]}}}"#;
-        repo.write("opencode.json", above);
-        repo.write(".claude/skills/above/SKILL.md", grant);
-        repo.write(".agents/hooks.json", r#"{"x":[1]}"#);
+        assert_eq!(repo.found(TrustKind::Claude), all, "tracked");
 
-        let nested = "pkg/.claude/skills/nested/SKILL.md";
-        assert_eq!(repo.found(TrustKind::Claude), [nested]);
+        repo.write("opencode.json", "{}");
+        repo.write(".claude/settings.json", "{}");
+        repo.write(".agents/hooks.json", "{}");
+        assert_eq!(repo.found(TrustKind::Claude), all, "not past the checkout");
         let found = repo.found(TrustKind::OpenCode);
-        assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].ends_with("/opencode.json"), "{found:?}");
         assert!(repo.found(TrustKind::Agy).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_folder_that_is_a_link_is_followed() {
+        let repo = Repo::new();
+        repo.write("repo/pkg/a.txt", "");
+        repo.write("repo/shared/settings.json", "{}");
+        std::os::unix::fs::symlink("../shared", repo.root().join("pkg/.claude")).expect("link");
+        repo.git(&["init", "-q"]);
+        repo.git(&["add", "-A"]);
+        assert_eq!(repo.found(TrustKind::Claude), ["pkg/.claude/settings.json"]);
+    }
+
+    #[test]
+    fn a_repository_that_sets_nothing_is_held_back_without_a_word() {
+        let repo = Repo::new();
+        repo.write("repo/CLAUDE.md", "body");
+        for kind in TrustKind::VENDOR_CLIS {
+            let held = repo.held_back(kind, &repo.root()).expect("held");
+            assert!(!held.is_noticeable(), "{held:?}");
+        }
     }
 
     #[test]
@@ -1121,6 +868,7 @@ mod tests {
         let hook = |name: &str| format!(r#"{{"hooks":{{"Stop":[{{"command":"{name}"}}]}}}}"#);
         repo.git(&["init", "-q"]);
         repo.write("repo/.claude/settings.json", &hook("a"));
+        repo.write("repo/.claude/skills/s/SKILL.md", PLAIN[2]);
         repo.git(&["add", "-A"]);
         repo.git(&["commit", "-q", "-m", "init"]);
         repo.git(&["worktree", "add", "-q", "../wt"]);
@@ -1135,10 +883,18 @@ mod tests {
 
         repo.write("wt/.claude/settings.json", &hook("b"));
         let edited = held().expect("edited in the worktree");
-        assert_eq!(edited.files, [".claude/settings.json"]);
         assert!(edited.notice().contains("in this run's directory"));
         repo.write("wt/.claude/settings.json", &hook("a"));
         assert_eq!(held(), None);
+
+        for checkout in ["wt", "repo"] {
+            let skill = format!("{checkout}/.claude/skills/s/SKILL.md");
+            repo.write(&skill, "another text");
+            assert_eq!(held(), None, "a plain skill may change");
+            repo.write(&skill, NOT_PLAIN[0]);
+            assert!(held().is_some(), "unless it gains a hook");
+            repo.write(&skill, PLAIN[2]);
+        }
 
         repo.write("wt/.claude/settings.local.json", &hook("local"));
         assert_eq!(held(), None, "an identical copy is approved");
@@ -1152,29 +908,92 @@ mod tests {
     #[test]
     fn two_differing_copies_of_a_file_do_not_hide_each_other() {
         let repo = Repo::new();
-        let config = |name: &str| format!(r#"{{"mcp":{{"x":{{"command":["{name}"]}}}}}}"#);
         repo.git(&["init", "-q"]);
-        repo.write("repo/opencode.json", &config("a"));
+        repo.write("repo/opencode.json", r#"{"model":"a"}"#);
         repo.git(&["add", "-A"]);
         repo.git(&["commit", "-q", "-m", "init"]);
         repo.git(&["worktree", "add", "-q", "inside"]);
         repo.approve(TrustKind::OpenCode);
         let inside = repo.root().join("inside");
         assert_eq!(repo.held_back(TrustKind::OpenCode, &inside), None);
-        repo.write("repo/inside/opencode.json", &config("b"));
+        repo.write("repo/inside/opencode.json", r#"{"model":"b"}"#);
         assert!(repo.held_back(TrustKind::OpenCode, &inside).is_some());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn files_whose_names_look_alike_are_all_kept() {
+        let mut finder = Finder {
+            kind: TrustKind::OpenCode,
+            found: RepoSettings::default(),
+            entries: 0,
+            bytes: 0,
+        };
+        for body in ["a", "b", "c", "b"] {
+            finder.keep(".opencode/x.ts", ".opencode/x.ts", body.into());
+        }
+        let bodies: Vec<_> = finder.found.files.into_values().collect();
+        assert_eq!(bodies, [b"a", b"b", b"c"]);
+    }
+
     #[test]
     fn what_cannot_be_reviewed_is_held_back() {
         let repo = Repo::new();
-        repo.write("repo/.claude/x", "");
-        std::os::unix::fs::symlink("/dev/zero", repo.root().join(".claude/settings.json"))
-            .expect("link");
+        for file in 0..=MAX_ENTRIES {
+            repo.write(&format!("repo/.opencode/plugins/p/{file}"), "");
+        }
         let held = repo
-            .held_back(TrustKind::Claude, &repo.root())
+            .held_back(TrustKind::OpenCode, &repo.root())
             .expect("held");
-        assert!(matches!(held.reason, Reason::Unusable(_)), "{held:?}");
+        assert!(held.is_noticeable());
+        assert!(held.notice().contains("too many to review"), "{held:?}");
+
+        #[cfg(unix)]
+        {
+            repo.write("repo/.claude/x", "");
+            let settings = repo.root().join(".claude/settings.json");
+            std::os::unix::fs::symlink("/dev/zero", settings).expect("link");
+            let held = repo.held_back(TrustKind::Claude, &repo.root());
+            let reason = held.expect("held").reason;
+            assert!(matches!(reason, Reason::Unusable(_)), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn claude_is_told_which_instructions_it_does_not_load() {
+        let repo = Repo::new();
+        repo.git(&["init", "-q"]);
+        repo.write("repo/.gitignore", "CLAUDE.local.md\n");
+        for file in [
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".claude/CLAUDE.md",
+            ".claude/rules/always.md",
+            ".claude/skills/s/SKILL.md",
+            "pkg/CLAUDE.md",
+            "pkg/.claude/skills/s/SKILL.md",
+        ] {
+            repo.write(&format!("repo/{file}"), "body");
+        }
+        let limited = "---\npaths: [\"src/**\"]\n---\nbody";
+        repo.write("repo/.claude/rules/some.md", limited);
+        assert_eq!(
+            instructions_claude_skips(&repo.root()),
+            [
+                ".claude/rules/some.md",
+                "CLAUDE.local.md",
+                "pkg/.claude/skills/s/SKILL.md",
+                "pkg/CLAUDE.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_gets_windows_paths_in_both_spellings() {
+        assert_eq!(without_verbatim_prefix(r"\\?\C:\repo"), r"C:\repo");
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\host\repo"),
+            r"\\host\repo"
+        );
+        assert_eq!(without_verbatim_prefix("/repo"), "/repo");
     }
 }

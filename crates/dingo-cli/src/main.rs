@@ -1077,7 +1077,7 @@ enum TrustAction {
     Approve {
         /// Artifact kind: hook, config, permissions, schedules, or maintenance (the project's
         /// .dingo/hooks.toml, config.toml, and so on), mcp, skill, or claude, opencode, codex, or
-        /// agy (all that the project sets for that CLI).
+        /// agy (the project's own settings for that CLI, which are off until approved).
         kind: String,
         /// MCP server name for `mcp`, file path for `skill`; the other kinds take none.
         target: Option<String>,
@@ -6277,6 +6277,9 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             refuse_inside_run("approve")?;
             let kind = parse_trust_kind(&kind)?;
             let (project, path) = trust_key(kind, target, project, cwd)?;
+            let mut not_covered =
+                "the contents of scripts and programs these commands start. They can change without a new approval."
+                    .to_owned();
             // The lines shown come from the same read that is approved.
             let (covered, entry) = match (kind, project) {
                 (kind, Some(project)) if kind.project_file().is_some() => {
@@ -6306,6 +6309,10 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                             "{name} sets nothing for {cli} that needs an approval"
                         ));
                     }
+                    not_covered = format!(
+                        "{} Markdown file(s) in these folders that hold only text, and files that are not listed, such as scripts elsewhere that a listed one starts. They can change without a new approval.",
+                        settings.plain_files
+                    );
                     let entry = trust::approve_trust(
                         data_dir,
                         kind,
@@ -6364,9 +6371,7 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                 kind,
                 TrustKind::Skill | TrustKind::Permissions | TrustKind::Schedules
             ) {
-                println!(
-                    "Not covered: the contents of scripts and programs these commands start. They can change without a new approval."
-                );
+                println!("Not covered: {not_covered}");
             }
             let target =
                 matches!(kind, TrustKind::Mcp | TrustKind::Skill).then_some(entry.path.as_str());

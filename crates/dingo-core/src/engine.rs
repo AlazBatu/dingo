@@ -982,7 +982,7 @@ impl<'a> RunContext<'a> {
                     &active_request.working_dir,
                 )
                 // agy refuses to start then, and its error says the same.
-                .filter(|held| held.kind != crate::trust::TrustKind::Agy);
+                .filter(|held| held.is_noticeable() && held.kind != crate::trust::TrustKind::Agy);
                 if let Some(held) = held_back {
                     for text in unsaid_warnings(self.store, self.run_id, vec![held.notice()]) {
                         self.emit_system_notice(text);
@@ -1170,7 +1170,8 @@ impl<'a> RunContext<'a> {
                     });
                 }
 
-                if err.is_retryable() {
+                let is_refused = matches!(err, AdapterError::NotApproved(_));
+                if err.is_retryable() || is_refused {
                     let has_fallbacks = !fallbacks.is_empty();
                     let skip_retry_for_long_rate_limit = has_fallbacks
                         && matches!(
@@ -1181,7 +1182,10 @@ impl<'a> RunContext<'a> {
                             } if ra > Duration::from_millis(self.backoff_cap_ms)
                         );
 
-                    if retry_idx < self.adapter_retry_max && !skip_retry_for_long_rate_limit {
+                    if retry_idx < self.adapter_retry_max
+                        && !skip_retry_for_long_rate_limit
+                        && !is_refused
+                    {
                         let delay = compute_retry_delay(
                             &err,
                             retry_idx,
@@ -1991,7 +1995,7 @@ pub fn build_effective_role_instructions_with_data_dir(
 
     let skills = discover_skills(project_root);
     let skill_prefs = load_project_skill_preferences(data_dir, project_root);
-    let skills_block = format_prioritized_skills_prompt(&skills, &skill_prefs, 12);
+    let skills_block = format_prioritized_skills_prompt(&skills, &skill_prefs, project_root);
     if !skills_block.is_empty() {
         if !out.is_empty() {
             out.push_str("\n\n");
