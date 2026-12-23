@@ -382,7 +382,21 @@ memories_state = [
         created_at_ms=NOW - 60_000,
         updated_at_ms=NOW - 30_000,
         source_run=dict(id="zephyr", name="Zephyr", role="alpha", status="completed", prompt_preview="Reconnect"),
-    )
+    ),
+    dict(
+        id=2,
+        project_root="/work/dingo",
+        run_id="zephyr",
+        kind="handoff",
+        source="handoff",
+        title="Zephyr (completed) — reconnect work",
+        body="Status: completed",
+        tags=[],
+        files=[],
+        pinned=False,
+        created_at_ms=NOW - 90_000,
+        updated_at_ms=NOW - 90_000,
+    ),
 ]
 maintenance_state = [
     dict(
@@ -716,7 +730,7 @@ def respond(route):
                 commit_sha="abc12345",
                 label="turn " + str((payload or {}).get("steps", 1)),
             )
-        if path.endswith("/settings"):
+        if path.endswith("/settings") and len(runs) > 1:
             rm = payload.get("role_model") or {}
             if payload.get("run_id") and "effort" in payload:
                 runs[1]["routing"]["effort"] = payload["effort"]
@@ -879,7 +893,9 @@ def respond(route):
     elif fail_maintenance["on"] and path.endswith("/maintenance"):
         return route.fulfill(status=500, json=dict(error="maintenance registry unavailable"))
     elif path.endswith("/memory"):
-        data = dict(project_root="/work/dingo", memories=memories_state)
+        assert "notes=true" in route.request.url
+        data = dict(project_root="/work/dingo", headline_limit=12,
+                    memories=[m for m in memories_state if m["kind"] != "handoff"])
     elif path.endswith("/maintenance"):
         data = dict(
             project_root="/work/dingo",
@@ -1980,12 +1996,12 @@ def check_error_states(page):
     fail_memory["on"] = True
     page.click("#tab-memory")
     err_card = get("#memory-error-card")
-    expect(err_card).to_contain_text("Failed to load memories")
+    expect(err_card).to_contain_text("Could not load the notes")
     expect(err_card).to_contain_text("memory database unavailable")
     fail_memory["on"] = False
     page.click("#memory-retry-btn")
     expect(get("#memory-error-card")).to_have_count(0)
-    expect(get("#memory-list")).not_to_contain_text("Failed to load memories")
+    expect(get("#memory-list")).not_to_contain_text("Could not load the notes")
     # Maintenance: same contract on the Checks tab.
     fail_maintenance["on"] = True
     to_chat(page)
@@ -2899,6 +2915,13 @@ def check_onboarding_wizard(page):
     expect(get("#pick-model")).to_have_attribute("title", re.compile("Claude"))
     expect(get("#main-input")).to_have_value(re.compile("failing tests", re.I))
     assert last_post("/api/onboarding")[1] == {"complete": True, "mode": "basic"}
+    # The agent picked on first run becomes the whole Pack's provider.
+    pack_roles = {
+        body["role_model"]["role"]
+        for url, body in posts
+        if url.endswith("/api/settings") and (body.get("role_model") or {}).get("worker") == "claude"
+    }
+    assert pack_roles == {"alpha", "hunter", "scout", "watchdog"}, pack_roles
 
     # Reopen from Settings > General: all providers ready collapses provider
     # setup behind the summary until the user expands it.
@@ -3140,6 +3163,13 @@ def check_room(page):
     expect(page.locator("#room-log b")).to_have_count(0)
     page.click("#room-notes")
     expect(page.locator("#room-log")).to_contain_text("Handshake · Ship")
+    # Workspace pages stay reachable while the Rooms list is open.
+    page.click("#tab-skills")
+    expect(page.locator("#pane-skills")).to_be_visible()
+    expect(page.locator("#room-panel")).to_be_hidden()
+    page.click("#room-list button")
+    expect(page.locator("#room-panel")).to_be_visible()
+    expect(page.locator("#pane-skills")).to_be_hidden()
     page.click("#sb-mode-projects")
     expect(page.locator("#room-panel")).to_be_hidden()
     page.unroute("**/api/rooms*",respond_room)
@@ -3618,35 +3648,54 @@ def test_workspace():
         page.click("#close-right-btn")
         to_chat(page)
         page.click("#tab-skills")
-        expect(get("#skills-shell")).to_contain_text("impeccable")
-        pack = get('#skills-shell .skill-pack[data-pack="mattpocock-skills"]')
+        # Skill sets are cards: project skills, multi-skill packs, then singles.
+        expect(get("#skills-shell .skill-card")).to_have_count(3)
+        expect(get("#count-skills")).to_have_text("5")
+        expect(get("#skills-shell .skill-strip")).to_contain_text("impeccable")
+        pack = get('#skills-shell .skill-card[data-pack="mattpocock-skills"]')
         expect(pack).to_contain_text("2 skills")
-        expect(pack.locator(".skill-pack-body")).to_be_hidden()
-        pack.get_by_role("button", name="Disable all in mattpocock-skills").click()
+        expect(pack).to_contain_text("grilling · tdd")
+        pack.get_by_role("button", name="Turn off mattpocock").click()
         assert set(posts.pop()[1]["disabled"]) == {"tdd", "grilling"}
-        expect(pack).to_contain_text("All disabled")
-        pack.get_by_role("button", name="Pin all in mattpocock-skills").click()
-        saved_pin = posts.pop()[1]
-        assert set(saved_pin["pinned"]) >= {"impeccable", "tdd", "grilling"}
-        assert saved_pin["disabled"] == []
+        expect(pack).to_contain_text("0 of 2 on")
+        expect(pack).to_have_class(re.compile(r"\bis-off\b"))
         expect(get("#count-skills")).to_have_text("3")
-        pack.get_by_role("button", name="Unpin all in mattpocock-skills").click()
+        pack.get_by_role("button", name="Turn on mattpocock").click()
+        assert posts.pop()[1]["disabled"] == []
+        # Opening a card shows its skills; the set can load first as a whole.
+        pack.locator(".skill-card-open").click()
+        expect(get("#skills-shell h2")).to_have_text("mattpocock")
+        expect(get("#skills-shell .skill-line")).to_have_count(2)
+        get("#skills-shell").get_by_role("button", name="Pin all in mattpocock").click()
+        assert set(posts.pop()[1]["pinned"]) >= {"impeccable", "tdd", "grilling"}
+        get("#skills-shell .skill-line", has_text="tdd").get_by_role("button", name="Turn off tdd").click()
+        assert posts.pop()[1]["disabled"] == ["tdd"]
+        expect(get("#skills-shell")).to_contain_text("1 of 2 on")
+        expect(get("#skills-shell .switch[aria-pressed=mixed]")).to_have_count(1)
+        get("#skills-shell .skill-line", has_text="tdd").get_by_role("button", name="Turn on tdd").click()
         posts.pop()
-        expect(get("#count-skills")).to_have_text("1")
-        pack.locator(".skill-pack-toggle").click()
-        expect(pack.locator(".skill-pack-body")).to_be_visible()
-        expect(pack.locator(".skill-row")).to_have_count(2)
-        get("#skills-shell .skill-row", has_text="poteto-mode").get_by_role("button", name="Pin").click()
-        expect(get("#count-skills")).to_have_text("2")
+        get("#skills-shell").get_by_role("button", name="Pin all in mattpocock").click()
+        posts.pop()
+        get("#skills-shell .skill-back").click()
+        # A whole pinned set collapses to one chip in the loaded-first strip.
+        expect(get("#skills-shell .skill-strip")).to_contain_text("all 2")
+        get("#skills-shell .skill-strip").get_by_role("button", name="Stop loading mattpocock first").click()
+        assert posts.pop()[1]["pinned"] == ["impeccable"]
+        # Search reaches a single skill across sets.
+        page.fill("#skills-search-input", "poteto")
+        expect(get("#skills-shell .skill-line")).to_have_count(1)
+        get("#skills-shell .skill-line", has_text="poteto-mode").get_by_role("button", name="Pin poteto-mode").click()
+        expect(get("#skills-shell .skill-line", has_text="poteto-mode")).to_contain_text("Loaded first")
         page.click("#skills-preview-btn")
         expect(get("#skills-prompt-preview")).to_be_visible()
         expect(get("#skills-prompt-preview")).to_contain_text("poteto-mode")
         posts.pop()
         # Project-scope skills can be deleted after modal confirmation; global skills cannot.
-        expect(
-            get("#skills-shell .skill-row", has_text="impeccable").get_by_role("button", name="Delete")
-        ).to_have_count(0)
-        project_row = get("#skills-shell .skill-row", has_text="project-craft")
+        page.fill("#skills-search-input", "impeccable")
+        expect(get("#skills-shell .skill-line").get_by_role("button", name="Delete")).to_have_count(0)
+        page.fill("#skills-search-input", "")
+        get('#skills-shell .skill-card[data-pack=":project"] .skill-card-open').click()
+        project_row = get("#skills-shell .skill-line", has_text="project-craft")
         project_row.get_by_role("button", name="Delete").click()
         expect(get("#modal-box")).to_contain_text(
             'Delete "project-craft" and its skill folder permanently?'
@@ -3661,6 +3710,7 @@ def test_workspace():
         }
         expect(get("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
         expect(get("#skills-shell")).not_to_contain_text("project-craft")
+        expect(get("#skills-shell .skill-card")).to_have_count(2)
         posts.pop()
         to_chat(page)
         page.fill("#main-input", "draft")
@@ -3752,27 +3802,43 @@ def test_workspace():
         page.press("#modal-box input", "Enter")
         expect(get("#timeline .msg:focus")).to_contain_text(runs[1]["prompt"])
 
-        # Memory Inspector: source link, edit, and delete
+        # Memory: notes in plain words; run summaries and storage terms stay out.
         page.click("#tab-memory")
-        expect(get("#memory-list")).to_contain_text("Source: Zephyr · Alpha")
-        expect(get("#memory-list")).not_to_contain_text("orchestrator")
-        expect(get("#memory-list")).to_contain_text("#role:Alpha")
-        check_visible_role_names(page)
+        expect(get("#count-memory")).to_have_text("1")
+        notes = get("#memory-list")
+        expect(notes).to_contain_text("What your agents know about dingo")
+        expect(notes).to_contain_text("Always keep message_id stable")
+        expect(notes.locator(".note-source")).to_have_text("Written by Zephyr")
+        for jargon in ("decision", "gotcha", "handoff", "role:", "reconnect work"):
+            expect(notes).not_to_contain_text(jargon)
+        page.fill("#memory-search-input", "nothing like this")
+        expect(notes).to_contain_text("No note mentions")
+        page.fill("#memory-search-input", "MESSAGE_ID")
+        expect(notes.locator(".note")).to_have_count(1)
+        page.fill("#memory-search-input", "")
         page.click('[data-memory-edit="1"]')
-        expect(page.get_by_label("Tags (comma-separated)")).to_have_value("queue, role:Alpha")
-        page.fill("#edit-mem-title", "Updated reconnect rule")
-        page.click("#edit-mem-save-btn")
-        expect(get("#memory-list")).to_contain_text("Updated reconnect rule")
+        page.fill("#note-title", "Updated reconnect rule")
+        page.click("#note-save-btn")
+        expect(notes).to_contain_text("Updated reconnect rule")
         assert memories_state[0]["tags"] == ["queue", "role:alpha"]
+        page.click('[data-memory-edit="1"]')
         page.click('[data-memory-delete="1"]')
         page.click("#confirm-mem-delete-btn")
-        expect(get("#memory-list")).to_contain_text("No memories found")
+        # With nothing written yet, an example starts the first note.
+        page.click("#memory-list .note-example >> nth=0")
+        expect(get("#note-title")).to_have_value("Run the tests before you call something done")
+        page.click("#note-save-btn")
+        added = last_post("/api/memory")[1]
+        assert added["title"] == added["body"] == "Run the tests before you call something done"
+        assert "run_id" not in added and "kind" not in added
+        expect(get("#modal-box")).to_be_hidden()
 
         # Skill Recommendation: task-based recommendations with reasons
         page.click("#tab-skills")
-        page.fill("#skill-recommend-input", "write unit tests with tdd")
-        page.click("#skill-recommend-btn")
+        page.fill("#skills-search-input", "write unit tests with tdd")
+        page.press("#skills-search-input", "Enter")
         expect(get("#skill-recommend-results")).to_contain_text("Name matches: tdd")
+        page.fill("#skills-search-input", "")
 
         # Scheduled checks & run action + Retrospective
         to_chat(page)
@@ -3786,8 +3852,13 @@ def test_workspace():
         expect(get("#retrospective-card")).to_contain_text("read retried twice on src/server.rs")
         expect(get("#retrospective-card")).to_contain_text("Queue deduplicated by message_id.")
         expect(get("#retrospective-card")).to_contain_text("Keep message_id idempotent across daemon restarts.")
+        # Saving asks for the lesson in a person's words; it never copies the report.
         page.click("#retrospective-save-btn")
-        expect(get("#retrospective-card")).to_contain_text("Saved to Memory")
+        expect(get("#note-title")).to_have_value("")
+        page.fill("#note-title", "Reuse the message_id when you reconnect")
+        page.click("#note-save-btn")
+        expect(get("#retrospective-card")).to_contain_text("Note saved")
+        assert last_post("/retrospective/save")[1]["title"] == "Reuse the message_id when you reconnect"
         assert retrospective_saved
 
         # Diff Review: summary, hunk & file approve/reject persistence
@@ -3866,6 +3937,78 @@ def test_workspace():
         browser.close()
 
 
+# Contrast of every visible text against the background it is really drawn on (WCAG 1.4.3),
+# plus the 12px floor from DESIGN.md. Returns one line per offending element.
+READABLE_TEXT = r"""
+() => {
+  const cv = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+  const parse = c => { cv.clearRect(0,0,1,1); cv.fillStyle = '#000'; cv.fillStyle = c; cv.fillRect(0,0,1,1); const d = cv.getImageData(0,0,1,1).data; const a=d[3]/255; return [d[0],d[1],d[2],a]; };
+  const over = (f,b) => { const a=f[3]; return [0,1,2].map(i => f[i]*a + b[i]*(1-a)).concat(1); };
+  const lum = c => { const v=[0,1,2].map(i => { const x=c[i]/255; return x<=.04045 ? x/12.92 : ((x+.055)/1.055)**2.4; }); return .2126*v[0]+.7152*v[1]+.0722*v[2]; };
+  const cr = (a,b) => { const x=lum(a), y=lum(b); return (Math.max(x,y)+.05)/(Math.min(x,y)+.05); };
+  const out = new Map();
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) {
+    const t = walk.currentNode, el = t.parentElement; if (!t.data.trim() || !el) continue;
+    const cs = getComputedStyle(el); if (cs.visibility==='hidden' || !el.getClientRects().length) continue;
+    if (el.closest('button:disabled, [aria-disabled="true"], svg, option, .is-off, .sr-only, script, style')) continue;
+    const r = el.getBoundingClientRect(); if (r.width<2 || r.height<2 || r.bottom<0 || r.top>innerHeight || r.right<0 || r.left>innerWidth) continue;
+    const hit = document.elementFromPoint(Math.min(innerWidth-1,Math.max(0,r.left+Math.min(r.width/2,20))), Math.min(innerHeight-1,Math.max(0,r.top+r.height/2)));
+    if (!hit || !(el.contains(hit) || hit.contains(el))) continue;
+    let chain=[], op=1; for (let n=el; n; n=n.parentElement) { const c=getComputedStyle(n); op*=+c.opacity; const img=c.backgroundImage; let bg=parse(c.backgroundColor);
+      if (img.includes('gradient') && n.matches('.btn-primary, .primary')) bg=parse(getComputedStyle(document.documentElement).getPropertyValue(n.matches('.danger')?'--red-solid':'--accent').trim());
+      chain.push(bg); if (bg[3]===1) break; }
+    if (op<.99) continue;
+    let bg=[0,0,0,1]; chain.reverse().forEach(c => { bg=over(c,bg); });
+    const fg=over(parse(cs.color),bg), size=parseFloat(cs.fontSize), bold=+cs.fontWeight>=700;
+    const need=(size>=24||(size>=18.67&&bold))?3:4.5, got=cr(fg,bg);
+    if (got<need-.02 || size<12) { const k=(el.id?'#'+el.id:'')+'.'+String(el.className&&el.className.baseVal===undefined?el.className:'').trim().split(/\s+/).join('.'); if(!out.has(k)) out.set(k,[+got.toFixed(2),size,t.data.trim().slice(0,28)]); }
+  }
+  return [...out].map(([k,v]) => k+' '+v.join(' | '));
+}
+"""
+
+
+def test_readable_text():
+    """Every main screen stays readable in both themes. See DESIGN.md."""
+    offenders = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for theme in ("dark", "light"):
+            page = browser.new_page(viewport={"width": 1360, "height": 860})
+            page.set_default_timeout(5000)
+            page.add_init_script(f"localStorage.setItem('dingo.theme', '{theme}')")
+            page.route("**/*", respond)
+            page.goto("http://localhost/")
+            expect(page.locator(".run-title")).to_have_text("Zephyr")
+
+            def audit(screen):
+                page.wait_for_timeout(350)
+                offenders.extend(f"{theme} {screen}: {line}" for line in page.evaluate(READABLE_TEXT))
+
+            audit("chat")
+            for tab in ("map", "timeline", "checks", "skills", "memory", "costs"):
+                page.click(f"#tab-{tab}")
+                audit(tab)
+            page.click("#tab-memory")
+            page.click("#memory-add-open-btn")
+            audit("window")
+            page.keyboard.press("Escape")
+            page.click("#new-session-btn")
+            audit("new session")
+            page.click("#pick-model")
+            audit("menu")
+            page.keyboard.press("Escape")
+            open_settings(page)
+            for section in page.locator(".settings-nav-btn").all():
+                section.click()
+                audit("settings " + section.inner_text().strip())
+            page.close()
+        browser.close()
+    assert not offenders, "\n".join(offenders)
+
+
 if __name__ == "__main__":
     test_public_role_names()
+    test_readable_text()
     test_workspace()

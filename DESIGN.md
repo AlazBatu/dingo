@@ -1,7 +1,125 @@
-# Dingo workspace
+# Dingo design standard
 
-A developer reviews a long diff beside a terminal in a dim room. Start in charcoal with a warm yellow dingo mark and a light theme for daylight.
+This is the bar for every screen in Dingo. It covers the web UI in `crates/dingo-cli/src/web/index.html`, which the desktop app also shows.
+`crates/dingo-cli/tests/design_contract.rs` enforces the parts a machine can check. People and agents enforce the rest.
 
-Use system sans for conversation and controls, monospace for code, paths and counts. Give conversation the widest column. Keep the session list and inspector quieter. Use space and hairlines to group related rows. Reserve yellow for identity, selection and the primary action. Pair status colors with text or distinct symbols.
+## The feeling
 
-Keep the current recipient by the composer. Reveal detailed diagnostics and agent topology on demand. At narrow widths give the transcript priority and show one navigation panel at a time. Preserve keyboard focus, per-session drafts and reduced motion.
+A well-made instrument on a quiet desk. A developer uses it for hours, often in a dim room, next to a terminal.
+It should feel **calm, exact and warm**: nothing shouts, everything lines up, and the dingo is the one friendly thing in the room.
+
+If a screen could belong to a 2015 phone app or a generic admin template, it is not finished.
+
+## Five principles
+
+1. **Purpose before paint.** Say in one sentence what the person came to this screen to do. Remove whatever does not serve it, even if the data exists. A tidy table of useless rows is still useless.
+2. **Written for a person.** Every word on screen makes sense to someone who has never read the code. No storage terms, IDs, enum names or raw errors.
+3. **One of each.** One button, one field, one menu, one window. If a new part looks almost like an existing one, use the existing one.
+4. **Depth comes from light.** Surfaces are told apart by tone, a lit top edge and a soft shadow. Lines only separate rows.
+5. **Gold is rare.** It marks the dingo, the current choice and the single main action. When everything is gold, nothing is.
+
+## Surfaces
+
+| Token | What it is | Use it for |
+| --- | --- | --- |
+| `--desk` | The window itself | Behind everything, and under the sidebar |
+| `--sheet` | The page on the desk | The main area, the side panel, settings |
+| `--card` | Something lying on the page | Cards, menus, windows, the message box |
+| `--raised` | Something picked up | The thumb of a selector, a toast |
+| `--fill`, `--hover`, `--active` | Washes | Fields and quiet buttons, pointer over, selected |
+
+Washes are transparent, so they work on any surface. Do not invent a new gray.
+Never put a card inside a card. Use space, or a line between rows.
+
+Elevation is a token, declared once per element: `--control` for buttons, `--shadow-card`, `--shadow-pop` for menus, `--shadow-window` for windows. Do not add a border under a shadow.
+
+## Color
+
+- `--text` for what matters, `--text-2` for body, `--muted` for support, `--faint` for captions. All four reach 4.5:1 on desk, sheet and card in both themes.
+- `--accent` fills the one main action. `--accent-text` is gold as text. `--focus` is the keyboard ring.
+- Red means failure or destruction, green means success. Never decoration.
+- Color never carries meaning alone. Pair it with a word or a drawn icon.
+- An error is a calm card with a red icon and normal text. It is not a red wall.
+
+## Type
+
+System sans for everything people read. Monospace only for code, paths and commands.
+
+| Token | Size | Role |
+| --- | --- | --- |
+| `--t1` | 12 | Captions and counts. Nothing is smaller. |
+| `--t2` | 13 | Controls, menus, secondary text |
+| `--t3` | 14 | Body |
+| `--t4` | 15 | Conversation and the start of a row that matters |
+| `--t5` | 17 | Page bar and window titles |
+| `--t6` | 24 | Page headings |
+| `--t7` | 30 | The start screen only |
+
+Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`). Numbers that change use `tabular-nums`.
+
+## Shape and size
+
+- **Three control heights:** `--ctl-sm` 28, `--ctl` 32, `--ctl-lg` 40. There is no fourth.
+- **Corners:** `--r0` tags, `--r1` controls and rows, `--r2` blocks, `--r3` cards and menus, `--r4` windows and the message box. A nested corner is the outer corner minus the padding.
+- Space inside a group is at least half the space around it. The usual steps are 4, 6, 8, 12, 16, 20, 24.
+
+## Which part to use
+
+| You need | Use | Not |
+| --- | --- | --- |
+| The main action | `.btn-primary`, one per view | Two gold buttons side by side |
+| Any other action | `.btn-secondary` | Bare text that happens to be clickable |
+| A minor action in a row | `.quiet-btn`, or an action that appears on hover and on focus | Three buttons on every row |
+| An icon action | `iconButton(cls, name)` with an `aria-label` | `×`, `▾` or an emoji typed as text |
+| One of a few options | `.segmented` or `.tabs` | An underline, or loose chips |
+| On or off | `.switch`, applied at once | A checkbox with a Save button |
+| Text or a choice | A plain `input`, `select` or `textarea` in a `.field` | A new field style for one page |
+| A short list of choices | `.menu-pop` or `.pop` | A window |
+| A task that needs focus | `openModal()`, title on top and actions bottom right | A new overlay |
+| Something irreversible | A window that names the thing, with `.btn-primary.danger` | "Are you sure?" |
+| A list of things | Rows with a line between them, the whole row clickable | A table, unless people compare columns |
+| Expandable detail | Native `details` | A custom triangle |
+
+## A page
+
+1. The page bar holds the title. A tool row below holds search on the left and the main action on the right.
+2. Content is centered: 720 for reading and settings, 760 for conversation, 1040 for card grids.
+3. The first thing under the bar answers the question the person came with.
+4. Every page has four designed states: full, empty, loading and failed. An empty page says what belongs there and offers the first step.
+5. It works at 320 wide. The sheet fills the screen, tools wrap, and nothing is cut off.
+
+## Motion
+
+Motion shows where something came from. Hover and press take 120–150 ms, menus appear at once, windows rise 6 px over 280 ms with `--ease`.
+Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades.
+
+## Words
+
+- Buttons start with a verb: "Add note", "Delete note", "Try again".
+- Sentence case everywhere. No "OK", no "Oops", no exclamation marks.
+- Errors say what happened and what to do. The raw text goes under Diagnostics.
+- Say "7 days ago", "21.4 s", "1 run".
+- Translate before you show:
+
+| The code says | The screen says |
+| --- | --- |
+| gotcha, observation, handoff | Nothing. Show the note itself. |
+| `toolu_01Fsf4…`, `pid 38108` | Nothing. Keep it in Diagnostics. |
+| pinned, priority | Kept at the top, Loaded first |
+| crash recovery: direct CLI process is no longer alive | The agent stopped unexpectedly. |
+
+## Before you call a screen done
+
+- [ ] I can say its purpose in one sentence, and everything on it serves that.
+- [ ] Someone outside the project would understand every word.
+- [ ] I looked at it with **real data**, in dark and in light, at 1360, 768 and 320 wide.
+- [ ] I saw it empty, loading and failed.
+- [ ] There is one gold button at most.
+- [ ] I reached and used everything with the keyboard, and could see where I was.
+- [ ] I added no new color, size, height or component. If I had to, I changed this file first.
+- [ ] `cargo test -p dingo-cli --test design_contract --test web_ui_contract` and `python3 crates/dingo-cli/tests/workspace.py` pass.
+
+## Changing the standard
+
+The standard may change; it may not drift. Change the token or the shared part so every screen moves together, update this file in the same commit, and say why.
+Do not widen `design_contract.rs` to let one screen through.
