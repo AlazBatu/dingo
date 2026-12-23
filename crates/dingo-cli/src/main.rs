@@ -1449,10 +1449,19 @@ fn daemon_request_once(data_dir: &Path, req: &ClientRequest) -> Option<ServerMes
     None
 }
 
+/// Arguments that start the daemon for `data_dir`, which `-p` may have chosen: the new process
+/// sees only the environment, so it needs the profile spelled out.
+fn serve_args(data_dir: &Path) -> Vec<String> {
+    let profile = dingo_core::config::profile_of_data_dir(data_dir);
+    let mut args: Vec<String> = profile.into_iter().flat_map(|p| ["-p".into(), p]).collect();
+    args.push("serve".into());
+    args
+}
+
 pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot locate dingo binary: {e}"))?;
     Command::new(exe)
-        .arg("serve")
+        .args(serve_args(data_dir))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -6108,6 +6117,16 @@ fn describe_trust_entry(entry: &TrustEntry) -> String {
     }
 }
 
+/// Keeps `dingo trust <action>` the user's decision; see [`trust::inside_run`].
+fn refuse_inside_run(action: &str) -> Result<(), String> {
+    if !trust::inside_run() {
+        return Ok(());
+    }
+    Err(format!(
+        "`dingo trust {action}` is refused inside a Dingo run: only the user may do this, in a terminal of their own"
+    ))
+}
+
 fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<ExitCode, String> {
     match action {
         TrustAction::List { json } => {
@@ -6148,12 +6167,7 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             project,
             label,
         } => {
-            if trust::inside_run() {
-                return Err(
-                    "`dingo trust approve` is refused inside a Dingo run: only the user may approve this, in a terminal of their own"
-                        .to_owned(),
-                );
-            }
+            refuse_inside_run("approve")?;
             let kind = parse_trust_kind(&kind)?;
             let (project, path) = trust_key(kind, target, project, cwd)?;
             // The lines shown come from the same read that is approved.
@@ -6239,6 +6253,8 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             target,
             project,
         } => {
+            // A revoked hook no longer runs, and it may be there to stop the agent.
+            refuse_inside_run("revoke")?;
             let kind = parse_trust_kind(&kind)?;
             let (project, path) = trust_key(kind, target, project, cwd)?;
             let what = match &project {
@@ -7494,6 +7510,17 @@ mod tests {
         for dir in [project, other, data_dir] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn the_daemon_starts_under_the_profile_of_its_data_dir() {
+        let base = resolve_data_dir().expect("data dir");
+        assert_eq!(serve_args(&base), ["serve"]);
+        let work = resolve_profile_data_dir(&base, Some("work")).expect("profile dir");
+        let args = serve_args(&work);
+        assert_eq!(args, ["-p", "work", "serve"]);
+        let cli = Cli::try_parse_from(std::iter::once("dingo".to_owned()).chain(args));
+        assert_eq!(cli.expect("parses").profile.as_deref(), Some("work"));
     }
 
     #[test]
