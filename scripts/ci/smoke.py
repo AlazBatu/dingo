@@ -370,6 +370,21 @@ def check_sidecar_binary(sidecar: Path, label: str) -> None:
         check_web_health(sidecar, env, cwd, label)
 
 
+def check_speech_helper(sidecar: Path) -> str | None:
+    """The macOS and Windows apps ship the dictation helper. Without a language installed it
+    exits with 3, which also proves that the packaged file is a program and not a placeholder."""
+    if sys.platform not in ("darwin", "win32"):
+        return None
+    helper = sidecar.with_name("dictation-tinyasr" + (".exe" if os.name == "nt" else ""))
+    if not helper.is_file():
+        raise SmokeFailure(f"speech helper not packaged: {helper}")
+    with temp_dir("speech-helper") as home:
+        result = run_command([str(helper), "--check"], clean_env(home, path_value=helper.parent), home, check=False)
+    if result.returncode != 3:
+        raise SmokeFailure(f"speech helper: expected exit code 3, got {result.returncode}: {result.stderr}")
+    return helper.name
+
+
 def smoke_sidecar(binary: Path, package_roots: list[str]) -> str:
     if package_roots:
         checked = []
@@ -383,6 +398,9 @@ def smoke_sidecar(binary: Path, package_roots: list[str]) -> str:
             rel = sidecar.relative_to(root) if sidecar.is_relative_to(root) else sidecar
             check_sidecar_binary(sidecar, f"packaged sidecar {rel}")
             checked.append(str(rel))
+            helper = check_speech_helper(sidecar)
+            if helper:
+                checked.append(helper)
         return "verified packaged sidecar(s): " + ", ".join(checked)
 
     with temp_dir("staged-package") as package:
