@@ -414,59 +414,66 @@ mod imp {
         }
 
         pub fn accept(&self) -> io::Result<Stream> {
-            let handle = {
-                let mut guard = self.next.lock().unwrap_or_else(|p| p.into_inner());
-                match guard.take() {
-                    Some(handle) => handle,
-                    None => create_pipe_instance(&self.name, &self.sddl, false)?,
-                }
-            };
-
-            let event = EventGuard::new()?;
-            let mut overlapped = OVERLAPPED {
-                hEvent: event.0,
-                ..Default::default()
-            };
-            let mut pending = false;
-            if unsafe { ConnectNamedPipe(handle.0, &mut overlapped) } == 0 {
-                let failure = last_failure();
-                match failure {
-                    PipeFailure::Win32(ERROR_PIPE_CONNECTED) => {}
-                    PipeFailure::Win32(ERROR_IO_PENDING) => pending = true,
-                    _ => return Err(failure.to_io()),
-                }
-            }
-            if pending {
-                let wait = unsafe { WaitForSingleObject(event.0, INFINITE) };
-                if wait != WAIT_OBJECT_0 {
-                    let failure = if wait == WAIT_TIMEOUT {
-                        PipeFailure::Timeout
-                    } else {
-                        last_failure()
-                    };
-                    unsafe {
-                        CancelIoEx(handle.0, &overlapped);
+            loop {
+                let handle = {
+                    let mut guard = self.next.lock().unwrap_or_else(|p| p.into_inner());
+                    match guard.take() {
+                        Some(handle) => handle,
+                        None => create_pipe_instance(&self.name, &self.sddl, false)?,
                     }
-                    let mut transferred = 0u32;
-                    let _ =
-                        unsafe { GetOverlappedResult(handle.0, &overlapped, &mut transferred, 1) };
-                    return Err(failure.to_io());
+                };
+                let connected = wait_for_client(&handle);
+                // Before `handle` can be dropped, whatever the outcome: without an instance the
+                // pipe does not exist, and a client that connects then finds no daemon.
+                if let Ok(replacement) = create_pipe_instance(&self.name, &self.sddl, false) {
+                    let mut guard = self.next.lock().unwrap_or_else(|p| p.into_inner());
+                    *guard = Some(replacement);
                 }
-                let mut transferred = 0u32;
-                if unsafe { GetOverlappedResult(handle.0, &overlapped, &mut transferred, 0) } == 0 {
-                    let failure = last_failure();
-                    if !matches!(failure, PipeFailure::Win32(ERROR_PIPE_CONNECTED)) {
-                        return Err(failure.to_io());
-                    }
+                match connected {
+                    Ok(()) => return Ok(Stream::new(handle)),
+                    // This client connected and left before the server looked.
+                    Err(PipeFailure::Win32(ERROR_NO_DATA)) => continue,
+                    Err(failure) => return Err(failure.to_io()),
                 }
             }
-
-            if let Ok(replacement) = create_pipe_instance(&self.name, &self.sddl, false) {
-                let mut guard = self.next.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = Some(replacement);
-            }
-            Ok(Stream::new(handle))
         }
+    }
+
+    fn wait_for_client(handle: &OwnedHandle) -> Result<(), PipeFailure> {
+        let event = EventGuard::new().map_err(|_| last_failure())?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.0,
+            ..Default::default()
+        };
+        if unsafe { ConnectNamedPipe(handle.0, &mut overlapped) } != 0 {
+            return Ok(());
+        }
+        match last_failure() {
+            PipeFailure::Win32(ERROR_PIPE_CONNECTED) => return Ok(()),
+            PipeFailure::Win32(ERROR_IO_PENDING) => {}
+            failure => return Err(failure),
+        }
+        let wait = unsafe { WaitForSingleObject(event.0, INFINITE) };
+        let mut transferred = 0u32;
+        if wait != WAIT_OBJECT_0 {
+            let failure = if wait == WAIT_TIMEOUT {
+                PipeFailure::Timeout
+            } else {
+                last_failure()
+            };
+            unsafe {
+                CancelIoEx(handle.0, &overlapped);
+                GetOverlappedResult(handle.0, &overlapped, &mut transferred, 1);
+            }
+            return Err(failure);
+        }
+        if unsafe { GetOverlappedResult(handle.0, &overlapped, &mut transferred, 0) } == 0 {
+            let failure = last_failure();
+            if !matches!(failure, PipeFailure::Win32(ERROR_PIPE_CONNECTED)) {
+                return Err(failure);
+            }
+        }
+        Ok(())
     }
 
     fn open_client(name: &[u16]) -> io::Result<OwnedHandle> {
