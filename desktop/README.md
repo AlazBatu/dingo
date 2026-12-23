@@ -50,9 +50,10 @@ port is skipped; if another Dingo instance already owns `7878`, the new window
 uses the next free port and therefore a separate storage origin.
 
 Every web API request needs an access key. The shell creates one per start,
-sends it to the sidecar on stdin (`DINGO_EDITOR_STDIN=1`) and puts it in the URL
+sends it to the sidecar on stdin (`DINGO_EDITOR_STDIN=desktop`) and puts it in the URL
 fragment only after the sidecar prints `listening on http://127.0.0.1:<port>/`.
-Reload in the web UI restarts the same bundled binary with the same key.
+Reload in the web UI restarts the same bundled binary with the same key and
+keeps the port open meanwhile. On Windows it is not offered; restart the app.
 
 ### Clean GUI launch environment
 
