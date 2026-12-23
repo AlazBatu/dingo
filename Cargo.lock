@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "dingo-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "crossterm",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "dingo-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "globset",
  "ignore",
