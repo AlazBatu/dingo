@@ -19,12 +19,11 @@ use crate::workspace::{MergePolicy, VerificationResult};
 pub mod board;
 pub mod endpoints;
 pub mod identity;
-mod lessons;
 pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 20;
+const CURRENT_SCHEMA_VERSION: i32 = 21;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -766,19 +765,10 @@ impl SqliteStore {
         if read_user_version(&conn)? < CURRENT_SCHEMA_VERSION {
             migrate_schema(&mut conn)?;
         }
-        let pending: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM lesson_outbox WHERE done=0)",
-            [],
-            |r| r.get(0),
-        )?;
-        let db = Self {
+        Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir: path.parent().map(Path::to_path_buf),
-        };
-        if pending {
-            db.schedule_lessons();
-        }
-        Ok(db)
+        })
     }
 
     /// Returns the directory containing `state.db`, when backed by a file.
@@ -1072,10 +1062,6 @@ impl SqliteStore {
         }
         if summary.is_some() {
             refresh_run_fts_by_id(&conn, run_id);
-        }
-        drop(conn);
-        if status.is_terminal() || status == RunStatus::ReadyForMerge {
-            self.schedule_lessons();
         }
         Ok(())
     }
@@ -2335,6 +2321,16 @@ impl SqliteStore {
         }
     }
 
+    /// Whether any run in any project is queued, running, verifying, or reviewing.
+    pub fn has_active_runs(&self) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'verifying', 'reviewing'))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Marks any non-terminal active runs left over from an unclean daemon shutdown as failed,
     /// and clears unconfirmed (`accepted = 0`) follow receipts so a crash mid-dispatch never
     /// permanently locks out retries.
@@ -2352,10 +2348,6 @@ impl SqliteStore {
             params![updated_at_ms],
         )?;
         let _ = conn.execute("DELETE FROM follow_receipts WHERE accepted = 0", []);
-        drop(conn);
-        if count > 0 {
-            self.schedule_lessons();
-        }
         Ok(count)
     }
 
@@ -2484,6 +2476,26 @@ impl SqliteStore {
         list_memories_conn(&conn, project_root, kind, limit)
     }
 
+    /// Notes agents carry for a project: everything written on purpose by a person or an
+    /// agent, for any bot, including global notes. Run summaries are not notes.
+    pub fn list_notes(
+        &self,
+        project_root: &Path,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_SELECT_COLS} FROM memories m
+             WHERE m.project_root IN ('', ?1) AND {CURATED_MEMORY}
+             ORDER BY m.pinned DESC, (m.project_root != '') DESC, m.updated_at_ms DESC, m.id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(
+            params![canonical_project_key(project_root), limit],
+            map_memory_row,
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub(crate) fn curated_memory_chars(
         &self,
         project_root: &Path,
@@ -2541,7 +2553,7 @@ impl SqliteStore {
                 .prepare(&format!(
                     "SELECT {MEMORY_SELECT_COLS} FROM memories m
                  JOIN memories_fts f ON m.id = f.rowid
-                 WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2) AND memories_fts MATCH ?3
+                 WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2) AND m.source != 'archived' AND memories_fts MATCH ?3
                  ORDER BY m.pinned DESC, bm25(memories_fts), m.updated_at_ms DESC LIMIT ?4"
                 ))
                 .and_then(|mut stmt| {
@@ -2561,7 +2573,7 @@ impl SqliteStore {
         let like_pattern = format!("%{}%", trimmed.to_ascii_lowercase());
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_SELECT_COLS} FROM memories m
-             WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2)
+             WHERE m.project_root = ?1 AND m.source != 'archived' AND (?2 IS NULL OR m.kind = ?2)
                AND (LOWER(m.title) LIKE ?3 OR LOWER(m.body) LIKE ?3
                     OR LOWER(m.tags_json) LIKE ?3 OR LOWER(m.files_json) LIKE ?3)
              ORDER BY m.pinned DESC, m.updated_at_ms DESC, m.id DESC LIMIT ?4"
@@ -3012,7 +3024,7 @@ fn list_memories_conn(
 ) -> Result<Vec<MemoryEntry>, StoreError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {MEMORY_SELECT_COLS} FROM memories m
-         WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2)
+         WHERE m.project_root = ?1 AND (?2 IS NULL OR m.kind = ?2) AND m.source != 'archived'
          ORDER BY m.pinned DESC, m.updated_at_ms DESC, m.id DESC LIMIT ?3"
     ))?;
     let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
@@ -3953,7 +3965,13 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         set_user_version(&tx, 10)?;
     }
     if version < 11 {
-        tx.execute_batch(lessons::SCHEMA)?;
+        // Kept empty: older Dingo builds sharing this database query it on open.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lesson_outbox(
+             id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+             lo INTEGER NOT NULL, hi INTEGER NOT NULL, status TEXT NOT NULL, error TEXT,
+             done INTEGER NOT NULL DEFAULT 0, UNIQUE(run_id,hi));",
+        )?;
         set_user_version(&tx, 11)?;
     }
     if version < 12 {
@@ -4006,6 +4024,20 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
             }
         }
         set_user_version(&tx, 20)?;
+    }
+    if version < 21 {
+        // Failed runs used to leave their raw error text behind as "lessons". Memory now
+        // holds only notes someone wrote on purpose; pinning one counts as writing it.
+        tx.execute_batch(
+            r#"DROP TRIGGER IF EXISTS enqueue_lessons;
+            DELETE FROM lesson_outbox;
+            UPDATE memories SET source = CASE WHEN pinned THEN 'human' ELSE 'archived' END
+             WHERE source = 'auto_lesson' AND tags_json = '["learned"]';
+            UPDATE memories SET source = 'archived'
+             WHERE source = 'human' AND pinned = 0 AND tags_json = '["merge"]'
+               AND title LIKE 'Merged % (% -> %)';"#,
+        )?;
+        set_user_version(&tx, 21)?;
     }
 
     tx.commit()?;
@@ -4636,50 +4668,113 @@ pub(crate) mod tests {
         assert_eq!(visible, vec!["legacy-alpha"]);
     }
     #[test]
-    fn lessons_deduplicate_across_turns_and_stay_scoped() {
+    fn failed_runs_leave_no_memory_behind() {
         let db = SqliteStore::open_in_memory().unwrap();
-        let mut run = sample_run("learn", 1);
-        run.bot_id = Some("alpha".into());
+        let run = sample_run("learn", 1);
         db.insert_run(&run).unwrap();
-        for _ in 0..2 {
-            db.update_run_status("learn", RunStatus::Running, None, None)
-                .unwrap();
-            db.append_event(
-                "learn",
-                0,
-                "worker",
-                &AgentEvent::ToolResult {
-                    name: "test".into(),
-                    output: "missing fixture".into(),
-                    is_error: true,
-                },
+        db.update_run_status("learn", RunStatus::Running, None, None)
+            .unwrap();
+        db.append_event(
+            "learn",
+            0,
+            "worker",
+            &AgentEvent::ToolResult {
+                name: "toolu_01Fsf4".into(),
+                output: "missing fixture".into(),
+                is_error: true,
+            },
+        )
+        .unwrap();
+        db.update_run_status("learn", RunStatus::Failed, None, Some("missing fixture"))
+            .unwrap();
+        assert!(db
+            .list_memories(&run.project_root, None, 50)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn upgrade_archives_automatic_lessons_and_keeps_written_notes() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let run = sample_run("r", 1);
+        db.insert_run(&run).unwrap();
+        let root = run.project_root.clone();
+        let written = db
+            .add_memory(
+                &root,
+                None,
+                MemoryKind::Gotcha,
+                "Use the install script",
+                "Why",
+                &[],
+                &[],
+                false,
             )
             .unwrap();
-            db.update_run_status("learn", RunStatus::Failed, None, Some("missing fixture"))
-                .unwrap();
-            db.process_lessons().unwrap();
-        }
-        let entries = db
-            .recall(&run.project_root, Some("alpha"), "fixture", None, 12, false)
+        let learned = ["learned".to_owned()];
+        let noise = db
+            .add_captured_memory(
+                &run,
+                MemoryKind::Gotcha,
+                "Handle 'toolu_1' failure early",
+                "x",
+                &learned,
+            )
             .unwrap();
-        assert!(!entries.is_empty());
-        assert!(entries.iter().all(|m| m.source == "auto_lesson"));
+        let kept = db
+            .add_captured_memory(
+                &run,
+                MemoryKind::Gotcha,
+                "Pinned by a person",
+                "y",
+                &learned,
+            )
+            .unwrap();
+        db.upsert_run_handoff(&root, "r", "Finished work", "Done", &[], &[])
+            .unwrap();
+        // Older builds stored their own merge log as if a person had written it.
+        db.add_memory(
+            &root,
+            None,
+            MemoryKind::Decision,
+            "Merged Zephyr-3 (dingo/8f7b -> main)",
+            "z",
+            &["merge".to_owned()],
+            &[],
+            false,
+        )
+        .unwrap();
+        {
+            let mut conn = db.lock_conn().unwrap();
+            conn.execute("UPDATE memories SET pinned=1 WHERE id=?", [kept.id])
+                .unwrap();
+            // Development builds left databases at 19 and 20 that had only one of the two
+            // later changes. Running a change again must not lose a note.
+            for version in [18, 19, 20] {
+                if version < 20 {
+                    conn.execute_batch("ALTER TABLE checkpoints DROP COLUMN end_sha")
+                        .unwrap();
+                }
+                set_user_version(&conn, version).unwrap();
+                migrate_schema(&mut conn).unwrap();
+                assert_eq!(read_user_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+                assert!(table_columns(&conn, "checkpoints")
+                    .unwrap()
+                    .contains("end_sha"));
+            }
+        }
+        let ids = |entries: Vec<MemoryEntry>| entries.iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(
-            entries.len(),
-            entries
-                .iter()
-                .map(|m| &m.body)
-                .collect::<HashSet<_>>()
-                .len()
+            ids(db.list_notes(&root, 50).unwrap()),
+            vec![kept.id, written.id]
         );
+        assert!(!ids(db.list_memories(&root, None, 50).unwrap()).contains(&noise.id));
         assert!(db
-            .recall(&run.project_root, Some("alpha"), "", None, 12, true)
+            .recall(&root, None, "toolu_1", None, 12, false)
             .unwrap()
             .is_empty());
-        assert!(db
-            .recall(&run.project_root, Some("other"), "", None, 12, false)
-            .unwrap()
-            .is_empty());
+        // Archived, not deleted.
+        assert_eq!(db.get_memory(noise.id).unwrap().unwrap().source, "archived");
     }
 
     #[test]

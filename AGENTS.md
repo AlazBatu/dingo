@@ -17,3 +17,13 @@ Always install local release builds with:
 
 - Rust changes: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - Web UI (`crates/dingo-cli/src/web/index.html`) changes: `python3 crates/dingo-cli/tests/workspace.py` (no `innerHTML` anywhere in `index.html`).
+
+## Interface Work
+
+`DESIGN.md` is the quality standard for every screen. Read it before you touch the UI, and work to it, not to the code that happens to be there.
+
+- **Scout** starts from the person, not the markup: what they came to do, what they would not understand, what could be removed. If the feature behind a screen makes no sense, say so and propose a better one.
+- **Hunter** builds only from the existing tokens and parts. A new color, size, control height or component means changing `DESIGN.md` first.
+- **Watchdog** opens the real screen with real data, in both themes and at 1360, 768 and 320 wide, and goes through "Before you call a screen done". Reading the diff is not a design review. Reject work that passes the tests but fails the checklist.
+
+`cargo test -p dingo-cli --test design_contract` rejects literal colors, off-scale sizes, extra control heights, typed icons and unreadable contrast.

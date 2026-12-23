@@ -6,6 +6,9 @@
 //! under `<data_dir>/skill-candidates.json`; nothing is written into project skills.
 //! Scan progress is tracked in `<data_dir>/skill-learning-state.json` so a failed
 //! adapter call never marks runs as scanned.
+//!
+//! The daemon starts passes on its own through [`run_due_idle_explore`]. Each one spends
+//! model quota, so a project gets at most one per [`AUTO_EXPLORE_INTERVAL_MS`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -16,11 +19,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::actor::ActorContext;
 use crate::adapter::{adapter_for, adapter_for_with_model, AdapterRequest, AgentEvent, CliAdapter};
 use crate::config::{load_persisted_role_overrides, resolve_role_with_overrides, ProjectConfig};
 use crate::engine::RunStatus;
+use crate::permissions::load_permission_policy;
+use crate::process::lock_file_exclusive;
 use crate::skills::discover_skills;
 use crate::store::{RunRecord, SqliteStore};
+use crate::tools::{enter_run_context, ToolRunContext};
 
 /// Maximum number of pending candidates kept per project.
 pub const MAX_PENDING_CANDIDATES: usize = 50;
@@ -32,6 +39,9 @@ const MAX_SUMMARY_CHARS: usize = 320;
 const MAX_EVIDENCE_TOOLS: usize = 12;
 const MAX_EVIDENCE_FILES: usize = 12;
 const HOUR_MS: i64 = 3_600_000;
+/// Minimum gap between a project's last scan or attempt and its next automatic one.
+/// Failed attempts count, so a broken provider costs one call per interval.
+pub const AUTO_EXPLORE_INTERVAL_MS: i64 = 24 * HOUR_MS;
 
 /// Short system/role instruction prepended by the learner adapter.
 pub const LEARNER_ROLE_INSTRUCTIONS: &str = "You are Dingo's background skill learner. \
@@ -40,6 +50,7 @@ Do not modify files, run commands, or call tools.";
 
 const CANDIDATES_FILE: &str = "skill-candidates.json";
 const STATE_FILE: &str = "skill-learning-state.json";
+const LOCK_FILE: &str = "skill-learning.lock";
 
 fn default_confidence() -> f64 {
     0.5
@@ -133,6 +144,9 @@ pub struct LearningState {
     pub scanned_run_ids: Vec<String>,
     #[serde(default)]
     pub last_scan_ms: i64,
+    /// When the daemon last started an automatic scan, whether or not it succeeded.
+    #[serde(default)]
+    pub last_auto_attempt_ms: i64,
 }
 
 /// Summary of one idle explore pass.
@@ -271,9 +285,32 @@ fn write_private_atomic(path: &Path, contents: &str) -> Result<(), String> {
     result
 }
 
+/// Holds the one scan slot of a data directory until dropped, across processes.
+fn lock_exploration(data_dir: &Path) -> Result<fs::File, String> {
+    let path = data_dir.join(LOCK_FILE);
+    fs::create_dir_all(data_dir)
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        })
+        .and_then(|file| lock_file_exclusive(&file).map(|()| file))
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))
+}
+
+fn idle_cutoff_ms(now_ms: i64, idle_after_hours: u64) -> i64 {
+    let idle_ms = i64::try_from(idle_after_hours)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(HOUR_MS);
+    now_ms.saturating_sub(idle_ms)
+}
+
 /// Returns complete root runs that are idle, unscanned, and eligible for exploration.
 ///
-/// Any active run (`running`, `queued`, or `reviewing`) in the project suppresses scanning.
+/// Any active run (`queued`, `running`, `verifying`, or `reviewing`) in the project
+/// suppresses scanning.
 /// Only `completed` root runs updated at or before `now_ms - idle_after_hours` qualify,
 /// newest first, capped at `limit`. Scan state is read from the store's data directory
 /// when available.
@@ -338,17 +375,17 @@ fn eligible_runs_excluding(
         && runs.iter().any(|run| {
             matches!(
                 run.status,
-                RunStatus::Queued | RunStatus::Running | RunStatus::Reviewing
+                RunStatus::Queued
+                    | RunStatus::Running
+                    | RunStatus::Verifying
+                    | RunStatus::Reviewing
             )
         })
     {
         return Ok(Vec::new());
     }
     let scanned: HashSet<&str> = scanned_run_ids.iter().map(String::as_str).collect();
-    let idle_ms = i64::try_from(idle_after_hours)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(HOUR_MS);
-    let cutoff = now_ms.saturating_sub(idle_ms);
+    let cutoff = idle_cutoff_ms(now_ms, idle_after_hours);
     let mut eligible: Vec<RunRecord> = runs
         .into_iter()
         .filter(|run| run.parent_run_id.is_none())
@@ -714,8 +751,25 @@ pub fn resolve_learner_adapter(data_dir: &Path, project_root: &Path) -> Box<dyn 
 fn run_adapter(
     adapter: &dyn CliAdapter,
     prompt: &str,
+    data_dir: &Path,
     project_root: &Path,
 ) -> Result<String, String> {
+    let config =
+        ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
+    let _sandbox = config.defaults.enter_sandbox(data_dir);
+    // The prompt quotes past sessions and nobody watches the scan, so the learner must not
+    // be able to edit files or write a skill itself.
+    let _read_only = enter_run_context(ToolRunContext {
+        run_id: format!("skill-learning-{}", Uuid::new_v4()),
+        data_dir: data_dir.to_path_buf(),
+        project_root: project_root.to_path_buf(),
+        read_only: true,
+        actor: ActorContext::user(),
+        max_tool_calls: ProjectConfig::default().defaults.max_tool_calls,
+        cancel_flag: None,
+        permission_policy: load_permission_policy(project_root, data_dir),
+        approval_handler: None,
+    });
     let request = AdapterRequest {
         prompt: prompt.to_owned(),
         working_dir: project_root.to_path_buf(),
@@ -830,8 +884,115 @@ pub fn run_manual_explore_with_options(
     )
 }
 
+/// Runs one automatic pass for the first of `projects` that is due, if any.
+///
+/// Nothing runs while any session in the store is active. The attempt is recorded before
+/// the model is called, so a failure or crash waits out [`AUTO_EXPLORE_INTERVAL_MS`] too.
+pub fn run_due_idle_explore(
+    store: &SqliteStore,
+    data_dir: &Path,
+    projects: &[PathBuf],
+    adapter: Option<&dyn CliAdapter>,
+    now_ms: i64,
+) -> Result<Option<(PathBuf, IdleExploreResult)>, String> {
+    let _slot = lock_exploration(data_dir)?;
+    if store.has_active_runs().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let Some(project_root) = projects
+        .iter()
+        .find(|project| auto_explore_due(store, data_dir, project, now_ms))
+    else {
+        return Ok(None);
+    };
+    let mut state = load_learning_state(data_dir, project_root);
+    state.last_auto_attempt_ms = now_ms;
+    save_learning_state(data_dir, project_root, &state)?;
+    explore(
+        store,
+        data_dir,
+        project_root,
+        adapter,
+        now_ms,
+        false,
+        None,
+        None,
+        false,
+    )
+    .map(|result| Some((project_root.clone(), result)))
+    .map_err(|e| format!("{}: {e}", project_root.display()))
+}
+
+/// Whether `project_root` may be scanned automatically at `now_ms`: idle learning is on, the
+/// last scan or attempt is old enough, no session changed within `idle_after_hours`, and at
+/// least one session is unscanned. Unreadable settings count as "off".
+fn auto_explore_due(
+    store: &SqliteStore,
+    data_dir: &Path,
+    project_root: &Path,
+    now_ms: i64,
+) -> bool {
+    let state = load_learning_state(data_dir, project_root);
+    let last_ms = state.last_scan_ms.max(state.last_auto_attempt_ms);
+    if now_ms.saturating_sub(last_ms) < AUTO_EXPLORE_INTERVAL_MS {
+        return false;
+    }
+    let Ok(config) = ProjectConfig::load_from_dir(project_root) else {
+        return false;
+    };
+    let skills = config.unwrap_or_default().skills;
+    if !skills.idle_learn {
+        return false;
+    }
+    let cutoff = idle_cutoff_ms(now_ms, skills.idle_after_hours);
+    let quiet = store
+        .list_runs_for_project(project_root)
+        .is_ok_and(|runs| runs.iter().all(|run| run.updated_at_ms <= cutoff));
+    quiet
+        && idle_eligible_runs_excluding(
+            store,
+            project_root,
+            &state.scanned_run_ids,
+            now_ms,
+            skills.idle_after_hours,
+            skills.idle_explore_limit,
+        )
+        .is_ok_and(|runs| !runs.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_explore_with_options(
+    store: &SqliteStore,
+    data_dir: &Path,
+    project_root: &Path,
+    adapter: Option<&dyn CliAdapter>,
+    now_ms: i64,
+    dry_run: bool,
+    idle_after_hours_override: Option<u64>,
+    limit_override: Option<usize>,
+    allow_active: bool,
+) -> Result<IdleExploreResult, String> {
+    let _slot = if dry_run {
+        None
+    } else {
+        Some(lock_exploration(data_dir)?)
+    };
+    explore(
+        store,
+        data_dir,
+        project_root,
+        adapter,
+        now_ms,
+        dry_run,
+        idle_after_hours_override,
+        limit_override,
+        allow_active,
+    )
+}
+
+/// One pass over `project_root`. Unless `dry_run`, the caller holds [`lock_exploration`].
+#[allow(clippy::too_many_arguments)]
+fn explore(
     store: &SqliteStore,
     data_dir: &Path,
     project_root: &Path,
@@ -899,7 +1060,7 @@ fn run_explore_with_options(
             resolved_adapter.as_ref()
         }
     };
-    let output = run_adapter(active_adapter, &prompt, project_root)?;
+    let output = run_adapter(active_adapter, &prompt, data_dir, project_root)?;
     let parsed = parse_explore_candidates(&output);
 
     let existing_slugs: HashSet<String> = discover_skills(project_root)
@@ -1013,6 +1174,7 @@ mod tests {
     struct ScriptedAdapter {
         responses: RefCell<Vec<Vec<AgentEvent>>>,
         requests: RefCell<Vec<AdapterRequest>>,
+        read_only: RefCell<Vec<bool>>,
         fail: bool,
     }
 
@@ -1021,6 +1183,7 @@ mod tests {
             Self {
                 responses: RefCell::new(responses),
                 requests: RefCell::new(Vec::new()),
+                read_only: RefCell::new(Vec::new()),
                 fail: false,
             }
         }
@@ -1029,6 +1192,7 @@ mod tests {
             Self {
                 responses: RefCell::new(Vec::new()),
                 requests: RefCell::new(Vec::new()),
+                read_only: RefCell::new(Vec::new()),
                 fail: true,
             }
         }
@@ -1045,6 +1209,9 @@ mod tests {
             on_event: &mut dyn FnMut(AgentEvent),
         ) -> Result<(), AdapterError> {
             self.requests.borrow_mut().push(request.clone());
+            self.read_only
+                .borrow_mut()
+                .push(crate::tools::current_run_context().is_some_and(|ctx| ctx.read_only));
             if self.fail {
                 return Err(AdapterError::Cancelled);
             }
@@ -1617,5 +1784,249 @@ mod tests {
         assert!(enriched.contains("cargo test:passed"));
         assert!(enriched.contains("src/lib.rs"));
         assert!(enriched.contains("editx1"));
+    }
+
+    /// A data directory plus projects, driven the way the daemon drives idle learning.
+    struct AutoLearning {
+        tmp: TempDirGuard,
+        store: SqliteStore,
+    }
+
+    impl AutoLearning {
+        fn new() -> Self {
+            let tmp = TempDirGuard::new("dingo-auto-learn");
+            let store = store_in(&tmp.0.join("data"));
+            Self { tmp, store }
+        }
+
+        fn data_dir(&self) -> PathBuf {
+            self.tmp.0.join("data")
+        }
+
+        fn project(&self, name: &str) -> PathBuf {
+            let root = self.tmp.0.join(name);
+            fs::create_dir_all(&root).unwrap();
+            root
+        }
+
+        fn configure(&self, project: &Path, toml: &str) {
+            fs::create_dir_all(project.join(".dingo")).unwrap();
+            fs::write(project.join(".dingo").join("config.toml"), toml).unwrap();
+        }
+
+        fn session(&self, id: &str, project: &Path, status: RunStatus, updated_at_ms: i64) {
+            self.store
+                .insert_run(&run_record(id, project, status, updated_at_ms))
+                .unwrap();
+        }
+
+        /// Runs one automatic round and returns the ids of the sessions it scanned.
+        fn round(
+            &self,
+            projects: &[&Path],
+            adapter: &ScriptedAdapter,
+            now_ms: i64,
+        ) -> Result<Vec<String>, String> {
+            let projects: Vec<PathBuf> = projects.iter().map(|p| p.to_path_buf()).collect();
+            run_due_idle_explore(
+                &self.store,
+                &self.data_dir(),
+                &projects,
+                Some(adapter),
+                now_ms,
+            )
+            .map(|scan| scan.map_or_else(Vec::new, |(_, result)| result.scanned_run_ids))
+        }
+    }
+
+    fn learns(slug: &str, run_id: &str) -> Vec<AgentEvent> {
+        vec![AgentEvent::Completed {
+            summary: Some(candidate_json(slug, run_id)),
+        }]
+    }
+
+    const NOTHING: Vec<String> = Vec::new();
+
+    #[test]
+    fn auto_learning_stays_off_when_disabled_or_settings_are_unreadable() {
+        let env = AutoLearning::new();
+        let project = env.project("project");
+        env.session("old", &project, RunStatus::Completed, NOW - IDLE_MS);
+        let adapter = ScriptedAdapter::new(vec![learns("a-skill", "old")]);
+
+        env.configure(&project, "[skills]\nidle_learn = false\n");
+        assert_eq!(env.round(&[&project], &adapter, NOW), Ok(NOTHING));
+        env.configure(&project, "[skills\nidle_learn = false\n");
+        assert_eq!(env.round(&[&project], &adapter, NOW), Ok(NOTHING));
+        assert!(adapter.requests.borrow().is_empty());
+
+        env.configure(&project, "[skills]\nidle_learn = true\n");
+        assert_eq!(
+            env.round(&[&project], &adapter, NOW),
+            Ok(vec!["old".to_owned()])
+        );
+    }
+
+    #[test]
+    fn auto_learning_waits_until_the_whole_project_has_been_idle_long_enough() {
+        let env = AutoLearning::new();
+        let project = env.project("project");
+        env.configure(&project, "[skills]\nidle_after_hours = 2\n");
+        env.session("old", &project, RunStatus::Completed, NOW - IDLE_MS);
+        env.session("recent", &project, RunStatus::Failed, NOW);
+        let adapter = ScriptedAdapter::new(vec![learns("a-skill", "old")]);
+
+        let idle_at = NOW + 2 * HOUR_MS;
+        assert_eq!(env.round(&[&project], &adapter, idle_at - 1), Ok(NOTHING));
+        assert!(adapter.requests.borrow().is_empty());
+        assert_eq!(
+            env.round(&[&project], &adapter, idle_at),
+            Ok(vec!["old".to_owned()])
+        );
+    }
+
+    #[test]
+    fn auto_learning_waits_for_active_sessions_in_any_project() {
+        for status in [
+            RunStatus::Queued,
+            RunStatus::Running,
+            RunStatus::Verifying,
+            RunStatus::Reviewing,
+        ] {
+            let env = AutoLearning::new();
+            let project = env.project("project");
+            let other = env.project("other");
+            env.session("old", &project, RunStatus::Completed, NOW - IDLE_MS);
+            env.session("busy", &other, status, NOW - 2 * IDLE_MS);
+            let adapter = ScriptedAdapter::new(Vec::new());
+            assert_eq!(env.round(&[&project], &adapter, NOW), Ok(NOTHING));
+            assert!(adapter.requests.borrow().is_empty(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn auto_learning_scans_each_session_once_and_each_project_once_a_day() {
+        let env = AutoLearning::new();
+        let project = env.project("project");
+        env.session("first", &project, RunStatus::Completed, NOW - IDLE_MS);
+        let adapter = ScriptedAdapter::new(vec![
+            learns("a-skill", "first"),
+            learns("b-skill", "second"),
+        ]);
+        assert_eq!(
+            env.round(&[&project], &adapter, NOW),
+            Ok(vec!["first".to_owned()])
+        );
+
+        let next_day = NOW + AUTO_EXPLORE_INTERVAL_MS;
+        assert_eq!(env.round(&[&project], &adapter, next_day), Ok(NOTHING));
+
+        env.session("second", &project, RunStatus::Completed, NOW + 1);
+        assert_eq!(env.round(&[&project], &adapter, next_day - 1), Ok(NOTHING));
+        assert_eq!(adapter.requests.borrow().len(), 1);
+        assert_eq!(
+            env.round(&[&project], &adapter, next_day),
+            Ok(vec!["second".to_owned()])
+        );
+    }
+
+    #[test]
+    fn auto_learning_waits_a_day_after_a_failure_then_retries_the_same_session() {
+        let env = AutoLearning::new();
+        let broken = env.project("broken");
+        let healthy = env.project("healthy");
+        env.session("lost", &broken, RunStatus::Completed, NOW - IDLE_MS);
+        env.session("fine", &healthy, RunStatus::Completed, NOW - IDLE_MS);
+
+        let failing = ScriptedAdapter::failing();
+        let error = env.round(&[&broken], &failing, NOW).unwrap_err();
+        assert!(error.contains("learner adapter failed"), "{error}");
+        let almost = NOW + AUTO_EXPLORE_INTERVAL_MS - 1;
+        assert_eq!(env.round(&[&broken], &failing, almost), Ok(NOTHING));
+        assert_eq!(failing.requests.borrow().len(), 1);
+
+        let adapter = ScriptedAdapter::new(vec![learns("a-skill", "fine"), learns("b", "lost")]);
+        assert_eq!(
+            env.round(&[&broken, &healthy], &adapter, almost),
+            Ok(vec!["fine".to_owned()]),
+            "a failed project must not hold back the others"
+        );
+        assert_eq!(
+            env.round(&[&broken], &adapter, almost + 1),
+            Ok(vec!["lost".to_owned()])
+        );
+    }
+
+    #[test]
+    fn auto_learning_is_read_only_and_leaves_only_pending_candidates() {
+        let env = AutoLearning::new();
+        let project = env.project("project");
+        env.session("old", &project, RunStatus::Completed, NOW - IDLE_MS);
+        let adapter = ScriptedAdapter::new(vec![learns("a-skill", "old")]);
+        env.round(&[&project], &adapter, NOW).unwrap();
+
+        assert_eq!(*adapter.read_only.borrow(), vec![true]);
+        let candidates = load_skill_candidates(&env.data_dir(), &project);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].status, SkillCandidateStatus::Pending);
+        assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn overlapping_scans_take_turns_and_never_share_a_session() {
+        struct SlowAdapter<'a> {
+            running: &'a std::sync::atomic::AtomicBool,
+            calls: &'a std::sync::atomic::AtomicUsize,
+        }
+        impl CliAdapter for SlowAdapter<'_> {
+            fn kind(&self) -> crate::adapter::CliKind {
+                crate::adapter::CliKind::OpenCode
+            }
+            fn run(
+                &self,
+                _request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                use std::sync::atomic::Ordering::SeqCst;
+                assert!(!self.running.swap(true, SeqCst), "two scans at once");
+                self.calls.fetch_add(1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                self.running.store(false, SeqCst);
+                on_event(AgentEvent::Completed {
+                    summary: Some("[]".to_owned()),
+                });
+                Ok(())
+            }
+        }
+
+        let env = AutoLearning::new();
+        let project = env.project("project");
+        env.session("old", &project, RunStatus::Completed, NOW - IDLE_MS);
+        let running = std::sync::atomic::AtomicBool::new(false);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let data_dir = env.data_dir();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let store = store_in(&data_dir);
+                    let adapter = SlowAdapter {
+                        running: &running,
+                        calls: &calls,
+                    };
+                    run_manual_explore_with_options(
+                        &store,
+                        &data_dir,
+                        &project,
+                        Some(&adapter),
+                        NOW,
+                        false,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
     }
 }

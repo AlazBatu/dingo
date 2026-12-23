@@ -561,7 +561,6 @@ fn user_facing_role_labels_use_pack_display_names() {
         "renderCostBreakdownCard('By Agent', cost.by_agent, true)",
         "packRoleLabel(bucketLabel)",
         "packRoleLabel(r.role_name || 'hunter')",
-        "packRoleLabel(m.source_run.role || '')",
         "packRoleLabel(role) + ' <backend> [model]`'",
         "packRoleLabel(r.role_name || 'session')",
         "packRoleLabel(m.role || 'msg')",

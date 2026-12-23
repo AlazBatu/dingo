@@ -16,7 +16,7 @@ fn find_desktop_dir() -> Result<PathBuf, String> {
         .map(Path::to_path_buf)
         .ok_or_else(|| {
             format!(
-                "desktop/ dizini bulunamadı (başlangıç: {}).",
+                "desktop/ directory not found (searched from: {}).",
                 manifest_dir.display()
             )
         })
@@ -52,12 +52,12 @@ fn main() {
         })
         .or_else(|| prepare::host_triple().ok());
     let Some(target) = target else {
-        eprintln!("prepare-sidecar: hedef üçlü belirlenemedi.");
+        eprintln!("prepare-sidecar: could not determine the target triple.");
         std::process::exit(1);
     };
 
     match prepare::prepare_sidecar(&desktop_dir, &target) {
-        Ok(path) => println!("Dingo CLI sidecar hazir: {}", path.display()),
+        Ok(path) => println!("Dingo CLI sidecar ready: {}", path.display()),
         Err(error) => {
             eprintln!("prepare-sidecar: {error}");
             std::process::exit(1);

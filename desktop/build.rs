@@ -27,7 +27,7 @@ fn main() {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| env::var("TARGET").ok())
-        .expect("Cargo hedef üçlüsünü sağlamalı");
+        .expect("Cargo must provide the target triple");
     let target = target.trim();
 
     let binaries_dir = desktop_dir.join("binaries");
@@ -39,10 +39,10 @@ fn main() {
         // compile without first building the whole CLI. The real sidecar is
         // always built by `beforeBuildCommand` during `cargo tauri build`.
         if let Err(error) = prepare::write_debug_placeholder(desktop_dir, target) {
-            panic!("Geliştirme sidecar'ı hazırlanamadı: {error}");
+            panic!("Could not prepare the development sidecar: {error}");
         }
     } else if let Err(error) = prepare::prepare_sidecar(desktop_dir, target) {
-        panic!("Dingo CLI sidecar hazırlanamadı: {error}");
+        panic!("Could not prepare the Dingo CLI sidecar: {error}");
     }
 
     if target.ends_with("-apple-darwin") {
