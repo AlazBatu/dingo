@@ -57,6 +57,7 @@ pub mod skill_learning;
 pub mod skill_recommend;
 pub mod skill_suggestions;
 pub mod skills;
+pub mod skipped;
 pub mod souls;
 pub mod store;
 pub mod task_deps;

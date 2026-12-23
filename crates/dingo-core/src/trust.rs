@@ -38,6 +38,15 @@ pub enum TrustKind {
 }
 
 impl TrustKind {
+    /// The kinds approved as a whole project file; see [`TrustKind::project_file`].
+    pub const PROJECT_FILES: [Self; 5] = [
+        Self::Hook,
+        Self::Config,
+        Self::Permissions,
+        Self::Schedules,
+        Self::Maintenance,
+    ];
+
     /// The name `dingo trust` uses for this kind.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -625,21 +634,6 @@ pub fn read_approved_project_file(
         path.display(),
         approval_hint(data_dir, kind, None, project_root)
     ))
-}
-
-/// Prints `message` on stderr once per process for each `(message, content_sha256)` pair,
-/// so repeated loads of one unapproved file stay quiet until the file changes.
-pub fn warn_once(message: &str, content_sha256: &str) {
-    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let key = format!("{message}\0{content_sha256}");
-    let first = WARNED
-        .lock()
-        .map(|mut warned| warned.insert(key))
-        .unwrap_or(true);
-    if first {
-        eprintln!("dingo: {message}");
-    }
 }
 
 /// Removes approval for `(kind, project, path)`. Returns `true` when something was removed.

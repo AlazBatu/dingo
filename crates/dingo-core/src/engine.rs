@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
-use crate::mcp::{discover_mcp_servers, format_mcp_catalog};
+use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_worker_exhausted, QuotaSnapshot};
@@ -439,6 +439,9 @@ pub enum EngineError {
     #[error("adapter error: {0}")]
     Adapter(#[from] AdapterError),
 
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
+
     #[error("workspace error: {0}")]
     Workspace(#[from] WorkspaceError),
 
@@ -544,7 +547,8 @@ impl RunLifecycleGuard {
         registry.register_run_label(run_id, agent_name.unwrap_or(run_id));
         let guard = Self {
             run_id: run_id.to_owned(),
-            hooks: load_for_run(project_root, data_dir),
+            // The run already refused to start without the user's own hooks.
+            hooks: load_for_run(project_root, data_dir).unwrap_or_default(),
             project_root: project_root.to_path_buf(),
             exec_dir: exec_dir.to_path_buf(),
         };
@@ -752,6 +756,29 @@ impl<'a> RunContext<'a> {
                 role: "system".to_owned(),
                 event,
             });
+        }
+    }
+
+    /// Tells the user something went differently than their files say. A run says each thing
+    /// once, not on every turn.
+    fn warn_once(&mut self, message: &str) {
+        let text = format!("[warning] {message}");
+        let said = self.store.list_events(self.run_id).is_ok_and(|events| {
+            events.iter().any(|e| {
+                e.role == "system"
+                    && matches!(&e.event, AgentEvent::TextDelta { text: t } if *t == text)
+            })
+        });
+        if !said {
+            self.emit_system_notice(text);
+        }
+    }
+
+    fn warn_about_skipped_files(&mut self, role_name: &str) {
+        let mode = self.permission_policy.mode;
+        for notice in crate::skipped::run_notices(self.project_root, self.data_dir, role_name, mode)
+        {
+            self.warn_once(&notice);
         }
     }
 
@@ -969,6 +996,9 @@ impl<'a> RunContext<'a> {
 
                 if let Some(err) = store_error {
                     return Err(err.into());
+                }
+                for notice in active_adapter.take_run_notices() {
+                    self.warn_once(&format!("{display}: {notice}"));
                 }
 
                 let output_text = if !text_buf.trim().is_empty() {
@@ -1494,11 +1524,6 @@ fn run_execution_loop_inner(
                 .iter()
                 .map(|command| VerificationResult::not_approved(command)),
         );
-        if attempt == 1 {
-            if let Err(notice) = params.verify.require_approved() {
-                ctx.emit_system_notice(format!("[{notice}]"));
-            }
-        }
         let mut failed_summary = String::new();
         let mut first_failure_msg: Option<String> = None;
 
@@ -1868,7 +1893,12 @@ pub fn build_effective_role_instructions_with_data_dir(
         out.push_str(&skills_block);
     }
 
-    let mcp_servers = discover_mcp_servers(project_root);
+    let mcp_servers = discover_runnable_mcp_servers_with(
+        crate::config::user_home_dir().as_deref(),
+        project_root,
+        data_dir,
+    )
+    .servers;
     let mcp_catalog = format_mcp_catalog(&mcp_servers);
     if !mcp_catalog.is_empty() {
         if !out.is_empty() {
@@ -3081,7 +3111,19 @@ pub fn execute_queued_run_with_routing(
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run_id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
-    let config = ProjectConfig::load_for_run(&options.project_root, &options.data_dir);
+    let config = match ProjectConfig::load_for_new_run(&options.project_root, &options.data_dir) {
+        Ok(config) => config,
+        Err(err) => {
+            return Err(fail_run_before_loop(
+                store,
+                &options.data_dir,
+                &run_id,
+                max_attempts,
+                err.into(),
+                on_progress,
+            ));
+        }
+    };
 
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
@@ -3224,6 +3266,7 @@ pub fn execute_queued_run_with_routing(
         on_progress,
     };
 
+    ctx.warn_about_skipped_files(&options.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
@@ -3604,7 +3647,7 @@ pub fn continue_run(
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run.id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
-    let config = ProjectConfig::load_for_run(&run.project_root, &options.data_dir);
+    let config = ProjectConfig::load_for_new_run(&run.project_root, &options.data_dir)?;
 
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
@@ -3863,6 +3906,7 @@ pub fn continue_run(
         on_progress,
     };
 
+    ctx.warn_about_skipped_files(&run.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
@@ -6767,6 +6811,90 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let run = run_once();
         let marker = fs::read_to_string(&marker_path).expect("finish marker created");
         assert_eq!(marker, format!("orchestrator:{}", run.id));
+    }
+
+    #[test]
+    fn a_run_says_once_that_it_skips_an_unapproved_file() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project = TempDirGuard::new("dingo-skipped-proj");
+        let data = TempDirGuard::new("dingo-skipped-data");
+        let write = |name: &str, body: &str| {
+            fs::create_dir_all(project.0.join(".dingo")).expect("mkdir .dingo");
+            fs::write(project.0.join(".dingo").join(name), body).expect("write project file");
+        };
+        write(
+            "hooks.toml",
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"true\"\n",
+        );
+        let worker = || {
+            let done = AgentEvent::TextDelta {
+                text: "Done".to_owned(),
+            };
+            ScriptedAdapter::new(CliKind::OpenCode, vec![vec![done]])
+        };
+        let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
+            project_root: project.0.clone(),
+            data_dir: data.0.clone(),
+            parent_run_id: None,
+            role_name: "alpha".to_owned(),
+            prompt: "Say hi".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 20,
+            verify: Default::default(),
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let run = execute_run(&store, &worker(), None, &options, &mut |_| {}).expect("run");
+        let warned_files = || {
+            let events = store.list_events(&run.id).expect("events");
+            let texts = events.into_iter().filter_map(|e| match e.event {
+                AgentEvent::TextDelta { text } if e.role == "system" => Some(text),
+                _ => None,
+            });
+            texts
+                .filter_map(|text| {
+                    Some(
+                        text.strip_prefix("[warning] ")?
+                            .split(' ')
+                            .next()?
+                            .to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let follow_up = || {
+            let options = ContinueOptions {
+                data_dir: data.0.clone(),
+                follow_up_prompt: "More".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 20,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify: Default::default(),
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            };
+            continue_run(&store, &run.id, &worker(), None, &options, &mut |_| {}).expect("turn");
+        };
+
+        assert_eq!(warned_files(), [".dingo/hooks.toml"]);
+        follow_up();
+        assert_eq!(warned_files(), [".dingo/hooks.toml"], "said twice");
+        write("config.toml", "[hooks]\non_finish = [\"true\"]\n");
+        follow_up();
+        assert_eq!(warned_files(), [".dingo/hooks.toml", ".dingo/config.toml"]);
     }
 
     #[test]

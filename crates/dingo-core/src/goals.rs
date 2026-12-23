@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,9 +18,10 @@ use crate::config::{
 };
 use crate::engine::{execute_run, RunOptions, RunStatus};
 use crate::permissions::load_permission_policy;
-use crate::process::{run_command_capture, RunCommandOptions};
 use crate::store::{RunRecord, SqliteStore, TodoItem, TodoStatus};
-use crate::workspace::{run_verification_commands, MergePolicy};
+use crate::workspace::{
+    run_verification_commands_with_options_in_project, MergePolicy, DEFAULT_VERIFY_TIMEOUT,
+};
 
 /// Configuration for running an autonomous multi-iteration goal loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,46 +798,34 @@ pub fn verify_goal_record_cancellable(
         project_root.to_path_buf()
     };
 
-    let mut failures = Vec::new();
-    if let Some(flag) = cancel_flag {
-        let cmd_opts = RunCommandOptions {
-            wall_timeout: None,
-            ..RunCommandOptions::default()
-        };
-        for command in &commands {
-            if flag.load(Ordering::Relaxed) {
-                return Err("verification cancelled by user".to_owned());
-            }
-            let mut cmd = crate::process::shell_command(command);
-            cmd.current_dir(&exec_dir);
-            let output =
-                run_command_capture(cmd, &cmd_opts, Some(flag)).map_err(|e| e.to_string())?;
-            if output.cancelled {
-                return Err("verification cancelled by user".to_owned());
-            }
-            if !output.success() {
-                failures.push(format!(
-                    "`{command}` failed (exit {}):\n{}\n{}",
-                    output.exit_code.unwrap_or(-1),
-                    output.stdout.trim(),
-                    output.stderr.trim()
-                ));
-            }
-        }
-    } else {
-        let results = run_verification_commands(&exec_dir, &commands).map_err(|e| e.to_string())?;
-        for res in results {
-            if !res.passed {
-                failures.push(format!(
-                    "`{}` failed (exit {}):\n{}\n{}",
-                    res.command,
-                    res.exit_code,
-                    res.stdout.trim(),
-                    res.stderr.trim()
-                ));
-            }
-        }
+    // A goal the user can cancel has no time limit on its checks.
+    let timeout = match cancel_flag {
+        Some(_) => Duration::from_secs(u64::from(u32::MAX)),
+        None => DEFAULT_VERIFY_TIMEOUT,
+    };
+    let results = run_verification_commands_with_options_in_project(
+        &exec_dir,
+        project_root,
+        &commands,
+        timeout,
+        cancel_flag,
+    );
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("verification cancelled by user".to_owned());
     }
+    let failures: Vec<String> = results
+        .iter()
+        .filter(|res| !res.passed)
+        .map(|res| {
+            format!(
+                "`{}` failed (exit {}):\n{}\n{}",
+                res.command,
+                res.exit_code,
+                res.stdout.trim(),
+                res.stderr.trim()
+            )
+        })
+        .collect();
     if failures.is_empty() {
         Ok(())
     } else {
@@ -939,6 +929,7 @@ pub fn execute_goal_direct_cancellable(
                 .map_err(|e| e.to_string())
         },
         &|record| {
+            let _sandbox = config.defaults.enter_sandbox();
             verify_goal_record_cancellable(
                 &store_path,
                 project_root,

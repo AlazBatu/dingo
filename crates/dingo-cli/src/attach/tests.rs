@@ -294,6 +294,20 @@ fn session_tree_nests_children_below_parent_and_guards_cycles() {
 }
 
 #[test]
+fn consecutive_system_notices_stay_on_separate_lines() {
+    let mut entries = Vec::new();
+    for text in ["[warning] one", "[warning] two"] {
+        let text = text.to_owned();
+        push_agent_event(&mut entries, "system", &AgentEvent::TextDelta { text });
+    }
+    let shown: Vec<String> = render_chat_entries(&entries, RoleFilter::All)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(shown, ["  • [warning] one", "  • [warning] two"]);
+}
+
+#[test]
 fn consecutive_text_deltas_merge_into_single_flowing_entry() {
     let mut entries = Vec::new();
     push_agent_event(

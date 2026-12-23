@@ -29,6 +29,7 @@ use crate::conflicts::WriteConflictRegistry;
 use crate::engine::{RunOptions, RunProgress, RunStatus};
 use crate::hooks::{
     load_for_run, run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig,
+    HooksConfigError,
 };
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
@@ -763,11 +764,20 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
         .as_ref()
         .map_or(working_dir, |c| c.project_root.as_path());
     let shared_cargo_target = crate::workspace::shared_cargo_target_dir(project_dir, working_dir);
-    let hooks = if precheck_rejection.is_none() {
-        load_tool_hooks(project_dir)
-    } else {
-        None
-    };
+    let mut hooks = None;
+    if precheck_rejection.is_none() {
+        match load_tool_hooks(project_dir) {
+            Ok(loaded) => hooks = loaded,
+            Err(err) => {
+                precheck_rejection = Some(ToolOutput {
+                    output: clip_output(&format!(
+                        "blocked: the user's own hooks cannot be loaded, and one may forbid this call. Only the user should fix that file: {err}"
+                    )),
+                    is_error: true,
+                });
+            }
+        }
+    }
     let pre_hook_block = hooks.as_ref().and_then(|cfg| {
         let payload = json!({
             "event": "PreToolUse",
@@ -909,14 +919,12 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
     out
 }
 
-/// Loads lifecycle hooks for `project_dir`; `None` when none apply or loading fails.
-fn load_tool_hooks(project_dir: &Path) -> Option<HooksConfig> {
+/// Loads lifecycle hooks for `project_dir`; `None` when none apply.
+fn load_tool_hooks(project_dir: &Path) -> Result<Option<HooksConfig>, HooksConfigError> {
+    // No data directory means no home either, so there are no hooks to load.
     match resolve_data_dir_for_tool() {
         Ok(data_dir) => load_for_run(project_dir, &data_dir),
-        Err(err) => {
-            eprintln!("dingo: ignoring hooks config: {err}");
-            None
-        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -1421,31 +1429,14 @@ fn tool_edit(working_dir: &Path, input: &Value) -> Result<String, String> {
     Ok(msg)
 }
 
-/// The run's config: `working_dir`'s copy when it has one (a worktree), else the project
-/// root's, with hooks and sandbox settings resolved against the project's approval.
-fn load_effective_project_config(working_dir: &Path) -> Option<ProjectConfig> {
-    let ctx = current_run_context();
-    let project_root = ctx
-        .as_ref()
-        .map_or_else(|| working_dir.to_path_buf(), |c| c.project_root.clone());
-    let data_dir = match ctx {
-        Some(ctx) => ctx.data_dir,
-        None => resolve_data_dir().ok()?,
+/// The `[hooks]` of the run's project. They come from the project root, whose file the user
+/// approved, never from the copy in a run's worktree.
+fn project_hooks(working_dir: &Path) -> Option<crate::config::HooksConfig> {
+    let (project_root, data_dir) = match current_run_context() {
+        Some(ctx) => (ctx.project_root, ctx.data_dir),
+        None => (working_dir.to_path_buf(), resolve_data_dir().ok()?),
     };
-    let config_dir = if working_dir
-        .join(crate::config::PROJECT_CONFIG_REL_PATH)
-        .exists()
-    {
-        working_dir
-    } else {
-        &project_root
-    };
-    Some(ProjectConfig::load_for_run_with(
-        config_dir,
-        &project_root,
-        crate::config::user_home_dir().as_deref(),
-        &data_dir,
-    ))
+    Some(ProjectConfig::load_for_run(&project_root, &data_dir).hooks)
 }
 
 const POST_EDIT_HOOK_TIMEOUT_SECS: u64 = 30;
@@ -1454,8 +1445,8 @@ const MAX_GREP_MATCHES: usize = 200;
 const MAX_GLOB_RESULTS: usize = 300;
 
 fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String> {
-    let cfg = load_effective_project_config(working_dir)?;
-    if cfg.hooks.post_edit.is_empty() {
+    let hooks = project_hooks(working_dir)?;
+    if hooks.post_edit.is_empty() {
         return None;
     }
 
@@ -1477,7 +1468,7 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
     };
 
     let mut sections = Vec::new();
-    for raw_cmd in &cfg.hooks.post_edit {
+    for raw_cmd in &hooks.post_edit {
         let trimmed = raw_cmd.trim();
         if trimmed.is_empty() {
             continue;
@@ -3215,8 +3206,8 @@ fn tool_create_role(working_dir: &Path, input: &Value) -> Result<String, String>
 
 fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String> {
     let target_path = input.get("path").and_then(Value::as_str).unwrap_or("");
-    let configured = load_effective_project_config(working_dir)
-        .and_then(|c| c.hooks.diagnostics)
+    let configured = project_hooks(working_dir)
+        .and_then(|hooks| hooks.diagnostics)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
@@ -5635,6 +5626,32 @@ mod tests {
             !dir.0.join("pre-ran").exists(),
             "an unapproved project PreToolUse hook must not execute"
         );
+    }
+
+    #[test]
+    fn a_tool_does_not_run_without_the_users_own_hooks() {
+        const ROOT: &str = "DINGO_TEST_USER_HOOKS_HOME";
+        let name = "tools::tests::a_tool_does_not_run_without_the_users_own_hooks";
+        let Some(home) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            // Global hooks come from the home directory, so run again with one of our own.
+            let home = TempDirGuard::new("dingo-tools-user-hooks");
+            fs::create_dir_all(home.0.join(".dingo")).expect("create home");
+            let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args(["--exact", name])
+                .envs(["HOME", "USERPROFILE", ROOT].map(|key| (key, &home.0)))
+                .status()
+                .expect("run child test");
+            assert!(status.success(), "child test failed: {status:?}");
+            return;
+        };
+        let _guard = enter_run_context(test_run_context(&home, "user-hooks"));
+        let write =
+            |file: &str| execute_tool(&home, "write", &json!({ "path": file, "content": "x" }));
+        assert!(!write("before.txt").is_error);
+        fs::write(home.join(".dingo/hooks.toml"), "[[hooks]\n").expect("break hooks");
+        let blocked = write("after.txt");
+        assert!(blocked.is_error && blocked.output.contains("hooks.toml"));
+        assert!(!home.join("after.txt").exists());
     }
 
     #[test]
