@@ -2819,6 +2819,13 @@ fn handle_dispatch_with_soul(
     if queued_run_id.is_none() && is_daemon_running(data_dir) {
         // Dispatch only needs the existing socket. The daemon resolves parent IDs.
         // Taking the daemon restart lock here would require a writable data directory.
+        if is_daemon_stale(data_dir) {
+            eprintln!(
+                "warning: {}. {}",
+                dingo_core::doctor::OLDER_DAEMON,
+                dingo_core::doctor::REPLACE_OLDER_DAEMON
+            );
+        }
         let mut stream = LocalStream::connect(socket_path(data_dir))
             .map_err(|e| format!("cannot connect to daemon socket: {e}"))?;
         if !wait {
@@ -5511,7 +5518,7 @@ fn handle_update(data_dir: &Path, check: bool, json_output: bool) -> Result<Exit
 }
 
 fn handle_doctor(cwd: &Path, data_dir: &Path, json_output: bool) -> Result<ExitCode, String> {
-    let report = run_doctor(cwd, data_dir);
+    let report = run_doctor(cwd, data_dir, is_daemon_stale(data_dir));
     if json_output {
         let out = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{out}");
