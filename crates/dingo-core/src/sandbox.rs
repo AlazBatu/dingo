@@ -136,7 +136,7 @@ pub fn global_sandbox() -> SandboxConfig {
 /// a path inside an allowed directory, so list the cache itself and never its parent.
 const DEPENDENCY_CACHES: &[(&str, &[&str])] = &[
     (".npm", &["_cacache", "_logs"]),
-    (".gradle", &["caches", "daemon", "notifications"]),
+    (".gradle", &[".tmp", "caches", "daemon", "notifications"]),
     (".m2", &["repository"]),
     (".local/share/pnpm", &["store"]),
     (

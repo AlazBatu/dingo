@@ -351,6 +351,7 @@ fn workspace_write_allows_dependency_caches() {
         ".cargo/.package-cache-mutate",
         ".npm/_cacache/index-v5/entry",
         ".npm/_logs/debug.log",
+        ".gradle/.tmp/a",
         ".gradle/caches/modules-2/a.jar",
         ".gradle/daemon/9/registry.bin",
         gradle_lock,
