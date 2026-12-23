@@ -5700,6 +5700,63 @@ mod tests {
     }
 
     #[test]
+    fn execute_delete_keeps_a_worktree_shared_with_a_very_old_run() {
+        let dir = std::env::temp_dir().join(format!("dg-del-shared-{}", Uuid::new_v4()));
+        let repo = dir.join("repo");
+        let data = dir.join("data");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        fs::create_dir_all(&data).expect("create data dir");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            &["worktree", "add", "-q", "-b", "dingo/shared", "../wt"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let worktree = dir.join("wt");
+
+        let store = SqliteStore::open(&data.join("state.db")).expect("open sqlite store");
+        let conn = rusqlite::Connection::open(data.join("state.db")).expect("open raw");
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
+             INSERT INTO runs (id, project_root, prompt, worker, status, merge_policy, created_at_ms, updated_at_ms)
+             SELECT printf('run-%05d', i), ?1, 'p', 'claude', 'completed', 'manual_approval', i, i FROM n",
+            [repo.to_string_lossy()],
+        )
+        .expect("insert runs");
+        let (oldest, newest) = ("run-00000", "run-10001");
+        for id in [oldest, newest] {
+            store
+                .set_worktree(id, &worktree, "dingo/shared", "main")
+                .expect("set worktree");
+        }
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_delete(&data, &broker, newest, true).expect("delete newest");
+        assert!(worktree.exists(), "the oldest run still uses the worktree");
+        execute_delete(&data, &broker, oldest, true).expect("delete oldest");
+        assert!(!worktree.exists(), "nothing uses the worktree any more");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn execute_delete_removes_finished_run_and_blocks_active_run() {
         let dir = std::env::temp_dir().join(format!("dg-del-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create temp data dir");
