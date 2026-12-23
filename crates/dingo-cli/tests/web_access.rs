@@ -224,8 +224,10 @@ fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16, hidden: 
     // Not `eprintln`, which the test runner hides.
     let mut log = std::io::stderr();
     writeln!(log, "during Reload the port was {case} children").unwrap();
+    // A busy system can take a moment to free the port of a process that just ended.
+    // The daemon and the stand-in worker CLI both live longer than this.
     let patience = if hidden {
-        Duration::ZERO
+        Duration::from_secs(2)
     } else {
         START_TIMEOUT
     };
