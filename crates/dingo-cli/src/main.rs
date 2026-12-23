@@ -28,7 +28,7 @@ use dingo_core::adapter::{
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
-    resolve_data_dir, resolve_profile_data_dir, role_permission_mode, validate_known_role,
+    load_run_role_instructions, resolve_data_dir, resolve_profile_data_dir, validate_known_role,
     validate_role_name, write_role_definition, ProjectConfig, RoleDefinition,
     RolePermissionProfile, BUILTIN_ROLE_NAMES,
 };
@@ -49,7 +49,7 @@ use dingo_core::mcp::{discover_mcp_servers, McpClient, McpConnectOptions};
 use dingo_core::memory::capture_run_handoff;
 use dingo_core::notify;
 use dingo_core::perm_store::{self, RuleEffect};
-use dingo_core::permissions::load_permission_policy;
+use dingo_core::permissions::load_role_permission_policy;
 use dingo_core::quota::{collect_quota_snapshot, format_quota_lines};
 use dingo_core::replay::{
     build_replay_timeline, build_sharegpt_trajectory, format_replay_markdown,
@@ -58,9 +58,9 @@ use dingo_core::replay::{
 use dingo_core::schedule::START_UNCONFIRMED;
 use dingo_core::selfdev;
 use dingo_core::server::{
-    compute_cache_hit_pct, current_build_id, is_daemon_running, merge_run_git_state,
-    reconcile_stale_merge_runs, run_server, socket_path, ClientEnvelope, ClientRequest,
-    ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    compute_cache_hit_pct, current_build_id, eligible_merge_runs, is_daemon_running,
+    merge_queued_runs, reconcile_stale_merge_runs, run_server, socket_path, ClientEnvelope,
+    ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
 use dingo_core::skill_learning::run_idle_explore_with_options;
 use dingo_core::skills::discover_skills;
@@ -68,7 +68,7 @@ use dingo_core::souls::{
     apply_soul_to_instructions, create_soul, discover_souls, resolve_soul_selection, SoulDraft,
     SoulRisk,
 };
-use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoredEvent};
+use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoreError, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
 use dingo_core::transport::{endpoint_exists, LocalStream};
 use dingo_core::trust::{self, TrustEntry, TrustKind};
@@ -78,8 +78,8 @@ use dingo_core::workflows::{
     preflight_workflow_live,
 };
 use dingo_core::workspace::{
-    diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
-    MergeQueueItem, MergeQueueStatus, VerificationResult,
+    diff_worktree_branch, merge_worktree_branch_with_options, MergePolicy, MergeQueueOutcome,
+    MergeQueueStatus, VerificationResult,
 };
 
 /// Successful command completion.
@@ -96,6 +96,8 @@ const EXIT_CANCELLED: u8 = 4;
 const EXIT_TIMEOUT: u8 = 5;
 /// A merge conflict, dirty worktree, or busy daemon/run blocked the operation.
 const EXIT_CONFLICT_OR_BUSY: u8 = 6;
+/// The work finished, but its verification did not run, so nothing checked it.
+const EXIT_NOT_VERIFIED: u8 = 7;
 
 fn exit_code(code: u8) -> ExitCode {
     ExitCode::from(code)
@@ -216,7 +218,8 @@ fn status_exit_code(status: RunStatus) -> u8 {
     }
 }
 
-/// Maps a finished run plus its verifications to the documented exit code.
+/// Maps a finished run plus its verifications to the documented exit code. A skipped check
+/// is not a success: scripts chain `dingo run ... && dingo merge` on it.
 fn run_exit_code(record: &RunRecord, verifications: &[VerificationResult]) -> u8 {
     if record.status == RunStatus::Failed {
         if verifications.iter().any(VerificationResult::failed) {
@@ -225,7 +228,10 @@ fn run_exit_code(record: &RunRecord, verifications: &[VerificationResult]) -> u8
             EXIT_ERROR
         }
     } else {
-        status_exit_code(record.status)
+        match status_exit_code(record.status) {
+            EXIT_OK if verifications.iter().any(|v| v.not_run) => EXIT_NOT_VERIFIED,
+            code => code,
+        }
     }
 }
 
@@ -1320,7 +1326,7 @@ fn run_cli() -> Result<ExitCode, String> {
             json,
         ),
         Some(Commands::Memory { action }) => handle_memory(&cwd, &data_dir, action),
-        Some(Commands::Docs { action }) => handle_docs(&cwd, action),
+        Some(Commands::Docs { action }) => handle_docs(&cwd, &data_dir, action),
         Some(Commands::Quota { json }) => handle_quota(&data_dir, json),
         Some(Commands::Models { backend, json }) => handle_models(&data_dir, backend, json),
         Some(Commands::Doctor { json }) => handle_doctor(&cwd, &data_dir, json),
@@ -1848,7 +1854,7 @@ fn handle_run(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let mut permission_policy = load_permission_policy(cwd, data_dir);
+    let mut permission_policy = load_role_permission_policy(cwd, data_dir, "hunter");
     if !tools.is_empty() {
         permission_policy.enabled_tools = Some(
             tools
@@ -2405,18 +2411,7 @@ fn handle_merge_queue(
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let _ = reconcile_stale_merge_runs(&store, &HashSet::new());
-    let mut runs = store.list_runs(100).map_err(|e| e.to_string())?;
-    runs.reverse();
-    let queued: Vec<RunRecord> = runs
-        .into_iter()
-        .filter(|r| {
-            matches!(r.status, RunStatus::ReadyForMerge | RunStatus::Completed)
-                && r.branch_name.is_some()
-                && r.base_branch.is_some()
-                && r.worktree_path.is_some()
-                && merge_run_git_state(r).is_mergeable()
-        })
-        .collect();
+    let queued = eligible_merge_runs(&store, &HashSet::new())?;
 
     if queued.is_empty() {
         if json_output {
@@ -2427,81 +2422,64 @@ fn handle_merge_queue(
         return Ok(exit_code(EXIT_OK));
     }
 
-    let project_root = queued[0].project_root.clone();
-    let config =
-        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
-    config.verify.require_approved()?;
-
-    let items: Vec<MergeQueueItem> = queued
-        .iter()
-        .filter_map(|r| {
-            Some(MergeQueueItem {
-                run_id: r.id.clone(),
-                worktree_path: r.worktree_path.clone()?,
-                branch_name: r.branch_name.clone()?,
-                base_branch: r.base_branch.clone()?,
-            })
-        })
-        .collect();
-
-    let outcomes = process_merge_queue(&project_root, &items, &config.verify.commands, squash);
     let mut had_conflict = false;
     let mut had_verify_failure = false;
     let mut had_error = false;
-    let mut json_outcomes = Vec::with_capacity(outcomes.len());
-    for outcome in outcomes {
-        let short = &outcome.run_id[..outcome.run_id.len().min(8)];
-        let (status_label, detail) = match &outcome.status {
-            MergeQueueStatus::Merged => {
-                let _ = store.clear_worktree(&outcome.run_id);
-                let _ =
-                    store.transition_run_status(&outcome.run_id, RunStatus::Completed, None, None);
-                ("merged", serde_json::Value::Null)
-            }
+    let mut had_not_verified = false;
+    let mut json_outcomes = Vec::with_capacity(queued.len());
+    let report = |project_root: &Path, outcome: &MergeQueueOutcome| {
+        let (status, tag, detail) = match &outcome.status {
+            MergeQueueStatus::Merged => ("merged", "MERGED", None),
             MergeQueueStatus::Conflict(msg) => {
                 had_conflict = true;
-                ("conflict", serde_json::json!(msg))
+                ("conflict", "CONFLICT", Some(msg.clone()))
             }
             MergeQueueStatus::VerificationFailed(cmd) => {
                 had_verify_failure = true;
-                ("verification_failed", serde_json::json!(cmd))
+                ("verification_failed", "VERIFY FAILED", Some(cmd.clone()))
+            }
+            MergeQueueStatus::NotVerified(reason) => {
+                had_not_verified = true;
+                ("not_verified", "NOT VERIFIED", Some(reason.clone()))
             }
             MergeQueueStatus::Error(msg) => {
                 had_error = true;
-                ("error", serde_json::json!(msg))
+                ("error", "ERROR", Some(msg.clone()))
             }
         };
         if json_output {
             json_outcomes.push(serde_json::json!({
                 "run_id": outcome.run_id,
+                "project_root": project_root,
                 "branch": outcome.branch_name,
-                "status": status_label,
+                "status": status,
                 "detail": detail,
             }));
-        } else {
-            match &outcome.status {
-                MergeQueueStatus::Merged => {
-                    println!("[MERGED] {short} ({})", outcome.branch_name);
-                }
-                MergeQueueStatus::Conflict(msg) => {
-                    println!("[CONFLICT] {short} ({}): {msg}", outcome.branch_name);
-                }
-                MergeQueueStatus::VerificationFailed(cmd) => {
-                    println!("[VERIFY FAILED] {short} ({}): `{cmd}`", outcome.branch_name);
-                }
-                MergeQueueStatus::Error(msg) => {
-                    println!("[ERROR] {short} ({}): {msg}", outcome.branch_name);
-                }
-            }
+            return;
         }
-    }
+        let short = &outcome.run_id[..outcome.run_id.len().min(8)];
+        let run = format!(
+            "[{tag}] {short} ({}) in {}",
+            outcome.branch_name,
+            project_root.display()
+        );
+        match (&outcome.status, detail) {
+            (MergeQueueStatus::VerificationFailed(cmd), _) => println!("{run}: `{cmd}`"),
+            (MergeQueueStatus::NotVerified(_), Some(reason)) => {
+                println!("{run}: not merged, {reason}")
+            }
+            (_, Some(detail)) => println!("{run}: {detail}"),
+            (_, None) => println!("{run}"),
+        }
+    };
+    merge_queued_runs(&store, data_dir, queued, squash, |_, _| Ok(()), report);
 
     if json_output {
         println!(
             "{}",
             serde_json::json!({
                 "outcomes": json_outcomes,
-                "failed": had_conflict || had_verify_failure || had_error,
+                "failed": had_conflict || had_verify_failure || had_error || had_not_verified,
             })
         );
     }
@@ -2512,6 +2490,8 @@ fn handle_merge_queue(
         EXIT_VERIFY_OR_REVIEW_FAILED
     } else if had_error {
         EXIT_ERROR
+    } else if had_not_verified {
+        EXIT_NOT_VERIFIED
     } else {
         EXIT_OK
     };
@@ -2564,7 +2544,7 @@ fn handle_compare(
     };
 
     let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
-    let policy = load_permission_policy(cwd, data_dir);
+    let policy = load_role_permission_policy(cwd, data_dir, "hunter");
     let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
     let active_reviewer = if no_review {
         None
@@ -2631,7 +2611,9 @@ fn handle_compare(
             "ID", "BACKEND", "STATUS", "TOKENS(I/O)"
         );
     }
+    let store = open_store(data_dir)?;
     let mut all_ok = true;
+    let mut skipped_checks = Vec::new();
     let mut json_results = Vec::with_capacity(handles.len());
     for handle in handles {
         match handle
@@ -2642,7 +2624,21 @@ fn handle_compare(
                 if run.status == RunStatus::Failed {
                     all_ok = false;
                 }
+                let verifications = store.list_verifications(&run.id).unwrap_or_default();
+                let skipped = verifications.iter().find(|v| v.not_run);
+                let verification = if skipped.is_some() {
+                    "not_run"
+                } else if verifications.iter().any(VerificationResult::failed) {
+                    "failed"
+                } else if verifications.is_empty() {
+                    "none"
+                } else {
+                    "passed"
+                };
                 let short = &run.id[..run.id.len().min(8)];
+                if let Some(skipped) = skipped {
+                    skipped_checks.push(format!("{short}: {}", skipped.detail()));
+                }
                 let tokens = format!("{}/{}", run.input_tokens, run.output_tokens);
                 let stat = match (run.base_branch.as_deref(), run.branch_name.as_deref()) {
                     (Some(base), Some(branch)) => {
@@ -2658,6 +2654,7 @@ fn handle_compare(
                         "status": run.status,
                         "input_tokens": run.input_tokens,
                         "output_tokens": run.output_tokens,
+                        "verification": verification,
                         "diff_stat": stat,
                     }));
                 } else {
@@ -2681,11 +2678,24 @@ fn handle_compare(
     if json_output {
         println!(
             "{}",
-            serde_json::json!({"ok": all_ok, "results": json_results})
+            serde_json::json!({
+                "ok": all_ok && skipped_checks.is_empty(),
+                "results": json_results,
+            })
         );
+    } else {
+        for skipped in &skipped_checks {
+            println!("verification did not run for {skipped}");
+        }
     }
 
-    Ok(exit_code(if all_ok { EXIT_OK } else { EXIT_ERROR }))
+    Ok(exit_code(if !all_ok {
+        EXIT_ERROR
+    } else if !skipped_checks.is_empty() {
+        EXIT_NOT_VERIFIED
+    } else {
+        EXIT_OK
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2953,11 +2963,10 @@ fn handle_dispatch_with_soul(
         config.defaults.reviewer.map(|_| rev_worker)
     };
     let role_instructions = apply_soul_to_instructions(
-        load_role_instructions(cwd, &active_role),
+        load_run_role_instructions(cwd, &active_role),
         selected_soul.as_ref(),
     );
-    let mut permission_policy = load_permission_policy(cwd, data_dir);
-    permission_policy.mode = role_permission_mode(cwd, &active_role, permission_policy.mode);
+    let permission_policy = load_role_permission_policy(cwd, data_dir, &active_role);
     let options = RunOptions {
         actor: dingo_core::actor::ActorContext::for_parent_run(
             data_dir,
@@ -3996,7 +4005,10 @@ struct SweepItem {
 ///
 /// Active runs and shared worktrees are skipped; dirty or unmerged ones are returned as
 /// blocked so the user can see why they were kept. Nothing is modified here.
-fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
+fn plan_worktree_sweep(
+    store: &SqliteStore,
+    runs: &[RunRecord],
+) -> Result<Vec<SweepItem>, StoreError> {
     use dingo_core::workspace::{sweep_decision, SweepDecision};
     let mut items = Vec::new();
     for run in runs {
@@ -4010,9 +4022,17 @@ fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
         else {
             continue;
         };
-        let is_shared = runs
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt));
+        if let Some(active) = store.active_run_in_worktree(&run.id, wt)? {
+            items.push(SweepItem {
+                run_id: run.id.clone(),
+                project_root: run.project_root.clone(),
+                worktree_path: wt.clone(),
+                branch_name: branch.clone(),
+                blocked: Some(format!("run '{active}' is still working in it")),
+            });
+            continue;
+        }
+        let is_shared = store.is_worktree_shared(&run.id, wt)?;
         match sweep_decision(&run.project_root, Some(wt), Some(branch), is_shared) {
             SweepDecision::Nothing => {}
             SweepDecision::Removable => items.push(SweepItem {
@@ -4031,7 +4051,7 @@ fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
             }),
         }
     }
-    items
+    Ok(items)
 }
 
 /// Deletes every removable item (re-checked with `force = false`) and clears the stored
@@ -4113,7 +4133,7 @@ fn handle_gc(
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let runs = store.list_runs(10_000).map_err(|e| e.to_string())?;
-    let sweep = plan_worktree_sweep(&runs);
+    let sweep = plan_worktree_sweep(&store, &runs).map_err(|e| e.to_string())?;
     let (candidates, kept_unmerged) = partition_gc_candidates(&runs, &sweep, keep);
     let removable = sweep.iter().filter(|i| i.blocked.is_none()).count();
     let stale_drafts = attach::stale_draft_attachments(data_dir, attach::DRAFT_ATTACHMENT_MAX_AGE);
@@ -4176,7 +4196,7 @@ fn handle_gc(
     for run in &kept_unmerged {
         let short = &run.id[..run.id.len().min(8)];
         println!(
-            "Keeping run {short} ({}): its worktree still holds unmerged or dirty work; merge it or run `dingo delete {short} --force`.",
+            "Keeping run {short} ({}): its worktree is in use or holds unmerged or dirty work; merge it or run `dingo delete {short} --force`.",
             run.status.as_str()
         );
     }
@@ -4186,7 +4206,7 @@ fn handle_gc(
             println!("No old finished runs or merged worktrees to prune (keeping newest {keep}).");
         } else {
             println!(
-                "Nothing to prune; {} run(s) kept because their worktrees hold unmerged or dirty work.",
+                "Nothing to prune; {} run(s) kept because their worktrees are in use or hold unmerged or dirty work.",
                 kept_unmerged.len()
             );
         }
@@ -4312,15 +4332,9 @@ fn handle_delete(
         }
     }
 
-    let is_shared = if let Some(ref wt) = run.worktree_path {
-        store
-            .list_runs(10_000)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt))
-    } else {
-        false
-    };
+    let is_shared = store
+        .worktree_shared_for_delete(&run)
+        .map_err(|e| e.to_string())?;
     let removed_worktree = dingo_core::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -5058,7 +5072,34 @@ fn handle_memory(cwd: &Path, data_dir: &Path, action: MemoryAction) -> Result<Ex
     }
 }
 
-fn handle_docs(cwd: &Path, action: DocsAction) -> Result<ExitCode, String> {
+/// Carries the user's approval of the project config over an edit Dingo made to it. Content
+/// the user had not approved stays unapproved, and so does an edit from inside a run.
+fn keep_config_approval(
+    cwd: &Path,
+    data_dir: &Path,
+    edit: &dingo_core::docs::ConfigEdit,
+) -> Result<(), String> {
+    let kind = TrustKind::Config;
+    let was_approved = trust::is_project_file_trusted(data_dir, kind, cwd, edit.before.as_bytes());
+    if was_approved && !trust::inside_run() {
+        trust::approve_trust(
+            data_dir,
+            kind,
+            Some(cwd),
+            dingo_core::config::PROJECT_CONFIG_REL_PATH,
+            edit.after.as_bytes(),
+            None,
+            now_ms(),
+        )
+        .map_err(|e| format!("cannot approve the project config: {e}"))?;
+    }
+    if let Err(note) = trust::read_approved_project_file(data_dir, kind, cwd) {
+        eprintln!("dingo: {note}");
+    }
+    Ok(())
+}
+
+fn handle_docs(cwd: &Path, data_dir: &Path, action: DocsAction) -> Result<ExitCode, String> {
     match action {
         DocsAction::Init {
             wiki_dir,
@@ -5068,6 +5109,9 @@ fn handle_docs(cwd: &Path, action: DocsAction) -> Result<ExitCode, String> {
         } => {
             let report =
                 init_project_docs_with_options(cwd, wiki_dir.as_deref(), force, !no_git_hook)?;
+            if let Some(edit) = &report.config_edit {
+                keep_config_approval(cwd, data_dir, edit)?;
+            }
             if json {
                 let created: Vec<_> = report
                     .created
@@ -7117,6 +7161,81 @@ mod tests {
         let deletable_ids: Vec<&str> = deletable.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(deletable_ids, ["r3", "r4"]);
         assert!(kept.is_empty());
+    }
+
+    /// A merged, clean worktree at `<root>/wt` on `dingo/shared`, and a store next to it.
+    fn sweepable_worktree(root: &Path) -> (SqliteStore, RunRecord) {
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[&who[..], &["commit", "-q", "--allow-empty", "-m", "init"]].concat(),
+            &["worktree", "add", "-q", "-b", "dingo/shared", "../wt"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let mut owner = test_run_record("owner", RunStatus::Completed);
+        owner.project_root = repo;
+        owner.worktree_path = Some(root.join("wt"));
+        owner.branch_name = Some("dingo/shared".to_owned());
+        owner.base_branch = Some("main".to_owned());
+        let store = SqliteStore::open(&root.join("data/state.db")).expect("open store");
+        (store, owner)
+    }
+
+    #[test]
+    fn gc_keeps_a_worktree_shared_with_a_run_it_did_not_list() {
+        let root = env::temp_dir().join(format!("dg-gc-old-{}", uuid::Uuid::new_v4()));
+        let (store, owner) = sweepable_worktree(&root);
+        let mut oldest = owner.clone();
+        oldest.id = "oldest".to_owned();
+        store.insert_run(&oldest).expect("insert oldest");
+        let mut newest = owner.clone();
+        newest.created_at_ms += 1;
+        store.insert_run(&newest).expect("insert newest");
+
+        // `gc` reads the latest runs only; the older one still uses the worktree.
+        let listed = store.list_runs(1).expect("list runs");
+        assert_eq!(listed[0].id, "owner");
+        let sweep = plan_worktree_sweep(&store, &listed).expect("plan");
+        assert!(sweep.is_empty(), "{:?}", sweep_json(&sweep));
+
+        store.delete_run("oldest").expect("delete oldest");
+        let sweep = plan_worktree_sweep(&store, &listed).expect("plan");
+        assert_eq!(sweep_json(&sweep)[0]["action"], "remove");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_keeps_a_session_while_a_child_works_in_its_worktree() {
+        let root = env::temp_dir().join(format!("dg-gc-child-{}", uuid::Uuid::new_v4()));
+        let (store, owner) = sweepable_worktree(&root);
+        store.insert_run(&owner).expect("insert owner");
+        let mut child = test_run_record("child", RunStatus::Queued);
+        child.parent_run_id = Some("owner".to_owned());
+        store.insert_run(&child).expect("insert child");
+        store
+            .set_last_exec_dir("child", &root.join("wt"))
+            .expect("child runs in the worktree");
+
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("gc");
+        assert!(root.join("wt").exists(), "the child lost its worktree");
+        assert!(
+            store.get_run("owner").expect("get").is_some(),
+            "without its owner nothing would ever clean the worktree up"
+        );
+        store
+            .transition_run_status("child", RunStatus::Cancelled, None, None)
+            .expect("finish child");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("second gc");
+        assert!(!root.join("wt").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

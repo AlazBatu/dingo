@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{adapter_for_with_model_effort, CliKind};
 use crate::config::{
-    effort_for_role, load_role_instructions, load_role_summary, ProjectConfig, RoleModelConfig,
+    effort_for_role, load_role_summary, load_run_role_instructions, ProjectConfig, RoleModelConfig,
     VerifyConfig,
 };
 use crate::engine::{execute_run, RunOptions, RunStatus};
-use crate::permissions::load_permission_policy;
+use crate::permissions::load_role_permission_policy;
 use crate::store::{RunRecord, SqliteStore, TodoItem, TodoStatus};
 use crate::workspace::{
     run_verification_commands_with_options_in_project, MergePolicy, DEFAULT_VERIFY_TIMEOUT,
@@ -735,7 +735,7 @@ where
 /// Verifies a run record with the goal's `verify_command`, or else the `[verify]` commands of
 /// `config`, inside the sandbox `config` sets. Running commands stop once `cancel_flag` is set.
 pub fn verify_goal_record(
-    store_path: &Path,
+    data_dir: &Path,
     project_root: &Path,
     record: &RunRecord,
     options: &GoalOptions,
@@ -763,12 +763,12 @@ pub fn verify_goal_record(
     if commands.is_empty() {
         return Ok(());
     }
-    let _sandbox = config.defaults.enter_sandbox();
+    let _sandbox = config.defaults.enter_sandbox(data_dir);
 
     let exec_dir = if let Some(ref wt) = record.worktree_path {
         wt.clone()
     } else if let Some(ref pid) = record.parent_run_id {
-        SqliteStore::open(store_path)
+        SqliteStore::open(&data_dir.join("state.db"))
             .ok()
             .and_then(|s| {
                 let rid = s.resolve_root_run_id(pid).ok().flatten()?;
@@ -842,7 +842,7 @@ pub fn execute_goal_direct_cancellable(
         options.allow_no_verify,
     )?;
 
-    let policy = load_permission_policy(project_root, data_dir);
+    let policy = load_role_permission_policy(project_root, data_dir, &options.role);
     let store_path = data_dir.join("state.db");
     let store = SqliteStore::open(&store_path).map_err(|e| e.to_string())?;
     let parent_run = match parent_run_id.as_deref() {
@@ -897,7 +897,7 @@ pub fn execute_goal_direct_cancellable(
                 max_retries: config.defaults.max_retries,
                 max_tool_calls: config.defaults.max_tool_calls,
                 verify: Default::default(),
-                role_instructions: load_role_instructions(project_root, &options.role),
+                role_instructions: load_run_role_instructions(project_root, &options.role),
                 reviewer_instructions: None,
                 cancel_flag: runner_cancel.clone(),
                 permission_policy: policy.clone(),
@@ -913,7 +913,7 @@ pub fn execute_goal_direct_cancellable(
         },
         &|record| {
             verify_goal_record(
-                &store_path,
+                data_dir,
                 project_root,
                 record,
                 options,
@@ -1187,13 +1187,13 @@ mod tests {
 
         let config = ProjectConfig::default();
         let mut options = GoalOptions::default();
-        let err = verify_goal_record(&db_path, &dir.0, &rec, &options, &config, None)
+        let err = verify_goal_record(&dir.0, &dir.0, &rec, &options, &config, None)
             .expect_err("empty verify commands must fail unless allow_no_verify is set");
         assert!(err.contains("--verify"));
         assert!(err.contains("--allow-no-verify"));
 
         options.allow_no_verify = true;
-        verify_goal_record(&db_path, &dir.0, &rec, &options, &config, None)
+        verify_goal_record(&dir.0, &dir.0, &rec, &options, &config, None)
             .expect("explicit allow_no_verify bypasses missing verify command");
     }
 
@@ -1351,7 +1351,7 @@ mod tests {
             },
             &|rec| {
                 let options = verified_by(verify_ok);
-                verify_goal_record(&db_path, &repo, rec, &options, &Default::default(), None)
+                verify_goal_record(&dir.0, &repo, rec, &options, &Default::default(), None)
             },
         )
         .expect("goal run");
@@ -1558,7 +1558,7 @@ mod tests {
             "sleep 10"
         };
         let err = verify_goal_record(
-            &db_path,
+            &dir.0,
             &dir.0,
             &rec,
             &verified_by(slow_command),
@@ -1588,7 +1588,7 @@ mod tests {
             config.defaults.sandbox = sandbox;
             let flag = Arc::new(AtomicBool::new(false));
             let options = verified_by(&command);
-            verify_goal_record(&db_path, &dir.0, &rec, &options, &config, Some(&flag))
+            verify_goal_record(&dir.0, &dir.0, &rec, &options, &config, Some(&flag))
         };
 
         verify(crate::sandbox::SandboxMode::ReadOnly)

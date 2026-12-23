@@ -21,6 +21,15 @@ pub struct DocsInitReport {
     pub created: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
     pub git_hook_path: Option<PathBuf>,
+    /// Set when `.dingo/config.toml` got its `[memory]` and `[docs]` sections.
+    pub config_edit: Option<ConfigEdit>,
+}
+
+/// The project config before and after an edit, for carrying the user's approval over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigEdit {
+    pub before: String,
+    pub after: String,
 }
 
 /// Persisted gate state (`.dingo/docs-gate.json`) raised on stale code commits or wiki drift.
@@ -143,6 +152,7 @@ pub fn init_project_docs_with_options(
         created: Vec::new(),
         skipped: Vec::new(),
         git_hook_path: None,
+        config_edit: None,
     };
 
     let schema_md = r#"# Wiki Schema
@@ -232,14 +242,13 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
 
     let config_path = project_root.join(".dingo").join("config.toml");
     if config_path.exists() {
-        let mut raw = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
-        let mut modified = false;
+        let before = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+        let mut raw = before.clone();
         if !raw.contains("[memory]") {
             if !raw.ends_with('\n') {
                 raw.push('\n');
             }
             raw.push_str("\n[memory]\nenabled = true\nauto_capture = true\nsync_now_md = true\n");
-            modified = true;
         }
         if !raw.contains("[docs]") {
             if !raw.ends_with('\n') {
@@ -250,10 +259,10 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
                 wiki_rel.display(),
                 install_hook && cfg.docs.install_git_hook
             ));
-            modified = true;
         }
-        if modified {
-            fs::write(&config_path, raw).map_err(|e| e.to_string())?;
+        if raw != before {
+            fs::write(&config_path, &raw).map_err(|e| e.to_string())?;
+            report.config_edit = Some(ConfigEdit { before, after: raw });
         }
     }
 

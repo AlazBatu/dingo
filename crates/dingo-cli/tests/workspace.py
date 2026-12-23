@@ -87,6 +87,11 @@ merge_candidates = [
     )
     for i in range(18)
 ]
+merge_candidates[1].update(
+    verify_commands=[],
+    verify_blocked="the user has not approved the [verify] commands",
+    last_verification=dict(command="make check", passed=False, not_run=True, exit_code=0, stdout="", stderr=""),
+)
 files = [
     {"name": "crates/dingo-core/src/server.rs", "add": 42, "del": 1},
     {"name": "docs/web-ui.md", "add": 1, "del": 1},
@@ -2282,6 +2287,11 @@ def check_merge_queue_scroll(page):
     expect(get("#modal-box")).to_be_hidden()
     expect(get("#settings-pane-merge .mq-row")).to_have_count(len(merge_candidates))
     expect(get("#settings-pane-merge .mq-group")).to_have_count(2)
+    checks = get("#settings-pane-merge .mq-verify")
+    expect(checks.nth(0)).to_have_text("verify: cargo test -p dingo-cli · not run yet")
+    expect(checks.nth(1)).to_have_text(
+        "verify: will not run, so this branch will not merge · the user has not approved the [verify] commands"
+    )
     expect(get("#settings-pane-merge .modal-head")).to_be_visible()
     expect(get("#settings-pane-merge .modal-foot")).to_be_visible()
     layout = page.evaluate("""() => {
