@@ -172,7 +172,7 @@ fn edits_inside_a_submodule_survive() {
     git(&library, &["init", "-q", "-b", "main"]);
     write(&library, "lib.c", "one\n");
     commit_all(&library, "library");
-    let url = library.to_string_lossy().into_owned();
+    let url = library.to_string_lossy().replace('\\', "/");
     git(&project.repo, &["submodule", "--quiet", "add", &url, "sub"]);
     git(&project.repo, &["commit", "-q", "-m", "add submodule"]);
     git(&project.repo, &["config", "submodule.recurse", "true"]);
@@ -753,14 +753,20 @@ fn renames_deletions_and_binary_files_are_undone_exactly() {
     let project = Project::new();
     let bytes: Vec<u8> = (0..=255).cycle().take(5000).collect();
     write(&project.repo, "image.bin", &bytes);
-    write(&project.repo, "with \"quotes\" and ü.txt", "odd name\n");
+    // Windows allows no quotes in a file name.
+    let odd_name = if cfg!(windows) {
+        "with spaces and ü.txt"
+    } else {
+        "with \"quotes\" and ü.txt"
+    };
+    write(&project.repo, odd_name, "odd name\n");
     write(&project.repo, "gone.txt", "gone\n");
     let before = files(&project.repo);
     let run = project.start(&project.repo, "alpha", None, |dir| {
         fs::rename(dir.join("app.txt"), dir.join("renamed.txt")).expect("rename");
         fs::remove_file(dir.join("gone.txt")).expect("remove");
         write(dir, "image.bin", [0u8, 255, 0, 13, 10]);
-        write(dir, "with \"quotes\" and ü.txt", "agent\n");
+        write(dir, odd_name, "agent\n");
         fs::create_dir_all(dir.join("deep/new/dir")).expect("mkdir");
         write(dir, "deep/new/dir/file.txt", "agent\n");
     });
