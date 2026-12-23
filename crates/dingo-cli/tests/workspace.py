@@ -2756,6 +2756,27 @@ def check_settings_and_mcp(page):
     expect(get("#settings-voice-host")).to_contain_text("French · German")
     get("#voice-pack-search").fill("")
     get("#voice-add-lang-btn").click()
+
+    # The command line version has no speech engine: no language to download for nothing.
+    def without_speech_engine(route):
+        route.fulfill(json={"dictation_available": False, "meetings_supported": False, "packs": [
+            {"id": "tinyasr-en", "name": "English", "category": "stt", "description": "English.", "languages": ["en"],
+             "size": "32 MB", "status": "not_installed", "error": None},
+            {"id": "supertonic-3", "name": "Read replies aloud", "category": "feature", "description": "Listen.",
+             "languages": ["en"], "size": "385 MB", "status": "not_installed", "error": None},
+        ]})
+
+    page.route("**/api/voice-packs", without_speech_engine)
+    get("#settings-voice-host").get_by_role("button", name="Refresh").click()
+    expect(get("#settings-voice-host")).to_contain_text("Dictation needs the Dingo desktop app.")
+    expect(get("#settings-voice-host")).to_contain_text("Read replies aloud")
+    expect(get("#settings-voice-host")).not_to_contain_text("meeting")
+    expect(get("#voice-add-lang-btn")).to_have_count(0)
+    expect(get("#voice-install-detected")).to_have_count(0)
+    page.unroute("**/api/voice-packs", without_speech_engine)
+    get("#settings-voice-host").get_by_role("button", name="Refresh").click()
+    expect(get("#voice-add-lang-btn")).to_be_visible()
+
     get("#settings-nav-general").click()
     expect(get("#settings-pane-general")).to_be_visible()
     expect(get("#perm-mode-select")).to_be_visible()

@@ -18941,7 +18941,7 @@
         wordsList.length ? ('Product names, brands & teammates (' + wordsList.length + ')') : 'Product names, brands & teammates'));
       var previewSample = wordsList.slice(0, 6).join(', ') + (wordsList.length > 6 ? '…' : '');
       wordsInfo.appendChild(el('span', 'settings-row-desc',
-        wordsList.length ? previewSample : 'Add product or company names so dictation and meetings spell them accurately.'));
+        wordsList.length ? previewSample : 'Add product or company names so ' + (data && data.meetings_supported === false ? 'dictation spells' : 'dictation and meetings spell') + ' them accurately.'));
       wordsRow.appendChild(wordsInfo);
       var wordsCtrl = el('div', 'settings-row-control voice-actions');
       var manageBtn = el('button', 'btn-secondary', wordsList.length ? 'Manage (' + wordsList.length + ')' : 'Add words');

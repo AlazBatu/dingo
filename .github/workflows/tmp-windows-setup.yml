@@ -75,3 +75,27 @@ jobs:
           $a.WaitForExit()
       - name: Packs, read aloud and dictation
         run: python scripts/ci/probe_voice.py --dingo target/release/dingo.exe --helper desktop/tinyasr-helper/target/release/dictation-tinyasr.exe
+  pipe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: The new test against the old code
+        shell: bash
+        run: |
+          cp crates/dingo-core/src/transport.rs new.rs
+          git show v0.1.2:crates/dingo-core/src/transport.rs > crates/dingo-core/src/transport.rs
+          for i in 1 2 3; do cargo test -q -p dingo-core --test transport 2>&1 | grep -E 'panicked|request|hang up|test result' || true; done
+          mv new.rs crates/dingo-core/src/transport.rs
+      - name: The new test against the new code
+        shell: bash
+        run: |
+          set -e
+          for i in $(seq 1 20); do cargo test -q -p dingo-core --test transport; done
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets --locked -- -D warnings
