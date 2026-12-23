@@ -16,7 +16,7 @@ use crate::config::{
     VerifyConfig,
 };
 use crate::engine::{execute_run, RunOptions, RunStatus};
-use crate::permissions::load_permission_policy;
+use crate::permissions::load_role_permission_policy;
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::store::{RunRecord, SqliteStore, TodoItem, TodoStatus};
 use crate::workspace::{run_verification_commands, MergePolicy};
@@ -869,7 +869,7 @@ pub fn execute_goal_direct_cancellable(
         options.allow_no_verify,
     )?;
 
-    let policy = load_permission_policy(project_root, data_dir);
+    let policy = load_role_permission_policy(project_root, data_dir, &options.role);
     let store_path = data_dir.join("state.db");
     let store = SqliteStore::open(&store_path).map_err(|e| e.to_string())?;
     let parent_run = match parent_run_id.as_deref() {
