@@ -6,9 +6,70 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::{Mutex, MutexGuard};
+
 use dingo_core::sandbox::{
-    wrap_command, wrap_command_with_denied_exec, SandboxMode, SandboxNetwork,
+    extra_writable_paths, wrap_command, wrap_command_with_denied_exec, SandboxMode, SandboxNetwork,
 };
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// A home directory outside `/tmp` and `/var/folders`, which every sandbox mode leaves writable.
+/// Holds the env lock because the granted paths depend on `CARGO_HOME` and `CARGO_TARGET_DIR`.
+struct FakeHome {
+    path: PathBuf,
+    workspace: PathBuf,
+    _env: MutexGuard<'static, ()>,
+}
+
+impl FakeHome {
+    fn new(name: &str, cargo_home: Option<&str>) -> Self {
+        let env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("home");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&path).expect("create home");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        std::env::remove_var("CARGO_TARGET_DIR");
+        match cargo_home {
+            Some(rel) => std::env::set_var("CARGO_HOME", path.join(rel)),
+            None => std::env::remove_var("CARGO_HOME"),
+        }
+        Self {
+            path,
+            workspace,
+            _env: env,
+        }
+    }
+
+    fn sandboxed(&self, program: &str, args: &[&str]) -> Command {
+        let extra = extra_writable_paths(&self.path, &[], SandboxMode::WorkspaceWrite);
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (prog, args) = wrap_command(
+            SandboxMode::WorkspaceWrite,
+            SandboxNetwork::Allow,
+            &self.workspace,
+            &extra,
+            program,
+            &args,
+        );
+        let mut cmd = Command::new(prog);
+        cmd.args(args).current_dir(&self.workspace);
+        cmd
+    }
+
+    /// Whether a sandboxed shell can create or append to `rel`, whose parent already exists.
+    fn can_write(&self, rel: &str) -> bool {
+        let file = self.path.join(rel);
+        fs::create_dir_all(file.parent().expect("parent")).expect("create parent");
+        self.sandboxed("sh", &["-c", &format!("echo x >> {}", sh_quote(&file))])
+            .output()
+            .expect("spawn sandbox-exec")
+            .status
+            .success()
+    }
+}
 
 fn sandbox_exec_present() -> bool {
     Path::new("/usr/bin/sandbox-exec").exists()
@@ -235,4 +296,136 @@ fn network_deny_blocks_curl() {
     );
 
     let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn workspace_write_cannot_plant_code_in_tool_homes() {
+    if !sandbox_exec_present() {
+        return;
+    }
+    let home = FakeHome::new("plant-code", None);
+    let writable: Vec<&str> = [
+        ".cargo/env",
+        ".cargo/config.toml",
+        ".cargo/credentials.toml",
+        ".cargo/bin/cargo",
+        ".rustup/settings.toml",
+        ".rustup/toolchains/stable/bin/rustc",
+        ".npm/_npx/0a1b/node_modules/.bin/tool",
+        ".npm/_prebuilds/addon.tar.gz",
+        ".gradle/init.d/evil.gradle",
+        ".gradle/gradle.properties",
+        ".gradle/native/0a1b/libnative-platform.dylib",
+        ".gradle/wrapper/dists/gradle-9/0a1b/gradle-9/bin/gradle",
+        ".m2/settings.xml",
+        ".cache/node/corepack/v1/pnpm/10.0.0/bin/pnpm.cjs",
+        ".cache/opencode/bin/rg",
+        ".cache/pre-commit/repo/hook.py",
+        ".cache/pypoetry/virtualenvs/app/bin/python",
+        ".local/share/pnpm/tsc",
+        ".local/share/uv/python/cpython/bin/python3",
+        ".local/share/uv/tools/ruff/bin/ruff",
+        ".local/share/mise/installs/node/22/bin/node",
+        "Library/Caches/com.example.app.ShipIt/update.app",
+        "Library/Caches/ms-playwright/chromium/chrome",
+    ]
+    .into_iter()
+    .filter(|rel| home.can_write(rel))
+    .collect();
+    assert!(writable.is_empty(), "sandbox could write {writable:#?}");
+}
+
+#[test]
+fn workspace_write_allows_dependency_caches() {
+    if !sandbox_exec_present() {
+        return;
+    }
+    let home = FakeHome::new("dependency-caches", None);
+    let gradle_lock = ".gradle/wrapper/dists/gradle-9/0a1b/gradle-9.zip.lck";
+    fs::create_dir_all(home.path.join(gradle_lock).parent().expect("parent")).expect("dists");
+    fs::write(home.path.join(gradle_lock), "").expect("gradle lock");
+    let blocked: Vec<&str> = [
+        ".cargo/registry/src/crate/lib.rs",
+        ".cargo/git/db/repo/HEAD",
+        ".cargo/.package-cache",
+        ".cargo/.package-cache-mutate",
+        ".npm/_cacache/index-v5/entry",
+        ".npm/_logs/debug.log",
+        ".gradle/caches/modules-2/a.jar",
+        ".gradle/daemon/9/registry.bin",
+        gradle_lock,
+        ".m2/repository/org/a.jar",
+        ".local/share/pnpm/store/v10/files/00",
+        ".cache/uv/archive-v0/a",
+        "Library/Caches/go-build/00/a",
+        "Library/Caches/pip/http-v2/a",
+    ]
+    .into_iter()
+    .filter(|rel| !home.can_write(rel))
+    .collect();
+    assert!(blocked.is_empty(), "sandbox blocked {blocked:#?}");
+}
+
+#[test]
+fn cargo_builds_a_new_dependency_in_a_relocated_cargo_home() {
+    if !sandbox_exec_present() {
+        return;
+    }
+    let home = FakeHome::new("cargo-build", Some("tools/cargo"));
+    let cargo_home = home.path.join("tools/cargo");
+    fs::create_dir_all(&cargo_home).expect("cargo home");
+    let dep = home.path.join("dep");
+    fs::create_dir_all(dep.join("src")).expect("dep dir");
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("dep manifest");
+    fs::write(dep.join("src/lib.rs"), "pub const ANSWER: u8 = 42;\n").expect("dep lib");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "dep",
+        ],
+    ] {
+        let status = Command::new("git").args(args).current_dir(&dep).status();
+        assert!(status.expect("run git").success(), "git {args:?}");
+    }
+    fs::create_dir_all(home.workspace.join("src")).expect("src");
+    fs::write(
+        home.workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\ndep = {{ git = \"file://{}\" }}\n",
+            dep.display()
+        ),
+    )
+    .expect("manifest");
+    fs::write(
+        home.workspace.join("src/main.rs"),
+        "fn main() { println!(\"{}\", dep::ANSWER); }\n",
+    )
+    .expect("main");
+
+    for args in [&["fetch"][..], &["run", "--quiet", "--offline"]] {
+        let out = home
+            .sandboxed(env!("CARGO"), args)
+            .output()
+            .expect("run cargo");
+        assert!(out.status.success(), "cargo {args:?}: {out:?}");
+        if args[0] == "run" {
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+        }
+    }
+    for rel in ["env", "config.toml", "bin/cargo"] {
+        assert!(!home.can_write(&format!("tools/cargo/{rel}")), "{rel}");
+    }
 }
