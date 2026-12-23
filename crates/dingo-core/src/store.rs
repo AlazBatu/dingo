@@ -1605,6 +1605,16 @@ impl SqliteStore {
         Ok(runs)
     }
 
+    /// Every distinct project root with a run on record, the most recently used first.
+    pub fn project_roots(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_root FROM runs GROUP BY project_root ORDER BY MAX(created_at_ms) DESC",
+        )?;
+        let roots = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(roots.collect::<Result<_, _>>()?)
+    }
+
     pub fn workspace_runs(&self, limit: usize) -> Result<Vec<RunRecord>, StoreError> {
         let conn = self.lock_conn()?;
         let sql = format!(

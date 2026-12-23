@@ -246,20 +246,22 @@ pub fn write_last_check(data_dir: &Path, now_secs: i64) -> Result<(), String> {
 /// Why a due job has no run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError {
-    /// Nothing started.
+    /// No run exists.
     Refused(String),
-    /// The start was not confirmed in time. A run may exist, so trying again could start a
-    /// second one.
-    Unconfirmed(String),
+    /// A run exists or may exist, so trying again could start a second one.
+    MayHaveRun(String),
 }
 
 /// Starts the message of every error that means a run may still start.
 pub const START_UNCONFIRMED: &str = "run start not confirmed";
 
+/// Starts the message of every error of a run that is on record but failed before it began.
+pub const RUN_FAILED_AT_START: &str = "run failed to start";
+
 impl From<String> for StartError {
     fn from(error: String) -> Self {
-        if error.starts_with(START_UNCONFIRMED) {
-            Self::Unconfirmed(error)
+        if error.starts_with(START_UNCONFIRMED) || error.starts_with(RUN_FAILED_AT_START) {
+            Self::MayHaveRun(error)
         } else {
             Self::Refused(error)
         }
@@ -331,7 +333,8 @@ struct DueJob {
 ///
 /// On a brand-new `data_dir` (no persisted timestamp yet), it only sets the timestamp to
 /// `now_secs`, so historic jobs do not fire all at once. A refused job goes on record, once
-/// however often it is tried, and every later call tries it again.
+/// however often it is tried, and every later call tries it again. A job that may have a run
+/// goes on record too, but waits until it is due again.
 pub fn start_due_jobs(
     data_dir: &Path,
     projects: &[PathBuf],
@@ -346,7 +349,7 @@ pub fn start_due_jobs(
                 continue;
             }
             Err(StartError::Refused(error)) => (error, true),
-            Err(StartError::Unconfirmed(error)) => (error, false),
+            Err(StartError::MayHaveRun(error)) => (error, false),
         };
         let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
         let refused = RefusedJob {
@@ -700,8 +703,8 @@ worker = "claude"
         assert!(refused_jobs(&data_dir).is_empty());
         assert_eq!(tick(10_860, Ok(())), (0, 0));
 
-        // A start that may have worked is on record but not tried again before it is due.
-        let unconfirmed = || Err(StartError::Unconfirmed("slow".to_owned()));
+        // A job that may have a run is on record but not tried again before it is due.
+        let unconfirmed = || Err(StartError::MayHaveRun("slow".to_owned()));
         assert_eq!(tick(14_401, unconfirmed()), (1, 0));
         assert_eq!(tick(14_430, Ok(())), (0, 0));
         assert_eq!(refused_jobs(&data_dir).len(), 1);
