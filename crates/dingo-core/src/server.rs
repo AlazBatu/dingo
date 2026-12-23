@@ -383,8 +383,11 @@ pub struct MergeQueueCandidate {
     pub status: RunStatus,
     #[serde(default)]
     pub summary: Option<String>,
-    /// Verification commands configured for the project at preview time.
+    /// Verification commands the queue will run on the branch before merging it.
     pub verify_commands: Vec<String>,
+    /// Why the queue will not verify the branch, and so not merge it either.
+    #[serde(default)]
+    pub verify_blocked: Option<String>,
     /// Most recent recorded verification result for this run, if any.
     #[serde(default)]
     pub last_verification: Option<VerificationResult>,
@@ -4166,28 +4169,54 @@ fn execute_merge(
     }
 }
 
-/// Groups queued runs by their project root, preserving insertion order within
-/// each group and deterministic project ordering via `BTreeMap`.
-/// Groups queued runs by project and refuses the whole queue while any project's verification
-/// commands still need approval, so one unapproved project never leaves a partial queue.
-pub fn plan_merge_queue(
-    runs: Vec<RunRecord>,
+/// Merges queued runs project by project. `lock_project` guards one project's merge and may
+/// refuse it. A project that cannot be merged holds back only its own runs. Each merged run is
+/// recorded, and every outcome reported, before the next project starts.
+pub fn merge_queued_runs<Guard>(
+    store: &SqliteStore,
     data_dir: &Path,
-) -> Result<BTreeMap<PathBuf, Vec<RunRecord>>, String> {
-    let grouped = group_runs_by_project(runs);
-    for project_root in grouped.keys() {
-        ProjectConfig::load_for_new_run(project_root, data_dir)
-            .map_err(|e| e.to_string())?
-            .verify
-            .require_approved()
-            .map_err(|e| format!("{}: {e}", project_root.display()))?;
+    runs: Vec<RunRecord>,
+    squash: bool,
+    lock_project: impl Fn(&Path, &[RunRecord]) -> Result<Guard, String>,
+    mut on_outcome: impl FnMut(&Path, &MergeQueueOutcome),
+) {
+    for (project_root, group) in group_runs_by_project(runs) {
+        let held_back = |status: MergeQueueStatus| {
+            group
+                .iter()
+                .map(|run| MergeQueueOutcome {
+                    run_id: run.id.clone(),
+                    branch_name: run.branch_name.clone().unwrap_or_default(),
+                    status: status.clone(),
+                })
+                .collect()
+        };
+        let outcomes: Vec<MergeQueueOutcome> = match lock_project(&project_root, &group) {
+            Ok(_guard) => merge_project_runs(&project_root, data_dir, &group, squash)
+                .unwrap_or_else(|reason| held_back(MergeQueueStatus::NotVerified(reason))),
+            Err(reason) => held_back(MergeQueueStatus::Error(reason)),
+        };
+        for mut outcome in outcomes {
+            if outcome.status == MergeQueueStatus::Merged {
+                if let Err(err) = record_merged_run(store, &outcome.run_id) {
+                    outcome.status = MergeQueueStatus::Error(format!(
+                        "merged, but the run could not be updated: {err}"
+                    ));
+                }
+            }
+            on_outcome(&project_root, &outcome);
+        }
     }
-    Ok(grouped)
+}
+
+fn record_merged_run(store: &SqliteStore, run_id: &str) -> Result<(), StoreError> {
+    store.clear_worktree(run_id)?;
+    store.transition_run_status(run_id, RunStatus::Completed, None, None)
 }
 
 /// Merges one project's queued runs with that project's config, verifying each branch inside
-/// the sandbox the user configured.
-pub fn merge_project_runs(
+/// the sandbox the user configured. An error means that nothing was verified or merged.
+fn merge_project_runs(
     project_root: &Path,
     data_dir: &Path,
     runs: &[RunRecord],
@@ -4229,6 +4258,8 @@ pub fn merge_project_runs(
     ))
 }
 
+/// Groups queued runs by their project root, preserving insertion order within
+/// each group and deterministic project ordering via `BTreeMap`.
 fn group_runs_by_project(runs: Vec<RunRecord>) -> BTreeMap<PathBuf, Vec<RunRecord>> {
     let mut groups: BTreeMap<PathBuf, Vec<RunRecord>> = BTreeMap::new();
     for run in runs {
@@ -4349,6 +4380,9 @@ fn is_live_merge_candidate(run: &RunRecord, active_ids: &HashSet<String>) -> boo
         && run.worktree_path.is_some()
 }
 
+/// How many of the latest runs the merge queue looks at.
+const MERGE_QUEUE_RUN_LIMIT: usize = 2000;
+
 /// Clears stored worktree/branch metadata for dead or already-merged run records.
 ///
 /// Only records that are provably stale (missing repo, deleted branch, or zero commits with a
@@ -4357,7 +4391,9 @@ pub fn reconcile_stale_merge_runs(
     store: &SqliteStore,
     active_ids: &HashSet<String>,
 ) -> Result<usize, String> {
-    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    let mut runs = store
+        .list_runs(MERGE_QUEUE_RUN_LIMIT)
+        .map_err(|e| e.to_string())?;
     runs.reverse();
     let mut cleared = 0usize;
     for run in runs {
@@ -4379,27 +4415,27 @@ pub fn reconcile_stale_merge_runs(
 
 /// Returns every run whose isolated branch can still be merged, oldest first.
 ///
-/// Runs that are active in the daemon, not mergeable by status, missing a
-/// worktree branch, or stale against the real git repository are excluded.
-fn eligible_merge_runs(
-    data_dir: &Path,
-    broker: &Arc<Mutex<Broker>>,
+/// Runs in `active_ids`, not mergeable by status, missing a worktree branch, or stale
+/// against the real git repository are excluded.
+pub fn eligible_merge_runs(
+    store: &SqliteStore,
+    active_ids: &HashSet<String>,
 ) -> Result<Vec<RunRecord>, String> {
-    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    let mut runs = store
+        .list_runs(MERGE_QUEUE_RUN_LIMIT)
+        .map_err(|e| e.to_string())?;
     runs.reverse();
-
-    let active_ids: HashSet<String> = broker
-        .lock()
-        .map(|b| b.active_runs.iter().cloned().collect())
-        .unwrap_or_default();
-
     Ok(runs
         .into_iter()
-        .filter(|r| {
-            is_live_merge_candidate(r, &active_ids) && merge_run_git_state(r).is_mergeable()
-        })
+        .filter(|r| is_live_merge_candidate(r, active_ids) && merge_run_git_state(r).is_mergeable())
         .collect())
+}
+
+fn broker_active_runs(broker: &Arc<Mutex<Broker>>) -> HashSet<String> {
+    broker
+        .lock()
+        .map(|b| b.active_runs.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Narrows the eligible pool to the branches a user approved in the preview.
@@ -4445,25 +4481,30 @@ fn collect_merge_candidates(
     broker: &Arc<Mutex<Broker>>,
 ) -> Result<Vec<MergeQueueCandidate>, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let mut verify_by_project: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut verify_by_project: HashMap<PathBuf, (Vec<String>, Option<String>)> = HashMap::new();
     let mut candidates = Vec::new();
 
-    for run in eligible_merge_runs(data_dir, broker)? {
+    for run in eligible_merge_runs(&store, &broker_active_runs(broker))? {
         let (Some(branch_name), Some(base_branch)) =
             (run.branch_name.clone(), run.base_branch.clone())
         else {
             continue;
         };
-        let verify_commands = verify_by_project
+        let (verify_commands, verify_blocked) = verify_by_project
             .entry(run.project_root.clone())
-            .or_insert_with(|| {
-                ProjectConfig::load_from_dir(&run.project_root)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.verify.commands)
-                    .unwrap_or_default()
-            })
+            .or_insert_with(
+                || match ProjectConfig::load_for_new_run(&run.project_root, data_dir) {
+                    Ok(config) => {
+                        let blocked = config.verify.require_approved().err();
+                        (config.verify.commands, blocked)
+                    }
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                },
+            )
             .clone();
+        let verify_blocked = verify_blocked.or_else(|| {
+            crate::workspace::missing_worktree(run.worktree_path.as_deref()?, &branch_name)
+        });
         let last_verification = store
             .list_verifications(&run.id)
             .ok()
@@ -4477,6 +4518,7 @@ fn collect_merge_candidates(
             status: run.status,
             summary: run.summary,
             verify_commands,
+            verify_blocked,
             last_verification,
         });
     }
@@ -4492,65 +4534,58 @@ fn execute_merge_queue(
 ) -> Result<(), String> {
     let _op_guard = ActiveOpGuard::try_enter(broker)?;
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let active_ids: HashSet<String> = broker
-        .lock()
-        .map(|b| b.active_runs.iter().cloned().collect())
-        .unwrap_or_default();
+    let active_ids = broker_active_runs(broker);
     let _ = reconcile_stale_merge_runs(&store, &active_ids)?;
-    let queued_runs = eligible_merge_runs(data_dir, broker)?;
+    let queued_runs = eligible_merge_runs(&store, &active_ids)?;
     let queued_runs = select_approved_merge_runs(queued_runs, approved_run_ids.as_deref())?;
 
     if queued_runs.is_empty() {
         return Err("no pending worktree branches queued for merge".to_owned());
     }
 
-    let grouped = plan_merge_queue(queued_runs, data_dir)?;
     let mut merged = 0usize;
     let mut conflicts = 0usize;
     let mut verify_failed = 0usize;
     let mut errors = 0usize;
+    let mut not_verified = 0usize;
+    // One line per project and reason, since every run of a blocked project has the same one.
+    let mut held_back: Vec<String> = Vec::new();
 
-    for (project_root, group) in &grouped {
-        let _merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
-        let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
-        let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
-
-        let outcomes = merge_project_runs(project_root, data_dir, group, squash)?;
-
-        for outcome in &outcomes {
-            match &outcome.status {
-                MergeQueueStatus::Merged => {
-                    merged += 1;
-                    if let Err(err) = store.clear_worktree(&outcome.run_id) {
-                        eprintln!(
-                            "dingo: failed to clear worktree metadata for {}: {err}",
-                            outcome.run_id
-                        );
-                        errors += 1;
-                    }
-                    if let Err(err) = store.transition_run_status(
-                        &outcome.run_id,
-                        RunStatus::Completed,
-                        None,
-                        None,
-                    ) {
-                        eprintln!(
-                            "dingo: failed to mark merged run {} completed: {err}",
-                            outcome.run_id
-                        );
-                        errors += 1;
-                    }
+    merge_queued_runs(
+        &store,
+        data_dir,
+        queued_runs,
+        squash,
+        |project_root, group| {
+            let merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
+            let group_ids = group.iter().map(|r| r.id.clone()).collect();
+            Ok((merge_lock, MergingRunsGuard::try_enter(broker, group_ids)?))
+        },
+        |project_root, outcome| {
+            let (count, reason) = match &outcome.status {
+                MergeQueueStatus::Merged => (&mut merged, None),
+                MergeQueueStatus::Conflict(_) => (&mut conflicts, None),
+                MergeQueueStatus::VerificationFailed(_) => (&mut verify_failed, None),
+                MergeQueueStatus::Error(reason) => (&mut errors, Some(reason)),
+                MergeQueueStatus::NotVerified(reason) => (&mut not_verified, Some(reason)),
+            };
+            *count += 1;
+            if let Some(reason) = reason {
+                let line = format!("{}: {}", project_root.display(), reason.trim());
+                if !held_back.contains(&line) {
+                    held_back.push(line);
                 }
-                MergeQueueStatus::Conflict(_) => conflicts += 1,
-                MergeQueueStatus::VerificationFailed(_) => verify_failed += 1,
-                MergeQueueStatus::Error(_) => errors += 1,
             }
-        }
-    }
-
-    let summary = format!(
-        "Merge queue: merged={merged}, conflicts={conflicts}, verify_failed={verify_failed}, errors={errors}"
+        },
     );
+
+    let mut summary = format!(
+        "Merge queue: merged={merged}, conflicts={conflicts}, verify_failed={verify_failed}, errors={errors}, not_verified={not_verified}"
+    );
+    for line in held_back {
+        summary.push_str("; ");
+        summary.push_str(&line);
+    }
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::MergeQueueCompleted { summary });
     }
