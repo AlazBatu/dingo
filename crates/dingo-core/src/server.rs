@@ -46,7 +46,7 @@ use crate::workflows::{
 };
 use crate::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
-    MergeQueueItem, MergeQueueStatus, VerificationResult,
+    MergeQueueItem, MergeQueueOutcome, MergeQueueStatus, VerificationResult,
 };
 
 /// Returns the Unix domain socket path for the Dingo daemon under `data_dir`.
@@ -4165,6 +4165,67 @@ fn execute_merge(
 
 /// Groups queued runs by their project root, preserving insertion order within
 /// each group and deterministic project ordering via `BTreeMap`.
+/// Groups queued runs by project and refuses the whole queue while any project's verification
+/// commands still need approval, so one unapproved project never leaves a partial queue.
+pub fn plan_merge_queue(
+    runs: Vec<RunRecord>,
+    data_dir: &Path,
+) -> Result<BTreeMap<PathBuf, Vec<RunRecord>>, String> {
+    let grouped = group_runs_by_project(runs);
+    for project_root in grouped.keys() {
+        ProjectConfig::load_for_new_run(project_root, data_dir)
+            .map_err(|e| e.to_string())?
+            .verify
+            .require_approved()
+            .map_err(|e| format!("{}: {e}", project_root.display()))?;
+    }
+    Ok(grouped)
+}
+
+/// Merges one project's queued runs with that project's config, verifying each branch inside
+/// the sandbox the user configured.
+pub fn merge_project_runs(
+    project_root: &Path,
+    data_dir: &Path,
+    runs: &[RunRecord],
+    squash: bool,
+) -> Result<Vec<MergeQueueOutcome>, String> {
+    let config =
+        ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
+    config.verify.require_approved()?;
+    let extra_writable = crate::config::user_home_dir()
+        .map(|home| {
+            crate::sandbox::extra_writable_paths(
+                &home,
+                &config.defaults.sandbox_extra_writable,
+                config.defaults.sandbox,
+            )
+        })
+        .unwrap_or_default();
+    let _sandbox_guard = crate::sandbox::enter_sandbox(
+        config.defaults.sandbox,
+        extra_writable,
+        config.defaults.sandbox_network,
+    );
+    let items: Vec<MergeQueueItem> = runs
+        .iter()
+        .filter_map(|r| {
+            Some(MergeQueueItem {
+                run_id: r.id.clone(),
+                worktree_path: r.worktree_path.clone()?,
+                branch_name: r.branch_name.clone()?,
+                base_branch: r.base_branch.clone()?,
+            })
+        })
+        .collect();
+    Ok(process_merge_queue(
+        project_root,
+        &items,
+        &config.verify.commands,
+        squash,
+    ))
+}
+
 fn group_runs_by_project(runs: Vec<RunRecord>) -> BTreeMap<PathBuf, Vec<RunRecord>> {
     let mut groups: BTreeMap<PathBuf, Vec<RunRecord>> = BTreeMap::new();
     for run in runs {
@@ -4440,57 +4501,18 @@ fn execute_merge_queue(
         return Err("no pending worktree branches queued for merge".to_owned());
     }
 
-    let grouped = group_runs_by_project(queued_runs);
+    let grouped = plan_merge_queue(queued_runs, data_dir)?;
     let mut merged = 0usize;
     let mut conflicts = 0usize;
     let mut verify_failed = 0usize;
     let mut errors = 0usize;
-
-    // Refuse before merging anything, so one unapproved project never leaves a partial queue.
-    for project_root in grouped.keys() {
-        ProjectConfig::load_for_new_run(project_root, data_dir)
-            .map_err(|e| e.to_string())?
-            .verify
-            .require_approved()
-            .map_err(|e| format!("{}: {e}", project_root.display()))?;
-    }
 
     for (project_root, group) in &grouped {
         let _merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
         let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
         let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
 
-        let config =
-            ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
-        config.verify.require_approved()?;
-        let extra_writable = crate::config::user_home_dir()
-            .map(|home| {
-                crate::sandbox::extra_writable_paths(
-                    &home,
-                    &config.defaults.sandbox_extra_writable,
-                    config.defaults.sandbox,
-                )
-            })
-            .unwrap_or_default();
-        let _sandbox_guard = crate::sandbox::enter_sandbox(
-            config.defaults.sandbox,
-            extra_writable,
-            config.defaults.sandbox_network,
-        );
-
-        let items: Vec<MergeQueueItem> = group
-            .iter()
-            .filter_map(|r| {
-                Some(MergeQueueItem {
-                    run_id: r.id.clone(),
-                    worktree_path: r.worktree_path.clone()?,
-                    branch_name: r.branch_name.clone()?,
-                    base_branch: r.base_branch.clone()?,
-                })
-            })
-            .collect();
-
-        let outcomes = process_merge_queue(project_root, &items, &config.verify.commands, squash);
+        let outcomes = merge_project_runs(project_root, data_dir, group, squash)?;
 
         for outcome in &outcomes {
             match &outcome.status {

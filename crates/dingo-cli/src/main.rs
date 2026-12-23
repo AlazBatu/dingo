@@ -57,9 +57,9 @@ use dingo_core::replay::{
 };
 use dingo_core::selfdev;
 use dingo_core::server::{
-    compute_cache_hit_pct, current_build_id, is_daemon_running, merge_run_git_state,
-    reconcile_stale_merge_runs, run_server, socket_path, ClientEnvelope, ClientRequest,
-    ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    compute_cache_hit_pct, current_build_id, is_daemon_running, merge_project_runs,
+    merge_run_git_state, plan_merge_queue, reconcile_stale_merge_runs, run_server, socket_path,
+    ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
 };
 use dingo_core::skill_learning::run_idle_explore_with_options;
 use dingo_core::skills::discover_skills;
@@ -77,8 +77,8 @@ use dingo_core::workflows::{
     preflight_workflow_live,
 };
 use dingo_core::workspace::{
-    diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
-    MergeQueueItem, MergeQueueStatus, VerificationResult,
+    diff_worktree_branch, merge_worktree_branch_with_options, MergePolicy, MergeQueueStatus,
+    VerificationResult,
 };
 
 /// Successful command completion.
@@ -2407,24 +2407,10 @@ fn handle_merge_queue(
         return Ok(exit_code(EXIT_OK));
     }
 
-    let project_root = queued[0].project_root.clone();
-    let config =
-        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
-    config.verify.require_approved()?;
-
-    let items: Vec<MergeQueueItem> = queued
-        .iter()
-        .filter_map(|r| {
-            Some(MergeQueueItem {
-                run_id: r.id.clone(),
-                worktree_path: r.worktree_path.clone()?,
-                branch_name: r.branch_name.clone()?,
-                base_branch: r.base_branch.clone()?,
-            })
-        })
-        .collect();
-
-    let outcomes = process_merge_queue(&project_root, &items, &config.verify.commands, squash);
+    let mut outcomes = Vec::with_capacity(queued.len());
+    for (project_root, runs) in plan_merge_queue(queued, data_dir)? {
+        outcomes.extend(merge_project_runs(&project_root, data_dir, &runs, squash)?);
+    }
     let mut had_conflict = false;
     let mut had_verify_failure = false;
     let mut had_error = false;
