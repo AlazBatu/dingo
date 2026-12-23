@@ -290,7 +290,12 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
                 name: "config.toml".to_owned(),
                 status: DoctorStatus::Warn,
                 detail: "not approved; its [verify] commands do not run".to_owned(),
-                hint: Some("review it, then run `dingo trust approve config`".to_owned()),
+                hint: Some(crate::trust::approval_hint(
+                    data_dir,
+                    crate::trust::TrustKind::Config,
+                    None,
+                    project_root,
+                )),
             })
         }
         Ok(Some(cfg)) => checks.push(DoctorCheck {

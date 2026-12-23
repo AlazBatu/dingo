@@ -167,6 +167,13 @@ Undo, `/rewind`, and `dingo rewind` can restore your files to the state before a
 
 To rewind only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
 
+### What a trust approval covers
+
+A repository can ship hooks, MCP servers, `[verify]` commands, permission rules, schedules, and maintenance checks. None of them run or loosen your settings until you approve them with `dingo trust approve <kind>`. The command prints every setting the approval covers, and any change to them needs a new approval.
+
+- **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit.
+- **Agents cannot approve by accident.** `dingo trust approve` is refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
+
 ---
 
 ## Private On-Device Voice & Meetings
