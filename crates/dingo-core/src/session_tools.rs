@@ -270,11 +270,13 @@ pub(crate) fn call(
         }
         // Codex can modify build.rs / .cargo/config.toml inside its workspace. When Dingo's OS
         // sandbox is off, executing `cargo test` outside Codex's sandbox would allow arbitrary
-        // unsandboxed code execution unless explicitly approved.
-        if session.sandbox.mode == sandbox::SandboxMode::Off
-            && ctx.permission_policy.mode == PermissionMode::Auto
-        {
-            ctx.permission_policy.mode = PermissionMode::Ask;
+        // unsandboxed code execution unless explicitly approved. Only the user's own `ask`
+        // policy with `bash` in `allow` says not to ask.
+        let policy = &mut ctx.permission_policy;
+        let user_skips_prompts = policy.mode == PermissionMode::Ask && policy.allow_skips_prompts;
+        if session.sandbox.mode == sandbox::SandboxMode::Off && !user_skips_prompts {
+            policy.mode = PermissionMode::Ask;
+            policy.allow.retain(|allowed| allowed != tool);
         }
     }
     let _guard = tools::enter_run_context(ctx);
@@ -778,15 +780,14 @@ mod tests {
             ctx.permission_policy.allow = vec!["bash".into()];
             ctx.permission_policy.allow_skips_prompts = skips_prompts;
             let scope = register(&ctx, &cwd).unwrap();
-            call(&scope.0, "project_tests", &json!({}), &live_mode(None)).unwrap_err()
+            call(&scope.0, "project_tests", &json!({}), &live_mode(None))
         };
         for mode in [PermissionMode::Auto, PermissionMode::Ask] {
-            let err = answer(mode, false);
+            let err = answer(mode, false).unwrap_err();
             assert!(err.contains("denied by user"), "{mode}: {err}");
         }
         // `allow` in the user's own `ask` policy means: do not ask me about bash.
-        let err = answer(PermissionMode::Ask, true);
-        assert!(!err.contains("denied by user"), "{err}");
+        answer(PermissionMode::Ask, true).expect("runs without asking");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

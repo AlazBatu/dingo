@@ -728,8 +728,19 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
                     match &ctx.approval_handler {
                         Some(handler) => {
                             if !handler(req) {
+                                // With broken settings Dingo answers for the user: no.
+                                let settings = crate::config::check_user_settings(
+                                    crate::config::user_home_dir().as_deref(),
+                                );
                                 precheck_rejection = Some(ToolOutput {
-                                    output: format!("permission denied by user for '{name}'"),
+                                    output: match settings {
+                                        Ok(()) => {
+                                            format!("permission denied by user for '{name}'")
+                                        }
+                                        Err(err) => clip_output(&format!(
+                                            "permission denied for '{name}': {err}"
+                                        )),
+                                    },
                                     is_error: true,
                                 });
                             }
@@ -2135,6 +2146,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         .map(|c| c.project_root.clone())
         .unwrap_or_else(|| working_dir.to_path_buf());
     let active_approval = ctx.as_ref().and_then(|c| c.approval_handler.clone());
+    let parent_mode = ctx.as_ref().map(|c| c.permission_policy.mode);
     let data_dir = match ctx {
         Some(c) => c.data_dir,
         None => resolve_data_dir().map_err(|e| e.to_string())?,
@@ -2172,12 +2184,17 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     } else {
         config.defaults.reviewer
     };
+    let mut permission_policy = load_permission_policy(&project_root, &data_dir);
+    // A bot or the live switch may have raised the parent's mode above what the files say.
+    if let Some(mode) = parent_mode {
+        permission_policy.mode = permission_policy.mode.stricter(mode);
+    }
     let options = RunOptions {
         actor: child_actor,
         role_instructions: load_role_instructions(&project_root, &role_name)
             .or_else(|| load_role_instructions(&project_root, "hunter")),
         reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
-        permission_policy: load_permission_policy(&project_root, &data_dir),
+        permission_policy,
         approval_handler: active_approval,
         project_root,
         data_dir: data_dir.clone(),
