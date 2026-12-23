@@ -134,6 +134,7 @@ preflight_calls, retry_step_calls = [], []
 preflight_override = {"payload": None}
 retry_workflow_state = {"on": False, "retried": False, "pending_graphs": 0}
 uploads = []
+deleted_meetings = []
 pending_approvals = []
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
@@ -508,7 +509,9 @@ def respond(route):
                 ],
             }
         )
-    if path.endswith("/api/meetings"):
+    if path.endswith(("/api/meetings", "/api/meetings/delete")):
+        if path.endswith("/delete"):
+            deleted_meetings.append(request.post_data_json["name"])
         return route.fulfill(
             json={
                 "available": True,
@@ -523,7 +526,7 @@ def respond(route):
                 "active": None,
                 "last_file": None,
                 "last_error": None,
-                "recent_files": [
+                "recent_files": [] if deleted_meetings else [
                     {
                         "name": "meeting-1_sync.md",
                         "title": "Weekly Sync",
@@ -1365,6 +1368,15 @@ def check_workflow(page):
     expect(page.get_by_label("Workflow description")).to_have_value("Keep this draft")
     # Chromium logs the intentional HTTP conflict.
     errors[:] = [e for e in errors if "Failed to load resource" not in e or "409" not in e]
+    # Reloading asks in place, and backing out keeps the edits and the first message.
+    page.get_by_test_id("workflow-reload").click()
+    expect(page.locator("#wf-edit-status")).to_contain_text("discards your unsaved edits")
+    page.get_by_test_id("workflow-reload-cancel").click()
+    expect(page.locator("#wf-edit-status")).to_contain_text("Stale revision")
+    expect(page.get_by_label("Workflow description")).to_have_value("Keep this draft")
+    page.get_by_test_id("workflow-reload").click()
+    page.get_by_test_id("workflow-reload-confirm").click()
+    expect(page.get_by_label("Workflow description")).not_to_have_value("Keep this draft")
     page.set_viewport_size({"width": 1440, "height": 900})
     page.click("#wf-tab-run")
     expect(page.locator("#wf-preview")).to_contain_text("After plan")
@@ -1982,9 +1994,9 @@ def check_session_switch_race(page):
 
 def check_danger_modal(page):
     get = page.locator
-    # The delete path must not reach for the native dialog (which would block
-    # automation and cannot show session details).
-    assert "window.confirm('Delete session" not in HTML.read_text()
+    # The desktop webview has no native dialogs: confirm() returns false at once,
+    # so a button that asks with it does nothing.
+    assert not re.search(r"\b(?:window\.)?(?:confirm|alert|prompt)\(['\"]", HTML.read_text())
     get('#run-actions button[aria-label="More actions"]').click()
     get("#run-actions .menu-item", has_text="Delete session").click()
     modal = get("#danger-confirm-modal")
@@ -2888,6 +2900,20 @@ def check_settings_and_mcp(page):
     expect(get("#meetings-reader")).to_contain_text("Ship the voice catalog.")
     expect(get("#meeting-lang-select option")).to_have_count(2)
     expect(get("#meeting-folder-pick")).to_be_visible()
+    get('.meetings-item-del[aria-label="Delete Weekly Sync"]').click()
+    expect(get("#danger-confirm-modal")).to_contain_text("meeting-1_sync.md")
+    get("#danger-cancel-btn").click()
+    expect(get("#meetings-list")).to_contain_text("Weekly Sync")
+    assert deleted_meetings == []
+    get('.meetings-item-del[aria-label="Delete Weekly Sync"]').click()
+    get("#danger-confirm-btn").click()
+    expect(get("#modal-backdrop")).to_be_hidden()
+    expect(get("#meetings-list")).to_contain_text("No saved meetings yet.")
+    assert deleted_meetings == ["meeting-1_sync.md"]
+    deleted_meetings.clear()
+    page.reload()
+    get("#tab-meetings").click()
+    expect(get("#meetings-reader")).to_contain_text("Ship the voice catalog.")
     get("#meeting-summarize-btn").click()
     expect(get("#welcome-project-name")).to_have_text("dingo-meetings")
     expect(get("#timeline [data-seq]")).to_have_count(0)
