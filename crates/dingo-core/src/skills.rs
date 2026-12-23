@@ -671,29 +671,57 @@ fn parse_frontmatter_fields(input: &str) -> (Option<String>, Option<String>) {
     for line in yaml.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("name:") {
-            name = Some(unquote(val.trim()).to_owned());
+            name = Some(unquote(val.trim()));
         } else if let Some(val) = trimmed.strip_prefix("description:") {
-            description = Some(unquote(val.trim()).to_owned());
+            description = Some(unquote(val.trim()));
         }
     }
 
     (name, description)
 }
 
-fn unquote(s: &str) -> &str {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
+/// Strips YAML scalar quotes and resolves their escapes: `''` inside single
+/// quotes, `\"`, `\\`, `\n` and `\t` inside double quotes.
+fn unquote(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
     }
+    if !(s.len() >= 2 && s.starts_with('"') && s.ends_with('"')) {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut chars = s[1..s.len() - 1].chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn frontmatter_unescapes_quoted_yaml_scalars() {
+        let (name, description) = parse_frontmatter_fields(
+            "---\nname: 'it''s'\ndescription: \"Use for \\\"automate me\\\" and C:\\\\tmp\"\n---\nbody",
+        );
+        assert_eq!(name.as_deref(), Some("it's"));
+        assert_eq!(
+            description.as_deref(),
+            Some("Use for \"automate me\" and C:\\tmp")
+        );
+    }
 
     struct TempDirGuard(PathBuf);
 
