@@ -14,7 +14,6 @@ pub mod context_guardian;
 pub mod cost;
 pub mod degeneration;
 pub mod diff_review;
-pub mod disconnect_log;
 pub mod docs;
 pub mod doctor;
 pub mod engine;
@@ -22,8 +21,6 @@ pub mod eval;
 pub mod goals;
 pub mod hooks;
 pub mod inbox;
-pub mod latency;
-pub mod lsp;
 pub mod maintenance;
 pub mod mcp;
 pub mod memory;
@@ -41,13 +38,10 @@ pub mod prompt_guard;
 pub mod providers;
 pub mod quota;
 pub mod read_proof;
-pub mod recall_filter;
-pub mod recovery;
 pub mod replay;
 pub mod repomap;
 pub mod retrospective;
 pub mod role_names;
-pub mod routing;
 pub mod sandbox;
 pub mod schedule;
 pub mod security;
@@ -56,18 +50,15 @@ pub mod server;
 pub mod session_tools;
 pub mod skill_learning;
 pub mod skill_recommend;
-pub mod skill_suggestions;
 pub mod skills;
 pub mod skipped;
 pub mod souls;
 pub mod store;
-pub mod task_deps;
 pub mod tool_catalog;
 pub mod tools;
 pub mod transport;
 pub mod trust;
 pub mod version;
-pub mod workflow_learning;
 pub mod workflows;
 pub mod workspace;
 
@@ -77,6 +68,7 @@ pub use workspace::shared_cargo_target_dir;
 #[cfg(test)]
 #[path = "../tests/common/isolated_home.rs"]
 mod isolated_home;
+pub mod task_kind;
 #[cfg(all(test, unix))]
 mod test_home;
 

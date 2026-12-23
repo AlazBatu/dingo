@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::user_home_dir;
 use crate::cost::estimate_run_cost_with_home;
 use crate::engine::RunStatus;
-use crate::routing::{classify_task_kind, TaskKind};
 use crate::store::RunRecord;
+use crate::task_kind::{classify_task_kind, TaskKind};
 
 const WEIGHT_SUCCESS: f64 = 0.60;
 const WEIGHT_SPEED: f64 = 0.20;
