@@ -192,6 +192,48 @@ fn verify_commands_written_by_init_need_no_separate_approval() {
 }
 
 #[test]
+fn docs_init_keeps_an_approval_and_never_creates_one() {
+    let verified = |sandbox: &Sandbox| {
+        let result = sandbox.run(&[]);
+        result["verifications"][0]["not_run"] == false
+    };
+
+    let sandbox = Sandbox::new();
+    stdout(&sandbox.dingo(&["init"]));
+    let docs = sandbox.dingo(&["docs", "init"]);
+    stdout(&docs);
+    let config = fs::read_to_string(sandbox.path("repo/.dingo/config.toml")).expect("config");
+    assert!(config.contains("[docs]"), "docs init edits the config");
+    assert!(!stderr(&docs).contains("not approved"), "{}", stderr(&docs));
+    assert!(verified(&sandbox), "following init's tip lost the approval");
+
+    // The repo wrote the commands, so appending to the file must not approve them.
+    let sandbox = Sandbox::new();
+    let commands = "[verify]\ncommands = [\"true\"]\n";
+    sandbox.write("repo/.dingo/config.toml", commands);
+    let docs = sandbox.dingo(&["docs", "init"]);
+    stdout(&docs);
+    assert!(
+        stderr(&docs).contains("dingo trust approve config"),
+        "{}",
+        stderr(&docs)
+    );
+    assert!(!verified(&sandbox), "docs init approved the repo's commands");
+
+    // An agent's own edit always waits for the user.
+    let sandbox = Sandbox::new();
+    stdout(&sandbox.dingo(&["init"]));
+    let docs = sandbox.dingo_in(Some("run-1"), &["docs", "init"]);
+    stdout(&docs);
+    assert!(
+        stderr(&docs).contains("only the user can approve it"),
+        "{}",
+        stderr(&docs)
+    );
+    assert!(!verified(&sandbox), "an agent re-approved the config");
+}
+
+#[test]
 fn repo_maintenance_checks_run_only_after_approval() {
     let sandbox = Sandbox::new();
     let marker = sandbox.path("check-ran");
