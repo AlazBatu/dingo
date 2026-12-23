@@ -218,7 +218,10 @@ fn docs_init_keeps_an_approval_and_never_creates_one() {
         "{}",
         stderr(&docs)
     );
-    assert!(!verified(&sandbox), "docs init approved the repo's commands");
+    assert!(
+        !verified(&sandbox),
+        "docs init approved the repo's commands"
+    );
 
     // An agent's own edit always waits for the user.
     let sandbox = Sandbox::new();

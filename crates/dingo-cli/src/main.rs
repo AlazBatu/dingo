@@ -1319,7 +1319,7 @@ fn run_cli() -> Result<ExitCode, String> {
             json,
         ),
         Some(Commands::Memory { action }) => handle_memory(&cwd, &data_dir, action),
-        Some(Commands::Docs { action }) => handle_docs(&cwd, action),
+        Some(Commands::Docs { action }) => handle_docs(&cwd, &data_dir, action),
         Some(Commands::Quota { json }) => handle_quota(&data_dir, json),
         Some(Commands::Models { backend, json }) => handle_models(&data_dir, backend, json),
         Some(Commands::Doctor { json }) => handle_doctor(&cwd, &data_dir, json),
@@ -5005,7 +5005,34 @@ fn handle_memory(cwd: &Path, data_dir: &Path, action: MemoryAction) -> Result<Ex
     }
 }
 
-fn handle_docs(cwd: &Path, action: DocsAction) -> Result<ExitCode, String> {
+/// Carries the user's approval of the project config over an edit Dingo made to it. Content
+/// the user had not approved stays unapproved, and so does an edit from inside a run.
+fn keep_config_approval(
+    cwd: &Path,
+    data_dir: &Path,
+    edit: &dingo_core::docs::ConfigEdit,
+) -> Result<(), String> {
+    let kind = TrustKind::Config;
+    let was_approved = trust::is_project_file_trusted(data_dir, kind, cwd, edit.before.as_bytes());
+    if was_approved && !trust::inside_run() {
+        trust::approve_trust(
+            data_dir,
+            kind,
+            Some(cwd),
+            dingo_core::config::PROJECT_CONFIG_REL_PATH,
+            edit.after.as_bytes(),
+            None,
+            now_ms(),
+        )
+        .map_err(|e| format!("cannot approve the project config: {e}"))?;
+    }
+    if let Err(note) = trust::read_approved_project_file(data_dir, kind, cwd) {
+        eprintln!("dingo: {note}");
+    }
+    Ok(())
+}
+
+fn handle_docs(cwd: &Path, data_dir: &Path, action: DocsAction) -> Result<ExitCode, String> {
     match action {
         DocsAction::Init {
             wiki_dir,
@@ -5015,6 +5042,9 @@ fn handle_docs(cwd: &Path, action: DocsAction) -> Result<ExitCode, String> {
         } => {
             let report =
                 init_project_docs_with_options(cwd, wiki_dir.as_deref(), force, !no_git_hook)?;
+            if let Some(edit) = &report.config_edit {
+                keep_config_approval(cwd, data_dir, edit)?;
+            }
             if json {
                 let created: Vec<_> = report
                     .created
