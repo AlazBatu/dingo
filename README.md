@@ -121,16 +121,19 @@ dingo doctor     # inspect installed CLIs, credentials, daemon, Git, and SQLite
 
 Every web request needs the key in the private link, because other accounts on the machine can reach the port too. `dingo web` prints that link only in a terminal, never in a log.
 
-- **Over SSH:** run `ssh -t -L 7878:127.0.0.1:7878 <host> dingo web` and open the link it prints. Use the same port number on both sides.
-- **In the background** (`nohup`, a service, a script): make the key yourself and send it on stdin. Then open the printed link.
+- **Over SSH:** run `ssh -t -o ExitOnForwardFailure=yes -L 7878:127.0.0.1:7878 <host> dingo web` and open the link it prints. Use the same port number on both sides. The option stops SSH when another program on your computer already has the port, because that program would receive the key.
+- **In the background** (`nohup`, a service, a script): make the key yourself and send it on stdin. The commands below print the link once the log says `listening on`. If no link appears, Dingo did not start. Run them only in a terminal, because a service would write the link to its log.
 
 ```bash
 key=$(uuidgen)
 DINGO_EDITOR_STDIN=1 nohup dingo web <<< "$key" > dingo-web.log 2>&1 &
-echo "http://127.0.0.1:7878/#bot-editor=$key"
+pid=$!
+while sleep 1 && kill -0 $pid; do
+  grep -q "listening on" dingo-web.log && echo "http://127.0.0.1:7878/#bot-editor=$key" && break
+done
 ```
 
-Make a new key for every start. While Dingo is stopped, another account can take the port and collect the key from a tab that is still open. **Reload** in the Web UI keeps the port and the key, so your tabs stay open. On Windows, stop and start `dingo web` to load a new build.
+Make a new key for every start. While Dingo is stopped, another account can take the port and collect the key from a tab that is still open. **Reload** in the Web UI keeps the port and the key, so your tabs stay open. Reloading into an older release that cannot keep the port ends the server, so start it again by hand. On Windows, stop and start `dingo web` to load a new build.
 
 ### Build from Source
 
