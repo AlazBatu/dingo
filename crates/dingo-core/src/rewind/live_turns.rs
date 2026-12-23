@@ -3,127 +3,126 @@
 //! Runs that own a Dingo worktree take turns, but in the user's own checkout several sessions
 //! may work at once, and then nothing tells whose change is whose. Each turn signs in here,
 //! and learns at its end whether it was alone.
+//!
+//! A turn is a file its process holds a lock on, so the operating system ends the turn when
+//! the process dies. A second file next to it says that the turn was not alone.
 
 use std::fs;
-use std::io::{self, Read as _, Seek as _, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use crate::process::{is_process_alive, lock_file_exclusive};
+use crate::process::{lock_file_exclusive, try_lock_file_exclusive};
 
-const FILE_NAME: &str = "dingo-turns";
+const LOCK: &str = "dingo-turns";
+const DIR: &str = "dingo-live-turns";
+const SHARED: &str = "shared";
 
-/// The locked list of turns under way. Nobody can sign in or out while it is held.
-pub(super) struct LiveTurns(fs::File);
+/// The turns under way. Nobody can sign in or out while this is held.
+pub(super) struct LiveTurns {
+    dir: PathBuf,
+    _lock: fs::File,
+}
 
-struct Row {
-    id: String,
-    pid: u32,
-    shared: bool,
+fn open_lock(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
 }
 
 impl LiveTurns {
-    /// Opens the list in `git_dir`, unlocked: take a lock on the file before [`Self::locked`].
+    /// Opens the lock in `git_dir`, unlocked: lock the file before [`Self::locked`].
     pub(super) fn open(git_dir: &Path) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(git_dir.join(FILE_NAME))
+        open_lock(&git_dir.join(LOCK))
     }
 
-    pub(super) fn locked(file: fs::File) -> Self {
-        Self(file)
+    pub(super) fn locked(git_dir: &Path, lock: fs::File) -> Self {
+        Self {
+            dir: git_dir.join(DIR),
+            _lock: lock,
+        }
     }
 
-    fn lock(git_dir: &Path) -> io::Result<Self> {
+    pub(super) fn lock(git_dir: &Path) -> io::Result<Self> {
         let file = Self::open(git_dir)?;
         lock_file_exclusive(&file)?;
-        Ok(Self(file))
+        Ok(Self::locked(git_dir, file))
     }
 
     /// Tells every turn under way that someone else changed files meanwhile.
-    pub(super) fn mark_shared(&mut self) -> io::Result<()> {
-        let mut rows = self.rows()?;
-        rows.iter_mut().for_each(|row| row.shared = true);
-        self.write(&rows)
-    }
-
-    /// The turns whose process is alive.
-    fn rows(&mut self) -> io::Result<Vec<Row>> {
-        let mut text = String::new();
-        self.0.rewind()?;
-        self.0.read_to_string(&mut text)?;
-        let parse = |line: &str| {
-            let mut fields = line.split(' ');
-            Some(Row {
-                id: fields.next()?.to_owned(),
-                pid: fields.next()?.parse().ok()?,
-                shared: fields.next()? == "shared",
-            })
-        };
-        let rows = text.lines().filter_map(parse);
-        Ok(rows.filter(|row| is_process_alive(row.pid)).collect())
-    }
-
-    fn write(&mut self, rows: &[Row]) -> io::Result<()> {
-        let mut text = String::new();
-        for row in rows {
-            let shared = if row.shared { "shared" } else { "alone" };
-            text.push_str(&format!("{} {} {shared}\n", row.id, row.pid));
+    pub(super) fn mark_shared(&self) -> io::Result<()> {
+        for turn in self.turns()? {
+            fs::write(turn.with_extension(SHARED), "")?;
         }
-        self.0.rewind()?;
-        self.0.set_len(0)?;
-        self.0.write_all(text.as_bytes())
+        Ok(())
+    }
+
+    /// The turns whose process is alive. The files of the others are deleted.
+    fn turns(&self) -> io::Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut turns = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some() {
+                continue;
+            }
+            if try_lock_file_exclusive(&open_lock(&path)?)? {
+                let _ = fs::remove_file(path.with_extension(SHARED));
+                let _ = fs::remove_file(&path);
+            } else {
+                turns.push(path);
+            }
+        }
+        Ok(turns)
     }
 }
 
 /// One turn's place in the list, given up on drop.
 pub(super) struct LiveTurn {
     git_dir: PathBuf,
-    id: String,
+    path: PathBuf,
+    /// Open and locked for as long as the turn runs.
+    file: Option<fs::File>,
 }
 
 impl LiveTurn {
     pub(super) fn sign_in(git_dir: &Path) -> io::Result<Self> {
+        let live = LiveTurns::lock(git_dir)?;
+        fs::create_dir_all(&live.dir)?;
+        let path = live.dir.join(Uuid::new_v4().to_string());
+        let file = open_lock(&path)?;
+        lock_file_exclusive(&file)?;
         let turn = Self {
             git_dir: git_dir.to_path_buf(),
-            id: Uuid::new_v4().to_string(),
+            path,
+            file: Some(file),
         };
-        let mut live = LiveTurns::lock(git_dir)?;
-        let mut rows = live.rows()?;
-        rows.push(Row {
-            id: turn.id.clone(),
-            pid: std::process::id(),
-            shared: false,
-        });
-        if rows.len() > 1 {
-            rows.iter_mut().for_each(|row| row.shared = true);
+        if live.turns()?.len() > 1 {
+            live.mark_shared()?;
         }
-        live.write(&rows)?;
         Ok(turn)
     }
 
     /// Whether anyone else signed in while this turn ran. A lost record counts as yes.
     pub(super) fn was_shared(&self) -> bool {
-        LiveTurns::lock(&self.git_dir)
-            .and_then(|mut live| live.rows())
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|row| row.id == self.id))
-            .map_or(true, |row| row.shared)
+        LiveTurns::lock(&self.git_dir).is_err()
+            || !self.path.exists()
+            || self.path.with_extension(SHARED).exists()
     }
 }
 
 impl Drop for LiveTurn {
     fn drop(&mut self) {
-        let sign_out = || -> io::Result<()> {
-            let mut live = LiveTurns::lock(&self.git_dir)?;
-            let mut rows = live.rows()?;
-            rows.retain(|row| row.id != self.id);
-            live.write(&rows)
-        };
-        let _ = sign_out();
+        let _live = LiveTurns::lock(&self.git_dir);
+        drop(self.file.take());
+        let _ = fs::remove_file(self.path.with_extension(SHARED));
+        let _ = fs::remove_file(&self.path);
     }
 }

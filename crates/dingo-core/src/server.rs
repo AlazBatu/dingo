@@ -1178,6 +1178,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
         }
     }
     let _ = store.recover_stale_runs();
+    crate::rewind::settle_interrupted_undos(&store);
 
     let listener = LocalListener::bind(&sock_path)?;
     #[cfg(unix)]
@@ -5714,6 +5715,7 @@ mod tests {
                     created_at_ms: 1_700_000_000_000,
                     exec_dir: None,
                     end_sha: None,
+                    problem: None,
                 }],
             },
             ServerMessage::Memories {

@@ -180,8 +180,11 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 Undo, `/rewind`, and `dingo rewind` can put your files back as they were before a turn. Only files that changed while the undone turns ran are touched.
 
 - **Refused, with no file changed:** one of those files was changed again since (the message names it), or another session was writing in the same directory during the turn.
-- **Your own checkout:** edits you make there while a turn runs count as the turn's. Dingo never moves your branch, so a turn during which it got new commits cannot be undone.
+- **Your own checkout:** edits you make there while a turn runs, its `on_finish` hooks included, count as the turn's. Dingo never moves your branch, so a turn during which it got new commits cannot be undone.
 - **Left alone:** files that git ignores, submodules, and nested repositories. An Alpha session that only delegates changes no files itself, so undo the child session that did.
+- **Exact:** files come back byte for byte, whatever line-ending rules, Git LFS, or other git filters do.
+- **Large files:** Dingo keeps no copy of a file over 50 MB that git does not hold already. If a turn changes one, the run says so, and its undo is refused by name until you put that file back yourself.
+- **Interrupted:** if Dingo is closed during an undo, the next undo, turn, or start of the Dingo daemon takes it back or finishes it.
 - **Recoverable:** the replaced files are kept in the newest 50 commits under `refs/dingo/trash/undo-*`.
 
 To undo only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.

@@ -23,7 +23,12 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 21;
+const CURRENT_SCHEMA_VERSION: i32 = 22;
+
+/// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
+/// Those would move the user's branch and delete untracked files, so this is no name git can
+/// resolve, and the error git prints with it says what to do.
+const NO_COMMIT_FOR_OLD_VERSIONS: &str = "this turn can only be undone by a newer Dingo";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
@@ -144,7 +149,9 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     label TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     exec_dir TEXT,
-    end_sha TEXT
+    end_sha TEXT,
+    start_sha TEXT,
+    problem TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id, id DESC);
@@ -410,6 +417,7 @@ pub struct CheckpointRecord {
     pub run_id: String,
     pub turn_seq: u32,
     pub ref_name: String,
+    /// Snapshot of the files before the turn; empty when there is none.
     pub commit_sha: String,
     pub label: String,
     pub created_at_ms: i64,
@@ -420,6 +428,9 @@ pub struct CheckpointRecord {
     /// for turns recorded by an older version. Such a turn cannot restore files.
     #[serde(default)]
     pub end_sha: Option<String>,
+    /// Why the turn could not be recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Completion state of a persistent session checklist item.
@@ -696,6 +707,9 @@ pub enum StoreError {
         source: crate::engine::InvalidRunTransition,
     },
 
+    #[error("a newer Dingo has upgraded your data, and this is Dingo {}. Use {needed}. If you just updated, restart Dingo", env!("CARGO_PKG_VERSION"))]
+    NewerDatabase { needed: String },
+
     #[error("run id prefix '{0}' matches multiple runs; provide more characters")]
     AmbiguousRunId(String),
 }
@@ -766,9 +780,29 @@ impl SqliteStore {
         if !current_mode.eq_ignore_ascii_case("wal") {
             conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         }
-        if read_user_version(&conn)? < CURRENT_SCHEMA_VERSION {
-            migrate_schema(&mut conn)?;
+        match read_user_version(&conn)? {
+            CURRENT_SCHEMA_VERSION => {}
+            older if older < CURRENT_SCHEMA_VERSION => migrate_schema(&mut conn)?,
+            // A daemon that was running before the upgrade finishes its runs, for which it
+            // opens the database again and again.
+            _ if opened_before(path) => {}
+            // Older code would misread it, and an undo could then destroy work.
+            _ => {
+                let writer: Option<String> = conn
+                    .query_row("SELECT dingo_version FROM schema_writer", [], |r| r.get(0))
+                    .optional()
+                    .unwrap_or_default();
+                return Err(StoreError::NewerDatabase {
+                    // Builds between two releases have the same number.
+                    needed: writer
+                        .filter(|version| version != env!("CARGO_PKG_VERSION"))
+                        .map_or("the newest version".to_owned(), |version| {
+                            format!("Dingo {version} or later")
+                        }),
+                });
+            }
         }
+        opened_databases().insert(path.to_path_buf());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir: path.parent().map(Path::to_path_buf),
@@ -2017,13 +2051,14 @@ impl SqliteStore {
         Ok(results)
     }
 
-    /// Persists one git checkpoint snapshot created prior to a turn.
+    /// Persists the checkpoint of a turn. `start_sha` is the snapshot of the files before it,
+    /// if there is one.
     pub fn record_checkpoint(
         &self,
         run_id: &str,
         turn_seq: u32,
         ref_name: &str,
-        commit_sha: &str,
+        start_sha: Option<&str>,
         label: &str,
         exec_dir: &Path,
     ) -> Result<CheckpointRecord, StoreError> {
@@ -2031,17 +2066,18 @@ impl SqliteStore {
         let created_at_ms = now_ms();
         conn.execute(
             r#"
-            INSERT INTO checkpoints (run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO checkpoints (run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir, start_sha)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
             params![
                 run_id,
                 i64::from(turn_seq),
                 ref_name,
-                commit_sha,
+                NO_COMMIT_FOR_OLD_VERSIONS,
                 label,
                 created_at_ms,
-                exec_dir.to_string_lossy()
+                exec_dir.to_string_lossy(),
+                start_sha
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -2050,11 +2086,12 @@ impl SqliteStore {
             run_id: run_id.to_owned(),
             turn_seq,
             ref_name: ref_name.to_owned(),
-            commit_sha: commit_sha.to_owned(),
+            commit_sha: start_sha.unwrap_or_default().to_owned(),
             label: label.to_owned(),
             created_at_ms,
             exec_dir: Some(exec_dir.to_path_buf()),
             end_sha: None,
+            problem: None,
         })
     }
 
@@ -2068,13 +2105,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records why the turn of checkpoint `id` has no end.
+    pub fn set_checkpoint_problem(&self, id: i64, problem: &str) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE checkpoints SET end_sha = NULL, problem = ?2 WHERE id = ?1",
+            params![id, problem],
+        )?;
+        Ok(())
+    }
+
+    /// Every work tree that turns were recorded in.
+    pub fn checkpoint_dirs(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT exec_dir FROM checkpoints WHERE exec_dir IS NOT NULL")?;
+        let dirs = stmt.query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))?;
+        dirs.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// Lists recorded git checkpoints for `run_id`, newest first (`id DESC`).
     pub fn list_checkpoints(&self, run_id: &str) -> Result<Vec<CheckpointRecord>, StoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT id, run_id, turn_seq, ref_name, commit_sha, label, created_at_ms, exec_dir,
-                   end_sha
+            SELECT id, run_id, turn_seq, ref_name, COALESCE(start_sha, ''), label, created_at_ms,
+                   exec_dir, end_sha, problem
             FROM checkpoints
             WHERE run_id = ?1
             ORDER BY id DESC
@@ -2092,6 +2147,7 @@ impl SqliteStore {
                 created_at_ms: row.get(6)?,
                 exec_dir: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
                 end_sha: row.get(8)?,
+                problem: row.get(9)?,
             })
         })?;
 
@@ -4085,6 +4141,31 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         set_user_version(&tx, 21)?;
     }
+    if version < 22 {
+        let columns = table_columns(&tx, "checkpoints")?;
+        for column in ["start_sha", "problem"] {
+            if !columns.contains(column) {
+                tx.execute(
+                    &format!("ALTER TABLE checkpoints ADD COLUMN {column} TEXT"),
+                    [],
+                )?;
+            }
+        }
+        // Development builds recorded turns in another form, so those have no end any more.
+        tx.execute(
+            "UPDATE checkpoints SET start_sha = commit_sha, end_sha = NULL, commit_sha = ?1
+             WHERE start_sha IS NULL AND commit_sha <> ?1",
+            [NO_COMMIT_FOR_OLD_VERSIONS],
+        )?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_writer (dingo_version TEXT NOT NULL)")?;
+        set_user_version(&tx, 22)?;
+    }
+    // Tells an older version which one can read this database.
+    tx.execute("DELETE FROM schema_writer", [])?;
+    tx.execute(
+        "INSERT INTO schema_writer VALUES (?1)",
+        [env!("CARGO_PKG_VERSION")],
+    )?;
 
     tx.commit()?;
     Ok(())
@@ -4366,6 +4447,19 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         base_branch,
         name,
     })
+}
+
+/// The databases this process opened, at a version it knows.
+fn opened_databases() -> MutexGuard<'static, HashSet<PathBuf>> {
+    static OPENED: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    OPENED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn opened_before(path: &Path) -> bool {
+    opened_databases().contains(path)
 }
 
 /// A deleted checkpoint row's git ref and the project whose repository holds it.
@@ -5286,7 +5380,7 @@ pub(crate) mod tests {
                 "run-cp",
                 1,
                 "refs/dingo/checkpoints/run-cp/1",
-                "sha1",
+                Some("sha1"),
                 "turn 1",
                 Path::new("/repo/wt"),
             )
@@ -5296,7 +5390,7 @@ pub(crate) mod tests {
                 "run-cp",
                 2,
                 "refs/dingo/checkpoints/run-cp/2",
-                "sha2",
+                Some("sha2"),
                 "turn 2",
                 Path::new("/repo/wt"),
             )
