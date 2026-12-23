@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::actor::{ActorContext, Capability};
 use crate::adapter::{adapter_for, AgentEvent, CliKind};
 use crate::config::{
-    create_role, discover_roles, load_role_instructions, resolve_data_dir, ProjectConfig,
+    create_role, discover_roles, load_role_instructions, load_run_role_instructions,
+    resolve_data_dir, ProjectConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
 use crate::engine::{RunOptions, RunProgress, RunStatus};
@@ -2183,8 +2184,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     };
     let options = RunOptions {
         actor: child_actor,
-        role_instructions: load_role_instructions(&project_root, &role_name)
-            .or_else(|| load_role_instructions(&project_root, "hunter")),
+        role_instructions: load_run_role_instructions(&project_root, &role_name),
         reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
         permission_policy: load_role_permission_policy(&project_root, &data_dir, &role_name),
         approval_handler: active_approval,

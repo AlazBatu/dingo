@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{adapter_for_with_model_effort, CliKind};
 use crate::config::{
-    effort_for_role, load_role_instructions, load_role_summary, ProjectConfig, RoleModelConfig,
+    effort_for_role, load_role_summary, load_run_role_instructions, ProjectConfig, RoleModelConfig,
     VerifyConfig,
 };
 use crate::engine::{execute_run, RunOptions, RunStatus};
@@ -924,7 +924,7 @@ pub fn execute_goal_direct_cancellable(
                 max_retries: config.defaults.max_retries,
                 max_tool_calls: config.defaults.max_tool_calls,
                 verify: Default::default(),
-                role_instructions: load_role_instructions(project_root, &options.role),
+                role_instructions: load_run_role_instructions(project_root, &options.role),
                 reviewer_instructions: None,
                 cancel_flag: runner_cancel.clone(),
                 permission_policy: policy.clone(),

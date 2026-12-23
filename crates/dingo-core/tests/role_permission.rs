@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use dingo_core::adapter::CliKind;
 use dingo_core::engine::RunStatus;
+use dingo_core::permissions::PermissionMode;
 use dingo_core::server::{
     run_server, socket_path, ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage,
     PROTOCOL_VERSION,
@@ -118,9 +119,8 @@ fn completed_auditor_run(repo: &Path) -> RunRecord {
     }
 }
 
-#[test]
-fn follow_up_turn_keeps_the_role_read_only() {
-    let fixture = Fixture::new();
+/// Starts the daemon on a store that holds the finished auditor run and connects to it.
+fn connect_to_daemon(fixture: &Fixture) -> UnixStream {
     let data = fixture.data();
     SqliteStore::open(&data.join("state.db"))
         .and_then(|store| store.insert_run(&completed_auditor_run(&fixture.repo())))
@@ -129,7 +129,7 @@ fn follow_up_turn_keeps_the_role_read_only() {
     std::thread::spawn(move || run_server(&server_dir));
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
+    let stream = loop {
         match UnixStream::connect(socket_path(&data)) {
             Ok(stream) => break stream,
             Err(err) => assert!(Instant::now() < deadline, "connect to daemon: {err}"),
@@ -139,28 +139,89 @@ fn follow_up_turn_keeps_the_role_read_only() {
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("set read timeout");
-    let request = ClientEnvelope {
-        req_id: Some("follow".to_owned()),
+    stream
+}
+
+/// Sends `request` and reads replies until `done` accepts one.
+fn request(stream: &UnixStream, request: ClientRequest, done: impl Fn(&ServerMessage) -> bool) {
+    let envelope = ClientEnvelope {
+        req_id: Some("test".to_owned()),
         protocol_version: Some(PROTOCOL_VERSION),
-        request: ClientRequest::FollowOnce {
-            run_id: "audit-1".to_owned(),
-            message_id: "m1".to_owned(),
-            prompt: "now fix it".to_owned(),
-            no_review: true,
-        },
+        request,
     };
-    let request = serde_json::to_string(&request).expect("serialize request");
-    writeln!(stream, "{request}").expect("send follow-up");
+    let line = serde_json::to_string(&envelope).expect("serialize request");
+    let mut writer = stream;
+    writeln!(writer, "{line}").expect("send request");
     for line in BufReader::new(stream).lines() {
         let line = line.expect("read daemon reply");
         let reply: ServerEnvelope = serde_json::from_str(&line).expect("parse reply");
-        match reply.message {
-            ServerMessage::RunCompleted { .. } => break,
-            ServerMessage::Error { message } => panic!("daemon error: {message}"),
-            _ => {}
+        if let ServerMessage::Error { message } = &reply.message {
+            panic!("daemon error: {message}");
+        }
+        if done(&reply.message) {
+            return;
         }
     }
+    panic!("the daemon closed the connection");
+}
+
+fn follow_up() -> ClientRequest {
+    ClientRequest::FollowOnce {
+        run_id: "audit-1".to_owned(),
+        message_id: "m1".to_owned(),
+        prompt: "now fix it".to_owned(),
+        no_review: true,
+    }
+}
+
+fn run_completed(message: &ServerMessage) -> bool {
+    matches!(message, ServerMessage::RunCompleted { .. })
+}
+
+#[test]
+fn follow_up_turn_keeps_the_role_read_only() {
+    let fixture = Fixture::new();
+    let stream = connect_to_daemon(&fixture);
+    request(&stream, follow_up(), run_completed);
     fixture.assert_worker_was_read_only();
+}
+
+#[test]
+fn a_session_mode_override_does_not_lift_a_read_only_role() {
+    let fixture = Fixture::new();
+    let stream = connect_to_daemon(&fixture);
+    let mode = PermissionMode::Auto;
+    request(&stream, ClientRequest::SetPermissionMode { mode }, |msg| {
+        matches!(msg, ServerMessage::PermissionModeChanged { .. })
+    });
+    let start = |role: &str| ClientRequest::Start {
+        bot_id: None,
+        trigger: None,
+        project_root: fixture.repo(),
+        prompt: "audit".to_owned(),
+        worker: Some(CliKind::OpenCode),
+        reviewer: None,
+        no_review: true,
+        auto_merge: false,
+        parent_run_id: None,
+        role_name: Some(role.to_owned()),
+        isolated_worktree: false,
+        model: None,
+        effort: None,
+        soul: None,
+    };
+
+    request(&stream, start("auditor"), run_completed);
+    fixture.assert_worker_was_read_only();
+    request(&stream, follow_up(), run_completed);
+    fixture.assert_worker_was_read_only();
+
+    request(&stream, start("hunter"), run_completed);
+    let args = fs::read_to_string(fixture.root.join("args.log")).expect("the worker ran");
+    assert!(
+        args.contains("--auto"),
+        "the override still applies: {args}"
+    );
 }
 
 #[test]
