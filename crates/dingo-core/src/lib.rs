@@ -41,6 +41,7 @@ pub mod read_proof;
 pub mod replay;
 pub mod repomap;
 pub mod retrospective;
+pub mod rewind;
 pub mod role_names;
 pub mod sandbox;
 pub mod schedule;

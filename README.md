@@ -175,15 +175,16 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Composer Power Tools** | `@` autocomplete for project files and saved meeting notes, `/model`, `/caffeinate` (macOS keep-awake), `/rewind`, `/fork`, `/compact`, `/goal`, and `⌘K` instant search. |
 | **Multiple Frontends** | Native **Tauri Desktop app**, embedded **Web UI**, native **`ratatui` TUI**, and scriptable **CLI** (`--json`) all backed by the same local daemon. |
 
-### What a rewind may discard
+### What an undo changes
 
-Undo, `/rewind`, and `dingo rewind` can restore your files to the state before a turn. A checkpoint belongs to one directory, one branch, and that branch's history.
+Undo, `/rewind`, and `dingo rewind` can put your files back as they were before a turn. Only files that changed while the undone turns ran are touched.
 
-- **Discarded:** uncommitted changes made after the checkpoint, untracked files included, and commits the same session made in its Dingo worktree.
-- **Refused, with no file changed:** another branch is checked out, the branch history was rewritten, another session has worked in that directory since, or the branch has newer commits the session did not make. In your own checkout Dingo cannot tell an agent's commits from yours, so any newer commit refuses the rewind.
-- **Recoverable:** Dingo saves the discarded state as a commit first. List those with `git for-each-ref refs/dingo/trash`.
+- **Refused, with no file changed:** one of those files was changed again since (the message names it), or another session was writing in the same directory during the turn.
+- **Your own checkout:** edits you make there while a turn runs count as the turn's. Dingo never moves your branch, so a turn during which it got new commits cannot be undone.
+- **Left alone:** files that git ignores, submodules, and nested repositories. An Alpha session that only delegates changes no files itself, so undo the child session that did.
+- **Recoverable:** the replaced files are kept in the newest 50 commits under `refs/dingo/trash/undo-*`.
 
-To rewind only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
+To undo only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
 
 ### What a trust approval covers
 

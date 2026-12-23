@@ -179,42 +179,61 @@ pub fn is_process_alive(pid: u32) -> bool {
 /// Uses `flock(LOCK_EX)` on Unix and `LockFileEx` on Windows. Other platforms return an
 /// explicit "unsupported" error instead of silently running without mutual exclusion.
 pub fn lock_file_exclusive(file: &std::fs::File) -> io::Result<()> {
+    lock_file(file, true).map(drop)
+}
+
+/// [`lock_file_exclusive`] without waiting: `false` when someone else holds the lock.
+pub fn try_lock_file_exclusive(file: &std::fs::File) -> io::Result<bool> {
+    lock_file(file, false)
+}
+
+fn lock_file(file: &std::fs::File, wait: bool) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
+        let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
         // SAFETY: `file` owns a valid fd for the duration of the call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(true);
         }
-        Ok(())
+        match io::Error::last_os_error() {
+            err if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            err => Err(err),
+        }
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
         use windows_sys::Win32::System::IO::OVERLAPPED;
+        let flags = LOCKFILE_EXCLUSIVE_LOCK | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
         // SAFETY: OVERLAPPED is a plain C struct and zero is a valid value.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        // SAFETY: valid file handle and initialized OVERLAPPED; blocks until the lock is free.
+        // SAFETY: valid file handle and initialized OVERLAPPED.
         let ok = unsafe {
             LockFileEx(
                 file.as_raw_handle() as _,
-                LOCKFILE_EXCLUSIVE_LOCK,
+                flags,
                 0,
                 u32::MAX,
                 u32::MAX,
                 &mut overlapped,
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        if ok != 0 {
+            return Ok(true);
         }
-        Ok(())
+        match io::Error::last_os_error() {
+            err if err.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) => Ok(false),
+            err => Err(err),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = file;
+        let _ = (file, wait);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "cross-process file locking is not supported on this platform",

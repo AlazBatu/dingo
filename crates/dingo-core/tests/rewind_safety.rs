@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use dingo_core::engine::rewind_run_with_options;
+use dingo_core::rewind::rewind_run_with_options;
 use dingo_core::store::SqliteStore;
 
 #[path = "common/isolated_home.rs"]
@@ -144,6 +144,24 @@ fn local_edits_hidden_with_assume_unchanged_survive() {
     assert_eq!(read(&project.repo, "app.txt"), "initial\n");
     assert_eq!(read(&project.repo, "config"), "LOCAL\n");
     assert_eq!(read(&project.repo, "skipped"), "LOCAL\n");
+}
+
+#[test]
+fn untracked_files_hidden_from_git_status_survive() {
+    let project = Project::new();
+    git(
+        &project.repo,
+        &["config", "status.showUntrackedFiles", "no"],
+    );
+    write(&project.repo, "notes.txt", "user\n");
+    let run = project.start(&project.repo, "alpha", None, |dir| {
+        write(dir, "agent.txt", "agent\n")
+    });
+
+    project.rewind(&run, 1).expect("undo");
+
+    assert_eq!(read(&project.repo, "notes.txt"), "user\n");
+    assert!(!project.repo.join("agent.txt").exists());
 }
 
 #[test]
@@ -294,6 +312,28 @@ fn a_run_cannot_be_undone_while_it_works() {
 }
 
 #[test]
+fn an_undo_waits_for_a_sibling_that_is_about_to_finish() {
+    let project = Project::new();
+    let run = project.start(&project.repo, "worker", None, |dir| {
+        write(dir, "one.txt", "one\n")
+    });
+    let worktree = project.worktree(&run);
+    let git_dir = git(&worktree, &["rev-parse", "--absolute-git-dir"]);
+    let lock = Path::new(&git_dir).join("dingo-writer.lock");
+    let writer = fs::File::open(lock).expect("lock file");
+    dingo_core::process::lock_file_exclusive(&writer).expect("hold the writer lock");
+
+    std::thread::scope(|scope| {
+        let undo = scope.spawn(|| project.rewind(&run, 1));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(read(&worktree, "one.txt"), "one\n");
+        drop(writer);
+        undo.join().unwrap().expect("undo once it is free");
+    });
+    assert!(!worktree.join("one.txt").exists());
+}
+
+#[test]
 fn an_undo_does_not_run_during_a_merge() {
     let project = Project::new();
     let run = project.start(&project.repo, "alpha", None, |dir| {
@@ -336,6 +376,24 @@ fn a_recreated_worktree_keeps_the_next_childs_work() {
     write(&shared, "scratch.txt", "untracked\n");
 
     project.rewind_refused(&shared, &first, 1);
+}
+
+/// The directory of a gone worktree must not resolve to a repository around it.
+#[test]
+fn a_directory_that_is_no_work_tree_any_more_is_refused() {
+    let project = Project::new();
+    let run = project.start(&project.repo, "worker", None, |dir| {
+        write(dir, "one.txt", "one\n")
+    });
+    let worktree = project.worktree(&run);
+    fs::remove_dir_all(&worktree).expect("delete worktree");
+    fs::create_dir(&worktree).expect("mkdir");
+    write(&worktree, "one.txt", "one\n");
+    git(&project.root, &["init", "-q"]);
+
+    let err = project.rewind(&run, 1).expect_err("not a work tree");
+    assert_contains(&err, "no longer a git work tree");
+    assert_eq!(read(&worktree, "one.txt"), "one\n");
 }
 
 #[test]
@@ -638,6 +696,23 @@ fn an_edit_between_two_turns_blocks_only_an_undo_that_crosses_it() {
 }
 
 #[test]
+fn a_directory_the_user_put_in_the_place_of_a_file_between_turns_is_named() {
+    let project = Project::new();
+    let run = project.start(&project.repo, "alpha", None, |dir| {
+        write(dir, "app.txt", "one\n")
+    });
+    fs::remove_file(project.repo.join("app.txt")).expect("remove");
+    fs::create_dir(project.repo.join("app.txt")).expect("mkdir");
+    write(&project.repo, "app.txt/mine.txt", "user\n");
+    project.follow_up(&run, "more", |dir| write(dir, "app.txt/mine.txt", "two\n"));
+
+    let err = project.rewind_refused(&project.repo, &run, 2);
+    assert_contains(&err, "changed since the turn ended: app.txt");
+    project.rewind(&run, 1).expect("undo the last turn");
+    assert_eq!(read(&project.repo, "app.txt/mine.txt"), "user\n");
+}
+
+#[test]
 fn an_edit_before_a_wake_up_is_not_counted_to_the_run() {
     let project = Project::new();
     let run = project.start(&project.repo, "alpha", None, |dir| {
@@ -752,6 +827,25 @@ fn symlinks_and_file_modes_are_undone() {
     assert_eq!(mode("tool.sh"), 0o755);
     assert_eq!(read(&project.repo, "secret.txt"), "secret\n");
     assert_eq!(mode("secret.txt"), 0o600, "a private file stays private");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_mode_git_does_not_record_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    git(&project.repo, &["config", "core.fileMode", "false"]);
+    let script = project.repo.join("app.txt");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).expect("chmod");
+    let run = project.start(&project.repo, "alpha", None, |dir| {
+        write(dir, "app.txt", "agent\n")
+    });
+
+    project.rewind(&run, 1).expect("undo");
+
+    let mode = fs::metadata(&script).expect("metadata").permissions();
+    assert_eq!(mode.mode() & 0o777, 0o750);
+    assert_eq!(read(&project.repo, "app.txt"), "initial\n");
 }
 
 /// The path of a changed file now leads out of the work tree.
@@ -871,7 +965,12 @@ fn what_an_undo_replaces_can_be_recovered_and_old_copies_are_pruned() {
     project.rewind(&run, 1).expect("undo");
     let saved = trash();
     let show = |file: &str| git(&project.repo, &["show", &format!("{saved}:{file}")]);
-    assert_eq!(show("app.txt"), "agent\r");
+    assert_eq!(show("app.txt"), "agent");
+    let size = git(
+        &project.repo,
+        &["cat-file", "-s", &format!("{saved}:app.txt")],
+    );
+    assert_eq!(size, "7", "the line ending is kept");
     assert_eq!(show("notes.txt"), "agent notes");
     let listed = git(&project.repo, &["ls-tree", "-r", "--name-only", &saved]);
     assert_eq!(listed, "app.txt\nnotes.txt");
