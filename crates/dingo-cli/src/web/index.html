@@ -18610,7 +18610,7 @@
       } catch (error) {
         if (dictation === job) {
           cancelDictation();
-          toast(error.name === 'NotAllowedError' ? 'Allow microphone access in System Settings' :
+          toast(error.name === 'NotAllowedError' ? 'Allow microphone access for Dingo in the system settings' :
             'Could not start microphone', 'error');
         }
       }
@@ -19573,15 +19573,23 @@
         var warnBox = el('div', 'settings-card');
         var warnRow = el('div', 'settings-row');
         var warnText = el('div', 'settings-row-text');
-        warnText.appendChild(el('span', 'settings-row-title', 'Speech language required'));
-        warnText.appendChild(el('span', 'settings-row-desc',
-          'Install a speech language in Settings → Voice to transcribe meetings locally.'));
-        var warnCtrl = el('div', 'settings-row-control');
-        var openVoice = el('button', 'btn-primary', 'Open Voice settings');
-        openVoice.type = 'button';
-        openVoice.addEventListener('click', function () { openSettingsPage('voice'); });
-        warnCtrl.appendChild(openVoice);
-        warnRow.append(warnText, warnCtrl);
+        // Only a missing language can be fixed in the settings.
+        var why = data.blocked_by === 'platform'
+          ? ['Recording works on macOS only', 'Dingo cannot record meetings on this computer yet. Dictation and saved meetings work.']
+          : data.blocked_by === 'app'
+            ? ['Recording needs the desktop app', 'This is the command line version of Dingo, which has no recorder.']
+            : ['Speech language required', 'Install a speech language in Settings → Voice to transcribe meetings locally.'];
+        warnText.appendChild(el('span', 'settings-row-title', why[0]));
+        warnText.appendChild(el('span', 'settings-row-desc', why[1]));
+        warnRow.appendChild(warnText);
+        if (data.blocked_by !== 'platform' && data.blocked_by !== 'app') {
+          var warnCtrl = el('div', 'settings-row-control');
+          var openVoice = el('button', 'btn-primary', 'Open Voice settings');
+          openVoice.type = 'button';
+          openVoice.addEventListener('click', function () { openSettingsPage('voice'); });
+          warnCtrl.appendChild(openVoice);
+          warnRow.appendChild(warnCtrl);
+        }
         warnBox.appendChild(warnRow);
         inner.appendChild(warnBox);
       }
