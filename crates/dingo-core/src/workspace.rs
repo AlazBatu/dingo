@@ -65,9 +65,10 @@ pub struct VerificationResult {
     pub not_run: bool,
 }
 
-/// Why a repo's verification command was skipped, and how to enable it.
+/// Why a repo's verification command was skipped. Agents read this in run results, so it does
+/// not say how to approve; `VerifyConfig::require_approved` tells the user.
 pub const VERIFY_NOT_APPROVED: &str =
-    "the [verify] commands in .dingo/config.toml are not approved; review them, then run `dingo trust approve config`";
+    "the user has not approved the [verify] commands in .dingo/config.toml";
 
 impl VerificationResult {
     /// Exit code stored for a command that never ran. No process can report it on Unix.

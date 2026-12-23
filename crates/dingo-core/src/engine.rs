@@ -1494,6 +1494,11 @@ fn run_execution_loop_inner(
                 .iter()
                 .map(|command| VerificationResult::not_approved(command)),
         );
+        if attempt == 1 {
+            if let Err(notice) = params.verify.require_approved() {
+                ctx.emit_system_notice(format!("[{notice}]"));
+            }
+        }
         let mut failed_summary = String::new();
         let mut first_failure_msg: Option<String> = None;
 
@@ -1574,8 +1579,13 @@ fn run_execution_loop_inner(
             });
             let _ = commit_worktree_changes(handle, &commit_msg)?;
         }
-        // The summary is what workflow steps, parent sessions, and handoffs read.
-        if let Err(notice) = params.verify.require_approved() {
+        // The summary is what workflow steps, parent sessions, and handoffs read. Those are
+        // agents, so it leaves out how to approve the commands.
+        if params.verify.require_approved().is_err() {
+            let notice = format!(
+                "verification did not run: {}",
+                crate::workspace::VERIFY_NOT_APPROVED
+            );
             final_summary = Some(match final_summary.take() {
                 Some(summary) if summary.contains(&notice) => summary,
                 Some(summary) => format!("{summary}\n\n[{notice}]"),

@@ -1,5 +1,6 @@
 //! Points `HOME` at an empty per-process directory before any test runs, so no test reads
-//! or runs what the developer keeps in the real `~/.dingo`. Include it once per test binary.
+//! or runs what the developer keeps in the real `~/.dingo`, and drops `DINGO_RUN_ID`, so tests
+//! behave the same when an agent runs them. Include it once per test binary.
 //!
 //! The test harness has no global setup, so this uses the platform's initializer section,
 //! which runs while the process still has one thread.
@@ -16,6 +17,7 @@ extern "C" fn isolate_home() {
     std::env::set_var(ISOLATED, "1");
     std::env::set_var("HOME", &home);
     std::env::set_var("USERPROFILE", &home);
+    std::env::remove_var("DINGO_RUN_ID");
 }
 
 #[used]

@@ -485,9 +485,14 @@ pub fn load_permission_policy_with(
     if !same_rules(&loosened, &policy) {
         crate::trust::warn_once(
             &format!(
-                "ignoring rules in {} that loosen your permission policy (not approved); review it, then run `dingo trust approve permissions` from {}",
+                "ignoring rules in {} that loosen your permission policy (not approved); {}",
                 repo_path.display(),
-                project_root.display()
+                crate::trust::approval_hint(
+                    data_dir,
+                    crate::trust::TrustKind::Permissions,
+                    None,
+                    project_root,
+                )
             ),
             &crate::trust::sha256_hex(&raw),
         );

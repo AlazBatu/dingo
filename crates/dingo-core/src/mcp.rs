@@ -21,7 +21,9 @@ use crate::process::{
     configure_process_group, kill_process_group_immediate, spawn_command, ChildProcessGroupGuard,
 };
 use crate::tools::ToolOutput;
-use crate::trust::{approve_trust, check_trust, TrustEntry, TrustKind};
+use crate::trust::{
+    approval_hint, approve_trust, check_trust, setting_name, TrustEntry, TrustKind,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_TOOL_TEXT_BYTES: usize = 32 * 1024;
@@ -203,11 +205,27 @@ pub enum McpError {
     #[error("MCP request '{method}' was cancelled")]
     Cancelled { method: String },
 
-    #[error("MCP server '{server}' is defined by the repository and is not trusted. {hint}")]
+    #[error("MCP server {server:?} is defined by the repository and is not trusted; {hint}")]
     UntrustedServer { server: String, hint: String },
 
     #[error("HTTP error communicating with MCP server: {0}")]
     Http(String),
+}
+
+impl McpError {
+    /// The error as a tool result. An agent must not approve a server itself, so for an
+    /// untrusted one the way to do that goes to the user's log instead.
+    pub fn into_tool_message(self) -> String {
+        match &self {
+            Self::UntrustedServer { server, .. } => {
+                crate::trust::warn_once(&self.to_string(), "");
+                format!(
+                    "MCP server {server:?} is defined by the repository and is not approved. Only the user can approve it; tell them if you need it."
+                )
+            }
+            _ => self.to_string(),
+        }
+    }
 }
 
 /// Discovers enabled MCP servers for `project_root` using `$HOME/.claude.json`,
@@ -580,6 +598,31 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
+/// What an approval of `cfg` lets happen, one line each: the command Dingo starts or the URL
+/// it connects to. A field the resolved transport ignores is left out, so it cannot mislead.
+pub fn describe_server(cfg: &McpServerConfig) -> Result<Vec<String>, McpError> {
+    let pairs = |name: &str, map: &BTreeMap<String, String>| -> Vec<String> {
+        map.iter()
+            .map(|(key, value)| format!("{name}.{} = {value:?}", setting_name(key)))
+            .collect()
+    };
+    let mut lines = Vec::new();
+    match cfg.resolved_transport()? {
+        McpTransportKind::Stdio => {
+            lines.push(format!("command = {:?}", cfg.command));
+            for (index, arg) in cfg.args.iter().enumerate() {
+                lines.push(format!("args[{index}] = {arg:?}"));
+            }
+            lines.extend(pairs("env", &cfg.env));
+        }
+        McpTransportKind::Http | McpTransportKind::Sse => {
+            lines.push(format!("url = {:?}", cfg.url.as_deref().unwrap_or("")));
+            lines.extend(pairs("headers", &cfg.headers));
+        }
+    }
+    Ok(lines)
+}
+
 /// Checks whether a repository-defined MCP server is approved for `project_root`
 /// with exactly this configuration.
 pub fn is_repo_server_trusted(
@@ -672,9 +715,11 @@ fn verify_repo_trust(
     if !trusted {
         return Err(McpError::UntrustedServer {
             server: server_name.to_owned(),
-            hint: format!(
-                "Review its definition in .mcp.json / .dingo/mcp.json, then run `dingo trust approve mcp {server_name}` from {}.",
-                project_root.display()
+            hint: approval_hint(
+                resolved_data_dir.as_deref().unwrap_or(project_root),
+                TrustKind::Mcp,
+                Some(server_name),
+                project_root,
             ),
         });
     }
@@ -1576,7 +1621,7 @@ impl McpSessionPool {
         for name in names {
             let entry = match self.client_for(&name).and_then(|c| c.list_tools()) {
                 Ok(tools) => serde_json::to_value(tools).unwrap_or(Value::Array(Vec::new())),
-                Err(err) => json!({ "error": err.to_string() }),
+                Err(err) => json!({ "error": err.into_tool_message() }),
             };
             servers_map.insert(name, entry);
         }

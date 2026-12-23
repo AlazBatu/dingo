@@ -133,6 +133,17 @@ fn repo_verify_commands_run_only_after_config_approval() {
         "work whose verification did not run must not merge itself: {result}"
     );
 
+    assert!(
+        !result.to_string().contains("trust approve"),
+        "agents read run results: {result}"
+    );
+    let run = ["run", "task", "--worker", "opencode", "--no-review"];
+    let run = sandbox.dingo(&[&run[..], &["--no-tui", "--json"]].concat());
+    assert!(
+        stdout(&run).contains("run `dingo trust approve config` from"),
+        "the transcript tells the user how to approve"
+    );
+
     let queue = sandbox.dingo(&["merge-queue", "--json"]);
     assert!(!queue.status.success(), "merge queue must refuse");
     assert!(!marker.exists());

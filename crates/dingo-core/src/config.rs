@@ -1339,6 +1339,9 @@ pub struct VerifyConfig {
     /// guard (auto-merge, the merge queue, a goal) must not proceed as if they had passed.
     #[serde(skip)]
     pub unapproved: Vec<String>,
+    /// What the user has to do about `unapproved`.
+    #[serde(skip)]
+    pub approval_hint: String,
 }
 
 /// Commands the user picked for this run, which need no approval.
@@ -1346,7 +1349,7 @@ impl From<Vec<String>> for VerifyConfig {
     fn from(commands: Vec<String>) -> Self {
         Self {
             commands,
-            unapproved: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -1358,8 +1361,9 @@ impl VerifyConfig {
             return Ok(());
         }
         Err(format!(
-            "verification did not run: {}",
-            crate::workspace::VERIFY_NOT_APPROVED
+            "verification did not run: {}; {}",
+            crate::workspace::VERIFY_NOT_APPROVED,
+            self.approval_hint
         ))
     }
 }
@@ -1569,12 +1573,18 @@ impl ProjectConfig {
                 approved.apply(layer);
                 safety.tighten(layer);
                 config.verify.unapproved = std::mem::take(&mut config.verify.commands);
+                config.verify.approval_hint = crate::trust::approval_hint(
+                    data_dir,
+                    crate::trust::TrustKind::Config,
+                    None,
+                    project_root,
+                );
                 if approved != safety || !config.verify.unapproved.is_empty() {
                     crate::trust::warn_once(
                         &format!(
-                            "ignoring hook commands, verify commands, and sandbox loosening in {} (not approved); review it, then run `dingo trust approve config` from {}",
+                            "ignoring hook commands, verify commands, and sandbox loosening in {} (not approved); {}",
                             repo_path.display(),
-                            project_root.display()
+                            config.verify.approval_hint
                         ),
                         &crate::trust::sha256_hex(raw.as_bytes()),
                     );
@@ -2488,6 +2498,13 @@ pub fn resolve_profile_data_dir(
             Ok(base_data_dir.join("profiles").join(valid))
         }
     }
+}
+
+/// The profile whose data directory `data_dir` is, or `None` for the default one.
+pub(crate) fn profile_of_data_dir(data_dir: &Path) -> Option<String> {
+    let profiles = resolve_data_dir().ok()?.join("profiles");
+    let name = data_dir.strip_prefix(profiles).ok()?.to_str()?;
+    validate_profile_name(name).ok()
 }
 
 #[cfg(test)]

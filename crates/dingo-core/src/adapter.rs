@@ -687,8 +687,13 @@ fn runnable_mcp_servers(
     );
     for name in skipped {
         eprintln!(
-            "dingo: skipping repo MCP server '{name}' (not approved); review it, then run `dingo trust approve mcp {name}` from {}",
-            project_root.display()
+            "dingo: skipping repo MCP server {name:?} (not approved); {}",
+            crate::trust::approval_hint(
+                data_dir.as_deref().unwrap_or(&project_root),
+                crate::trust::TrustKind::Mcp,
+                Some(&name),
+                &project_root,
+            )
         );
     }
     servers

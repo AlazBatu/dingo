@@ -2843,11 +2843,11 @@ where
             let pool = opt.get_or_insert_with(|| {
                 McpSessionPool::new_with_data_dir(&c.project_root, working_dir, c.data_dir.clone())
             });
-            f(pool).map_err(|e| e.to_string())
+            f(pool).map_err(crate::mcp::McpError::into_tool_message)
         })
     } else {
         let mut pool = McpSessionPool::new(working_dir, working_dir);
-        f(&mut pool).map_err(|e| e.to_string())
+        f(&mut pool).map_err(crate::mcp::McpError::into_tool_message)
     }
 }
 
@@ -6995,7 +6995,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             max_tool_calls: 50,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
-            approval_handler: None,
+            approval_handler: Some(Arc::new(|_| true)),
             actor: crate::actor::ActorContext::user(),
         });
         for (tool, input) in [

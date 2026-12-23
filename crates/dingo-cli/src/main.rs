@@ -45,7 +45,7 @@ use dingo_core::goals::{
     execute_goal_direct, format_goal_iteration_summary, GoalIterationOutcome, GoalOptions,
 };
 use dingo_core::inbox::{enqueue_message, DeliveryLane};
-use dingo_core::mcp::{discover_mcp_servers, McpClient};
+use dingo_core::mcp::{discover_mcp_servers, McpClient, McpConnectOptions};
 use dingo_core::memory::capture_run_handoff;
 use dingo_core::notify;
 use dingo_core::perm_store::{self, RuleEffect};
@@ -1062,6 +1062,13 @@ enum TrustAction {
         json: bool,
     },
     /// Approve (or re-approve) an artifact's current contents for one project.
+    ///
+    /// Prints everything the approval covers: the commands, servers, prompts, and rules. It
+    /// does not cover the contents of the scripts and programs these start, so a script an
+    /// approved command names can change later without a new approval.
+    ///
+    /// Refused inside a Dingo run, because approving is the user's decision. That check reads
+    /// `DINGO_RUN_ID`: it stops an agent that follows a hint, not one that unsets the variable.
     Approve {
         /// Artifact kind: hook, config, permissions, schedules, or maintenance (the project's
         /// .dingo/hooks.toml, config.toml, and so on), mcp, or skill.
@@ -1253,7 +1260,9 @@ fn run_cli() -> Result<ExitCode, String> {
             wake_on_restart,
             json,
         }) => handle_steer(&data_dir, &run_id, &message, wake_on_restart, json),
-        Some(Commands::Mcp { server, json }) => handle_mcp(&cwd, server.as_deref(), json),
+        Some(Commands::Mcp { server, json }) => {
+            handle_mcp(&cwd, &data_dir, server.as_deref(), json)
+        }
         Some(Commands::Compact { run_id, json }) => handle_compact(&data_dir, &run_id, json),
         Some(Commands::Roles { command, json }) => handle_roles(&cwd, command, json),
         Some(Commands::Souls { command, json }) => handle_souls(&cwd, command, json),
@@ -1725,7 +1734,7 @@ fn handle_init(
     };
     // The user asked for this file and Dingo wrote every byte of it, so its default
     // [verify] command needs no separate review. An agent's own `init` still does.
-    if env::var_os("DINGO_RUN_ID").is_none() {
+    if !trust::inside_run() {
         trust::approve_project_file(data_dir, TrustKind::Config, cwd, None, now_ms())
             .map_err(|e| format!("cannot approve {}: {e}", config_path.display()))?;
     }
@@ -3300,7 +3309,12 @@ fn handle_compact(data_dir: &Path, run_id: &str, json_output: bool) -> Result<Ex
     Ok(exit_code(EXIT_OK))
 }
 
-fn handle_mcp(cwd: &Path, server: Option<&str>, json_output: bool) -> Result<ExitCode, String> {
+fn handle_mcp(
+    cwd: &Path,
+    data_dir: &Path,
+    server: Option<&str>,
+    json_output: bool,
+) -> Result<ExitCode, String> {
     let servers = discover_mcp_servers(cwd);
     let Some(name) = server.map(str::trim).filter(|s| !s.is_empty()) else {
         if json_output {
@@ -3334,7 +3348,12 @@ fn handle_mcp(cwd: &Path, server: Option<&str>, json_output: bool) -> Result<Exi
     let cfg = servers
         .get(name)
         .ok_or_else(|| format!("MCP server '{name}' not found in .mcp.json / .dingo/mcp.json"))?;
-    let mut client = McpClient::connect(cfg, cwd).map_err(|e| e.to_string())?;
+    let options = McpConnectOptions {
+        data_dir: Some(data_dir.to_path_buf()),
+        ..Default::default()
+    };
+    let mut client =
+        McpClient::connect_with_options(cfg, cwd, options).map_err(|e| e.to_string())?;
     let tools = client.list_tools().map_err(|e| e.to_string())?;
     if json_output {
         let items: Vec<_> = tools
@@ -5995,7 +6014,7 @@ fn handle_maintenance(
             let checks = detect_maintenance_checks(cwd);
             let cfg = MaintenanceConfig { checks };
             // An agent may write this file, but only the user approves it.
-            if env::var_os("DINGO_RUN_ID").is_none() {
+            if !trust::inside_run() {
                 save_approved_maintenance_config(cwd, data_dir, &cfg)?;
             } else {
                 save_maintenance_config(cwd, &cfg)?;
@@ -6082,9 +6101,10 @@ fn trust_key(
 }
 
 fn describe_trust_entry(entry: &TrustEntry) -> String {
+    let path = trust::printable(&entry.path);
     match &entry.project {
-        Some(project) => format!("{} {} in {}", entry.kind.as_str(), entry.path, project),
-        None => format!("{} {}", entry.kind.as_str(), entry.path),
+        Some(project) => format!("{} {path} in {project}", entry.kind.as_str()),
+        None => format!("{} {path}", entry.kind.as_str()),
     }
 }
 
@@ -6128,13 +6148,32 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
             project,
             label,
         } => {
+            if trust::inside_run() {
+                return Err(
+                    "`dingo trust approve` is refused inside a Dingo run: only the user may approve this, in a terminal of their own"
+                        .to_owned(),
+                );
+            }
             let kind = parse_trust_kind(&kind)?;
             let (project, path) = trust_key(kind, target, project, cwd)?;
-            let entry = match (kind, project) {
+            // The lines shown come from the same read that is approved.
+            let (covered, entry) = match (kind, project) {
                 (kind, Some(project)) if kind.project_file().is_some() => {
-                    trust::approve_project_file(data_dir, kind, &project, label, now_ms()).map_err(
-                        |e| format!("cannot approve {}: {e}", project.join(&path).display()),
-                    )?
+                    let file = project.join(&path);
+                    let content = fs::read(&file)
+                        .map_err(|e| format!("cannot approve {}: {e}", file.display()))?;
+                    let covered = trust::describe_project_file(&content)
+                        .map_err(|e| format!("cannot approve {}: {e}", file.display()))?;
+                    let entry = trust::approve_trust(
+                        data_dir,
+                        kind,
+                        Some(&project),
+                        &path,
+                        &content,
+                        label,
+                        now_ms(),
+                    );
+                    (covered, entry.map_err(|e| e.to_string())?)
                 }
                 (TrustKind::Mcp, Some(project)) => {
                     let cfg = dingo_core::mcp::find_server(&project, &path)
@@ -6145,23 +6184,21 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                             project.display()
                         ));
                     }
+                    let covered =
+                        dingo_core::mcp::describe_server(&cfg).map_err(|e| e.to_string())?;
                     let entry =
                         dingo_core::mcp::trust_repo_server(data_dir, &project, &path, &cfg, label)
                             .map_err(|e| e.to_string())?;
-                    let runs = match cfg.url.as_deref().filter(|url| !url.trim().is_empty()) {
-                        Some(url) => url.to_owned(),
-                        None => std::iter::once(cfg.command.as_str())
-                            .chain(cfg.args.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    };
-                    println!("  server: {runs}");
-                    entry
+                    (covered, entry)
                 }
                 (_, project) => {
                     let content = fs::read(&path)
                         .map_err(|e| format!("cannot read {path} for trust approval: {e}"))?;
-                    trust::approve_trust(
+                    let covered = vec![format!(
+                        "{} line(s) of instructions",
+                        String::from_utf8_lossy(&content).lines().count()
+                    )];
+                    let entry = trust::approve_trust(
                         data_dir,
                         kind,
                         project.as_deref(),
@@ -6169,14 +6206,31 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                         &content,
                         label,
                         now_ms(),
-                    )
-                    .map_err(|e| e.to_string())?
+                    );
+                    (covered, entry.map_err(|e| e.to_string())?)
                 }
             };
             println!(
-                "approved {} ({})",
+                "approved {} ({}), which covers:",
                 describe_trust_entry(&entry),
                 short_sha(&entry.sha256)
+            );
+            for line in covered {
+                println!("  {line}");
+            }
+            if !matches!(
+                kind,
+                TrustKind::Skill | TrustKind::Permissions | TrustKind::Schedules
+            ) {
+                println!(
+                    "Not covered: the contents of scripts and programs these commands start. They can change without a new approval."
+                );
+            }
+            let target = kind.project_file().is_none().then_some(entry.path.as_str());
+            println!(
+                "Not what you reviewed? Run `{}` from {}.",
+                trust::trust_command(data_dir, "revoke", kind, target),
+                entry.project.as_deref().unwrap_or("any directory")
             );
             Ok(exit_code(EXIT_OK))
         }
