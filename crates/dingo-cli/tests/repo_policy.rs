@@ -699,6 +699,32 @@ fn approving_a_project_file_shows_everything_the_approval_covers() {
     );
 }
 
+/// A repository chooses its own directory name and file contents.
+#[cfg(unix)]
+#[test]
+fn trust_output_escapes_the_project_directory_and_toml_errors() {
+    let sandbox = Sandbox::new();
+    let dir = "repo/\u{1b}[2Khidden";
+    fs::create_dir_all(sandbox.path(dir).join(".dingo")).expect("create project");
+    let project = sandbox.path(dir).to_string_lossy().into_owned();
+    let trust = |action: &str| sandbox.dingo(&["trust", action, "config", "--project", &project]);
+    let config = format!("{dir}/.dingo/config.toml");
+
+    sandbox.write(&config, "key = \u{1b}[2K oops\n");
+    let broken = trust("approve");
+    assert!(!broken.status.success());
+    let mut shown = stderr(&broken);
+    assert!(shown.contains("oops"), "the error quotes the line: {shown}");
+
+    sandbox.write(&config, "[verify]\ncommands = []\n");
+    shown.push_str(&stdout(&trust("approve")));
+    shown.push_str(&stdout(&sandbox.dingo(&["trust", "list"])));
+    shown.push_str(&stdout(&trust("revoke")));
+    shown.push_str(&stderr(&trust("revoke")));
+    assert!(shown.contains("revoked config"), "{shown}");
+    assert!(!shown.contains('\u{1b}'), "raw control character: {shown}");
+}
+
 #[test]
 fn an_agent_inside_a_run_cannot_approve_or_revoke_anything() {
     let sandbox = Sandbox::new();
