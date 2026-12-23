@@ -2197,6 +2197,16 @@ impl SqliteStore {
         }
     }
 
+    /// Whether any run in any project is queued, running, verifying, or reviewing.
+    pub fn has_active_runs(&self) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'verifying', 'reviewing'))",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Marks any non-terminal active runs left over from an unclean daemon shutdown as failed,
     /// and clears unconfirmed (`accepted = 0`) follow receipts so a crash mid-dispatch never
     /// permanently locks out retries.

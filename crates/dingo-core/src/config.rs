@@ -1127,10 +1127,12 @@ pub struct SkillsConfig {
     pub pinned: Vec<String>,
     /// Skill names excluded from the system prompt catalog for this project.
     pub disabled: Vec<String>,
-    /// Enables background/idle skill discovery for this project.
+    /// Lets the daemon scan this project's idle sessions for skill candidates, at most
+    /// once a day.
     #[serde(default = "default_idle_learn")]
     pub idle_learn: bool,
-    /// Minimum idle hours after a session's last update before it is scanned.
+    /// Hours a session must be unchanged before it is scanned. The daemon also waits until
+    /// every session in the project has been unchanged this long.
     #[serde(default = "default_idle_after_hours")]
     pub idle_after_hours: u64,
     /// Maximum number of idle sessions scanned per idle explore pass.
