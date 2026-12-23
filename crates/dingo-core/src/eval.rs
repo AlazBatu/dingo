@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
 use crate::engine::{execute_run, system_prompt_fingerprint, RunOptions, RunStatus};
-use crate::permissions::PermissionPolicy;
+use crate::permissions::load_role_permission_policy;
 use crate::store::SqliteStore;
 use crate::workspace::MergePolicy;
 
@@ -292,7 +292,7 @@ pub fn run_suite_with_adapter(
             role_instructions: None,
             reviewer_instructions: None,
             cancel_flag: None,
-            permission_policy: PermissionPolicy::default(),
+            permission_policy: load_role_permission_policy(project_root, data_dir, &case.role),
             approval_handler: None,
         };
         let record = execute_run(store, &probe, None, &opts, &mut |_| {})
