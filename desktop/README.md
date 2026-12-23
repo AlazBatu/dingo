@@ -2,7 +2,7 @@
 
 Tauri v2 native shell for Dingo. It opens the existing embedded Web UI in a
 native window, starts the bundled `dingo` CLI as a sidecar (`dingo web --port
-<port>`), waits for the loopback server, then navigates to it. Closing the app
+<port>`), waits until the sidecar reports that it owns the port, then navigates to it. Closing the app
 terminates the child process tree.
 
 Packaged users do not need `dingo` on `PATH` and do not need to set `DINGO_BIN`:
@@ -49,6 +49,12 @@ falls back to an OS-assigned ephemeral port if the whole range is busy. A busy
 port is skipped; if another Dingo instance already owns `7878`, the new window
 uses the next free port and therefore a separate storage origin.
 
+Every web API request needs an access key. The shell creates one per start,
+sends it to the sidecar on stdin (`DINGO_EDITOR_STDIN=desktop`) and puts it in the URL
+fragment only after the sidecar prints `listening on http://127.0.0.1:<port>/`.
+Reload in the web UI restarts the same bundled binary with the same key and
+keeps the port open meanwhile. On Windows it is not offered; restart the app.
+
 ### Clean GUI launch environment
 
 Apps opened from Finder/Launchpad do not inherit a terminal environment. The
@@ -77,7 +83,7 @@ server output tail.
 | Variable | Effect |
 |---|---|
 | `DINGO_BIN` | Explicit path to a development `dingo` binary. |
-| `DINGO_WEB_URL` | Skip starting `dingo web` and open this URL directly (http/https only). |
+| `DINGO_WEB_URL` | Skip starting `dingo web` and open this URL directly (http/https only). Use the private link that `dingo web` prints; the bare address has no key. |
 
 ### Startup and retry UI
 
