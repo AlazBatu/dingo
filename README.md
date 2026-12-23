@@ -84,7 +84,7 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
 
 ### Desktop App (Beta — No Rust Required)
 
-Download the installer for your platform from [**GitHub Releases (`v0.1.2`)**](https://github.com/AlazBatu/dingo/releases/tag/v0.1.2):
+Download the installer for your platform from [**the latest GitHub release**](https://github.com/AlazBatu/dingo/releases/latest):
 
 - **macOS (Apple Silicon):** Open `dingo-desktop-*-macos-arm64-unsigned.dmg` and drag **Dingo.app** to **Applications**.
   - Unsigned beta note: if macOS Gatekeeper blocks first launch, run `xattr -cr /Applications/Dingo.app` or allow it in **System Settings → Privacy & Security → Open Anyway**.
