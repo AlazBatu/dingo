@@ -54,7 +54,7 @@ use dingo_core::replay::{
     build_replay_timeline, build_sharegpt_trajectory, format_replay_markdown,
     format_replay_terminal, format_sharegpt_jsonl,
 };
-use dingo_core::schedule::START_UNCONFIRMED;
+use dingo_core::schedule::{RUN_FAILED_AT_START, START_UNCONFIRMED};
 use dingo_core::selfdev;
 use dingo_core::server::{
     compute_cache_hit_pct, current_build_id, eligible_merge_runs, is_daemon_running,
@@ -3019,9 +3019,11 @@ fn handle_dispatch_with_soul(
             use std::os::unix::process::CommandExt;
             child.process_group(0);
         }
-        child
-            .spawn()
-            .map_err(|e| format!("failed to start queued dispatch: {e}"))?;
+        child.spawn().map_err(|e| {
+            let err = format!("{RUN_FAILED_AT_START}: {e}");
+            let _ = store.transition_run_status(&initial.id, RunStatus::Failed, None, Some(&err));
+            err
+        })?;
         if json_output {
             println!(
                 "{}",

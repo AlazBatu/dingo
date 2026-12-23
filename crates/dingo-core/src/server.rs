@@ -20,8 +20,8 @@ use crate::config::{
     RoleModelConfig,
 };
 use crate::engine::{
-    compact_run, continue_run, execute_run_with_routing, switch_run_backend, ContinueOptions,
-    RunOptions, RunProgress, RunStatus,
+    compact_run, continue_run, create_queued_run, execute_queued_run_with_routing,
+    switch_run_backend, ContinueOptions, RunOptions, RunProgress, RunStatus,
 };
 use crate::goals::{
     execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
@@ -1218,12 +1218,12 @@ fn recent_projects(store: &SqliteStore) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Collects distinct project roots from recent runs that have a `.dingo/schedules.toml` file.
+/// Collects every project with a run on record that has a `.dingo/schedules.toml` file.
 fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
         return Vec::new();
     };
-    let mut projects = recent_projects(&store);
+    let mut projects = store.project_roots().unwrap_or_default();
     projects.retain(|root| root.join(".dingo").join("schedules.toml").is_file());
     projects
 }
@@ -2900,45 +2900,51 @@ fn execute_daemon_run_sync(
     let mut guard = ActiveRunGuard::new(Arc::clone(broker), cancel_flag);
     let mut current_run_id = String::new();
     let mut started_sent = false;
+    let mut on_record = false;
 
-    let res = execute_run_with_routing(
-        &store,
-        worker_adapter.as_ref(),
-        reviewer_adapter.as_deref(),
-        &options,
-        Some(RoleModelConfig {
-            worker: Some(options.worker),
-            model: worker_model.map(str::to_owned),
-            effort: worker_effort,
-        }),
-        &mut |progress| {
-            let is_started = matches!(progress, RunProgress::RunStarted { .. });
-            if let RunProgress::RunStarted { ref run_id, .. } = progress {
-                current_run_id = run_id.clone();
-                guard.set_run_id(run_id.clone());
-                if !started_sent {
-                    if let Some(ref tx) = started_tx {
-                        let _ = tx.send(Ok(run_id.clone()));
-                    }
-                    started_sent = true;
+    let routing = RoleModelConfig {
+        worker: Some(options.worker),
+        model: worker_model.map(str::to_owned),
+        effort: worker_effort,
+    };
+    let mut on_progress = |progress| {
+        let is_started = matches!(progress, RunProgress::RunStarted { .. });
+        if let RunProgress::RunStarted { ref run_id, .. } = progress {
+            current_run_id = run_id.clone();
+            guard.set_run_id(run_id.clone());
+            if !started_sent {
+                if let Some(ref tx) = started_tx {
+                    let _ = tx.send(Ok(run_id.clone()));
                 }
+                started_sent = true;
             }
-            if !current_run_id.is_empty() {
+        }
+        if !current_run_id.is_empty() {
+            if let Ok(mut b) = broker.lock() {
+                b.broadcast(&ServerMessage::Progress {
+                    run_id: current_run_id.clone(),
+                    progress: bound_progress_for_wire(progress),
+                });
+            }
+            if is_started {
+                let snapshot = build_snapshot(data_dir, 50, broker);
                 if let Ok(mut b) = broker.lock() {
-                    b.broadcast(&ServerMessage::Progress {
-                        run_id: current_run_id.clone(),
-                        progress: bound_progress_for_wire(progress),
-                    });
-                }
-                if is_started {
-                    let snapshot = build_snapshot(data_dir, 50, broker);
-                    if let Ok(mut b) = broker.lock() {
-                        b.broadcast(&snapshot);
-                    }
+                    b.broadcast(&snapshot);
                 }
             }
-        },
-    );
+        }
+    };
+    let res = create_queued_run(&store, &options, Some(routing)).and_then(|initial| {
+        on_record = true;
+        execute_queued_run_with_routing(
+            &store,
+            worker_adapter.as_ref(),
+            reviewer_adapter.as_deref(),
+            &options,
+            initial,
+            &mut on_progress,
+        )
+    });
 
     drop(guard);
 
@@ -2965,7 +2971,11 @@ fn execute_daemon_run_sync(
             let msg = err.to_string();
             if !started_sent {
                 if let Some(ref tx) = started_tx {
-                    let _ = tx.send(Err(msg.clone()));
+                    let _ = tx.send(Err(if on_record {
+                        format!("{}: {msg}", crate::schedule::RUN_FAILED_AT_START)
+                    } else {
+                        msg.clone()
+                    }));
                 }
             }
             if !current_run_id.is_empty() {
@@ -7328,6 +7338,82 @@ mod tests {
         let started = store.list_runs(10).expect("runs");
         let started = started.iter().filter(|run| run.prompt == "scheduled");
         assert_eq!(started.count(), 1);
+    }
+
+    /// Makes the job of [`project_with_job`] use a role with its own worktree, in a repo where
+    /// git cannot check one out, as when `git-lfs` is missing.
+    #[cfg(unix)]
+    fn break_worktrees_of_job(repo: &Path, data: &Path) {
+        let schedule = repo.join(".dingo/schedules.toml");
+        let jobs = fs::read_to_string(&schedule).expect("read schedules");
+        fs::write(&schedule, format!("{jobs}role = \"hunter\"\n")).expect("write schedules");
+        let kind = crate::trust::TrustKind::Schedules;
+        crate::trust::approve_project_file(data, kind, repo, None, 1).expect("approve schedules");
+        fs::write(repo.join(".gitattributes"), "*.txt filter=lfs\n").expect("write attributes");
+        fs::write(repo.join("big.txt"), "big\n").expect("write file");
+        for args in [
+            &["config", "filter.lfs.clean", "cat"][..],
+            &["config", "filter.lfs.smudge", "exit 1"],
+            &["config", "filter.lfs.required", "true"],
+            &["add", "-A"],
+            &["commit", "-qm", "lfs"],
+        ] {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .status();
+            assert!(done.expect("git").success(), "git {args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scheduled_job_whose_run_failed_waits_for_its_next_due_time() {
+        let name = "server::tests::a_scheduled_job_whose_run_failed_waits_for_its_next_due_time";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (repo, data, store) = project_with_job(&home);
+        break_worktrees_of_job(&repo, &data);
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let minute = 1_800_000_000;
+        crate::schedule::write_last_check(&data, minute - 30).expect("checkpoint");
+        let failed_runs = || {
+            let runs = store.list_runs(100).expect("runs");
+            let scheduled: Vec<_> = runs.iter().filter(|r| r.prompt == "scheduled").collect();
+            assert!(scheduled.iter().all(|r| r.status == RunStatus::Failed));
+            scheduled.len()
+        };
+        for tick in [0, 10, 20, 30] {
+            assert_eq!(run_scheduler_tick(&data, &broker, minute + tick), 0);
+        }
+        assert_eq!(failed_runs(), 1, "one failed run for one due time");
+        let on_record = crate::schedule::refused_jobs(&data);
+        assert_eq!(on_record.len(), 1, "{on_record:?}");
+        assert!(!on_record[0].retry, "{on_record:?}");
+
+        run_scheduler_tick(&data, &broker, minute + 60);
+        assert_eq!(failed_runs(), 2, "the job is due again");
+        assert_eq!(crate::schedule::refused_jobs(&data).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_project_does_not_hide_the_schedule_of_another() {
+        let name = "server::tests::a_busy_project_does_not_hide_the_schedule_of_another";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (_repo, data, store) = project_with_job(&home);
+        for n in 0..250 {
+            let mut run = sample_run(&format!("busy-{n}"), &home.join("busy"));
+            run.created_at_ms += 1_000 + n;
+            store.insert_run(&run).expect("insert run");
+        }
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let minute = 1_800_000_000;
+        crate::schedule::write_last_check(&data, minute - 30).expect("checkpoint");
+        assert_eq!(run_scheduler_tick(&data, &broker, minute), 1);
     }
 
     #[cfg(unix)]

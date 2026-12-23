@@ -181,6 +181,7 @@ pub fn detect_git_repo(dir: &Path) -> Option<GitRepoInfo> {
 }
 
 /// Creates an isolated git worktree `<data_dir>/worktrees/<short_id>` on branch `dingo/<short_id>`.
+/// A failure leaves neither behind.
 pub fn create_worktree(
     repo: &GitRepoInfo,
     data_dir: &Path,
@@ -194,17 +195,24 @@ pub fn create_worktree(
     let branch_name = format!("dingo/{short_id}");
 
     let worktree_str = worktree_path.to_string_lossy().into_owned();
+    let folder_was_taken = worktree_path.symlink_metadata().is_ok();
+    // On its own, because it fails when the branch exists: past it, the branch is ours.
     run_git(
         &repo.repo_root,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch_name,
-            &worktree_str,
-            &repo.base_commit,
-        ],
+        &["branch", &branch_name, &repo.base_commit],
     )?;
+    if let Err(err) = run_git(
+        &repo.repo_root,
+        &["worktree", "add", &worktree_str, &branch_name],
+    ) {
+        // Git drops a worktree it could not check out, but keeps one whose hook failed.
+        if !folder_was_taken && worktree_path.exists() {
+            let remove = ["worktree", "remove", "--force", &worktree_str];
+            let _ = run_git(&repo.repo_root, &remove);
+        }
+        let _ = run_git(&repo.repo_root, &["branch", "-D", &branch_name]);
+        return Err(err);
+    }
 
     Ok(WorktreeHandle {
         repo_root: repo.repo_root.clone(),
@@ -1358,6 +1366,66 @@ mod tests {
 
         assert!(repo_dir.0.join("feature.txt").exists());
         assert!(!handle.worktree_path.exists());
+    }
+
+    #[test]
+    fn a_failed_worktree_leaves_nothing_behind() {
+        let repo = TempDirGuard::new("dingo-wt-failed-repo");
+        let data = TempDirGuard::new("dingo-wt-failed-data");
+        let git = |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@local"];
+            run_git(&repo.0, &[&who[..], args].concat()).expect("git")
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.0.join("big.txt"), "big\n").expect("write file");
+        fs::write(repo.0.join(".gitattributes"), "*.txt filter=lfs\n").expect("write attributes");
+        git(&["config", "filter.lfs.clean", "cat"]);
+        git(&["config", "filter.lfs.smudge", "exit 1"]);
+        git(&["config", "filter.lfs.required", "true"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+        let info = detect_git_repo(&repo.0).expect("detect git repo");
+        let left = || {
+            let trees = git(&["worktree", "list", "--porcelain"]);
+            let trees = trees.lines().filter(|l| l.starts_with("worktree ")).count();
+            (git(&["branch", "--list", "dingo/*"]), trees)
+        };
+
+        create_worktree(&info, &data.0, "11111111-a").expect_err("no checkout");
+        assert_eq!(left(), (String::new(), 1), "after a failed checkout");
+
+        // Git keeps the finished worktree when only its hook fails.
+        git(&["config", "filter.lfs.smudge", "cat"]);
+        fs::create_dir_all(repo.0.join(".git/hooks")).expect("create hooks");
+        let hook = repo.0.join(".git/hooks/post-checkout");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+        }
+        create_worktree(&info, &data.0, "22222222-a").expect_err("hook failed");
+        assert_eq!(left(), (String::new(), 1), "after a failed hook");
+        assert!(!data.0.join("worktrees/22222222").exists());
+
+        // A branch or worktree that was there before is not this run's to remove.
+        fs::remove_file(&hook).expect("remove hook");
+        let first = create_worktree(&info, &data.0, "33333333-a").expect("create worktree");
+        create_worktree(&info, &data.0, "33333333-b").expect_err("the name is taken");
+        assert!(first.worktree_path.join("big.txt").exists());
+        assert_eq!(left().1, 2);
+        git(&[
+            "worktree",
+            "remove",
+            "--force",
+            &first.worktree_path.to_string_lossy(),
+        ]);
+        fs::create_dir_all(&first.worktree_path).expect("create folder");
+        fs::write(first.worktree_path.join("mine.txt"), "mine\n").expect("write file");
+        git(&["branch", "-D", &first.branch_name]);
+        create_worktree(&info, &data.0, "33333333-c").expect_err("the folder is taken");
+        assert!(first.worktree_path.join("mine.txt").exists());
+        assert_eq!(left(), (String::new(), 1), "after a taken folder");
     }
 
     #[test]
