@@ -2493,7 +2493,7 @@
     var ACCESS_KEY = 'dingo.botEditor';
 
     function takeAccessKey() {
-      var match = /^#bot-editor=([a-f0-9-]{36})$/.exec(window.location.hash);
+      var match = /^#bot-editor=([a-f0-9-]{36})$/i.exec(window.location.hash);
       if (!match) return false;
       history.replaceState(null, '', location.pathname + location.search);
       sessionStorage.setItem(ACCESS_KEY, match[1]);
@@ -2553,17 +2553,26 @@
       });
     }
 
-    /* An <img> request cannot carry the key, so load the bytes and show a blob. */
+    /* An <img> request cannot carry the key, so load the bytes and show a blob.
+       An image can be 10 MiB, so only the most recently shown ones stay cached,
+       and each blob URL lives only until its <img> has loaded. */
     var apiImages = new Map();
+    var API_IMAGES_MAX = 32;
     function setApiImage(img, url) {
-      if (!apiImages.has(url)) {
-        apiImages.set(url, apiFetch(url).then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          return r.blob();
-        }).then(function (blob) { return URL.createObjectURL(blob); }));
-      }
-      apiImages.get(url).then(function (src) { img.src = src; })
-        .catch(function () { apiImages.delete(url); /* The alt text stays visible. */ });
+      var blob = apiImages.get(url) || apiFetch(url).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.blob();
+      });
+      apiImages.delete(url);
+      apiImages.set(url, blob);
+      if (apiImages.size > API_IMAGES_MAX) apiImages.delete(apiImages.keys().next().value);
+      blob.then(function (bytes) {
+        var src = URL.createObjectURL(bytes);
+        var release = function () { URL.revokeObjectURL(src); };
+        img.addEventListener('load', release, { once: true });
+        img.addEventListener('error', release, { once: true });
+        img.src = src;
+      }).catch(function () { apiImages.delete(url); /* The alt text stays visible. */ });
     }
 
     /* -------------------------------------------------------------------
