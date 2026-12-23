@@ -4762,12 +4762,9 @@ fn execute_delete(
         ));
     }
 
-    let is_shared = match &run.worktree_path {
-        Some(wt) => store
-            .is_worktree_shared(&run.id, wt)
-            .map_err(|err| err.to_string())?,
-        None => false,
-    };
+    let is_shared = store
+        .worktree_shared_for_delete(&run)
+        .map_err(|err| err.to_string())?;
     crate::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -5814,6 +5811,40 @@ mod tests {
         execute_delete(&data, &broker, oldest, true).expect("delete oldest");
         assert!(!worktree.exists(), "nothing uses the worktree any more");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_delete_waits_for_a_child_working_in_the_worktree() {
+        let root = std::env::temp_dir().join(format!("dg-del-child-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let store = SqliteStore::open(&data.join("state.db")).expect("store");
+        let repo = add_queued_project(&root, "parent", &store);
+        let worktree = root.join("wt-parent");
+        // A child shares its parent's worktree but does not own it.
+        let mut child = sample_run("child", &repo);
+        child.parent_run_id = Some("parent".to_owned());
+        child.status = RunStatus::Running;
+        child.worktree_path = None;
+        child.branch_name = None;
+        child.base_branch = None;
+        store.insert_run(&child).expect("insert child");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        for moment in ["starting", "working"] {
+            let err = execute_delete(&data, &broker, "parent", true).expect_err(moment);
+            assert!(err.contains("child"), "{moment}: {err}");
+            assert!(worktree.exists(), "{moment}");
+            store
+                .set_last_exec_dir("child", &worktree)
+                .expect("set exec dir");
+        }
+
+        store
+            .transition_run_status("child", RunStatus::Cancelled, None, None)
+            .expect("finish child");
+        execute_delete(&data, &broker, "parent", true).expect("delete parent");
+        assert!(!worktree.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

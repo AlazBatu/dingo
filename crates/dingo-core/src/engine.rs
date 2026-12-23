@@ -4549,6 +4549,89 @@ mod tests {
     }
 
     #[test]
+    fn auto_merge_waits_on_every_turn_while_the_checks_are_unapproved() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let repo = TempDirGuard::new("dingo-unapproved-repo");
+        let data_dir = TempDirGuard::new("dingo-unapproved-data");
+        let who = ["-c", "user.name=tester", "-c", "user.email=tester@local"];
+        git_ok(&repo.0, &["init", "-b", "main"]);
+        git_ok(
+            &repo.0,
+            &[&who[..], &["commit", "--allow-empty", "-m", "init"]].concat(),
+        );
+        let worker = |file: &'static str| {
+            let done = AgentEvent::Completed { summary: None };
+            let mut worker = ScriptedAdapter::new(CliKind::OpenCode, vec![vec![done]]);
+            worker.write_file_on_call = Some((file, "from the worktree\n"));
+            worker
+        };
+        let unapproved = crate::config::VerifyConfig {
+            unapproved: vec!["true".to_owned()],
+            ..Default::default()
+        };
+        let options = RunOptions {
+            actor: ActorContext::user(),
+            project_root: repo.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "hunter".to_owned(),
+            prompt: "Add first.txt".to_owned(),
+            worker: CliKind::OpenCode,
+            reviewer: None,
+            merge_policy: MergePolicy::AutoMerge,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 80,
+            verify: unapproved.clone(),
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let first = execute_run(&store, &worker("first.txt"), None, &options, &mut |_| {})
+            .expect("first turn");
+        assert_eq!(first.status, RunStatus::ReadyForMerge);
+        assert!(!repo.0.join("first.txt").exists(), "merged unchecked work");
+
+        let follow_up = |file, verify| {
+            continue_run(
+                &store,
+                &first.id,
+                &worker(file),
+                None,
+                &ContinueOptions {
+                    data_dir: data_dir.0.clone(),
+                    follow_up_prompt: "Go on".to_owned(),
+                    reviewer: None,
+                    max_retries: 0,
+                    max_tool_calls: 80,
+                    context_window_tokens: 200_000,
+                    auto_compact_threshold_pct: 80,
+                    verify,
+                    role_instructions: None,
+                    reviewer_instructions: None,
+                    cancel_flag: None,
+                    permission_policy: PermissionPolicy::default(),
+                    approval_handler: None,
+                },
+                &mut |_| {},
+            )
+            .expect("follow-up turn")
+        };
+        let second = follow_up("second.txt", unapproved);
+        assert_eq!(second.status, RunStatus::ReadyForMerge);
+        assert!(!repo.0.join("second.txt").exists(), "merged unchecked work");
+
+        let approved = vec!["true".to_owned()].into();
+        assert_eq!(
+            follow_up("third.txt", approved).status,
+            RunStatus::Completed
+        );
+        assert!(repo.0.join("third.txt").exists(), "approved checks merge");
+    }
+
+    #[test]
     fn auto_merge_gate_is_implicit_only_for_admin_users() {
         assert_eq!(
             auto_merge_gate(&ActorContext::user()),

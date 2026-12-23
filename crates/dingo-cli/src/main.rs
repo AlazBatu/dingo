@@ -3986,6 +3986,16 @@ fn plan_worktree_sweep(
         else {
             continue;
         };
+        if let Some(active) = store.active_run_in_worktree(&run.id, wt)? {
+            items.push(SweepItem {
+                run_id: run.id.clone(),
+                project_root: run.project_root.clone(),
+                worktree_path: wt.clone(),
+                branch_name: branch.clone(),
+                blocked: Some(format!("run '{active}' is still working in it")),
+            });
+            continue;
+        }
         let is_shared = store.is_worktree_shared(&run.id, wt)?;
         match sweep_decision(&run.project_root, Some(wt), Some(branch), is_shared) {
             SweepDecision::Nothing => {}
@@ -4150,7 +4160,7 @@ fn handle_gc(
     for run in &kept_unmerged {
         let short = &run.id[..run.id.len().min(8)];
         println!(
-            "Keeping run {short} ({}): its worktree still holds unmerged or dirty work; merge it or run `dingo delete {short} --force`.",
+            "Keeping run {short} ({}): its worktree is in use or holds unmerged or dirty work; merge it or run `dingo delete {short} --force`.",
             run.status.as_str()
         );
     }
@@ -4160,7 +4170,7 @@ fn handle_gc(
             println!("No old finished runs or merged worktrees to prune (keeping newest {keep}).");
         } else {
             println!(
-                "Nothing to prune; {} run(s) kept because their worktrees hold unmerged or dirty work.",
+                "Nothing to prune; {} run(s) kept because their worktrees are in use or hold unmerged or dirty work.",
                 kept_unmerged.len()
             );
         }
@@ -4286,12 +4296,9 @@ fn handle_delete(
         }
     }
 
-    let is_shared = match &run.worktree_path {
-        Some(wt) => store
-            .is_worktree_shared(&run.id, wt)
-            .map_err(|e| e.to_string())?,
-        None => false,
-    };
+    let is_shared = store
+        .worktree_shared_for_delete(&run)
+        .map_err(|e| e.to_string())?;
     let removed_worktree = dingo_core::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -7111,6 +7118,81 @@ mod tests {
         let deletable_ids: Vec<&str> = deletable.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(deletable_ids, ["r3", "r4"]);
         assert!(kept.is_empty());
+    }
+
+    /// A merged, clean worktree at `<root>/wt` on `dingo/shared`, and a store next to it.
+    fn sweepable_worktree(root: &Path) -> (SqliteStore, RunRecord) {
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[&who[..], &["commit", "-q", "--allow-empty", "-m", "init"]].concat(),
+            &["worktree", "add", "-q", "-b", "dingo/shared", "../wt"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let mut owner = test_run_record("owner", RunStatus::Completed);
+        owner.project_root = repo;
+        owner.worktree_path = Some(root.join("wt"));
+        owner.branch_name = Some("dingo/shared".to_owned());
+        owner.base_branch = Some("main".to_owned());
+        let store = SqliteStore::open(&root.join("data/state.db")).expect("open store");
+        (store, owner)
+    }
+
+    #[test]
+    fn gc_keeps_a_worktree_shared_with_a_run_it_did_not_list() {
+        let root = env::temp_dir().join(format!("dg-gc-old-{}", uuid::Uuid::new_v4()));
+        let (store, owner) = sweepable_worktree(&root);
+        let mut oldest = owner.clone();
+        oldest.id = "oldest".to_owned();
+        store.insert_run(&oldest).expect("insert oldest");
+        let mut newest = owner.clone();
+        newest.created_at_ms += 1;
+        store.insert_run(&newest).expect("insert newest");
+
+        // `gc` reads the latest runs only; the older one still uses the worktree.
+        let listed = store.list_runs(1).expect("list runs");
+        assert_eq!(listed[0].id, "owner");
+        let sweep = plan_worktree_sweep(&store, &listed).expect("plan");
+        assert!(sweep.is_empty(), "{:?}", sweep_json(&sweep));
+
+        store.delete_run("oldest").expect("delete oldest");
+        let sweep = plan_worktree_sweep(&store, &listed).expect("plan");
+        assert_eq!(sweep_json(&sweep)[0]["action"], "remove");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_keeps_a_session_while_a_child_works_in_its_worktree() {
+        let root = env::temp_dir().join(format!("dg-gc-child-{}", uuid::Uuid::new_v4()));
+        let (store, owner) = sweepable_worktree(&root);
+        store.insert_run(&owner).expect("insert owner");
+        let mut child = test_run_record("child", RunStatus::Queued);
+        child.parent_run_id = Some("owner".to_owned());
+        store.insert_run(&child).expect("insert child");
+        store
+            .set_last_exec_dir("child", &root.join("wt"))
+            .expect("child runs in the worktree");
+
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("gc");
+        assert!(root.join("wt").exists(), "the child lost its worktree");
+        assert!(
+            store.get_run("owner").expect("get").is_some(),
+            "without its owner nothing would ever clean the worktree up"
+        );
+        store
+            .transition_run_status("child", RunStatus::Cancelled, None, None)
+            .expect("finish child");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("second gc");
+        assert!(!root.join("wt").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
