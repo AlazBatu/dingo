@@ -127,30 +127,113 @@ pub fn global_sandbox() -> SandboxConfig {
     THREAD_SANDBOX.with(|cell| cell.borrow().clone())
 }
 
-/// Toolchain cache directories that must stay writable in [`SandboxMode::WorkspaceWrite`] so
-/// `cargo`, `npm`, `gradle`, and friends can populate their caches without tripping the
-/// `file-write*` deny rule. Only entries that already exist under `home` are returned.
+/// Dependency caches that package managers fill during an ordinary build, as
+/// `(directory under home, entries)`. A row applies only when its directory exists.
 ///
-/// Note: `.local/share` as a whole is intentionally NOT included because Dingo stores its own
-/// runtime state (`state.db`, `dingo.sock`, and worktrees) under `~/.local/share/dingo`.
-pub fn default_toolchain_writable(home: &Path) -> Vec<PathBuf> {
-    const TOOLCHAIN_DIRS: &[&str] = &[
-        ".cargo",
-        ".rustup",
-        ".npm",
+/// Anything a shell, build tool, or updater runs from outside the sandbox must stay off this
+/// list: executables (`~/.cargo/bin`, `~/.npm/_npx`, uv tools, mise installs), toolchains
+/// (`~/.rustup`, Gradle distributions), and configuration or init scripts. Landlock cannot deny
+/// a path inside an allowed directory, so list the cache itself and never its parent.
+const DEPENDENCY_CACHES: &[(&str, &[&str])] = &[
+    (".npm", &["_cacache", "_logs"]),
+    (".gradle", &["caches", "daemon", "notifications"]),
+    (".m2", &["repository"]),
+    (".local/share/pnpm", &["store"]),
+    (
         ".cache",
-        ".gradle",
-        ".m2",
-        ".local/share/pnpm",
-        ".local/share/uv",
-        ".local/share/mise",
+        &[
+            "ccache",
+            "deno",
+            "go-build",
+            "golangci-lint",
+            "node-gyp",
+            "pip",
+            "pnpm",
+            "sccache",
+            "uv",
+            "yarn",
+        ],
+    ),
+    (".cache/pypoetry", &["artifacts", "cache"]),
+    (
         "Library/Caches",
-    ];
-    TOOLCHAIN_DIRS
+        &[
+            "CocoaPods",
+            "Mozilla.sccache",
+            "Yarn",
+            "ccache",
+            "deno",
+            "go-build",
+            "golangci-lint",
+            "node-gyp",
+            "org.swift.swiftpm",
+            "pip",
+            "pnpm",
+        ],
+    ),
+    ("Library/Caches/pypoetry", &["artifacts", "cache"]),
+];
+
+/// Returns the dependency caches a [`SandboxMode::WorkspaceWrite`] command may fill.
+pub fn default_toolchain_writable(home: &Path, cargo_home: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(cargo) = cargo_home.canonicalize() {
+        for dir in ["registry", "git"] {
+            paths.push(landlock_ready(cargo.join(dir), |p| std::fs::create_dir(p)));
+        }
+        for lock in [".package-cache", ".package-cache-mutate"] {
+            paths.push(landlock_ready(cargo.join(lock), |p| {
+                std::fs::File::create_new(p).map(drop)
+            }));
+        }
+    }
+    for (dir, entries) in DEPENDENCY_CACHES {
+        if let Ok(dir) = home.join(dir).canonicalize() {
+            for entry in *entries {
+                paths.push(landlock_ready(dir.join(entry), |p| std::fs::create_dir(p)));
+            }
+        }
+    }
+    paths.extend(gradle_lock_files(&home.join(".gradle")));
+    paths
+}
+
+/// Landlock grants only paths that exist and the parent stays read-only, so on Linux a missing
+/// cache is created here. Seatbelt matches by name and needs nothing on disk.
+fn landlock_ready(path: PathBuf, create: impl Fn(&Path) -> std::io::Result<()>) -> PathBuf {
+    if cfg!(target_os = "linux") && !path.exists() {
+        // A cache that cannot be created is simply not granted.
+        let _ = create(&path);
+    }
+    path
+}
+
+/// Gradle locks its installed distribution and native libraries on every start. Granting the
+/// existing lock files keeps `./gradlew` working while the files they guard stay read-only.
+fn gradle_lock_files(gradle: &Path) -> Vec<PathBuf> {
+    fn children(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+    }
+    // `wrapper/dists/<version>/<hash>/*.lck` and `native/<hash>/<platform>/*.lock`.
+    ["wrapper/dists", "native"]
         .iter()
-        .map(|rel| home.join(rel))
-        .filter(|path| path.exists())
+        .flat_map(|dir| children(gradle.join(dir)))
+        .flat_map(children)
+        .flat_map(children)
+        .filter(|path| path.extension().is_some_and(|e| e == "lck" || e == "lock"))
         .collect()
+}
+
+/// The directory `cargo` uses as its home: `CARGO_HOME` when set, `~/.cargo` otherwise.
+fn cargo_home(home: &Path) -> PathBuf {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".cargo"))
 }
 
 /// Expands a leading `~` or `~/` to `home`; anything else is returned unchanged.
@@ -167,11 +250,11 @@ pub fn expand_tilde(home: &Path, path: &str) -> PathBuf {
 
 /// Resolves the full extra-writable path list for a run: the user-configured
 /// `sandbox_extra_writable` entries (`~` expanded) plus, in [`SandboxMode::WorkspaceWrite`],
-/// the existing built-in toolchain cache directories.
+/// the built-in dependency caches.
 pub fn extra_writable_paths(home: &Path, configured: &[String], mode: SandboxMode) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = configured.iter().map(|s| expand_tilde(home, s)).collect();
     if mode == SandboxMode::WorkspaceWrite {
-        paths.extend(default_toolchain_writable(home));
+        paths.extend(default_toolchain_writable(home, &cargo_home(home)));
     }
     paths
 }
@@ -1098,29 +1181,23 @@ mod tests {
     }
 
     #[test]
-    fn default_toolchain_writable_returns_only_existing_dirs() {
+    fn default_toolchain_writable_skips_tools_that_are_not_installed() {
         let home = std::env::temp_dir().join(format!("dingo-sandbox-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".cargo")).expect("create .cargo");
-        std::fs::create_dir_all(home.join("Library/Caches")).expect("create Library/Caches");
+        std::fs::create_dir_all(home.join(".m2")).expect("create .m2");
+        std::fs::create_dir_all(home.join("cargo")).expect("create cargo home");
+        let home = home.canonicalize().expect("canonical home");
 
-        let dirs = default_toolchain_writable(&home);
-        let mut expected = vec![
-            home.join(".cargo"),
-            home.join(".rustup"),
-            home.join(".npm"),
-            home.join(".cache"),
-            home.join(".gradle"),
-            home.join(".m2"),
-            home.join(".local/share/pnpm"),
-            home.join(".local/share/uv"),
-            home.join(".local/share/mise"),
-            home.join("Library/Caches"),
-        ];
-        expected.retain(|p| p.exists());
-        assert_eq!(dirs, expected);
-        assert_eq!(dirs.len(), 2);
-        assert!(!dirs.contains(&home.join(".local/share")));
+        assert_eq!(
+            default_toolchain_writable(&home, &home.join("cargo")),
+            vec![
+                home.join("cargo/registry"),
+                home.join("cargo/git"),
+                home.join("cargo/.package-cache"),
+                home.join("cargo/.package-cache-mutate"),
+                home.join(".m2/repository"),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1173,17 +1250,18 @@ mod tests {
     fn extra_writable_paths_adds_toolchain_only_in_workspace_write() {
         let home = std::env::temp_dir().join(format!("dingo-sandbox-ew-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join(".cargo")).expect("create .cargo");
+        std::fs::create_dir_all(home.join(".m2")).expect("create .m2");
+        let home = home.canonicalize().expect("canonical home");
 
         let configured = vec!["~/extra".to_owned(), "/abs/other".to_owned()];
         let ww = extra_writable_paths(&home, &configured, SandboxMode::WorkspaceWrite);
         assert!(ww.contains(&home.join("extra")));
         assert!(ww.contains(&PathBuf::from("/abs/other")));
-        assert!(ww.contains(&home.join(".cargo")));
+        assert!(ww.contains(&home.join(".m2/repository")));
 
         let ro = extra_writable_paths(&home, &configured, SandboxMode::ReadOnly);
         assert!(ro.contains(&home.join("extra")));
-        assert!(!ro.contains(&home.join(".cargo")));
+        assert!(!ro.contains(&home.join(".m2/repository")));
 
         let _ = std::fs::remove_dir_all(&home);
     }
