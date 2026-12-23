@@ -242,6 +242,9 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
 
     let config_path = project_root.join(".dingo").join("config.toml");
     if config_path.exists() {
+        // With `/` on every system, because the project's config is shared.
+        let names: Vec<_> = wiki_rel.iter().map(|name| name.to_string_lossy()).collect();
+        let wiki_dir = toml::Value::from(names.join("/"));
         let before = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
         let mut raw = before.clone();
         if !raw.contains("[memory]") {
@@ -255,8 +258,7 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
                 raw.push('\n');
             }
             raw.push_str(&format!(
-                "\n[docs]\nenabled = true\nwiki_dir = \"{}\"\nauto_gate = true\ninstall_git_hook = {}\n",
-                wiki_rel.display(),
+                "\n[docs]\nenabled = true\nwiki_dir = {wiki_dir}\nauto_gate = true\ninstall_git_hook = {}\n",
                 install_hook && cfg.docs.install_git_hook
             ));
         }
@@ -849,6 +851,23 @@ mod tests {
         assert!(health.broken_links.is_empty());
         assert!(health.orphan_pages.is_empty());
         assert!(health.taxonomy_warnings.is_empty());
+    }
+
+    #[test]
+    fn the_config_stays_readable_whatever_the_wiki_is_called() {
+        let mut names = vec!["docs/wiki", "team's docs/wiki"];
+        if cfg!(unix) {
+            names.extend(["docs\\wiki", "the \"wiki\""]);
+        }
+        for name in names {
+            let dir = TempDirGuard::new("dingo-docs-name");
+            fs::create_dir_all(dir.0.join(".dingo")).expect("create .dingo");
+            let config = dir.0.join(".dingo/config.toml");
+            fs::write(&config, ProjectConfig::default_toml()).expect("write config");
+            init_project_docs(&dir.0, Some(name), false).expect("init docs");
+            let cfg = ProjectConfig::load_from_dir(&dir.0).expect("reload config");
+            assert_eq!(cfg.expect("config exists").docs.wiki_dir, name);
+        }
     }
 
     #[test]
