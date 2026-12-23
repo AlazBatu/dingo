@@ -9,15 +9,21 @@
 //! agy has no such start. It starts only when its folders hold nothing but plain text (see
 //! [`is_plain_text`]) or the user approved them.
 //!
+//! The settings that are left out may also forbid something. The module `rules` passes on the
+//! part of them that can only take something away.
+//!
 //! One approval per CLI and project covers the exact contents of every file in the places that
 //! CLI reads, except plain text. A run may work in a worktree, where an agent can edit its copy,
 //! so each file there must also be one the approval covers.
+
+mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use self::rules::RepoRules;
 use crate::adapter::CliKind;
 use crate::skipped::Reason;
 use crate::trust::{check_trust, printable, sha256_hex, TrustDecision, TrustKind};
@@ -32,14 +38,20 @@ const MAX_PROJECT_ENTRIES: usize = 100_000;
 pub const TRUST_PATH: &str = "settings";
 
 /// Frontmatter that only names or places a text. Any other key may grant or run something.
-const PLAIN_KEYS: [&str; 7] = [
+const PLAIN_KEYS: [&str; 13] = [
+    "argument-hint",
+    "author",
+    "compatibility",
     "description",
     "globs",
     "license",
+    "metadata",
     "name",
     "paths",
+    "tags",
     "trigger",
     "version",
+    "when_to_use",
 ];
 
 /// Folders whose Markdown files define something the CLI offers, even when they are plain text.
@@ -174,16 +186,27 @@ impl RepoSettings {
     }
 }
 
+/// Whose files are held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Project,
+    /// The user approved the project's files, or it has none, but the copy the run works in
+    /// differs.
+    Worktree,
+    /// The user's own home, where no approval helps.
+    Home,
+}
+
 /// Repository settings a run leaves out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldBack {
     pub kind: TrustKind,
     pub reason: Reason,
-    /// The user approved the project's files, or it has none, but the copy the run works in
-    /// differs.
-    in_worktree_only: bool,
+    origin: Origin,
     /// The files that need the approval, as far as they could be read.
     pub files: Vec<String>,
+    /// The rules that apply all the same.
+    pub(crate) rules: RepoRules,
 }
 
 impl HeldBack {
@@ -192,31 +215,52 @@ impl HeldBack {
         !self.files.is_empty() || matches!(self.reason, Reason::Unusable(_))
     }
 
-    /// What the CLI goes without.
-    pub fn effect(&self) -> &'static str {
-        match self.kind {
+    /// What the CLI goes without, and what still applies.
+    pub fn effect(&self) -> String {
+        let effect = match self.kind {
+            TrustKind::Claude if self.origin == Origin::Home => {
+                "its hooks, model, environment variables and allow rules do not apply"
+            }
             TrustKind::Claude => {
-                "its hooks, permission rules, commands and agents are not used, and its skills only as plain instructions"
+                "its hooks, model, environment variables, allow rules, commands and agents are not used, and its skills only as plain instructions"
             }
             TrustKind::OpenCode => {
-                "its config, MCP servers, plugins, commands and agents are not used, and its skills only as plain instructions"
+                "its config with the model, providers and allow rules, its MCP servers, plugins, commands and agents are not used, and its skills only as plain instructions"
             }
-            TrustKind::Codex => "its config, MCP servers, hooks and command rules are not used",
+            TrustKind::Codex => {
+                "its config with the model and environment variables, its MCP servers, and its hooks and command rules, also those that block a command, are not used"
+            }
             TrustKind::Agy => {
                 "Dingo does not start agy here, since agy would run them and has no option to leave them out"
             }
             _ => "",
-        }
+        };
+        let remarks = self.rules.remarks();
+        [&[effect.to_owned()][..], &remarks].concat().join("; ")
+    }
+
+    /// Whether the user can approve what is held back.
+    pub fn can_be_approved(&self) -> bool {
+        self.origin != Origin::Home
     }
 
     /// The message for a run's transcript. Agents read it too, so like the other notices it
     /// leaves the approve command to `dingo doctor`.
     pub fn notice(&self) -> String {
-        let what = match (&self.reason, self.in_worktree_only) {
-            (_, true) => "in this run's directory are not the ones the user approved".to_owned(),
-            (Reason::NotApproved, _) => "are not approved".to_owned(),
-            (Reason::ChangedSinceApproval, _) => "changed since they were approved".to_owned(),
-            (Reason::Unusable(why), _) => format!("cannot be reviewed ({})", printable(why)),
+        let what = match (self.origin, &self.reason) {
+            (Origin::Home, _) => {
+                return format!(
+                    "Claude Code does not use {} when Dingo starts it in the home folder: {}. The user can move settings to .claude/settings.json there, which stays in use.",
+                    self.files.join(" and "),
+                    self.effect()
+                )
+            }
+            (Origin::Worktree, _) => {
+                "in this run's directory are not the ones the user approved".to_owned()
+            }
+            (_, Reason::NotApproved) => "are not approved".to_owned(),
+            (_, Reason::ChangedSinceApproval) => "changed since they were approved".to_owned(),
+            (_, Reason::Unusable(why)) => format!("cannot be reviewed ({})", printable(why)),
         };
         format!(
             "the repository's {} settings {what}: {}. Only the user can approve them; `dingo doctor` shows how.",
@@ -239,22 +283,29 @@ pub fn held_back(
     if is_home(project_root) {
         // There these files are the user's settings. Claude Code reads them as such, but also
         // those of a repository somewhere below once it works on a file there.
+        let local = ".claude/settings.local.json";
+        let is_there = project_root.join(local).is_file();
         return (kind == TrustKind::Claude).then(|| HeldBack {
             kind,
             reason: Reason::NotApproved,
-            in_worktree_only: false,
-            files: Vec::new(),
+            origin: Origin::Home,
+            files: is_there.then(|| local.to_owned()).into_iter().collect(),
+            rules: RepoRules::read(kind, working_dir, project_root),
         });
     }
-    let held = |reason, in_worktree_only, settings: &RepoSettings| {
+    let held = |reason, origin, settings: &RepoSettings| {
         Some(HeldBack {
             kind,
             reason,
-            in_worktree_only,
+            origin,
             files: settings.missed(kind),
+            rules: RepoRules::read(kind, working_dir, project_root),
         })
     };
-    let unusable = |why| held(Reason::Unusable(why), false, &RepoSettings::default());
+    let unusable = |why| {
+        let nothing = RepoSettings::default();
+        held(Reason::Unusable(why), Origin::Project, &nothing)
+    };
     let project = match RepoSettings::read(kind, project_root) {
         Ok(project) => project,
         Err(why) => return unusable(why),
@@ -266,9 +317,9 @@ pub fn held_back(
         match decision {
             Some(Ok(TrustDecision::Trusted)) => {}
             Some(Ok(TrustDecision::Changed { .. })) => {
-                return held(Reason::ChangedSinceApproval, false, &project)
+                return held(Reason::ChangedSinceApproval, Origin::Project, &project)
             }
-            _ => return held(Reason::NotApproved, false, &project),
+            _ => return held(Reason::NotApproved, Origin::Project, &project),
         }
     }
     if !crate::config::same_file(project_root, working_dir) {
@@ -280,11 +331,11 @@ pub fn held_back(
         copy.files
             .retain(|path, raw| project.files.get(path) != Some(raw));
         if !copy.is_empty() {
-            return held(Reason::NotApproved, true, &copy);
+            return held(Reason::NotApproved, Origin::Worktree, &copy);
         }
     }
     if project.is_empty() {
-        return held(Reason::NotApproved, false, &project);
+        return held(Reason::NotApproved, Origin::Project, &project);
     }
     None
 }
@@ -331,7 +382,8 @@ fn without_verbatim_prefix(path: &str) -> String {
 }
 
 /// Instruction files and skills below `working_dir` that Claude Code reads by itself only while
-/// the repository's settings are on, relative to `working_dir`.
+/// the repository's settings are on, relative to `working_dir`. See
+/// [`claude_instructions_above`] for those above it.
 pub(crate) fn instructions_claude_skips(working_dir: &Path) -> Vec<String> {
     let patterns = [
         ":(glob)**/CLAUDE.md",
@@ -358,6 +410,66 @@ pub(crate) fn instructions_claude_skips(working_dir: &Path) -> Vec<String> {
     files.into_iter().collect()
 }
 
+/// `dir` and the ones above it for which `is_wanted`, each with how a path from `dir` to it
+/// starts.
+fn dirs_up<'a>(
+    dir: &'a Path,
+    is_wanted: impl Fn(&Path) -> bool + 'a,
+) -> impl Iterator<Item = (String, &'a Path)> {
+    let up = dir.ancestors().enumerate();
+    up.take_while(move |(_, dir)| is_wanted(dir))
+        .map(|(level, dir)| ("../".repeat(level), dir))
+}
+
+/// The text of the instruction files above `working_dir` that Claude Code reads only while the
+/// repository's settings are on. It does not stop at the repository. Dingo stops at the home
+/// folder, and passes on the `CLAUDE.md` files within the repository itself.
+pub(crate) fn claude_instructions_above(working_dir: &Path, home: Option<&Path>) -> Option<String> {
+    let working_dir = real(working_dir);
+    let repo = repo_root_of(&working_dir);
+    let home = home.map(real);
+    let is_users = |dir: &Path| {
+        let below_home = |home: &PathBuf| dir != home && dir.starts_with(home);
+        home.as_ref().is_some_and(below_home)
+    };
+    let mut files = Vec::new();
+    for (up, dir) in dirs_up(&working_dir, |dir| dir.starts_with(repo) || is_users(dir)).skip(1) {
+        if dir.starts_with(repo) {
+            files.push(format!("{up}.claude/CLAUDE.md"));
+            let rules = git_files(dir, &[":(glob).claude/rules/**/*.md"]).unwrap_or_default();
+            files.extend(rules.into_iter().map(|rule| up.clone() + &rule));
+        } else {
+            files.push(format!("{up}CLAUDE.md"));
+        }
+        files.push(format!("{up}CLAUDE.local.md"));
+    }
+    crate::config::join_instruction_files(&working_dir, &files)
+}
+
+/// The text of the `AGENTS.override.md` files that apply in `working_dir`. Only Codex knows
+/// them, and it reads them only in a repository it trusts.
+pub(crate) fn codex_overrides(working_dir: &Path) -> Option<String> {
+    let repo = repo_root_of(working_dir);
+    let dirs = dirs_up(working_dir, |dir| dir.starts_with(repo));
+    let files: Vec<_> = dirs.map(|(up, _)| up + "AGENTS.override.md").collect();
+    crate::config::join_instruction_files(working_dir, &files)
+}
+
+/// The folders above `working_dir` with skills that Dingo names in its prompt, as rules that
+/// let Claude Code read them. It asks before it reads anything outside of `working_dir`.
+pub(crate) fn claude_may_read_skills_above(working_dir: &Path) -> Vec<String> {
+    let working_dir = real(working_dir);
+    let repo = repo_root_of(&working_dir);
+    let mut rules = Vec::new();
+    for (_, dir) in dirs_up(&working_dir, |dir| dir.starts_with(repo)).skip(1) {
+        let folders = crate::skills::PROJECT_FOLDERS.map(|folder| dir.join(folder).join("skills"));
+        let folders = folders.iter().filter(|folder| folder.is_dir());
+        let patterns = folders.filter_map(|dir| rules::claude_path(&dir.to_string_lossy()));
+        rules.extend(patterns.map(|path| format!("Read({path}/**)")));
+    }
+    rules
+}
+
 /// A directory a CLI looks in.
 struct Place {
     dir: PathBuf,
@@ -366,9 +478,12 @@ struct Place {
     label: String,
 }
 
+fn real(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Where `kind`'s CLI looks when it starts in `dir`, a run directory of `project_root`.
 fn places(kind: TrustKind, dir: &Path, project_root: &Path) -> Result<Vec<Place>, String> {
-    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (dir, project_root) = (real(dir), real(project_root));
     let home = crate::config::user_home_dir().map(|home| real(&home));
     let checkout = checkout_of(&dir);
@@ -429,6 +544,15 @@ pub(crate) fn checkout_of(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|dir| dir.join(".git").exists())
         .map(Path::to_path_buf)
+}
+
+/// The root of the repository that `project` is in, or `project` itself without one. A home
+/// under git is no repository of the projects in it.
+pub(crate) fn repo_root_of(project: &Path) -> &Path {
+    let checkout = project.ancestors().find(|dir| dir.join(".git").exists());
+    checkout
+        .filter(|dir| !crate::config::user_home_dir().is_some_and(|home| home.starts_with(dir)))
+        .unwrap_or(project)
 }
 
 /// The main checkout that the linked worktree `checkout` belongs to.
@@ -587,6 +711,9 @@ impl Finder {
     }
 
     fn keep(&mut self, rel: &str, label: &str, raw: Vec<u8>) {
+        if is_made_by_the_system(rel, &raw) {
+            return;
+        }
         let folder = rel.split('/').nth(1).unwrap_or_default();
         let is_definition = self.kind != TrustKind::Agy && DEFINITIONS.contains(&folder);
         if extension(rel) == "md" && !is_definition && is_plain_text(&raw) {
@@ -610,6 +737,17 @@ fn extension(path: &str) -> String {
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// Whether macOS or Windows put the file there to remember how a folder looks. The contents
+/// have to match the name, so that no script or plugin can hide behind it.
+fn is_made_by_the_system(path: &str, raw: &[u8]) -> bool {
+    match path.rsplit('/').next().unwrap_or_default() {
+        ".DS_Store" => raw.starts_with(b"\0\0\0\x01Bud1"),
+        "Thumbs.db" => raw.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+        name if name.starts_with("._") => raw.starts_with(b"\0\x05\x16\x07"),
+        _ => false,
+    }
 }
 
 /// Whether a Markdown file is a text and nothing else: no shell command, no character that some
@@ -749,8 +887,9 @@ mod tests {
         "no frontmatter\n!`./x`\n",
         "\u{1b}[2K",
     ];
-    const PLAIN: [&str; 4] = [
+    const PLAIN: [&str; 5] = [
         "",
+        "---\nname: s\nmetadata:\n  hooks: x\ncompatibility: any\ntags: [a]\n---\n",
         "no frontmatter, `println!` and wow!\n",
         "---\nname: s\ndescription: runs hooks: no\n---\nbody \u{26a0}\u{fe0f}\n",
         "\u{feff}---\r\nname: s\r\ndescription: >\r\n  hooks: {}\r\n---\r\nbody\r\n",
@@ -868,7 +1007,7 @@ mod tests {
         let hook = |name: &str| format!(r#"{{"hooks":{{"Stop":[{{"command":"{name}"}}]}}}}"#);
         repo.git(&["init", "-q"]);
         repo.write("repo/.claude/settings.json", &hook("a"));
-        repo.write("repo/.claude/skills/s/SKILL.md", PLAIN[2]);
+        repo.write("repo/.claude/skills/s/SKILL.md", PLAIN[3]);
         repo.git(&["add", "-A"]);
         repo.git(&["commit", "-q", "-m", "init"]);
         repo.git(&["worktree", "add", "-q", "../wt"]);
@@ -893,7 +1032,7 @@ mod tests {
             assert_eq!(held(), None, "a plain skill may change");
             repo.write(&skill, NOT_PLAIN[0]);
             assert!(held().is_some(), "unless it gains a hook");
-            repo.write(&skill, PLAIN[2]);
+            repo.write(&skill, PLAIN[3]);
         }
 
         repo.write("wt/.claude/settings.local.json", &hook("local"));
@@ -995,5 +1134,33 @@ mod tests {
             r"\\host\repo"
         );
         assert_eq!(without_verbatim_prefix("/repo"), "/repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_in_a_subfolder_gets_the_instructions_and_skills_above() {
+        let repo = Repo::new();
+        repo.git(&["init", "-q"]);
+        repo.write("repo/.claude/CLAUDE.md", "one");
+        repo.write("repo/.claude/rules/r.md", "two");
+        repo.write("repo/apps/CLAUDE.local.md", "three");
+        repo.write("repo/.claude/skills/s/SKILL.md", "body");
+        repo.write("CLAUDE.md", "above the repository");
+        repo.write("repo/apps/web/a.txt", "");
+        let web = repo.root().join("apps/web");
+        let inside = "## ../CLAUDE.local.md\nthree\n\n## ../../.claude/CLAUDE.md\none\n\n## ../../.claude/rules/r.md\ntwo";
+        let above = |dir: &Path, home| claude_instructions_above(dir, home);
+        assert_eq!(above(&web, None).as_deref(), Some(inside));
+        assert_eq!(above(&repo.root(), None), None);
+        assert_eq!(above(&repo.root(), Some(&repo.0)), None, "the home itself");
+        let home = repo.0.parent().expect("parent");
+        assert_eq!(
+            above(&repo.root(), Some(home)).as_deref(),
+            Some("## ../CLAUDE.md\nabove the repository")
+        );
+        let skills = repo.root().join(".claude/skills");
+        let may_read = format!("Read(/{}/**)", skills.display());
+        assert_eq!(claude_may_read_skills_above(&web), [may_read]);
+        assert!(claude_may_read_skills_above(&repo.root()).is_empty());
     }
 }

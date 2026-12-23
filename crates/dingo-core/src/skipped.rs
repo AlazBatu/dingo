@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::cli_settings::{held_back, HeldBack};
+use crate::cli_settings::held_back;
 use crate::config::ProjectConfig;
 use crate::hooks::{HooksConfig, SkippedProjectHooks};
 use crate::mcp::{discover_runnable_mcp_servers_with, SkippedMcpServer};
@@ -148,7 +148,7 @@ pub fn skipped_in(project_root: &Path, home_dir: Option<&Path>, data_dir: &Path)
     found.extend(servers.iter().map(Skipped::from));
     found.extend(TrustKind::VENDOR_CLIS.into_iter().filter_map(|kind| {
         let held = held_back(kind, project_root, project_root, Some(data_dir))
-            .filter(HeldBack::is_noticeable)?;
+            .filter(|held| held.is_noticeable() && held.can_be_approved())?;
         let mut names: Vec<String> = held
             .files
             .iter()
@@ -161,7 +161,7 @@ pub fn skipped_in(project_root: &Path, home_dir: Option<&Path>, data_dir: &Path)
         Some(Skipped {
             subject: Subject::Cli(kind),
             effect: match names.as_slice() {
-                [] => held.effect().to_owned(),
+                [] => held.effect(),
                 names => format!("{} ({})", held.effect(), names.join(", ")),
             },
             reason: held.reason,

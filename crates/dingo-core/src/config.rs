@@ -2509,10 +2509,15 @@ pub fn load_project_context(project_root: &Path) -> Option<String> {
     for level in 1..=above {
         files.extend(["AGENTS.md", "CLAUDE.md"].map(|name| "../".repeat(level) + name));
     }
+    join_instruction_files(project_root, &files)
+}
+
+/// The text of those `files` that exist, by path relative to `dir`, each under its name and
+/// clipped to [`MAX_PROJECT_CONTEXT_BYTES`] together.
+pub(crate) fn join_instruction_files(dir: &Path, files: &[String]) -> Option<String> {
     let mut sections = Vec::new();
     for rel in files {
-        let path = project_root.join(&rel);
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = fs::read_to_string(dir.join(rel)) else {
             continue;
         };
         let (sanitized, _) = crate::security::strip_invisible_unicode(&raw);
