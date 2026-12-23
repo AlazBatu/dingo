@@ -8,7 +8,7 @@
 
 Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel git worktrees — controlled from a native Desktop app, a loopback Web UI, a Rust TUI, or the CLI.
 
-[![Beta Release](https://img.shields.io/github/v/release/AlazBatu/dingo?include_prereleases&style=flat-square&color=f59e0b&label=beta)](https://github.com/AlazBatu/dingo/releases/tag/v0.1.0-beta.1)
+[![Beta Release](https://img.shields.io/github/v/release/AlazBatu/dingo?include_prereleases&style=flat-square&color=f59e0b&label=beta)](https://github.com/AlazBatu/dingo/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/AlazBatu/dingo/ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=ci)](https://github.com/AlazBatu/dingo/actions/workflows/ci.yml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1f2937?style=flat-square)](#install)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563eb?style=flat-square)](LICENSE-MIT)
@@ -84,7 +84,7 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
 
 ### Desktop App (Beta — No Rust Required)
 
-Download the installer for your platform from [**GitHub Releases (`v0.1.0-beta.1`)**](https://github.com/AlazBatu/dingo/releases/tag/v0.1.0-beta.1):
+Download the installer for your platform from [**GitHub Releases (`v0.1.1`)**](https://github.com/AlazBatu/dingo/releases/tag/v0.1.1):
 
 - **macOS (Apple Silicon):** Open `dingo-desktop-*-macos-arm64-unsigned.dmg` and drag **Dingo.app** to **Applications**.
   - Unsigned beta note: if macOS Gatekeeper blocks first launch, run `xattr -cr /Applications/Dingo.app` or allow it in **System Settings → Privacy & Security → Open Anyway**.

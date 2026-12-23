@@ -499,13 +499,13 @@ class PackageHelperTests(unittest.TestCase):
             values = dict(
                 line.split("=", 1) for line in output.read_text().splitlines()
             )
-            self.assertEqual(values["version"], "0.1.0")
+            self.assertEqual(values["version"], "0.1.1")
             self.assertEqual(values["platform"], "macos")
             self.assertEqual(values["arch"], "arm64")
             self.assertEqual(values["desktop_signed"], "true")
             self.assertEqual(
                 values["cli_archive"],
-                "dingo-cli-0.1.0-rc1-macos-arm64-unsigned.tar.gz",
+                "dingo-cli-0.1.1-rc1-macos-arm64-unsigned.tar.gz",
             )
             unsigned_output = Path(raw) / "unsigned"
             self.assertEqual(
