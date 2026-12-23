@@ -660,7 +660,7 @@ pub(super) fn models_root() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("DINGO_MODELS_DIR") {
         return Some(PathBuf::from(custom));
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = crate::home_dir()?;
     #[cfg(target_os = "macos")]
     {
         Some(home.join("Library/Application Support/Dingo/Models"))
@@ -829,7 +829,7 @@ pub(super) fn save_custom_words_api(body: &str) -> (u16, String) {
         return (400, json_error("Missing words"));
     };
     let Some(root) = models_root() else {
-        return (503, json_error("HOME directory unavailable"));
+        return (503, json_error("Home folder not found"));
     };
     if let Err(e) = fs::create_dir_all(&root) {
         return (
@@ -905,11 +905,11 @@ pub(super) fn is_known_stt_lang(code: &str) -> bool {
 }
 
 fn supertonic_cache_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/supertonic3"))
+    Some(crate::home_dir()?.join(".cache/supertonic3"))
 }
 
 fn supertonic_venv_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = crate::home_dir()?;
     #[cfg(target_os = "macos")]
     {
         Some(home.join("Library/Application Support/Dingo/tts-venv"))
@@ -917,6 +917,15 @@ fn supertonic_venv_dir() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     {
         Some(home.join(".local/share/dingo/tts-venv"))
+    }
+}
+
+/// The interpreter inside a venv: `Scripts\python.exe` on Windows, `bin/python` elsewhere.
+pub(super) fn venv_python(venv: &Path) -> PathBuf {
+    if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
     }
 }
 
@@ -1172,8 +1181,8 @@ fn install_direct_asset(root: &Path, asset: &DirectAssetSpec, force: bool) -> Re
 const SUPERTONIC_REQUIREMENT: &str = "supertonic==1.3.1";
 
 fn install_supertonic() -> Result<(), String> {
-    let venv = supertonic_venv_dir().ok_or_else(|| "HOME directory is not set".to_owned())?;
-    let py = venv.join("bin/python");
+    let venv = supertonic_venv_dir().ok_or_else(|| "Home folder not found".to_owned())?;
+    let py = venv_python(&venv);
     if !py.is_file() {
         let parent = venv
             .parent()
@@ -1239,7 +1248,7 @@ pub(super) fn start_install(body: &str) -> (u16, String) {
         return (404, json_error("Unknown voice pack"));
     };
     let Some(root) = models_root() else {
-        return (503, json_error("HOME directory unavailable"));
+        return (503, json_error("Home folder not found"));
     };
 
     if let Ok(mut map) = jobs().lock() {
@@ -1326,7 +1335,7 @@ pub(super) fn remove_pack(body: &str) -> (u16, String) {
         }
     }
     let Some(root) = models_root() else {
-        return (503, json_error("HOME directory unavailable"));
+        return (503, json_error("Home folder not found"));
     };
 
     match spec.install {

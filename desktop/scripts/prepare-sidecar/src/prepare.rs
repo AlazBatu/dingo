@@ -27,16 +27,16 @@ pub fn host_triple() -> Result<String, String> {
     let output = Command::new(&rustc)
         .arg("-vV")
         .output()
-        .map_err(|error| format!("rustc çalıştırılamadı: {error}"))?;
+        .map_err(|error| format!("Could not run rustc: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "rustc -vV başarısız oldu: {}",
+            "rustc -vV failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_host_triple(&stdout)
-        .ok_or_else(|| "rustc -vV çıktısında host hedef üçlüsü bulunamadı.".to_owned())
+        .ok_or_else(|| "No host target triple in rustc -vV output.".to_owned())
 }
 
 pub const PLACEHOLDER_MARKER: &str = "DINGO_SIDECAR_PLACEHOLDER";
@@ -55,15 +55,19 @@ pub fn clean_stale_sidecars(binaries_dir: &Path, keep: Option<&str>) -> Result<(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(format!(
-                "{} dizini okunamadı: {error}",
+                "Could not read directory {}: {error}",
                 binaries_dir.display()
             ))
         }
     };
 
     for entry in entries {
-        let entry = entry
-            .map_err(|error| format!("{} dizini okunamadı: {error}", binaries_dir.display()))?;
+        let entry = entry.map_err(|error| {
+            format!(
+                "Could not read directory {}: {error}",
+                binaries_dir.display()
+            )
+        })?;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -76,7 +80,7 @@ pub fn clean_stale_sidecars(binaries_dir: &Path, keep: Option<&str>) -> Result<(
         }
         if path.is_file() || path.is_symlink() {
             fs::remove_file(&path).map_err(|error| {
-                format!("Eski sidecar kaldırılamadı ({}): {error}", path.display())
+                format!("Could not remove old sidecar ({}): {error}", path.display())
             })?;
         }
     }
@@ -158,21 +162,25 @@ pub fn sidecar_is_fresh(desktop_dir: &Path, target: &str) -> bool {
 #[allow(dead_code)]
 pub fn write_debug_placeholder(desktop_dir: &Path, target: &str) -> Result<PathBuf, String> {
     let binaries_dir = desktop_dir.join("binaries");
-    fs::create_dir_all(&binaries_dir)
-        .map_err(|error| format!("{} dizini oluşturulamadı: {error}", binaries_dir.display()))?;
+    fs::create_dir_all(&binaries_dir).map_err(|error| {
+        format!(
+            "Could not create directory {}: {error}",
+            binaries_dir.display()
+        )
+    })?;
     clean_stale_sidecars(&binaries_dir, None)?;
     let dest = binaries_dir.join(sidecar_file_name(target));
     let dest_name = dest
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("Geçersiz sidecar hedefi: {}", dest.display()))?;
+        .ok_or_else(|| format!("Invalid sidecar destination: {}", dest.display()))?;
     let tmp = binaries_dir.join(format!(".{dest_name}.tmp-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
 
     #[cfg(unix)]
     let contents = format!(
-        "#!/bin/sh\n# {PLACEHOLDER_MARKER}\necho 'Dingo CLI sidecar henüz derlenmedi. \
-         desktop/scripts/prepare-sidecar çalıştırın veya DINGO_BIN ayarlayın.' >&2\nexit 127\n"
+        "#!/bin/sh\n# {PLACEHOLDER_MARKER}\necho 'Dingo CLI sidecar is not built yet. \
+         Run desktop/scripts/prepare-sidecar or set DINGO_BIN.' >&2\nexit 127\n"
     );
     #[cfg(not(unix))]
     let contents = format!("# {PLACEHOLDER_MARKER}\n");
@@ -180,7 +188,7 @@ pub fn write_debug_placeholder(desktop_dir: &Path, target: &str) -> Result<PathB
     fs::write(&tmp, contents.as_bytes()).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!(
-            "Geliştirme sidecar'ı yazılamadı ({}): {error}",
+            "Could not write the development sidecar ({}): {error}",
             tmp.display()
         )
     })?;
@@ -189,13 +197,16 @@ pub fn write_debug_placeholder(desktop_dir: &Path, target: &str) -> Result<PathB
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|error| {
             let _ = fs::remove_file(&tmp);
-            format!("Sidecar izni ayarlanamadı ({}): {error}", tmp.display())
+            format!(
+                "Could not set sidecar permissions ({}): {error}",
+                tmp.display()
+            )
         })?;
     }
     fs::rename(&tmp, &dest).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!(
-            "Geliştirme sidecar'ı yerleştirilemedi ({}): {error}",
+            "Could not install the development sidecar ({}): {error}",
             dest.display()
         )
     })?;
@@ -206,28 +217,32 @@ pub fn write_debug_placeholder(desktop_dir: &Path, target: &str) -> Result<PathB
 pub fn prepare_sidecar(desktop_dir: &Path, target: &str) -> Result<PathBuf, String> {
     let target = target.trim();
     if target.is_empty() {
-        return Err("Hedef üçlü (target triple) boş olamaz.".to_owned());
+        return Err("Target triple cannot be empty.".to_owned());
     }
     if target.starts_with("universal-") {
         return Err(format!(
-            "Evrensel paketleme (`{target}`) desteklenmiyor; her platform/mimari için ayrı \
-             `cargo tauri build --target <triple>` çalıştırın."
+            "Universal packaging (`{target}`) is not supported. Run a separate \
+             `cargo tauri build --target <triple>` for each platform and architecture."
         ));
     }
 
     let root = desktop_dir
         .parent()
-        .ok_or_else(|| format!("{} için üst dizin bulunamadı.", desktop_dir.display()))?;
+        .ok_or_else(|| format!("No parent directory for {}.", desktop_dir.display()))?;
     if !root.join("Cargo.toml").is_file() || !root.join("crates/dingo-cli").is_dir() {
         return Err(format!(
-            "Dingo çalışma alanı bulunamadı: {} (desktop/ klasörü depo kökünün altında olmalı).",
+            "Dingo workspace not found: {} (desktop/ must sit directly under the repository root).",
             root.display()
         ));
     }
 
     let binaries_dir = desktop_dir.join("binaries");
-    fs::create_dir_all(&binaries_dir)
-        .map_err(|error| format!("{} dizini oluşturulamadı: {error}", binaries_dir.display()))?;
+    fs::create_dir_all(&binaries_dir).map_err(|error| {
+        format!(
+            "Could not create directory {}: {error}",
+            binaries_dir.display()
+        )
+    })?;
 
     // Never leave a previous build's binary behind if this build fails.
     clean_stale_sidecars(&binaries_dir, None)?;
@@ -247,13 +262,13 @@ pub fn prepare_sidecar(desktop_dir: &Path, target: &str) -> Result<PathBuf, Stri
         .arg(target);
     let status = command.status().map_err(|error| {
         format!(
-            "cargo başlatılamadı ({}): {error}",
+            "Could not start cargo ({}): {error}",
             Path::new(&cargo).display()
         )
     })?;
     if !status.success() {
         return Err(format!(
-            "Dingo CLI derlenemedi: cargo build --release -p dingo-cli --target {target}"
+            "Dingo CLI build failed: cargo build --release -p dingo-cli --target {target}"
         ));
     }
 
@@ -263,27 +278,23 @@ pub fn prepare_sidecar(desktop_dir: &Path, target: &str) -> Result<PathBuf, Stri
         "dingo"
     };
     let built = target_dir.join(target).join("release").join(built_name);
-    let metadata = fs::metadata(&built).map_err(|error| {
-        format!(
-            "Derlenen Dingo CLI bulunamadı ({}): {error}",
-            built.display()
-        )
-    })?;
+    let metadata = fs::metadata(&built)
+        .map_err(|error| format!("Built Dingo CLI not found ({}): {error}", built.display()))?;
     if metadata.len() == 0 {
-        return Err(format!("Derlenen Dingo CLI boş: {}", built.display()));
+        return Err(format!("Built Dingo CLI is empty: {}", built.display()));
     }
 
     let dest = binaries_dir.join(sidecar_file_name(target));
     let dest_name = dest
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("Geçersiz sidecar hedefi: {}", dest.display()))?;
+        .ok_or_else(|| format!("Invalid sidecar destination: {}", dest.display()))?;
     let tmp = binaries_dir.join(format!(".{dest_name}.tmp-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     fs::copy(&built, &tmp).map_err(|error| {
         let _ = fs::remove_file(&tmp);
         format!(
-            "Dingo CLI kopyalanamadı ({} -> {}): {error}",
+            "Could not copy Dingo CLI ({} -> {}): {error}",
             built.display(),
             tmp.display()
         )
@@ -295,7 +306,7 @@ pub fn prepare_sidecar(desktop_dir: &Path, target: &str) -> Result<PathBuf, Stri
         if let Err(error) = fs::set_permissions(&tmp, permissions) {
             let _ = fs::remove_file(&tmp);
             return Err(format!(
-                "Sidecar çalıştırma izni ayarlanamadı ({}): {error}",
+                "Could not make the sidecar executable ({}): {error}",
                 tmp.display()
             ));
         }
@@ -303,7 +314,7 @@ pub fn prepare_sidecar(desktop_dir: &Path, target: &str) -> Result<PathBuf, Stri
     if let Err(error) = fs::rename(&tmp, &dest) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
-            "Sidecar yerleştirilemedi ({}): {error}",
+            "Could not install the sidecar ({}): {error}",
             dest.display()
         ));
     }

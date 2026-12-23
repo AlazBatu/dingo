@@ -8,8 +8,8 @@ terminates the child process tree.
 Packaged users do not need `dingo` on `PATH` and do not need to set `DINGO_BIN`:
 the app ships the CLI for its own target triple and resolves it next to its own
 executable. The startup screen follows the system appearance, shows actionable
-errors in Turkish, supports Retry, copies diagnostics, and exposes server output
-under **Teknik ayrıntılar**.
+errors in English, supports Retry, copies diagnostics, and exposes server output
+under **Technical details**.
 
 ## Requirements
 
@@ -90,8 +90,8 @@ server output tail.
 `desktop/dist/index.html` is embedded in the binary. It shows a lightweight
 native-style startup surface (system light/dark appearance, reduced-motion and
 increased-contrast support), polls `startup_status`, and on failure shows the
-message, a concrete next step, **Yeniden Dene** (`retry_start`), **Tanılamayı
-Kopyala**, and a collapsible technical details pane. Keyboard focus moves to
+message, a concrete next step, **Retry** (`retry_start`), **Copy
+diagnostics**, and a collapsible technical details pane. Keyboard focus moves to
 Retry when an error appears; all controls have visible focus rings.
 
 ## Run in development

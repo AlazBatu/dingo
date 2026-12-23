@@ -36,7 +36,7 @@ impl BinarySource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Override => "DINGO_BIN",
-            Self::Bundled => "uygulamaya gömülü",
+            Self::Bundled => "bundled with the app",
             Self::Path => "PATH",
         }
     }
@@ -124,30 +124,30 @@ fn is_placeholder_file(path: &Path) -> bool {
 fn placeholder_failure(path: &Path) -> Failure {
     Failure::new(
         format!(
-            "Dingo CLI geliştirme yer tutucusu henüz gerçek ikiliyle değiştirilmedi: {}",
+            "Dingo CLI is still the development placeholder, not a real binary: {}",
             path.display()
         ),
-        "Geliştirme için DINGO_BIN ayarlayın veya `cargo run --manifest-path \
-         desktop/scripts/prepare-sidecar/Cargo.toml` çalıştırıp yeniden deneyin. Paketlenmiş \
-         uygulamada bu dosya gerçek dingo ikilisi olmalıdır.",
+        "For development, set DINGO_BIN or run `cargo run --manifest-path \
+         desktop/scripts/prepare-sidecar/Cargo.toml`, then retry. In a packaged app this \
+         file must be the real dingo binary.",
     )
 }
 
 fn override_failure(message: impl Into<String>) -> Failure {
     Failure::new(
         message,
-        "DINGO_BIN değişkenini kaldırın veya geçerli bir `dingo` ikilisi yoluna ayarlayın.",
+        "Unset DINGO_BIN or point it to a valid `dingo` binary.",
     )
 }
 
 fn missing_binary_failure(bundled_path: Option<&Path>) -> Failure {
     let expected = bundled_path
-        .map(|path| format!(" Beklenen paket konumu: {}", path.display()))
+        .map(|path| format!(" Expected bundle location: {}", path.display()))
         .unwrap_or_default();
     Failure::new(
-        format!("Dingo CLI (dingo) bulunamadı.{expected}"),
-        "Uygulama paketi eksik veya bozuk olabilir; uygulamayı yeniden yükleyin. Kaynaktan \
-         çalıştırıyorsanız `dingo` ikilisini PATH'e ekleyin veya DINGO_BIN ile tam yolunu belirtin.",
+        format!("Dingo CLI (dingo) not found.{expected}"),
+        "The app package may be incomplete or damaged. Reinstall the app. If running from \
+         source, add `dingo` to PATH or set DINGO_BIN to its full path.",
     )
 }
 
@@ -160,7 +160,7 @@ pub fn resolve_binary(
         let raw_text = raw.to_string_lossy();
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
-            return Err(override_failure("DINGO_BIN boş olamaz."));
+            return Err(override_failure("DINGO_BIN cannot be empty."));
         }
         let path = PathBuf::from(trimmed);
         if is_executable_file(&path) {
@@ -170,7 +170,7 @@ pub fn resolve_binary(
             return Ok(ResolvedBinary::new(path, BinarySource::Override));
         }
         return Err(override_failure(format!(
-            "DINGO_BIN ile verilen dosya bulunamadı veya çalıştırılamıyor: {}",
+            "DINGO_BIN file not found or not executable: {}",
             path.display()
         )));
     }
@@ -434,7 +434,7 @@ pub fn web_url(port: u16) -> String {
 pub fn normalize_web_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("DINGO_WEB_URL boş olamaz.".to_owned());
+        return Err("DINGO_WEB_URL cannot be empty.".to_owned());
     }
 
     let candidate = if trimmed.contains("://") {
@@ -444,19 +444,19 @@ pub fn normalize_web_url(raw: &str) -> Result<String, String> {
     };
 
     let parsed = tauri::Url::parse(&candidate)
-        .map_err(|error| format!("DINGO_WEB_URL ayrıştırılamadı: {error}"))?;
+        .map_err(|error| format!("Could not parse DINGO_WEB_URL: {error}"))?;
 
     match parsed.scheme() {
         "http" | "https" => {}
         other => {
             return Err(format!(
-                "DINGO_WEB_URL yalnızca http veya https olabilir (verilen: {other})."
+                "DINGO_WEB_URL must be http or https (got: {other})."
             ));
         }
     }
 
     if parsed.host_str().is_none() {
-        return Err("DINGO_WEB_URL bir sunucu adı içermiyor.".to_owned());
+        return Err("DINGO_WEB_URL has no host name.".to_owned());
     }
 
     Ok(parsed.to_string())
@@ -514,9 +514,9 @@ pub fn classify_spawn_error(error: &io::Error, binary: &Path, source: BinarySour
 
     if is_format_error {
         return Failure::new(
-            format!("Dingo CLI bu bilgisayarın mimarisiyle uyumlu değil veya bozuk: {display}"),
-            "Bu bilgisayar ve işletim sistemi için doğru Dingo paketini yeniden yükleyin. \
-             Kaynaktan çalıştırıyorsanız `dingo` ikilisini bu makine için yeniden derleyin.",
+            format!("Dingo CLI is damaged or not compatible with this computer: {display}"),
+            "Reinstall the Dingo package built for this computer and OS. If running from \
+             source, rebuild `dingo` for this machine.",
         );
     }
 
@@ -524,45 +524,40 @@ pub fn classify_spawn_error(error: &io::Error, binary: &Path, source: BinarySour
         io::ErrorKind::NotFound => {
             let hint = match source {
                 BinarySource::Bundled => {
-                    "Uygulama paketindeki dingo ikilisi eksik veya taşınmış. Uygulamayı \
-                     yeniden yükleyin."
+                    "The bundled dingo binary is missing or was moved. Reinstall the app."
                 }
                 BinarySource::Override => {
-                    "DINGO_BIN ile verilen dosyanın var olduğunu kontrol edin veya değişkeni \
-                     kaldırın."
+                    "Check that the DINGO_BIN file exists, or unset the variable."
                 }
-                BinarySource::Path => {
-                    "`dingo` ikilisini PATH'e ekleyin veya geliştirme için DINGO_BIN ayarlayın."
-                }
+                BinarySource::Path => "Add `dingo` to PATH, or set DINGO_BIN for development.",
             };
             Failure::new(
-                format!("Dingo CLI başlatılamadı; dosya bulunamadı: {display}"),
+                format!("Could not start Dingo CLI. File not found: {display}"),
                 hint,
             )
         }
         io::ErrorKind::PermissionDenied => {
             let hint = match source {
                 BinarySource::Bundled => {
-                    "Uygulama paketini yeniden yükleyin. Sorun sürerse uygulamayı bu platform \
-                     için yeniden paketleyin."
+                    "Reinstall the app. If the problem persists, repackage it for this platform."
                 }
-                _ => "Dosyanın çalıştırma iznini kontrol edin veya DINGO_BIN yolunu değiştirin.",
+                _ => "Check the file's execute permission or change the DINGO_BIN path.",
             };
             Failure::new(
-                format!("Dingo CLI başlatılamadı; çalıştırma izni yok: {display}"),
+                format!("Could not start Dingo CLI. Permission denied: {display}"),
                 hint,
             )
         }
         _ => {
             let hint = match source {
                 BinarySource::Bundled => {
-                    "Uygulamayı yeniden yükleyin. Sorun sürerse aşağıdaki tanılama bilgilerini \
-                     kaydedip yeniden deneyin."
+                    "Reinstall the app. If the problem persists, save the diagnostics below \
+                     and retry."
                 }
-                _ => "DINGO_BIN yolunu ve dosya izinlerini kontrol edin.",
+                _ => "Check the DINGO_BIN path and file permissions.",
             };
             Failure::new(
-                format!("Dingo CLI başlatılamadı ({display}): {error}"),
+                format!("Could not start Dingo CLI ({display}): {error}"),
                 hint,
             )
         }
@@ -661,16 +656,16 @@ pub fn reports_listening(output: &str, port: u16) -> bool {
 
 pub fn describe_exit_status(status: &ExitStatus) -> String {
     if let Some(code) = status.code() {
-        return format!("çıkış kodu {code}");
+        return format!("exit code {code}");
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(signal) = status.signal() {
-            return format!("sinyal {signal}");
+            return format!("signal {signal}");
         }
     }
-    "bilinmeyen durum".to_owned()
+    "unknown status".to_owned()
 }
 
 #[cfg(unix)]
@@ -1017,7 +1012,7 @@ mod tests {
         assert_eq!(found.source, BinarySource::Path);
 
         let error = resolve_binary(Some(&app_dir), None, Some(OsStr::new(""))).unwrap_err();
-        assert!(error.message.contains("yer tutucusu"));
+        assert!(error.message.contains("placeholder"));
         assert!(error.hint.contains("DINGO_BIN"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -1037,11 +1032,11 @@ mod tests {
         let dir = temp_dir("notfound");
         let empty_path = OsString::new();
         let error = resolve_binary(Some(&dir), None, Some(empty_path.as_os_str())).unwrap_err();
-        assert!(error.message.contains("bulunamadı"));
+        assert!(error.message.contains("not found"));
         assert!(error
             .message
             .contains(&dir.join(binary_name()).display().to_string()));
-        assert!(error.hint.contains("yeniden yükleyin"));
+        assert!(error.hint.contains("Reinstall"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1051,8 +1046,8 @@ mod tests {
         let binary = Path::new("/Applications/Dingo.app/Contents/MacOS/dingo");
         let error = io::Error::from_raw_os_error(8);
         let failure = classify_spawn_error(&error, binary, BinarySource::Bundled);
-        assert!(failure.message.contains("uyumlu değil"));
-        assert!(failure.hint.contains("yeniden yükleyin"));
+        assert!(failure.message.contains("not compatible"));
+        assert!(failure.hint.contains("Reinstall"));
     }
 
     #[cfg(windows)]
@@ -1061,8 +1056,8 @@ mod tests {
         let binary = Path::new(r"C:\Program Files\Dingo\dingo.exe");
         let error = io::Error::from_raw_os_error(193);
         let failure = classify_spawn_error(&error, binary, BinarySource::Bundled);
-        assert!(failure.message.contains("uyumlu değil"));
-        assert!(failure.hint.contains("yeniden yükleyin"));
+        assert!(failure.message.contains("not compatible"));
+        assert!(failure.hint.contains("Reinstall"));
     }
 
     #[test]
@@ -1070,8 +1065,8 @@ mod tests {
         let binary = Path::new("/Applications/Dingo.app/Contents/MacOS/dingo");
         let error = io::Error::new(io::ErrorKind::NotFound, "not found");
         let failure = classify_spawn_error(&error, binary, BinarySource::Bundled);
-        assert!(failure.message.contains("bulunamadı"));
-        assert!(failure.hint.contains("yeniden yükleyin"));
+        assert!(failure.message.contains("not found"));
+        assert!(failure.hint.contains("Reinstall"));
     }
 
     #[test]

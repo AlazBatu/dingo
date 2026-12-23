@@ -268,9 +268,7 @@ fn helper_ok(file_name: &str) -> bool {
 }
 
 fn default_output_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join("Documents/Dingo/Meetings")
 }
 
@@ -1085,8 +1083,8 @@ pub(super) fn update_settings(data_dir: &Path, body: &str) -> (u16, String) {
     if let Some(dir) = val["output_dir"].as_str().map(str::trim) {
         if !dir.is_empty() {
             let expanded = if let Some(rest) = dir.strip_prefix("~/") {
-                std::env::var_os("HOME")
-                    .map(|h| PathBuf::from(h).join(rest))
+                crate::home_dir()
+                    .map(|h| h.join(rest))
                     .unwrap_or_else(|| PathBuf::from(dir))
             } else {
                 PathBuf::from(dir)

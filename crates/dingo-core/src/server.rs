@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,6 +33,7 @@ use crate::permissions::{
     ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
+use crate::skill_learning::run_due_idle_explore;
 use crate::store::{
     now_ms, CheckpointRecord, MemoryEntry, MemoryKind, ResponseCapability, RunRecord,
     RuntimeRequestRecord, RuntimeRequestStatus, SqliteStore, StoreError, StoredEvent, TodoItem,
@@ -1201,29 +1202,65 @@ fn spawn_client_writer(mut stream: LocalStream) -> ClientWriter {
 }
 
 const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the scheduler looks for an idle project to learn from. Idle windows are hours
+/// long, and each look reads every run in the store.
+const IDLE_LEARNING_POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Collects distinct project roots from recent runs, newest first.
+fn recent_projects(store: &SqliteStore) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    store
+        .list_runs(200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|run| run.project_root)
+        .filter(|root| seen.insert(root.clone()))
+        .collect()
+}
 
 /// Collects distinct project roots from recent runs that have a `.dingo/schedules.toml` file.
 fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
         return Vec::new();
     };
-    let Ok(runs) = store.list_runs(200) else {
-        return Vec::new();
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut projects = Vec::new();
-    for run in runs {
-        if seen.insert(run.project_root.clone())
-            && run
-                .project_root
-                .join(".dingo")
-                .join("schedules.toml")
-                .is_file()
-        {
-            projects.push(run.project_root);
-        }
-    }
+    let mut projects = recent_projects(&store);
+    projects.retain(|root| root.join(".dingo").join("schedules.toml").is_file());
     projects
+}
+
+/// Collects recent projects the daemon may learn from. Bot chat workspaces live inside
+/// `data_dir` and are not projects the user can add skills to.
+fn discover_learning_projects(data_dir: &Path, store: &SqliteStore) -> Vec<PathBuf> {
+    let mut projects = recent_projects(store);
+    projects.retain(|root| root.is_dir() && !root.starts_with(data_dir));
+    projects
+}
+
+/// Starts one background skill scan on its own thread, so a slow model never delays
+/// routines. Returns `None` without starting while the daemon has work in progress.
+fn spawn_idle_learning(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    now_ms: i64,
+) -> Option<thread::JoinHandle<()>> {
+    if broker.lock().map_or(true, |b| b.is_busy()) {
+        return None;
+    }
+    let data_dir = data_dir.to_path_buf();
+    thread::Builder::new()
+        .name("dingo-idle-learning".to_owned())
+        .spawn(move || {
+            let outcome = SqliteStore::open(&data_dir.join("state.db"))
+                .map_err(|e| e.to_string())
+                .and_then(|store| {
+                    let projects = discover_learning_projects(&data_dir, &store);
+                    run_due_idle_explore(&store, &data_dir, &projects, None, now_ms)
+                });
+            if let Err(e) = outcome {
+                eprintln!("Idle skill learning: {e}");
+            }
+        })
+        .ok()
 }
 
 /// Evaluates all known projects' `.dingo/schedules.toml` jobs at `now_secs` and dispatches
@@ -1361,10 +1398,20 @@ fn serve_listener(
     if max_connections.is_none() {
         let sched_data_dir = data_dir.clone();
         let sched_broker = Arc::clone(&broker);
-        thread::spawn(move || loop {
-            thread::sleep(SCHEDULER_POLL_INTERVAL);
-            let now_secs = crate::clock::now_ms() / 1000;
-            let _ = run_scheduler_tick(&sched_data_dir, &sched_broker, now_secs);
+        thread::spawn(move || {
+            let mut learning: Option<thread::JoinHandle<()>> = None;
+            let mut learning_checked = Instant::now();
+            loop {
+                thread::sleep(SCHEDULER_POLL_INTERVAL);
+                let now_ms = crate::clock::now_ms();
+                let _ = run_scheduler_tick(&sched_data_dir, &sched_broker, now_ms / 1000);
+                if learning_checked.elapsed() >= IDLE_LEARNING_POLL_INTERVAL
+                    && learning.as_ref().map_or(true, |scan| scan.is_finished())
+                {
+                    learning_checked = Instant::now();
+                    learning = spawn_idle_learning(&sched_data_dir, &sched_broker, now_ms);
+                }
+            }
         });
 
         let wake_data_dir = data_dir.clone();
@@ -7351,5 +7398,44 @@ mod tests {
         assert!(out.is_error && !repo.join("new.txt").exists());
         assert!(!out.output.contains("by user"), "{}", out.output);
         assert!(out.output.contains("permissions.toml"), "{}", out.output);
+    }
+
+    #[test]
+    fn idle_learning_waits_while_the_daemon_is_busy() {
+        let dir = std::env::temp_dir().join(format!("dingo-idle-learn-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        broker.lock().unwrap().active_runs.insert("run".to_owned());
+        assert!(spawn_idle_learning(&dir, &broker, 0).is_none());
+
+        broker.lock().unwrap().active_runs.clear();
+        spawn_idle_learning(&dir, &broker, 0)
+            .expect("an idle daemon starts a scan")
+            .join()
+            .expect("scan thread");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_learning_skips_missing_folders_and_bot_workspaces() {
+        let dir = std::env::temp_dir().join(format!("dingo-idle-roots-{}", Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let project = dir.join("project");
+        let bot = data_dir.join("bots").join("scout").join("workspace");
+        for root in [&project, &bot] {
+            fs::create_dir_all(root).expect("mkdir");
+        }
+        let store = SqliteStore::open(&data_dir.join("state.db")).expect("store");
+        for (id, root) in [
+            ("a", project.as_path()),
+            ("b", project.as_path()),
+            ("c", bot.as_path()),
+            ("d", dir.join("gone").as_path()),
+        ] {
+            store.insert_run(&sample_run(id, root)).expect("insert");
+        }
+        assert_eq!(discover_learning_projects(&data_dir, &store), vec![project]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
