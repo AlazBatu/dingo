@@ -649,8 +649,8 @@ enum Commands {
     },
     /// Check for a newer published Dingo release and report it (detection only).
     ///
-    /// Uses `DINGO_UPDATE_URL`, `DINGO_UPDATE_REPO=owner/name`, or the git `origin`
-    /// GitHub remote. Results cache in `<data_dir>/update-check.json` for 24h.
+    /// Released builds look at the releases of Dingo on GitHub. `DINGO_UPDATE_URL` or
+    /// `DINGO_UPDATE_REPO=owner/name` name another source. Results cache in `<data_dir>/update-check.json` for 24h.
     /// Default forces a fresh check; `--check` reuses the cache. Never downloads or
     /// replaces binaries.
     Update {

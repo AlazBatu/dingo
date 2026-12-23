@@ -374,7 +374,8 @@ def smoke_sidecar(binary: Path, package_roots: list[str]) -> str:
     if package_roots:
         checked = []
         for raw in package_roots:
-            root = Path(raw)
+            # The checks run in another directory.
+            root = Path(raw).resolve()
             candidates = find_sidecars(root)
             if not candidates:
                 raise SmokeFailure(f"no dingo sidecar found under package root {root}")

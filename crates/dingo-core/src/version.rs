@@ -8,7 +8,6 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -276,21 +275,21 @@ fn fetch_latest() -> Result<Option<(String, Option<String>)>, String> {
     fetch_endpoint(&endpoint).map(Some)
 }
 
+/// Where releases of Dingo are published.
+const RELEASE_REPO: &str = "AlazBatu/dingo";
+
 fn resolve_endpoint() -> Option<String> {
     let env_url = std::env::var("DINGO_UPDATE_URL").ok();
     let env_repo = std::env::var("DINGO_UPDATE_REPO").ok();
-    let git_remote = git_origin_remote();
-    resolve_endpoint_from(
-        env_url.as_deref(),
-        env_repo.as_deref(),
-        git_remote.as_deref(),
-    )
+    resolve_endpoint_from(env_url.as_deref(), env_repo.as_deref(), channel())
 }
 
+/// Never looks at the project Dingo runs in: its releases are not Dingo's. A local build has
+/// nothing to compare with unless the user names a source.
 fn resolve_endpoint_from(
     env_url: Option<&str>,
     env_repo: Option<&str>,
-    git_remote: Option<&str>,
+    channel: &str,
 ) -> Option<String> {
     if let Some(url) = env_url.map(str::trim).filter(|url| !url.is_empty()) {
         return Some(url.to_owned());
@@ -298,8 +297,7 @@ fn resolve_endpoint_from(
     if let Some(repo) = env_repo.and_then(normalize_repo) {
         return Some(github_latest_endpoint(&repo));
     }
-    let repo = normalize_repo(git_remote?)?;
-    Some(github_latest_endpoint(&repo))
+    (channel == "release").then(|| github_latest_endpoint(RELEASE_REPO))
 }
 
 fn github_latest_endpoint(repo: &str) -> String {
@@ -347,18 +345,6 @@ fn repo_from_remote(remote: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}/{}", segments[0], segments[1]))
-}
-
-fn git_origin_remote() -> Option<String> {
-    let output = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!text.is_empty()).then_some(text)
 }
 
 fn fetch_endpoint(endpoint: &str) -> Result<(String, Option<String>), String> {
@@ -570,25 +556,31 @@ mod tests {
 
     #[test]
     fn unconfigured_endpoint_returns_current_info_without_error() {
-        assert_eq!(resolve_endpoint_from(None, None, None), None);
+        assert_eq!(resolve_endpoint_from(None, None, "dev"), None);
         assert_eq!(
-            resolve_endpoint_from(Some("https://updates.example/latest"), Some("a/b"), None),
+            resolve_endpoint_from(None, None, "release").as_deref(),
+            Some("https://api.github.com/repos/AlazBatu/dingo/releases/latest")
+        );
+        assert_eq!(
+            resolve_endpoint_from(
+                Some("https://updates.example/latest"),
+                Some("a/b"),
+                "release"
+            ),
             Some("https://updates.example/latest".to_owned())
         );
+        for repo in [
+            "acme/dingo",
+            "git@github.com:acme/dingo.git",
+            "https://github.com/acme/dingo.git",
+        ] {
+            assert_eq!(
+                resolve_endpoint_from(None, Some(repo), "dev"),
+                Some("https://api.github.com/repos/acme/dingo/releases/latest".to_owned())
+            );
+        }
         assert_eq!(
-            resolve_endpoint_from(None, Some("acme/dingo"), None),
-            Some("https://api.github.com/repos/acme/dingo/releases/latest".to_owned())
-        );
-        assert_eq!(
-            resolve_endpoint_from(None, None, Some("git@github.com:acme/dingo.git")),
-            Some("https://api.github.com/repos/acme/dingo/releases/latest".to_owned())
-        );
-        assert_eq!(
-            resolve_endpoint_from(None, None, Some("https://github.com/acme/dingo.git")),
-            Some("https://api.github.com/repos/acme/dingo/releases/latest".to_owned())
-        );
-        assert_eq!(
-            resolve_endpoint_from(None, None, Some("git@gitlab.com:acme/dingo.git")),
+            resolve_endpoint_from(None, Some("git@gitlab.com:acme/dingo.git"), "dev"),
             None
         );
 

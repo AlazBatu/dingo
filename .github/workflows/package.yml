@@ -27,6 +27,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Packages are release builds, although no tag exists yet when they are built.
+  DINGO_RELEASE: "1"
 
 jobs:
   validate:
