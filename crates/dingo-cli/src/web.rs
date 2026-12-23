@@ -5111,7 +5111,8 @@ fn skills_payload(data_dir: &Path, project_root: &Path) -> serde_json::Value {
         .iter()
         .map(|name| name.to_ascii_lowercase())
         .collect();
-    let prompt_preview = format_prioritized_skills_prompt(&skills, &prefs, project_root);
+    let prompt_preview =
+        format_prioritized_skills_prompt(&skills, &prefs, project_root, project_root);
 
     let items: Vec<serde_json::Value> = skills
         .iter()

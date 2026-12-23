@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cli_settings::repo_root_of;
 use crate::config::{strip_markdown_frontmatter, ProjectConfig};
 
 /// Per-project skill selection persisted in `data_dir/project-skills.json` (and optionally
@@ -125,12 +126,13 @@ pub fn save_project_skill_preferences(
     Ok(())
 }
 
-/// Returns `"project"` when `skill_path` resides under `project_root`, otherwise `"global"`.
+/// Returns `"project"` when `skill_path` resides in the repository of `project_root`, otherwise
+/// `"global"`.
 pub fn skill_scope(skill_path: &Path, project_root: &Path) -> &'static str {
-    let canonical_project =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let repo = repo_root_of(project_root);
+    let canonical_project = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
     let canonical_skill = fs::canonicalize(skill_path).unwrap_or_else(|_| skill_path.to_path_buf());
-    if skill_path.starts_with(project_root) || canonical_skill.starts_with(&canonical_project) {
+    if skill_path.starts_with(repo) || canonical_skill.starts_with(&canonical_project) {
         "project"
     } else {
         "global"
@@ -406,23 +408,32 @@ fn truncate_single_line_desc(raw: &str, max_chars: usize) -> String {
 /// Formats the system-prompt skill sections with pinned project skills highlighted first,
 /// then the project's own ones, and disabled skills omitted. For a vendor CLI that starts
 /// without the repository's settings this list is the only way to the project's skills, so it
-/// names their paths relative to the project: the agent may work in a copy of it, and reading
-/// outside its directory can take an approval.
+/// names their paths relative to `exec_dir`: that may be a worktree, a copy of the whole
+/// repository, and reading outside of it can take an approval.
 pub fn format_prioritized_skills_prompt(
     skills: &[SkillSummary],
     prefs: &SkillPreferences,
     project_root: &Path,
+    exec_dir: &Path,
 ) -> String {
     const MAX_OTHER: usize = 12;
     const MAX_OWN: usize = 50;
+    let repo = repo_root_of(project_root);
+    let start = if crate::config::same_file(project_root, exec_dir) {
+        project_root
+    } else {
+        repo
+    };
     let (mut skills, others): (Vec<_>, Vec<_>) = skills
         .iter()
         .cloned()
-        .partition(|skill| skill.path.starts_with(project_root));
-    let max_listed = skills.len().clamp(MAX_OTHER, MAX_OWN);
+        .partition(|skill| skill.path.starts_with(repo));
+    let max_listed = skills.len().min(MAX_OWN) + MAX_OTHER;
     for skill in &mut skills {
-        if let Ok(rel) = skill.path.strip_prefix(project_root) {
-            skill.path = rel.to_path_buf();
+        let up = start.ancestors().enumerate();
+        let rel = up.filter_map(|(up, dir)| Some((up, skill.path.strip_prefix(dir).ok()?)));
+        if let Some((up, rel)) = rel.min_by_key(|(up, _)| *up) {
+            skill.path = Path::new(&"../".repeat(up)).join(rel);
         }
     }
     skills.extend(others);
@@ -616,6 +627,9 @@ pub fn format_skills_catalog(skills: &[SkillSummary], max_items: usize) -> Strin
     out
 }
 
+/// The folders of a project that may have a `skills` folder, in ascending priority.
+pub(crate) const PROJECT_FOLDERS: [&str; 4] = [".agents", ".claude", ".opencode", ".dingo"];
+
 fn skill_search_roots(project_root: &Path, home_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(home) = home_dir {
@@ -623,10 +637,15 @@ fn skill_search_roots(project_root: &Path, home_dir: Option<&Path>) -> Vec<PathB
         roots.push(home.join(".claude").join("skills"));
         roots.push(home.join(".dingo").join("skills"));
     }
-    roots.push(project_root.join(".agents").join("skills"));
-    roots.push(project_root.join(".claude").join("skills"));
-    roots.push(project_root.join(".opencode").join("skills"));
-    roots.push(project_root.join(".dingo").join("skills"));
+    let repo = repo_root_of(project_root);
+    let dirs = project_root
+        .ancestors()
+        .take_while(|dir| dir.starts_with(repo));
+    for dir in dirs.collect::<Vec<_>>().into_iter().rev() {
+        for folder in PROJECT_FOLDERS {
+            roots.push(dir.join(folder).join("skills"));
+        }
+    }
     roots
 }
 
@@ -788,7 +807,7 @@ mod tests {
         let loaded = load_project_skill_preferences(Some(&data.0), &proj.0);
         assert_eq!(loaded, prefs);
 
-        let block = format_prioritized_skills_prompt(&skills, &loaded, &proj.0);
+        let block = format_prioritized_skills_prompt(&skills, &loaded, &proj.0, &proj.0);
         assert!(block.contains("Priority skills for this project"));
         let p_pos = block.find("- poteto-mode:").expect("poteto-mode");
         let i_pos = block.find("- impeccable:").expect("impeccable");
@@ -808,10 +827,23 @@ mod tests {
             description: String::new(),
             path: proj.0.join(".claude/skills/own/SKILL.md"),
         });
-        let block = format_prioritized_skills_prompt(&skills, &prefs, &proj.0);
+        let block = format_prioritized_skills_prompt(&skills, &prefs, &proj.0, &proj.0);
         let own = PathBuf::from(".claude/skills/own/SKILL.md");
         let first = format!("relevant):\n- own (path: {})\n", own.display());
         assert!(block.contains(&first), "the project's skills lead: {block}");
+        assert!(block.contains("- global-11 "), "{block}");
+        assert!(block.contains("(8 more skills"), "{block}");
+
+        fs::create_dir(proj.0.join(".git")).expect("create .git");
+        let web = proj.0.join("apps/web");
+        fs::create_dir_all(&web).expect("create project");
+        for (exec_dir, path) in [
+            (web.as_path(), "../../.claude/skills/own/SKILL.md"),
+            (Path::new("/a/worktree"), ".claude/skills/own/SKILL.md"),
+        ] {
+            let block = format_prioritized_skills_prompt(&skills, &prefs, &web, exec_dir);
+            assert!(block.contains(&format!("(path: {path})")), "{block}");
+        }
     }
 
     #[test]

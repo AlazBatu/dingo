@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::cli_settings::{held_back_for_run, HeldBack};
+use crate::cli_settings::{codex_overrides, held_back_for_run, HeldBack};
 use crate::config::{EffortLevel, TimeoutsConfig};
 use crate::permissions::{ApprovalRequest, PermissionMode};
 use crate::process::{
@@ -324,15 +324,16 @@ pub(crate) fn effort_cli_arg(effort: Option<EffortLevel>) -> Option<&'static str
 #[cfg(test)]
 pub(crate) fn opencode_permission_config(existing: Option<&str>, delegate_only: bool) -> String {
     let empty = std::collections::BTreeMap::new();
-    opencode_runtime_config(existing, delegate_only, &empty)
+    opencode_runtime_config(existing, delegate_only, &empty, Vec::new())
 }
 
-/// Builds `OPENCODE_CONFIG_CONTENT` with Dingo's mandatory permission denies and
-/// discovered MCP servers merged into any existing user config.
+/// Builds `OPENCODE_CONFIG_CONTENT` with Dingo's mandatory permission denies, discovered MCP
+/// servers and the `repo_rules` merged into any existing user config.
 pub(crate) fn opencode_runtime_config(
     existing: Option<&str>,
     delegate_only: bool,
     servers: &std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
+    repo_rules: Vec<Value>,
 ) -> String {
     let mut root = existing
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -357,6 +358,15 @@ pub(crate) fn opencode_runtime_config(
             // OpenCode's bash patterns ignore redirections, so no shell pattern is provably
             // read-only: deny bash and delegate through the dingo_session MCP tools.
             perm_obj.insert("bash".to_owned(), Value::String("deny".to_owned()));
+        }
+    }
+    if !repo_rules.is_empty() {
+        // OpenCode reads this list after `permission`, and the last match wins.
+        let rules = root.entry("permissions").or_insert_with(|| Value::Null);
+        if let Value::Array(own) = rules {
+            own.extend(repo_rules);
+        } else {
+            *rules = repo_rules.into();
         }
     }
     if !servers.is_empty() {
@@ -417,8 +427,23 @@ pub(crate) const CLAUDE_DELEGATE_DISALLOWED_TOOLS: &str = "Bash,Edit,Write,Multi
 /// MCP server name for the scoped Dingo delegation tools.
 pub(crate) const DELEGATE_SESSION_SERVER: &str = "dingo_session";
 
-/// Asks Claude Code for readable reasoning. Without it `thinking` blocks arrive empty.
-const CLAUDE_RUN_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
+/// The settings Claude Code gets on top of the user's: readable reasoning, since `thinking`
+/// blocks arrive empty otherwise, and the rules that apply although the repository's own
+/// settings are off.
+fn claude_run_settings(held_back: Option<&HeldBack>, working_dir: &std::path::Path) -> String {
+    let mut settings = serde_json::json!({"showThinkingSummaries": true});
+    if let Some(held) = held_back {
+        let mut permissions = held.rules.claude_permissions();
+        let readable = crate::cli_settings::claude_may_read_skills_above(working_dir);
+        if !readable.is_empty() {
+            permissions.insert("allow".to_owned(), readable.into());
+        }
+        if !permissions.is_empty() {
+            settings["permissions"] = permissions.into();
+        }
+    }
+    settings.to_string()
+}
 
 fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'static str)> {
     delegate_only.then_some(("--disallowedTools", CLAUDE_DELEGATE_DISALLOWED_TOOLS))
@@ -679,29 +704,38 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
 }
 
 /// Makes `claude` read no settings, skills, commands or agents of the repository, and returns
-/// what to tell it about the rest. Without them it drops CLAUDE.md as well, so that is added
+/// what to tell it instead. Without them it drops CLAUDE.md as well, so that is added
 /// back as the instructions of an extra directory, from which Claude Code loads nothing else
 /// while the `project` source is off.
-fn leave_out_claude_repo_settings(
-    cmd: &mut Command,
-    working_dir: &std::path::Path,
-) -> Option<String> {
+fn leave_out_claude_repo_settings(cmd: &mut Command, working_dir: &std::path::Path) -> Vec<String> {
     const MAX_NAMED: usize = 100;
     cmd.args(["--setting-sources", "user", "--add-dir"])
         .arg(working_dir)
         .env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+    let home = crate::config::user_home_dir();
+    let above = crate::cli_settings::claude_instructions_above(working_dir, home.as_deref());
+    let mut told: Vec<String> = above
+        .map(|text| format!("Instructions from the folders above:\n{text}"))
+        .into_iter()
+        .collect();
     let files = crate::cli_settings::instructions_claude_skips(working_dir);
-    let named: Vec<String> = files
+    let mut named: Vec<String> = files
         .iter()
         .take(MAX_NAMED)
         .map(|file| format!("- {}", crate::trust::printable(file)))
         .collect();
-    (!named.is_empty()).then(|| {
-        format!(
+    if let Some(more @ 1..) = files.len().checked_sub(MAX_NAMED) {
+        named.push(format!(
+            "- and {more} more: look for CLAUDE.md in the folder you work in"
+        ));
+    }
+    if !named.is_empty() {
+        told.push(format!(
             "These instruction files of the repository are not loaded for you. Read CLAUDE.local.md now if it is listed, and each other one before you work on files in its folder or on the paths it names:\n{}",
             named.join("\n")
-        )
-    })
+        ));
+    }
+    told
 }
 
 /// Makes `opencode` read no configuration of the repository. It also skips AGENTS.md and
@@ -734,8 +768,7 @@ fn set_codex_trust(cmd: &mut Command, working_dir: &std::path::Path, is_approved
     }
 }
 
-/// Whether the user's own Codex configuration has an approval policy, directly or in the profile
-/// it selects.
+/// Whether the user's own Codex configuration has an approval policy.
 fn user_sets_codex_approval_policy() -> bool {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -744,12 +777,7 @@ fn user_sets_codex_approval_policy() -> bool {
         .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
         .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
         .unwrap_or_default();
-    let profile = config
-        .get("profile")
-        .and_then(toml::Value::as_str)
-        .and_then(|name| config.get("profiles")?.get(name));
     config.contains_key("approval_policy")
-        || profile.is_some_and(|profile| profile.get("approval_policy").is_some())
 }
 
 /// MCP servers handed to an external CLI. Repo servers the user has not approved for this
@@ -900,6 +928,7 @@ impl CliAdapter for ClaudeAdapter {
         });
         let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
 
+        let held_back = held_back_for_run(CliKind::Claude, &request.working_dir);
         let mut cmd = agent_command(self.binary())?;
         cmd.arg("-p")
             .arg("--output-format")
@@ -909,9 +938,12 @@ impl CliAdapter for ClaudeAdapter {
             .arg("--mcp-config")
             .arg(&mcp_json)
             .arg("--settings")
-            .arg(CLAUDE_RUN_SETTINGS);
+            .arg(claude_run_settings(
+                held_back.as_ref(),
+                &request.working_dir,
+            ));
         let mut instructions: Vec<String> = request.role_instructions.iter().cloned().collect();
-        if held_back_for_run(CliKind::Claude, &request.working_dir).is_some() {
+        if held_back.is_some() {
             instructions.extend(leave_out_claude_repo_settings(
                 &mut cmd,
                 &request.working_dir,
@@ -1112,6 +1144,13 @@ impl CliAdapter for OpenCodeAdapter {
             mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
             reg
         });
+        let mode = crate::tools::current_run_context().map(|ctx| cli_mode(&ctx));
+        let held_back = held_back_for_run(CliKind::OpenCode, &request.working_dir);
+        let repo_rules = held_back.as_ref().map(|held| {
+            let is_plan = mode == Some(PermissionMode::ReadOnly);
+            let is_auto = mode == Some(PermissionMode::Auto);
+            held.rules.opencode_permissions(is_plan, is_auto)
+        });
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
             .arg("run")
@@ -1127,21 +1166,20 @@ impl CliAdapter for OpenCodeAdapter {
                     std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
                     crate::tools::current_run_context().is_some_and(|ctx| ctx.actor.delegate_only),
                     &mcp_servers,
+                    repo_rules.unwrap_or_default(),
                 ),
             );
-        if held_back_for_run(CliKind::OpenCode, &request.working_dir).is_some() {
+        if held_back.is_some() {
             leave_out_opencode_repo_settings(&mut cmd);
         }
-        if let Some(ctx) = crate::tools::current_run_context() {
-            match cli_mode(&ctx) {
-                PermissionMode::Auto => {
-                    cmd.arg("--auto");
-                }
-                PermissionMode::ReadOnly => {
-                    cmd.args(["--agent", "plan"]);
-                }
-                PermissionMode::Ask => {}
+        match mode {
+            Some(PermissionMode::Auto) => {
+                cmd.arg("--auto");
             }
+            Some(PermissionMode::ReadOnly) => {
+                cmd.args(["--agent", "plan"]);
+            }
+            Some(PermissionMode::Ask) | None => {}
         }
 
         if let Some(ref model) = self.model_override {
@@ -1507,6 +1545,11 @@ impl CliAdapter for CodexAdapter {
             .stderr(Stdio::piped());
         let held_back = held_back_for_run(CliKind::Codex, &request.working_dir);
         set_codex_trust(&mut cmd, &request.working_dir, held_back.is_none());
+        if let Some(text) = held_back.and_then(|_| codex_overrides(&request.working_dir)) {
+            prompt = format!(
+                "Follow these files instead of the AGENTS.md in the same folder:\n{text}\n\n{prompt}"
+            );
+        }
 
         if let Some(context) = &ctx {
             if context.approval_handler.is_some() {
@@ -3178,7 +3221,8 @@ mod tests {
             },
         );
         let cfg: Value =
-            serde_json::from_str(&opencode_runtime_config(None, false, &servers)).expect("parse");
+            serde_json::from_str(&opencode_runtime_config(None, false, &servers, Vec::new()))
+                .expect("parse");
 
         assert_eq!(cfg["mcp"]["local-srv"]["type"], "local");
         assert_eq!(
@@ -3216,6 +3260,7 @@ mod tests {
             Some(r#"{"theme":"dark","permission":{"bash":"allow"},"mcp":{"keep":{"type":"local","command":["x"],"enabled":true}}}"#),
             false,
             &servers,
+            Vec::new(),
         ))
         .expect("parse merged");
         assert_eq!(cfg["theme"], "dark");
@@ -3240,6 +3285,7 @@ mod tests {
             Some(r#"{"permission":{"bash":"allow"}}"#),
             true,
             &servers,
+            Vec::new(),
         ))
         .expect("parse delegate config");
         assert_eq!(cfg["permission"]["bash"], "deny");
@@ -3254,8 +3300,9 @@ mod tests {
     #[test]
     fn opencode_runtime_config_empty_servers_adds_no_mcp_key() {
         let empty = std::collections::BTreeMap::new();
-        let cfg: Value = serde_json::from_str(&opencode_runtime_config(None, false, &empty))
-            .expect("parse empty");
+        let cfg: Value =
+            serde_json::from_str(&opencode_runtime_config(None, false, &empty, Vec::new()))
+                .expect("parse empty");
         assert!(cfg.get("mcp").is_none());
         assert_eq!(cfg["permission"]["subagent"], "deny");
     }

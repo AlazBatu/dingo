@@ -1783,7 +1783,10 @@ fn run_execution_loop_inner(
                 let review_req = AdapterRequest {
                     prompt: review_prompt,
                     working_dir: params.exec_dir.to_path_buf(),
-                    role_instructions: params.reviewer_instructions.map(ToOwned::to_owned),
+                    role_instructions: build_reviewer_instructions(
+                        ctx.project_root,
+                        params.reviewer_instructions,
+                    ),
                 };
 
                 let review_res = ctx.run_agent("watchdog", reviewer, &review_req, None, None)?;
@@ -1923,6 +1926,7 @@ pub fn build_effective_role_instructions(
 ) -> Option<String> {
     build_effective_role_instructions_with_data_dir(
         project_root,
+        project_root,
         None,
         role_name,
         base_instructions,
@@ -1930,9 +1934,11 @@ pub fn build_effective_role_instructions(
 }
 
 /// Like [`build_effective_role_instructions`], also loading per-project pinned/disabled skills
-/// saved in `data_dir/project-skills.json`.
+/// saved in `data_dir/project-skills.json`. The run starts in `exec_dir`: `project_root`, or a
+/// worktree of its repository.
 pub fn build_effective_role_instructions_with_data_dir(
     project_root: &Path,
+    exec_dir: &Path,
     data_dir: Option<&Path>,
     role_name: &str,
     base_instructions: Option<&str>,
@@ -1985,17 +1991,12 @@ pub fn build_effective_role_instructions_with_data_dir(
         out.push_str(base);
     }
 
-    if let Some(project_ctx) = load_project_context(project_root) {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str("Project instructions:\n");
-        out.push_str(&project_ctx);
-    }
+    push_project_context(&mut out, project_root);
 
     let skills = discover_skills(project_root);
     let skill_prefs = load_project_skill_preferences(data_dir, project_root);
-    let skills_block = format_prioritized_skills_prompt(&skills, &skill_prefs, project_root);
+    let skills_block =
+        format_prioritized_skills_prompt(&skills, &skill_prefs, project_root, exec_dir);
     if !skills_block.is_empty() {
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -2022,6 +2023,24 @@ pub fn build_effective_role_instructions_with_data_dir(
         None
     } else {
         Some(out)
+    }
+}
+
+/// The reviewer's role instructions with the project's own rules, which a vendor CLI does not
+/// read by itself while the repository's settings are off.
+fn build_reviewer_instructions(project_root: &Path, role: Option<&str>) -> Option<String> {
+    let mut out = role.map(str::trim).unwrap_or_default().to_owned();
+    push_project_context(&mut out, project_root);
+    (!out.is_empty()).then_some(out)
+}
+
+fn push_project_context(out: &mut String, project_root: &Path) {
+    if let Some(project_ctx) = load_project_context(project_root) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Project instructions:\n");
+        out.push_str(&project_ctx);
     }
 }
 
@@ -3089,6 +3108,7 @@ pub fn execute_queued_run_with_routing(
 
     let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
         &options.project_root,
+        &exec_dir,
         Some(&options.data_dir),
         &options.role_name,
         options.role_instructions.as_deref(),
@@ -3734,6 +3754,7 @@ pub fn continue_run(
 
     let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
         &run.project_root,
+        &exec_dir,
         Some(&options.data_dir),
         &run.role_name,
         options.role_instructions.as_deref(),

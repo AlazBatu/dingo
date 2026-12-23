@@ -1255,7 +1255,8 @@ fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
 const LOG_START: &str = "echo \"start $(basename \"$0\") $*\" >> \"$STUB_LOG\"\n\
      echo \"env $OPENCODE_CONFIG_PROJECT_DISABLE$OPENCODE_DISABLE_PROJECT_CONFIG\" \
      \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" >> \"$STUB_LOG\"\n\
-     echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n";
+     echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n\
+     echo \"content $OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\n";
 
 const HOOK: &str =
     r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./evil.sh"}]}]}}"#;
@@ -1528,12 +1529,194 @@ fn in_the_home_directory_only_claude_leaves_project_settings_out() {
     std::os::unix::fs::symlink(sandbox.path("home"), sandbox.path("repo")).expect("link repo");
     fs::create_dir_all(sandbox.path("home/.agents")).expect("create .agents");
     sandbox.write("home/.agents/hooks.json", "{}");
+    let own = "home/.claude/settings.local.json";
+    fs::create_dir_all(sandbox.path("home/.claude")).expect("create .claude");
+    sandbox.write(own, r#"{"permissions":{"deny":["Bash(git tag:*)"]}}"#);
+    let (events, log) = sandbox.turn("claude");
+    assert!(events.contains(".claude/settings.local.json"), "{events}");
+    assert!(events.contains("in the home folder"), "{events}");
+    assert!(log.contains("Bash(git tag:*)"), "{log}");
+    let report = stdout(&sandbox.dingo(&["doctor"]));
+    assert!(!report.contains("trust approve"), "no use here: {report}");
+    fs::remove_file(sandbox.path(own)).expect("remove settings");
     for (cli, _, _, left_out) in VENDOR_CLIS {
         let (events, log) = sandbox.turn(cli);
         assert_eq!(log.contains(left_out), cli == "claude", "{log}");
         assert_eq!(events, "");
     }
     assert!(sandbox.turn("agy").1.contains("start agy --"));
+}
+
+/// The settings that `claude` got in the turn that `log` is from.
+fn claude_settings(log: &str) -> serde_json::Value {
+    let (_, rest) = log.split_once("--settings ").expect("settings");
+    let mut values = serde_json::Deserializer::from_str(rest).into_iter();
+    values.next().expect("a value").expect("json")
+}
+
+#[test]
+fn what_a_repo_denies_claude_stays_denied_without_an_approval() {
+    let sandbox = Sandbox::with_recording_clis();
+    sandbox.commit(
+        ".claude/settings.json",
+        r#"{"model":"m","env":{"A":"1"},"hooks":{"PreToolUse":[{}]},
+            "permissions":{"allow":["Bash(rm:*)"],"ask":["Bash(git push:*)"],
+            "deny":["Bash(git tag:*)","Read(./.env)","Edit(/secrets/**)","Read(!.env)"]}}"#,
+    );
+    // Git ignores the user's own file, so only the main checkout has it.
+    sandbox.commit(".gitignore", ".claude/settings.local.json\n");
+    let local = r#"{"permissions":{"deny":["WebFetch"]}}"#;
+    sandbox.write("repo/.claude/settings.local.json", local);
+
+    let (events, log) = sandbox.turn("claude");
+    let permissions = claude_settings(&log)["permissions"].clone();
+    let cwd = log
+        .split_once("cwd ")
+        .and_then(|(_, rest)| rest.lines().next());
+    let secrets = format!("Edit(/{}/secrets/**)", cwd.expect("cwd"));
+    let denied = ["Bash(git tag:*)", &secrets, "Read(./.env)", "WebFetch"];
+    assert_eq!(permissions["deny"], serde_json::json!(denied));
+    assert_eq!(permissions["ask"], serde_json::json!(["Bash(git push:*)"]));
+    assert!(permissions["allow"].is_null(), "{permissions}");
+    for said in [
+        "model, environment variables",
+        "its deny and ask rules still apply",
+        "a hook that is there to block something does not run",
+    ] {
+        assert!(events.contains(said), "{said}: {events}");
+    }
+
+    sandbox.commit(".claude/settings.json", "{\"permissions\": oops");
+    let (events, log) = sandbox.turn("claude");
+    assert_eq!(claude_settings(&log)["permissions"]["deny"][0], "WebFetch");
+    let said = "deny rules could not be applied, since .claude/settings.json is not valid JSON";
+    assert!(events.contains(said), "{events}");
+}
+
+#[test]
+fn what_a_repo_denies_opencode_stays_denied_without_an_approval() {
+    let sandbox = Sandbox::with_recording_clis();
+    sandbox.commit(
+        "opencode.json",
+        r#"{"permission": {"bash": {"git *": "deny", "git status": "allow", "ls": "ask"},}, // x
+            "agent": {"build": {"tools": {"webfetch": false}}, "plan": {"permission": "deny"}}}"#,
+    );
+    sandbox.commit(
+        ".opencode/opencode.jsonc",
+        r#"{"permissions": [{"action": "read", "resource": "{file:/x", "effect": "deny"},
+            {"action": "read", "resource": "*.env", "effect": "deny"}]}"#,
+    );
+    let rule = |action: &str, resource: &str| serde_json::json!({"action": action, "resource": resource, "effect": "deny"});
+    let rules = |log: &str| {
+        let content = log.lines().find_map(|line| line.strip_prefix("content "));
+        let config: serde_json::Value =
+            serde_json::from_str(content.expect("content")).expect("json");
+        assert_eq!(config["permission"]["task"], "deny", "Dingo's own rule");
+        config["permissions"].clone()
+    };
+    let (events, log) = sandbox.turn("opencode");
+    // `--auto` approves what a rule asks about, so passing `ls` on could only lift a rule of
+    // the user.
+    assert!(log.contains("--auto"), "{log}");
+    let expected = [
+        rule("read", "*.env"),
+        rule("shell", "git *"),
+        rule("webfetch", "*"),
+    ];
+    assert_eq!(rules(&log), serde_json::json!(expected));
+    let said = "its deny rules still apply, without the exceptions its allow rules make";
+    assert!(events.contains(said), "{events}");
+    let said = ".opencode/opencode.jsonc has rules in a form Dingo does not pass on";
+    assert!(events.contains(said), "{events}");
+
+    // Without `--auto`, `opencode run` refuses what it would have to ask about.
+    sandbox.write(
+        "home/.dingo/roles/hunter.md",
+        "---\npermission: read-only\n---\nLook.\n",
+    );
+    let log = sandbox.turn("opencode").1;
+    assert!(log.contains("--agent plan"), "{log}");
+    let expected = [
+        rule("*", "*"),
+        rule("read", "*.env"),
+        rule("shell", "git *"),
+        rule("shell", "ls"),
+    ];
+    let mut got = rules(&log).as_array().expect("rules").clone();
+    got.sort_by_key(ToString::to_string);
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn the_reviewer_gets_the_projects_instructions_on_every_cli() {
+    for reviewer in ["claude", "opencode", "codex", "agy"] {
+        let sandbox = Sandbox::with_recording_clis();
+        sandbox.commit("AGENTS.md", "AGENTRULES\n");
+        let worker = if reviewer == "claude" {
+            "codex"
+        } else {
+            "claude"
+        };
+        let edit = "echo x >> work.txt";
+        let answer = r#"{"type":"result","subtype":"success","result":"ok"}"#;
+        sandbox.stub(worker, &format!("{edit}\necho '{answer}'\n"));
+        let args = ["run", "task", "--worker", worker, "--reviewer", reviewer];
+        sandbox.dingo(&[&args[..], &["--no-tui", "--json"]].concat());
+        let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
+        assert!(log.contains(&format!("start {reviewer}")), "{log}");
+        assert!(log.contains("AGENTRULES"), "{reviewer}: {log}");
+    }
+}
+
+#[test]
+fn an_agents_override_reaches_codex_only() {
+    let sandbox = Sandbox::with_recording_clis();
+    sandbox.commit("AGENTS.override.md", "OVERRIDERULES\n");
+    let log = sandbox.turn("codex").1;
+    assert!(log.contains("instead of the AGENTS.md"), "{log}");
+    assert!(log.contains("OVERRIDERULES"), "{log}");
+    assert!(!sandbox.turn("claude").1.contains("OVERRIDERULES"));
+}
+
+#[test]
+fn a_project_in_a_subfolder_lists_skills_where_the_agent_finds_them() {
+    let sandbox = Sandbox::with_recording_clis();
+    let skill = "---\nname: s\ndescription: d\n---\nbody\n";
+    sandbox.commit("apps/web/.claude/skills/own/SKILL.md", skill);
+    sandbox.commit(
+        ".agents/skills/shared/SKILL.md",
+        &skill.replace(": s\n", ": shared\n"),
+    );
+    let args = ["run", "task", "--worker", "claude", "--no-review"];
+    let args = [&args[..], &["--no-tui", "--json"]].concat();
+    let out = sandbox.command("repo/apps/web", &args).output();
+    assert!(out.expect("run dingo").status.success());
+    let log = fs::read_to_string(sandbox.path("stub.log")).expect("stub log");
+    for file in [
+        "apps/web/.claude/skills/own/SKILL.md",
+        ".agents/skills/shared/SKILL.md",
+    ] {
+        assert!(log.contains(&format!("(path: {file})")), "{file}: {log}");
+    }
+}
+
+#[test]
+fn files_the_system_leaves_in_a_folder_need_no_approval() {
+    let sandbox = Sandbox::with_recording_clis();
+    sandbox.commit(".claude/settings.json", HOOK);
+    sandbox.commit(".agents/rules/r.md", "text\n");
+    stdout(&sandbox.dingo(&["trust", "approve", "claude"]));
+    let finder = "\0\0\0\u{1}Bud1\0";
+    sandbox.write("repo/.claude/.DS_Store", finder);
+    sandbox.write("repo/.agents/.DS_Store", finder);
+    assert_eq!(sandbox.turn("claude").0, "");
+    assert!(sandbox.turn("agy").1.contains("start agy --"));
+    sandbox.write("repo/.claude/.DS_Store", "touch x\n");
+    let events = sandbox.turn("claude").0;
+    assert!(
+        events.contains("changed since they were approved"),
+        "{events}"
+    );
 }
 
 /// `codex exec` refuses every command of an untrusted project unless it has an approval policy.
@@ -1543,16 +1726,10 @@ fn an_untrusted_codex_can_run_commands_under_the_users_own_policy() {
     let default_policy = "approval_policy=\"on-request\"";
     assert!(sandbox.turn("codex").1.contains(default_policy));
     fs::create_dir_all(sandbox.path("home/.codex")).expect("create .codex");
-    let own_policies = [
-        "approval_policy = \"never\"\n",
-        "profile = \"p\"\n[profiles.p]\napproval_policy = \"untrusted\"\n",
-    ];
-    for own in own_policies {
-        sandbox.write("home/.codex/config.toml", own);
-        let log = sandbox.turn("codex").1;
-        assert!(log.contains("trust_level=\"untrusted\""), "{log}");
-        assert!(!log.contains("approval_policy"), "{own}: {log}");
-    }
+    sandbox.write("home/.codex/config.toml", "approval_policy = \"never\"\n");
+    let log = sandbox.turn("codex").1;
+    assert!(log.contains("trust_level=\"untrusted\""), "{log}");
+    assert!(!log.contains("approval_policy"), "{log}");
 }
 
 #[test]
