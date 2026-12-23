@@ -263,7 +263,8 @@ mod tests {
     fn turn_time_context_reports_start_and_elapsed() {
         let started = 1_796_627_553_000; // 2026-12-07T10:12:33+03:00
         let now = started + 312_000;
-        let block = format_turn_time_context(now, started);
+        let clock = Arc::new(FixedClock::new(now, 3 * 3_600));
+        let block = with_time_source(clock, || format_turn_time_context(now, started));
         assert!(
             block.contains("Current time: 2026-12-07T10:17:45+03:00"),
             "{block}"
