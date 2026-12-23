@@ -18802,12 +18802,17 @@
       var sttAll = packs.filter(function (p) { return p.category === 'stt'; });
       var installedLangs = sttAll.filter(isInstalledLike);
       var featurePacks = packs.filter(function (p) { return p.category === 'feature' || p.category === 'tts'; });
+      // A command line install has no speech engine, so a language would download and do nothing.
+      var canDictate = !data || data.dictation_available !== false;
+      var speechUse = data && data.meetings_supported === false ? 'dictation' : 'dictation and live meeting notes';
 
       var head = el('div', 'settings-section-head');
       var headText = el('div');
       headText.appendChild(el('h3', '', 'Voice'));
       headText.appendChild(el('p', 'settings-section-sub',
-        'Private on-device voice for dictation and meeting notes. Download only what you need.'));
+        data && data.meetings_supported === false
+          ? 'Private on-device voice for dictation and reading replies aloud. Download only what you need.'
+          : 'Private on-device voice for dictation and meeting notes. Download only what you need.'));
       head.appendChild(headText);
       var refreshBtn = el('button', 'btn-secondary', 'Refresh');
       refreshBtn.type = 'button';
@@ -18820,14 +18825,14 @@
       // Smart one-click suggestion when the user's detected system language is not installed yet.
       var sysCode = detectSystemLang(data);
       var sysPack = sttAll.find(function (p) { return (p.languages || []).indexOf(sysCode) >= 0; }) || sttAll[0];
-      if (sysPack && !isInstalledLike(sysPack)) {
+      if (canDictate && sysPack && !isInstalledLike(sysPack)) {
         var sysCard = el('div', 'settings-card');
         var sysRow = el('div', 'settings-row');
         var sysInfo = el('div', 'settings-row-text');
         var sysLangLabel = displayLanguageName(sysCode);
         sysInfo.appendChild(el('span', 'settings-row-title', 'System language detected: ' + sysLangLabel));
         sysInfo.appendChild(el('span', 'settings-row-desc',
-          'Install ' + sysLangLabel + ' for dictation and live meeting notes · ' + sysPack.size));
+          'Install ' + sysLangLabel + ' for ' + speechUse + ' · ' + sysPack.size));
         sysRow.appendChild(sysInfo);
         var sysCtrl = el('div', 'settings-row-control voice-actions');
         var sysBtn = el('button', 'btn-primary', 'Install ' + sysLangLabel);
@@ -18851,7 +18856,9 @@
         installedLangs.forEach(function (pack) { langCard.appendChild(buildVoicePackRow(pack)); });
       } else {
         var emptyLang = el('div', 'settings-row');
-        emptyLang.appendChild(el('span', 'settings-row-desc', 'No speech language installed yet.'));
+        emptyLang.appendChild(el('span', 'settings-row-desc', canDictate
+          ? 'No speech language installed yet.'
+          : 'Dictation needs the Dingo desktop app. This is the command line version.'));
         langCard.appendChild(emptyLang);
       }
 
@@ -18875,11 +18882,11 @@
       });
       addCtrl.appendChild(addBtn);
       addRow.appendChild(addCtrl);
-      langCard.appendChild(addRow);
+      if (canDictate) langCard.appendChild(addRow);
       host.appendChild(langCard);
 
       var searchInput = null;
-      if (voiceAddLangOpen) {
+      if (canDictate && voiceAddLangOpen) {
         var searchBar = el('div', 'voice-search-bar');
         searchInput = el('input');
         searchInput.id = 'voice-pack-search';
@@ -18916,7 +18923,7 @@
       }
 
       if (featurePacks.length) {
-        host.appendChild(el('div', 'auth-group', 'Meeting & voice features'));
+        host.appendChild(el('div', 'auth-group', data && data.meetings_supported === false ? 'Voice features' : 'Meeting & voice features'));
         var featCard = el('div', 'settings-card');
         featurePacks.forEach(function (pack) {
           featCard.appendChild(buildVoicePackRow(pack, { showDescription: true }));

@@ -1,4 +1,6 @@
 use super::{json_error, Command, Stdio};
+use crate::attach::sha256_hex;
+use flate2::read::MultiGzDecoder;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -549,7 +551,7 @@ pub(super) const CATALOG: &[PackSpec] = &[
         name: "Read replies aloud",
         category: "feature",
         kind_label: "Voice · Optional",
-        description: "Listen to assistant replies with local voices on your Mac.",
+        description: "Listen to assistant replies with local voices on this computer.",
         languages: &["en", "tr"],
         license: "MIT + OpenRAIL-M",
         size_label: "385 MB",
@@ -962,6 +964,7 @@ pub(super) fn list_packs() -> String {
 
     let items: Vec<serde_json::Value> = CATALOG
         .iter()
+        .filter(|spec| super::meetings::SUPPORTED || spec.id != "speaker-id")
         .map(|spec| {
             let files_ok = root.as_deref().is_some_and(|r| pack_files_present(r, spec));
             let record = registry.get(spec.id);
@@ -997,108 +1000,92 @@ pub(super) fn list_packs() -> String {
         "models_dir": root.map(|p| p.display().to_string()),
         "total_stt_packs": CATALOG.iter().filter(|p| p.category == "stt").count(),
         "custom_words": load_custom_words(),
+        "dictation_available": super::dictation::bundled(),
+        "meetings_supported": super::meetings::SUPPORTED,
         "packs": items,
     })
     .to_string()
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let output = Command::new("shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()
-        .or_else(|_| Command::new("sha256sum").arg(path).output())
-        .map_err(|e| format!("Cannot run checksum tool: {e}"))?;
-    if !output.status.success() {
-        return Err("Checksum command failed".to_owned());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .next()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| s.len() == 64)
-        .ok_or_else(|| "Unexpected checksum output".to_owned())
-}
-
-fn install_asset(root: &Path, asset: &AssetSpec, force: bool) -> Result<(), String> {
-    let target = root.join(asset.rel_path);
-    if !force && target.is_file() && fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
-        return Ok(());
-    }
-    let parent = target
-        .parent()
-        .ok_or_else(|| "Invalid asset destination".to_owned())?;
-    fs::create_dir_all(parent).map_err(|e| format!("Cannot create model folder: {e}"))?;
-
-    let part = target.with_extension("part");
-    let staged = target.with_extension("new");
-    let backup = target.with_extension("bak");
-    let _ = fs::remove_file(&part);
-    let _ = fs::remove_file(&staged);
-
-    let url = format!(
-        "https://huggingface.co/TelegramMessenger/TinyASR/resolve/{TINYASR_HF_REV}/{}",
-        asset.hf_file
-    );
-    let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "2", "-o"])
-        .arg(&part)
-        .arg(&url)
+/// Runs one step of an install. A failure carries the last line the tool printed, so the
+/// settings page can say what went wrong instead of only that something did.
+fn run_step(command: &mut Command, failure: &str) -> Result<(), String> {
+    let output = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Download failed to start: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(&part);
-        return Err("Model download failed. Check network connection.".to_owned());
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("{failure} ({error})"))?;
+    if output.status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        Some(detail) => {
+            let detail: String = detail.chars().take(300).collect();
+            Err(format!("{failure} ({detail})"))
+        }
+        None => Err(failure.to_owned()),
+    }
+}
 
-    // Verify compressed archive byte size + SHA-256 against pinned Hugging Face LFS digest before decompressing.
-    let gz_size = fs::metadata(&part)
-        .map(|m| m.len())
-        .map_err(|e| format!("Cannot stat downloaded archive: {e}"))?;
-    if gz_size != asset.gz_size_bytes {
-        let _ = fs::remove_file(&part);
-        return Err(format!(
-            "Downloaded archive size mismatch (got {gz_size}, expected {}).",
-            asset.gz_size_bytes
-        ));
+/// Downloads `url` to `dest` and keeps it only when its size and SHA-256 match.
+fn download_verified(url: &str, dest: &Path, size: u64, sha256: &str) -> Result<(), String> {
+    let _ = fs::remove_file(dest);
+    let result = run_step(
+        Command::new("curl")
+            .args(["-fsSL", "--retry", "2", "-o"])
+            .arg(dest)
+            .arg(url),
+        "Download failed. Check your network connection.",
+    )
+    .and_then(|()| {
+        let bytes = fs::read(dest).map_err(|e| format!("Cannot read the download: {e}"))?;
+        if bytes.len() as u64 != size {
+            return Err(format!(
+                "Download size mismatch (got {}, expected {size}).",
+                bytes.len()
+            ));
+        }
+        if sha256_hex(&bytes) != sha256 {
+            return Err("Download checksum mismatch.".to_owned());
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
     }
-    let digest = sha256_file(&part)?;
-    if digest != asset.gz_sha256 {
-        let _ = fs::remove_file(&part);
-        return Err("Downloaded archive checksum mismatch.".to_owned());
-    }
+    result
+}
 
-    let out_file =
-        fs::File::create(&staged).map_err(|e| format!("Cannot stage decompressed model: {e}"))?;
-    let unzip = Command::new("gunzip")
-        .args(["-c"])
-        .arg(&part)
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Cannot run gunzip: {e}"))?;
-    let _ = fs::remove_file(&part);
-    if !unzip.success() {
-        let _ = fs::remove_file(&staged);
-        return Err("Failed to decompress downloaded model.".to_owned());
-    }
+fn gunzip(archive: &Path, dest: &Path) -> Result<(), String> {
+    let unpack = || -> std::io::Result<()> {
+        let mut reader = MultiGzDecoder::new(fs::File::open(archive)?);
+        std::io::copy(&mut reader, &mut fs::File::create(dest)?)?;
+        Ok(())
+    };
+    unpack().map_err(|e| {
+        let _ = fs::remove_file(dest);
+        format!("Failed to decompress downloaded model: {e}")
+    })
+}
 
-    // Atomic swap with rollback so an interrupted update never breaks an existing model.
+/// Swaps `staged` into place and puts the previous model back if that fails, so an
+/// interrupted update never breaks an existing model.
+fn activate(staged: &Path, target: &Path) -> Result<(), String> {
+    let backup = target.with_extension("bak");
     let had_old = target.is_file();
     if had_old {
         let _ = fs::remove_file(&backup);
-        fs::rename(&target, &backup).map_err(|e| {
-            let _ = fs::remove_file(&staged);
+        fs::rename(target, &backup).map_err(|e| {
+            let _ = fs::remove_file(staged);
             format!("Cannot back up previous model: {e}")
         })?;
     }
-    if let Err(err) = fs::rename(&staged, &target) {
-        let _ = fs::remove_file(&staged);
+    if let Err(err) = fs::rename(staged, target) {
+        let _ = fs::remove_file(staged);
         if had_old {
-            let _ = fs::rename(&backup, &target);
+            let _ = fs::rename(&backup, target);
         }
         return Err(format!("Cannot activate updated model: {err}"));
     }
@@ -1106,6 +1093,34 @@ fn install_asset(root: &Path, asset: &AssetSpec, force: bool) -> Result<(), Stri
         let _ = fs::remove_file(&backup);
     }
     Ok(())
+}
+
+fn create_parent(target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Invalid asset destination".to_owned())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create model folder: {e}"))
+}
+
+fn install_asset(root: &Path, asset: &AssetSpec, force: bool) -> Result<(), String> {
+    let target = root.join(asset.rel_path);
+    if !force && target.is_file() && fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    create_parent(&target)?;
+
+    let part = target.with_extension("part");
+    let staged = target.with_extension("new");
+    let url = format!(
+        "https://huggingface.co/TelegramMessenger/TinyASR/resolve/{TINYASR_HF_REV}/{}",
+        asset.hf_file
+    );
+    // The pinned digest is the one Hugging Face lists for the compressed file.
+    download_verified(&url, &part, asset.gz_size_bytes, asset.gz_sha256)?;
+    let unpacked = gunzip(&part, &staged);
+    let _ = fs::remove_file(&part);
+    unpacked?;
+    activate(&staged, &target)
 }
 
 fn install_direct_asset(root: &Path, asset: &DirectAssetSpec, force: bool) -> Result<(), String> {
@@ -1116,64 +1131,154 @@ fn install_direct_asset(root: &Path, asset: &DirectAssetSpec, force: bool) -> Re
     {
         return Ok(());
     }
-    let parent = target
-        .parent()
-        .ok_or_else(|| "Invalid asset destination".to_owned())?;
-    fs::create_dir_all(parent).map_err(|e| format!("Cannot create model folder: {e}"))?;
-
+    create_parent(&target)?;
     let staged = target.with_extension("new");
-    let backup = target.with_extension("bak");
-    let _ = fs::remove_file(&staged);
+    download_verified(asset.url, &staged, asset.size_bytes, asset.sha256)?;
+    activate(&staged, &target)
+}
 
-    let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "2", "-o"])
-        .arg(&staged)
-        .arg(asset.url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Download failed to start: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(&staged);
-        return Err("Download failed. Check your network connection.".to_owned());
-    }
+const UV_VERSION: &str = "0.14.0";
 
-    let got_size = fs::metadata(&staged)
-        .map(|m| m.len())
-        .map_err(|e| format!("Cannot stat downloaded model: {e}"))?;
-    if got_size != asset.size_bytes {
-        let _ = fs::remove_file(&staged);
-        return Err(format!(
-            "Downloaded model size mismatch (got {got_size}, expected {}).",
-            asset.size_bytes
-        ));
-    }
-    let digest = sha256_file(&staged)?;
-    if digest != asset.sha256 {
-        let _ = fs::remove_file(&staged);
-        return Err("Downloaded model checksum mismatch.".to_owned());
-    }
+struct UvBuild {
+    os: &'static str,
+    arch: &'static str,
+    archive: &'static str,
+    size_bytes: u64,
+    sha256: &'static str,
+}
 
-    let had_old = target.is_file();
-    if had_old {
-        let _ = fs::remove_file(&backup);
-        fs::rename(&target, &backup).map_err(|e| {
-            let _ = fs::remove_file(&staged);
-            format!("Cannot back up previous model: {e}")
+const UV_BUILDS: [UvBuild; 6] = [
+    UvBuild {
+        os: "windows",
+        arch: "x86_64",
+        archive: "uv-x86_64-pc-windows-msvc.zip",
+        size_bytes: 15_809_813,
+        sha256: "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f",
+    },
+    UvBuild {
+        os: "windows",
+        arch: "aarch64",
+        archive: "uv-aarch64-pc-windows-msvc.zip",
+        size_bytes: 16_033_577,
+        sha256: "8499027486706f43a068b484e8ff22cc2eafe84d9207da46de848832544ff404",
+    },
+    UvBuild {
+        os: "macos",
+        arch: "aarch64",
+        archive: "uv-aarch64-apple-darwin.tar.gz",
+        size_bytes: 14_761_448,
+        sha256: "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1",
+    },
+    UvBuild {
+        os: "macos",
+        arch: "x86_64",
+        archive: "uv-x86_64-apple-darwin.tar.gz",
+        size_bytes: 17_705_571,
+        sha256: "07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45",
+    },
+    UvBuild {
+        os: "linux",
+        arch: "x86_64",
+        archive: "uv-x86_64-unknown-linux-gnu.tar.gz",
+        size_bytes: 17_300_110,
+        sha256: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9",
+    },
+    UvBuild {
+        os: "linux",
+        arch: "aarch64",
+        archive: "uv-aarch64-unknown-linux-gnu.tar.gz",
+        size_bytes: 16_372_297,
+        sha256: "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef",
+    },
+];
+
+fn uv_file_name() -> &'static str {
+    if cfg!(windows) {
+        "uv.exe"
+    } else {
+        "uv"
+    }
+}
+
+/// `uv` from `PATH`, or from the places its installers use: an app opened from the Dock or
+/// the Start menu does not always get the `PATH` of a terminal.
+fn installed_uv() -> Option<PathBuf> {
+    let home = crate::home_dir()?;
+    [
+        PathBuf::from("uv"),
+        home.join(".local/bin").join(uv_file_name()),
+        home.join(".cargo/bin").join(uv_file_name()),
+        PathBuf::from("/opt/homebrew/bin/uv"),
+        PathBuf::from("/usr/local/bin/uv"),
+    ]
+    .into_iter()
+    .find(|uv| {
+        Command::new(uv)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Downloads the pinned `uv` into Dingo's own folder. Nothing is added to `PATH`.
+fn install_uv(data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join("tools").join(format!("uv-{UV_VERSION}"));
+    let uv = dir.join(uv_file_name());
+    if uv.is_file() {
+        return Ok(uv);
+    }
+    let build = UV_BUILDS
+        .iter()
+        .find(|b| b.os == std::env::consts::OS && b.arch == std::env::consts::ARCH)
+        .ok_or_else(|| {
+            "Read aloud needs `uv`, and there is no download for this computer. Install it from https://docs.astral.sh/uv/ and try again.".to_owned()
         })?;
-    }
-    if let Err(err) = fs::rename(&staged, &target) {
-        let _ = fs::remove_file(&staged);
-        if had_old {
-            let _ = fs::rename(&backup, &target);
-        }
-        return Err(format!("Cannot activate updated model: {err}"));
-    }
-    if had_old {
-        let _ = fs::remove_file(&backup);
-    }
-    Ok(())
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create Dingo tools folder: {e}"))?;
+    let archive = dir.join(build.archive);
+    let url = format!(
+        "https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/{}",
+        build.archive
+    );
+    download_verified(&url, &archive, build.size_bytes, build.sha256)?;
+
+    // Windows ships a `tar` that reads zip files. Another one earlier on `PATH`, such as the
+    // one in Git for Windows, does not.
+    let tar = std::env::var_os("SystemRoot")
+        .filter(|_| cfg!(windows))
+        .map(|root| PathBuf::from(root).join("System32").join("tar.exe"))
+        .unwrap_or_else(|| PathBuf::from("tar"));
+    let unpack = dir.join("unpack");
+    let _ = fs::remove_dir_all(&unpack);
+    let result = fs::create_dir_all(&unpack)
+        .map_err(|e| format!("Cannot create Dingo tools folder: {e}"))
+        .and_then(|()| {
+            run_step(
+                Command::new(tar)
+                    .arg("-xf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&unpack),
+                "Could not unpack `uv`.",
+            )
+        })
+        .and_then(|()| {
+            // The zip holds the binary itself, the tar archives a folder with it.
+            let folder = build.archive.trim_end_matches(".tar.gz");
+            [unpack.clone(), unpack.join(folder)]
+                .into_iter()
+                .map(|parent| parent.join(uv_file_name()))
+                .find(|path| path.is_file())
+                .ok_or_else(|| "The `uv` download did not contain the program.".to_owned())
+        })
+        .and_then(|found| {
+            fs::rename(found, &uv).map_err(|e| format!("Could not install `uv`: {e}"))
+        });
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&unpack);
+    result.map(|()| uv)
 }
 
 // Exact version, checked against the API `tts_helper.py` uses. Its dependencies are
@@ -1182,55 +1287,40 @@ const SUPERTONIC_REQUIREMENT: &str = "supertonic==1.3.1";
 
 fn install_supertonic() -> Result<(), String> {
     let venv = supertonic_venv_dir().ok_or_else(|| "Home folder not found".to_owned())?;
+    let data_dir = venv
+        .parent()
+        .ok_or_else(|| "Invalid TTS venv path".to_owned())?;
+    fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create Dingo data folder: {e}"))?;
+    let uv = match installed_uv() {
+        Some(uv) => uv,
+        None => install_uv(data_dir)?,
+    };
+
     let py = venv_python(&venv);
     if !py.is_file() {
-        let parent = venv
-            .parent()
-            .ok_or_else(|| "Invalid TTS venv path".to_owned())?;
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot create Dingo data folder: {e}"))?;
-        let status = Command::new("uv")
-            .args(["venv"])
-            .arg(&venv)
-            .args(["--python", "3.13"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| {
-                "Supertonic 3 needs `uv` to create its isolated Python environment.".to_owned()
-            })?;
-        if !status.success() {
-            return Err(
-                "Could not create isolated Python environment for Supertonic 3.".to_owned(),
-            );
-        }
+        // `uv venv` refuses a folder that an interrupted install left behind.
+        let _ = fs::remove_dir_all(&venv);
+        run_step(
+            Command::new(&uv)
+                .args(["venv", "--python", "3.13"])
+                .arg(&venv),
+            "Could not create the Python environment for read aloud.",
+        )?;
     }
-    let pip = Command::new("uv")
-        .args(["pip", "install", "--python"])
-        .arg(&py)
-        .arg(SUPERTONIC_REQUIREMENT)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| "Could not run `uv pip install supertonic`.".to_owned())?;
-    if !pip.success() {
-        return Err("Failed to install Supertonic Python package.".to_owned());
-    }
-    let warm = Command::new(&py)
-        .args([
+    run_step(
+        Command::new(&uv)
+            .args(["pip", "install", "--python"])
+            .arg(&py)
+            .arg(SUPERTONIC_REQUIREMENT),
+        "Could not install the read aloud package.",
+    )?;
+    run_step(
+        Command::new(&py).env("PYTHONUTF8", "1").args([
             "-c",
             "from supertonic import TTS; TTS(model='supertonic-3', auto_download=True)",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("Could not initialize Supertonic 3: {e}"))?;
-    if !warm.success() {
-        return Err("Failed to download Supertonic 3 model weights.".to_owned());
-    }
-    Ok(())
+        ]),
+        "Could not download the read aloud voices.",
+    )
 }
 
 fn pack_needs_refresh(spec: &PackSpec, record: Option<&InstalledRecord>) -> bool {
@@ -1435,6 +1525,56 @@ mod tests {
             resolve_status(&spec, false, Some(&old), None),
             "not_installed"
         );
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dingo-voice-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unpacks_a_model_without_external_tools() {
+        use std::io::Write;
+        let dir = scratch("gunzip");
+        let archive = dir.join("model.part");
+        let mut encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&archive).unwrap(),
+            flate2::Compression::default(),
+        );
+        encoder.write_all(b"model weights").unwrap();
+        encoder.finish().unwrap();
+
+        gunzip(&archive, &dir.join("model.new")).unwrap();
+        assert_eq!(fs::read(dir.join("model.new")).unwrap(), b"model weights");
+
+        fs::write(&archive, b"not gzip").unwrap();
+        assert!(gunzip(&archive, &dir.join("broken.new")).is_err());
+        assert!(!dir.join("broken.new").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_model_replaces_the_old_one() {
+        let dir = scratch("activate");
+        let (staged, target) = (dir.join("model.new"), dir.join("model.tzf"));
+        fs::write(&target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        activate(&staged, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+
+        assert!(activate(&staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_step_says_what_the_tool_printed() {
+        let error = run_step(Command::new("git").arg("no-such-command"), "It broke.").unwrap_err();
+        assert!(error.starts_with("It broke. ("), "{error}");
+        assert!(error.contains("no-such-command"), "{error}");
+        let error = run_step(&mut Command::new("dingo-no-such-tool"), "It broke.").unwrap_err();
+        assert!(error.starts_with("It broke. ("), "{error}");
     }
 
     #[test]

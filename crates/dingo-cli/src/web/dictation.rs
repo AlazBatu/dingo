@@ -1,4 +1,5 @@
 use super::{json_error, Command, Stdio, Write};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 static BUSY: Mutex<()> = Mutex::new(());
@@ -8,13 +9,27 @@ const HELPERS: [(&str, &str); 2] = [
     ("whisperkit", "dictation"),
 ];
 
+/// The helper that ships next to Dingo in the desktop app. A command line install has none.
+pub(super) fn helper_path(file_name: &str) -> Option<PathBuf> {
+    let name = format!("{file_name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe().ok()?.with_file_name(name);
+    let in_app = !cfg!(target_os = "macos") || path.parent()?.ends_with("Contents/MacOS");
+    (in_app && path.is_file()).then_some(path)
+}
+
+/// Whether this install can turn speech into text once a language is downloaded.
+pub(super) fn bundled() -> bool {
+    HELPERS.iter().any(|(_, bin)| helper_path(bin).is_some())
+}
+
 fn helper_command(file_name: &str) -> Option<Command> {
-    let path = std::env::current_exe().ok()?.with_file_name(file_name);
-    if !cfg!(target_os = "macos") || !path.parent()?.ends_with("Contents/MacOS") || !path.is_file()
-    {
-        return None;
+    let mut command = Command::new(helper_path(file_name)?);
+    // The helper looks under HOME by itself, which Windows does not set.
+    if std::env::var_os("DINGO_TINYASR_DIR").is_none() {
+        if let Some(root) = super::voice_packs::models_root() {
+            command.env("DINGO_TINYASR_DIR", root.join("tinyasr"));
+        }
     }
-    let mut command = Command::new(path);
     command.stderr(Stdio::null());
     Some(command)
 }

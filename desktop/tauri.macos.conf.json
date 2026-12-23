@@ -1,6 +1,7 @@
 {
   "bundle": {
     "externalBin": ["binaries/dingo", "binaries/dictation", "binaries/dictation-tinyasr", "binaries/meeting-capture"],
+    "resources": { "tinyasr-helper/LICENSE": "licenses/dictation-tinyasr-GPL-3.0.txt" },
     "targets": ["app", "dmg"],
     "macOS": {
       "minimumSystemVersion": "10.15",

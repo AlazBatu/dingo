@@ -2,9 +2,10 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Dingo CLI installer for Windows (x64 / arm64).
-# Downloads the release zip from GitHub Releases, verifies its SHA-256 checksum,
-# and installs dingo.exe cleanly.
+# Dingo installer for Windows.
+# Downloads the command line tool and the desktop app from GitHub Releases, verifies
+# their SHA-256 checksums and installs both for the current user.
+# DINGO_CLI_ONLY=1 leaves the desktop app out.
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -16,6 +17,19 @@ $arch = switch -Regex ($rawArch) {
     'ARM64' { 'arm64' }
     'AMD64|x86_64' { 'x64' }
     default { throw "dingo-install: unsupported Windows architecture: $rawArch (x64 and arm64 only)" }
+}
+
+function Get-VerifiedFile([string] $Uri, [string] $Path, [string] $Sha256) {
+    Write-Host "Downloading $Uri"
+    # Windows PowerShell 5.1 draws a progress bar that makes large downloads very slow.
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
+    if (-not $Sha256) { return }
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if ($actual -ne $Sha256) {
+        throw "dingo-install: checksum mismatch for $Uri (expected $Sha256, got $actual); nothing was installed"
+    }
+    Write-Host "Verified SHA-256 $actual"
 }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("dingo-install-{0}" -f [System.Guid]::NewGuid().ToString('N'))
@@ -49,16 +63,29 @@ try {
         $url = "$releaseUrl/$archiveName"
     }
 
-    # Decide what the archive must hash to before downloading it. $null means the
+    # The desktop app is published for x64 only, and a custom zip has no app next to it.
+    $installApp = $env:DINGO_CLI_ONLY -ne '1' -and -not $env:DINGO_ZIP_URL -and $arch -eq 'x64'
+    $appName = "dingo-desktop-$Version-windows-x64-unsigned.exe"
+    $appDir = Join-Path $env:LOCALAPPDATA 'Dingo'
+    if ($installApp) {
+        # Windows cannot replace a program that runs.
+        $running = @(Get-Process -Name 'dingo', 'dingo-desktop' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq $appDir })
+        if ($running.Count -gt 0) {
+            throw "dingo-install: Dingo is open (process $($running.Id -join ', ')). Quit it and run this command again."
+        }
+    }
+
+    # Decide what the downloads must hash to before downloading them. $null means the
     # user explicitly opted out.
-    $expected = $null
-    if ($env:DINGO_SHA256) {
-        $expected = $env:DINGO_SHA256
-    } elseif ($env:DINGO_SKIP_CHECKSUM -eq '1') {
-        Write-Warning 'DINGO_SKIP_CHECKSUM=1, installing an UNVERIFIED archive.'
+    $sums = @{}
+    if ($env:DINGO_SKIP_CHECKSUM -eq '1') {
+        Write-Warning 'DINGO_SKIP_CHECKSUM=1, installing UNVERIFIED downloads.'
     } elseif ($env:DINGO_ZIP_URL) {
-        throw 'dingo-install: DINGO_ZIP_URL needs DINGO_SHA256 set to the archive checksum (or DINGO_SKIP_CHECKSUM=1 to install it unverified)'
-    } else {
+        if (-not $env:DINGO_SHA256) {
+            throw 'dingo-install: DINGO_ZIP_URL needs DINGO_SHA256 set to the archive checksum (or DINGO_SKIP_CHECKSUM=1 to install it unverified)'
+        }
+    } elseif ($installApp -or -not $env:DINGO_SHA256) {
         $sumsUrl = "$releaseUrl/SHA256SUMS.txt"
         $sumsFile = Join-Path $tmpDir 'SHA256SUMS.txt'
         try {
@@ -68,12 +95,16 @@ try {
         }
         foreach ($line in Get-Content -LiteralPath $sumsFile) {
             $hash, $name = $line -split '\s+\*?', 2
-            if ($name -eq $archiveName) { $expected = $hash; break }
+            if ($name) { $sums[$name] = $hash }
         }
-        if (-not $expected) {
+        if (-not $env:DINGO_SHA256 -and -not $sums[$archiveName]) {
             throw "dingo-install: no checksum for $archiveName in $sumsUrl (this platform may not have a release build)"
         }
+        if ($installApp -and -not $sums[$appName]) {
+            throw "dingo-install: no checksum for $appName in $sumsUrl (set DINGO_CLI_ONLY=1 to install only the command line tool)"
+        }
     }
+    $expected = if ($env:DINGO_SHA256) { $env:DINGO_SHA256 } elseif ($env:DINGO_ZIP_URL) { $null } else { $sums[$archiveName] }
 
     $destDir = if ($env:DINGO_INSTALL_DIR) {
         $env:DINGO_INSTALL_DIR
@@ -82,15 +113,10 @@ try {
     }
 
     $archive = Join-Path $tmpDir 'dingo.zip'
-    Write-Host "Downloading $url"
-    Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-
-    if ($expected) {
-        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-        if ($actual -ne $expected) {
-            throw "dingo-install: checksum mismatch for $url (expected $expected, got $actual); nothing was installed"
-        }
-        Write-Host "Verified SHA-256 $actual"
+    Get-VerifiedFile $url $archive $expected
+    if ($installApp) {
+        $setup = Join-Path $tmpDir $appName
+        Get-VerifiedFile "$releaseUrl/$appName" $setup $sums[$appName]
     }
 
     $unpackDir = Join-Path $tmpDir 'unpack'
@@ -108,9 +134,24 @@ try {
     $dest = Join-Path $destDir 'dingo.exe'
     $staged = Join-Path $destDir (".dingo.new.{0}.exe" -f [System.Guid]::NewGuid().ToString('N'))
     Copy-Item -LiteralPath $binary.FullName -Destination $staged -Force
-    Move-Item -LiteralPath $staged -Destination $dest -Force
+    # A running dingo.exe cannot be overwritten, but it can be renamed. The next install
+    # deletes what is left of it.
+    Get-ChildItem -Path $destDir -Filter '.dingo.old.*.exe' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dest) {
+        $old = Join-Path $destDir (".dingo.old.{0}.exe" -f [System.Guid]::NewGuid().ToString('N'))
+        Move-Item -LiteralPath $dest -Destination $old -Force
+        try {
+            Move-Item -LiteralPath $staged -Destination $dest -Force
+        } catch {
+            Move-Item -LiteralPath $old -Destination $dest -Force
+            throw
+        }
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    } else {
+        Move-Item -LiteralPath $staged -Destination $dest -Force
+    }
 
-    Write-Host "Installed $dest"
+    Write-Host "Installed the command line tool: $dest"
 
     # Add to User PATH if missing
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -124,10 +165,24 @@ try {
     }
 
     $ver = & $dest --version
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "Dingo ($ver) is ready."
-    } else {
+    if ($LASTEXITCODE -ne 0) {
         Write-Warning "$dest --version exited with code $LASTEXITCODE"
+    }
+
+    if ($installApp) {
+        Write-Host 'Installing the desktop app...'
+        $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+        $app = Join-Path $appDir 'dingo-desktop.exe'
+        if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $app)) {
+            throw "dingo-install: the desktop app was not installed (exit code $($process.ExitCode)). Download it from $BaseUrl/tag/v$Version"
+        }
+        Write-Host "Installed the desktop app: $app"
+        Write-Host ''
+        Write-Host "$ver is ready. Open Dingo from the Start menu, or run 'dingo' in a project folder."
+    } else {
+        Write-Host ''
+        Write-Host "$ver is ready. This is the command line tool. Run 'dingo web' in a project folder to open it in the browser."
+        Write-Host "Desktop app: $BaseUrl"
     }
 } finally {
     if (Test-Path -LiteralPath $tmpDir) {

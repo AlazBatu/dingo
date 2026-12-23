@@ -5,7 +5,7 @@
 //! directly to a local Markdown file. Intentionally has zero dependency on Dingo
 //! runs, rooms, bots, or inbox so meeting speech can never trigger bot commands.
 
-use super::{json_error, query_param, voice_packs, Command, Stdio};
+use super::{dictation::helper_path, json_error, query_param, voice_packs, Command, Stdio};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -246,14 +246,8 @@ fn state() -> &'static Arc<Mutex<MeetingState>> {
     STATE.get_or_init(|| Arc::new(Mutex::new(MeetingState::default())))
 }
 
-fn helper_path(file_name: &str) -> Option<PathBuf> {
-    let path = std::env::current_exe().ok()?.with_file_name(file_name);
-    if cfg!(target_os = "macos") && path.parent()?.ends_with("Contents/MacOS") && path.is_file() {
-        Some(path)
-    } else {
-        None
-    }
-}
+/// Recording a meeting needs `meeting-capture`, which exists for macOS only.
+pub(super) const SUPPORTED: bool = cfg!(target_os = "macos");
 
 fn helper_ok(file_name: &str) -> bool {
     helper_path(file_name).is_some_and(|path| {

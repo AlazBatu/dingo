@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Installs the voice packs through a real `dingo web`, has Dingo read a Turkish sentence aloud
+and dictates that recording back. On macOS and Windows.
+
+It downloads about 500 MB, so it is not part of CI. Run it by hand after a change to
+`voice_packs.rs`, `tts.rs`, `dictation.rs` or the helper:
+
+    cargo build --release -p dingo-cli
+    cargo build --release --manifest-path desktop/tinyasr-helper/Cargo.toml
+    python3 scripts/ci/probe_voice.py --dingo target/release/dingo \
+        --helper desktop/tinyasr-helper/target/release/dictation-tinyasr
+
+The home folder is new and temporary, and PATH holds the operating system's own folders only:
+no Git, no uv and no Python, as on a new computer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from pathlib import Path
+
+WINDOWS = os.name == "nt"
+SENTENCE = "Bugün hava çok güzel, yarın İzmir'e gidiyoruz."
+WORDS = ["hava", "güzel", "yarın", "gidiyoruz"]
+
+
+def clean_env(home: Path) -> dict[str, str]:
+    if WINDOWS:
+        root = os.environ["SystemRoot"]
+        env = {k: os.environ[k] for k in ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "PROCESSOR_ARCHITECTURE") if k in os.environ}
+        env.update(
+            PATH=f"{root}\\System32;{root};{root}\\System32\\WindowsPowerShell\\v1.0",
+            USERPROFILE=str(home),
+            APPDATA=str(home / "AppData" / "Roaming"),
+            LOCALAPPDATA=str(home / "AppData" / "Local"),
+            TEMP=str(home / "tmp"),
+            TMP=str(home / "tmp"),
+        )
+    else:
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home), "TMPDIR": str(home / "tmp")}
+    env.update(DINGO_HOME=str(home / "dingo-home"), DINGO_EDITOR_STDIN="1", DINGO_UPDATE_URL="http://127.0.0.1:9/")
+    return env
+
+
+def to_pcm16k(raw: bytes) -> bytes:
+    with wave.open(io.BytesIO(raw)) as wav:
+        assert wav.getsampwidth() == 2 and wav.getnchannels() == 1, wav.getparams()
+        rate, samples = wav.getframerate(), array.array("h", wav.readframes(wav.getnframes()))
+    step = rate / 16000
+    out = array.array("h")
+    for i in range(int(len(samples) / step) - 1):
+        at = i * step
+        left = int(at)
+        out.append(int(samples[left] + (samples[left + 1] - samples[left]) * (at - left)))
+    return out.tobytes()
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dingo", required=True, type=Path)
+    parser.add_argument("--helper", type=Path, help="dictation-tinyasr; leave it out when it is next to dingo already")
+    parser.add_argument("--packs", default="tinyasr-tr,supertonic-3")
+    args = parser.parse_args()
+
+    root = Path(tempfile.mkdtemp(prefix="dingo-voice-")).resolve()
+    home = root / "home"
+    for folder in (home / "tmp", home / "AppData" / "Roaming", home / "AppData" / "Local", root / "repo"):
+        folder.mkdir(parents=True)
+    dingo = args.dingo.resolve()
+    if args.helper:
+        app = root / "App" / "Contents" / "MacOS"
+        app.mkdir(parents=True)
+        suffix = ".exe" if WINDOWS else ""
+        shutil.copy2(dingo, app / f"dingo{suffix}")
+        shutil.copy2(args.helper, app / f"dictation-tinyasr{suffix}")
+        dingo = app / f"dingo{suffix}"
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    key = str(uuid.uuid4())
+    server = subprocess.Popen(
+        [str(dingo), "web", "--port", str(port)],
+        cwd=root / "repo", env=clean_env(home), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    server.stdin.write(f"{key}\n".encode())
+    server.stdin.close()
+
+    def call(path: str, body: bytes | None = None, kind: str = "application/json") -> tuple[int, bytes]:
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body)
+        request.add_header("X-Dingo-Editor", key)
+        request.add_header("Origin", f"http://127.0.0.1:{port}")
+        if body is not None:
+            request.add_header("Content-Type", kind)
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    failed = False
+    try:
+        for _ in range(60):
+            try:
+                if call("/api/voice-packs")[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        else:
+            print("FAIL  dingo web did not start")
+            return 1
+
+        wanted = args.packs.split(",")
+        started = time.time()
+        for pack in wanted:
+            status, body = call("/api/voice-packs/install", json.dumps({"id": pack}).encode())
+            assert status == 202, (pack, status, body)
+        waiting = set(wanted)
+        while waiting and time.time() - started < 900:
+            time.sleep(1)
+            for pack in json.loads(call("/api/voice-packs")[1])["packs"]:
+                if pack["id"] in waiting and pack["status"] != "installing":
+                    waiting.discard(pack["id"])
+                    ok = pack["status"] == "installed"
+                    failed |= not ok
+                    print(f"{'ok  ' if ok else 'FAIL'}  install {pack['id']}: {pack['error'] or pack['status']} ({time.time() - started:.0f} s)")
+        for pack in waiting:
+            failed = True
+            print(f"FAIL  install {pack}: still running after 15 minutes")
+        if failed:
+            return 1
+
+        status, sound = call("/api/tts", json.dumps({"text": SENTENCE, "lang": "tr"}).encode())
+        if status != 200:
+            print(f"FAIL  read aloud: {status} {sound[:300]!r}")
+            return 1
+        print(f"ok    read aloud: {len(sound)} bytes")
+        status, body = call("/api/dictation", to_pcm16k(sound), "application/octet-stream")
+        text = json.loads(body).get("text", "") if status == 200 else body.decode("utf-8", "replace")
+        ok = status == 200 and all(word in text.lower() for word in WORDS)
+        print(f"{'ok  ' if ok else 'FAIL'}  dictation heard: {text}")
+        return 0 if ok else 1
+    finally:
+        server.terminate()
+        server.wait(timeout=20)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

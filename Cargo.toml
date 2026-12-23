@@ -16,6 +16,7 @@ description = "Dingo orchestrates multiple coding CLIs (Claude Code, OpenCode, a
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
+flate2 = "1"
 globset = "0.4"
 ignore = "0.4"
 libc = "0.2"
