@@ -67,7 +67,7 @@ use dingo_core::souls::{
     apply_soul_to_instructions, create_soul, discover_souls, resolve_soul_selection, SoulDraft,
     SoulRisk,
 };
-use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoredEvent};
+use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoreError, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
 use dingo_core::transport::{endpoint_exists, LocalStream};
 use dingo_core::trust::{self, TrustEntry, TrustKind};
@@ -3960,7 +3960,10 @@ struct SweepItem {
 ///
 /// Active runs and shared worktrees are skipped; dirty or unmerged ones are returned as
 /// blocked so the user can see why they were kept. Nothing is modified here.
-fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
+fn plan_worktree_sweep(
+    store: &SqliteStore,
+    runs: &[RunRecord],
+) -> Result<Vec<SweepItem>, StoreError> {
     use dingo_core::workspace::{sweep_decision, SweepDecision};
     let mut items = Vec::new();
     for run in runs {
@@ -3974,9 +3977,7 @@ fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
         else {
             continue;
         };
-        let is_shared = runs
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt));
+        let is_shared = store.is_worktree_shared(&run.id, wt)?;
         match sweep_decision(&run.project_root, Some(wt), Some(branch), is_shared) {
             SweepDecision::Nothing => {}
             SweepDecision::Removable => items.push(SweepItem {
@@ -3995,7 +3996,7 @@ fn plan_worktree_sweep(runs: &[RunRecord]) -> Vec<SweepItem> {
             }),
         }
     }
-    items
+    Ok(items)
 }
 
 /// Deletes every removable item (re-checked with `force = false`) and clears the stored
@@ -4077,7 +4078,7 @@ fn handle_gc(
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let runs = store.list_runs(10_000).map_err(|e| e.to_string())?;
-    let sweep = plan_worktree_sweep(&runs);
+    let sweep = plan_worktree_sweep(&store, &runs).map_err(|e| e.to_string())?;
     let (candidates, kept_unmerged) = partition_gc_candidates(&runs, &sweep, keep);
     let removable = sweep.iter().filter(|i| i.blocked.is_none()).count();
     let stale_drafts = attach::stale_draft_attachments(data_dir, attach::DRAFT_ATTACHMENT_MAX_AGE);
@@ -4276,14 +4277,11 @@ fn handle_delete(
         }
     }
 
-    let is_shared = if let Some(ref wt) = run.worktree_path {
-        store
-            .list_runs(10_000)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt))
-    } else {
-        false
+    let is_shared = match &run.worktree_path {
+        Some(wt) => store
+            .is_worktree_shared(&run.id, wt)
+            .map_err(|e| e.to_string())?,
+        None => false,
     };
     let removed_worktree = dingo_core::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,

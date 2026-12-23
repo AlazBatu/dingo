@@ -922,6 +922,20 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Whether any run other than `run_id` still uses `worktree_path`.
+    pub fn is_worktree_shared(
+        &self,
+        run_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE worktree_path = ?1 AND id <> ?2)",
+            params![worktree_path.to_string_lossy().as_ref(), run_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Records the directory the run's last turn executed in.
     pub fn set_last_exec_dir(&self, run_id: &str, exec_dir: &Path) -> Result<(), StoreError> {
         let conn = self.lock_conn()?;
