@@ -266,10 +266,9 @@ pub(crate) fn run_notices(
     notices.extend(mcp_notice(&servers));
     let (_, refused) =
         crate::config::role_permission_mode_with(project_root, home.as_deref(), role_name, mode);
-    if let Some(role) = refused {
+    if refused {
         notices.push(format!(
-            "the repository's role {:?} asks for write permission: this run stays in '{mode}' mode, since a repo role cannot raise your permission mode.",
-            role.name
+            "the repository's role {role_name:?} asks for write permission: this run stays in '{mode}' mode, since a repo role cannot raise your permission mode."
         ));
     }
     notices

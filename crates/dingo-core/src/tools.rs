@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::actor::{ActorContext, Capability};
 use crate::adapter::{adapter_for, AgentEvent, CliKind};
 use crate::config::{
-    create_role, discover_roles, load_role_instructions, resolve_data_dir, ProjectConfig,
+    create_role, discover_roles, load_role_instructions, load_run_role_instructions,
+    resolve_data_dir, ProjectConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
 use crate::engine::{RunOptions, RunProgress, RunStatus};
@@ -33,7 +34,7 @@ use crate::hooks::{
 };
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
-    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy,
+    actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
     preview_tool_input, ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision,
     PermissionMode, PermissionPolicy,
 };
@@ -1645,12 +1646,14 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
         text.push_str("\n[stderr]\n");
         text.push_str(out.stderr.trim());
     }
-    if let Some(code) = out.exit_code {
-        if code != 0 {
-            text.push_str(&format!("\n[exit {code}]"));
+    let code = out.exit_code.unwrap_or(-1);
+    if code != 0 {
+        let hint = crate::sandbox::denial_hint(sandbox_cfg.mode, &text);
+        text.push_str(&format!("\n[exit {code}]"));
+        if let Some(hint) = hint {
+            text.push('\n');
+            text.push_str(hint);
         }
-    } else {
-        text.push_str("\n[exit -1]");
     }
     Ok(text)
 }
@@ -2184,15 +2187,14 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     } else {
         config.defaults.reviewer
     };
-    let mut permission_policy = load_permission_policy(&project_root, &data_dir);
+    let mut permission_policy = load_role_permission_policy(&project_root, &data_dir, &role_name);
     // A bot or the live switch may have raised the parent's mode above what the files say.
     if let Some(mode) = parent_mode {
         permission_policy.mode = permission_policy.mode.stricter(mode);
     }
     let options = RunOptions {
         actor: child_actor,
-        role_instructions: load_role_instructions(&project_root, &role_name)
-            .or_else(|| load_role_instructions(&project_root, "hunter")),
+        role_instructions: load_run_role_instructions(&project_root, &role_name),
         reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
         permission_policy,
         approval_handler: active_approval,

@@ -12611,6 +12611,12 @@
     /* Merge Queue is a preview first: nothing is merged until the user
        confirms the exact branches listed here. */
     function mergeQueueVerification(candidate) {
+      if (candidate.verify_blocked) {
+        return {
+          text: 'verify: will not run, so this branch will not merge \u00b7 ' + candidate.verify_blocked,
+          cls: 'failed'
+        };
+      }
       var last = candidate.last_verification;
       if (last && last.command) {
         return {

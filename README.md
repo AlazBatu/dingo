@@ -190,6 +190,28 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 - **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit.
 - **Agents cannot approve or revoke by accident.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
 
+### What the sandbox lets a command write
+
+With `sandbox = "workspace_write"` under `[defaults]`, shell commands and checks can write to the workspace, temporary files, and the download caches of common package managers. They cannot write to installed tools, toolchains, or settings. So `npx` with a package that is not installed, `cargo install`, or a new toolchain fails with "Operation not permitted" or "Permission denied".
+
+- **Allow more.** List folders in your own config, for example `sandbox_extra_writable = ["~/.cache/huggingface"]` under `[defaults]` in `~/.dingo/config.toml`. If a listed path is a link inside another writable folder, list the link's target instead.
+- **uv downloads twice.** `uvx` runs tools straight from uv's cache, so sandboxed commands use a separate one, `sandbox-cache/uv` in Dingo's data directory (`~/.local/share/dingo`). The first sandboxed install downloads packages you may already have, and the second cache takes disk space. You can delete it at any time.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Runtime, backend, or I/O error |
+| `2` | Invalid arguments or configuration |
+| `3` | Verification or review failed |
+| `4` | Cancelled |
+| `5` | Timed out |
+| `6` | Merge conflict, uncommitted changes, or a busy run |
+| `7` | Not verified: the `[verify]` commands did not run, for example because they are not approved |
+
+`dingo run`, `dingo dispatch --wait`, and `dingo compare` return `7` when the work finished but nothing checked it. `dingo merge-queue` returns `7` when it left a branch unmerged for that reason.
+
 ---
 
 ## Private On-Device Voice & Meetings

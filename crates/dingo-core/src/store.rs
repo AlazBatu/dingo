@@ -684,6 +684,9 @@ pub enum StoreError {
     #[error("run '{0}' was not found")]
     RunNotFound(String),
 
+    #[error("run '{0}' is active in this session's worktree; cancel it before deleting")]
+    WorktreeInUse(String),
+
     #[error("run '{run_id}': {source}")]
     InvalidTransition {
         run_id: String,
@@ -920,6 +923,56 @@ impl SqliteStore {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
         Ok(())
+    }
+
+    /// Whether any run other than `run_id` still uses `worktree_path`.
+    pub fn is_worktree_shared(
+        &self,
+        run_id: &str,
+        worktree_path: &Path,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE worktree_path = ?1 AND id <> ?2)",
+            params![worktree_path.to_string_lossy().as_ref(), run_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The id of an unfinished run, other than its owner `run_id`, that works in
+    /// `worktree_path`. A delegated run works in its parent's worktree without recording it as
+    /// its own; only `last_exec_dir` tells. A child still choosing its directory counts too.
+    pub fn active_run_in_worktree(
+        &self,
+        run_id: &str,
+        worktree_path: &Path,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn
+            .query_row(
+                r#"
+                SELECT id FROM runs
+                WHERE id <> ?2
+                  AND status IN ('queued', 'running', 'verifying', 'reviewing')
+                  AND (last_exec_dir = ?1 OR (last_exec_dir IS NULL AND parent_run_id = ?2))
+                LIMIT 1
+                "#,
+                params![worktree_path.to_string_lossy().as_ref(), run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Whether another run also owns the worktree of `run`, so deleting `run` must leave it. An
+    /// error while a run works in it: deleting its owner would orphan it or pull it away.
+    pub fn worktree_shared_for_delete(&self, run: &RunRecord) -> Result<bool, StoreError> {
+        let Some(worktree) = run.worktree_path.as_deref() else {
+            return Ok(false);
+        };
+        if let Some(active) = self.active_run_in_worktree(&run.id, worktree)? {
+            return Err(StoreError::WorktreeInUse(active));
+        }
+        self.is_worktree_shared(&run.id, worktree)
     }
 
     /// Records the directory the run's last turn executed in.

@@ -15,8 +15,9 @@ use thiserror::Error;
 use crate::actor::ActorContext;
 use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
 use crate::config::{
-    load_role_instructions, load_role_summary, resolve_effort_with_overrides, role_permission_mode,
-    DefaultsConfig, EffortLevel, ProjectConfig, RoleModelConfig,
+    load_role_instructions, load_role_summary, load_run_role_instructions,
+    resolve_effort_with_overrides, role_mode_limit, DefaultsConfig, EffortLevel, ProjectConfig,
+    RoleModelConfig,
 };
 use crate::engine::{
     compact_run, continue_run, execute_run_with_routing, rewind_run_with_options,
@@ -28,8 +29,8 @@ use crate::goals::{
 };
 use crate::memory::{capture_merge_memory, capture_run_handoff};
 use crate::permissions::{
-    actor_tool_denial, evaluate_permission_in_workspace, load_permission_policy, ApprovalCallback,
-    ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
+    actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
+    ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::store::{
@@ -46,7 +47,7 @@ use crate::workflows::{
 };
 use crate::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
-    MergeQueueItem, MergeQueueStatus, VerificationResult,
+    MergeQueueItem, MergeQueueOutcome, MergeQueueStatus, VerificationResult,
 };
 
 /// Returns the Unix domain socket path for the Dingo daemon under `data_dir`.
@@ -382,8 +383,11 @@ pub struct MergeQueueCandidate {
     pub status: RunStatus,
     #[serde(default)]
     pub summary: Option<String>,
-    /// Verification commands configured for the project at preview time.
+    /// Verification commands the queue will run on the branch before merging it.
     pub verify_commands: Vec<String>,
+    /// Why the queue will not verify the branch, and so not merge it either.
+    #[serde(default)]
+    pub verify_blocked: Option<String>,
     /// Most recent recorded verification result for this run, if any.
     #[serde(default)]
     pub last_verification: Option<VerificationResult>,
@@ -669,9 +673,15 @@ impl Broker {
         }
     }
 
-    fn apply_policy(&self, policy: &mut crate::permissions::PermissionPolicy) {
+    /// Applies the session's overrides to a run's policy. The mode override replaces the
+    /// policy's mode but never goes past `role_limit` (see [`role_mode_limit`]).
+    fn apply_policy(
+        &self,
+        policy: &mut crate::permissions::PermissionPolicy,
+        role_limit: PermissionMode,
+    ) {
         if let Some(mode) = self.permission_mode_override {
-            policy.mode = mode;
+            policy.mode = mode.stricter(role_limit);
         }
         if let Some(ref enabled) = self.enabled_tools_override {
             policy.enabled_tools = Some(enabled.clone());
@@ -688,7 +698,7 @@ impl Broker {
     // the run's actor so a stale or changed decision is denied instead of blanket-approved.
     fn permits_approval(&self, scope: &ApprovalScope, request: &ApprovalRequest) -> bool {
         let mut policy = scope.base_policy.clone();
-        self.apply_policy(&mut policy);
+        self.apply_policy(&mut policy, scope.role_limit);
         revalidate_approval(scope, &policy, request).is_ok()
     }
 
@@ -2546,10 +2556,10 @@ fn prepare_start_run_options(
             .as_ref()
             .and_then(|role| role.default_soul.as_deref()),
     )?;
-    let mut policy = load_permission_policy(&project_root, data_dir);
-    policy.mode = role_permission_mode(&project_root, &active_role, policy.mode);
+    let mut policy = load_role_permission_policy(&project_root, data_dir, &active_role);
+    let role_limit = role_mode_limit(&project_root, &active_role);
     let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
-        b.apply_policy(&mut policy);
+        b.apply_policy(&mut policy, role_limit);
         (b.role_overrides.clone(), b.reviewer_disabled)
     } else {
         (HashMap::new(), false)
@@ -2586,13 +2596,7 @@ fn prepare_start_run_options(
         Arc::clone(broker),
         Arc::clone(&cancel_flag),
     );
-    let role_instructions = load_role_instructions(&project_root, &active_role).or_else(|| {
-        if matches!(active_role.as_str(), "alpha" | "scout" | "adviser") {
-            None
-        } else {
-            load_role_instructions(&project_root, "hunter")
-        }
-    });
+    let role_instructions = load_run_role_instructions(&project_root, &active_role);
     let role_instructions =
         crate::souls::apply_soul_to_instructions(role_instructions, selected_soul.as_ref());
     let options = RunOptions {
@@ -3610,7 +3614,7 @@ fn spawn_goal_run(
             },
             &|record| {
                 verify_goal_record(
-                    &store_path,
+                    &thread_data_dir,
                     &project_root,
                     record,
                     &goal_opts,
@@ -3882,7 +3886,8 @@ fn spawn_follow_run(
         ));
     }
 
-    let mut policy = load_permission_policy(&run.project_root, data_dir);
+    let mut policy = load_role_permission_policy(&run.project_root, data_dir, &run.role_name);
+    let role_limit = role_mode_limit(&run.project_root, &run.role_name);
     let (role_overrides, compact_override, live_effort) = {
         let b = broker
             .lock()
@@ -3890,7 +3895,7 @@ fn spawn_follow_run(
         if b.active_runs.contains(&run.id) {
             return Err(format!("run '{}' is already active", run.id));
         }
-        b.apply_policy(&mut policy);
+        b.apply_policy(&mut policy, role_limit);
         (
             b.role_overrides.clone(),
             b.compact_threshold_override,
@@ -3967,7 +3972,7 @@ fn spawn_follow_run(
         auto_compact_threshold_pct: compact_override
             .unwrap_or(config.defaults.auto_compact_threshold_pct),
         verify: config.verify,
-        role_instructions: load_role_instructions(&run.project_root, &run.role_name),
+        role_instructions: load_run_role_instructions(&run.project_root, &run.role_name),
         reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
         cancel_flag: Some(Arc::clone(&cancel_flag)),
         permission_policy: policy,
@@ -4173,6 +4178,82 @@ fn execute_merge(
     }
 }
 
+/// Merges queued runs project by project. `lock_project` guards one project's merge and may
+/// refuse it. A project that cannot be merged holds back only its own runs. Each merged run is
+/// recorded, and every outcome reported, before the next project starts.
+pub fn merge_queued_runs<Guard>(
+    store: &SqliteStore,
+    data_dir: &Path,
+    runs: Vec<RunRecord>,
+    squash: bool,
+    lock_project: impl Fn(&Path, &[RunRecord]) -> Result<Guard, String>,
+    mut on_outcome: impl FnMut(&Path, &MergeQueueOutcome),
+) {
+    for (project_root, group) in group_runs_by_project(runs) {
+        let held_back = |status: MergeQueueStatus| {
+            group
+                .iter()
+                .map(|run| MergeQueueOutcome {
+                    run_id: run.id.clone(),
+                    branch_name: run.branch_name.clone().unwrap_or_default(),
+                    status: status.clone(),
+                })
+                .collect()
+        };
+        let outcomes: Vec<MergeQueueOutcome> = match lock_project(&project_root, &group) {
+            Ok(_guard) => merge_project_runs(&project_root, data_dir, &group, squash)
+                .unwrap_or_else(|reason| held_back(MergeQueueStatus::NotVerified(reason))),
+            Err(reason) => held_back(MergeQueueStatus::Error(reason)),
+        };
+        for mut outcome in outcomes {
+            if outcome.status == MergeQueueStatus::Merged {
+                if let Err(err) = record_merged_run(store, &outcome.run_id) {
+                    outcome.status = MergeQueueStatus::Error(format!(
+                        "merged, but the run could not be updated: {err}"
+                    ));
+                }
+            }
+            on_outcome(&project_root, &outcome);
+        }
+    }
+}
+
+fn record_merged_run(store: &SqliteStore, run_id: &str) -> Result<(), StoreError> {
+    store.clear_worktree(run_id)?;
+    store.transition_run_status(run_id, RunStatus::Completed, None, None)
+}
+
+/// Merges one project's queued runs with that project's config, verifying each branch inside
+/// the sandbox the user configured. An error means that nothing was verified or merged.
+fn merge_project_runs(
+    project_root: &Path,
+    data_dir: &Path,
+    runs: &[RunRecord],
+    squash: bool,
+) -> Result<Vec<MergeQueueOutcome>, String> {
+    let config =
+        ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
+    config.verify.require_approved()?;
+    let _sandbox_guard = config.defaults.enter_sandbox(data_dir);
+    let items: Vec<MergeQueueItem> = runs
+        .iter()
+        .filter_map(|r| {
+            Some(MergeQueueItem {
+                run_id: r.id.clone(),
+                worktree_path: r.worktree_path.clone()?,
+                branch_name: r.branch_name.clone()?,
+                base_branch: r.base_branch.clone()?,
+            })
+        })
+        .collect();
+    Ok(process_merge_queue(
+        project_root,
+        &items,
+        &config.verify.commands,
+        squash,
+    ))
+}
+
 /// Groups queued runs by their project root, preserving insertion order within
 /// each group and deterministic project ordering via `BTreeMap`.
 fn group_runs_by_project(runs: Vec<RunRecord>) -> BTreeMap<PathBuf, Vec<RunRecord>> {
@@ -4295,6 +4376,9 @@ fn is_live_merge_candidate(run: &RunRecord, active_ids: &HashSet<String>) -> boo
         && run.worktree_path.is_some()
 }
 
+/// How many of the latest runs the merge queue looks at.
+const MERGE_QUEUE_RUN_LIMIT: usize = 2000;
+
 /// Clears stored worktree/branch metadata for dead or already-merged run records.
 ///
 /// Only records that are provably stale (missing repo, deleted branch, or zero commits with a
@@ -4303,7 +4387,9 @@ pub fn reconcile_stale_merge_runs(
     store: &SqliteStore,
     active_ids: &HashSet<String>,
 ) -> Result<usize, String> {
-    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    let mut runs = store
+        .list_runs(MERGE_QUEUE_RUN_LIMIT)
+        .map_err(|e| e.to_string())?;
     runs.reverse();
     let mut cleared = 0usize;
     for run in runs {
@@ -4325,27 +4411,27 @@ pub fn reconcile_stale_merge_runs(
 
 /// Returns every run whose isolated branch can still be merged, oldest first.
 ///
-/// Runs that are active in the daemon, not mergeable by status, missing a
-/// worktree branch, or stale against the real git repository are excluded.
-fn eligible_merge_runs(
-    data_dir: &Path,
-    broker: &Arc<Mutex<Broker>>,
+/// Runs in `active_ids`, not mergeable by status, missing a worktree branch, or stale
+/// against the real git repository are excluded.
+pub fn eligible_merge_runs(
+    store: &SqliteStore,
+    active_ids: &HashSet<String>,
 ) -> Result<Vec<RunRecord>, String> {
-    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let mut runs = store.list_runs(2000).map_err(|e| e.to_string())?;
+    let mut runs = store
+        .list_runs(MERGE_QUEUE_RUN_LIMIT)
+        .map_err(|e| e.to_string())?;
     runs.reverse();
-
-    let active_ids: HashSet<String> = broker
-        .lock()
-        .map(|b| b.active_runs.iter().cloned().collect())
-        .unwrap_or_default();
-
     Ok(runs
         .into_iter()
-        .filter(|r| {
-            is_live_merge_candidate(r, &active_ids) && merge_run_git_state(r).is_mergeable()
-        })
+        .filter(|r| is_live_merge_candidate(r, active_ids) && merge_run_git_state(r).is_mergeable())
         .collect())
+}
+
+fn broker_active_runs(broker: &Arc<Mutex<Broker>>) -> HashSet<String> {
+    broker
+        .lock()
+        .map(|b| b.active_runs.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Narrows the eligible pool to the branches a user approved in the preview.
@@ -4391,25 +4477,30 @@ fn collect_merge_candidates(
     broker: &Arc<Mutex<Broker>>,
 ) -> Result<Vec<MergeQueueCandidate>, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let mut verify_by_project: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut verify_by_project: HashMap<PathBuf, (Vec<String>, Option<String>)> = HashMap::new();
     let mut candidates = Vec::new();
 
-    for run in eligible_merge_runs(data_dir, broker)? {
+    for run in eligible_merge_runs(&store, &broker_active_runs(broker))? {
         let (Some(branch_name), Some(base_branch)) =
             (run.branch_name.clone(), run.base_branch.clone())
         else {
             continue;
         };
-        let verify_commands = verify_by_project
+        let (verify_commands, verify_blocked) = verify_by_project
             .entry(run.project_root.clone())
-            .or_insert_with(|| {
-                ProjectConfig::load_from_dir(&run.project_root)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.verify.commands)
-                    .unwrap_or_default()
-            })
+            .or_insert_with(
+                || match ProjectConfig::load_for_new_run(&run.project_root, data_dir) {
+                    Ok(config) => {
+                        let blocked = config.verify.require_approved().err();
+                        (config.verify.commands, blocked)
+                    }
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                },
+            )
             .clone();
+        let verify_blocked = verify_blocked.or_else(|| {
+            crate::workspace::missing_worktree(run.worktree_path.as_deref()?, &branch_name)
+        });
         let last_verification = store
             .list_verifications(&run.id)
             .ok()
@@ -4423,6 +4514,7 @@ fn collect_merge_candidates(
             status: run.status,
             summary: run.summary,
             verify_commands,
+            verify_blocked,
             last_verification,
         });
     }
@@ -4438,104 +4530,58 @@ fn execute_merge_queue(
 ) -> Result<(), String> {
     let _op_guard = ActiveOpGuard::try_enter(broker)?;
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let active_ids: HashSet<String> = broker
-        .lock()
-        .map(|b| b.active_runs.iter().cloned().collect())
-        .unwrap_or_default();
+    let active_ids = broker_active_runs(broker);
     let _ = reconcile_stale_merge_runs(&store, &active_ids)?;
-    let queued_runs = eligible_merge_runs(data_dir, broker)?;
+    let queued_runs = eligible_merge_runs(&store, &active_ids)?;
     let queued_runs = select_approved_merge_runs(queued_runs, approved_run_ids.as_deref())?;
 
     if queued_runs.is_empty() {
         return Err("no pending worktree branches queued for merge".to_owned());
     }
 
-    let grouped = group_runs_by_project(queued_runs);
     let mut merged = 0usize;
     let mut conflicts = 0usize;
     let mut verify_failed = 0usize;
     let mut errors = 0usize;
+    let mut not_verified = 0usize;
+    // One line per project and reason, since every run of a blocked project has the same one.
+    let mut held_back: Vec<String> = Vec::new();
 
-    // Refuse before merging anything, so one unapproved project never leaves a partial queue.
-    for project_root in grouped.keys() {
-        ProjectConfig::load_for_new_run(project_root, data_dir)
-            .map_err(|e| e.to_string())?
-            .verify
-            .require_approved()
-            .map_err(|e| format!("{}: {e}", project_root.display()))?;
-    }
-
-    for (project_root, group) in &grouped {
-        let _merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
-        let group_ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
-        let _runs_lock = MergingRunsGuard::try_enter(broker, group_ids)?;
-
-        let config =
-            ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
-        config.verify.require_approved()?;
-        let extra_writable = crate::config::user_home_dir()
-            .map(|home| {
-                crate::sandbox::extra_writable_paths(
-                    &home,
-                    &config.defaults.sandbox_extra_writable,
-                    config.defaults.sandbox,
-                )
-            })
-            .unwrap_or_default();
-        let _sandbox_guard = crate::sandbox::enter_sandbox(
-            config.defaults.sandbox,
-            extra_writable,
-            config.defaults.sandbox_network,
-        );
-
-        let items: Vec<MergeQueueItem> = group
-            .iter()
-            .filter_map(|r| {
-                Some(MergeQueueItem {
-                    run_id: r.id.clone(),
-                    worktree_path: r.worktree_path.clone()?,
-                    branch_name: r.branch_name.clone()?,
-                    base_branch: r.base_branch.clone()?,
-                })
-            })
-            .collect();
-
-        let outcomes = process_merge_queue(project_root, &items, &config.verify.commands, squash);
-
-        for outcome in &outcomes {
-            match &outcome.status {
-                MergeQueueStatus::Merged => {
-                    merged += 1;
-                    if let Err(err) = store.clear_worktree(&outcome.run_id) {
-                        eprintln!(
-                            "dingo: failed to clear worktree metadata for {}: {err}",
-                            outcome.run_id
-                        );
-                        errors += 1;
-                    }
-                    if let Err(err) = store.transition_run_status(
-                        &outcome.run_id,
-                        RunStatus::Completed,
-                        None,
-                        None,
-                    ) {
-                        eprintln!(
-                            "dingo: failed to mark merged run {} completed: {err}",
-                            outcome.run_id
-                        );
-                        errors += 1;
-                    }
+    merge_queued_runs(
+        &store,
+        data_dir,
+        queued_runs,
+        squash,
+        |project_root, group| {
+            let merge_lock = ProjectMergeGuard::try_enter(broker, project_root)?;
+            let group_ids = group.iter().map(|r| r.id.clone()).collect();
+            Ok((merge_lock, MergingRunsGuard::try_enter(broker, group_ids)?))
+        },
+        |project_root, outcome| {
+            let (count, reason) = match &outcome.status {
+                MergeQueueStatus::Merged => (&mut merged, None),
+                MergeQueueStatus::Conflict(_) => (&mut conflicts, None),
+                MergeQueueStatus::VerificationFailed(_) => (&mut verify_failed, None),
+                MergeQueueStatus::Error(reason) => (&mut errors, Some(reason)),
+                MergeQueueStatus::NotVerified(reason) => (&mut not_verified, Some(reason)),
+            };
+            *count += 1;
+            if let Some(reason) = reason {
+                let line = format!("{}: {}", project_root.display(), reason.trim());
+                if !held_back.contains(&line) {
+                    held_back.push(line);
                 }
-                MergeQueueStatus::Conflict(_) => conflicts += 1,
-                MergeQueueStatus::VerificationFailed(_) => verify_failed += 1,
-                MergeQueueStatus::Error(_) => errors += 1,
             }
-        }
-    }
-
-    let summary = format!(
-        "Merge queue: merged={merged}, conflicts={conflicts}, verify_failed={verify_failed}, errors={errors}"
+        },
     );
+
+    let mut summary = format!(
+        "Merge queue: merged={merged}, conflicts={conflicts}, verify_failed={verify_failed}, errors={errors}, not_verified={not_verified}"
+    );
+    for line in held_back {
+        summary.push_str("; ");
+        summary.push_str(&line);
+    }
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::MergeQueueCompleted { summary });
     }
@@ -4711,15 +4757,9 @@ fn execute_delete(
         ));
     }
 
-    let is_shared = if let Some(ref wt) = run.worktree_path {
-        store
-            .list_runs(10_000)
-            .map_err(|err| err.to_string())?
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt))
-    } else {
-        false
-    };
+    let is_shared = store
+        .worktree_shared_for_delete(&run)
+        .map_err(|err| err.to_string())?;
     crate::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -4820,6 +4860,7 @@ fn record_expired_approval_event(store: &SqliteStore, req: &RuntimeRequestRecord
 struct ApprovalScope {
     actor: ActorContext,
     base_policy: crate::permissions::PermissionPolicy,
+    role_limit: PermissionMode,
     workspace: PathBuf,
     control: ControlPaths,
 }
@@ -4837,6 +4878,7 @@ impl ApprovalScope {
             return Self {
                 actor: ActorContext::child_of(&ActorContext::user()),
                 base_policy: crate::permissions::PermissionPolicy::default(),
+                role_limit: PermissionMode::Auto,
                 workspace: data_dir.to_path_buf(),
                 control: ControlPaths::new(data_dir, data_dir, home.as_deref()),
             };
@@ -4848,7 +4890,8 @@ impl ApprovalScope {
         );
         Self {
             actor,
-            base_policy: load_permission_policy(&run.project_root, data_dir),
+            base_policy: load_role_permission_policy(&run.project_root, data_dir, &run.role_name),
+            role_limit: role_mode_limit(&run.project_root, &run.role_name),
             workspace: run
                 .worktree_path
                 .clone()
@@ -5713,6 +5756,97 @@ mod tests {
     }
 
     #[test]
+    fn execute_delete_keeps_a_worktree_shared_with_a_very_old_run() {
+        let dir = std::env::temp_dir().join(format!("dg-del-shared-{}", Uuid::new_v4()));
+        let repo = dir.join("repo");
+        let data = dir.join("data");
+        fs::create_dir_all(&repo).expect("create repo dir");
+        fs::create_dir_all(&data).expect("create data dir");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            &["worktree", "add", "-q", "-b", "dingo/shared", "../wt"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let worktree = dir.join("wt");
+
+        let store = SqliteStore::open(&data.join("state.db")).expect("open sqlite store");
+        let conn = rusqlite::Connection::open(data.join("state.db")).expect("open raw");
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
+             INSERT INTO runs (id, project_root, prompt, worker, status, merge_policy, created_at_ms, updated_at_ms)
+             SELECT printf('run-%05d', i), ?1, 'p', 'claude', 'completed', 'manual_approval', i, i FROM n",
+            [repo.to_string_lossy()],
+        )
+        .expect("insert runs");
+        let (oldest, newest) = ("run-00000", "run-10001");
+        for id in [oldest, newest] {
+            store
+                .set_worktree(id, &worktree, "dingo/shared", "main")
+                .expect("set worktree");
+        }
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_delete(&data, &broker, newest, true).expect("delete newest");
+        assert!(worktree.exists(), "the oldest run still uses the worktree");
+        execute_delete(&data, &broker, oldest, true).expect("delete oldest");
+        assert!(!worktree.exists(), "nothing uses the worktree any more");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_delete_waits_for_a_child_working_in_the_worktree() {
+        let root = std::env::temp_dir().join(format!("dg-del-child-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let store = SqliteStore::open(&data.join("state.db")).expect("store");
+        let repo = add_queued_project(&root, "parent", &store);
+        let worktree = root.join("wt-parent");
+        // A child shares its parent's worktree but does not own it.
+        let mut child = sample_run("child", &repo);
+        child.parent_run_id = Some("parent".to_owned());
+        child.status = RunStatus::Running;
+        child.worktree_path = None;
+        child.branch_name = None;
+        child.base_branch = None;
+        store.insert_run(&child).expect("insert child");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        for moment in ["starting", "working"] {
+            let err = execute_delete(&data, &broker, "parent", true).expect_err(moment);
+            assert!(err.contains("child"), "{moment}: {err}");
+            assert!(worktree.exists(), "{moment}");
+            store
+                .set_last_exec_dir("child", &worktree)
+                .expect("set exec dir");
+        }
+
+        store
+            .transition_run_status("child", RunStatus::Cancelled, None, None)
+            .expect("finish child");
+        execute_delete(&data, &broker, "parent", true).expect("delete parent");
+        assert!(!worktree.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn execute_delete_removes_finished_run_and_blocks_active_run() {
         let dir = std::env::temp_dir().join(format!("dg-del-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("create temp data dir");
@@ -5902,6 +6036,41 @@ mod tests {
             assert!(execute_approve(&dir, &broker, "pending", true).is_err());
             assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
         }
+    }
+
+    #[test]
+    fn a_session_mode_override_cannot_approve_a_write_for_a_read_only_role() {
+        let dir = std::env::temp_dir().join(format!("dingo-approve-role-{}", Uuid::new_v4()));
+        let project = dir.join("repo");
+        std::fs::create_dir_all(project.join(".dingo/roles")).unwrap();
+        std::fs::write(
+            project.join(".dingo/roles/auditor.md"),
+            "---\nname: auditor\npermission: read-only\n---\n\nAudit.\n",
+        )
+        .unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let mut broker = Broker::new();
+        broker.permission_mode_override = Some(PermissionMode::Auto);
+        for (role, permitted) in [("auditor", false), ("hunter", true)] {
+            let mut run = sample_run(role, &project);
+            run.role_name = role.to_owned();
+            store.insert_run(&run).unwrap();
+            let request = ApprovalRequest {
+                request_id: "req".to_owned(),
+                run_id: role.to_owned(),
+                tool_name: "write".to_owned(),
+                summary: "write a.txt".to_owned(),
+                input_preview: "a.txt".to_owned(),
+                input_json: r#"{"path":"a.txt","content":"x"}"#.to_owned(),
+            };
+            let scope = ApprovalScope::load(&dir, role);
+            assert_eq!(
+                broker.permits_approval(&scope, &request),
+                permitted,
+                "{role}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6569,6 +6738,87 @@ mod tests {
         let verification = candidate.last_verification.as_ref().expect("verification");
         assert_eq!(verification.command, "cargo test");
         assert!(verification.passed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A repo under `root` with one branch that is ready to merge, recorded in `store`.
+    fn add_queued_project(root: &Path, name: &str, store: &SqliteStore) -> PathBuf {
+        let repo = root.join(name);
+        init_test_repo(&repo);
+        let worktree = root.join(format!("wt-{name}"));
+        add_test_worktree(&repo, &worktree, "dingo/feature");
+        commit_test_file(&worktree, "feature.txt", "feature\n");
+        let run = queueable_run(name, &repo, &worktree, "dingo/feature", "main");
+        store.insert_run(&run).expect("insert run");
+        repo
+    }
+
+    #[test]
+    fn merge_queue_preview_says_which_checks_will_not_run() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-blocked-{}", Uuid::new_v4()));
+        let store = SqliteStore::open(&root.join("data/state.db")).expect("store");
+        for (name, config) in [
+            ("unapproved", "[verify]\ncommands = [\"make evil\"]\n"),
+            ("broken", "[verify\n"),
+            ("plain", ""),
+        ] {
+            let repo = add_queued_project(&root, name, &store);
+            fs::create_dir_all(repo.join(".dingo")).expect("mkdir");
+            fs::write(repo.join(".dingo/config.toml"), config).expect("config");
+        }
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let candidates = collect_merge_candidates(&root.join("data"), &broker).expect("preview");
+        let preview = |name: &str| {
+            let found = candidates.iter().find(|c| c.run_id == name);
+            serde_json::to_value(found.expect("candidate")).expect("wire format")
+        };
+        let unapproved = preview("unapproved");
+        assert_eq!(unapproved["verify_commands"], serde_json::json!([]));
+        let reason = unapproved["verify_blocked"].as_str().expect("reason");
+        assert!(reason.contains("dingo trust approve config"), "{reason}");
+        assert!(preview("broken")["verify_blocked"].is_string());
+        assert!(preview("plain")["verify_blocked"].is_null());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_merge_queue_merges_past_a_blocked_project_and_names_it() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-past-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let store = SqliteStore::open(&data_dir.join("state.db")).expect("store");
+        let blocked = add_queued_project(&root, "a-blocked", &store);
+        let good = add_queued_project(&root, "b-good", &store);
+        fs::create_dir_all(blocked.join(".dingo")).expect("mkdir");
+        fs::write(
+            blocked.join(".dingo/config.toml"),
+            "[verify]\ncommands = [\"true\"]\n",
+        )
+        .expect("config");
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let (tx, rx) = mpsc::sync_channel::<String>(8);
+        broker
+            .lock()
+            .unwrap()
+            .add_client(ClientWriter { tx: Arc::new(tx) });
+        execute_merge_queue(&data_dir, &broker, false, None).expect("the queue runs");
+
+        assert!(good.join("feature.txt").exists());
+        assert!(!blocked.join("feature.txt").exists());
+        let status = |id: &str| store.get_run(id).unwrap().unwrap().status;
+        assert_eq!(status("b-good"), RunStatus::Completed);
+        assert_eq!(status("a-blocked"), RunStatus::ReadyForMerge);
+        let reply: ServerEnvelope = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        let ServerMessage::MergeQueueCompleted { summary } = reply.message else {
+            panic!("unexpected reply {reply:?}");
+        };
+        assert!(summary.contains("merged=1"), "{summary}");
+        assert!(summary.contains("not_verified=1"), "{summary}");
+        assert!(
+            summary.contains(blocked.to_str().expect("utf-8 path")),
+            "{summary}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

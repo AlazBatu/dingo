@@ -10,7 +10,7 @@ use dingo_core::store::{RunRecord, TodoItem, TodoStatus, UsageRow, UsageScope};
 use dingo_core::transport::LocalStream;
 
 use dingo_core::config::{
-    clamp_auto_compact_threshold_pct, load_role_instructions, resolve_context_window_for_model,
+    clamp_auto_compact_threshold_pct, load_run_role_instructions, resolve_context_window_for_model,
     resolve_provider_default_model, ProjectConfig,
 };
 use dingo_core::mcp::{discover_mcp_servers, format_mcp_catalog};
@@ -253,7 +253,7 @@ pub(crate) fn context_inputs(state: &AttachState, run: &RunRecord) -> ContextInp
         model,
         window_tokens,
         threshold_pct,
-        system_chars: load_role_instructions(&state.project_root, &run.role_name)
+        system_chars: load_run_role_instructions(&state.project_root, &run.role_name)
             .map_or(0, |t| t.chars().count()),
         message_chars,
         tool_chars,
