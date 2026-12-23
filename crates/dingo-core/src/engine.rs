@@ -6814,6 +6814,82 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
     }
 
     #[test]
+    fn what_a_cli_reports_is_said_once_per_run_even_when_the_text_changes() {
+        struct Chatty(RefCell<u32>);
+        impl CliAdapter for Chatty {
+            fn kind(&self) -> CliKind {
+                CliKind::Agy
+            }
+            fn run(
+                &self,
+                _request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                *self.0.borrow_mut() += 1;
+                on_event(AgentEvent::TextDelta {
+                    text: "Done".to_owned(),
+                });
+                Ok(())
+            }
+            fn take_run_notices(&self) -> Vec<String> {
+                vec![format!("log line {}", self.0.borrow())]
+            }
+        }
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let project = TempDirGuard::new("dingo-chatty-proj");
+        let data = TempDirGuard::new("dingo-chatty-data");
+        let worker = Chatty(RefCell::new(0));
+        let options = alpha_options(&data, &project, CliKind::Agy);
+        let run = execute_run(&store, &worker, None, &options, &mut |_| {}).expect("run");
+        for _ in 0..2 {
+            let options = ContinueOptions {
+                data_dir: data.0.clone(),
+                follow_up_prompt: "More".to_owned(),
+                reviewer: None,
+                max_retries: 0,
+                max_tool_calls: 20,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify: Default::default(),
+                role_instructions: None,
+                reviewer_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            };
+            continue_run(&store, &run.id, &worker, None, &options, &mut |_| {}).expect("turn");
+        }
+        let events = store.list_events(&run.id).expect("events");
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                AgentEvent::TextDelta { text } if text.starts_with("[warning]") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("log line 1"), "{warnings:?}");
+    }
+
+    #[test]
+    fn warnings_do_not_push_the_conversation_out_of_the_digest() {
+        let text = |text: &str| AgentEvent::TextDelta {
+            text: text.to_owned(),
+        };
+        let (store, run, _data, _work) = run_scripted_turn(vec![text("Added the auth handler.")]);
+        for _ in 0..30 {
+            let seq = store.next_event_seq(&run.id).expect("seq");
+            let warning = text("[warning] .dingo/config.toml is not approved");
+            store
+                .append_event(&run.id, seq, "system", &warning)
+                .expect("append");
+        }
+        let digest = compact_run(&store, &run.id).expect("compact");
+        assert!(digest.contains("] Added the auth handler."), "{digest}");
+        assert!(!digest.contains("[warning]"), "{digest}");
+    }
+
+    #[test]
     fn a_run_says_once_that_it_skips_an_unapproved_file() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let project = TempDirGuard::new("dingo-skipped-proj");

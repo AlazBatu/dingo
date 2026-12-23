@@ -76,6 +76,8 @@ pub use workspace::shared_cargo_target_dir;
 #[cfg(test)]
 #[path = "../tests/common/isolated_home.rs"]
 mod isolated_home;
+#[cfg(all(test, unix))]
+mod test_home;
 
 /// Serializes tests that mutate the process-global `CARGO_TARGET_DIR` environment variable.
 #[cfg(test)]

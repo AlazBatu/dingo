@@ -7477,4 +7477,34 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             start_idle.elapsed()
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemonless_child_keeps_the_mode_its_parent_was_raised_to() {
+        let name = "tools::tests::a_daemonless_child_keeps_the_mode_its_parent_was_raised_to";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (repo, data) = (home.join("repo"), home.join("data"));
+        fs::create_dir_all(repo.join(".dingo")).expect("create repo");
+        fs::write(
+            repo.join(".dingo/config.toml"),
+            "[defaults]\nworker = \"opencode\"\n",
+        )
+        .expect("write config");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let mut ctx = run_ctx_for(&repo, &data, ActorContext::user());
+        // A bot or the live switch raised the mode; the files still say `auto`.
+        ctx.permission_policy.mode = PermissionMode::Ask;
+        ctx.approval_handler = Some(Arc::new(move |req| {
+            log.lock().unwrap().push(req.tool_name.clone());
+            req.tool_name == "spawn_subagent"
+        }));
+        let _guard = enter_run_context(ctx);
+        let input = json!({ "prompt": "work", "role": "hunter", "no_review": true });
+        execute_tool(&repo, "spawn_subagent", &input);
+        assert_eq!(*asked.lock().unwrap(), ["spawn_subagent", "external_cli"]);
+        assert!(!home.join("opencode.log").exists(), "the child ran in auto");
+    }
 }

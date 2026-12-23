@@ -6909,4 +6909,181 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A project under `home` with an approved every-minute job, and its data directory
+    /// holding one finished run.
+    #[cfg(unix)]
+    fn project_with_job(home: &Path) -> (PathBuf, PathBuf, SqliteStore) {
+        let (repo, data) = (home.join("repo"), home.join("data"));
+        init_test_repo(&repo);
+        fs::create_dir_all(repo.join(".dingo/workflows")).expect("create .dingo");
+        fs::write(
+            repo.join(".dingo/schedules.toml"),
+            "[[job]]\nname = \"tick\"\ncron = \"* * * * *\"\nprompt = \"scheduled\"\nworker = \"opencode\"\n",
+        )
+        .expect("write schedules");
+        fs::write(
+            repo.join(".dingo/workflows/solo.toml"),
+            "name = \"solo\"\ndescription = \"\"\n[[steps]]\nid = \"only\"\nrole = \"hunter\"\nworker = \"opencode\"\nprompt_template = \"{task}\"\n",
+        )
+        .expect("write workflow");
+        fs::create_dir_all(&data).expect("create data dir");
+        crate::trust::approve_project_file(
+            &data,
+            crate::trust::TrustKind::Schedules,
+            &repo,
+            None,
+            1,
+        )
+        .expect("approve schedules");
+        let store = SqliteStore::open(&data.join("state.db")).expect("store");
+        let mut run = sample_run("parent", &repo);
+        run.worker = CliKind::OpenCode;
+        run.worktree_path = None;
+        run.branch_name = None;
+        store.insert_run(&run).expect("insert run");
+        (repo, data, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_user_setting_refuses_follow_ups_goals_and_workflows() {
+        let name = "server::tests::a_broken_user_setting_refuses_follow_ups_goals_and_workflows";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (repo, data, _store) = project_with_job(&home);
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let start_all = || {
+            let verify = Some("true".to_owned());
+            let opencode = Some(CliKind::OpenCode);
+            let (goal, solo) = ("g".to_owned(), Some("solo".to_owned()));
+            [
+                spawn_follow_run(&data, &broker, "parent", "more".to_owned(), true),
+                spawn_goal_run(
+                    &data,
+                    &broker,
+                    repo.clone(),
+                    goal,
+                    verify,
+                    false,
+                    Some(1),
+                    None,
+                    opencode,
+                    None,
+                ),
+                spawn_workflow_run(&data, &broker, repo.clone(), solo, "t".to_owned(), None),
+            ]
+        };
+        let settings = home.join(".dingo/permissions.toml");
+        fs::write(&settings, "mode = \"aks\"\n").expect("break settings");
+        for result in start_all() {
+            let err = result.expect_err("started without the user's rules");
+            assert!(err.contains("permissions.toml"), "{err}");
+        }
+        assert!(!home.join("opencode.log").exists(), "a worker started");
+        fs::remove_file(&settings).expect("fix settings");
+        for result in start_all() {
+            result.expect("starts once the settings work");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_scheduled_job_starts_once_when_the_settings_work_again() {
+        let name =
+            "server::tests::a_refused_scheduled_job_starts_once_when_the_settings_work_again";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (_repo, data, store) = project_with_job(&home);
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let minute = 1_800_000_000;
+        crate::schedule::write_last_check(&data, minute - 30).expect("checkpoint");
+        let settings = home.join(".dingo/permissions.toml");
+        fs::write(&settings, "mode = \"aks\"\n").expect("break settings");
+        for tick in 0..4 {
+            assert_eq!(run_scheduler_tick(&data, &broker, minute + tick), 0);
+        }
+        fs::remove_file(&settings).expect("fix settings");
+        assert_eq!(
+            run_scheduler_tick(&data, &broker, minute + 10),
+            1,
+            "the refused job was lost"
+        );
+        assert_eq!(run_scheduler_tick(&data, &broker, minute + 20), 0);
+        let started = store.list_runs(10).expect("runs");
+        let started = started.iter().filter(|run| run.prompt == "scheduled");
+        assert_eq!(started.count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_that_cannot_be_woken_says_so_once_and_keeps_the_notice() {
+        let name = "server::tests::a_parent_that_cannot_be_woken_says_so_once_and_keeps_the_notice";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (repo, data, store) = project_with_job(&home);
+        let mut child = sample_run("child", &repo);
+        child.parent_run_id = Some("parent".to_owned());
+        store.insert_run(&child).expect("insert child");
+        crate::parent_notify::notify_parent_of_child_terminal(&store, &data, &child)
+            .expect("notify")
+            .expect("notice enqueued");
+        fs::write(home.join(".dingo/permissions.toml"), "mode = \"aks\"\n").expect("settings");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        for _ in 0..2 {
+            wake_after_run_finished(&data, &broker, "child", Some("parent"), false);
+        }
+        let events = store.list_events("parent").expect("events");
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| event.role == "system")
+            .filter_map(|event| match &event.event {
+                AgentEvent::TextDelta { text } => text.strip_prefix("[warning] "),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("permissions.toml"), "{warnings:?}");
+        let inbox = crate::inbox::load_inbox(&data, "parent").expect("inbox");
+        assert_eq!(
+            inbox.messages.len(),
+            1,
+            "the notice waits for the next turn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_refused_over_broken_settings_does_not_blame_the_user() {
+        let name = "server::tests::a_call_refused_over_broken_settings_does_not_blame_the_user";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let (repo, data, _store) = project_with_job(&home);
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let handler = make_approval_handler(data.clone(), broker, Arc::default());
+        let _run = crate::tools::enter_run_context(crate::tools::ToolRunContext {
+            run_id: "parent".to_owned(),
+            data_dir: data,
+            project_root: repo.clone(),
+            read_only: false,
+            max_tool_calls: 10,
+            cancel_flag: None,
+            permission_policy: crate::permissions::PermissionPolicy {
+                mode: crate::permissions::PermissionMode::Ask,
+                ..Default::default()
+            },
+            approval_handler: Some(handler),
+            actor: ActorContext::user(),
+        });
+        fs::write(home.join(".dingo/permissions.toml"), "mode = \"aks\"\n").expect("settings");
+        let input = serde_json::json!({ "path": "new.txt", "content": "x" });
+        let out = crate::tools::execute_tool(&repo, "write", &input);
+        assert!(out.is_error && !repo.join("new.txt").exists());
+        assert!(!out.output.contains("by user"), "{}", out.output);
+        assert!(out.output.contains("permissions.toml"), "{}", out.output);
+    }
 }
