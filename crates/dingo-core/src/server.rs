@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::goals::{
     execute_goal_with_observer_cancellable, format_goal_iteration_summary, resolve_goal_backend,
-    validate_goal_start, verify_goal_record_cancellable, GoalOptions,
+    validate_goal_start, verify_goal_record, GoalOptions,
 };
 use crate::memory::{capture_merge_memory, capture_run_handoff};
 use crate::permissions::{
@@ -1219,7 +1219,7 @@ fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
 /// Evaluates all known projects' `.dingo/schedules.toml` jobs at `now_secs` and dispatches
 /// any due job directly through the daemon broker. Returns the number of dispatched jobs.
 fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
-    let mut dispatched = SqliteStore::open(&data_dir.join("state.db"))
+    let dispatched = SqliteStore::open(&data_dir.join("state.db"))
         .and_then(|db| {
             db.dispatch_routines(now_secs, |job| {
                 let bot = db.bot_snapshot(&job.bot, None).map_err(|e| e.to_string())?;
@@ -1265,25 +1265,24 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
     if projects.is_empty() {
         return dispatched;
     }
-    let due = crate::schedule::collect_due_jobs_for_projects(data_dir, &projects, now_secs);
-    for (project_root, job) in due {
+    let start = |project_root: &Path, job: &crate::schedule::Job| {
         let worker = job
             .worker
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|s| s.parse::<CliKind>().ok());
-        if spawn_start_run(
+        spawn_start_run(
             data_dir,
             broker,
-            project_root,
-            job.prompt,
+            project_root.to_path_buf(),
+            job.prompt.clone(),
             worker,
             None,
             false,
             false,
             None,
-            job.role,
+            job.role.clone(),
             false,
             None,
             None,
@@ -1291,12 +1290,10 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             None,
             None,
         )
-        .is_ok()
-        {
-            dispatched += 1;
-        }
-    }
-    dispatched
+        .map(drop)
+        .map_err(crate::schedule::StartError::from)
+    };
+    dispatched + crate::schedule::start_due_jobs(data_dir, &projects, now_secs, start)
 }
 
 fn role_overrides_path(data_dir: &Path) -> PathBuf {
@@ -1366,13 +1363,7 @@ fn serve_listener(
             move || match crate::inbox::list_wake_on_restart_runs(&wake_data_dir) {
                 Ok(runs) => {
                     for run_id in runs {
-                        if let Err(err) =
-                            wake_run_with_pending_notices(&wake_data_dir, &wake_broker, &run_id)
-                        {
-                            eprintln!(
-                            "dingo: failed to wake run {run_id} from pending inbox on startup: {err}"
-                        );
-                        }
+                        wake_or_warn(&wake_data_dir, &wake_broker, &run_id);
                     }
                 }
                 Err(err) => {
@@ -2730,9 +2721,30 @@ fn wake_after_run_finished(
         }
     }
     for id in ids {
-        if let Err(err) = wake_run_with_pending_notices(data_dir, broker, id) {
-            eprintln!("dingo: failed to wake run {id} with pending notices: {err}");
-        }
+        wake_or_warn(data_dir, broker, id);
+    }
+}
+
+/// Wakes a run that has pending notices, and says so in its transcript when that fails: an
+/// auto-started daemon has no other place where the user would see it.
+fn wake_or_warn(data_dir: &Path, broker: &Arc<Mutex<Broker>>, run_id: &str) {
+    let Err(err) = wake_run_with_pending_notices(data_dir, broker, run_id) else {
+        return;
+    };
+    eprintln!("dingo: failed to wake run {run_id} with pending notices: {err}");
+    let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
+        return;
+    };
+    let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message = format!(
+        "a waiting notice could not wake this session, which gets it with your next message. {err}"
+    );
+    let warned = crate::engine::warn_idle_run(&store, run_id, &message);
+    if let (Some(progress), Ok(mut b)) = (warned, broker.lock()) {
+        b.broadcast(&ServerMessage::Progress {
+            run_id: run_id.to_owned(),
+            progress,
+        });
     }
 }
 
@@ -3064,7 +3076,7 @@ fn spawn_start_run(
     match started_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(run_id)) => Ok(run_id),
         Ok(Err(err)) => Err(err),
-        Err(_) => Err("run failed to start within 5s".to_owned()),
+        Err(_) => Err(format!("{} within 5s", crate::schedule::START_UNCONFIRMED)),
     }
 }
 
@@ -3113,9 +3125,8 @@ fn spawn_workflow_run(
         project_root
     };
 
-    let config = ProjectConfig::load_from_dir(&project_root)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
+    let config =
+        ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
     let resolved_name = workflow_name
         .as_deref()
         .map(str::trim)
@@ -3511,8 +3522,6 @@ fn spawn_goal_run(
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
     validate_goal_start(cleaned_verify.as_deref(), &config.verify, allow_no_verify)?;
-    let fallback_verify = config.verify.commands;
-    let goal_defaults = config.defaults;
 
     let goal_opts = GoalOptions {
         goal: trimmed_goal,
@@ -3528,7 +3537,7 @@ fn spawn_goal_run(
     let thread_broker = Arc::clone(broker);
     let initial_parent_id = parent_run_id.clone();
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let max_groups = goal_defaults.effective_max_concurrent_runs();
+    let max_groups = config.defaults.effective_max_concurrent_runs();
     let group_guard = ActiveGroupGuard::try_reserve(
         Arc::clone(broker),
         GroupCancelKind::Goal,
@@ -3600,14 +3609,12 @@ fn spawn_goal_run(
                 )
             },
             &|record| {
-                let _sandbox = goal_defaults.enter_sandbox();
-                verify_goal_record_cancellable(
+                verify_goal_record(
                     &store_path,
                     &project_root,
                     record,
-                    goal_opts.verify_command.as_deref(),
-                    &fallback_verify,
-                    goal_opts.allow_no_verify,
+                    &goal_opts,
+                    &config,
                     Some(&cancel_flag),
                 )
             },
@@ -5005,7 +5012,11 @@ fn execute_approve(
         resolve_persisted_request(Some(&store), request_id, status);
     }
     if blocked {
-        return Err("Command blocked by the current Dingo permission policy".into());
+        let why = crate::config::check_user_settings(crate::config::user_home_dir().as_deref())
+            .map_or_else(|err| format!(": {err}"), |()| String::new());
+        return Err(format!(
+            "Command blocked by the current Dingo permission policy{why}"
+        ));
     }
     Ok(())
 }

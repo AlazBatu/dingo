@@ -209,28 +209,19 @@ pub fn load_approved_jobs(project_root: &Path, data_dir: &Path) -> Result<Vec<Jo
 fn parse_jobs(raw: &str, project_root: &Path) -> Result<Vec<Job>, String> {
     let parsed: SchedulesFile = toml::from_str(raw).map_err(|e| {
         format!(
-            "invalid {}: {e}",
-            project_root.join(".dingo/schedules.toml").display()
+            "invalid {}: {}",
+            project_root.join(".dingo/schedules.toml").display(),
+            crate::parse_error::toml(raw, &e)
         )
     })?;
     Ok(parsed.job)
 }
 
-/// Returns jobs whose next scheduled time falls in `(last_checked_secs, now_secs]`.
-///
-/// Jobs with an unparseable cron expression are silently skipped.
-pub fn due_jobs(jobs: &[Job], last_checked_secs: i64, now_secs: i64) -> Vec<&Job> {
-    jobs.iter()
-        .filter(|job| {
-            let Ok(spec) = parse(&job.cron) else {
-                return false;
-            };
-            match spec.next_after(last_checked_secs) {
-                Some(next) => next <= now_secs,
-                None => false,
-            }
-        })
-        .collect()
+/// When `job` first came due in `(last_checked_secs, now_secs]`; never for a cron expression
+/// that cannot be parsed.
+fn next_due(job: &Job, last_checked_secs: i64, now_secs: i64) -> Option<i64> {
+    let next = parse(&job.cron).ok()?.next_after(last_checked_secs)?;
+    (next <= now_secs).then_some(next)
 }
 
 /// Path of the persisted scheduler high-water mark timestamp inside `data_dir`.
@@ -252,34 +243,174 @@ pub fn write_last_check(data_dir: &Path, now_secs: i64) -> Result<(), String> {
         .map_err(|e| format!("cannot write schedule last-check file: {e}"))
 }
 
-/// Collects every due job across `projects` since the persisted `schedule-last-check`
-/// timestamp, then advances the persisted timestamp to `now_secs`.
+/// Why a due job has no run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+    /// Nothing started.
+    Refused(String),
+    /// The start was not confirmed in time. A run may exist, so trying again could start a
+    /// second one.
+    Unconfirmed(String),
+}
+
+/// Starts the message of every error that means a run may still start.
+pub const START_UNCONFIRMED: &str = "run start not confirmed";
+
+impl From<String> for StartError {
+    fn from(error: String) -> Self {
+        if error.starts_with(START_UNCONFIRMED) {
+            Self::Unconfirmed(error)
+        } else {
+            Self::Refused(error)
+        }
+    }
+}
+
+/// A due job that did not start. It stays on record until the job starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedJob {
+    pub project: PathBuf,
+    pub name: String,
+    pub cron: String,
+    /// When the job was first due, in Unix seconds.
+    pub due: i64,
+    /// When Dingo last tried to start it, in Unix seconds.
+    pub tried: i64,
+    pub error: String,
+    /// Whether the next check tries again.
+    pub retry: bool,
+}
+
+impl RefusedJob {
+    pub fn is_for(&self, project: &Path, job: &Job) -> bool {
+        (self.project == project || crate::config::same_file(&self.project, project))
+            && self.name == job.name
+            && self.cron == job.cron
+    }
+}
+
+const MAX_REFUSAL_CHARS: usize = 500;
+
+fn refused_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("schedule-refused.json")
+}
+
+/// The jobs on record as due but not started. An unreadable record counts as empty.
+pub fn refused_jobs(data_dir: &Path) -> Vec<RefusedJob> {
+    fs::read(refused_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Changes the record of refused jobs; other processes wait meanwhile.
+fn change_refused_jobs<T>(
+    data_dir: &Path,
+    change: impl FnOnce(&mut Vec<RefusedJob>) -> T,
+) -> std::io::Result<T> {
+    let _lock = crate::trust::lock_data_file(data_dir, "schedule-refused.lock")?;
+    let mut jobs = refused_jobs(data_dir);
+    let before = jobs.clone();
+    let result = change(&mut jobs);
+    if jobs != before {
+        let raw = serde_json::to_vec_pretty(&jobs)?;
+        crate::trust::write_atomic(&refused_path(data_dir), &raw)?;
+    }
+    Ok(result)
+}
+
+/// A job that came due, and the time it was first due.
+struct DueJob {
+    project: PathBuf,
+    job: Job,
+    due: i64,
+}
+
+/// Starts every approved job of `projects` that came due since the persisted
+/// `schedule-last-check` timestamp or was refused before, and returns how many started.
 ///
-/// On a brand-new `data_dir` (no persisted timestamp yet), initializes the checkpoint
-/// to `now_secs` and returns an empty list so historic jobs are not fired all at once.
-pub fn collect_due_jobs_for_projects(
+/// On a brand-new `data_dir` (no persisted timestamp yet), it only sets the timestamp to
+/// `now_secs`, so historic jobs do not fire all at once. A refused job goes on record, once
+/// however often it is tried, and every later call tries it again.
+pub fn start_due_jobs(
     data_dir: &Path,
     projects: &[PathBuf],
     now_secs: i64,
-) -> Vec<(PathBuf, Job)> {
+    mut start: impl FnMut(&Path, &Job) -> Result<(), StartError>,
+) -> usize {
+    let mut started = 0;
+    for DueJob { project, job, due } in take_due_jobs(data_dir, projects, now_secs) {
+        let (error, retry) = match start(&project, &job) {
+            Ok(()) => {
+                started += 1;
+                continue;
+            }
+            Err(StartError::Refused(error)) => (error, true),
+            Err(StartError::Unconfirmed(error)) => (error, false),
+        };
+        let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        let refused = RefusedJob {
+            name: job.name,
+            cron: job.cron,
+            due,
+            tried: now_secs,
+            error: crate::skipped::clip(&error, MAX_REFUSAL_CHARS),
+            retry,
+            project,
+        };
+        if let Err(err) = change_refused_jobs(data_dir, |jobs| jobs.push(refused)) {
+            eprintln!("dingo: cannot record a refused scheduled job: {err}");
+        }
+    }
+    started
+}
+
+/// Claims the due jobs: takes them off the refused record and moves the timestamp on, before
+/// any of them starts, so that a crash never starts one twice.
+fn take_due_jobs(data_dir: &Path, projects: &[PathBuf], now_secs: i64) -> Vec<DueJob> {
     let Some(last_check) = read_last_check(data_dir) else {
         let _ = write_last_check(data_dir, now_secs);
         return Vec::new();
     };
-    if now_secs <= last_check {
-        return Vec::new();
-    }
     let mut due = Vec::new();
     for project in projects {
         // `dingo schedule list` and `dingo doctor` say why a project's jobs do not start.
         let Ok(jobs) = load_approved_jobs(project, data_dir) else {
             continue;
         };
-        for job in due_jobs(&jobs, last_check, now_secs) {
-            due.push((project.clone(), job.clone()));
+        let claim = |refused: &mut Vec<RefusedJob>| {
+            // An edited or removed job takes its old refusal with it.
+            refused
+                .retain(|r| r.project != *project || jobs.iter().any(|job| r.is_for(project, job)));
+            let mut claimed = Vec::new();
+            for job in &jobs {
+                let newly_due = next_due(job, last_check, now_secs);
+                let on_record = refused.iter().position(|r| r.is_for(project, job));
+                let due = match on_record {
+                    Some(at) if refused[at].retry => Some(refused.remove(at).due),
+                    Some(at) if newly_due.is_some() => {
+                        refused.remove(at);
+                        newly_due
+                    }
+                    _ => newly_due,
+                };
+                claimed.extend(due.map(|due| DueJob {
+                    project: project.clone(),
+                    job: job.clone(),
+                    due,
+                }));
+            }
+            claimed
+        };
+        match change_refused_jobs(data_dir, claim) {
+            Ok(claimed) => due.extend(claimed),
+            Err(err) => eprintln!("dingo: cannot update the refused scheduled jobs: {err}"),
         }
     }
-    let _ = write_last_check(data_dir, now_secs);
+    // A clock that went back must not make jobs due again.
+    if now_secs > last_check {
+        let _ = write_last_check(data_dir, now_secs);
+    }
     due
 }
 
@@ -504,7 +635,7 @@ worker = "claude"
     }
 
     #[test]
-    fn due_jobs_respects_check_window() {
+    fn a_job_is_due_inside_the_check_window_only() {
         let job = Job {
             name: "hourly".to_owned(),
             cron: "0 * * * *".to_owned(),
@@ -512,18 +643,16 @@ worker = "claude"
             role: None,
             worker: None,
         };
-        let jobs = [job];
         // Window [100, 3600]: next top-of-hour after 100 is 3600 (inclusive).
-        let due = due_jobs(&jobs, 100, 3600);
-        assert_eq!(due.len(), 1);
+        assert_eq!(next_due(&job, 100, 3600), Some(3600));
         // Window [100, 3599]: no top-of-hour inside -> not due.
-        assert!(due_jobs(&jobs, 100, 3599).is_empty());
+        assert_eq!(next_due(&job, 100, 3599), None);
         // last-check exactly at the boundary -> not due in the following minute.
-        assert!(due_jobs(&jobs, 3600, 3600).is_empty());
+        assert_eq!(next_due(&job, 3600, 3600), None);
     }
 
     #[test]
-    fn collect_due_jobs_initializes_checkpoint_and_advances() {
+    fn due_jobs_start_once_after_approval_and_refused_ones_stay_on_record() {
         let base = std::env::temp_dir().join(format!("dingo-sched-{}", uuid::Uuid::new_v4()));
         let data_dir = base.join("data");
         let project = base.join("proj");
@@ -533,29 +662,51 @@ worker = "claude"
             "[[job]]\nname = \"hourly\"\ncron = \"0 * * * *\"\nprompt = \"ping\"\n",
         )
         .expect("write schedules");
+        let tick = |now: i64, answer: Result<(), StartError>| {
+            let mut tried = 0;
+            let started =
+                start_due_jobs(&data_dir, std::slice::from_ref(&project), now, |_, job| {
+                    assert_eq!(job.name, "hourly");
+                    tried += 1;
+                    answer.clone()
+                });
+            (tried, started)
+        };
+        let refused = || Err(StartError::Refused("no\nsettings".to_owned()));
 
-        // First call initializes checkpoint at 100s without firing historic jobs.
-        let first = collect_due_jobs_for_projects(&data_dir, std::slice::from_ref(&project), 100);
-        assert!(first.is_empty());
+        // The first call sets the checkpoint without firing historic jobs.
+        assert_eq!(tick(100, Ok(())), (0, 0));
         assert_eq!(read_last_check(&data_dir), Some(100));
 
-        // Second call crosses 3600s, but nobody approved the repo's schedule.
-        let unapproved =
-            collect_due_jobs_for_projects(&data_dir, std::slice::from_ref(&project), 3601);
-        assert!(unapproved.is_empty(), "a repo schedule needs approval");
+        // The hour passes, but nobody approved the repo's schedule.
+        assert_eq!(tick(3601, Ok(())), (0, 0), "a repo schedule needs approval");
         write_last_check(&data_dir, 100).expect("rewind checkpoint");
         crate::trust::approve_project_file(&data_dir, TrustKind::Schedules, &project, None, 1)
             .expect("approve schedules");
 
-        // Once approved, the hourly job fires once.
-        let second = collect_due_jobs_for_projects(&data_dir, std::slice::from_ref(&project), 3605);
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].1.name, "hourly");
+        assert_eq!(tick(3605, Ok(())), (1, 1));
         assert_eq!(read_last_check(&data_dir), Some(3605));
+        assert_eq!(tick(3660, Ok(())), (0, 0), "started twice in one hour");
 
-        // Third call within the same hour -> no duplicate dispatch.
-        let third = collect_due_jobs_for_projects(&data_dir, &[project], 3660);
-        assert!(third.is_empty());
+        // A refused job is tried at every check and recorded once, with its first due time.
+        for now in [7201, 7230, 10_801] {
+            assert_eq!(tick(now, refused()), (1, 0));
+        }
+        let on_record = refused_jobs(&data_dir);
+        assert_eq!(on_record.len(), 1, "{on_record:?}");
+        assert_eq!((on_record[0].due, on_record[0].tried), (7200, 10_801));
+        assert_eq!(on_record[0].error, "no settings");
+        assert_eq!(tick(10_830, Ok(())), (1, 1));
+        assert!(refused_jobs(&data_dir).is_empty());
+        assert_eq!(tick(10_860, Ok(())), (0, 0));
+
+        // A start that may have worked is on record but not tried again before it is due.
+        let unconfirmed = || Err(StartError::Unconfirmed("slow".to_owned()));
+        assert_eq!(tick(14_401, unconfirmed()), (1, 0));
+        assert_eq!(tick(14_430, Ok(())), (0, 0));
+        assert_eq!(refused_jobs(&data_dir).len(), 1);
+        assert_eq!(tick(18_001, Ok(())), (1, 1));
+        assert!(refused_jobs(&data_dir).is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }
