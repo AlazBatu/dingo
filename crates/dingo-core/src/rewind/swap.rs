@@ -9,8 +9,8 @@
 //! what should be there: a file that is not the one Dingo looked at or placed is left alone.
 
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -18,13 +18,15 @@ use uuid::Uuid;
 use super::changes::git_path;
 use super::git::{ancestors, to_path, Git, RepoPath, Stamp};
 use super::live_turns::LiveTurns;
-use super::undo::listed;
+use super::undo::{listed, TRASH_PREFIX};
 use crate::process::{lock_file_exclusive, try_lock_file_exclusive};
 use crate::trust::printable;
 use crate::workspace::{open_git_lock, WorkspaceError, MERGE_LOCK};
 
 const PREFIX: &str = "dingo-rewind-";
 const JOURNAL: &str = "journal.json";
+/// Raise it when the meaning of a [`Journal`] changes.
+const JOURNAL_VERSION: u32 = 1;
 /// Exists once the undo is done and only the cleanup is left.
 const COMMITTED: &str = "committed";
 /// Takes the place of the index when the undo is committed.
@@ -49,6 +51,7 @@ pub(super) struct BranchMove {
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    version: u32,
     swaps: Vec<Swap>,
     /// Directories made for new files, outer ones first.
     new_dirs: Vec<RepoPath>,
@@ -99,6 +102,7 @@ impl<'a> Undo<'a> {
             false => root.join(format!(".{name}")),
         };
         let journal = Journal {
+            version: JOURNAL_VERSION,
             swaps: Vec::new(),
             new_dirs: Vec::new(),
             branch: None,
@@ -162,6 +166,7 @@ impl<'a> Undo<'a> {
         new_dirs.sort();
         new_dirs.dedup();
         self.journal = Journal {
+            version: JOURNAL_VERSION,
             swaps,
             new_dirs,
             branch,
@@ -169,7 +174,11 @@ impl<'a> Undo<'a> {
         };
         let text = serde_json::to_vec(&self.journal).map_err(io::Error::other)?;
         let draft = self.dir.join("journal.draft");
-        fs::write(&draft, text)?;
+        let mut file = fs::File::create(&draft)?;
+        file.write_all(&text)?;
+        // An empty journal after a power cut could not take anything back.
+        file.sync_all()?;
+        drop(file);
         fs::rename(&draft, self.dir.join(JOURNAL))?;
         step();
 
@@ -196,9 +205,10 @@ impl<'a> Undo<'a> {
         Ok(PathBuf::from(lock))
     }
 
-    /// Tells the lock of this undo from every other.
+    /// Tells the lock of this undo from every other. Only the name of the directory, because
+    /// its path has several spellings.
     fn lock_text(&self) -> String {
-        format!("held by {}\n", self.dir.display())
+        format!("held by {}\n", self.dir_name())
     }
 
     fn holds_index_lock(&self) -> Result<bool, WorkspaceError> {
@@ -503,6 +513,60 @@ impl<'a> Undo<'a> {
     }
 }
 
+impl Journal {
+    /// Reads the journal of a dead process. Anyone who can write to the git directory can
+    /// leave one, so it only gets to name what an undo itself would touch.
+    fn read(undo: &Undo) -> Result<Option<Self>, String> {
+        let is_dir = |dir: &Path| fs::symlink_metadata(dir).map(|meta| meta.is_dir());
+        if !is_dir(&undo.dir).unwrap_or(false) || is_dir(&undo.files).is_ok_and(|yes| !yes) {
+            return Err("it is not a directory of its own".to_owned());
+        }
+        let text = match fs::read(undo.dir.join(JOURNAL)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            text => text.map_err(|err| err.to_string())?,
+        };
+        let journal: Self = serde_json::from_slice(&text)
+            .map_err(|_| "this version of Dingo cannot read its journal".to_owned())?;
+        if journal.version != JOURNAL_VERSION {
+            return Err("another version of Dingo wrote its journal".to_owned());
+        }
+        let paths = journal.swaps.iter().map(|swap| &swap.path);
+        if let Some(path) = paths
+            .chain(&journal.new_dirs)
+            .find(|path| !stays_inside(undo.root, path))
+        {
+            let path = printable(&String::from_utf8_lossy(path));
+            return Err(format!("its journal names {path}, which no undo touches"));
+        }
+        let is_commit = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let branch_is_ours = journal.branch.as_ref().map_or(true, |branch| {
+            (branch.reference == "HEAD" || branch.reference.starts_with("refs/heads/"))
+                && is_commit(&branch.from)
+                && is_commit(&branch.to)
+        });
+        let trash = journal.trash.as_ref();
+        if !branch_is_ours || trash.is_some_and(|trash| !trash.starts_with(TRASH_PREFIX)) {
+            return Err("its journal names a ref that no undo touches".to_owned());
+        }
+        Ok(Some(journal))
+    }
+}
+
+/// Whether `path` is a file of the work tree `root`, neither in a git directory nor behind a
+/// link that leads elsewhere.
+fn stays_inside(root: &Path, path: &[u8]) -> bool {
+    let path_in_tree = to_path(path);
+    let mut parts = path_in_tree.components().peekable();
+    parts.peek().is_some()
+        && parts.all(|part| match part {
+            Component::Normal(name) => !name.eq_ignore_ascii_case(".git"),
+            _ => false,
+        })
+        && ancestors(path).all(|dir| {
+            fs::symlink_metadata(root.join(to_path(dir))).map_or(true, |meta| !meta.is_symlink())
+        })
+}
+
 impl BranchMove {
     /// Git refuses the move when the branch is no longer at `from`.
     fn go(&self, git: Git, from: &str, to: &str) -> Result<(), WorkspaceError> {
@@ -538,8 +602,15 @@ pub(super) fn settle(root: &Path, git_dir: &Path) -> Result<(), WorkspaceError> 
 pub(super) fn settle_locked(root: &Path, git_dir: &Path) -> Result<(), WorkspaceError> {
     for name in left_behind(git_dir) {
         let mut undo = Undo::at(root, git_dir, &name);
-        if let Ok(text) = fs::read(undo.dir.join(JOURNAL)) {
-            undo.journal = serde_json::from_slice(&text).map_err(io::Error::other)?;
+        match Journal::read(&undo) {
+            Ok(Some(journal)) => undo.journal = journal,
+            Ok(None) => {}
+            Err(why) => {
+                return Err(WorkspaceError::RewindRefused(format!(
+                    "an earlier undo was interrupted and cannot be taken back: {why}. Check your files, then delete {}",
+                    undo.dir.display()
+                )))
+            }
         }
         undo.settle()?;
     }
@@ -897,5 +968,93 @@ mod tests {
         let kept = undo.clean_up().unwrap().expect("kept");
         assert_eq!(read(&kept, "a"), "old a and more");
         assert_eq!(read(&dir.0, "a"), "new a");
+    }
+
+    /// Leaves the undo as a dead process would, with its journal changed by `edit`.
+    fn plant(undo: Undo, edit: impl FnOnce(&mut Journal)) -> PathBuf {
+        let mut journal = undo.journal;
+        edit(&mut journal);
+        let text = serde_json::to_vec(&journal).unwrap();
+        fs::write(undo.dir.join(JOURNAL), text).unwrap();
+        undo.dir
+    }
+
+    #[test]
+    fn a_planted_journal_reaches_nothing_outside_the_work_tree() {
+        let outside = repo();
+        let victim = outside.0.join("a");
+        let up = format!("../{}/a", outside.0.file_name().unwrap().to_string_lossy());
+        let absolute = victim.to_string_lossy().into_owned();
+        let mut paths = vec![
+            up.as_str(),
+            &absolute,
+            "b/../../x",
+            ".git/config",
+            ".GIT/x",
+            "",
+        ];
+        if cfg!(unix) {
+            paths.push("link/a");
+        }
+        for path in paths {
+            let dir = repo();
+            #[cfg(unix)]
+            make_symlink(&outside.0, &dir.0.join("link")).unwrap();
+            let config = read(&dir.0, ".git/config");
+            let planted = plant(undo(&dir.0, &[("a", true)]), |journal| {
+                // Taking this back would remove the file at `path` as one Dingo had placed.
+                journal.swaps[0].path = path.as_bytes().to_vec();
+                journal.swaps[0].old = None;
+                journal.swaps[0].new = Stamp::at(&dir.0.join(path));
+            });
+            let refused = settle(&dir.0, &dir.0.join(".git")).unwrap_err().to_string();
+            assert!(
+                refused.contains(&planted.display().to_string()),
+                "{refused}"
+            );
+            assert_eq!(read(&outside.0, "a"), "old a", "{path}");
+            assert_eq!(read(&dir.0, ".git/config"), config, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_planted_journal_moves_no_ref_of_its_choice() {
+        let edits: [fn(&mut Journal); 4] = [
+            |journal| journal.trash = Some("refs/heads/main".to_owned()),
+            |journal| {
+                journal.branch = Some(BranchMove {
+                    reference: "refs/tags/v1".to_owned(),
+                    from: "a1".to_owned(),
+                    to: "b2".to_owned(),
+                });
+            },
+            |journal| {
+                journal.branch = Some(BranchMove {
+                    reference: "HEAD".to_owned(),
+                    from: "a1".to_owned(),
+                    to: "--stdin".to_owned(),
+                });
+            },
+            |journal| journal.version += 1,
+        ];
+        for edit in edits {
+            let dir = repo();
+            plant(undo(&dir.0, &[("a", true)]), edit);
+            assert!(settle(&dir.0, &dir.0.join(".git")).is_err());
+        }
+    }
+
+    /// The daemon and git spell the git directory differently on Windows and in submodules.
+    #[test]
+    fn the_index_lock_is_recognised_under_another_spelling_of_the_path() {
+        let dir = repo();
+        let undo = undo(&dir.0, &[("a", true)]);
+        undo.apply().unwrap();
+        drop(undo);
+        assert!(dir.0.join(".git/index.lock").exists());
+        let other = dir.0.join("..").join(dir.0.file_name().unwrap());
+        settle(&dir.0, &other.join(".git")).unwrap();
+        assert!(!dir.0.join(".git/index.lock").exists());
+        assert_eq!(read(&dir.0, "a"), "old a");
     }
 }
