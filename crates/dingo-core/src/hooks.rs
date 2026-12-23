@@ -165,19 +165,17 @@ pub struct HookRule {
 }
 
 impl HookRule {
+    /// The matcher, unless this rule applies to every tool.
+    fn narrowing_matcher(&self) -> Option<&str> {
+        let matcher = self.matcher.as_deref()?.trim();
+        (!matcher.is_empty() && matcher != "*").then_some(matcher)
+    }
+
     /// Returns `true` when this rule applies to `tool_name`.
     pub fn matches(&self, tool_name: Option<&str>) -> bool {
-        let Some(matcher) = self
-            .matcher
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-        else {
+        let Some(matcher) = self.narrowing_matcher() else {
             return true;
         };
-        if matcher == "*" {
-            return true;
-        }
         let Some(tool_name) = tool_name else {
             // Matchers only restrict tool events; SessionStart/OnStop hooks always run.
             return true;
@@ -209,12 +207,8 @@ pub enum HooksConfigError {
         source: io::Error,
     },
 
-    #[error("failed to parse hooks config {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
-    },
+    #[error("failed to parse hooks config {path}: {reason}")]
+    Parse { path: PathBuf, reason: String },
 
     #[error("failed to check trust for project hooks {path}: {source}")]
     Trust {
@@ -368,9 +362,9 @@ impl HooksConfig {
             path: path.to_path_buf(),
             source: io::Error::new(io::ErrorKind::InvalidData, err),
         })?;
-        Self::from_toml_str(&raw).map_err(|source| HooksConfigError::Parse {
+        Self::from_toml_str(&raw).map_err(|err| HooksConfigError::Parse {
             path: path.to_path_buf(),
-            source: Box::new(source),
+            reason: crate::parse_error::toml(&raw, &err),
         })
     }
 }
@@ -397,13 +391,23 @@ pub fn load_for_run(
     Ok((!config.is_empty()).then_some(config))
 }
 
-/// Checks that the user's global hooks file can be used; see
+/// Checks that the user's global hooks file can be used, and that each matcher can match; see
 /// [`crate::config::check_user_settings`].
 pub(crate) fn check_user_hooks(raw: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
-    HooksConfig::from_toml_str(text)
-        .map(drop)
-        .map_err(|err| err.to_string())
+    let config =
+        HooksConfig::from_toml_str(text).map_err(|err| crate::parse_error::toml(text, &err))?;
+    let broken = config
+        .hooks
+        .iter()
+        .filter_map(HookRule::narrowing_matcher)
+        .find(|matcher| Regex::new(matcher).is_err());
+    match broken {
+        Some(matcher) => Err(format!(
+            "the hook matcher {matcher:?} is not a valid regular expression, so its hook would never run"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Outcome of running the matching hooks for one event.

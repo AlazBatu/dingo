@@ -22,7 +22,7 @@ use crate::process::{
 };
 use crate::tools::ToolOutput;
 use crate::trust::{
-    approval_hint, approve_trust, check_trust, setting_name, TrustEntry, TrustKind,
+    approval_hint, approve_trust, check_trust, setting_name, TrustDecision, TrustEntry, TrustKind,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -113,6 +113,11 @@ impl McpServerConfig {
     pub fn request_timeout(&self) -> Duration {
         let secs = self.timeout_secs.unwrap_or(DEFAULT_MCP_TIMEOUT_SECS).max(1);
         Duration::from_secs(secs)
+    }
+
+    /// Whether this entry starts a server: it is switched on and names an endpoint.
+    fn is_usable(&self) -> bool {
+        !self.disabled && self.has_valid_endpoint()
     }
 
     fn has_valid_endpoint(&self) -> bool {
@@ -238,48 +243,80 @@ pub fn discover_mcp_servers_with(
     home_dir: Option<&Path>,
     project_root: &Path,
 ) -> BTreeMap<String, McpServerConfig> {
-    let mut merged = user_servers(home_dir);
-    merged.extend(repo_servers(project_root));
-    merged.retain(|_, cfg| !cfg.disabled && cfg.has_valid_endpoint());
+    let mut merged = user_servers(home_dir).servers;
+    // Without the approvals at hand, a repo entry that starts nothing must not hide the
+    // user's server of the same name.
+    let repo = repo_servers(home_dir, project_root).servers;
+    merged.extend(repo.into_iter().filter(|(_, cfg)| cfg.is_usable()));
+    merged.retain(|_, cfg| cfg.is_usable());
     merged
 }
 
-/// Every server entry in the user's own config files, disabled ones included.
-fn user_servers(home_dir: Option<&Path>) -> BTreeMap<String, McpServerConfig> {
-    let files = home_dir.map(|home| [home.join(".claude.json"), home.join(".dingo/mcp.json")]);
-    read_server_files(files.iter().flatten(), None)
+/// A file that lists MCP servers but cannot be read or parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenMcpFile {
+    /// The file as messages name it, such as `~/.dingo/mcp.json`.
+    pub file: &'static str,
+    pub reason: String,
 }
 
-/// Every server entry in the repository's config files, disabled ones included.
-fn repo_servers(project_root: &Path) -> BTreeMap<String, McpServerConfig> {
+/// Every server entry in some config files, disabled ones included, and the files that
+/// cannot be used.
+#[derive(Default)]
+struct ServerFiles {
+    servers: BTreeMap<String, McpServerConfig>,
+    broken: Vec<BrokenMcpFile>,
+}
+
+/// The user's own config files.
+fn user_servers(home_dir: Option<&Path>) -> ServerFiles {
+    let Some(home) = home_dir else {
+        return ServerFiles::default();
+    };
     let files = [
-        project_root.join(".mcp.json"),
-        project_root.join(".dingo/mcp.json"),
+        ("~/.claude.json", home.join(".claude.json")),
+        ("~/.dingo/mcp.json", home.join(".dingo/mcp.json")),
     ];
+    read_server_files(&files, None)
+}
+
+/// The repository's config files. A session in the home directory finds the user's own
+/// `.dingo/mcp.json` there, which is not the repository's.
+fn repo_servers(home_dir: Option<&Path>, project_root: &Path) -> ServerFiles {
+    let mut files = vec![(".mcp.json", project_root.join(".mcp.json"))];
+    let own = project_root.join(".dingo/mcp.json");
+    if !home_dir.is_some_and(|home| crate::config::same_file(&home.join(".dingo/mcp.json"), &own)) {
+        files.push((".dingo/mcp.json", own));
+    }
     read_server_files(&files, Some(project_root))
 }
 
 /// Reads `files` in order; a later entry replaces an earlier one of the same name.
-fn read_server_files<'a>(
-    files: impl IntoIterator<Item = &'a PathBuf>,
-    repo_root: Option<&Path>,
-) -> BTreeMap<String, McpServerConfig> {
-    let mut servers = BTreeMap::new();
-    for path in files {
-        let Ok(raw) = fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<McpConfigFile>(&raw) else {
-            continue;
+fn read_server_files(files: &[(&'static str, PathBuf)], repo_root: Option<&Path>) -> ServerFiles {
+    let mut found = ServerFiles::default();
+    for (file, path) in files {
+        let parsed = crate::config::read_user_file(path).and_then(|raw| match raw {
+            Some(raw) if !raw.trim_ascii().is_empty() => {
+                serde_json::from_slice::<McpConfigFile>(&raw)
+                    .map_err(|err| crate::parse_error::json(&err))
+            }
+            _ => Ok(McpConfigFile::default()),
+        });
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                found.broken.push(BrokenMcpFile { file, reason });
+                continue;
+            }
         };
         for (name, mut cfg) in parsed.mcp_servers {
             cfg.from_repo = repo_root.is_some();
             cfg.repo_root = repo_root.map(Path::to_path_buf);
             cfg.server_name = Some(name.clone());
-            servers.insert(name, cfg);
+            found.servers.insert(name, cfg);
         }
     }
-    servers
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -477,14 +514,14 @@ pub fn remove_global_server(name: &str) -> Result<(), McpError> {
     remove_server_at(&global_mcp_config_path()?, name, true)
 }
 
-/// Returns the configuration a run in `project_root` uses for `name`, falling back to a
-/// disabled `.mcp.json` entry.
+/// Returns the repository's entry for `name`, disabled or not, and the user's server of that
+/// name when the repository has none.
 pub fn find_server(project_root: &Path, name: &str) -> Result<McpServerConfig, McpError> {
-    if let Some(cfg) = discover_mcp_servers(project_root).remove(name) {
-        return Ok(cfg);
-    }
-    list_project_servers(project_root)?
+    let home = crate::config::user_home_dir();
+    repo_servers(home.as_deref(), project_root)
+        .servers
         .remove(name)
+        .or_else(|| discover_mcp_servers_with(home.as_deref(), project_root).remove(name))
         .ok_or_else(|| McpError::ServerNotFound(name.to_owned()))
 }
 
@@ -640,6 +677,16 @@ pub fn is_repo_server_trusted(
     name: &str,
     cfg: &McpServerConfig,
 ) -> bool {
+    repo_server_decision(data_dir, project_root, name, cfg)
+        .is_ok_and(|decision| decision.is_trusted())
+}
+
+fn repo_server_decision(
+    data_dir: &Path,
+    project_root: &Path,
+    name: &str,
+    cfg: &McpServerConfig,
+) -> io::Result<TrustDecision> {
     check_trust(
         data_dir,
         TrustKind::Mcp,
@@ -647,7 +694,6 @@ pub fn is_repo_server_trusted(
         name,
         &server_trust_content(cfg),
     )
-    .is_ok_and(|decision| decision.is_trusted())
 }
 
 /// Approves a repository-defined MCP server's current configuration for `project_root`.
@@ -673,10 +719,13 @@ pub fn trust_repo_server(
     )?)
 }
 
-/// A repo server the user has not approved.
+/// A repo entry the user has not approved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedMcpServer {
     pub name: String,
+    pub config: McpServerConfig,
+    /// The user approved an earlier version of it.
+    pub changed: bool,
     /// The user has a server of the same name, which is used instead.
     pub shadows_user_server: bool,
 }
@@ -686,33 +735,48 @@ pub struct SkippedMcpServer {
 pub struct RunnableMcpServers {
     pub servers: BTreeMap<String, McpServerConfig>,
     pub skipped: Vec<SkippedMcpServer>,
+    /// Files, of the repo and of the user, whose servers are missing here.
+    pub broken: Vec<BrokenMcpFile>,
 }
 
 /// Servers a run may start for `project_root`: every user server, plus the repo servers
-/// approved for this project. Only an approved repo server replaces the user's server of the
-/// same name. A disabled repo entry needs no approval, since it can only switch a server off.
+/// approved for this project. Only an approved repo entry replaces the user's server of the
+/// same name, or switches it off.
 pub fn discover_runnable_mcp_servers_with(
     home_dir: Option<&Path>,
     project_root: &Path,
     data_dir: Option<&Path>,
 ) -> RunnableMcpServers {
-    let usable = |cfg: &McpServerConfig| !cfg.disabled && cfg.has_valid_endpoint();
-    let mut servers = user_servers(home_dir);
+    let ServerFiles {
+        mut servers,
+        mut broken,
+    } = user_servers(home_dir);
+    let repo = repo_servers(home_dir, project_root);
+    broken.extend(repo.broken);
     let mut skipped = Vec::new();
-    for (name, cfg) in repo_servers(project_root) {
-        let approved =
-            data_dir.is_some_and(|dir| is_repo_server_trusted(dir, project_root, &name, &cfg));
-        if cfg.disabled || approved {
-            servers.insert(name, cfg);
-        } else if cfg.has_valid_endpoint() {
+    for (name, config) in repo.servers {
+        let decision = data_dir.map(|dir| repo_server_decision(dir, project_root, &name, &config));
+        if matches!(decision, Some(Ok(TrustDecision::Trusted))) {
+            servers.insert(name, config);
+            continue;
+        }
+        let shadows_user_server = servers.get(&name).is_some_and(McpServerConfig::is_usable);
+        // An entry that is switched off matters only where the user has a server.
+        if config.is_usable() || (config.disabled && shadows_user_server) {
             skipped.push(SkippedMcpServer {
-                shadows_user_server: servers.get(&name).is_some_and(usable),
                 name,
+                config,
+                changed: matches!(decision, Some(Ok(TrustDecision::Changed { .. }))),
+                shadows_user_server,
             });
         }
     }
-    servers.retain(|_, cfg| usable(cfg));
-    RunnableMcpServers { servers, skipped }
+    servers.retain(|_, cfg| cfg.is_usable());
+    RunnableMcpServers {
+        servers,
+        skipped,
+        broken,
+    }
 }
 
 /// The servers a native session offers: the runnable ones, plus the unapproved repo servers
@@ -722,8 +786,10 @@ fn session_servers(
     project_root: &Path,
     data_dir: Option<&Path>,
 ) -> BTreeMap<String, McpServerConfig> {
-    let mut servers = discover_mcp_servers_with(home_dir, project_root);
-    servers.extend(discover_runnable_mcp_servers_with(home_dir, project_root, data_dir).servers);
+    let found = discover_runnable_mcp_servers_with(home_dir, project_root, data_dir);
+    let mut servers = found.servers;
+    let explained = found.skipped.into_iter().filter(|s| !s.shadows_user_server);
+    servers.extend(explained.map(|s| (s.name, s.config)));
     servers
 }
 
@@ -1797,7 +1863,7 @@ mod tests {
         .expect("write proj .dingo/mcp.json");
 
         let servers = discover_mcp_servers_with(Some(&home.0), &project.0);
-        assert_eq!(servers.len(), 4);
+        assert_eq!(servers.len(), 5);
         assert_eq!(servers["claude_only"].command, "claude-mcp");
         assert!(!servers["claude_only"].from_repo);
         assert_eq!(servers["alpha"].command, "alpha-dotmcp");
@@ -1810,7 +1876,10 @@ mod tests {
             Some("https://mcp.example.com/rpc")
         );
         assert!(servers["remote"].from_repo);
-        assert!(!servers.contains_key("beta"));
+        assert!(
+            !servers["beta"].from_repo,
+            "a disabled repo entry hides nothing"
+        );
 
         let claude_json = to_claude_mcp_config_json(&servers);
         assert!(claude_json.contains("\"alpha-dotmcp\""));
@@ -2043,19 +2112,24 @@ while True:
 
         let found =
             discover_runnable_mcp_servers_with(Some(&home.0), &project.0, Some(&data_dir.0));
-        assert_eq!(found.servers.keys().collect::<Vec<_>>(), ["both"]);
-        assert_eq!(found.servers["both"].command, "user");
+        assert_eq!(found.servers.keys().collect::<Vec<_>>(), ["both", "off"]);
+        assert!(found.servers.values().all(|cfg| cfg.command == "user"));
         let skipped: Vec<_> = found
             .skipped
             .iter()
             .map(|s| (s.name.as_str(), s.shadows_user_server))
             .collect();
-        assert_eq!(skipped, [("both", true), ("extra", false)]);
+        assert_eq!(skipped, [("both", true), ("extra", false), ("off", true)]);
         // A native session still offers `extra`, so that a call explains what is missing.
-        assert_eq!(session(), pairs(&[("both", "user"), ("extra", "repo")]));
+        assert_eq!(
+            session(),
+            pairs(&[("both", "user"), ("extra", "repo"), ("off", "user")])
+        );
 
-        let cfg = find_server(&project.0, "both").expect("repo entry");
-        trust_repo_server(&data_dir.0, &project.0, "both", &cfg, None).expect("approve");
+        for name in ["both", "off"] {
+            let cfg = find_server(&project.0, name).expect("repo entry");
+            trust_repo_server(&data_dir.0, &project.0, name, &cfg, None).expect("approve");
+        }
         assert_eq!(session(), pairs(&[("both", "repo"), ("extra", "repo")]));
     }
 

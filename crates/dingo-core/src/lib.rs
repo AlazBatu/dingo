@@ -32,6 +32,7 @@ pub mod notify;
 pub mod openai_compat;
 pub mod output_spill;
 pub mod parent_notify;
+mod parse_error;
 pub mod perf_score;
 pub mod perm_store;
 pub mod permissions;

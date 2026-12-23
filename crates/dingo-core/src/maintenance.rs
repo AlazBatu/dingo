@@ -297,7 +297,17 @@ pub fn load_maintenance_config(project_root: &Path) -> Result<MaintenanceConfig,
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    toml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))
+    parse_maintenance_config(&raw, &path)
+}
+
+fn parse_maintenance_config(raw: &str, path: &Path) -> Result<MaintenanceConfig, String> {
+    toml::from_str(raw).map_err(|e| {
+        format!(
+            "invalid {}: {}",
+            path.display(),
+            crate::parse_error::toml(raw, &e)
+        )
+    })
 }
 
 /// [`load_maintenance_config`] for running its checks: an error unless the user approved the
@@ -307,12 +317,7 @@ pub fn load_approved_maintenance_config(
     data_dir: &Path,
 ) -> Result<MaintenanceConfig, String> {
     match read_approved_project_file(data_dir, TrustKind::Maintenance, project_root)? {
-        Some(raw) => toml::from_str(&raw).map_err(|e| {
-            format!(
-                "invalid {}: {e}",
-                maintenance_config_path(project_root).display()
-            )
-        }),
+        Some(raw) => parse_maintenance_config(&raw, &maintenance_config_path(project_root)),
         None => Ok(MaintenanceConfig {
             checks: detect_maintenance_checks(project_root),
         }),

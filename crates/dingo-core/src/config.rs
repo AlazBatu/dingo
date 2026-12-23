@@ -41,7 +41,7 @@ pub enum ConfigError {
     AlreadyInitialized(PathBuf),
 
     #[error("failed to parse TOML configuration: {0}")]
-    TomlParse(#[from] toml::de::Error),
+    TomlParse(String),
 
     #[error("cannot use your settings in {}: {reason}\nDingo starts no run without the safety rules in this file; only the user should change it", path.display())]
     UserSettings { path: PathBuf, reason: String },
@@ -1520,19 +1520,29 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Reads one of the user's own settings files, treating a missing one as `None`. A link that
-/// points nowhere is an error, since the user meant to have settings there.
+/// Reads a settings file, treating a missing one as `None`. When the file or its folder is a
+/// link that points nowhere, that is an error, since the user meant to have settings there.
 pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let points_nowhere = |path: &Path| path.is_symlink() && !path.exists();
     match fs::read(path) {
         Ok(raw) => Ok(Some(raw)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let link = [Some(path), path.parent()]
+                .into_iter()
+                .flatten()
+                .find(|path| points_nowhere(path));
+            match link {
+                Some(link) => Err(format!("{} is a link that points nowhere", link.display())),
+                None => Ok(None),
+            }
+        }
         Err(err) => Err(err.to_string()),
     }
 }
 
 fn parse_safety_layer(raw: &[u8]) -> Result<SafetyLayer, String> {
     let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
-    toml::from_str(text).map_err(|err| err.to_string())
+    toml::from_str(text).map_err(|err| crate::parse_error::toml(text, &err))
 }
 
 /// Checks that the user's own settings under `<home>/.dingo` can be used: `config.toml`,
@@ -1616,12 +1626,14 @@ impl ProjectConfig {
             .as_deref()
             .is_some_and(|path| same_file(path, &repo_path));
         let mut safety = Safety::builtin();
+        let mut user_file_works = true;
         if let Some(path) = user_path {
             let layer =
                 read_user_file(&path).and_then(|raw| parse_safety_layer(&raw.unwrap_or_default()));
             match layer {
                 Ok(layer) => safety.apply(&layer),
                 Err(_) => {
+                    user_file_works = false;
                     safety.sandbox = SandboxMode::ReadOnly;
                     safety.sandbox_network = SandboxNetwork::Deny;
                 }
@@ -1642,7 +1654,12 @@ impl ProjectConfig {
             project_root,
             raw.as_bytes(),
         ) {
-            safety.apply(&layer);
+            // The user approved it on top of their own rules, not instead of them.
+            if user_file_works {
+                safety.apply(&layer);
+            } else {
+                safety.tighten(&layer);
+            }
         } else {
             let mut approved = safety.clone();
             approved.apply(&layer);
@@ -1665,7 +1682,8 @@ impl ProjectConfig {
 
     /// Parses a `.dingo/config.toml` string into [`ProjectConfig`].
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(input)?)
+        toml::from_str(input)
+            .map_err(|err| ConfigError::TomlParse(crate::parse_error::toml(input, &err)))
     }
 
     /// Loads `<project_dir>/.dingo/config.toml` if it exists, as written: its safety

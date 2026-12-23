@@ -737,6 +737,64 @@ pub fn alpha_lock_prompt(prompt: &str) -> String {
     }
 }
 
+/// Starts every system event that warns the user.
+const WARNING_PREFIX: &str = "[warning] ";
+const MAX_WARNING_CHARS: usize = 500;
+
+/// `message` as the text of a warning event. Repositories and CLIs have a say in some
+/// messages, so it is short whatever they put there.
+fn warning(message: &str) -> String {
+    crate::skipped::clip(&format!("{WARNING_PREFIX}{message}"), MAX_WARNING_CHARS)
+}
+
+/// The warnings a run already carries.
+fn warnings_of(store: &SqliteStore, run_id: &str) -> Vec<String> {
+    let events = store.list_events(run_id).unwrap_or_default();
+    let warnings = events.into_iter().filter(StoredEvent::is_warning);
+    warnings
+        .filter_map(|event| match event.event {
+            AgentEvent::TextDelta { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `messages` as warnings, without those the run already carries.
+fn unsaid_warnings(store: &SqliteStore, run_id: &str, messages: Vec<String>) -> Vec<String> {
+    let mut texts: Vec<String> = messages.iter().map(|m| warning(m)).collect();
+    if !texts.is_empty() {
+        let said = warnings_of(store, run_id);
+        texts.retain(|text| !said.contains(text));
+    }
+    texts
+}
+
+/// Records a warning on a run that is not executing, unless it already carries it, and
+/// returns it for the clients that watch the run.
+pub(crate) fn warn_idle_run(
+    store: &SqliteStore,
+    run_id: &str,
+    message: &str,
+) -> Option<RunProgress> {
+    let text = unsaid_warnings(store, run_id, vec![message.to_owned()]).pop()?;
+    let event = AgentEvent::TextDelta { text };
+    let seq = store.next_event_seq(run_id).ok()?;
+    store.append_event(run_id, seq, "system", &event).ok()?;
+    Some(RunProgress::Agent {
+        role: "system".to_owned(),
+        event,
+    })
+}
+
+impl StoredEvent {
+    /// Whether this tells the user what Dingo refused or skipped. It is no part of the
+    /// conversation, so digests of one leave it out.
+    pub(crate) fn is_warning(&self) -> bool {
+        self.role == "system"
+            && matches!(&self.event, AgentEvent::TextDelta { text } if text.starts_with(WARNING_PREFIX))
+    }
+}
+
 impl<'a> RunContext<'a> {
     fn is_cancelled(&self) -> bool {
         self.cancel_flag
@@ -761,24 +819,28 @@ impl<'a> RunContext<'a> {
 
     /// Tells the user something went differently than their files say. A run says each thing
     /// once, not on every turn.
-    fn warn_once(&mut self, message: &str) {
-        let text = format!("[warning] {message}");
-        let said = self.store.list_events(self.run_id).is_ok_and(|events| {
-            events.iter().any(|e| {
-                e.role == "system"
-                    && matches!(&e.event, AgentEvent::TextDelta { text: t } if *t == text)
-            })
-        });
-        if !said {
+    fn warn_about_skipped_files(&mut self, role_name: &str) {
+        let mode = self.permission_policy.mode;
+        let notices =
+            crate::skipped::run_notices(self.project_root, self.data_dir, role_name, mode);
+        for text in unsaid_warnings(self.store, self.run_id, notices) {
             self.emit_system_notice(text);
         }
     }
 
-    fn warn_about_skipped_files(&mut self, role_name: &str) {
-        let mode = self.permission_policy.mode;
-        for notice in crate::skipped::run_notices(self.project_root, self.data_dir, role_name, mode)
+    /// Passes on what a CLI told the user outside its answer. The text may differ on every
+    /// turn, so a run shows the first one only.
+    fn warn_from_cli(&mut self, source: &str, notices: &[String]) {
+        if notices.is_empty() {
+            return;
+        }
+        let lead = format!("{source} reported, shown once per run: ");
+        let start = format!("{WARNING_PREFIX}{lead}");
+        if !warnings_of(self.store, self.run_id)
+            .iter()
+            .any(|said| said.starts_with(&start))
         {
-            self.warn_once(&notice);
+            self.emit_system_notice(warning(&format!("{lead}{}", notices.join(" "))));
         }
     }
 
@@ -880,7 +942,7 @@ impl<'a> RunContext<'a> {
                 let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
                 for notice in active_adapter.preflight_notices() {
                     if announced_notices.insert(notice.clone()) {
-                        self.emit_system_notice(format!("[warning] {display}: {notice}"));
+                        self.emit_system_notice(warning(&format!("{display}: {notice}")));
                     }
                 }
                 let adapter_result = active_adapter.run_with_session(
@@ -997,9 +1059,8 @@ impl<'a> RunContext<'a> {
                 if let Some(err) = store_error {
                     return Err(err.into());
                 }
-                for notice in active_adapter.take_run_notices() {
-                    self.warn_once(&format!("{display}: {notice}"));
-                }
+                let source = format!("{display}: {}", active_adapter.kind().binary_name());
+                self.warn_from_cli(&source, &active_adapter.take_run_notices());
 
                 let output_text = if !text_buf.trim().is_empty() {
                     text_buf.trim().to_owned()
@@ -2272,7 +2333,7 @@ fn build_compaction_digest(
     let recent: Vec<&StoredEvent> = events
         .iter()
         .rev()
-        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }))
+        .filter(|e| !matches!(e.event, AgentEvent::Thinking { .. }) && !e.is_warning())
         .take(24)
         .collect();
     for stored in recent.into_iter().rev() {

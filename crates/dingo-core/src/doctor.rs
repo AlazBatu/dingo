@@ -10,8 +10,9 @@ use crate::mcp::discover_mcp_servers;
 use crate::permissions::load_permission_policy;
 use crate::providers::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::server::{is_daemon_running, socket_path};
-use crate::skipped::{skipped_in, Reason, Skipped};
+use crate::skipped::{skipped_in, Reason, Skipped, Subject};
 use crate::store::SqliteStore;
+use crate::trust::TrustKind;
 
 /// Severity outcome for a single diagnostic check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,12 +199,13 @@ fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> Doc
         "" => "nothing in it needs approval",
         effect => effect,
     };
-    let approve = crate::trust::approval_hint(
-        data_dir,
-        skipped.kind,
-        skipped.target.as_deref(),
-        project_root,
-    );
+    let approve = |kind, target| crate::trust::approval_hint(data_dir, kind, target, project_root);
+    let (category, approve) = match &skipped.subject {
+        Subject::File(kind) => ("approval", approve(*kind, None)),
+        Subject::McpServer(name) => ("mcp", approve(TrustKind::Mcp, Some(name))),
+        // Its servers are approved one by one, once it can be read.
+        Subject::McpFile(_) => ("mcp", String::new()),
+    };
     let (detail, hint) = match &skipped.reason {
         Reason::NotApproved => (format!("present but not approved; {effect}"), approve),
         Reason::ChangedSinceApproval => (
@@ -212,20 +214,12 @@ fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> Doc
         ),
         Reason::Unusable(why) => (
             format!("cannot be used; {effect}"),
-            crate::trust::printable(&why.split_whitespace().collect::<Vec<_>>().join(" ")),
+            crate::trust::printable(why),
         ),
     };
-    let name = skipped
-        .target
-        .as_deref()
-        .or(skipped.kind.project_file())
-        .unwrap_or_default();
     DoctorCheck {
-        category: match skipped.target {
-            Some(_) => "mcp".to_owned(),
-            None => "approval".to_owned(),
-        },
-        name: crate::trust::printable(name),
+        category: category.to_owned(),
+        name: crate::trust::printable(skipped.subject.name()),
         status: if skipped.effect.is_empty() {
             DoctorStatus::Ok
         } else {
