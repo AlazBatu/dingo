@@ -34,8 +34,7 @@ use dingo_core::inbox::{enqueue_message, load_inbox, pending_lane_counts, Delive
 use dingo_core::maintenance::{
     compute_maintenance_status, load_approved_maintenance_config, load_maintenance_config,
     load_maintenance_history, maintenance_config_path, record_maintenance_result,
-    run_maintenance_check, save_approved_maintenance_config, MaintenanceCategory,
-    MaintenanceConfig,
+    run_maintenance_check, save_maintenance_config, MaintenanceCategory, MaintenanceConfig,
 };
 use dingo_core::mcp::{
     discover_mcp_servers, is_repo_server_trusted, list_project_servers, remove_global_server,
@@ -5935,7 +5934,7 @@ fn api_save_maintenance_config(data_dir: &Path, body: &str) -> (u16, String) {
         Err(err) => return (400, json_error(&format!("invalid checks payload: {err}"))),
     };
     let cfg = MaintenanceConfig { checks };
-    if let Err(err) = save_approved_maintenance_config(&project_root, data_dir, &cfg) {
+    if let Err(err) = save_maintenance_config(&project_root, &cfg) {
         return (400, json_error(&err));
     }
     match maintenance_payload(data_dir, &project_root) {
@@ -8664,13 +8663,28 @@ mod tests {
             "check_id": "smoke"
         })
         .to_string();
-        let run_res = raw_post(
-            addr,
-            &host,
-            Some(&origin),
-            "/api/maintenance/run",
-            &run_body,
-        );
+        let run = || {
+            raw_post(
+                addr,
+                &host,
+                Some(&origin),
+                "/api/maintenance/run",
+                &run_body,
+            )
+        };
+        // Any local process can call this API, so saving must not approve the commands.
+        let unapproved = run();
+        assert!(unapproved.starts_with("HTTP/1.1 500"), "{unapproved}");
+        assert!(unapproved.contains("is not approved"), "{unapproved}");
+        dingo_core::trust::approve_project_file(
+            &data,
+            dingo_core::trust::TrustKind::Maintenance,
+            &proj,
+            None,
+            1,
+        )
+        .expect("approve checks");
+        let run_res = run();
         assert!(run_res.starts_with("HTTP/1.1 200 OK"), "{run_res}");
         let run_json: serde_json::Value =
             serde_json::from_str(run_res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
