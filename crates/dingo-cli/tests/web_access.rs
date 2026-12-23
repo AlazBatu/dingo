@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 const KEY: &str = "12345678-1234-4321-8123-123456789abc";
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Part of what the server logs when children can inherit the port during Reload.
+const NOT_HIDDEN: &str = "cannot hide the port";
+
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 struct Scratch(PathBuf);
@@ -29,6 +32,8 @@ impl Scratch {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("dgweb-{:x}-{id}", std::process::id()));
         fs::create_dir_all(dir.join("bin")).unwrap();
+        // Dingo also looks outside PATH, and the real CLI can take a minute.
+        install_script(&dir.join("bin/opencode"), "#!/bin/sh\n");
         Self(dir)
     }
 
@@ -206,12 +211,32 @@ fn assert_ok(response: &str) {
 
 /// Makes the server start its daemon, then ends only the server and checks that
 /// nothing it started, daemon or worker CLI, still holds the port.
-fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16) {
+///
+/// macOS 26 and older cannot hide the port from a worker CLI that starts during
+/// Reload, and the server then says so. Such a worker may keep the port until it
+/// ends, but the daemon, which starts later and stays, may not.
+fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16, hidden: bool) {
     let no_such_routine = r#"{"action":"delete","id":"missing"}"#;
     try_request(port, "POST", "/api/routines", Some(KEY), no_such_routine).unwrap();
     server.child.kill().unwrap();
     server.child.wait().unwrap();
-    TcpListener::bind(("127.0.0.1", port)).expect("a child holds the web port");
+    let case = if hidden { "hidden from" } else { "open to" };
+    // Not `eprintln`, which the test runner hides.
+    let mut log = std::io::stderr();
+    writeln!(log, "during Reload the port was {case} children").unwrap();
+    let patience = if hidden {
+        Duration::ZERO
+    } else {
+        START_TIMEOUT
+    };
+    let deadline = Instant::now() + patience;
+    while let Err(err) = TcpListener::bind(("127.0.0.1", port)) {
+        assert!(
+            Instant::now() < deadline,
+            "a child holds the web port: {err}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 extern "C" {
@@ -353,13 +378,16 @@ fn a_reloaded_server_does_not_pass_its_port_to_a_child() {
         "#!/bin/sh\nexec sleep 10\n",
     );
     let mut server = scratch.web_with_key("1");
+    let stderr = lines(server.child.stderr.take().unwrap());
     let port = server.listening_port();
     for _ in 0..20 {
         assert_ok(&request(port, "POST", "/api/reload", Some(KEY)));
         assert_eq!(server.listening_port(), port);
     }
 
-    assert_children_do_not_hold_the_port(&mut server, port);
+    assert_ok(&request(port, "GET", "/api/status", Some(KEY)));
+    let hidden = !stderr.try_iter().any(|line| line.contains(NOT_HIDDEN));
+    assert_children_do_not_hold_the_port(&mut server, port, hidden);
 }
 
 #[test]
@@ -372,9 +400,13 @@ fn a_failed_reload_keeps_the_old_server_and_its_port() {
 
     assert_ok(&request(port, "POST", "/api/reload", Some(KEY)));
 
-    wait_for_line(&stderr, "could not restart");
+    let first = wait_for_line(&stderr, "Dingo web UI");
+    let hidden = !first.contains(NOT_HIDDEN);
+    if !hidden {
+        wait_for_line(&stderr, "could not restart");
+    }
     assert_ok(&request(port, "GET", "/api/status", Some(KEY)));
-    assert_children_do_not_hold_the_port(&mut server, port);
+    assert_children_do_not_hold_the_port(&mut server, port, hidden);
 }
 
 #[test]
