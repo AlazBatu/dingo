@@ -37,7 +37,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Build CLI for smoke tests
         run: cargo build --locked -p dingo-cli
       - name: Native smoke tests (CLI, daemon, sidecar, clean install)

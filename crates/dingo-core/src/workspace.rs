@@ -1378,10 +1378,11 @@ mod tests {
         };
         git(&["init", "-b", "main"]);
         fs::write(repo.0.join("big.txt"), "big\n").expect("write file");
-        fs::write(repo.0.join(".gitattributes"), "*.txt filter=lfs\n").expect("write attributes");
-        git(&["config", "filter.lfs.clean", "cat"]);
-        git(&["config", "filter.lfs.smudge", "exit 1"]);
-        git(&["config", "filter.lfs.required", "true"]);
+        fs::write(repo.0.join(".gitattributes"), "*.txt filter=broken\n")
+            .expect("write attributes");
+        git(&["config", "filter.broken.clean", "cat"]);
+        git(&["config", "filter.broken.smudge", "exit 1"]);
+        git(&["config", "filter.broken.required", "true"]);
         git(&["add", "-A"]);
         git(&["commit", "-m", "init"]);
         let info = detect_git_repo(&repo.0).expect("detect git repo");
@@ -1395,7 +1396,7 @@ mod tests {
         assert_eq!(left(), (String::new(), 1), "after a failed checkout");
 
         // Git keeps the finished worktree when only its hook fails.
-        git(&["config", "filter.lfs.smudge", "cat"]);
+        git(&["config", "filter.broken.smudge", "cat"]);
         fs::create_dir_all(repo.0.join(".git/hooks")).expect("create hooks");
         let hook = repo.0.join(".git/hooks/post-checkout");
         fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write hook");

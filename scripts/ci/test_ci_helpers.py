@@ -132,7 +132,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(
             "cargo clippy --workspace --all-targets --locked -- -D warnings", runs
         )
-        self.assertIn("cargo test --workspace --locked", runs)
+        self.assertIn("cargo test --workspace --locked --no-fail-fast", runs)
         self.assertTrue(
             any("scripts/ci/smoke.py --binary target/debug/dingo --suite all" in run for run in runs)
         )

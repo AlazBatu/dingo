@@ -6183,6 +6183,7 @@ mod tests {
                 "{role}"
             );
         }
+        drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7400,16 +7401,17 @@ mod tests {
         fs::write(&schedule, format!("{jobs}role = \"hunter\"\n")).expect("write schedules");
         let kind = crate::trust::TrustKind::Schedules;
         crate::trust::approve_project_file(data, kind, repo, None, 1).expect("approve schedules");
-        fs::write(repo.join(".gitattributes"), "*.txt filter=lfs\n").expect("write attributes");
+        fs::write(repo.join(".gitattributes"), "*.txt filter=broken\n").expect("write attributes");
         fs::write(repo.join("big.txt"), "big\n").expect("write file");
         for args in [
-            &["config", "filter.lfs.clean", "cat"][..],
-            &["config", "filter.lfs.smudge", "exit 1"],
-            &["config", "filter.lfs.required", "true"],
+            &["config", "filter.broken.clean", "cat"][..],
+            &["config", "filter.broken.smudge", "exit 1"],
+            &["config", "filter.broken.required", "true"],
             &["add", "-A"],
-            &["commit", "-qm", "lfs"],
+            &["commit", "-qm", "filter"],
         ] {
             let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@local"])
                 .args(args)
                 .current_dir(repo)
                 .status();
