@@ -198,6 +198,11 @@ fn theme(selector: &str) -> HashMap<String, [f64; 3]> {
     let css = css();
     let from = css.find(selector).expect("theme block");
     let block = &css[from..from + css[from..].find("\n    }").expect("theme end")];
+    declared_colors(block)
+}
+
+/// Every `--token: #rrggbb` in a block, as linear light.
+fn declared_colors(block: &str) -> HashMap<String, [f64; 3]> {
     block
         .split([';', '{', '\n'])
         .filter_map(|item| {
@@ -257,4 +262,84 @@ fn text_is_readable_on_every_surface_in_both_themes() {
         check("--on-red", "--red-solid");
     }
     assert_clean("Text needs a contrast of 4.5:1.", bad);
+}
+
+/// The lit top edge of a filled button: `color-mix(in oklab, <fill> <share>, white)`.
+fn lit(linear: [f64; 3], share: f64) -> [f64; 3] {
+    let [r, g, b] = linear;
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    // White is (1, 1, 1) here, so mixing in this space matches mixing in oklab.
+    let [l, m, s] = [l, m, s].map(|v| (v * share + 1.0 - share).powi(3));
+    [
+        4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s,
+        -1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s,
+        -0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701 * s,
+    ]
+}
+
+/// CSS `brightness()`: scales the encoded channels, label and fill alike.
+fn brighten(linear: [f64; 3], amount: f64) -> [f64; 3] {
+    linear.map(|v| {
+        let v = v.clamp(0.0, 1.0);
+        let coded = if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        let coded = (coded * amount).min(1.0);
+        if coded <= 0.040_45 {
+            coded / 12.92
+        } else {
+            ((coded + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+#[test]
+fn button_labels_are_readable_from_edge_to_edge() {
+    let luminance = |c: &[f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    // The label sits on a gradient, so the flat token alone proves nothing.
+    assert!(css().contains("color-mix(in oklab, var(--accent) 88%, white)"));
+    assert!(css().contains("color-mix(in oklab, var(--red-solid) 90%, white)"));
+    let hover = css()
+        .split("is(.btn-primary, .action-btn.primary):not(:disabled):hover { filter: brightness(")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next()?.parse::<f64>().ok())
+        .expect("hover brightness");
+    let dark = theme(":root {");
+    let mut light = dark.clone();
+    light.extend(theme(":root[data-theme=\"light\"] {"));
+    let mut palettes = vec![("dark".to_owned(), dark), ("light".to_owned(), light)];
+    for line in css().lines().filter(|l| l.contains("[data-accent=\"")) {
+        let base = usize::from(line.contains("[data-theme=\"light\"]"));
+        let (selector, body) = line.split_once('{').expect("one rule per line");
+        if body.trim().is_empty() {
+            continue;
+        }
+        let mut tokens = palettes[base].1.clone();
+        tokens.extend(declared_colors(body));
+        palettes.push((selector.trim().to_owned(), tokens));
+    }
+    assert!(palettes.len() >= 10, "accent options went missing");
+    let mut bad = Vec::new();
+    for (name, tokens) in &palettes {
+        for (label, fill, share) in [
+            ("--on-accent", "--accent", 0.88),
+            ("--on-red", "--red-solid", 0.9),
+        ] {
+            for (state, amount) in [("rest", 1.0), ("hover", hover)] {
+                let text = luminance(&brighten(tokens[label], amount));
+                for back in [tokens[fill], lit(tokens[fill], share)] {
+                    let back = luminance(&brighten(back, amount));
+                    let ratio = (text.max(back) + 0.05) / (text.min(back) + 0.05);
+                    if ratio < 4.5 {
+                        bad.push(format!("{name}: {label} on {fill}, {state}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_clean("Button labels need 4.5:1 across the whole gradient.", bad);
 }

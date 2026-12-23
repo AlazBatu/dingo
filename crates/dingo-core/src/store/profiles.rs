@@ -92,12 +92,27 @@ pub(super) fn revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<Revision> {
     })
 }
 
+/// Coat colours a new bot can be born with; the web UI offers the same swatches.
+const COAT_COLORS: [&str; 8] = [
+    "#f2b43c", "#4a9eff", "#a876ff", "#2eb8a6", "#ff7d54", "#6ecf63", "#f27aa8", "#d9a26a",
+];
+
+/// A random look for a bot nobody dressed by hand, as `(avatar, color)`.
+///
+/// The avatar is `seed:<n>`: the web UI turns the number into head, ears, coat and
+/// accessories, so the face stays the same without the store knowing about its parts.
+pub fn random_look() -> (String, String) {
+    let bits = uuid::Uuid::new_v4().as_u128();
+    let color = COAT_COLORS[(bits >> 64) as usize % COAT_COLORS.len()];
+    (format!("seed:{}", bits as u32), color.to_owned())
+}
+
 const DEFAULT_PACK_BOTS: [(&str, &str, &str, &str, &str, &str); 4] = [
     (
         "alpha",
         "Alpha",
         "alpha",
-        "#f2b43c",
+        "#2eb8a6",
         "none",
         "Coordinates the pack, delegates scoped work, and guards merges.",
     ),
@@ -121,7 +136,7 @@ const DEFAULT_PACK_BOTS: [(&str, &str, &str, &str, &str, &str); 4] = [
         "watchdog",
         "Watchdog",
         "watchdog",
-        "#2eb8a6",
+        "#f2b43c",
         "glasses",
         "Reviews diffs for regressions, security boundaries, accessibility, and test coverage.",
     ),
@@ -177,7 +192,7 @@ pub(super) fn bootstrap(tx: &Connection) -> Result<(), StoreError> {
         {
             if alpha.profile.color.is_empty() && alpha.profile.avatar.is_empty() {
                 let mut updated = alpha.profile.clone();
-                updated.color = "#f2b43c".into();
+                updated.color = "#2eb8a6".into();
                 updated.avatar = "none".into();
                 if updated.instructions.is_empty() {
                     updated.instructions = DEFAULT_PACK_BOTS[0].5.into();
@@ -401,12 +416,24 @@ impl SqliteStore {
 mod tests {
     use super::*;
     #[test]
+    fn random_looks_differ_and_use_known_colors() {
+        let looks: Vec<_> = (0..40).map(|_| random_look()).collect();
+        assert!(looks.iter().all(|(face, color)| {
+            face.strip_prefix("seed:")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+                && COAT_COLORS.contains(&color.as_str())
+        }));
+        assert_ne!(looks[0].0, looks[1].0);
+        assert!(looks.iter().any(|(_, color)| *color != looks[0].1));
+    }
+
+    #[test]
     fn stale_changes_and_pending_edits_cannot_overwrite_another_revision() {
         let store = SqliteStore::open_in_memory().unwrap();
         let bots = store.bot_revisions(None).unwrap();
         assert_eq!(bots.len(), 4);
         let alpha = bots.into_iter().find(|r| r.bot_id == "alpha").unwrap();
-        assert_eq!(alpha.profile.color, "#f2b43c");
+        assert_eq!(alpha.profile.color, "#2eb8a6");
         assert_eq!(alpha.profile.avatar, "none");
         let mut p = alpha.profile.clone();
         p.instructions = "new".into();
@@ -567,7 +594,7 @@ mod tests {
             assert!(ids.contains(&expected), "missing {expected} after v12->v13");
         }
         let alpha = bots.iter().find(|r| r.bot_id == "alpha").unwrap();
-        assert_eq!(alpha.profile.color, "#f2b43c");
+        assert_eq!(alpha.profile.color, "#2eb8a6");
         assert_eq!(alpha.profile.avatar, "none");
         drop(reopened);
         let _ = std::fs::remove_file(&db_path);

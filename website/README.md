@@ -1,19 +1,27 @@
 # Dingo website
 
-Static product site for `dingo.baturella.com`. No build step, no external CDN, no
-web fonts. Plain HTML, CSS, and JavaScript.
+Static product site. No build step and no requests to other hosts. Plain HTML, CSS
+and JavaScript; the desert scene uses three.js, which is served from `vendor/`.
 
 ## Files
 
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `index.html` | Product page: hero, features, install, quick start, FAQ, footer. |
-| `styles.css` | Dark charcoal theme, light theme, responsive layout, reduced motion. |
-| `app.js` | Theme preference (`localStorage`, `prefers-color-scheme`) and copy button. |
+| `index.html` | The page: styles, copy, the three.js scene and the copy buttons. |
+| `mark.svg` | Tab icon. Same drawing as `desktop/icons/dingo-small.svg`. |
+| `img/` | App screenshots with demo data. `-m` files are crops for phones. |
+| `vendor/three.js` | The parts of three.js 0.186.1 the scene uses, as one minified module. |
+| `vendor/gabarito.woff2` | Heading font, Latin letters only (SIL Open Font License). |
 | `install.sh` | Installer for macOS and Linux on arm64 or x86_64. |
+| `install.ps1` | Installer for Windows. |
 | `README.md` | This deployment and maintenance note. Not required at runtime. |
 
-Upload `index.html`, `styles.css`, `app.js`, and `install.sh` to the site root.
+Upload everything except `README.md` to the site root. Keep `install.sh` and
+`install.ps1` in this folder: the install commands on the page and in the main
+README fetch them from GitHub at this path.
+
+The dingo faces and the logo are exported from the app's own drawing code. When
+the app's look changes, replace them and the screenshots here too.
 
 ## Local preview
 
@@ -32,14 +40,13 @@ repository.
 1. Open hPanel → **Files** → **File Manager** (or connect with FTP/SFTP).
 2. Open `public_html` for `dingo.baturella.com`.
 3. Upload the contents of `website/` into `public_html` itself. Do not create a
-   nested `website/` directory. Keep `index.html`, `styles.css`, `app.js`, and
-   `install.sh` at the same root.
+   nested `website/` directory. Keep `img/` and `vendor/` next to `index.html`.
 4. Confirm the installer is reachable at
    `https://dingo.baturella.com/install.sh`.
 5. In hPanel, open **Security** → **SSL** and enable **Force HTTPS**. Wait for
    the certificate to become active before testing.
-6. Visit the domain in a private window and check both themes, the mobile
-   layout, and the copy button.
+6. Visit the domain in a private window and check the scene, the mobile layout,
+   and the copy buttons.
 
 `README.md` does not need to be public.
 
