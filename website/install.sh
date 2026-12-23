@@ -6,7 +6,7 @@ set -eu
 # dingo binary atomically.
 
 BASE_URL="${DINGO_BASE_URL:-https://github.com/AlazBatu/dingo/releases}"
-VERSION="${DINGO_VERSION:-0.1.0-beta.1}"
+VERSION="${DINGO_VERSION:-0.1.1}"
 
 fail() {
   printf 'dingo-install: %s\n' "$1" >&2
