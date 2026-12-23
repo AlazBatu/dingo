@@ -43,6 +43,9 @@ pub enum ConfigError {
     #[error("failed to parse TOML configuration: {0}")]
     TomlParse(#[from] toml::de::Error),
 
+    #[error("cannot use your settings in {}: {reason}\nDingo starts no run without the safety rules in this file; only the user should change it", path.display())]
+    UserSettings { path: PathBuf, reason: String },
+
     #[error("cannot resolve runtime data directory: neither DINGO_HOME nor HOME is set")]
     MissingHomeDir,
 
@@ -1300,6 +1303,20 @@ impl Default for DefaultsConfig {
 }
 
 impl DefaultsConfig {
+    /// Applies these sandbox settings to commands started from the current thread, until the
+    /// returned guard is dropped.
+    pub(crate) fn enter_sandbox(&self) -> crate::sandbox::SandboxGuard {
+        crate::sandbox::enter_sandbox(
+            self.sandbox,
+            crate::sandbox::extra_writable_paths(
+                &user_home_dir().unwrap_or_default(),
+                &self.sandbox_extra_writable,
+                self.sandbox,
+            ),
+            self.sandbox_network,
+        )
+    }
+
     /// An explicit list (even an empty one) replaces the legacy global list.
     pub(crate) fn approved_fallbacks(&self, role: &str) -> Vec<String> {
         let canonical = crate::role_id_for_name(role);
@@ -1419,6 +1436,26 @@ impl Safety {
         }
     }
 
+    /// Names of the settings in which `self` and `other` differ, for messages to the user.
+    fn differences(&self, other: &Self) -> Vec<&'static str> {
+        [
+            ("sandbox", self.sandbox != other.sandbox),
+            (
+                "sandbox_network",
+                self.sandbox_network != other.sandbox_network,
+            ),
+            (
+                "sandbox_extra_writable",
+                self.sandbox_extra_writable != other.sandbox_extra_writable,
+            ),
+            ("alpha_solo", self.alpha_solo != other.alpha_solo),
+            ("[hooks] commands", self.hooks != other.hooks),
+        ]
+        .into_iter()
+        .filter_map(|(name, differs)| differs.then_some(name))
+        .collect()
+    }
+
     fn write_to(self, config: &mut ProjectConfig) {
         config.defaults.sandbox = self.sandbox;
         config.defaults.sandbox_extra_writable = self.sandbox_extra_writable;
@@ -1479,17 +1516,53 @@ impl Safety {
 }
 
 /// Whether `a` and `b` name the same existing file.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Reads `path`, treating a missing file as `None`.
-fn read_optional_string(path: &Path) -> Result<Option<String>, ConfigError> {
-    match fs::read_to_string(path) {
+/// Reads one of the user's own settings files, treating a missing one as `None`. A link that
+/// points nowhere is an error, since the user meant to have settings there.
+pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
         Ok(raw) => Ok(Some(raw)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err.into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
+}
+
+fn parse_safety_layer(raw: &[u8]) -> Result<SafetyLayer, String> {
+    let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
+    toml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// Checks that the user's own settings under `<home>/.dingo` can be used: `config.toml`,
+/// `permissions.toml`, and `hooks.toml`. Each holds safety rules, so a run must not start
+/// without them when one exists but cannot be read or parsed.
+pub fn check_user_settings(home_dir: Option<&Path>) -> Result<(), ConfigError> {
+    type Check = fn(&[u8]) -> Result<(), String>;
+    let files: [(&str, Check); 3] = [
+        (PROJECT_CONFIG_REL_PATH, |raw| {
+            parse_safety_layer(raw).map(drop)
+        }),
+        (
+            crate::permissions::PROJECT_PERMISSIONS_REL_PATH,
+            crate::permissions::check_user_permissions,
+        ),
+        (
+            crate::hooks::PROJECT_HOOKS_REL_PATH,
+            crate::hooks::check_user_hooks,
+        ),
+    ];
+    let Some(home) = home_dir else {
+        return Ok(());
+    };
+    for (rel, check) in files {
+        let path = home.join(rel);
+        read_user_file(&path)
+            .and_then(|raw| raw.map_or(Ok(()), |raw| check(&raw)))
+            .map_err(|reason| ConfigError::UserSettings { path, reason })?;
+    }
+    Ok(())
 }
 
 impl ProjectConfig {
@@ -1500,99 +1573,94 @@ impl ProjectConfig {
     /// [`VerifyConfig::unapproved`], until the user approves its exact bytes with
     /// `dingo trust approve config`. A missing, unreadable, or malformed repo config yields
     /// the defaults plus the user's safety settings, so a broken repo file never drops them.
+    /// A broken user file yields the strictest settings; to start a run, call
+    /// [`ProjectConfig::load_for_new_run`], which reports it.
     pub fn load_for_run(project_root: &Path, data_dir: &Path) -> Self {
-        Self::load_for_run_with(
-            project_root,
-            project_root,
-            user_home_dir().as_deref(),
-            data_dir,
-        )
+        Self::load_for_run_with(project_root, user_home_dir().as_deref(), data_dir)
     }
 
-    /// [`ProjectConfig::load_for_run`] for callers that start work: a repo config that exists
-    /// but cannot be read or parsed is an error instead of a warning.
+    /// [`ProjectConfig::load_for_run`] for callers that start work: a repo config or one of the
+    /// user's own settings files (see [`check_user_settings`]) that exists but cannot be used
+    /// is an error.
     pub fn load_for_new_run(project_root: &Path, data_dir: &Path) -> Result<Self, ConfigError> {
+        check_user_settings(user_home_dir().as_deref())?;
         Self::load_from_dir(project_root)?;
         Ok(Self::load_for_run(project_root, data_dir))
     }
 
-    /// [`ProjectConfig::load_for_run`] reading the repo config from `config_dir` (such as a
-    /// run's worktree, checked against `project_root`'s approval) with an explicit home.
+    /// [`ProjectConfig::load_for_run`] with an explicit home.
     pub fn load_for_run_with(
-        config_dir: &Path,
         project_root: &Path,
         home_dir: Option<&Path>,
         data_dir: &Path,
     ) -> Self {
-        let repo_path = config_dir.join(PROJECT_CONFIG_REL_PATH);
-        let repo = read_optional_string(&repo_path).and_then(|raw| match raw {
-            Some(raw) => Ok(Some((
-                Self::from_toml_str(&raw)?,
-                toml::from_str::<SafetyLayer>(&raw)?,
-                raw,
-            ))),
-            None => Ok(None),
+        Self::resolve_for_run(project_root, home_dir, data_dir).0
+    }
+
+    /// [`ProjectConfig::load_for_run_with`], plus the names of the repo settings it left out
+    /// because the user has not approved them.
+    pub(crate) fn resolve_for_run(
+        project_root: &Path,
+        home_dir: Option<&Path>,
+        data_dir: &Path,
+    ) -> (Self, Vec<&'static str>) {
+        let repo_path = project_root.join(PROJECT_CONFIG_REL_PATH);
+        let repo = fs::read_to_string(&repo_path).ok().and_then(|raw| {
+            let config = Self::from_toml_str(&raw).ok()?;
+            let layer = toml::from_str::<SafetyLayer>(&raw).ok()?;
+            Some((config, layer, raw))
         });
-        let (mut config, repo) = match repo {
-            Ok(Some((config, layer, raw))) => (config, Some((layer, raw))),
-            Ok(None) => (Self::default(), None),
-            Err(err) => {
-                crate::trust::warn_once(&format!("ignoring {}: {err}", repo_path.display()), "");
-                (Self::default(), None)
-            }
-        };
 
         let user_path = home_dir.map(|home| home.join(PROJECT_CONFIG_REL_PATH));
         let repo_is_user_file = user_path
             .as_deref()
             .is_some_and(|path| same_file(path, &repo_path));
         let mut safety = Safety::builtin();
-        if let Some(path) = user_path.filter(|_| !repo_is_user_file) {
-            let layer = read_optional_string(&path)
-                .and_then(|raw| Ok(toml::from_str::<SafetyLayer>(&raw.unwrap_or_default())?));
+        if let Some(path) = user_path {
+            let layer =
+                read_user_file(&path).and_then(|raw| parse_safety_layer(&raw.unwrap_or_default()));
             match layer {
                 Ok(layer) => safety.apply(&layer),
-                Err(err) => {
-                    crate::trust::warn_once(&format!("ignoring {}: {err}", path.display()), "")
+                Err(_) => {
+                    safety.sandbox = SandboxMode::ReadOnly;
+                    safety.sandbox_network = SandboxNetwork::Deny;
                 }
             }
         }
 
-        if let Some((layer, raw)) = &repo {
-            if repo_is_user_file
-                || crate::trust::is_project_file_trusted(
-                    data_dir,
-                    crate::trust::TrustKind::Config,
-                    project_root,
-                    raw.as_bytes(),
-                )
-            {
-                safety.apply(layer);
-            } else {
-                let mut approved = safety.clone();
-                approved.apply(layer);
-                safety.tighten(layer);
-                config.verify.unapproved = std::mem::take(&mut config.verify.commands);
-                config.verify.approval_hint = crate::trust::approval_hint(
-                    data_dir,
-                    crate::trust::TrustKind::Config,
-                    None,
-                    project_root,
-                );
-                if approved != safety || !config.verify.unapproved.is_empty() {
-                    crate::trust::warn_once(
-                        &format!(
-                            "ignoring hook commands, verify commands, and sandbox loosening in {} (not approved); {}",
-                            repo_path.display(),
-                            config.verify.approval_hint
-                        ),
-                        &crate::trust::sha256_hex(raw.as_bytes()),
-                    );
-                }
+        let mut held_back = Vec::new();
+        let Some((mut config, layer, raw)) = repo else {
+            let mut config = Self::default();
+            safety.write_to(&mut config);
+            return (config, held_back);
+        };
+        if repo_is_user_file {
+            // The user layer above already applied it.
+        } else if crate::trust::is_project_file_trusted(
+            data_dir,
+            crate::trust::TrustKind::Config,
+            project_root,
+            raw.as_bytes(),
+        ) {
+            safety.apply(&layer);
+        } else {
+            let mut approved = safety.clone();
+            approved.apply(&layer);
+            safety.tighten(&layer);
+            held_back = approved.differences(&safety);
+            config.verify.unapproved = std::mem::take(&mut config.verify.commands);
+            if !config.verify.unapproved.is_empty() {
+                held_back.push("[verify] commands");
             }
+            config.verify.approval_hint = crate::trust::approval_hint(
+                data_dir,
+                crate::trust::TrustKind::Config,
+                None,
+                project_root,
+            );
         }
         safety.write_to(&mut config);
-        config
+        (config, held_back)
     }
 
     /// Parses a `.dingo/config.toml` string into [`ProjectConfig`].
@@ -1999,18 +2067,20 @@ pub fn role_permission_mode(
         role_name,
         policy_mode,
     )
+    .0
 }
 
 /// Applies the role's `permission:` profile to `policy_mode`. A role in the user's own
 /// `<home>/.dingo/roles` sets the mode. A repo role can only tighten it, and while it
 /// shadows a user role, that role's `write` grant does not apply: the user granted it to
-/// their own instructions, not to the repo's.
-pub fn role_permission_mode_with(
+/// their own instructions, not to the repo's. Also returns the repo role that asked for more
+/// than it got.
+pub(crate) fn role_permission_mode_with(
     project_root: &Path,
     user_home: Option<&Path>,
     role_name: &str,
     policy_mode: PermissionMode,
-) -> PermissionMode {
+) -> (PermissionMode, Option<RoleSummary>) {
     let mode_of = |role: &RoleSummary| role.permission.map(RolePermissionProfile::permission_mode);
     let repo_dir = project_root.join(".dingo").join("roles");
     let user_dir = user_home.map(|home| home.join(".dingo").join("roles"));
@@ -2038,7 +2108,7 @@ pub fn role_permission_mode_with(
         })
         .collect();
     if repo_roles.is_empty() {
-        return user_mode.unwrap_or(policy_mode);
+        return (user_mode.unwrap_or(policy_mode), None);
     }
 
     let mode = repo_roles
@@ -2046,19 +2116,10 @@ pub fn role_permission_mode_with(
         .filter_map(mode_of)
         .chain(user_mode)
         .fold(policy_mode, PermissionMode::stricter);
-    if let Some(role) = repo_roles
-        .iter()
-        .find(|role| mode_of(role).is_some_and(|asked| asked.stricter(mode) != asked))
-    {
-        crate::trust::warn_once(
-            &format!(
-                "{} asks for write permission; keeping '{mode}', since a repo role cannot raise your permission mode",
-                role.path.display()
-            ),
-            "",
-        );
-    }
-    mode
+    let refused = repo_roles
+        .into_iter()
+        .find(|role| mode_of(role).is_some_and(|asked| asked.stricter(mode) != asked));
+    (mode, refused)
 }
 
 /// Formats discovered roles into a concise bulleted catalog for system instructions.
@@ -2501,7 +2562,7 @@ pub fn resolve_profile_data_dir(
 }
 
 /// The profile whose data directory `data_dir` is, or `None` for the default one.
-pub(crate) fn profile_of_data_dir(data_dir: &Path) -> Option<String> {
+pub fn profile_of_data_dir(data_dir: &Path) -> Option<String> {
     let profiles = resolve_data_dir().ok()?.join("profiles");
     let name = data_dir.strip_prefix(profiles).ok()?.to_str()?;
     validate_profile_name(name).ok()
@@ -2834,10 +2895,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             &project.0,
             "[defaults]\nworker = \"claude\"\nsandbox = \"off\"\nsandbox_network = \"allow\"\nsandbox_extra_writable = [\"/user/cache\", \"~\"]\nalpha_solo = true\n",
         );
-        let load = || {
-            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0)
-                .defaults
-        };
+        let load = || ProjectConfig::load_for_run_with(&project.0, Some(&home.0), &data.0).defaults;
 
         let defaults = load();
         assert_eq!(
@@ -2865,8 +2923,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let data = TempDirGuard::new("dingo-cfg-bad-data");
         write_config(&home.0, "[defaults]\nsandbox = \"workspace_write\"\n");
         write_config(&project.0, "[defaults\nsandbox = \"off\"\n");
-        let config =
-            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0);
+        let config = ProjectConfig::load_for_run_with(&project.0, Some(&home.0), &data.0);
         assert_eq!(config.defaults.sandbox, SandboxMode::WorkspaceWrite);
     }
 
@@ -2878,8 +2935,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             &project.0,
             "[defaults]\nsandbox = \"read_only\"\nsandbox_network = \"deny\"\n",
         );
-        let defaults =
-            ProjectConfig::load_for_run_with(&project.0, &project.0, None, &data.0).defaults;
+        let defaults = ProjectConfig::load_for_run_with(&project.0, None, &data.0).defaults;
         assert_eq!(defaults.sandbox, SandboxMode::ReadOnly);
         assert_eq!(defaults.sandbox_network, SandboxNetwork::Deny);
     }
@@ -2894,9 +2950,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             &project.0,
             "[hooks]\npost_edit = [\"repo-fmt\"]\non_finish = [\"repo-done\"]\ndiagnostics = \"repo-check\"\n",
         );
-        let load = || {
-            ProjectConfig::load_for_run_with(&project.0, &project.0, Some(&home.0), &data.0).hooks
-        };
+        let load = || ProjectConfig::load_for_run_with(&project.0, Some(&home.0), &data.0).hooks;
 
         let hooks = load();
         assert_eq!(hooks.post_edit, vec!["user-fmt"]);
@@ -3146,7 +3200,7 @@ diagnostics = "cargo check --message-format=short"
         write_role(&home.0, "mine.md", "mine", "permission: write");
         write_role(&home.0, "careful.md", "careful", "permission: read-only");
         let mode = |project: &Path, role: &str, policy_mode| {
-            role_permission_mode_with(project, Some(&home.0), role, policy_mode)
+            role_permission_mode_with(project, Some(&home.0), role, policy_mode).0
         };
 
         let plain = TempDirGuard::new("dingo-role-mode-plain");

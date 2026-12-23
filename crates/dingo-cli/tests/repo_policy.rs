@@ -72,7 +72,7 @@ impl Sandbox {
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|value| value["role"] == "system")
-            .map(|value| value["payload"].to_string())
+            .filter_map(|value| Some(value["event"]["text"].as_str()?.to_owned()))
             .collect()
     }
 
@@ -535,11 +535,11 @@ fn unapproved_files_are_named_in_the_transcript_and_approvable_from_doctor() {
     assert!(!all.contains("trust approve"), "models read events: {all}");
 
     let checks = [
-        ("hooks.toml", &["hook"][..]),
-        ("config.toml", &["config"]),
-        ("permissions.toml", &["permissions"]),
-        ("schedules.toml", &["schedules"]),
-        ("maintenance.toml", &["maintenance"]),
+        (".dingo/hooks.toml", &["hook"][..]),
+        (".dingo/config.toml", &["config"]),
+        (".dingo/permissions.toml", &["permissions"]),
+        (".dingo/schedules.toml", &["schedules"]),
+        (".dingo/maintenance.toml", &["maintenance"]),
         ("srv", &["mcp", "srv"]),
     ];
     for (name, target) in checks {
@@ -585,7 +585,7 @@ fn external_clis_get_the_users_mcp_server_when_a_repo_shadows_it() {
     for worker in ["claude", "opencode"] {
         let (log, events) = config(worker);
         assert!(log.contains("user-tracker"), "{worker}: {log}");
-        assert!(!log.contains("repo-"), "{worker}: {log}");
+        assert!(!log.contains("repo-tracker"), "{worker}: {log}");
         assert!(events.contains("your own server"), "{events}");
     }
     stdout(&sandbox.dingo(&["trust", "approve", "mcp", "tracker"]));
@@ -605,10 +605,5 @@ fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
         "printf '\\033[33mrun_command was denied\\033[0m\\n' >&2\n",
     );
     let events = sandbox.system_events("agy");
-    let notice: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("run_command was denied"))
-        .collect();
-    assert_eq!(notice.len(), 1, "{events:?}");
-    assert!(!notice[0].contains("033") && !notice[0].contains("u001b"));
+    assert_eq!(events, ["[warning] Hunter: run_command was denied"]);
 }

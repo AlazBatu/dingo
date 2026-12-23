@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::trust::{read_approved_project_file, warn_once, TrustKind};
+use crate::trust::{read_approved_project_file, TrustKind};
 
 /// A parsed 5-field cron expression (`minute hour day-of-month month day-of-week`).
 ///
@@ -271,12 +271,9 @@ pub fn collect_due_jobs_for_projects(
     }
     let mut due = Vec::new();
     for project in projects {
-        let jobs = match load_approved_jobs(project, data_dir) {
-            Ok(jobs) => jobs,
-            Err(err) => {
-                warn_once(&format!("skipping scheduled jobs: {err}"), "");
-                continue;
-            }
+        // `dingo schedule list` and `dingo doctor` say why a project's jobs do not start.
+        let Ok(jobs) = load_approved_jobs(project, data_dir) else {
+            continue;
         };
         for job in due_jobs(&jobs, last_check, now_secs) {
             due.push((project.clone(), job.clone()));

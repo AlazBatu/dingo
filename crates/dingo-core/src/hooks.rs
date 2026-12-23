@@ -26,7 +26,8 @@
 //!
 //! Global hooks load first, project hooks second, and both run in declaration order.
 //! Project hooks load only while their exact content matches an approval recorded for that
-//! project with `dingo trust approve hook`; otherwise they are skipped with a warning.
+//! project with `dingo trust approve hook`; otherwise they are skipped, and
+//! [`crate::skipped`] reports it. Global hooks that cannot be loaded block the run.
 
 use std::fmt;
 use std::fs;
@@ -43,9 +44,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::process::{configure_process_group, spawn_command, ChildProcessGroupGuard};
-use crate::trust::{
-    approval_hint, approve_trust, check_trust, warn_once, TrustDecision, TrustEntry, TrustKind,
-};
+use crate::trust::{approve_trust, check_trust, TrustDecision, TrustEntry, TrustKind};
 
 /// Timeout applied to a hook command when [`HookRule::timeout_secs`] is unset.
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 10;
@@ -229,12 +228,7 @@ pub enum HooksConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkippedProjectHooks {
     /// The current content is not the approved one.
-    NotApproved {
-        path: PathBuf,
-        decision: TrustDecision,
-        /// What the user has to do about it.
-        hint: String,
-    },
+    NotApproved(TrustDecision),
     /// The file or its approval could not be read or parsed.
     Unusable(String),
 }
@@ -242,29 +236,6 @@ pub enum SkippedProjectHooks {
 impl From<HooksConfigError> for SkippedProjectHooks {
     fn from(err: HooksConfigError) -> Self {
         Self::Unusable(err.to_string())
-    }
-}
-
-impl fmt::Display for SkippedProjectHooks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotApproved {
-                path,
-                decision,
-                hint,
-            } => {
-                let why = match decision {
-                    TrustDecision::Changed { .. } => "changed since it was approved",
-                    _ => "not approved",
-                };
-                write!(
-                    f,
-                    "skipping project hooks {} ({why}); {hint}",
-                    path.display()
-                )
-            }
-            Self::Unusable(why) => write!(f, "skipping project hooks: {why}"),
-        }
     }
 }
 
@@ -365,11 +336,7 @@ impl HooksConfig {
             source,
         })?;
         if !decision.is_trusted() {
-            return Err(SkippedProjectHooks::NotApproved {
-                path,
-                decision,
-                hint: approval_hint(data_dir, TrustKind::Hook, None, project_dir),
-            });
+            return Err(SkippedProjectHooks::NotApproved(decision));
         }
         Ok(Self::parse_file(&path, raw)?)
     }
@@ -420,31 +387,23 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, HooksConfigError> {
     }
 }
 
-/// Loads the hooks a run may execute, reporting problems on stderr.
-///
-/// Returns `None` when no hooks apply or the config cannot be loaded. Skipped project hooks are
-/// reported once per process for each distinct file content, so per-tool-call loads stay quiet.
-pub fn load_for_run(project_dir: &Path, data_dir: &Path) -> Option<HooksConfig> {
-    let loaded = match HooksConfig::load(project_dir, data_dir) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            eprintln!("dingo: ignoring hooks config: {err}");
-            return None;
-        }
-    };
-    if let Some(skipped) = &loaded.skipped {
-        let current_sha = match skipped {
-            SkippedProjectHooks::NotApproved {
-                decision:
-                    TrustDecision::Untrusted { current_sha256 }
-                    | TrustDecision::Changed { current_sha256, .. },
-                ..
-            } => current_sha256.as_str(),
-            _ => "",
-        };
-        warn_once(&skipped.to_string(), current_sha);
-    }
-    (!loaded.config.is_empty()).then_some(loaded.config)
+/// Loads the hooks a run may execute; `None` when there are none. Fails when the user's global
+/// hooks cannot be loaded, since the caller must not go on without them.
+pub fn load_for_run(
+    project_dir: &Path,
+    data_dir: &Path,
+) -> Result<Option<HooksConfig>, HooksConfigError> {
+    let config = HooksConfig::load(project_dir, data_dir)?.config;
+    Ok((!config.is_empty()).then_some(config))
+}
+
+/// Checks that the user's global hooks file can be used; see
+/// [`crate::config::check_user_settings`].
+pub(crate) fn check_user_hooks(raw: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
+    HooksConfig::from_toml_str(text)
+        .map(drop)
+        .map_err(|err| err.to_string())
 }
 
 /// Outcome of running the matching hooks for one event.
@@ -927,10 +886,7 @@ command = "   "
     fn is_untrusted(skipped: &SkippedProjectHooks) -> bool {
         matches!(
             skipped,
-            SkippedProjectHooks::NotApproved {
-                decision: TrustDecision::Untrusted { .. },
-                ..
-            }
+            SkippedProjectHooks::NotApproved(TrustDecision::Untrusted { .. })
         )
     }
 
@@ -979,12 +935,6 @@ command = "   "
             .skipped
             .expect("untrusted project hooks are reported");
         assert!(is_untrusted(&skipped));
-        let message = skipped.to_string();
-        assert!(message.contains("not approved"), "{message}");
-        assert!(
-            message.contains("dingo trust approve hook` from"),
-            "{message}"
-        );
 
         approve_project_hooks(&project.0, &data.0);
         write_hooks_file(
@@ -994,9 +944,10 @@ command = "   "
         let loaded = HooksConfig::load_with(&project.0, Some(&home.0), &data.0).expect("load");
         assert_eq!(commands(&loaded.config), vec!["global"]);
         let skipped = loaded.skipped.expect("changed project hooks are reported");
-        assert!(skipped
-            .to_string()
-            .contains("changed since it was approved"));
+        assert!(matches!(
+            skipped,
+            SkippedProjectHooks::NotApproved(TrustDecision::Changed { .. })
+        ));
     }
 
     #[test]

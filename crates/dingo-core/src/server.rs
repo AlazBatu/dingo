@@ -3512,6 +3512,7 @@ fn spawn_goal_run(
         .filter(|v| !v.is_empty());
     validate_goal_start(cleaned_verify.as_deref(), &config.verify, allow_no_verify)?;
     let fallback_verify = config.verify.commands;
+    let goal_defaults = config.defaults;
 
     let goal_opts = GoalOptions {
         goal: trimmed_goal,
@@ -3527,7 +3528,7 @@ fn spawn_goal_run(
     let thread_broker = Arc::clone(broker);
     let initial_parent_id = parent_run_id.clone();
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let max_groups = config.defaults.effective_max_concurrent_runs();
+    let max_groups = goal_defaults.effective_max_concurrent_runs();
     let group_guard = ActiveGroupGuard::try_reserve(
         Arc::clone(broker),
         GroupCancelKind::Goal,
@@ -3599,6 +3600,7 @@ fn spawn_goal_run(
                 )
             },
             &|record| {
+                let _sandbox = goal_defaults.enter_sandbox();
                 verify_goal_record_cancellable(
                     &store_path,
                     &project_root,
@@ -6736,6 +6738,91 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn merge_queue_verifies_inside_the_users_sandbox() {
+        const ROOT: &str = "DINGO_TEST_MERGE_SANDBOX_ROOT";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            // The user's settings come from the home directory, so run again with one of our
+            // own. Temporary directories stay writable in the sandbox; the build output is not.
+            let exe = std::env::current_exe().expect("test binary path");
+            let root = exe.with_file_name(format!("dingo-mq-sandbox-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join(".dingo")).expect("create home");
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "server::tests::merge_queue_verifies_inside_the_users_sandbox",
+                ])
+                .env("HOME", &root)
+                .env(ROOT, &root)
+                .status()
+                .expect("run child test");
+            let _ = fs::remove_dir_all(&root);
+            assert!(status.success(), "child test failed: {status:?}");
+            return;
+        };
+
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+        let marker = root.join("verified");
+        fs::create_dir_all(repo.join(".dingo")).expect("create .dingo");
+        commit_test_file(
+            &repo,
+            ".dingo/config.toml",
+            &format!("[verify]\ncommands = [\"touch '{}'\"]\n", marker.display()),
+        );
+        let worktree = root.join("worktree");
+        add_test_worktree(&repo, &worktree, "dingo/work");
+        commit_test_file(&worktree, "work.txt", "work\n");
+        let data = root.join("data");
+        fs::create_dir_all(&data).expect("create data dir");
+        crate::trust::approve_project_file(&data, crate::trust::TrustKind::Config, &repo, None, 1)
+            .expect("approve config");
+        let store = SqliteStore::open(&data.join("state.db")).expect("store");
+        store
+            .insert_run(&queueable_run(
+                "run-1",
+                &repo,
+                &worktree,
+                "dingo/work",
+                "main",
+            ))
+            .expect("insert run");
+        let broker = Arc::new(Mutex::new(Broker::new()));
+
+        let user_config = root.join(".dingo/config.toml");
+        fs::write(&user_config, "[defaults]\nsandbox = \"read_only\"\n").expect("user config");
+        let _ = execute_merge_queue(&data, &broker, false, None);
+        assert!(!marker.exists(), "verification left the user's sandbox");
+        assert!(!repo.join("work.txt").exists(), "unverified work merged");
+
+        fs::remove_file(&user_config).expect("remove user config");
+        execute_merge_queue(&data, &broker, false, None).expect("merge");
+        assert!(marker.exists() && repo.join("work.txt").exists());
+    }
+
+    #[test]
+    fn approvals_are_checked_against_the_config_the_user_approved() {
+        let dir = std::env::temp_dir().join(format!("dingo-scope-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join(".dingo")).expect("create project");
+        fs::write(
+            dir.join(".dingo/config.toml"),
+            "[defaults]\nalpha_solo = true\n",
+        )
+        .expect("write config");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+        let mut run = queueable_run("scope-1", &dir, &dir, "dingo/scope", "main");
+        run.role_name = "alpha".to_owned();
+        store.insert_run(&run).expect("insert run");
+        let delegate_only = || ApprovalScope::load(&dir, "scope-1").actor.delegate_only;
+
+        assert!(delegate_only(), "a repo turned Solo mode on by itself");
+        crate::trust::approve_project_file(&dir, crate::trust::TrustKind::Config, &dir, None, 1)
+            .expect("approve config");
+        assert!(!delegate_only());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

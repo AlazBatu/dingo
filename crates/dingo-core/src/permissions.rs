@@ -35,7 +35,8 @@ impl PermissionMode {
         }
     }
 
-    /// The more restrictive of the two modes: `auto` < `ask` < `read-only`.
+    /// The more restrictive of the two modes: `auto` < `ask` < `read-only`. Raising a policy's
+    /// mode never loosens a decision; see [`PermissionPolicy::allow_skips_prompts`].
     pub fn stricter(self, other: Self) -> Self {
         const fn rank(mode: PermissionMode) -> u8 {
             match mode {
@@ -151,6 +152,14 @@ pub struct PermissionPolicy {
     /// Explicit denylist of tool names (`--disabled-tools`). Denied in all modes.
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// What `allow` means in `ask` mode. `true` only when files the user wrote or approved
+    /// list the tools for `ask` mode: those tools then run without a prompt, whatever they do.
+    ///
+    /// Otherwise something else raised the mode (an unapproved repo file, a broken one, a bot,
+    /// or a live switch), and a listed tool still gets the `auto` checks, so `git push` asks
+    /// although `allow` names `bash`. `ask` is then never looser than `auto`.
+    #[serde(skip)]
+    pub allow_skips_prompts: bool,
 }
 
 impl Default for PermissionPolicy {
@@ -163,6 +172,7 @@ impl Default for PermissionPolicy {
             deny_paths: default_deny_paths(),
             enabled_tools: None,
             disabled_tools: Vec::new(),
+            allow_skips_prompts: false,
         }
     }
 }
@@ -365,6 +375,9 @@ impl PolicyLayer {
         };
         policy.mode = self.mode.unwrap_or(policy.mode);
         replace(&mut policy.allow, &self.allow);
+        // A list written for `auto`, where it has no effect, says nothing about `ask`.
+        policy.allow_skips_prompts = policy.mode == PermissionMode::Ask
+            && (self.allow.is_some() || policy.allow_skips_prompts);
         replace(&mut policy.deny_bash, &self.deny_bash);
         replace(&mut policy.ask_bash, &self.ask_bash);
         replace(&mut policy.deny_paths, &self.deny_paths);
@@ -404,27 +417,31 @@ impl PolicyLayer {
     }
 }
 
-/// Reads and parses one `permissions.toml`. `Ok(None)` when the file does not exist.
-fn read_policy_layer(path: &Path) -> Result<Option<(Vec<u8>, PolicyLayer)>, String> {
-    let raw = match fs::read(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
-    };
-    let layer = std::str::from_utf8(&raw)
-        .map_err(|err| err.to_string())
-        .and_then(|text| toml::from_str::<PolicyLayer>(text).map_err(|err| err.to_string()))
-        .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
-    Ok(Some((raw, layer)))
+/// Parses the bytes of a `permissions.toml`.
+fn parse_policy_layer(raw: &[u8]) -> Result<PolicyLayer, String> {
+    let text = std::str::from_utf8(raw).map_err(|err| err.to_string())?;
+    toml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// Checks that the user's own permissions file can be used; see
+/// [`crate::config::check_user_settings`].
+pub(crate) fn check_user_permissions(raw: &[u8]) -> Result<(), String> {
+    parse_policy_layer(raw).map(drop)
+}
+
+/// Why a project's `permissions.toml` does not apply in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoPermissionsIssue {
+    /// The user has not approved it and it would loosen their policy.
+    Loosens,
+    /// It cannot be read or parsed.
+    Unusable(String),
 }
 
 /// Loads the permission policy for `project_root`; see [`load_permission_policy_with`].
 pub fn load_permission_policy(project_root: &Path, data_dir: &Path) -> PermissionPolicy {
-    load_permission_policy_with(
-        project_root,
-        crate::config::user_home_dir().as_deref(),
-        data_dir,
-    )
+    let home = crate::config::user_home_dir();
+    load_permission_policy_with(project_root, home.as_deref(), data_dir)
 }
 
 /// Resolves the permission policy in layers: the built-in defaults, then the user's
@@ -432,72 +449,68 @@ pub fn load_permission_policy(project_root: &Path, data_dir: &Path) -> Permissio
 ///
 /// The repo file can only tighten the user's policy (see `PolicyLayer::tighten`) until the
 /// user approves its exact bytes with `dingo trust approve permissions`; after that, every
-/// key it sets replaces the user's value. An unreadable or malformed file is skipped with a
-/// warning and the mode fails safe to at least `ask`.
+/// key it sets replaces the user's value. A broken repo file raises the mode to at least
+/// `ask`. A broken user file yields `read-only`, and
+/// [`crate::config::check_user_settings`] keeps runs from starting at all.
 pub fn load_permission_policy_with(
     project_root: &Path,
     home_dir: Option<&Path>,
     data_dir: &Path,
 ) -> PermissionPolicy {
-    let mut policy = PermissionPolicy::default();
-    let fail_safe = |policy: &mut PermissionPolicy, err: String| {
-        eprintln!("warning: {err}; falling back to 'ask' permission mode");
-        if policy.mode == PermissionMode::Auto {
-            policy.mode = PermissionMode::Ask;
-        }
-    };
+    resolve_permission_policy(project_root, home_dir, data_dir).0
+}
 
+/// [`load_permission_policy_with`], plus what it left out of the repo file.
+pub(crate) fn resolve_permission_policy(
+    project_root: &Path,
+    home_dir: Option<&Path>,
+    data_dir: &Path,
+) -> (PermissionPolicy, Option<RepoPermissionsIssue>) {
+    let mut policy = PermissionPolicy::default();
     let repo_path = project_root.join(PROJECT_PERMISSIONS_REL_PATH);
     let user_path = home_dir.map(|home| home.join(PROJECT_PERMISSIONS_REL_PATH));
-    let repo_is_user_file = user_path.as_deref().is_some_and(|path| {
-        matches!((fs::canonicalize(path), fs::canonicalize(&repo_path)), (Ok(a), Ok(b)) if a == b)
-    });
-    if let Some(path) = user_path.filter(|_| !repo_is_user_file) {
-        match read_policy_layer(&path) {
-            Ok(Some((_, layer))) => layer.apply(&mut policy),
-            Ok(None) => {}
-            Err(err) => fail_safe(&mut policy, err),
+    let repo_is_user_file = user_path
+        .as_deref()
+        .is_some_and(|path| crate::config::same_file(path, &repo_path));
+    if let Some(path) = user_path {
+        let layer = crate::config::read_user_file(&path)
+            .and_then(|raw| parse_policy_layer(&raw.unwrap_or_default()));
+        match layer {
+            Ok(layer) => layer.apply(&mut policy),
+            Err(_) => policy.mode = PermissionMode::ReadOnly,
         }
     }
+    if repo_is_user_file {
+        return (policy, None);
+    }
 
-    let (raw, layer) = match read_policy_layer(&repo_path) {
-        Ok(Some(found)) => found,
-        Ok(None) => return policy,
+    let raw = match fs::read(&repo_path) {
+        Ok(raw) => Ok(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (policy, None),
+        Err(err) => Err(err.to_string()),
+    };
+    let (raw, layer) = match raw.and_then(|raw| parse_policy_layer(&raw).map(|layer| (raw, layer)))
+    {
+        Ok(found) => found,
         Err(err) => {
-            fail_safe(&mut policy, err);
-            return policy;
+            policy.mode = policy.mode.stricter(PermissionMode::Ask);
+            return (policy, Some(RepoPermissionsIssue::Unusable(err)));
         }
     };
-    let approved = repo_is_user_file
-        || crate::trust::is_project_file_trusted(
-            data_dir,
-            crate::trust::TrustKind::Permissions,
-            project_root,
-            &raw,
-        );
-    if approved {
+    if crate::trust::is_project_file_trusted(
+        data_dir,
+        crate::trust::TrustKind::Permissions,
+        project_root,
+        &raw,
+    ) {
         layer.apply(&mut policy);
-        return policy;
+        return (policy, None);
     }
     let mut loosened = policy.clone();
     layer.apply(&mut loosened);
     layer.tighten(&mut policy);
-    if !same_rules(&loosened, &policy) {
-        crate::trust::warn_once(
-            &format!(
-                "ignoring rules in {} that loosen your permission policy (not approved); {}",
-                repo_path.display(),
-                crate::trust::approval_hint(
-                    data_dir,
-                    crate::trust::TrustKind::Permissions,
-                    None,
-                    project_root,
-                )
-            ),
-            &crate::trust::sha256_hex(&raw),
-        );
-    }
-    policy
+    let issue = (!same_rules(&loosened, &policy)).then_some(RepoPermissionsIssue::Loosens);
+    (policy, issue)
 }
 
 /// Whether two policies hold the same mode and the same rules, ignoring list order.
@@ -586,10 +599,11 @@ fn evaluate_permission_internal(
         }
     }
 
-    let is_explicitly_allowed = policy.allow.iter().any(|allowed| allowed == tool_name);
+    let listed = policy.allow.iter().any(|allowed| allowed == tool_name);
+    let ask = || PermissionDecision::Ask(summarize_tool_call(tool_name, input));
     match policy.mode {
         PermissionMode::ReadOnly => {
-            if is_explicitly_allowed {
+            if listed && allowed_in_auto(policy, workspace_root, tool_name, input) {
                 PermissionDecision::Allow
             } else {
                 PermissionDecision::Deny(format!(
@@ -597,32 +611,38 @@ fn evaluate_permission_internal(
                 ))
             }
         }
-        PermissionMode::Ask => {
-            if is_explicitly_allowed {
+        PermissionMode::Ask if listed && policy.allow_skips_prompts => PermissionDecision::Allow,
+        PermissionMode::Ask if !listed => ask(),
+        PermissionMode::Ask | PermissionMode::Auto => {
+            if allowed_in_auto(policy, workspace_root, tool_name, input) {
                 PermissionDecision::Allow
             } else {
-                PermissionDecision::Ask(summarize_tool_call(tool_name, input))
-            }
-        }
-        PermissionMode::Auto => {
-            // Legacy `ask_bash` rules (git push / reset / rm -rf) still force an ask.
-            if tool_name == "bash" {
-                if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-                    let analysis = analyze_shell_command(cmd);
-                    if match_bash_rules(&analysis, &policy.ask_bash).is_some() {
-                        return PermissionDecision::Ask(summarize_tool_call(tool_name, input));
-                    }
-                }
-            }
-            // EffectClass gate: Auto runs only Read and workspace LocalWrite; everything
-            // else asks. Unknown/unparseable commands fail closed to `Admin`.
-            let effect = effect_class(tool_name, input, workspace_root);
-            match effect {
-                EffectClass::Read | EffectClass::LocalWrite => PermissionDecision::Allow,
-                _ => PermissionDecision::Ask(summarize_tool_call(tool_name, input)),
+                ask()
             }
         }
     }
+}
+
+/// Whether `auto` mode runs this call without asking: it is a read or a write inside the
+/// workspace, and no `ask_bash` rule matches. Unknown or unparseable commands class as
+/// `Admin`, so they ask.
+fn allowed_in_auto(
+    policy: &PermissionPolicy,
+    workspace_root: Option<&Path>,
+    tool_name: &str,
+    input: &Value,
+) -> bool {
+    if tool_name == "bash" {
+        if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+            if match_bash_rules(&analyze_shell_command(cmd), &policy.ask_bash).is_some() {
+                return false;
+            }
+        }
+    }
+    matches!(
+        effect_class(tool_name, input, workspace_root),
+        EffectClass::Read | EffectClass::LocalWrite
+    )
 }
 
 /// Computes the [`EffectClass`] for a tool invocation, applying the workspace-aware upgrade

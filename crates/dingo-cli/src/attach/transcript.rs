@@ -120,6 +120,10 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             }) = entries.last_mut()
             {
                 if last_role == role {
+                    // Notices are whole messages, not pieces of a streamed one.
+                    if role == "system" {
+                        last_text.push('\n');
+                    }
                     last_text.push_str(text);
                     return;
                 }

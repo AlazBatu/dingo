@@ -10,6 +10,7 @@ use crate::mcp::discover_mcp_servers;
 use crate::permissions::load_permission_policy;
 use crate::providers::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::server::{is_daemon_running, socket_path};
+use crate::skipped::{skipped_in, Reason, Skipped};
 use crate::store::SqliteStore;
 
 /// Severity outcome for a single diagnostic check.
@@ -191,6 +192,50 @@ fn probe_git_worktree(project_root: &Path) -> Option<DoctorCheck> {
     })
 }
 
+/// Reports a project file or MCP server that is not approved or cannot be used.
+fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> DoctorCheck {
+    let effect = match skipped.effect.as_str() {
+        "" => "nothing in it needs approval",
+        effect => effect,
+    };
+    let approve = crate::trust::approval_hint(
+        data_dir,
+        skipped.kind,
+        skipped.target.as_deref(),
+        project_root,
+    );
+    let (detail, hint) = match &skipped.reason {
+        Reason::NotApproved => (format!("present but not approved; {effect}"), approve),
+        Reason::ChangedSinceApproval => (
+            format!("present but not approved, since it changed after you approved it; {effect}"),
+            approve,
+        ),
+        Reason::Unusable(why) => (
+            format!("cannot be used; {effect}"),
+            crate::trust::printable(&why.split_whitespace().collect::<Vec<_>>().join(" ")),
+        ),
+    };
+    let name = skipped
+        .target
+        .as_deref()
+        .or(skipped.kind.project_file())
+        .unwrap_or_default();
+    DoctorCheck {
+        category: match skipped.target {
+            Some(_) => "mcp".to_owned(),
+            None => "approval".to_owned(),
+        },
+        name: crate::trust::printable(name),
+        status: if skipped.effect.is_empty() {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Warn
+        },
+        detail,
+        hint: Some(hint),
+    }
+}
+
 /// Summarizes the declared capabilities of every CLI adapter.
 fn probe_adapter_capabilities() -> DoctorCheck {
     let caps = crate::capabilities::all_adapter_capabilities();
@@ -278,26 +323,22 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
     }
 
     // 5. Project config & permissions
+    let home = crate::config::user_home_dir();
+    let user_settings = crate::config::check_user_settings(home.as_deref()).err();
+    checks.push(DoctorCheck {
+        category: "user".to_owned(),
+        name: "user settings".to_owned(),
+        status: match user_settings {
+            None => DoctorStatus::Ok,
+            Some(_) => DoctorStatus::Fail,
+        },
+        detail: user_settings.map_or_else(
+            || "~/.dingo settings can be used".to_owned(),
+            |err| err.to_string(),
+        ),
+        hint: None,
+    });
     match ProjectConfig::load_from_dir(project_root) {
-        Ok(Some(_))
-            if ProjectConfig::load_for_run(project_root, data_dir)
-                .verify
-                .require_approved()
-                .is_err() =>
-        {
-            checks.push(DoctorCheck {
-                category: "project".to_owned(),
-                name: "config.toml".to_owned(),
-                status: DoctorStatus::Warn,
-                detail: "not approved; its [verify] commands do not run".to_owned(),
-                hint: Some(crate::trust::approval_hint(
-                    data_dir,
-                    crate::trust::TrustKind::Config,
-                    None,
-                    project_root,
-                )),
-            })
-        }
         Ok(Some(cfg)) => checks.push(DoctorCheck {
             category: "project".to_owned(),
             name: "config.toml".to_owned(),
@@ -343,6 +384,12 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path) -> DoctorReport {
     if let Some(git_check) = probe_git_worktree(project_root) {
         checks.push(git_check);
     }
+
+    checks.extend(
+        skipped_in(project_root, home.as_deref(), data_dir)
+            .iter()
+            .map(|skipped| probe_skipped(skipped, project_root, data_dir)),
+    );
 
     // 6. MCP servers
     let mcp_servers = discover_mcp_servers(project_root);

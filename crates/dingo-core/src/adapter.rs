@@ -297,6 +297,11 @@ pub trait CliAdapter {
     fn preflight_notices(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// What the CLI told the user, outside its answer, during a turn that succeeded.
+    fn take_run_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Value passed to `claude --effort` / `agy --effort` for a resolved effort.
@@ -668,7 +673,7 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
 }
 
 /// MCP servers handed to an external CLI. Repo servers the user has not approved for this
-/// project are left out with a warning, as the native MCP pool refuses them.
+/// project are left out, as the native MCP pool refuses them; [`crate::skipped`] reports them.
 fn runnable_mcp_servers(
     working_dir: &std::path::Path,
 ) -> std::collections::BTreeMap<String, crate::mcp::McpServerConfig> {
@@ -680,23 +685,12 @@ fn runnable_mcp_servers(
     let data_dir = ctx
         .map(|c| c.data_dir)
         .or_else(|| crate::config::resolve_data_dir().ok());
-    let (servers, skipped) = crate::mcp::discover_runnable_mcp_servers_with(
+    crate::mcp::discover_runnable_mcp_servers_with(
         crate::config::user_home_dir().as_deref(),
         &project_root,
         data_dir.as_deref(),
-    );
-    for name in skipped {
-        eprintln!(
-            "dingo: skipping repo MCP server {name:?} (not approved); {}",
-            crate::trust::approval_hint(
-                data_dir.as_deref().unwrap_or(&project_root),
-                crate::trust::TrustKind::Mcp,
-                Some(&name),
-                &project_root,
-            )
-        );
-    }
-    servers
+    )
+    .servers
 }
 
 fn cli_mode(ctx: &crate::tools::ToolRunContext) -> PermissionMode {
@@ -1064,9 +1058,6 @@ impl CliAdapter for OpenCodeAdapter {
 
         if let Some(ref model) = self.model_override {
             let resolution = self.resolve_model_arg(model);
-            if let Some(warning) = &resolution.warning {
-                eprintln!("dingo: warning: {warning}");
-            }
             cmd.arg("--model").arg(resolution.model_arg);
         }
 
@@ -1120,6 +1111,8 @@ pub struct AgyAdapter {
     effort: Option<EffortLevel>,
     wall_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
+    /// See [`CliAdapter::take_run_notices`].
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for AgyAdapter {
@@ -1131,6 +1124,7 @@ impl Default for AgyAdapter {
             effort: None,
             wall_timeout: Some(Duration::from_secs(t.agent_wall_secs)),
             idle_timeout: Some(Duration::from_secs(t.agent_idle_secs)),
+            notices: Arc::default(),
         }
     }
 }
@@ -1284,14 +1278,29 @@ impl CliAdapter for AgyAdapter {
             .stderr(Stdio::piped());
 
         let mut parser = AgyStreamParser::default();
-        run_streaming_command_with_timeouts(
+        let stderr = run_cli_stream(
             self.binary(),
             cmd,
             self.wall_timeout,
             self.idle_timeout,
-            |line| parser.parse_line(line),
+            Stream::Lines(&mut |line| parser.parse_line(line)),
             on_event,
-        )
+        )?;
+        // Without a terminal agy denies what it would ask about, says so on stderr, and still
+        // exits 0.
+        if let Some(notice) = plain_notice(&stderr) {
+            if let Ok(mut notices) = self.notices.lock() {
+                notices.push(notice);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_run_notices(&self) -> Vec<String> {
+        self.notices
+            .lock()
+            .map(|mut notices| std::mem::take(&mut *notices))
+            .unwrap_or_default()
     }
 }
 
@@ -1426,7 +1435,8 @@ impl CliAdapter for CodexAdapter {
                         self.idle_timeout,
                         Stream::Codex(&mut turn),
                         on_event,
-                    );
+                    )
+                    .map(drop);
                 }
             }
         }
@@ -1863,6 +1873,20 @@ pub fn classify_cli_failure(
 
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 
+/// `stderr` as text for a transcript: no terminal escapes, and clipped. `None` when blank.
+fn plain_notice(stderr: &str) -> Option<String> {
+    const MAX_NOTICE_CHARS: usize = 2_000;
+    let escapes =
+        regex::Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)").ok()?;
+    let text = escapes.replace_all(stderr, "");
+    let text: String = text
+        .chars()
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(MAX_NOTICE_CHARS).collect())
+}
+
 fn run_streaming_command_with_timeouts<F>(
     binary: &str,
     cmd: Command,
@@ -1882,6 +1906,7 @@ where
         Stream::Lines(&mut parse_line),
         on_event,
     )
+    .map(drop)
 }
 
 enum Stream<'a> {
@@ -1889,6 +1914,7 @@ enum Stream<'a> {
     Codex(&'a mut codex_app::Turn),
 }
 
+/// Runs a CLI to the end of its turn and returns what it wrote to stderr.
 fn run_cli_stream(
     binary: &str,
     mut cmd: Command,
@@ -1896,7 +1922,7 @@ fn run_cli_stream(
     idle_timeout: Option<Duration>,
     mut stream: Stream<'_>,
     on_event: &mut dyn FnMut(AgentEvent),
-) -> Result<(), AdapterError> {
+) -> Result<String, AdapterError> {
     let cancel_flag = crate::tools::current_run_context().and_then(|ctx| ctx.cancel_flag);
     if cancel_flag
         .as_ref()
@@ -2165,7 +2191,7 @@ fn run_cli_stream(
     }
 
     if completed {
-        return Ok(());
+        return Ok(stderr_text);
     }
     if let Some(err) = read_err {
         return Err(AdapterError::Io(err));
@@ -2194,7 +2220,7 @@ fn run_cli_stream(
         ));
     }
 
-    Ok(())
+    Ok(stderr_text)
 }
 
 /// Stateful stream parser for `claude -p --output-format stream-json --verbose`.
