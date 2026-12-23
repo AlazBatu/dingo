@@ -55,6 +55,7 @@ impl Scratch {
     /// A daemon that accepts requests but never answers, so that a starting
     /// `dingo web` waits for it. Returns the listener that keeps it alive.
     fn hang_daemon(&self) -> UnixListener {
+        fs::create_dir_all(self.0.join("data")).unwrap();
         UnixListener::bind(self.0.join("data/dingo.sock")).unwrap()
     }
 
@@ -204,13 +205,13 @@ fn assert_ok(response: &str) {
 }
 
 /// Makes the server start its daemon, then ends only the server and checks that
-/// nothing it started still holds the port.
+/// nothing it started, daemon or worker CLI, still holds the port.
 fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16) {
     let no_such_routine = r#"{"action":"delete","id":"missing"}"#;
     try_request(port, "POST", "/api/routines", Some(KEY), no_such_routine).unwrap();
     server.child.kill().unwrap();
     server.child.wait().unwrap();
-    TcpListener::bind(("127.0.0.1", port)).expect("the daemon holds the web port");
+    TcpListener::bind(("127.0.0.1", port)).expect("a child holds the web port");
 }
 
 extern "C" {
@@ -343,12 +344,20 @@ fn another_process_can_never_take_the_port_while_reload_is_slow() {
 }
 
 #[test]
-fn a_reloaded_server_does_not_pass_its_port_to_the_daemon() {
+fn a_reloaded_server_does_not_pass_its_port_to_a_child() {
     let scratch = Scratch::new();
+    // Every start asks the installed worker CLIs what they offer. Reloading right
+    // away starts this one while the process is being replaced.
+    install_script(
+        &scratch.0.join("bin/opencode"),
+        "#!/bin/sh\nexec sleep 10\n",
+    );
     let mut server = scratch.web_with_key("1");
     let port = server.listening_port();
-    assert_ok(&request(port, "POST", "/api/reload", Some(KEY)));
-    assert_eq!(server.listening_port(), port);
+    for _ in 0..20 {
+        assert_ok(&request(port, "POST", "/api/reload", Some(KEY)));
+        assert_eq!(server.listening_port(), port);
+    }
 
     assert_children_do_not_hold_the_port(&mut server, port);
 }
