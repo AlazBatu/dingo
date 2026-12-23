@@ -35,7 +35,7 @@ fn merge_ready_is_not_live_execution() {
     );
     let span = script();
     assert!(span.contains("else if (r.status === 'ready_for_merge') counts.ready++;"));
-    assert!(span.contains("' merge ready'"));
+    assert!(span.contains("' ready to merge'"));
 }
 
 #[test]
@@ -372,8 +372,8 @@ fn auth_badge_uses_theme_tokens() {
         "badge must use theme tokens: {rule}"
     );
     assert!(
-        rule.contains("var(--accent") || rule.contains("var(--bg-selected-soft)"),
-        "badge must follow accent/neutral tokens: {rule}"
+        rule.contains("var(--fill)") && !rule.contains("var(--accent"),
+        "the badge is a plain count, so it stays neutral: {rule}"
     );
     assert!(
         !UI.contains("#22c55e"),

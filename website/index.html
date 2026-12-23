@@ -1,402 +1,999 @@
-<!doctype html>
-<html lang="en" data-theme="dark">
+<!DOCTYPE html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Dingo — Local orchestration for coding CLIs</title>
-  <meta name="description" content="Dingo orchestrates Claude Code, OpenCode, Codex, Antigravity/agy, and API providers from one local daemon with a native TUI and an embedded Web UI.">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#14161c">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23FFD21E'/%3E%3Cg transform='translate(4 4)'%3E%3Cpath fill='%231C1914' fill-rule='evenodd' d='M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z'/%3E%3C/g%3E%3C/svg%3E">
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem('dingo-site-theme');
-        var light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-        var theme = saved === 'light' || saved === 'dark' ? saved : (light ? 'light' : 'dark');
-        document.documentElement.dataset.theme = theme;
-      } catch (e) {
-        document.documentElement.dataset.theme = 'dark';
-      }
-    })();
-  </script>
-  <link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dingo: a local workspace for coding agents</title>
+<meta name="description" content="Dingo runs Claude Code, Codex, OpenCode, Antigravity and API models side by side, from one desktop app on your machine.">
+<meta name="claude:search" content="Product site for Dingo, a local workspace for running coding agents in parallel, told as a short nature documentary. A pack of five realistic dingoes crosses a desert claypan in formation while the visitor scrolls from golden hour to night and dawn; real screenshots of the dark, amber-accented app follow each chapter. Built with three.js.">
+<link rel="icon" type="image/svg+xml" href="mark.svg">
+<link rel="preload" href="vendor/gabarito.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:Gabarito;font-weight:500 700;font-display:swap;src:url(vendor/gabarito.woff2) format("woff2")}
+/* tokens copied from the app: crates/dingo-cli/src/web/index.html */
+:root{color-scheme:dark;--bg:#181817;--card:#21201f;--fill:rgb(255 248 238/.055);--active:rgb(255 248 238/.1);--line:rgb(255 248 238/.08);--line-2:rgb(255 248 238/.15);
+--text:#efeeec;--text-2:#cac8c5;--muted:#a8a5a1;--accent:#45c6b2;--on-accent:#04211c;--ink:#1c1508;
+--lit:inset 0 1px 0 rgb(255 255 255/.07);--control:var(--lit),inset 0 0 0 1px var(--line),0 1px 2px rgb(0 0 0/.3);
+--shadow-card:var(--lit),0 0 0 1px var(--line),0 1px 3px rgb(0 0 0/.25);--r1:8px;--r2:10px;--r3:14px;--sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue","Segoe UI",Arial,sans-serif;
+--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;--display:Gabarito,var(--sans)}
+*{box-sizing:border-box;min-width:0}
+html{background:var(--bg);scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 var(--sans);overflow-x:clip;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+h1,h2,h3{font-family:var(--display);font-weight:600;letter-spacing:-.012em;margin:0;text-wrap:balance}
+#story{position:relative}
+.stage{position:sticky;top:0;height:100svh;margin-bottom:-100svh;overflow:hidden;background:linear-gradient(#e9b28c,#b9542c)}
+#gl{position:absolute;inset:0;width:100%;height:100%;display:block}
+.stage::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse farthest-corner,transparent 30%,rgb(0 0 0/.05) 55%,rgb(0 0 0/.14) 78%,rgb(0 0 0/.27))}
+.scrim{position:absolute;inset:0 0 auto;height:56%;background:linear-gradient(rgb(233 178 140/.9),rgb(233 178 140/.5) 55%,rgb(233 178 140/0));pointer-events:none}
+.lower{position:absolute;left:clamp(16px,3vw,32px);bottom:clamp(14px,2.6vh,26px);font:400 12px/1.4 var(--mono);color:rgb(255 255 255/.8);text-shadow:0 1px 6px rgb(0 0 0/.45);pointer-events:none}
+.ch,.win{position:relative;z-index:1}
+.ch{min-height:100svh;display:flex;align-items:center;padding:96px clamp(16px,5vw,72px)}
+.ch.r{justify-content:flex-end}
+.ch.t{align-items:flex-start;padding-top:11vh}
+.win{min-height:100svh;display:grid;place-items:center;padding:6vh clamp(12px,4vw,56px) 34vh}
+.shot{margin:0;width:min(1180px,100%);border-radius:var(--r3);overflow:hidden;background:var(--bg);border:1px solid var(--line-2);box-shadow:0 30px 90px rgb(0 0 0/.45)}
+.shot img{display:block;width:100%;height:auto}
+.hero{align-items:flex-start;justify-content:center;text-align:center;color:var(--ink);padding-top:0;padding-bottom:0}
+nav{position:absolute;inset:0 0 auto;display:flex;align-items:center;gap:26px;max-width:1240px;margin:0 auto;padding:18px clamp(16px,3vw,32px);font-size:15px;font-weight:500}
+nav .logo{display:flex;align-items:center;gap:10px;margin-right:auto;font:700 23px var(--display);letter-spacing:-.01em}
+nav a{text-decoration:none}
+.eye{transform-box:fill-box;transform-origin:center;transition:translate .18s ease-out}
+.face{display:block;flex:none;overflow:visible}
+nav .face{width:34px;height:34px}
+.hero .in{margin-top:clamp(92px,13vh,128px);max-width:1060px}
+h1{font-size:clamp(38px,4.9vw,62px);line-height:1.04;margin-bottom:14px}
+.hero p{margin:0 auto 22px;max-width:52ch;font-size:clamp(16px,1.3vw,18px);line-height:1.5;color:#3a2415}
+.ctas{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:var(--r2);font-weight:500;font-size:15px;text-decoration:none;white-space:nowrap;background:var(--fill);box-shadow:var(--control);color:var(--text)}
+.btn,.cmd button{transition:scale .15s ease-out,background-color .12s ease-out,filter .12s ease-out}
+.btn:active,.cmd button:active{scale:.96}
+.btn.p{font-weight:600;background:linear-gradient(color-mix(in oklab,var(--accent) 88%,white),var(--accent));box-shadow:inset 0 1px 0 rgb(255 255 255/.35),0 1px 2px rgb(0 0 0/.3);color:var(--on-accent)}
+.hero .btn{background:rgb(255 243 230/.55);box-shadow:inset 0 1px 0 rgb(255 255 255/.4),inset 0 0 0 1px rgb(28 21 8/.16),0 1px 2px rgb(60 25 5/.18);color:var(--ink)}
+.hero .btn.p{background:linear-gradient(#2b2a28,var(--bg));box-shadow:inset 0 1px 0 rgb(255 255 255/.16),0 1px 2px rgb(60 25 5/.35),0 6px 18px -6px rgb(60 25 5/.45);color:var(--text)}
+@media(hover:hover){.btn:hover,.cmd button:hover{background:var(--active)}.btn.p:hover{background:linear-gradient(color-mix(in oklab,var(--accent) 88%,white),var(--accent));filter:brightness(.95)}.hero .btn:hover{background:rgb(255 243 230/.75)}.hero .btn.p:hover{background:linear-gradient(#383633,#242322);filter:none}}
+nav .btn{min-height:40px;padding:0 14px}
+.hero .meta{margin:14px auto 0;font-size:13.5px;color:#55341d}
+.card{max-width:440px;padding:26px 28px 28px;border-radius:var(--r3);background:rgb(24 24 23/.94);border:1px solid rgb(255 255 255/.1);}
+.card h2{font-size:clamp(28px,2.9vw,38px);line-height:1.08;margin-bottom:10px}
+.card p{margin:0;color:var(--text-2)}
+code{font:.92em var(--mono)}
+.card .ctas{justify-content:flex-start;margin-top:20px}
+.band{position:relative;z-index:1;background:var(--bg);border-top:1px solid var(--line)}
+.w{max-width:1180px;margin:0 auto;padding:clamp(64px,10vh,112px) clamp(16px,3vw,32px)}
+.w>h2{font-size:clamp(32px,4vw,50px);line-height:1.05;margin-bottom:12px}
+.w>p{margin:0 0 36px;max-width:60ch;color:var(--muted);font-size:17px}
+.pack{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;list-style:none;margin:0;padding:0}
+.pack li{padding:22px 20px 24px;border-radius:var(--r3);background:var(--card);box-shadow:var(--shadow-card)}
+.pack .face{width:84px;height:84px;margin-bottom:18px}
+.pack h3,.two h3{font-size:21px;margin-bottom:4px}
+.pack p,.two p{margin:0;color:var(--muted);font-size:15px;line-height:1.5}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:40px 28px;margin-top:clamp(56px,8vh,88px)}
+.two .shot{margin-bottom:18px;box-shadow:none}
+.get{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:28px 56px;align-items:start}
+.get h2{font-size:clamp(32px,4vw,50px);line-height:1.05;margin-bottom:12px}
+.get p{margin:0 0 22px;color:var(--muted)}
+.get .ctas{justify-content:flex-start}
+.note{font-size:14px!important;margin:18px 0 0!important}
+.cmd{border-radius:var(--r3);background:var(--card);box-shadow:var(--shadow-card);overflow:hidden}
+.cmd+.cmd{margin-top:12px}
+.cmd header{display:flex;align-items:center;justify-content:space-between;padding:8px 8px 8px 16px;border-bottom:1px solid var(--line);font-size:14px;font-weight:600;color:var(--text-2)}
+.cmd button{font:500 13px var(--sans);min-height:32px;padding:0 14px;border:0;border-radius:var(--r1);background:var(--fill);box-shadow:var(--control);color:var(--text);cursor:pointer}
+.cmd pre{margin:0;padding:14px 16px 16px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 var(--mono);color:var(--text)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+footer{border-top:1px solid var(--line);background:var(--bg);position:relative;z-index:1}
+footer div{max-width:1180px;margin:0 auto;padding:26px clamp(16px,3vw,32px) 40px;display:flex;flex-wrap:wrap;gap:14px 24px;color:var(--muted);font-size:14px}
+footer span{margin-right:auto}
+footer a{text-decoration:none}footer a:hover{color:var(--text)}
+.nogl .stage{background:linear-gradient(#e9b28c,#8f3b22 70%,#2a1810)}
+@media(max-width:900px){.pack{grid-template-columns:repeat(2,1fr)}.get{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){nav{gap:16px}nav .hide{display:none}.ch,.ch.t{align-items:flex-start;padding-top:24px}.ch.r{justify-content:flex-start}.hero{padding-top:0!important}.card{padding:20px 20px 22px}.win{padding-bottom:26vh}.two{grid-template-columns:minmax(0,1fr)}.lower{bottom:12px}}
+@media(max-width:430px){.pack li{padding:16px 14px 18px}.pack .face{width:64px;height:64px;margin-bottom:12px}}
+@media(max-width:374px){h1{font-size:9.4vw}.hero .ctas{gap:8px}.hero .ctas .btn{padding:0 12px;font-size:14px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.btn,.cmd button{transition:none}}
+</style>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
+<div id="story">
+  <div class="stage" id="stage">
+    <canvas id="gl" aria-hidden="true"></canvas>
+    <div class="scrim" id="scrim"></div>
+    <div class="lower" id="tc">Simpson Desert · 17:42</div>
+  </div>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="Dingo home">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="24" height="24" focusable="false">
-            <path fill="currentColor" fill-rule="evenodd" d="M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z"/>
-          </svg>
-        </span>
-        <span class="brand-name">Dingo</span>
-      </a>
-
-      <nav class="site-nav" aria-label="Primary">
-        <a href="#features">Features</a>
-        <a href="#install">Install</a>
-        <a href="#quickstart">Quick start</a>
-        <a href="#faq">FAQ</a>
-      </nav>
-
-      <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch to light theme">
-        <svg class="icon icon-sun" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
-          <path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-        </svg>
-        <svg class="icon icon-moon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-          <path d="M20 14.2A8.2 8.2 0 0 1 9.8 4a8.4 8.4 0 1 0 10.2 10.2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-        </svg>
-        <span class="theme-toggle-label" id="theme-toggle-label">Light</span>
-      </button>
+  <section class="ch hero" data-c="0">
+    <nav aria-label="Main">
+      <a class="logo" href="#"><svg class="face" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="logo-bg" x2="0" y2="1"><stop stop-color="#45c6b2"/><stop offset="1" stop-color="#2a9a8a"/></linearGradient><clipPath id="logo-c"><path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"/></clipPath><clipPath id="logo-b"><path d="M39.33 22.4Q41.64 22.4 42.87 22.83L50.64 25.57Q51.86 26 52.19 27.2L54.24 34.8Q54.56 36 54.01 37.44L50.49 46.56Q49.94 48 48.78 49.13L41.45 56.29Q40.29 57.42 38.3 57.42L25.7 57.42Q23.71 57.42 22.55 56.29L15.22 49.13Q14.06 48 13.51 46.56L9.99 37.44Q9.44 36 9.76 34.8L11.81 27.2Q12.14 26 13.36 25.57L21.13 22.83Q22.36 22.4 24.67 22.4Z"/></clipPath></defs><path fill="url(#logo-bg)" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"/><path fill="none" stroke="#fff" stroke-opacity=".14" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"/><g clip-path="url(#logo-c)"><g transform="translate(32 59.4) scale(0.96) translate(-32 -62)"><path d="M18.8 47.6Q20 44 22.88 44L41.12 44Q44 44 45.2 47.6L52.8 70.4Q54 74 48.72 74L15.28 74Q10 74 11.2 70.4Z" fill="#132e2b"/><g transform="translate(0 0) rotate(-2 32 58)"><g transform="translate(0 0) rotate(0 18 32)"><g><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 10.02 9.62L14.38 13.98Q15 14.6 14.96 15.06L14.64 18.34Q14.6 18.8 15.08 18.76L18.52 18.44Q19 18.4 20.21 19.24L28.79 25.16Q30 26 27.91 27.43Z" fill="#1c3c39"/><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#0f2422"/></g></g><g transform="translate(0 0) rotate(0 46 32)"><g transform="matrix(-1 0 0 1 64 0)"><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 11.67 10.87L27.73 24.13Q30 26 27.91 27.43Z" fill="#193734"/><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#0e2220"/></g></g><path d="M39.33 22.4Q41.64 22.4 42.87 22.83L50.64 25.57Q51.86 26 52.19 27.2L54.24 34.8Q54.56 36 54.01 37.44L50.49 46.56Q49.94 48 48.78 49.13L41.45 56.29Q40.29 57.42 38.3 57.42L25.7 57.42Q23.71 57.42 22.55 56.29L15.22 49.13Q14.06 48 13.51 46.56L9.99 37.44Q9.44 36 9.76 34.8L11.81 27.2Q12.14 26 13.36 25.57L21.13 22.83Q22.36 22.4 24.67 22.4Z" fill="#1c3c39"/><g clip-path="url(#logo-b)"><rect x="32" y="8" width="34" height="60" fill="#15161a" opacity="0.068"/><g><path d="M35.04 38.38Q36 38.38 36.84 39.15L42.14 44.02Q42.98 44.78 42.72 46.01L41.04 53.77Q40.78 55 40.21 55.84L36.57 61.16Q36 62 35.04 62L28.96 62Q28 62 27.43 61.16L23.79 55.84Q23.22 55 22.96 53.77L21.28 46.01Q21.02 44.78 21.86 44.02L27.16 39.15Q28 38.38 28.96 38.38Z" fill="#5fcdbb"/><ellipse cx="22.37" cy="29.4" rx="2.7" ry="1.9" fill="#5fcdbb"/><ellipse cx="41.63" cy="29.4" rx="2.7" ry="1.9" fill="#5fcdbb"/><path d="M33.98 40.78Q34.6 40.78 35.17 41.38L38.81 45.18Q39.38 45.78 39.19 46.77L37.97 53.01Q37.78 54 37.42 54.58L35.16 58.24Q34.8 58.82 34.13 58.82L29.87 58.82Q29.2 58.82 28.84 58.24L26.58 54.58Q26.22 54 26.03 53.01L24.81 46.77Q24.62 45.78 25.19 45.18L28.83 41.38Q29.4 40.78 30.02 40.78Z" fill="#eae5da"/></g></g><g transform="translate(21.37 37.4)"><rect class="eye" fill="#eae5da" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95"/></g><g transform="translate(42.63 37.4)"><rect class="eye" fill="#eae5da" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95"/></g><g><path d="M29 45.56Q28.06 44.18 29.95 44.18L34.05 44.18Q35.94 44.18 35 45.56L32.95 48.53Q32 49.9 31.05 48.53Z" fill="#15161a"/></g><g><circle cx="21.37" cy="37.4" r="6.6" fill="#ffffff" fill-opacity="0.16" stroke="#eae5da" stroke-width="1.7"/><circle cx="42.63" cy="37.4" r="6.6" fill="#ffffff" fill-opacity="0.16" stroke="#eae5da" stroke-width="1.7"/><path d="M27.97 36.6Q32 35 36.03 36.6" fill="none" stroke="#eae5da" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></g></g></g></g></svg>Dingo</a>
+      <a class="hide" href="#pack">The pack</a>
+      <a class="hide" href="https://github.com/AlazBatu/dingo#readme">Docs</a>
+      <a class="hide" href="https://github.com/AlazBatu/dingo">GitHub</a>
+      <a class="btn p" href="#install">Download</a>
+    </nav>
+    <div class="in">
+      <h1>The local workspace for coding agents</h1>
+      <p>Dingo runs Claude Code, Codex, OpenCode, Antigravity and API models side by side, from one desktop app on your machine.</p>
+      <div class="ctas"><a class="btn p" href="#install">Download the beta</a><a class="btn" href="https://github.com/AlazBatu/dingo">View on GitHub</a></div>
+      <p class="meta">Open source, for macOS, Linux and Windows</p>
     </div>
-  </header>
+  </section>
 
-  <main id="main">
-    <section class="hero" id="top" aria-labelledby="hero-title">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <p class="eyebrow">Local orchestration for coding CLIs</p>
-          <h1 id="hero-title">Every coding CLI, one local workspace.</h1>
-          <p class="lead">
-            Dingo orchestrates Claude Code, OpenCode, Codex, Antigravity/<code>agy</code>, and API
-            providers from a single local daemon, with a native TUI and an embedded Web UI.
-          </p>
+  <section class="ch t" data-c="1">
+    <div class="card"><h2>Many agents, one repository</h2><p>Each task gets its own git worktree and branch, so several agents can work on the same codebase at once. The map shows who is working on what.</p></div>
+  </section>
+  <section class="win" data-c="1">
+    <figure class="shot"><picture><source media="(max-width:700px)" srcset="img/map-m.webp" width="1000" height="1125"><img src="img/map.webp" width="1920" height="1186" loading="lazy" alt="Dingo's map view: Alpha has split a webhook task between Hunter, Scout and Watchdog, each on its own branch, with progress and token counts"></picture></figure>
+  </section>
 
-          <div class="hero-actions">
-            <a class="button button-primary" href="#install">Install Dingo</a>
-            <a class="button button-secondary" href="#quickstart">Quick start</a>
-          </div>
+  <section class="ch r t" data-c="2">
+    <div class="card"><h2>It learns your project</h2><p>Agents write down what they find out as notes, and the next one reads them before it starts. Dingo can also scan finished sessions and suggest skills worth keeping. A skill is added only when you approve it.</p></div>
+  </section>
+  <section class="win" data-c="2">
+    <figure class="shot"><picture><source media="(max-width:700px)" srcset="img/memory-m.webp" width="1000" height="1191"><img src="img/memory.webp" width="1920" height="1186" loading="lazy" alt="Dingo's memory view: four notes that agents wrote about the acme-payments project, such as where idempotency keys are stored and why"></picture></figure>
+  </section>
 
-          <ul class="hero-meta" aria-label="Platform and license">
-            <li>macOS &amp; Linux</li>
-            <li>arm64 &amp; x86_64</li>
-            <li>MIT / Apache-2.0</li>
-          </ul>
-        </div>
+  <section class="ch t" data-c="3">
+    <div class="card"><h2>Stays on your machine</h2><p>Sessions, history and settings live in a SQLite database on your computer. Dictation and meeting notes run on the device too, in 75 languages.</p></div>
+  </section>
+  <section class="win" data-c="3">
+    <figure class="shot"><picture><source media="(max-width:700px)" srcset="img/meetings-m.webp" width="1000" height="696"><img src="img/meetings.webp" width="1920" height="1186" loading="lazy" alt="Dingo's meeting view recording a sprint planning call, with a live transcript, speaker labels and a highlighted note"></picture></figure>
+  </section>
 
-        <figure class="workspace-demo" aria-label="Illustration of the Dingo workspace showing sessions, a conversation, and verification checks.">
-          <div class="demo-bar" aria-hidden="true">
-            <span class="demo-dots"><span></span><span></span><span></span></span>
-            <span class="demo-title">dingo — ~/work/project</span>
-          </div>
-          <div class="demo-body" aria-hidden="true">
-            <div class="demo-sessions">
-              <p class="demo-heading">Sessions</p>
-              <div class="demo-session demo-session-active">
-                <span class="demo-dot demo-dot-yellow"></span>
-                <span class="demo-session-name">Atlas</span>
-                <span class="demo-session-state">running</span>
-              </div>
-              <div class="demo-session">
-                <span class="demo-dot demo-dot-amber"></span>
-                <span class="demo-session-name">Valkyrie</span>
-                <span class="demo-session-state">approval</span>
-              </div>
-              <div class="demo-session">
-                <span class="demo-dot demo-dot-muted"></span>
-                <span class="demo-session-name">Zephyr</span>
-                <span class="demo-session-state">ready</span>
-              </div>
-              <p class="demo-heading demo-heading-spaced">Worktree</p>
-              <p class="demo-path">dingo/atlas–a1c4</p>
-              <p class="demo-path">base: main</p>
-            </div>
+  <section class="ch r t" data-c="4">
+    <div class="card"><h2>Works with the agents you have</h2><p>On first launch Dingo finds Claude Code, Codex, OpenCode and Antigravity. It also connects to Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, Groq, Ollama, vLLM and LM Studio.</p>
+      <div class="ctas"><a class="btn p" href="#install">Download the beta</a></div></div>
+  </section>
+</div>
 
-            <div class="demo-chat">
-              <div class="demo-recipient">
-                <span>Atlas</span>
-                <span class="demo-recipient-model">claude</span>
-              </div>
-              <div class="demo-message demo-message-user">
-                <p>Add crash recovery for stale runs and cover it with a test.</p>
-              </div>
-              <div class="demo-message demo-message-agent">
-                <p>Updated <code>recover_stale_runs</code> in the daemon startup path. Running checks in the isolated worktree.</p>
-              </div>
-              <div class="demo-checks">
-                <div class="demo-check">
-                  <span class="demo-check-mark">✓</span>
-                  <code>cargo test --workspace</code>
-                  <span class="demo-check-result">exit 0</span>
-                </div>
-                <div class="demo-check">
-                  <span class="demo-check-mark">✓</span>
-                  <code>cargo clippy --all-targets</code>
-                  <span class="demo-check-result">exit 0</span>
-                </div>
-              </div>
-              <div class="demo-composer">
-                <span>Message Atlas…</span>
-                <span class="demo-composer-key">⌘K</span>
-              </div>
-            </div>
+<section class="band" id="pack"><div class="w">
+  <h2>Meet the pack</h2>
+  <p>Dingo starts with four bots. Each has its own instructions, memory and model, and you can change them or add your own.</p>
+  <ul class="pack">
+    <li><svg class="face" viewBox="0 0 64 64" aria-hidden="true"><defs><clipPath id="alpha1c"><path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path></clipPath><clipPath id="alpha1b"><path d="M39.33 22.4Q41.64 22.4 42.87 22.83L50.64 25.57Q51.86 26 52.19 27.2L54.24 34.8Q54.56 36 54.01 37.44L50.49 46.56Q49.94 48 48.78 49.13L41.45 56.29Q40.29 57.42 38.3 57.42L25.7 57.42Q23.71 57.42 22.55 56.29L15.22 49.13Q14.06 48 13.51 46.56L9.99 37.44Q9.44 36 9.76 34.8L11.81 27.2Q12.14 26 13.36 25.57L21.13 22.83Q22.36 22.4 24.67 22.4Z"></path></clipPath></defs><path fill="#121418" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" style=""></path><path opacity=".17" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" fill="#57a197"></path><path fill="none" stroke="#fff" stroke-opacity=".12" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path><g clip-path="url(#alpha1c)"><g transform="translate(32 59.4) scale(0.96) translate(-32 -62)"><path d="M18.8 47.6Q20 44 22.88 44L41.12 44Q44 44 45.2 47.6L52.8 70.4Q54 74 48.72 74L15.28 74Q10 74 11.2 70.4Z" fill="#2d4646"></path><g transform="translate(0 0) rotate(-2 32 58)"><g transform="translate(0 0) rotate(0 18 32)"><g><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 10.02 9.62L14.38 13.98Q15 14.6 14.96 15.06L14.64 18.34Q14.6 18.8 15.08 18.76L18.52 18.44Q19 18.4 20.21 19.24L28.79 25.16Q30 26 27.91 27.43Z" fill="#395f5c"></path><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#2d4847"></path></g></g><g transform="translate(0 0) rotate(0 46 32)"><g transform="matrix(-1 0 0 1 64 0)"><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 11.67 10.87L27.73 24.13Q30 26 27.91 27.43Z" fill="#375b58"></path><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#2c4544"></path></g></g><path d="M39.33 22.4Q41.64 22.4 42.87 22.83L50.64 25.57Q51.86 26 52.19 27.2L54.24 34.8Q54.56 36 54.01 37.44L50.49 46.56Q49.94 48 48.78 49.13L41.45 56.29Q40.29 57.42 38.3 57.42L25.7 57.42Q23.71 57.42 22.55 56.29L15.22 49.13Q14.06 48 13.51 46.56L9.99 37.44Q9.44 36 9.76 34.8L11.81 27.2Q12.14 26 13.36 25.57L21.13 22.83Q22.36 22.4 24.67 22.4Z" fill="#395f5c"></path><g clip-path="url(#alpha1b)"><rect x="32" y="8" width="34" height="60" fill="#15161a" opacity="0.068"></rect><g transform="translate(0 0)"><path d="M35.04 38.38Q36 38.38 36.84 39.15L42.14 44.02Q42.98 44.78 42.72 46.01L41.04 53.77Q40.78 55 40.21 55.84L36.57 61.16Q36 62 35.04 62L28.96 62Q28 62 27.43 61.16L23.79 55.84Q23.22 55 22.96 53.77L21.28 46.01Q21.02 44.78 21.86 44.02L27.16 39.15Q28 38.38 28.96 38.38Z" fill="#57a197"></path><ellipse cx="22.37" cy="29.4" rx="2.7" ry="1.9" fill="#57a197"></ellipse><ellipse cx="41.63" cy="29.4" rx="2.7" ry="1.9" fill="#57a197"></ellipse><path d="M33.98 40.78Q34.6 40.78 35.17 41.38L38.81 45.18Q39.38 45.78 39.19 46.77L37.97 53.01Q37.78 54 37.42 54.58L35.16 58.24Q34.8 58.82 34.13 58.82L29.87 58.82Q29.2 58.82 28.84 58.24L26.58 54.58Q26.22 54 26.03 53.01L24.81 46.77Q24.62 45.78 25.19 45.18L28.83 41.38Q29.4 40.78 30.02 40.78Z" fill="#eae5da"></path></g></g><g transform="translate(21.37 37.4)"><rect class="eye" fill="#eae5da" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(42.63 37.4)"><rect class="eye" fill="#eae5da" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(0 0)"><path d="M29 45.56Q28.06 44.18 29.95 44.18L34.05 44.18Q35.94 44.18 35 45.56L32.95 48.53Q32 49.9 31.05 48.53Z" fill="#15161a"></path></g><g transform="translate(0 0)"><circle cx="21.37" cy="37.4" r="6.6" fill="#ffffff" fill-opacity="0.16" stroke="#eae5da" stroke-width="1.7"></circle><circle cx="42.63" cy="37.4" r="6.6" fill="#ffffff" fill-opacity="0.16" stroke="#eae5da" stroke-width="1.7"></circle><path d="M27.97 36.6Q32 35 36.03 36.6" fill="none" stroke="#eae5da" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"></path></g></g></g></g></svg><h3>Alpha</h3><p>Coordinates the pack, delegates scoped work, and guards merges.</p></li>
+    <li><svg class="face" viewBox="0 0 64 64" aria-hidden="true"><defs><clipPath id="hunter2c"><path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path></clipPath><clipPath id="hunter2b"><path d="M37.13 19.6Q38.75 19.6 39.72 20.08L45.88 23.12Q46.85 23.6 47.1 24.85L48.72 32.75Q48.97 34 48.37 35.56L44.56 45.44Q43.96 47 43.15 48.61L38.02 58.81Q37.21 60.42 35.96 60.42L28.04 60.42Q26.79 60.42 25.98 58.81L20.85 48.61Q20.04 47 19.44 45.44L15.63 35.56Q15.03 34 15.28 32.75L16.9 24.85Q17.15 23.6 18.12 23.12L24.28 20.08Q25.25 19.6 26.87 19.6Z"></path></clipPath></defs><path fill="#121418" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" style=""></path><path opacity=".17" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" fill="#6794c9"></path><path fill="none" stroke="#fff" stroke-opacity=".12" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path><g clip-path="url(#hunter2c)"><g transform="translate(32 59.4) scale(0.96) translate(-32 -62)"><path d="M18.8 47.6Q20 44 22.88 44L41.12 44Q44 44 45.2 47.6L52.8 70.4Q54 74 48.72 74L15.28 74Q10 74 11.2 70.4Z" fill="#4b698e"></path><g transform="translate(0 0) rotate(-2 32 58)"><g transform="translate(0 0) rotate(0 18 32)"><g><path d="M15.23 36.57Q13.4 38 13.51 34.15L14.29 6.85Q14.4 3 16.12 5.42L28.28 22.58Q30 25 28.17 26.43Z" fill="#6794c9"></path><path d="M17.95 28.69Q17.03 29.4 17.09 27.48L17.48 13.83Q17.53 11.9 18.39 13.11L24.48 21.69Q25.33 22.9 24.42 23.62Z" fill="#4d6c91"></path></g></g><g transform="translate(0 0) rotate(0 46 32)"><g transform="matrix(-1 0 0 1 64 0)"><path d="M15.23 36.57Q13.4 38 13.51 34.15L14.29 6.85Q14.4 3 16.12 5.42L28.28 22.58Q30 25 28.17 26.43Z" fill="#628cbe"></path><path d="M17.95 28.69Q17.03 29.4 17.09 27.48L17.48 13.83Q17.53 11.9 18.39 13.11L24.48 21.69Q25.33 22.9 24.42 23.62Z" fill="#49668a"></path></g></g><path d="M37.13 19.6Q38.75 19.6 39.72 20.08L45.88 23.12Q46.85 23.6 47.1 24.85L48.72 32.75Q48.97 34 48.37 35.56L44.56 45.44Q43.96 47 43.15 48.61L38.02 58.81Q37.21 60.42 35.96 60.42L28.04 60.42Q26.79 60.42 25.98 58.81L20.85 48.61Q20.04 47 19.44 45.44L15.63 35.56Q15.03 34 15.28 32.75L16.9 24.85Q17.15 23.6 18.12 23.12L24.28 20.08Q25.25 19.6 26.87 19.6Z" fill="#6794c9"></path><g clip-path="url(#hunter2b)"><rect x="32" y="8" width="34" height="60" fill="#15161a" opacity="0.068"></rect><g transform="translate(0 0)"><path d="M32.9 16Q33.5 16 33.58 19.6L33.82 30.4Q33.9 34 34.4 35.96L35.9 41.83Q36.4 43.78 34.64 43.78L29.36 43.78Q27.6 43.78 28.1 41.83L29.6 35.96Q30.1 34 30.18 30.4L30.42 19.6Q30.5 16 31.1 16Z" fill="#eae5da"></path><path d="M33.98 40.78Q34.6 40.78 35.17 41.38L38.81 45.18Q39.38 45.78 39.19 46.77L37.97 53.01Q37.78 54 37.42 54.58L35.16 58.24Q34.8 58.82 34.13 58.82L29.87 58.82Q29.2 58.82 28.84 58.24L26.58 54.58Q26.22 54 26.03 53.01L24.81 46.77Q24.62 45.78 25.19 45.18L28.83 41.38Q29.4 40.78 30.02 40.78Z" fill="#eae5da"></path></g></g><g transform="translate(23.93 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(40.07 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(0 0)"><path d="M29 45.56Q28.06 44.18 29.95 44.18L34.05 44.18Q35.94 44.18 35 45.56L32.95 48.53Q32 49.9 31.05 48.53Z" fill="#15161a"></path></g><g clip-path="url(#hunter2b)"><g transform="translate(0 0)"><path d="M4 31.2Q32 16 60 31.2V25.6Q32 10.2 4 25.6Z" fill="#d97a6c"></path></g></g></g></g></g></svg><h3>Hunter</h3><p>Ships focused implementation slices in isolated worktrees with clean checks.</p></li>
+    <li><svg class="face" viewBox="0 0 64 64" aria-hidden="true"><defs><clipPath id="scout3c"><path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path></clipPath><clipPath id="scout3b"><path d="M38.6 20.6Q40.68 20.6 41.84 21.18L49.16 24.82Q50.32 25.4 50.67 26.79L52.87 35.61Q53.21 37 52.64 38.44L48.97 47.56Q48.39 49 47.24 50.13L39.91 57.29Q38.75 58.42 37.13 58.42L26.87 58.42Q25.25 58.42 24.09 57.29L16.76 50.13Q15.61 49 15.03 47.56L11.36 38.44Q10.79 37 11.13 35.61L13.33 26.79Q13.68 25.4 14.84 24.82L22.16 21.18Q23.32 20.6 25.4 20.6Z"></path></clipPath></defs><path fill="#121418" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" style=""></path><path opacity=".17" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" fill="#9c81cb"></path><path fill="none" stroke="#fff" stroke-opacity=".12" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path><g clip-path="url(#scout3c)"><g transform="translate(32 59.4) scale(0.96) translate(-32 -62)"><path d="M18.8 47.6Q20 44 22.88 44L41.12 44Q44 44 45.2 47.6L52.8 70.4Q54 74 48.72 74L15.28 74Q10 74 11.2 70.4Z" fill="#6e5d8f"></path><path d="M13 55.4C22 60 42 60 51 55.4L53 60C46 62.4 39 64 32 72C25 64 18 62.4 11 60Z" fill="#eccd87"></path><g transform="translate(0 0) rotate(-2 32 58)"><g transform="translate(0 0) rotate(0 18 32)"><g><path d="M13.98 38.35Q12 40 11.01 37.07L3.99 16.33Q3 13.4 5.97 14.68L27.03 23.72Q30 25 28.02 26.65Z" fill="#9c81cb"></path><path d="M15.19 31.64Q14.2 32.47 13.71 31L10.19 20.63Q9.7 19.17 11.18 19.8L21.72 24.33Q23.2 24.97 22.21 25.79Z" fill="#715f92"></path></g></g><g transform="translate(0 0) rotate(0 46 32)"><g transform="matrix(-1 0 0 1 64 0)"><path d="M13.09 37.57Q11 39 10.85 36.8L9.75 21.2Q9.6 19 10.85 18.74L19.75 16.86Q21 16.6 21.99 17.63L29.01 24.97Q30 26 27.91 27.43Z" fill="#947ac0"></path><path d="M9.81 21.66Q9.2 20 11.02 19.36L18.78 16.64Q20.6 16 21.37 17.54L24.63 24.06Q25.4 25.6 23.42 26.37L14.98 29.63Q13 30.4 12.39 28.74Z" fill="#705e92"></path></g></g><path d="M38.6 20.6Q40.68 20.6 41.84 21.18L49.16 24.82Q50.32 25.4 50.67 26.79L52.87 35.61Q53.21 37 52.64 38.44L48.97 47.56Q48.39 49 47.24 50.13L39.91 57.29Q38.75 58.42 37.13 58.42L26.87 58.42Q25.25 58.42 24.09 57.29L16.76 50.13Q15.61 49 15.03 47.56L11.36 38.44Q10.79 37 11.13 35.61L13.33 26.79Q13.68 25.4 14.84 24.82L22.16 21.18Q23.32 20.6 25.4 20.6Z" fill="#9c81cb"></path><g clip-path="url(#scout3b)"><rect x="32" y="8" width="34" height="60" fill="#15161a" opacity="0.068"></rect><g transform="translate(0 0)"><path d="M32 16.14Q32 14 34.72 14L63.28 14Q66 14 66 16.32L66 40.68Q66 43 64.32 43.32L46.68 46.68Q45 47 43.96 46.5L33.04 41.28Q32 40.78 32 38.64Z" fill="#eae5da"></path><path d="M33.98 40.78Q34.6 40.78 35.17 41.38L38.81 45.18Q39.38 45.78 39.19 46.77L37.97 53.01Q37.78 54 37.42 54.58L35.16 58.24Q34.8 58.82 34.13 58.82L29.87 58.82Q29.2 58.82 28.84 58.24L26.58 54.58Q26.22 54 26.03 53.01L24.81 46.77Q24.62 45.78 25.19 45.18L28.83 41.38Q29.4 40.78 30.02 40.78Z" fill="#eae5da"></path></g></g><g transform="translate(21.96 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(42.04 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(0 0)"><path d="M29 45.56Q28.06 44.18 29.95 44.18L34.05 44.18Q35.94 44.18 35 45.56L32.95 48.53Q32 49.9 31.05 48.53Z" fill="#15161a"></path></g></g></g></g></svg><h3>Scout</h3><p>Maps architecture, compares tradeoffs, and drafts concise implementation specs.</p></li>
+    <li><svg class="face" viewBox="0 0 64 64" aria-hidden="true"><defs><clipPath id="watchdog4c"><path d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path></clipPath><clipPath id="watchdog4b"><path d="M37.86 21.4Q39.71 21.4 40.83 21.9L47.86 25.1Q48.97 25.6 49.32 26.73L51.52 33.87Q51.86 35 51.22 36.39L47.11 45.21Q46.46 46.6 45.42 47.99L38.83 56.82Q37.79 58.22 36.4 58.22L27.6 58.22Q26.21 58.22 25.17 56.82L18.58 47.99Q17.54 46.6 16.89 45.21L12.78 36.39Q12.14 35 12.48 33.87L14.68 26.73Q15.03 25.6 16.14 25.1L23.17 21.9Q24.29 21.4 26.14 21.4Z"></path></clipPath></defs><path fill="#121418" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" style=""></path><path opacity=".17" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z" fill="#f2b43c"></path><path fill="none" stroke="#fff" stroke-opacity=".12" d="M20 2H44C56.4 2 62 7.6 62 20V44C62 56.4 56.4 62 44 62H20C7.6 62 2 56.4 2 44V20C2 7.6 7.6 2 20 2Z"></path><g clip-path="url(#watchdog4c)"><g transform="translate(32 59.4) scale(0.96) translate(-32 -62)"><path d="M18.8 47.6Q20 44 22.88 44L41.12 44Q44 44 45.2 47.6L52.8 70.4Q54 74 48.72 74L15.28 74Q10 74 11.2 70.4Z" fill="#a77e30"></path><path d="M14 56.4C22 61.4 42 61.4 50 56.4" fill="none" stroke="#ff6f59" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="32" cy="62.2" r="3.3" fill="#e3c987"></circle><g transform="translate(0 0) rotate(-2 32 58)"><g transform="translate(0 0) rotate(0 18 32)"><g><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 11.67 10.87L27.73 24.13Q30 26 27.91 27.43Z" fill="#f2b43c"></path><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#ab8131"></path></g></g><g transform="translate(0 0) rotate(0 46 32)"><g transform="matrix(-1 0 0 1 64 0)"><path d="M13.09 37.57Q11 39 10.82 35.7L9.58 12.3Q9.4 9 11.67 10.87L27.73 24.13Q30 26 27.91 27.43Z" fill="#e4aa3a"></path><path d="M15.65 30.52Q14.6 31.23 14.51 29.58L13.89 17.88Q13.8 16.23 14.93 17.17L22.97 23.8Q24.1 24.73 23.06 25.45Z" fill="#a27b30"></path></g></g><path d="M37.86 21.4Q39.71 21.4 40.83 21.9L47.86 25.1Q48.97 25.6 49.32 26.73L51.52 33.87Q51.86 35 51.22 36.39L47.11 45.21Q46.46 46.6 45.42 47.99L38.83 56.82Q37.79 58.22 36.4 58.22L27.6 58.22Q26.21 58.22 25.17 56.82L18.58 47.99Q17.54 46.6 16.89 45.21L12.78 36.39Q12.14 35 12.48 33.87L14.68 26.73Q15.03 25.6 16.14 25.1L23.17 21.9Q24.29 21.4 26.14 21.4Z" fill="#f2b43c"></path><g clip-path="url(#watchdog4b)"><rect x="32" y="8" width="34" height="60" fill="#15161a" opacity="0.068"></rect><g transform="translate(0 0)"><path d="M33.98 40.78Q34.6 40.78 35.17 41.38L38.81 45.18Q39.38 45.78 39.19 46.77L37.97 53.01Q37.78 54 37.42 54.58L35.16 58.24Q34.8 58.82 34.13 58.82L29.87 58.82Q29.2 58.82 28.84 58.24L26.58 54.58Q26.22 54 26.03 53.01L24.81 46.77Q24.62 45.78 25.19 45.18L28.83 41.38Q29.4 40.78 30.02 40.78Z" fill="#eae5da"></path></g></g><g transform="translate(22.74 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(41.26 37.4)"><rect class="eye" fill="#15161a" x="-1.95" width="3.9" y="-2.09" height="4.17" rx="1.95" opacity="1"></rect></g><g transform="translate(0 0)"><path d="M29 45.56Q28.06 44.18 29.95 44.18L34.05 44.18Q35.94 44.18 35 45.56L32.95 48.53Q32 49.9 31.05 48.53Z" fill="#15161a"></path></g></g></g></g></svg><h3>Watchdog</h3><p>Reviews diffs for regressions, security boundaries, accessibility, and test coverage.</p></li>
+  </ul>
+  <div class="two">
+    <div><figure class="shot"><img src="img/rooms.webp" width="1200" height="866" loading="lazy" alt="A Dingo room where Scout, Hunter, Watchdog and Alpha agree on where to store idempotency keys"></figure>
+      <h3>Rooms</h3><p>Put several bots in one conversation and address them with <code>@name</code> or <code>@everyone</code>.</p></div>
+    <div><figure class="shot"><img src="img/summary.webp" width="1200" height="866" loading="lazy" alt="Alpha turns a meeting transcript into key decisions and a table of action items"></figure>
+      <h3>Meetings to tasks</h3><p>Send a transcript to a bot and get decisions and action items back, ready to hand to the pack.</p></div>
+  </div>
+</div></section>
 
-            <div class="demo-agents">
-              <p class="demo-heading">Agents</p>
-              <div class="demo-agent-row">
-                <span>Atlas</span>
-                <span class="demo-agent-badge">worker</span>
-              </div>
-              <div class="demo-agent-child">
-                <span class="demo-tree">└─</span>
-                <span>Scout</span>
-                <span class="demo-agent-state">plan</span>
-              </div>
-              <div class="demo-agent-child">
-                <span class="demo-tree">└─</span>
-                <span>Watchdog</span>
-                <span class="demo-agent-state">review</span>
-              </div>
-              <p class="demo-heading demo-heading-spaced">Checks</p>
-              <p class="demo-note">Verification is required before a branch enters the merge queue.</p>
-            </div>
-          </div>
-        </figure>
-      </div>
-    </section>
+<section class="band" id="install"><div class="w get">
+  <div>
+    <h2>Install Dingo</h2>
+    <p>The desktop app includes the command line tool. There are builds for macOS on Apple silicon, Windows x64 and Linux x64.</p>
+    <div class="ctas"><a class="btn p" href="https://github.com/AlazBatu/dingo/releases/tag/v0.1.0-beta.1">Download v0.1.0-beta.1</a><a class="btn" href="https://github.com/AlazBatu/dingo#install">Install guide</a></div>
+    <p class="note">The beta builds are not signed yet, so macOS and Windows ask you to confirm the first launch.</p>
+  </div>
+  <div>
+    <div class="cmd"><header>macOS and Linux, command line only<button type="button">Copy</button></header><pre>curl -fsSL https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.sh | sh</pre></div>
+    <div class="cmd"><header>Windows PowerShell<button type="button">Copy</button></header><pre>irm https://raw.githubusercontent.com/AlazBatu/dingo/main/website/install.ps1 | iex</pre></div>
+  </div>
+</div></section>
+<footer><div><span>Dingo is open source under MIT or Apache-2.0</span><a href="https://github.com/AlazBatu/dingo#readme">Docs</a><a href="https://github.com/AlazBatu/dingo">GitHub</a><a href="https://github.com/AlazBatu/dingo/releases">Releases</a></div></footer>
 
-    <section class="section" id="features" aria-labelledby="features-title">
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">What Dingo does</p>
-          <h2 id="features-title">Built for hours of real work in one repository.</h2>
-          <p class="section-lead">
-            Keep the selected session, its recipient, and its work visible together. Direct several
-            agents without losing a draft or the place you were reading.
-          </p>
-        </div>
+<script>
+{
+  for(const b of document.querySelectorAll('.cmd button'))b.addEventListener('click',async()=>{
+    const pre=b.closest('.cmd').querySelector('pre');
+    try{await navigator.clipboard.writeText(pre.textContent);b.textContent='Copied'}catch(e){getSelection().selectAllChildren(pre);b.textContent='Selected'}
+    setTimeout(()=>b.textContent='Copy',1800)});
 
-        <div class="feature-grid">
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">01</p>
-            <h3>Isolated git worktrees and verification</h3>
-            <p>
-              Dingo runs tasks in separate git worktrees, checkpoints each turn, and requires explicit
-              test and lint commands to exit <code>0</code> before review or merge.
-            </p>
-          </article>
+  /* faces are exported from the app's own drawing code; here the eyes follow the pointer and blink */
+  if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+    const faces=[...document.querySelectorAll('.face')].map(svg=>({svg,eyes:[...svg.querySelectorAll('.eye')]}));
+    addEventListener('pointermove',e=>{for(const f of faces){const r=f.svg.getBoundingClientRect();if(r.bottom<0||r.top>innerHeight)continue;
+      const x=Math.tanh((e.clientX-r.left-r.width/2)/320)*1.7,y=Math.tanh((e.clientY-r.top-r.height/2)/280)*1.3;for(const q of f.eyes)q.style.translate=`${x}px ${y}px`}},{passive:true});
+    for(const f of faces){const blink=()=>{for(const q of f.eyes)q.animate([{scale:'1 1'},{scale:'1 .15'},{scale:'1 1'}],{duration:190,easing:'ease-in-out'});setTimeout(blink,2600+Math.random()*4200)};setTimeout(blink,1500+Math.random()*3000)}
+  }
+}
+</script>
+<script type="module">
+import * as THREE from './vendor/three.js';
+import {mergeVertices} from './vendor/three.js';
 
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">02</p>
-            <h3>Crash-safe local SQLite state</h3>
-            <p>
-              Shared project settings live in <code>.dingo/config.toml</code>. Runtime state — schema v5
-              with FTS5 search, session routing, and delivery receipts — and worktrees live under
-              <code>~/.local/share/dingo/</code> (<code>DINGO_HOME</code>).
-            </p>
-          </article>
+const stage=document.getElementById('stage'),canvas=document.getElementById('gl'),story=document.getElementById('story');
+const scrim=document.getElementById('scrim'),tcEl=document.getElementById('tc');
+const REDUCE=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const LOW=matchMedia('(max-width: 700px)').matches||(navigator.hardwareConcurrency||8)<=4;
+let renderer;
+try{renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'})}catch(e){document.body.classList.add('nogl')}
+if(renderer)start();
 
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">03</p>
-            <h3>Native TUI and embedded Web UI</h3>
-            <p>
-              Attach with <code>dingo</code>, a <code>ratatui</code> TUI with mouse support, an approval
-              queue, a subagent graph, and diff and commit panes. Or open the loopback Web UI with
-              <code>dingo web</code>, which prints a private link.
-            </p>
-          </article>
+function start(){
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const clamp=(x,a,b)=>Math.min(Math.max(x,a),b);
+const ss=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t)};
+const lerp=(a,b,t)=>a+(b-a)*t;
 
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">04</p>
-            <h3>OS sandbox and scoped permissions</h3>
-            <p>
-              Optional macOS Seatbelt and Linux Landlock sandboxing wraps shells and external CLIs.
-              PATH shims and exec-deny rules prevent untracked CLI spawns. Use Auto, Ask, or Read-only
-              modes, plus turn-scoped MCP tools for Codex.
-            </p>
-          </article>
+/* =========================================================
+   1. Dingo anatomy as a signed distance field
+   facing -z, ground at y=0, metres. Muscles, tendons and toes are
+   separate primitives with their own blend radius; some are carved out.
+   ========================================================= */
+/* the skull is modelled in its own space, then sized and set on the neck */
+const HS=1.2,HA=[0,.735,-.41],HP=[0,.703,-.37],inH=v=>v.map((q,i)=>HP[i]+(q-HA[i])*HS);
+const BW={},BONES=[['root',null,[0,0,0]],['pelvis','root',[0,.545,.24]],['spine','pelvis',[0,.55,.05]],['chest','spine',[0,.54,-.14]],
+  ['neck','chest',[0,.56,-.25]],['head','neck',inH([0,.727,-.425])],['mz','head',inH([0,.735,-.508])],['t1','pelvis',[0,.553,.345]],['t2','t1',[0,.487,.432]],['t3','t2',[0,.402,.497]],['t4','t3',[0,.322,.538]]];
+for(const[s,S]of[[-1,'L'],[1,'R']]){
+  BONES.push(['ea'+S,'head',inH([s*.0395,.786,-.436])],
+    ['sh'+S,'chest',[s*.066,.43,-.262]],['el'+S,'sh'+S,[s*.071,.338,-.165]],['wr'+S,'el'+S,[s*.066,.122,-.19]],['pf'+S,'wr'+S,[s*.066,.026,-.207]],
+    ['hp'+S,'pelvis',[s*.054,.5,.23]],['st'+S,'hp'+S,[s*.074,.345,.155]],['hk'+S,'st'+S,[s*.066,.155,.332]],['ph'+S,'hk'+S,[s*.066,.026,.308]]);
+}
+BONES.forEach(b=>BW[b[0]]=b[2]);
+const BI={};BONES.forEach((b,i)=>BI[b[0]]=i);
+const EYE=[.0262,.7612,-.5072],EYE_R=.0108,EAR_YAW=.72,EYE_YAW=.66;
 
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">05</p>
-            <h3>DAG workflows and verification-gated goals</h3>
-            <p>
-              Run multi-step parallel workflows from declarative TOML templates, including built-in
-              <code>egm</code> and <code>plan-build</code> presets. Autonomous goal loops keep iterating
-              only while verification commands pass and iteration budgets hold.
-            </p>
-          </article>
+const P=[];
+// bone: 'name' or 'a:.6,b:.4'; k: blend radius; sc: per-axis squash of a capsule; op -1 carves
+const bw_=b=>b.split(',').map(q=>{const[n,w]=q.split(':');return[BI[n],w?+w:1]});
+const cap=(a,b,ra,rb,bone,reg,fur,k=.02,sc=null,op=1,yaw=0)=>P.push({t:0,a,b,ra,rb,bones:bw_(bone),reg,fur,k,sc:sc||[1,1,1],op,cy:Math.cos(yaw),sy:Math.sin(yaw)});
+const ell=(c,r,bone,reg,fur,k=.02,op=1)=>P.push({t:1,c,r,bones:bw_(bone),reg,fur,k,op});
+/* trunk: deep narrow ribcage, tucked waist, flat croup */
+ell([0,.471,-.075],[.08,.133,.2],'chest:.6,spine:.4','body',.011,.03);
+ell([0,.478,-.175],[.069,.12,.105],'chest','body',.013,.035);
+ell([0,.502,-.232],[.054,.078,.054],'chest','body',.013,.045);
+ell([0,.576,-.14],[.046,.054,.125],'chest','body',.014,.05);
+cap([0,.552,-.04],[0,.546,.2],.054,.053,'spine','body',.012,.03);
+ell([0,.517,.13],[.056,.07,.135],'spine:.5,pelvis:.5','body',.011,.035);
+ell([0,.523,.245],[.07,.075,.118],'pelvis','body',.014,.035);
+cap([0,.555,.24],[0,.545,.35],.042,.028,'pelvis','body',.018,.03);
+/* neck */
+cap([0,.55,-.19],[0,.692,-.365],.083,.062,'neck:.8,chest:.2','neck',.02,.06,[1.12,1,1]);
+cap([0,.495,-.24],[0,.664,-.375],.062,.046,'neck:.7,chest:.3','neck',.02,.05);
+for(const s of[-1,1])cap([s*.04,.688,-.362],[s*.036,.5,-.27],.032,.029,'neck:.7,chest:.3','neck',.017,.022);
+const HEAD0=P.length;
+/* skull: broad flat crown, clear stop, cheekbones and jaw muscle */
+ell([0,.757,-.447],[.053,.043,.058],'head','head',.008,.02);
+ell([0,.7685,-.468],[.045,.0315,.047],'head','head',.006,.02);
+ell([0,.7595,-.499],[.038,.0265,.034],'head','head',.004,.018);
+cap([0,.7655,-.496],[0,.7515,-.526],.02,.0125,'head:.6,mz:.4','head',.003,.02);
+for(const s of[-1,1]){
+  ell([s*.0215,.7735,-.501],[.0165,.0095,.017],'head','head',.003,.016);
+  ell([s*.0405,.746,-.468],[.0185,.0165,.042],'head','head',.007,.022);
+  ell([s*.032,.7235,-.447],[.0265,.033,.042],'head','head',.013,.026);
+}
+/* muzzle: nearly parallel sides, blunt end, upper lip folded over a narrower jaw */
+for(const s of[-1,1]){
+  cap([s*.0105,.7385,-.503],[s*.0083,.7365,-.5865],.0185,.016,'mz','snout',.002,.012);
+  cap([s*.0165,.7255,-.497],[s*.0128,.724,-.5835],.0125,.0118,'mz','snout',.002,.008);
+  cap([s*.0105,.7085,-.462],[s*.0062,.7083,-.566],.0138,.0098,'mz','snout',.003,.0045);
+}
+cap([0,.7485,-.503],[0,.7435,-.589],.0135,.0115,'mz','snout',.002,.01);
+ell([0,.708,-.569],[.0122,.0092,.0115],'mz','snout',.002,.006);
+for(const s of[-1,1]){
+  cap([s*.0275,.7125,-.512],[s*.0235,.7118,-.584],.0017,.0015,'mz','snout',0,.004,null,-1);
+  ell([s*(EYE[0]+.0065),EYE[1],EYE[2]-.0075],[.0095,.0062,.0105],'head','head',0,.007,-1);
+}
+/* ears: wide-based triangles set high on the side of the skull, rounded tips, opening turned outward */
+for(const[s,S]of[[-1,'L'],[1,'R']]){
+  const yaw=s*EAR_YAW;
+  cap([s*.040,.779,-.438],[s*.0505,.817,-.436],.036,.0275,'ea'+S,'ear',.0045,.014,[1,1,2.6],1,yaw);
+  cap([s*.0505,.817,-.436],[s*.0568,.8425,-.4335],.0275,.0158,'ea'+S,'ear',.0045,.003,[1,1,2.35],1,yaw);
+  cap([s*.040+s*.0098,.795,-.438-.0118],[s*.0566+s*.0045,.8385,-.4335-.0054],.0245,.0088,'ea'+S,'ear',0,.009,[1,1,1.7],-1,yaw);
+}
+for(const p of P.slice(HEAD0)){if(p.t){p.c=inH(p.c);p.r=p.r.map(q=>q*HS)}else{p.a=inH(p.a);p.b=inH(p.b);p.ra*=HS;p.rb*=HS}p.k*=HS}
+/* tail: thin at the root, bushy in the middle, tapering to a pale tip */
+cap([0,.553,.345],[0,.487,.432],.026,.03,'t1','tail',.02,.03);
+cap([0,.487,.432],[0,.402,.497],.03,.036,'t2','tail',.031,.005);
+cap([0,.402,.497],[0,.322,.538],.036,.028,'t3','tail',.036,.005);
+cap([0,.322,.538],[0,.262,.558],.028,.008,'t4','tip',.034,.005);
+for(const[s,S]of[[-1,'L'],[1,'R']]){
+  const sh='sh'+S,el='el'+S,wr='wr'+S,pf='pf'+S,hp='hp'+S,st='st'+S,hk='hk'+S,ph='ph'+S;
+  /* shoulder blade, upper arm, triceps, forearm, tendon-thin pastern */
+  cap([s*.034,.565,-.135],[s*.058,.45,-.23],.034,.044,'chest:.72,'+sh+':.28','body',.013,.045);
+  cap([s*.038,.535,-.085],[s*.06,.425,-.18],.03,.038,'chest:.72,'+sh+':.28','body',.012,.036);
+  cap([s*.057,.443,-.226],[s*.07,.35,-.178],.0375,.0305,sh+':.72,chest:.28','fleg',.01,.03);
+  cap([s*.062,.45,-.175],[s*.0715,.356,-.162],.037,.025,sh,'fleg',.01,.02);
+  ell([s*.0715,.35,-.148],[.013,.018,.013],el,'fleg',.005,.014);
+  cap([s*.072,.332,-.17],[s*.0695,.24,-.183],.031,.0205,el,'fleg',.005,.012);
+  cap([s*.0695,.25,-.182],[s*.0665,.135,-.19],.02,.0142,el,'fleg',.003,.012);
+  ell([s*.066,.124,-.191],[.0165,.0195,.0175],wr,'fleg',.002,.01);
+  ell([s*.066,.118,-.174],[.007,.009,.007],wr,'fleg',.002,.006);
+  cap([s*.066,.115,-.192],[s*.066,.034,-.206],.0148,.0148,wr,'paw',.003,.01);
+  ell([s*.066,.02,-.214],[.0225,.019,.026],pf,'paw',.002,.012);
+  /* rump, thigh, hamstring, calf, achilles, hock */
+  ell([s*.038,.525,.22],[.046,.055,.095],'pelvis:.85,'+hp+':.15','thigh',.013,.035);
+  cap([s*.048,.49,.195],[s*.07,.37,.163],.062,.039,hp,'thigh',.011,.035);
+  cap([s*.047,.5,.265],[s*.069,.37,.215],.054,.037,hp,'thigh',.015,.03);
+  cap([s*.044,.475,.305],[s*.067,.325,.248],.034,.019,hp+':.75,'+st+':.25','thigh',.019,.024);
+  ell([s*.046,.45,.145],[.02,.05,.05],'pelvis:.5,'+hp+':.5','thigh',.01,.04);
+  cap([s*.0725,.355,.176],[s*.069,.25,.262],.038,.019,st,'hleg',.007,.02);
+  cap([s*.073,.34,.163],[s*.067,.17,.322],.0275,.0135,st,'hleg',.004,.016);
+  cap([s*.0685,.265,.27],[s*.066,.178,.344],.0125,.0095,st,'hleg',.004,.014);
+  ell([s*.066,.158,.334],[.0155,.021,.0175],hk,'hleg',.002,.009);
+  ell([s*.066,.178,.349],[.0095,.0125,.0095],hk,'hleg',.002,.008);
+  cap([s*.066,.15,.334],[s*.066,.034,.311],.0145,.0138,hk,'paw',.003,.01);
+  ell([s*.066,.02,.303],[.0215,.019,.026],ph,'paw',.002,.012);
+  for(let q=0;q<4;q++){const u=q-1.5,mid=Math.abs(u)<1;
+    cap([s*.066+u*.0102,.0225,-.226],[s*.066+u*.013,.0125,mid?-.254:-.243],.0106,.0088,pf,'toe',.001,.0035);
+    cap([s*.066+u*.0098,.0225,.291],[s*.066+u*.0123,.0125,mid?.264:.274],.0102,.0084,ph,'toe',.001,.0035);
+  }
+}
+/* nose pad and eyes are separate, finer pieces riding on the skull */
+const NOSE=(()=>{
+  const n0=P.length;
+  ell([0,.7432,-.602],[.0142,.0088,.0098],'mz','nose',0,.004);
+  ell([0,.7365,-.6015],[.0092,.0092,.0078],'mz','nose',0,.005);
+  for(const s of[-1,1]){
+    ell([s*.0088,.7402,-.6025],[.0066,.0074,.0088],'mz','nose',0,.004);
+    ell([s*.0063,.7402,-.6135],[.0031,.0034,.0065],'mz','nose',0,.0014,-1);
+    cap([s*.0082,.7392,-.613],[s*.0133,.7366,-.6097],.0023,.0017,'mz','nose',0,.0022,null,-1);
+  }
+  cap([0,.7455,-.6135],[0,.727,-.6095],.0009,.0011,'mz','nose',0,.0014,null,-1);
+  return P.splice(n0);
+})();
+for(const p of[...P,...NOSE]){ // bounding sphere for fast rejection
+  if(p.t===0){const m=Math.min(...p.sc);p.c=[(p.a[0]+p.b[0])/2,(p.a[1]+p.b[1])/2,(p.a[2]+p.b[2])/2];p.R=Math.hypot(p.b[0]-p.a[0],p.b[1]-p.a[1],p.b[2]-p.a[2])/2+Math.max(p.ra,p.rb)/Math.min(1,m);
+    const dx=p.b[0]-p.a[0],dz=p.b[2]-p.a[2],bx=(dx*p.cy+dz*p.sy)*p.sc[0],by=(p.b[1]-p.a[1])*p.sc[1],bz=(dz*p.cy-dx*p.sy)*p.sc[2];p.v=[bx,by,bz,bx*bx+by*by+bz*bz]}
+  else p.R=Math.max(...p.r);
+}
+const primD=(p,x,y,z)=>{
+  if(p.t===0){const a=p.a,q=p.sc,b=p.v,ux=x-a[0],uz=z-a[2],qx=(ux*p.cy+uz*p.sy)*q[0],qy=(y-a[1])*q[1],qz=(uz*p.cy-ux*p.sy)*q[2];
+    let t=(qx*b[0]+qy*b[1]+qz*b[2])/b[3];t=t<0?0:t>1?1:t;const dx=qx-b[0]*t,dy=qy-b[1]*t,dz=qz-b[2]*t;
+    return Math.sqrt(dx*dx+dy*dy+dz*dz)-(p.ra+(p.rb-p.ra)*t)}
+  const c=p.c,r=p.r,qx=(x-c[0])/r[0],qy=(y-c[1])/r[1],qz=(z-c[2])/r[2],k0=Math.sqrt(qx*qx+qy*qy+qz*qz);
+  const ux=qx/r[0],uy=qy/r[1],uz=qz/r[2],k1=Math.sqrt(ux*ux+uy*uy+uz*uz);
+  return k1<1e-6?-Math.min(r[0],r[1],r[2]):k0*(k0-1)/k1;
+};
+const sdfL=(list,x,y,z)=>{
+  let d=1e3;
+  for(let n=0;n<list.length;n++){const p=list[n],k=p.k,c=p.c,ex=x-c[0],ey=y-c[1],ez=z-c[2];
+    if(p.op>0){const lim=d+k+p.R;if(lim>0&&ex*ex+ey*ey+ez*ez>lim*lim)continue;
+      const e=primD(p,x,y,z),h=k-Math.abs(d-e);d=(e<d?e:d)-(h>0?h*h/k*.25:0)}
+    else{const lim=p.R+k-d;if(lim<0||ex*ex+ey*ey+ez*ez>lim*lim)continue;
+      const e=-primD(p,x,y,z),h=k-Math.abs(d-e);d=(e>d?e:d)+(h>0?h*h/k*.25:0)}
+  }
+  return d;
+};
+/* grid axis with a different step per stretch: fine at the head and feet, coarser on the trunk */
+const axis=(from,...seg)=>{const a=[from];for(const[to,h]of seg){const s=a[a.length-1],n=Math.max(1,Math.round((to-s)/h));for(let i=1;i<=n;i++)a.push(s+(to-s)*i/n)}return Float64Array.from(a)};
 
-          <article class="feature">
-            <p class="feature-index" aria-hidden="true">06</p>
-            <h3>Memory, skills, schedules, eval, and PRs</h3>
-            <p>
-              Search persistent project memory with FTS5, load project skills from <code>SKILL.md</code>,
-              schedule recurring prompts with cron-compatible jobs, grade runs with the eval and replay
-              suite, and open pull requests with <code>dingo pr create</code>.
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
+function polygonize(P,X,Y,Z){ // surface nets on a non-uniform grid
+  const nx=X.length,ny=Y.length,nz=Z.length,B=8,bx=Math.ceil(nx/B),by=Math.ceil(ny/B),bz=Math.ceil(nz/B);
+  const F=new Float32Array(nx*ny*nz).fill(1),lists=new Array(bx*by*bz),near=(cx,cy,cz,r)=>P.filter(p=>Math.hypot(cx-p.c[0],cy-p.c[1],cz-p.c[2])-p.R<r+.05);
+  for(let c=0;c<bz;c++)for(let b=0;b<by;b++)for(let a=0;a<bx;a++){ // skip blocks that cannot touch the surface
+    const i0=a*B,j0=b*B,k0=c*B,i1=Math.min(i0+B,nx),j1=Math.min(j0+B,ny),k1=Math.min(k0+B,nz);
+    const x=(X[i0]+X[i1-1])/2,y=(Y[j0]+Y[j1-1])/2,z=(Z[k0]+Z[k1-1])/2,r=Math.hypot(X[i1-1]-X[i0],Y[j1-1]-Y[j0],Z[k1-1]-Z[k0])/2+.004;
+    const L=near(x,y,z,r);lists[a+bx*(b+by*c)]=L;if(!L.length)continue;
+    const m=sdfL(L,x,y,z);if(m>r*2.4)continue;const inside=m<-r*2.4;
+    for(let k=k0;k<k1;k++)for(let j=j0;j<j1;j++){let o=i0+nx*(j+ny*k);for(let i=i0;i<i1;i++)F[o++]=inside?-1:sdfL(L,X[i],Y[j],Z[k])}
+  }
+  const cx=nx-1,cy=ny-1,cz=nz-1,sxy=nx*ny,cell=new Int32Array(cx*cy*cz).fill(-1),pos=[],vl=[];
+  const CO=[[0,0,0],[1,0,0],[0,1,0],[1,1,0],[0,0,1],[1,0,1],[0,1,1],[1,1,1]],ED=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]],off8=CO.map(c=>c[0]+nx*c[1]+sxy*c[2]),v=new Float32Array(8);
+  for(let k=0;k<cz;k++)for(let j=0;j<cy;j++){let o=nx*(j+ny*k);for(let i=0;i<cx;i++,o++){
+    const s0=F[o]<0;if(s0===F[o+1]<0&&s0===F[o+nx]<0&&s0===F[o+nx+1]<0&&s0===F[o+sxy]<0&&s0===F[o+sxy+1]<0&&s0===F[o+sxy+nx]<0&&s0===F[o+sxy+nx+1]<0)continue;
+    for(let c=0;c<8;c++)v[c]=F[o+off8[c]];
+    let sx=0,sy=0,sz=0,n=0;
+    for(const[a,b]of ED)if((v[a]<0)!==(v[b]<0)){const t=v[a]/(v[a]-v[b]),A=CO[a],D=CO[b];sx+=A[0]+(D[0]-A[0])*t;sy+=A[1]+(D[1]-A[1])*t;sz+=A[2]+(D[2]-A[2])*t;n++}
+    cell[i+cx*(j+cy*k)]=vl.length;vl.push(lists[(i>>3)+bx*((j>>3)+by*(k>>3))]);
+    pos.push(X[i]+(X[i+1]-X[i])*sx/n,Y[j]+(Y[j+1]-Y[j])*sy/n,Z[k]+(Z[k+1]-Z[k])*sz/n);
+  }}
+  const C=(i,j,k)=>cell[i+cx*(j+cy*k)],idx=[];
+  const quad=(a,b,c,d,f)=>{if(a<0||b<0||c<0||d<0)return;f?idx.push(a,b,c,a,c,d):idx.push(a,c,b,a,d,c)};
+  for(let k=1;k<cz;k++)for(let j=1;j<cy;j++){let o=1+nx*(j+ny*k);for(let i=1;i<cx;i++,o++){
+    const f=F[o]<0;
+    if(f!==(F[o+1]<0))quad(C(i,j-1,k-1),C(i,j,k-1),C(i,j,k),C(i,j-1,k),f);
+    if(f!==(F[o+nx]<0))quad(C(i-1,j,k-1),C(i-1,j,k),C(i,j,k),C(i,j,k-1),f);
+    if(f!==(F[o+sxy]<0))quad(C(i-1,j-1,k),C(i,j-1,k),C(i,j,k),C(i-1,j,k),f);
+  }}
+  const N=vl.length,nor=new Float32Array(N*3),e=.0008;
+  for(let n=0;n<N;n++){
+    let x=pos[n*3],y=pos[n*3+1],z=pos[n*3+2],gx=0,gy=0,gz=0,gl=1;const L=vl[n];
+    for(let it=0;it<2;it++){ // project onto the surface and take the gradient as normal
+      gx=sdfL(L,x+e,y,z)-sdfL(L,x-e,y,z);gy=sdfL(L,x,y+e,z)-sdfL(L,x,y-e,z);gz=sdfL(L,x,y,z+e)-sdfL(L,x,y,z-e);gl=Math.hypot(gx,gy,gz)||1;
+      const s=clamp(sdfL(L,x,y,z)/Math.max(gl/(2*e),.4),-.003,.003)/gl;x-=gx*s;y-=gy*s;z-=gz*s;
+    }
+    pos[n*3]=x;pos[n*3+1]=y;pos[n*3+2]=z;nor[n*3]=gx/gl;nor[n*3+1]=gy/gl;nor[n*3+2]=gz/gl;
+  }
+  return{pos,nor,idx,vl};
+}
+function buildDingoGeometry(q,shell){
+  const f=shell?q*1.25:q,m=polygonize(P,axis(-.13,[-.09,.007*q],[.09,.0045*q],[.13,.007*q]),
+    axis(-.012,[.055,.0043*q],[.3,.0066*q],[.63,.0074*q],[.9,.0037*f]),axis(-.66,[-.36,.0037*f],[-.28,.0072*q],[-.19,.0056*q],[.25,.0078*q],[.36,.0062*q],[.6,.008*q]));
+  const{pos,nor,vl}=m;let idx=m.idx;const N=vl.length;
+  const sI=new Uint16Array(N*4),sW=new Float32Array(N*4),mask=new Float32Array(N*4),coat=new Float32Array(N*4),comb=new Float32Array(N*3),shp=new Float32Array(N*2);
+  const ds=new Float64Array(P.length),bw=new Float64Array(BONES.length),rw={},out=[0,0,0,0,0];
+  for(let n=0;n<N;n++){
+    const x=pos[n*3],y=pos[n*3+1],z=pos[n*3+2],gx=nor[n*3],gy=nor[n*3+1],gz=nor[n*3+2],L=vl[n];
+    /* skin weights, coat regions */
+    let dm=1e9;for(let i=0;i<L.length;i++){if(L[i].op<0)continue;const d=ds[i]=primD(L[i],x,y,z);if(d<dm)dm=d}
+    bw.fill(0);for(const r in rw)rw[r]=0;let ws=0,fl=0;
+    for(let i=0;i<L.length;i++){const p=L[i];if(p.op<0)continue;const dd=ds[i]-dm;if(dd>.05)continue;
+      const w=Math.exp(-dd/.0105),t=Math.exp(-dd/.0065);for(const[b,q]of p.bones)bw[b]+=w*q;ws+=t;fl+=p.fur*t;rw[p.reg]=(rw[p.reg]||0)+t}
+    for(const r in rw)rw[r]/=ws;fl/=ws;
+    for(let k=0,tw=0;k<4;k++){let bi=0;for(let i=1;i<bw.length;i++)if(bw[i]>bw[bi])bi=i;sI[n*4+k]=bi;sW[n*4+k]=bw[bi];tw+=bw[bi];bw[bi]=0;if(k===3)for(let i=0;i<4;i++)sW[n*4+i]/=tw}
+    paint(rw,x,y,z,gx,gy,gz,out);
+    mask[n*4]=out[0];mask[n*4+1]=out[1];mask[n*4+2]=out[2];mask[n*4+3]=out[3];
+    shp[n*2]=(rw.body||0)*ss(.52,.38,y)*ss(.12,-.02,z);shp[n*2+1]=(rw.neck||0)*ss(-.37,-.33,z); // where chest depth and neck girth vary per dog
+    /* occlusion straight from the field */
+    let ao=0,w=1;for(const d of[.008,.02,.045,.085]){const X_=x+gx*d,Y_=y+gy*d,Z_=z+gz*d,s=Math.min(d,Math.max(0,sdfL(L,X_,Y_,Z_)));ao+=(1-s/d)*w;w*=.72}
+    coat[n*4]=fl;coat[n*4+1]=out[4];coat[n*4+2]=(rw.fleg||0)+(rw.hleg||0)+(rw.paw||0)+(rw.toe||0);coat[n*4+3]=clamp(1-ao*.52,.18,1);
+    /* hair lies back along the trunk, down the limbs, along the tail */
+    const lg=out[4],hd=(rw.head||0)+(rw.snout||0),nk=rw.neck||0,tl=(rw.tail||0)+(rw.tip||0);
+    let hx=0,hy=-.32,hz=1;hy=lerp(hy,-.85,nk);hz=lerp(hz,.8,nk);hy=lerp(hy,-1,lg);hz=lerp(hz,.12,lg);hy=lerp(hy,-.06,hd);hz=lerp(hz,1,hd);hy=lerp(hy,-.8,tl);hz=lerp(hz,.6,tl);
+    if(rw.ear){hy=lerp(hy,1,rw.ear);hz=lerp(hz,.1,rw.ear)}
+    const dt=hx*gx+hy*gy+hz*gz;hx-=gx*dt;hy-=gy*dt;hz-=gz*dt;const hl=Math.hypot(hx,hy,hz)||1;comb[n*3]=hx/hl;comb[n*3+1]=hy/hl;comb[n*3+2]=hz/hl;
+  }
+  if(shell){const o=[];for(let t=0;t<idx.length;t+=3)if(Math.min(coat[idx[t]*4],coat[idx[t+1]*4],coat[idx[t+2]*4])>.0055)o.push(idx[t],idx[t+1],idx[t+2]);idx=o}
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('normal',new THREE.BufferAttribute(nor,3));
+  g.setAttribute('skinIndex',new THREE.Uint16BufferAttribute(sI,4));
+  g.setAttribute('skinWeight',new THREE.BufferAttribute(sW,4));
+  g.setAttribute('aMask',new THREE.BufferAttribute(mask,4)); // underside, dorsal, inner ear, white
+  g.setAttribute('aCoat',new THREE.BufferAttribute(coat,4)); // hair length, limb flow, limb, occlusion
+  g.setAttribute('aShape',new THREE.BufferAttribute(shp,2)); // chest depth, neck girth
+  g.setAttribute('aComb',new THREE.BufferAttribute(comb,3));
+  g.setIndex(idx);
+  return g;
+}
+/* coat pattern from region weights and position */
+function paint(w,x,y,z,nx,ny,nz,o){
+  const ax=Math.abs(x),inn=-nx*Math.sign(x);let cr=0,dk=0,wh=0;
+  const wob=.012*Math.sin(z*31+1.3)+.007*Math.sin(z*67+x*40);
+  if(w.body){const th=lerp(.395,.462,ss(-.06,.16,z))+wob;let c=ss(th+.035,th-.03,y);c=Math.max(c,ss(-.262,-.315,z+wob)*ss(.545,.47,y));cr+=w.body*c;
+    dk+=w.body*ss(.545,.6,y)*(1-ss(.015,.062,ax));wh+=w.body*ss(-.28,-.312,z+wob)*ss(.5,.45,y)*(1-ss(.02,.05,ax+wob))}
+  if(w.neck){const d=(y-.62)*.7+(z+.295)*.71;cr+=w.neck*ss(-.012,-.052,d+wob*.8);dk+=w.neck*ss(.03,.07,d)*(1-ss(.012,.05,ax))}
+  const hx=ax/HS,hy=HA[1]+(y-HP[1])/HS,hz=HA[2]+(z-HP[2])/HS;let ie=0;
+  if(w.head){ // pale cheeks and lower jaw fade up into the coat; crown a shade darker
+    const ck=lerp(.728,.744,ss(-.45,-.49,hz));cr+=w.head*ss(ck+.012,ck-.014,hy+wob*.25);dk+=w.head*ss(.782,.8,hy)*.22}
+  if(w.snout){cr+=w.snout*ss(.7455,.7285,hy);dk+=w.snout*ss(.75,.757,hy)*.3}
+  if(w.ear){const f=nx*Math.sign(x)*Math.sin(EAR_YAW)-nz*Math.cos(EAR_YAW),v=ss(.785,.86,hy);ie=w.ear*ss(.05,.5,f);cr+=ie*.35;dk+=w.ear*ss(.1,-.4,f)*(.2+.35*v)}
+  if(w.tail)cr+=w.tail*ss(.1,-.75,ny*.62-nz*.78)*.5,dk+=w.tail*ss(.1,.8,ny*.62+nz*.78)*.7;
+  if(w.tip){wh+=w.tip*ss(.318,.285,y+wob*.5);dk+=w.tip*ss(.3,.34,y)*.5}
+  if(w.thigh)cr+=w.thigh*Math.max(ss(.2,.9,inn)*.75,ss(.35,.95,nz)*ss(.5,.4,y)*.6),dk+=w.thigh*ss(.545,.6,y)*(1-ss(.015,.06,ax));
+  if(w.fleg)cr+=w.fleg*ss(.2,1,inn)*.35;
+  if(w.hleg)cr+=w.hleg*ss(.2,1,inn)*.4;
+  o[0]=clamp(cr,0,1);o[1]=clamp(dk,0,1);o[2]=clamp(ie,0,1);o[3]=clamp(wh,0,1);
+  o[4]=clamp((w.fleg||0)+(w.hleg||0)+(w.paw||0)+(w.toe||0)+(w.thigh||0)*ss(.52,.4,y),0,1);
+}
 
-    <section class="section section-install" id="install" aria-labelledby="install-title">
-      <div class="container">
-        <div class="install-panel">
-          <div class="section-head section-head-compact">
-            <p class="eyebrow">Install</p>
-            <h2 id="install-title">One line, then you are local.</h2>
-            <p class="section-lead">
-              The install script detects macOS or Linux on arm64 or x86_64, downloads the matching
-              unsigned CLI archive (<code>dingo-cli-&lt;version&gt;-&lt;platform&gt;-&lt;arch&gt;-unsigned.tar.gz</code>),
-              and writes the binary atomically to <code>~/.cargo/bin</code> or
-              <code>/usr/local/bin</code>.
-            </p>
-          </div>
+/* =========================================================
+   2. Coat: detailed skin mesh with combed hair texture, plus short leaning
+   shells only where the hair is long enough to show
+   ========================================================= */
+const SHELLS=4;
+const FUR_PARS=`
+uniform float uShell,uSock,uPoint,uNight;uniform vec3 uBase,uCream,uDark,uWhite,uEye;varying vec4 vMask,vCoat;varying vec3 vRest,vComb;
+float h2(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float h3(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}
+float n3(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y),f.z);}
+// rest-space coordinates whose z runs along the hair: back over the trunk, down the limbs
+vec3 qBody(vec3 p){p.y+=.006*sin(p.z*38.+p.x*20.);return vec3(p.x,p.y*.94+p.z*.34,p.z*.94-p.y*.34);}
+vec3 qLimb(vec3 p){return vec3(p.x,p.z+p.y*.12,p.y);}
+float hair(vec3 p,float f,float st,float w){vec3 k=vec3(f,f,f/st);return w<.02?n3(qBody(p)*k):w>.98?n3(qLimb(p)*k):mix(n3(qBody(p)*k),n3(qLimb(p)*k),w);}
+float gB,gAO,gSkin;vec3 gT;
+`;
+/* direct light on hair: soft terminator, two shifted highlights along the strand, glow on back-lit edges */
+const FUR_LIGHT=`
+#undef RE_Direct
+#define RE_Direct RE_Direct_Hair
+void RE_Direct_Hair(const in IncidentLight L,const in vec3 P,const in vec3 N,const in vec3 V,const in vec3 Nc,const in PhysicalMaterial M,inout ReflectedLight R){
+  vec3 lc=mix(L.color,vec3(dot(L.color,vec3(.34))),uNight*.65); // moonlight on pale hair reads silver, not blue
+  float nl=dot(N,L.direction),d=saturate((nl+.1)/1.1),b=1.-gSkin;
+  R.directDiffuse+=d*lc*BRDF_Lambert(M.diffuseContribution);
+  vec3 H=normalize(L.direction+V);
+  float s=(gB-.5)*.5,t1=dot(normalize(gT+N*(-.12+s)),H),t2=dot(normalize(gT+N*(.16+s)),H),g=smoothstep(-.12,.35,nl);
+  float k1=pow(max(1.-t1*t1,0.),48.),k2=pow(max(1.-t2*t2,0.),14.);
+  R.directSpecular+=L.color*g*b*(k1*(.0025+.028*M.diffuseContribution)+k2*(.0025+.115*M.diffuseContribution));
+  float rim=pow(1.-saturate(dot(N,V)),2.6)*saturate(.25-dot(V,L.direction))*b*(1.+uNight*.8)*(1.-.6*vCoat.z);
+  R.directSpecular+=lc*rim*.36*(min(M.diffuseContribution,vec3(.42))+.07);
+  if(b<.5)RE_Direct_Physical(L,P,N,V,Nc,M,R);
+}
+`;
+function furMat(coat,t,shape){
+  const C=h=>({value:new THREE.Color(h)});
+  const u={uShape:{value:new THREE.Vector2(shape.chest,shape.neck)},uShell:{value:t},uBase:C(coat.base),uCream:C(coat.cream),uDark:C(coat.dark),uWhite:C(coat.white),uSock:{value:coat.sock},uPoint:{value:coat.points?1:0},uNight:SK.uNight,uEye:{value:new THREE.Vector3(EYE[0]+EYE_R*Math.sin(EYE_YAW),EYE[1],EYE[2]-EYE_R*Math.cos(EYE_YAW))}};
+  const m=new THREE.MeshStandardMaterial({roughness:.55,metalness:0});
+  if(t>0){m.defines={SHELL:''};m.alphaToCoverage=true;Object.assign(m,{blending:THREE.CustomBlending,blendSrc:THREE.OneFactor,blendDst:THREE.ZeroFactor,blendSrcAlpha:THREE.ZeroFactor,blendDstAlpha:THREE.OneFactor})}
+  m.onBeforeCompile=sh=>{
+    Object.assign(sh.uniforms,u);
+    sh.vertexShader='attribute vec4 aMask,aCoat;attribute vec3 aComb;attribute vec2 aShape;uniform vec2 uShape;uniform float uShell;varying vec4 vMask,vCoat;varying vec3 vRest,vComb;\n'+sh.vertexShader.replace('#include <begin_vertex>','vec3 transformed=position+vec3(0.,-uShape.x*aShape.x,0.)+normal*uShape.y*aShape.y;').replace('#include <skinning_vertex>',`#include <skinning_vertex>
+      vec3 cmb=(skinMatrix*vec4(aComb,0.)).xyz;
+      transformed+=(normalize(objectNormal)*uShell*.55+cmb*uShell*uShell*.95)*aCoat.x;
+      vMask=aMask;vCoat=aCoat;vRest=position;vComb=normalMatrix*cmb;`);
+    sh.fragmentShader=FUR_PARS+sh.fragmentShader
+    .replace('#include <lights_physical_pars_fragment>','#include <lights_physical_pars_fragment>\n'+FUR_LIGHT)
+    .replace('#include <color_fragment>',`#include <color_fragment>
+      vec3 p=vRest;float limb=vCoat.z,flow=vCoat.y,lenw=smoothstep(.006,.02,vCoat.x);
+      float px=length(fwidth(p));                                   // metres per pixel: fade detail before it aliases
+      float f1=1.-smoothstep(.0012,.004,px),f2=1.-smoothstep(.004,.013,px),hs=.5;
+      #ifdef SHELL
+      { // one leaning strand per cell, dropped before any colour work
+        if(vCoat.x<.0056)discard;
+        vec3 q=mix(qBody(p),qLimb(p),step(.5,flow))*vec3(480.,480.,120.);
+        vec2 id=floor(q.xy),fq=fract(q.xy)-.5;float r1=h2(id+floor(q.z+h2(id)*9.)*17.3),r2=h2(id+41.7);
+        fq-=(vec2(r1,r2)-.5)*.5;hs=mix(.5,r2,f1);
+        float len=.45+.55*r1,rad=.56*(1.-smoothstep(.15,1.,uShell/len)*.85),w=max(fwidth(q.x)+fwidth(q.y),.001);
+        if(uShell>len)discard;
+        float a=smoothstep(rad+.5*w,rad-.5*w,length(fq));
+        a=mix(a,clamp((1.-uShell/len)*1.1,0.,1.)*.8,smoothstep(.7,2.2,w))*smoothstep(.0056,.009,vCoat.x); // beyond one hair per pixel use mean cover
+        if(a<.04)discard;diffuseColor.a=a;
+      }
+      #else
+      hs=mix(.5,hair(p,430.,11.,flow),f1);
+      #endif
+      float hm=mix(.5,hair(p+3.1,150.,7.,flow),f2),lo=n3(p*17.)*.6+n3(p*41.)*.4;
+      gB=hs*.6+hm*.4;
+      float edge=((hm-.5)*.10+(lo-.5)*.22)*mix(1.,.2,smoothstep(-.36,-.4,p.z)*step(.66,p.y));
+      float dk=vMask.y,cr=clamp(vMask.x+edge*smoothstep(0.,.25,vMask.x)*smoothstep(1.,.75,vMask.x)*2.,0.,1.);
+      cr=max(cr,uPoint*limb*smoothstep(.36,.27,p.y+edge*.12));
+      vec3 c=mix(uBase,uDark,clamp(dk+edge*.5*dk,0.,1.)*.8);
+      c=mix(c,mix(uBase,uCream,.45),(1.-limb)*smoothstep(.6,.43,p.y+edge*.1)*(1.-dk)*step(p.z,.36)*(1.-uPoint)*.55); // countershading
+      c=mix(c,uCream,smoothstep(.06,.94,cr));
+      float sk=uSock*(1.+.45*sin(uSock*90.+sign(p.x)*2.1+step(0.,p.z)*3.7)),sock=limb*smoothstep(sk+.035,sk-.02,p.y+edge*.16);
+      vec3 wc=mix(uWhite,uWhite*vec3(.80,.62,.46),clamp(limb*(smoothstep(.10,.0,p.y)*.75+(lo-.4)*.9),0.,.85)); // red dust on the feet
+      c=mix(c,wc,max(sock,smoothstep(.1,.9,vMask.w+edge))*mix(1.,.9,limb));
+      // face, in skull space: tight dark lids, lip fold with its corner under the eye, whisker beds, brow spots on the black-and-tan
+      vec3 ph=vec3(0.,${HA[1]},${HA[2]})+(p-vec3(0.,${HP[1]},${HP[2]}))/${HS};vec3 ap=vec3(abs(ph.x),ph.yz);float face=step(ph.z,-.46)*step(.67,ph.y)*(1.-limb);
+      float ed=length((ap-uEye-vec3(0.,(ap.x-uEye.x)*.13,0.))*vec3(1.,1.55,1.));
+      c=mix(c,uCream,face*uPoint*.6*smoothstep(.0095,.002,length((ap-uEye-vec3(-.007,.0165,.004))*vec3(1.,1.5,.8))));
+      c=mix(c,uCream,face*(1.-uPoint)*.3*smoothstep(.026,.011,ed));
+      float inner=smoothstep(.0062,.001,length((ap-uEye-vec3(-.0085,-.0035,-.003))*vec3(1.,1.1,.6)));  // tear corner runs toward the nose
+      float ly=.7122+.0055*smoothstep(-.548,-.508,ph.z),lz=smoothstep(-.503,-.512,ph.z);
+      float lip=smoothstep(.0021,.0007,abs(ph.y-ly))*lz;
+      lip=max(lip,smoothstep(.0013,.0004,ap.x)*step(ph.z,-.592)*step(.711,ph.y)*step(ph.y,.736)*.85);
+      c=mix(c,c*vec3(.52,.43,.4),face*smoothstep(.009,.0015,abs(ph.y-ly-.001))*lz*.55);                     // soft shadow of the fold
+      vec2 wq=vec2(ph.z*165.+floor(ph.y*190.)*.5,ph.y*190.);vec2 wf=fract(wq)-.5;
+      float wd=smoothstep(.2,.1,length(wf))*step(-.588,ph.z)*step(ph.z,-.548)*smoothstep(.7165,.7185,ph.y)*smoothstep(.7345,.7325,ph.y)*(1.-smoothstep(.0006,.0016,px));
+      c=mix(c,c*.42,wd*face*.5);
+      float rim=max(max(max(smoothstep(.0118,.0092,ed),inner*.8),lip),smoothstep(.0138,.0122,length((ph-vec3(0.,.7405,-.603))*vec3(1.,1.45,1.))))*face; // skin under the nose pad is dark too
+      c=mix(c,mix(vec3(.23,.125,.085),c,.3),smoothstep(.15,.9,vMask.z)*(1.-.75*smoothstep(.35,.8,hair(p,260.,9.,1.)))*smoothstep(.95,.5,vCoat.w)); // skin shows in the cup of the ear
+      float claw=limb*step(p.y,.02)*max(smoothstep(-.2585,-.2612,p.z),smoothstep(.2595,.257,p.z)*step(.1,p.z));
+      float skin=max(rim,claw);
+      // agouti: single hairs are banded, guard hairs over the back are dark-tipped
+      float ban=.17+.15*dk+.05*lenw;
+      c*=1.+(hs-.5)*ban*1.5+(hm-.5)*ban*1.5+(lo-.5)*.12;
+      c=mix(c,uDark*.55,smoothstep(.62,.95,hm*.6+hs*.4)*(.12+.55*dk)*(1.-cr)*(1.-limb));
+      c*=mix(1.,mix(.66,1.07,uShell),lenw);
+      c=mix(c,vec3(.012,.0095,.009),skin);
+      gAO=vCoat.w;gSkin=skin;
+      diffuseColor.rgb=c;`)
+    .replace('#include <roughnessmap_fragment>','float roughnessFactor=mix(.95,.6,gSkin);')
+    .replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+      #ifndef SHELL
+      {vec3 dpx=dFdx(-vViewPosition),dpy=dFdy(-vViewPosition);float h=(hm-.5)*.0011+(hs-.5)*.00035;float bx=dFdx(h),by=dFdy(h);
+      vec3 r1=cross(dpy,normal),r2=cross(normal,dpx);float det=dot(dpx,r1);vec3 g=sign(det)*(bx*r1+by*r2);
+      normal=normalize(abs(det)*normal-g);}
+      #endif
+      gT=normalize(vComb-normal*dot(vComb,normal)+1e-5);`)
+    .replace('#include <aomap_fragment>',`// sky light grazes the hair tips; at night the eye adapts, so the coat keeps its colour
+      {float fz=pow(1.-saturate(dot(normal,geometryViewDir)),2.5);vec3 iD=reflectedLight.indirectDiffuse;iD=mix(iD,dot(iD,vec3(.45,.4,.15))*vec3(1.08,.98,.88),.16+.35*uNight); // bounce from the red ground, toned down
+      reflectedLight.indirectDiffuse=iD*gAO*(1.+uNight*2.4)*(1.+fz*.5);}reflectedLight.directDiffuse*=mix(1.,gAO,.45);reflectedLight.directSpecular*=gAO;reflectedLight.indirectSpecular*=gAO*.4;`);
+  };
+  m.customProgramCacheKey=()=>t>0?'fur-s':'fur-b';
+  return m;
+}
+/* an almond opening painted on the eyeball: lids, tear corner, limbal ring, iris, pupil, one small catchlight */
+const eyeGeo=new THREE.SphereGeometry(EYE_R,40,28);
+const eyeMat=s=>{const m=new THREE.MeshPhysicalMaterial({roughness:.5,clearcoat:.6,clearcoatRoughness:.12});
+  m.onBeforeCompile=sh=>{sh.uniforms.uNight=SK.uNight;
+    const lid=`float lidH(float u){return ${(.41).toFixed(2)}*pow(max(1.-u*u/1.02,0.),.62);}\n`;
+    sh.vertexShader='varying vec3 vE;\n'+lid+sh.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+      vE=position/${EYE_R};vE.x*=${s}.;{float h=lidH(vE.x),e=max(vE.y-h,-vE.y-h*.72);transformed*=1.+.06*smoothstep(-.02,.1,e)*step(vE.z,.0);}`);
+    sh.fragmentShader='uniform float uNight;varying vec3 vE;float gLid;\n'+lid+sh.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+      vec3 e=normalize(vE);float h=lidH(e.x),d=max(e.y-h,-e.y-h*.72),r=length(e.xy-vec2(-.06,.03));gLid=smoothstep(-.05,.02,d);
+      vec3 iris=mix(vec3(.17,.078,.022),vec3(.075,.031,.011),smoothstep(.2,.56,r));iris*=.8+.35*sin(atan(e.y-.03,e.x+.06)*23.)*.35;
+      vec3 c=mix(iris,vec3(.05,.032,.022),smoothstep(.54,.64,r));c=mix(vec3(.002),c,smoothstep(.2,.25,r));
+      c*=mix(.35,1.,smoothstep(-.02,-.4,e.y-h));
+      c=mix(c,vec3(.011,.0085,.0075),gLid);diffuseColor.rgb=c;`)
+    .replace('#include <roughnessmap_fragment>','float roughnessFactor=mix(.25,.7,gLid);')
+    .replace('#include <opaque_fragment>',`{vec3 hv=normalize(vec3(-.25,.8,.55)+normalize(vViewPosition));outgoingLight+=vec3(1.,.95,.88)*pow(max(dot(normal,hv),0.),420.)*(1.-gLid)*mix(.9,.3,uNight);}
+      #include <opaque_fragment>`)};
+  m.customProgramCacheKey=()=>'eye'+s;return m};
+const noseGeo=(()=>{const h=.0012,ax=(a,b)=>axis(a,[b,h]),N=NOSE.map(p=>p),m=polygonize(N,ax(-.02,.02),ax(.722,.757),ax(-.62,-.588));
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(m.pos,3));g.setAttribute('normal',new THREE.BufferAttribute(m.nor,3));g.setIndex(m.idx);
+  return g.translate(-HA[0],-HA[1],-HA[2]).scale(HS,HS,HS).translate(HP[0]-BW.mz[0],HP[1]-BW.mz[1],HP[2]-BW.mz[2])})();
+const noseMat=new THREE.MeshPhysicalMaterial({color:'#2b2421',roughness:.6,clearcoat:.25,clearcoatRoughness:.4,side:THREE.DoubleSide});
+noseMat.onBeforeCompile=sh=>{ // leathery pebbling
+  sh.vertexShader='varying vec3 vN;\n'+sh.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvN=position;');
+  sh.fragmentShader='varying vec3 vN;float gHole;float nh(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}\n'+sh.fragmentShader
+  .replace('#include <opaque_fragment>','outgoingLight*=1.-.85*gHole;\n#include <opaque_fragment>').replace('#include <color_fragment>',`#include <color_fragment>
+    vec3 q=vN*850.,i=floor(q);float m1=9.;for(int a=-1;a<=1;a++)for(int b=-1;b<=1;b++)for(int c=-1;c<=1;c++){vec3 g=vec3(a,b,c);vec3 o=i+g;m1=min(m1,length(g+vec3(nh(o),nh(o+7.),nh(o+13.))-fract(q)));}
+    float fd=1.-smoothstep(.3,1.,length(fwidth(q)));diffuseColor.rgb*=1.+(.45-m1)*.9*fd;
+    vec3 nq=(vec3(abs(vN.x),vN.yz)-vec3(${inH([.0066,.7396,-.6125]).map((q,i)=>(q-BW.mz[i]).toFixed(5)).join()}))*vec3(1.,1.15,.8);gHole=smoothstep(.0052,.0026,length(nq));diffuseColor.rgb*=1.-.9*gHole; // nostrils go dark inside`)};
 
-          <div class="command-block">
-            <pre><code id="install-command">curl -fsSL https://dingo.baturella.com/install.sh | sh</code></pre>
-            <button class="copy-button" type="button" data-copy-target="install-command" aria-label="Copy install command">
-              Copy
-            </button>
-          </div>
-          <p class="copy-status" id="copy-status" role="status" aria-live="polite"></p>
+/* =========================================================
+   3. Renderer, scene, light
+   ========================================================= */
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.1));
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+const scene=new THREE.Scene();
+const HAZE=new THREE.Color('#e9b28c');
+scene.fog=new THREE.Fog(HAZE.clone(),15,46);
+const camera=new THREE.PerspectiveCamera(36,1,.1,700);
+const hemi=new THREE.HemisphereLight('#ffdcb8','#7a3320',1.2);scene.add(hemi);
+const sun=new THREE.DirectionalLight('#ffc58f',3.3);sun.castShadow=true;
+sun.shadow.mapSize.set(1024,1024);Object.assign(sun.shadow.camera,{left:-11,right:11,top:11,bottom:-11,near:1,far:80});
+sun.shadow.bias=-.0004;sun.shadow.normalBias=.02;sun.shadow.radius=3;
+scene.add(sun,sun.target);
 
-          <p class="install-note">
-            The script checks the download against the release's SHA-256 checksums before it
-            installs anything. Set <code>DINGO_VERSION</code> to pick a version and
-            <code>DINGO_INSTALL_DIR</code> to pick the folder. A custom
-            <code>DINGO_TARBALL_URL</code> also needs <code>DINGO_SHA256</code>. If your platform has
-            no release build yet, build from a checkout with
-            <code>./scripts/install-local.sh</code>.
-          </p>
-        </div>
-      </div>
-    </section>
+/* =========================================================
+   4. Terrain: same height function in JS and GLSL; ground slides under the pack
+   ========================================================= */
+const CELL=1;
+const Hraw=(x,s)=>{
+  const m=ss(7,16,Math.abs(x));
+  const tr=.18*Math.sin(.11*s)+.1*Math.sin(.27*s+1);
+  const d=.9*Math.sin(.13*x+.07*s)*Math.sin(.09*s-.05*x+1.7)+.5*Math.sin(.21*x-.17*s+.4)+.35*Math.sin(.31*s+.23*x+2.1)*Math.sin(.27*x);
+  return tr+d*(.12+.88*m)*1.5;
+};
+const Hs=(x,s)=>{const gx=x/CELL,gs=s/CELL,i=Math.floor(gx),j=Math.floor(gs),fx=gx-i,fs=gs-j;
+  const a=Hraw(i*CELL,j*CELL),b=Hraw((i+1)*CELL,j*CELL),c=Hraw(i*CELL,(j+1)*CELL),d=Hraw((i+1)*CELL,(j+1)*CELL);
+  return(a*(1-fx)+b*fx)*(1-fs)+(c*(1-fx)+d*fx)*fs};
+const GH=`
+float sstep(float a,float b,float x){float t=clamp((x-a)/(b-a),0.,1.);return t*t*(3.-2.*t);}
+float H(float x,float s){float m=sstep(7.,16.,abs(x));float tr=.18*sin(.11*s)+.1*sin(.27*s+1.);
+  float d=.9*sin(.13*x+.07*s)*sin(.09*s-.05*x+1.7)+.5*sin(.21*x-.17*s+.4)+.35*sin(.31*s+.23*x+2.1)*sin(.27*x);return tr+d*(.12+.88*m)*1.5;}
+float hs(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p),u=f*f*(3.-2.*f);return mix(mix(hs(i),hs(i+vec2(1,0)),u.x),mix(hs(i+vec2(0,1)),hs(i+vec2(1,1)),u.x),u.y);}
+vec2 h22(vec2 p){p=vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3)));return fract(sin(p)*43758.5453);}
+float vor(vec2 x){vec2 n=floor(x),f=fract(x);float m1=8.,m2=8.;for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){vec2 g=vec2(i,j);vec2 r=g+h22(n+g)-f;float d=dot(r,r);if(d<m1){m2=m1;m1=d;}else if(d<m2)m2=d;}return sqrt(m2)-sqrt(m1);}
+`;
+const TILE=16; // metres covered by the baked ground tile
+const groundTex=(()=>{
+  const rt=new THREE.WebGLRenderTarget(2048,2048,{generateMipmaps:true,minFilter:THREE.LinearMipmapLinearFilter,wrapS:THREE.RepeatWrapping,wrapT:THREE.RepeatWrapping,anisotropy:4,depthBuffer:false});
+  const m=new THREE.ShaderMaterial({vertexShader:'varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}',fragmentShader:`varying vec2 vUv;
+  float hp(vec2 p,float n){p=mod(p,n);return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+  float vp(vec2 u,float n){vec2 p=u*n,i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(hp(i,n),hp(i+vec2(1,0),n),f.x),mix(hp(i+vec2(0,1),n),hp(i+vec2(1,1),n),f.x),f.y);}
+  vec2 h2p(vec2 p,float n){p=mod(p,n);return fract(sin(vec2(dot(p,vec2(127.1,311.7)),dot(p,vec2(269.5,183.3))))*43758.5453);}
+  float vr(vec2 x,float n){vec2 i=floor(x),f=fract(x);float a=8.,b=8.;for(int j=-1;j<=1;j++)for(int k=-1;k<=1;k++){vec2 g=vec2(k,j),r=g+h2p(i+g,n)-f;float d=dot(r,r);if(d<a){b=a;a=d;}else if(d<b)b=d;}return sqrt(b)-sqrt(a);}
+  float ss(float a,float b,float x){float t=clamp((x-a)/(b-a),0.,1.);return t*t*(3.-2.*t);}
+  vec3 at(vec2 u){float n1=vp(u,5.),n2=vp(u,25.),n3=vp(u,112.),n4=vp(u,368.);
+    float v1=vr(u*30.+n1*.8,30.),v2=vr(u*74.+.5,74.);
+    float cr=1.-smoothstep(0.,.022+.016*n2,v1),cr2=(1.-smoothstep(0.,.018,v2))*ss(.35,.7,n2);
+    float clay=(.9+.06*n3+.05*n4)*(1.-.13*(1.-smoothstep(0.,.11,v1)))*(1.-.4*.62*cr)*(1.-.15*.45*cr2);
+    float sand=(.84+.14*n2+.08*n4)*(1.-.38*.4*ss(.74,.92,n3));
+    return vec3(clay,sand,n3*.55+n4*.25);}
+  void main(){vec3 c=at(vUv);float e=1./2048.;gl_FragColor=vec4(c.x/1.1,c.y/1.1,(c.z-at(vUv+vec2(e,0)).z)*1.4+.5,(c.z-at(vUv+vec2(0,e)).z)*1.4+.5);}`});
+  const s=new THREE.Scene();s.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),m));const tm=renderer.toneMapping;renderer.toneMapping=THREE.NoToneMapping;
+  renderer.setRenderTarget(rt);renderer.render(s,new THREE.Camera());renderer.setRenderTarget(null);renderer.toneMapping=tm;m.dispose();return rt.texture})();
+const UG={uGT:{value:groundTex},uOff:{value:0},uLo:{value:new THREE.Color('#93391f')},uMid:{value:new THREE.Color('#b5532b')},uHi:{value:new THREE.Color('#cd7c48')},uClay:{value:new THREE.Color('#d9a888')},uBump:{value:.018}};
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(160,200,160/CELL,200/CELL).rotateX(-Math.PI/2),new THREE.MeshStandardMaterial({color:'#fff',roughness:.97,metalness:0}));
+const groundCell=CELL;
+ground.material.onBeforeCompile=sh=>{
+  Object.assign(sh.uniforms,UG);
+  sh.vertexShader='uniform float uOff;varying vec3 vT;\n'+GH+sh.vertexShader
+    .replace('#include <beginnormal_vertex>',`vec4 wn=modelMatrix*vec4(position,1.);float sN=wn.z-uOff;
+      float hx=H(wn.x+.3,sN)-H(wn.x-.3,sN),hz=H(wn.x,sN+.3)-H(wn.x,sN-.3);vec3 objectNormal=normalize(vec3(-hx/.6,1.,-hz/.6));`)
+    .replace('#include <begin_vertex>',`vec3 transformed=vec3(position);vec4 w0=modelMatrix*vec4(position,1.);float sT=w0.z-uOff;float hT=H(w0.x,sT);transformed.y+=hT;vT=vec3(w0.x,hT,sT);`);
+  sh.fragmentShader='uniform vec3 uLo,uMid,uHi,uClay;uniform sampler2D uGT;varying vec3 vT;vec2 gN;\n'+GH+sh.fragmentShader
+    .replace('#include <color_fragment>',`#include <color_fragment>
+      vec2 Q=vT.xz;float n1=vn(Q*.33);vec4 gt=texture2D(uGT,Q/16.);
+      float pan=1.-sstep(3.6,7.8,abs(vT.x)+(n1-.5)*3.5);
+      vec3 sand=mix(uLo,uMid,sstep(-1.,1.4,vT.y));sand=mix(sand,uHi,sstep(.5,2.,vT.y)*.7)*gt.g*1.1*(.9+.3*n1);
+      vec3 clay=uClay*gt.r*1.1*(.93+.16*n1);
+      vec3 col=mix(sand,clay,pan);gN=(gt.ba-.5)*mix(1.5,.6,pan);
+      diffuseColor.rgb=col;`)
+    .replace('#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+      normal=normalize(normal+(viewMatrix*vec4(gN.x,0.,gN.y,0.)).xyz);`);
+};
+ground.material.customProgramCacheKey=()=>'dingo-ground';
+ground.receiveShadow=true;scene.add(ground);
 
-    <section class="section" id="quickstart" aria-labelledby="quickstart-title">
-      <div class="container split-grid">
-        <div class="section-head">
-          <p class="eyebrow">Quick start</p>
-          <h2 id="quickstart-title">Four commands from a fresh repository.</h2>
-          <p class="section-lead">
-            Initialize project configuration, start the workspace, open the Web UI, or check your
-            environment. The Web UI binds to loopback only and never listens on a non-loopback
-            interface.
-          </p>
-        </div>
+/* sky with sun, moon and stars */
+const SK={uHor:{value:HAZE.clone()},uZen:{value:new THREE.Color('#7f98c6')},uSun:{value:new THREE.Vector3()},uSunC:{value:new THREE.Color('#ffe2b0')},uMoon:{value:new THREE.Vector3(-.85,.21,-.48).normalize()},uNight:{value:0}};
+const sky=new THREE.Mesh(new THREE.SphereGeometry(500,48,24),new THREE.ShaderMaterial({side:THREE.BackSide,depthWrite:false,fog:false,uniforms:SK,
+  vertexShader:`varying vec3 vD;void main(){vD=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+  fragmentShader:`uniform vec3 uHor,uZen,uSun,uSunC,uMoon;uniform float uNight;varying vec3 vD;
+  void main(){vec3 d=normalize(vD);float y=max(d.y,0.);vec3 c=mix(uHor,uZen,pow(y,.5));
+    float s=max(dot(d,uSun),0.),dn=1.-uNight;c+=uSunC*(pow(s,900.)*14.+pow(s,60.)*.5+pow(s,7.)*.16)*dn;
+    vec3 sp=floor(d*480.);float st=fract(sin(dot(sp,vec3(12.9898,78.233,37.719)))*43758.5453);
+    c+=vec3(.9,.93,1.)*step(.9978,st)*uNight*smoothstep(.0,.2,d.y)*(1.2+fract(st*91.)*2.);
+    float mo=max(dot(d,uMoon),0.);c+=vec3(1.,.96,.88)*(smoothstep(.99982,.99992,mo)*9.+pow(mo,300.)*.5+pow(mo,20.)*.05)*uNight;
+    gl_FragColor=vec4(c,1.);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    gl_FragColor.rgb+=(fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5)/160.;
+  }`}));
+scene.add(sky);
 
-        <ol class="steps">
-          <li class="step">
-            <code class="step-command">dingo init</code>
-            <p>Create <code>.dingo/config.toml</code> in the current repository.</p>
-          </li>
-          <li class="step">
-            <code class="step-command">dingo</code>
-            <p>Start a local daemon or attach to the interactive TUI.</p>
-          </li>
-          <li class="step">
-            <code class="step-command">dingo web</code>
-            <p>Start the local Web UI and open the private link that it prints.</p>
-          </li>
-          <li class="step">
-            <code class="step-command">dingo doctor</code>
-            <p>Verify CLIs, OAuth tokens, the daemon, SQLite, and git status.</p>
-          </li>
-        </ol>
-      </div>
-    </section>
+/* =========================================================
+   5. Scenery: spinifex, saltbush, rocks, pebbles, desert oaks
+   ========================================================= */
+const UT={value:0};
+const Z_NEAR=16,SPAN=70,fields=[],world=new THREE.Group();scene.add(world);
+const keep=(x,lim)=>Math.abs(x)>lim;
+const field=(geo,mat,count,spawn,opt={})=>{
+  const im=new THREE.InstancedMesh(geo,mat,count);im.castShadow=!!opt.cast;im.receiveShadow=true;im.frustumCulled=false;
+  const items=[];for(let i=0;i<count;i++){const it={};spawn(it,true);items.push(it);if(opt.tint)im.setColorAt(i,opt.tint(it))}
+  world.add(im);fields.push({im,items,spawn});return im;
+};
+const placeX=(it,first,lo,hi)=>{let x;do{x=rnd(-hi,hi)}while(Math.abs(x)<lo);it.x=x;it.z=first?rnd(Z_NEAR-SPAN,Z_NEAR):Z_NEAR-SPAN+rnd(0,5);it.ry=rnd(0,6.283)};
 
-    <section class="section" id="faq" aria-labelledby="faq-title">
-      <div class="container faq-layout">
-        <div class="section-head">
-          <p class="eyebrow">FAQ</p>
-          <h2 id="faq-title">Questions before you hand over a task.</h2>
-        </div>
+function clumpGeo(blades,hMin,hMax){
+  const pos=[],col=[],idx=[],cB=new THREE.Color('#4f4b1f'),cT=new THREE.Color('#d9c582'),c=new THREE.Color();
+  for(let b=0;b<blades;b++){
+    const a=rnd(0,6.283),r0=Math.sqrt(Math.random())*.13,tilt=rnd(.15,1.05),hg=rnd(hMin,hMax),w=rnd(.008,.016),dx=Math.cos(a),dz=Math.sin(a),base=pos.length/3,S=4,tint=rnd(.8,1.15);
+    for(let s=0;s<=S;s++){const t=s/S,out=r0+Math.sin(tilt)*hg*t+t*t*.06,y=Math.cos(tilt)*hg*t-t*t*.04*tilt,ww=w*(1-t*.92);
+      pos.push(dx*out-dz*ww,y,dz*out+dx*ww,dx*out+dz*ww,y,dz*out-dx*ww);
+      c.copy(cB).lerp(cT,Math.pow(t,.8)).multiplyScalar(tint);col.push(c.r,c.g,c.b,c.r,c.g,c.b);
+      if(s<S){const q=base+s*2;idx.push(q,q+1,q+2,q+1,q+3,q+2)}}
+  }
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));g.setIndex(idx);g.computeVertexNormals();
+  const n=g.attributes.normal;for(let i=0;i<n.count;i++){const y=Math.abs(n.getY(i));n.setXYZ(i,n.getX(i)*.4,.8+y*.2,n.getZ(i)*.4)}n.needsUpdate=true;
+  return g;
+}
+const windMat=()=>{const m=new THREE.MeshStandardMaterial({vertexColors:true,roughness:.9,side:THREE.DoubleSide});
+  m.onBeforeCompile=sh=>{sh.uniforms.uTime=UT;sh.vertexShader='uniform float uTime;\n'+sh.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+    #ifdef USE_INSTANCING
+    vec3 ip=vec3(instanceMatrix[3]);float wv=sin(uTime*1.5+ip.x*.6+ip.z*.45)*.6+sin(uTime*2.9+ip.x*1.7)*.25;transformed.x+=wv*.07*position.y*position.y*4.;transformed.z+=wv*.03*position.y*position.y*4.;
+    #endif`)};m.customProgramCacheKey=()=>'wind';return m};
+field(clumpGeo(18,.28,.62),windMat(),LOW?300:440,(it,f)=>{placeX(it,f,6.4,34);it.s=rnd(.7,1.5);it.sy=it.s*rnd(.8,1.15);it.dy=-.03});
+field(clumpGeo(9,.12,.3),windMat(),180,(it,f)=>{placeX(it,f,3.6,34);it.s=rnd(.6,1.2);it.sy=it.s;it.dy=-.01});
 
-        <div class="faq-list">
-          <details class="faq-item">
-            <summary>Which coding CLIs and providers can Dingo run?</summary>
-            <p>
-              Dingo normalizes structured JSON streams from <code>claude</code>, <code>opencode</code>,
-              <code>codex</code>, <code>agy</code>, and OAuth and API providers behind one adapter
-              contract. Each session can choose its own provider, model, and reasoning effort.
-            </p>
-          </details>
+const lumpy=(detail,amp,flat)=>{detail=Math.max(0,detail-1);let g=new THREE.IcosahedronGeometry(1,detail);g.deleteAttribute('normal');g.deleteAttribute('uv');g=mergeVertices(g);
+  const p=g.attributes.position,v=new THREE.Vector3();
+  for(let i=0;i<p.count;i++){v.fromBufferAttribute(p,i);const n=Math.sin(v.x*2.3+v.y*1.1)*Math.sin(v.y*2.9+v.z*1.7)*Math.sin(v.z*2.1+v.x*1.3)+.5*Math.sin(v.x*5.1+v.z*4.3)*Math.sin(v.y*4.7);
+    v.multiplyScalar(1+amp*n);if(flat&&v.y<-flat)v.y=-flat;p.setXYZ(i,v.x,v.y,v.z)}
+  g.computeVertexNormals();return g};
+const tintC=(hex,dl)=>()=>new THREE.Color(hex).offsetHSL(rnd(-.015,.015),rnd(-.06,.05),rnd(-dl,dl*.6));
+field(lumpy(3,.28,.35),new THREE.MeshStandardMaterial({roughness:.88}),LOW?90:150,(it,f)=>{placeX(it,f,5.5,34);it.s=rnd(.12,.55);it.sy=it.s*rnd(.45,.75);it.dy=-it.sy*.15},{cast:true,tint:tintC('#7d3c25',.08)});
+field(lumpy(1,.3,0),new THREE.MeshStandardMaterial({roughness:.9}),LOW?300:600,(it,f)=>{placeX(it,f,0,28);it.s=rnd(.02,.06);it.sy=it.s*.6;it.dy=0},{tint:tintC('#6a3220',.12)});
+const bush=(()=>{const parts=[];for(let i=0;i<11;i++){const g=lumpy(2,.3,0);g.scale(rnd(.2,.38),rnd(.14,.26),rnd(.2,.38));g.translate(rnd(-.55,.55),rnd(.1,.3),rnd(-.55,.55));parts.push(g)}
+  const pos=[],nor=[],idx=[];let off=0;for(const g of parts){pos.push(...g.attributes.position.array);nor.push(...g.attributes.normal.array);idx.push(...g.index.array.map(i=>i+off));off+=g.attributes.position.count}
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));g.setIndex(idx);return g})();
+field(bush,new THREE.MeshStandardMaterial({roughness:.95}),LOW?50:90,(it,f)=>{placeX(it,f,7.5,34);it.s=rnd(.8,1.5);it.sy=it.s*rnd(.7,1);it.dy=-.05},{cast:true,tint:tintC('#6f7a5c',.1)});
+const tree=(()=>{const parts=[new THREE.CylinderGeometry(.07,.13,2.6,7).translate(0,1.3,0)];
+  for(let i=0;i<5;i++){const g=lumpy(2,.22,0);const r=rnd(.7,1.1);g.scale(r,r*.75,r);g.translate(rnd(-.7,.7),rnd(2.6,3.4),rnd(-.7,.7));parts.push(g)}
+  for(const g of parts)if(g.index===null)g.setIndex([...Array(g.attributes.position.count).keys()]);
+  const pos=[],nor=[],idx=[],col=[];let off=0;parts.forEach((g,k)=>{const c=k?new THREE.Color('#6e7a4e'):new THREE.Color('#3f2b22');pos.push(...g.attributes.position.array);nor.push(...g.attributes.normal.array);
+    for(let i=0;i<g.attributes.position.count;i++)col.push(c.r,c.g,c.b);idx.push(...Array.from(g.index.array,i=>i+off));off+=g.attributes.position.count});
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));g.setAttribute('normal',new THREE.Float32BufferAttribute(nor,3));g.setAttribute('color',new THREE.Float32BufferAttribute(col,3));g.setIndex(idx);return g})();
 
-          <details class="faq-item">
-            <summary>Does Dingo send my repository anywhere?</summary>
-            <p>
-              Dingo itself runs locally: the daemon, SQLite state, and worktrees stay on your machine
-              under <code>DINGO_HOME</code>. Prompts still reach whichever model provider you configure
-              for a session, under that provider's terms. The Web UI accepts connections on
-              <code>127.0.0.1</code> only.
-            </p>
-          </details>
 
-          <details class="faq-item">
-            <summary>What happens if the daemon crashes mid-run?</summary>
-            <p>
-              Runtime state is stored in SQLite with delivery receipts. On startup Dingo recovers stale
-              runs, and queued follow-ups keep their message ID until a receipt confirms delivery. If a
-              delivery remains unverified, inspect the transcript before sending a replacement.
-            </p>
-          </details>
+const mtx=new THREE.Matrix4(),qy=new THREE.Quaternion(),sc=new THREE.Vector3(),ps=new THREE.Vector3(),YAX=new THREE.Vector3(0,1,0),tmp=new THREE.Vector3();
+const updateFields=(dz,off)=>{world.position.z=off;for(const f of fields){let dirty=false;f.items.forEach((it,i)=>{
+  if(it.wz===undefined||it.wz+off>Z_NEAR){if(it.wz!==undefined)f.spawn(it,false);it.wz=it.z-off;dirty=true;
+    qy.setFromAxisAngle(YAX,it.ry);ps.set(it.x,Hs(it.x,it.wz)+it.dy,it.wz);sc.set(it.s,it.sy,it.s);f.im.setMatrixAt(i,mtx.compose(ps,qy,sc))}});if(dirty)f.im.instanceMatrix.needsUpdate=true}};
 
-          <details class="faq-item">
-            <summary>How are changes checked before they merge?</summary>
-            <p>
-              Tasks run in isolated git worktrees with per-turn checkpoints. Project test and lint
-              commands must exit <code>0</code> before a run becomes ready for review. You can inspect
-              the branch diff, rewind to a checkpoint, compare candidates, or merge through the queue.
-            </p>
-          </details>
+/* =========================================================
+   6. The pack
+   ========================================================= */
+const COATS=[ // most dingoes are ginger; the others are the sandy, black-and-tan and cream coats
+  {base:'#c98f58',cream:'#ecdcc0',dark:'#8a5a33',white:'#f2e9da',sock:.1},
+  {base:'#d8b384',cream:'#f1e6d2',dark:'#a97f52',white:'#f6efe2',sock:.07},
+  {base:'#2c2622',cream:'#c08d57',dark:'#191513',white:'#e9dcc6',sock:.05,points:true},
+  {base:'#bf804a',cream:'#e8d5b6',dark:'#7a4a28',white:'#f0e6d4',sock:.15},
+  {base:'#dcc59c',cream:'#efe2cb',dark:'#b8966a',white:'#f4ebdc',sock:.08}
+];
+const SHAPE=[ // small build differences: muzzle, ears, chest depth, neck girth, legs
+  {mz:1,ear:1,chest:.004,neck:.003,leg:1.01},
+  {mz:.94,ear:1.08,chest:-.006,neck:-.004,leg:1.035},
+  {mz:1.05,ear:.94,chest:.008,neck:.007,leg:.985},
+  {mz:1.03,ear:1.05,chest:-.002,neck:0,leg:1},
+  {mz:.92,ear:.97,chest:.002,neck:.004,leg:.965}
+];
+const SCALE=[1.05,.97,.97,.9,.9];
+const FORM=[ // per chapter: [x,z] for each dog
+  [[0,-1.3],[-1.5,0],[1.5,0],[-3,1.3],[3,1.3]],
+  [[0,-.4],[-2.5,0],[2.5,0],[-5,.4],[5,.4]],
+  [[0,-1.15],[-1.05,0],[1.05,0],[-2.1,1.15],[2.1,1.15]],
+  [[0,-3.2],[0,-1.6],[0,0],[0,1.55],[0,3.1]],
+  [[0,-1.5],[-1.15,-.15],[1.15,-.15],[-2.1,1.2],[2.1,1.2]]
+];
+const blobTex=(()=>{const c=document.createElement('canvas');c.width=c.height=128;const x=c.getContext('2d');const g=x.createRadialGradient(64,64,4,64,64,62);
+  g.addColorStop(0,'rgba(0,0,0,.36)');g.addColorStop(.55,'rgba(0,0,0,.12)');g.addColorStop(1,'rgba(0,0,0,0)');x.fillStyle=g;x.fillRect(0,0,128,128);return new THREE.CanvasTexture(c)})();
+let dogs=[];
+function makePack(){
+  const geo=buildDingoGeometry(1.45,false),fur=buildDingoGeometry(2.1,true);
+  dogs=COATS.map((coat,i)=>{
+    const bones={},list=[];
+    for(const[n,par,p]of BONES){const b=new THREE.Bone();b.name=n;const pp=par?BW[par]:[0,0,0];b.position.set(p[0]-pp[0],p[1]-pp[1],p[2]-pp[2]);if(par)bones[par].add(b);bones[n]=b;list.push(b)}
+    const g=new THREE.Group();g.rotation.order='YXZ';
+    const base=new THREE.SkinnedMesh(geo,furMat(coat,0,SHAPE[i]));base.add(bones.root);base.updateMatrixWorld(true);
+    const sk=new THREE.Skeleton(list);base.bind(sk);base.castShadow=true;base.receiveShadow=true;base.frustumCulled=false;g.add(base);
+    for(let s=1;s<=SHELLS;s++){const m=new THREE.SkinnedMesh(fur,furMat(coat,s/SHELLS,SHAPE[i]));m.bind(sk,base.bindMatrix);m.frustumCulled=false;m.receiveShadow=true;m.userData.s=s;g.add(m)}
+    for(const s of[-1,1]){const e=new THREE.Mesh(eyeGeo,eyeMat(s)),h=BW.head,q=inH([s*EYE[0],EYE[1],EYE[2]]);e.position.set(q[0],q[1]-h[1],q[2]-h[2]);e.scale.setScalar(HS);e.rotation.set(.04,-s*EYE_YAW,s*.13,'YXZ');bones.head.add(e)}
+    const nose=new THREE.Mesh(noseGeo,noseMat);nose.receiveShadow=true;bones.mz.add(nose);
+    const sp=SHAPE[i];bones.mz.scale.z=sp.mz;for(const S of'LR'){bones['ea'+S].scale.setScalar(sp.ear);bones['sh'+S].scale.setScalar(sp.leg);bones['hp'+S].scale.setScalar(sp.leg)}
+    g.scale.setScalar(SCALE[i]);scene.add(g);
+    const blob=new THREE.Mesh(new THREE.PlaneGeometry(1,1).rotateX(-Math.PI/2),new THREE.MeshBasicMaterial({map:blobTex,transparent:true,depthWrite:false,color:'#000'}));
+    blob.renderOrder=1;scene.add(blob);
+    const [x,z]=FORM[0][i];
+    return{i,g,bones,blob,x,z,vx:0,vz:0,yaw:0,p:Math.random(),f:2.05/Math.sqrt(SCALE[i])*rnd(.95,1.05),duty:rnd(.5,.56),lag:rnd(.02,.06),liftF:rnd(.06,.085),liftH:rnd(.045,.065),carry:rnd(-.32,-.18),tailH:rnd(-.22,-.08),down:[0,0,0,0],seed:rnd(0,100),sniff:0,earT:rnd(1,5),flick:0,earS:'L',sniffT:rnd(4,14),look:0,lookT:rnd(2,6),lookDir:0,pelvisY:bones.pelvis.position.y};
+  });
+}
 
-          <details class="faq-item">
-            <summary>Can I restrict what an agent is allowed to touch?</summary>
-            <p>
-              Yes. Choose Auto, Ask, or Read-only permission modes per session. Project rules define
-              tool policies, and optional OS sandboxing limits writes on macOS and Linux. For writable
-              Codex turns, Dingo checks exception requests against project shell rules and asks for
-              approval in the TUI or Web UI.
-            </p>
-          </details>
+/* footprints and dust */
+const PRINTS=170,prints=new THREE.InstancedMesh(new THREE.CircleGeometry(.032,8).rotateX(-Math.PI/2),new THREE.MeshBasicMaterial({color:'#5a2414',transparent:true,opacity:.3,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-2}),PRINTS);
+prints.frustumCulled=false;world.add(prints);
+const pr=Array.from({length:PRINTS},()=>({x:0,y:-99,z:0,a:0,age:9}));let prI=0;
+const ptsMat=(col,add)=>new THREE.ShaderMaterial({transparent:true,depthWrite:false,blending:add?THREE.AdditiveBlending:THREE.NormalBlending,uniforms:{uC:{value:new THREE.Color(col)},uS:{value:600},uL:{value:1}},
+  vertexShader:`attribute float aS;attribute float aA;varying float vA;uniform float uS;void main(){vec4 mv=modelViewMatrix*vec4(position,1.);gl_Position=projectionMatrix*mv;gl_PointSize=aS*uS/-mv.z;vA=aA;}`,
+  fragmentShader:`uniform vec3 uC;uniform float uL;varying float vA;void main(){float d=length(gl_PointCoord-.5);float a=smoothstep(.5,.0,d)*vA;if(a<.003)discard;gl_FragColor=vec4(uC*uL,a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+  }`});
+const mkPts=(n,col,add)=>{const g=new THREE.BufferGeometry(),pos=new Float32Array(n*3),a=new Float32Array(n),s=new Float32Array(n);
+  g.setAttribute('position',new THREE.BufferAttribute(pos,3));g.setAttribute('aA',new THREE.BufferAttribute(a,1));g.setAttribute('aS',new THREE.BufferAttribute(s,1));
+  const m=ptsMat(col,add),o=new THREE.Points(g,m);o.frustumCulled=false;scene.add(o);return{g,pos,a,s,m}};
+const DUST=170,dust=mkPts(DUST,'#c98a62',false),du=Array.from({length:DUST},()=>({x:0,y:-50,z:0,vx:0,vy:0,vz:0,age:9,life:1}));let duI=0;
+const MOTES=110,motes=mkPts(MOTES,'#ffd9a0',true),mo=Array.from({length:MOTES},()=>({x:rnd(-16,16),y:rnd(.3,5),z:rnd(-20,10),p:rnd(0,6.3),s:rnd(.03,.07)}));
+const step_=(x,z,yaw,off)=>{
+  const p=pr[prI];prI=(prI+1)%PRINTS;Object.assign(p,{x,z:z-off,y:Hs(x,z-off)+.012,a:yaw,age:0});
+  for(let k=0;k<2;k++){const q=du[duI];duI=(duI+1)%DUST;Object.assign(q,{x:x+rnd(-.05,.05),y:p.y+.02,z:z+rnd(-.04,.04),vx:rnd(-.2,.2),vy:rnd(.12,.4),vz:rnd(.05,.3),age:0,life:rnd(.8,1.6)})}
+};
 
-          <details class="faq-item">
-            <summary>What does Dingo need installed?</summary>
-            <p>
-              Dingo runs on macOS and Linux for arm64 and x86_64. You need at least one supported
-              coding CLI or provider configured. Creating pull requests with <code>dingo pr create</code>
-              requires an installed and authenticated GitHub CLI (<code>gh</code>).
-            </p>
-          </details>
-        </div>
-      </div>
-    </section>
-  </main>
+/* =========================================================
+   7. Chapters: camera, light and formation keyframes
+   ========================================================= */
+const V=(x,y,z)=>new THREE.Vector3(x,y,z),Cl=h=>new THREE.Color(h);
+const KF=[
+  {off:V(0,10.7,10.7),look:V(0,.3,-2.35),sun:V(-.45,.32,-.83),sunC:Cl('#ffc58f'),sunI:3.3,hs:Cl('#ffdcb8'),hg:Cl('#7a3320'),hi:1.2,haze:Cl('#e9b28c'),zen:Cl('#7f98c6'),night:0,exp:1,fog:[15,46],tc:'17:42'},
+  {off:V(0,14,6.2),look:V(0,0,-2.3),sun:V(-.5,.27,-.82),sunC:Cl('#ffbd84'),sunI:3.1,hs:Cl('#ffd5ac'),hg:Cl('#74301e'),hi:1.15,haze:Cl('#e7a982'),zen:Cl('#7890c2'),night:0,exp:1,fog:[20,62],tc:'18:05'},
+  {off:V(3.2,3.3,9.6),look:V(.8,.75,-1.6),sun:V(-.62,.09,-.78),sunC:Cl('#ff9658'),sunI:2.5,hs:Cl('#f3a77e'),hg:Cl('#5a2518'),hi:1,haze:Cl('#df8c63'),zen:Cl('#5d6ea3'),night:0,exp:.98,fog:[14,52],tc:'18:31'},
+  {off:V(9.2,1.5,1.2),look:V(0,1.75,-.2),sun:V(-.85,.21,-.48),sunC:Cl('#a9bcff'),sunI:1.15,hs:Cl('#3b4a78'),hg:Cl('#1b1626'),hi:.6,haze:Cl('#283250'),zen:Cl('#0a1128'),night:1,exp:1.32,fog:[12,72],tc:'20:14'},
+  {off:V(.85,.7,-7),look:V(-.75,.86,.2),sun:V(-.62,.3,-.72),sunC:Cl('#ffbfa3'),sunI:2.7,hs:Cl('#d2c0dc'),hg:Cl('#6a3a3c'),hi:1.1,haze:Cl('#e3b6ad'),zen:Cl('#7590c0'),night:.12,exp:1.12,fog:[7,40],tc:'05:58'}
+];
+const PZ=[.95,1.32,1.12,1.5,1.2];
+const START={off:V(0,1.15,6.6),look:V(0,1.7,-40)};
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <div class="footer-brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="20" height="20" focusable="false">
-            <path fill="currentColor" fill-rule="evenodd" d="M12 6.2Q13.6 6.2 14.8 6.4L18.2 1.8Q18.9 1 19.4 2L20.3 8.4L21.3 11.4Q21.6 12.4 20.8 13.4L18.9 15.2L15.3 19.1L12.7 21.6Q12 22.2 11.3 21.6L8.7 19.1L5.1 15.2L3.2 13.4Q2.4 12.4 2.7 11.4L3.7 8.4L4.6 2Q5.1 1 5.8 1.8L9.2 6.4Q10.4 6.2 12 6.2ZM6.1 4.1L5.6 8.3L8.2 7.3ZM17.9 4.1L18.4 8.3L15.8 7.3ZM7.6 11.6Q8.9 10.6 10.2 11.7Q8.9 12.9 7.6 11.6ZM16.4 11.6Q15.1 10.6 13.8 11.7Q15.1 12.9 16.4 11.6ZM10.4 15.7Q12 15 13.6 15.7L12 18.1Z"/>
-          </svg>
-        </span>
-        <div>
-          <p class="footer-name">Dingo</p>
-          <p class="footer-tagline">Local orchestration for coding CLIs.</p>
-        </div>
-      </div>
+/* tone-mapped fog colour: three applies fog after tone mapping, so it gets the same ACES curve here */
+const aces=(c,ex)=>{const r=c.r*ex/.6,g=c.g*ex/.6,b=c.b*ex/.6,m=(x,y,z,a,q,w)=>x*a+y*q+z*w,fit=v=>(v*(v+.0245786)-.000090537)/(v*(.983729*v+.432951)+.238081);
+  const R=fit(m(r,g,b,.59719,.35458,.04823)),G=fit(m(r,g,b,.076,.90834,.01566)),B=fit(m(r,g,b,.0284,.13383,.83777));
+  return[m(R,G,B,1.60475,-.53108,-.07367),m(R,G,B,-.10208,1.10813,-.00605),m(R,G,B,-.00327,-.07276,1.07602)].map(v=>clamp(v,0,1))};
 
-      <nav class="footer-nav" aria-label="Footer">
-        <a href="#features">Features</a>
-        <a href="#install">Install</a>
-        <a href="#quickstart">Quick start</a>
-        <a href="#faq">FAQ</a>
-      </nav>
+/* =========================================================
+   9. Layout and input
+   ========================================================= */
+let resized=true,W=1,Hh=1,fit=1,port=false,chap=0,chapS=0,intro=REDUCE?1:0,introT=0,mx=0,my=0,smx=0,smy=0;
+const resize=()=>{resized=true;W=stage.clientWidth;Hh=stage.clientHeight;renderer.setSize(W,Hh,false);
+  camera.aspect=W/Hh;camera.updateProjectionMatrix();port=camera.aspect<.8;
+  const tf=Math.tan(THREE.MathUtils.degToRad(camera.fov/2));fit=Math.max(1,(port?8.6:11)/(2*tf*camera.aspect)/13.6);
+  const s=Hh*renderer.getPixelRatio()/(2*tf);dust.m.uniforms.uS.value=s;motes.m.uniforms.uS.value=s};
+new ResizeObserver(resize).observe(stage);resize();
+addEventListener('pointermove',e=>{mx=e.clientX/innerWidth*2-1;my=e.clientY/innerHeight*2-1},{passive:true});
+// each section names its chapter; two sections in a row with the same one hold the scene while an app window passes
+const stops=[...story.querySelectorAll('[data-c]')].map(el=>({el,c:+el.dataset.c}));
+const readScroll=()=>{const y=stops.map(s=>s.el.getBoundingClientRect().top);let i=0;while(i<stops.length-1&&y[i+1]<=0)i++;
+  const n=Math.min(i+1,stops.length-1);chap=n===i?stops[i].c:lerp(stops[i].c,stops[n].c,clamp(-y[i]/(y[n]-y[i]),0,1))};
+let fastUntil=0;addEventListener('scroll',()=>{fastUntil=performance.now()+450;readScroll()},{passive:true});readScroll();
+let visible=true;new IntersectionObserver(es=>visible=es[0].isIntersecting).observe(story);
 
-      <div class="footer-legal">
-        <p>Dual-licensed under MIT or Apache-2.0, at your option.</p>
-        <p>dingo.baturella.com</p>
-      </div>
-    </div>
-  </footer>
+const kfAt=c=>{const i=Math.min(Math.floor(c),KF.length-2),f=ss(0,1,c-i);return[KF[i],KF[i+1],f]};
+const cv=new THREE.Color(),lookV=new THREE.Vector3(),posV=new THREE.Vector3(),offV=new THREE.Vector3();
+function applyChapter(c,dt){
+  const[a,b,f]=kfAt(c);
+  sun.color.copy(a.sunC).lerp(b.sunC,f);sun.intensity=lerp(a.sunI,b.sunI,f);
+  const sd=tmp.copy(a.sun).lerp(b.sun,f).normalize();sun.position.copy(sd).multiplyScalar(40);sun.target.position.set(0,0,0);SK.uSun.value.copy(sd);
+  hemi.color.copy(a.hs).lerp(b.hs,f);hemi.groundColor.copy(a.hg).lerp(b.hg,f);hemi.intensity=lerp(a.hi,b.hi,f);
+  cv.copy(a.haze).lerp(b.haze,f);SK.uHor.value.copy(cv);
+  SK.uZen.value.copy(a.zen).lerp(b.zen,f);SK.uNight.value=lerp(a.night,b.night,f);
+  renderer.toneMappingExposure=lerp(a.exp,b.exp,f);scene.fog.color.setRGB(...aces(cv,renderer.toneMappingExposure));
+  const nl=SK.uNight.value;dust.m.uniforms.uL.value=1-nl*.85;motes.m.uniforms.uL.value=1-nl*.6;
+  const e=ss(0,1,intro);
+  const pz=port?lerp(PZ[KF.indexOf(a)],PZ[KF.indexOf(b)],f):1;offV.copy(a.off).lerp(b.off,f).multiplyScalar(fit*pz);lookV.copy(a.look).lerp(b.look,f);
+  if(port){const hw=1-clamp(c,0,1),n=Math.hypot(offV.x,offV.z)||1,q=(1-hw)*1.5*fit;lookV.x*=.15;lookV.z*=lerp(1,1.35,hw);lookV.x-=offV.x/n*q;lookV.z-=offV.z/n*q;lookV.y+=1.1*fit*Math.max(0,1-Math.abs(c-3));lookV.x-=1.5*Math.max(0,1-Math.abs(c-2));}
+  posV.copy(lookV).add(offV);
+  posV.lerp(tmp.copy(START.off),1-e);lookV.lerp(START.look,1-e);
+  smx+=(mx-smx)*Math.min(1,dt*2);smy+=(my-smy)*Math.min(1,dt*2);
+  posV.x+=smx*.6*fit*e;posV.y-=smy*.3*fit*e;
+  camera.position.copy(posV);camera.lookAt(lookV);
+  scene.fog.near=lerp(lerp(a.fog[0],b.fog[0],f)*fit,40,1-e);scene.fog.far=lerp(lerp(a.fog[1],b.fog[1],f)*fit,150,1-e);
+  sky.position.copy(camera.position);
+  scrim.style.opacity=String(clamp(1-c*1.6,0,1));
+  const tc=KF[Math.round(c)].tc;if(tcEl.dataset.v!==tc){tcEl.dataset.v=tc;tcEl.textContent='Simpson Desert · '+tc}
+}
 
-  <script src="app.js" defer></script>
+/* =========================================================
+   10. Animation
+   ========================================================= */
+const SPEED=1.35;
+let off=0,T=0;
+const groundZ0=-40;
+/* legs in the sagittal plane (y,z): shoulder/hip, elbow/stifle, carpus/hock, ball of the foot, all from the rest pose */
+const LEGS={f:{S:'sh',E:'el',T:'wr',M:'pf'},h:{S:'hp',E:'st',T:'hk',M:'ph'}};
+for(const L of Object.values(LEGS)){for(const k of'SETM')L[k]=BW[L[k]+'R'].slice(1);
+  L.L1=Math.hypot(L.E[0]-L.S[0],L.E[1]-L.S[1]);L.L2=Math.hypot(L.T[0]-L.E[0],L.T[1]-L.E[1]);
+  L.a1=Math.atan2(L.E[0]-L.S[0],L.E[1]-L.S[1]);L.a2=Math.atan2(L.T[0]-L.E[0],L.T[1]-L.E[1])}
+/* the pastern tips forward over the planted toes: lean q(u) through stance, and where that puts the carpus or hock */
+const lean=(front,u)=>front?.12-.2*u-.46*u*u*u*u:.2-.4*u-.36*u*u*u;
+const roll=u=>ss(.72,1,u);
+const joint=(L,q,my,mz,k)=>{const y=(L.T[0]-L.M[0])*k,z=(L.T[1]-L.M[1])*k,c=Math.cos(q),s=Math.sin(q);return[my+y*c-z*s,mz+y*s+z*c]};
+const ik=(L,sy,sz,ty,tz,front,k)=>{ // two-bone IK, joint bends backward in front legs and forward in hind legs
+  let dy=ty-sy,dz=tz-sz,d=Math.hypot(dy,dz);const l1=L.L1*k,l2=L.L2*k,lo=Math.abs(l1-l2)+1e-3,hi=l1+l2-1e-3;
+  if(d>hi){dy*=hi/d;dz*=hi/d;d=hi}if(d<lo)d=lo;
+  const phi=Math.atan2(dy,dz),al=Math.acos(clamp((l1*l1+d*d-l2*l2)/(2*l1*d),-1,1));
+  let t1=phi+al,ez=sz+l1*Math.cos(t1);const t1b=phi-al,ezb=sz+l1*Math.cos(t1b);
+  if(front?ezb>ez:ezb<ez){t1=t1b;ez=ezb}
+  const ey=sy+l1*Math.sin(t1),t2=Math.atan2(sy+dy-ey,sz+dz-ez);
+  return[t1,t2];
+};
+const noise=(t,s)=>Math.sin(t+s)*.55+Math.sin(t*1.73+s*2.1)*.3+Math.sin(t*3.11+s*.7)*.15;
+// trot: diagonal pairs move together, hind lags its front partner slightly
+const FEET=[['L','f',0],['R','f',.5],['L','h',.5],['R','h',0]];
+function animateDog(d,dt,c){
+  const i=d.i,[a,b,f]=kfAt(c),ta=FORM[KF.indexOf(a)],tb=FORM[KF.indexOf(b)],sc=SCALE[i];
+  // behaviour: followers stop to sniff, then trot to catch up; everyone scans the horizon now and then
+  d.sniffT-=dt;if(d.sniffT<0&&i>0&&c<2.6){d.sniffT=rnd(9,20);d.sniffOn=rnd(1.6,2.8)}
+  if(d.sniffOn>0)d.sniffOn-=dt;d.sniff+=((d.sniffOn>0?1:0)-d.sniff)*Math.min(1,dt*2.2);
+  d.lookT-=dt;if(d.lookT<0){d.lookT=rnd(2.5,7);d.lookDir=Math.random()<.35?0:rnd(-.5,.5)}d.look+=(d.lookDir-d.look)*Math.min(1,dt*1.5);
+  const tx=lerp(ta[i][0],tb[i][0],f)+.3*noise(T*.13,d.seed),tz=lerp(ta[i][1],tb[i][1],f)+.38*noise(T*.17,d.seed*1.7)+(.3+.6*ss(.3,1,c))*d.sniff;
+  const Ks=2.6,Ds=3;
+  d.vx+=((tx-d.x)*Ks-d.vx*Ds)*dt;d.vz+=((tz-d.z)*Ks-d.vz*Ds)*dt;d.x+=d.vx*dt;d.z+=d.vz*dt;
+  const gs=Math.max(.2,Math.hypot(d.vx,SPEED-d.vz)),yawT=Math.atan2(-d.vx,SPEED-d.vz)+.05*noise(T*.5,d.seed*3);
+  d.yaw+=(yawT-d.yaw)*Math.min(1,dt*3);
+  // cadence follows ground speed; stance sweep is exactly what the ground moves, so planted feet never slide
+  const rel=clamp(gs/SPEED,.55,1.6),fr=d.f*Math.pow(rel,.55);
+  d.p=(d.p+dt*fr)%1;
+  const sweep=gs*d.duty/fr/sc;
+  const s=d.z-off,y=Hs(d.x,s),yf=Hs(d.x,s-.35*sc),yb=Hs(d.x,s+.35*sc);
+  d.g.position.set(d.x,y,d.z);d.g.rotation.set(Math.atan2(yf-yb,.7*sc)*.8,d.yaw,0);
+  d.blob.position.set(d.x,y+.015,d.z-.02);d.blob.scale.set(.62*sc,1,1.35*sc);d.blob.rotation.y=d.yaw;
+  const B=d.bones,P=d.p*Math.PI*2;
+  const rise=.465*(SHAPE[i].leg-1),bob=rise+.011*Math.cos(2*P)-.012*rel+.004*noise(T*.9,d.seed);
+  B.pelvis.position.y=d.pelvisY+bob;
+  B.pelvis.rotation.set(0,.035*Math.sin(P),.04*Math.sin(P));
+  B.spine.rotation.set(0,-.025*Math.sin(P),-.01*Math.sin(P));
+  B.chest.rotation.set(0,-.02*Math.sin(P),-.035*Math.sin(P));
+  const carry=d.carry+.06*noise(T*.4,d.seed*5);
+  B.neck.rotation.set(carry-1.22*d.sniff+.025*Math.cos(2*P+.5),d.look*.5,.03*Math.sin(P));
+  B.head.rotation.set(-.12-carry+.22*d.sniff-.04*Math.cos(2*P+.9)+.05*noise(T*.7,d.seed),d.look*.6,0);
+  // ears swing back a touch at the trot, follow the glance, and flick now and then
+  d.earT-=dt;if(d.earT<0){d.earT=rnd(1.5,6);d.earS=Math.random()<.5?'L':'R';d.flick=1}d.flick=Math.max(0,d.flick-dt*3.2);
+  for(const s of[-1,1]){const S=s<0?'L':'R',k=d.earS===S?Math.sin(d.flick*Math.PI*2)*d.flick:0;B['ea'+S].rotation.set(.16-.1*Math.abs(d.look)+.25*k,-s*.12-d.look*.35-s*.35*k,-s*.05)}
+  const tl=d.tailH+.08*noise(T*.35,d.seed*4);
+  B.t1.rotation.set(tl+.03*Math.cos(2*P),.18*Math.sin(P-.4)+.05*noise(T,d.seed),0);
+  B.t2.rotation.set(-.06,.15*Math.sin(P-1.1),0);B.t3.rotation.set(-.04,.12*Math.sin(P-1.8),0);B.t4.rotation.set(0,.1*Math.sin(P-2.5),0);
+  const sP=Math.sin(P),lk=SHAPE[i].leg; // hips cancel the body sway so planted feet stay put sideways as well
+  FEET.forEach(([S,k,o],n)=>{
+    const L=LEGS[k],front=k==='f',pl=(d.p+o+(front?0:d.lag))%1;
+    const z0=L.M[1]-sweep*.5,stand=u=>joint(L,lean(front,u),L.M[0]*lk+.016*roll(u),z0+sweep*u,lk);
+    let ty,tz,q,toe;
+    if(pl<d.duty){const u=pl/d.duty;[ty,tz]=stand(u);q=lean(front,u);toe=-q-.42*roll(u);if(!d.down[n]&&dt>0){d.down[n]=1;d.stepNow=n}}
+    else{const u=(pl-d.duty)/(1-d.duty),e=u*u*(3-2*u),a=stand(1),b=stand(0),q1=lean(front,1),q0=lean(front,0),up=Math.sin(Math.PI*Math.pow(u,.82));
+      ty=lerp(a[0],b[0],u)+(front?d.liftF:d.liftH)*up;tz=lerp(a[1],b[1],e);
+      q=lerp(q1,q0,e)-(front?1.15*Math.pow(up,1.2):.5*Math.sin(Math.PI*Math.min(1,u*1.25)));
+      toe=lerp(-q1-.42,-q0,e)-(front?.5:.35)*up;d.down[n]=0}
+    // shoulder blade and pelvis give a little: let the joint follow the foot a few centimetres
+    const sz=L.S[1]+clamp((tz-L.T[1])*(front?.36:.2),-.08,.08),sy=L.S[0]+bob;
+    const[t1,t2]=ik(L,sy,sz,ty,tz,front,lk),r1=-(t1-L.a1),r2=-(t2-L.a2),up=front?'sh':'hp';
+    B[up+S].rotation.set(r1,(front?.01:-.035)*sP,(front?.005:-.04)*sP);B[(front?'el':'st')+S].rotation.x=r2-r1;B[(front?'wr':'hk')+S].rotation.x=q-r2;B[(front?'pf':'ph')+S].rotation.x=toe;
+    B[up+S].position.z=BW[up+S][2]-BW[front?'chest':'pelvis'][2]+(sz-L.S[1]);
+  });
+  d.g.updateMatrixWorld(true);
+  if(d.stepNow!==undefined){const n=d.stepNow,[S,k]=FEET[n];B[(k==='f'?'pf':'ph')+S].getWorldPosition(tmp);step_(tmp.x,tmp.z-.02*sc,d.yaw,off);d.stepNow=undefined}
+}
+let lodK=-1;const lod=c=>{const k=(c<1.55||(c>2.6&&c<3.35)?0:1)+(c>2.4?2:0);if(k===lodK)return;lodK=k;for(const d of dogs){for(const m of d.g.children)if(m.userData.s)m.visible=k%2===1||m.userData.s===2;d.bones.head.traverse(o=>{if(o.geometry===eyeGeo)o.visible=k>1})}};
+function update(dt){lod(chapS);
+  T+=dt;UT.value=T;off+=SPEED*dt;UG.uOff.value=off;
+  ground.position.set(0,0,groundZ0+(off%groundCell));
+  updateFields(SPEED*dt,off);
+  chapS+=(chap-chapS)*Math.min(1,dt*2.6);
+  if(!REDUCE){introT+=dt*(chap>.05?5:1);intro=clamp((introT-.6)/4.2,0,1)}
+  for(const d of dogs)animateDog(d,dt,chapS);
+  for(let i=0;i<PRINTS;i++){const p=pr[i];p.age+=dt;const k=p.age<4?1-p.age/4:0;
+    qy.setFromAxisAngle(YAX,p.a);ps.set(p.x,p.y,p.z);sc.set(k*.9,1,k*1.25);prints.setMatrixAt(i,mtx.compose(ps,qy,sc))}
+  prints.instanceMatrix.needsUpdate=true;
+  for(let i=0;i<DUST;i++){const q=du[i];if(q.age>q.life){dust.a[i]=0;continue}q.age+=dt;q.vy-=.3*dt;q.x+=q.vx*dt;q.y+=q.vy*dt;q.z+=(q.vz+SPEED)*dt;
+    const k=q.age/q.life;dust.pos[i*3]=q.x;dust.pos[i*3+1]=q.y;dust.pos[i*3+2]=q.z;dust.a[i]=.16*(1-k)*Math.min(1,q.age*8);dust.s[i]=.1+k*.4}
+  for(let i=0;i<MOTES;i++){const m=mo[i];m.z+=SPEED*dt*.97;m.x+=Math.sin(T*.4+m.p)*.003;m.y+=Math.cos(T*.5+m.p)*.002;if(m.z>10){m.z-=30;m.x=rnd(-16,16)}
+    motes.pos[i*3]=m.x;motes.pos[i*3+1]=m.y;motes.pos[i*3+2]=m.z;motes.a[i]=(.35+.35*Math.sin(T*1.6+m.p*3))*(1-SK.uNight.value*.7);motes.s[i]=m.s}
+  for(const p of[dust,motes]){p.g.attributes.position.needsUpdate=p.g.attributes.aA.needsUpdate=p.g.attributes.aS.needsUpdate=true}
+}
+
+makePack();
+let last=performance.now();
+let odd=false;renderer.shadowMap.autoUpdate=false;
+const frame=now=>{
+  requestAnimationFrame(frame);
+  if(!visible)return void(last=now);
+  if(now-last<(now<fastUntil||intro<1?15:31))return;
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  if(REDUCE){if(Math.abs(chap-chapS)<1e-4&&now>1500&&!resized)return;resized=false;chapS=chap;update(0)}else update(dt);
+  applyChapter(chapS,dt);renderer.shadowMap.needsUpdate=(odd=!odd);renderer.render(scene,camera);
+};
+update(.016);applyChapter(0,.016);
+requestAnimationFrame(frame);
+}
+</script>
 </body>
 </html>

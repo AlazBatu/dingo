@@ -2442,6 +2442,28 @@ def check_agent_faces(page):
     page.emulate_media(reduced_motion="no-preference")
 
 
+def check_face_editor(page):
+    """Every part can be picked by hand, and a face never wears more than two accessories."""
+    part = lambda key: page.locator(f'.bot-look select[data-part="{key}"]')
+    more = page.locator(".bot-look-more")
+    expect(part("head")).to_be_hidden()
+    more.locator("summary").click()
+    for key in ["head", "coat", "earL", "earR", "hat", "eyewear", "neck", "ear"]:
+        expect(part(key)).to_be_visible()
+    for gone in ["Pencil", "Sprout", "Leaf"]:
+        expect(page.locator(".bot-look option", has_text=gone)).to_have_count(0)
+    for key in ["hat", "eyewear", "neck", "ear"]:
+        part(key).select_option("")
+    part("head").select_option("round")
+    part("earL").select_option("flop")
+    part("hat").select_option("beanie")
+    part("eyewear").select_option("round")
+    part("neck").select_option("scarf")
+    expect(part("hat")).to_have_value("")
+    expect(part("eyewear")).to_have_value("round")
+    expect(part("neck")).to_have_value("scarf")
+
+
 def check_bots_and_simple_mode(page):
     get = page.locator
     # Projects | Bots switch inside Advanced sidebar
@@ -2453,6 +2475,10 @@ def check_bots_and_simple_mode(page):
     expect(get("#bot-list")).to_contain_text("Scout")
     expect(get("#bot-list")).to_contain_text("Watchdog")
     assert page.url == "http://localhost/"
+    # The fixtures hold the colours from before Alpha and Watchdog traded faces.
+    for bot, color in {"alpha": "#2eb8a6", "watchdog": "#f2b43c", "hunter": "#4a9eff"}.items():
+        face = get(f"#bot-list .bot-row[data-bot-id='{bot}'] .dg-av").first
+        assert face.evaluate("n => n.style.getPropertyValue('--agent')") == color, bot
     # Simulate Alpha saving a profile while the user stays in the same chat.
     get("#bot-list .bot-row[data-bot-id='alpha']").click()
     expect(get("#bot-chat-empty")).to_contain_text("Alpha")
@@ -2469,9 +2495,20 @@ def check_bots_and_simple_mode(page):
     hunter = get("#bot-list .bot-row[data-bot-id='hunter']")
     hunter.hover()
     hunter.locator(".bot-row-edit").click()
+    check_face_editor(page)
     with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/bots")) as write:
         page.get_by_role("button", name="Save", exact=True).click()
     assert write.value.headers["x-dingo-editor"] == ACCESS_KEY
+    saved = write.value.post_data_json["profile"]["avatar"]
+    assert saved.startswith("face:round.flop.") and saved.count(".") == 8, saved
+    # A new bot starts with a random look and gets another one on every press.
+    page.click("#new-bot-btn")
+    looks = set()
+    for _ in range(4):
+        looks.add(get(".bot-modal-preview .dg-av svg").evaluate("n => n.outerHTML.replace(/dg-c-\\d+/g, '')"))
+        page.get_by_role("button", name="New random look").click()
+    assert len(looks) > 1, "the refresh button must change the face"
+    page.get_by_role("button", name="Cancel", exact=True).click()
     # Selecting a bot opens its dedicated direct bot chat (separate from project sessions)
     get("#bot-list .bot-row[data-bot-id='hunter']").click()
     expect(get("#bot-chat-empty")).to_be_visible()
@@ -4093,6 +4130,18 @@ def test_readable_text():
                 offenders.extend(f"{theme} {screen}: {line}" for line in page.evaluate(READABLE_TEXT))
 
             audit("chat")
+            # The open group keeps its state colors: teal for work, amber for what waits.
+            for tone, token in (("busy", "--accent-text"), ("need", "--amber")):
+                state = page.locator(f"#run-list .run-group.on .run-state.{tone}").first
+                same = state.evaluate("""(n, token) => {
+                    const probe = document.createElement('i');
+                    probe.style.color = `var(${token})`;
+                    n.append(probe);
+                    const want = getComputedStyle(probe).color;
+                    probe.remove();
+                    return getComputedStyle(n).color === want;
+                }""", token)
+                assert same, f"{theme}: .{tone} lost {token} in the open group"
             for tab in ("map", "timeline", "checks", "skills", "memory", "costs"):
                 page.click(f"#tab-{tab}")
                 audit(tab)
@@ -4100,6 +4149,17 @@ def test_readable_text():
             page.click("#memory-add-open-btn")
             audit("window")
             page.keyboard.press("Escape")
+            page.click("#sb-mode-bots")
+            page.click("#new-bot-btn")
+            audit("bot editor")
+            page.locator(".bot-look-more summary").click()
+            page.locator(".bot-look").scroll_into_view_if_needed()
+            audit("bot editor parts")
+            page.keyboard.press("Escape")
+            discard = page.get_by_role("button", name="Discard")
+            if discard.count():
+                discard.click()
+            page.click("#sb-mode-projects")
             page.click("#new-session-btn")
             audit("new session")
             page.click("#pick-model")

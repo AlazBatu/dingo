@@ -149,15 +149,15 @@ bundles are unsigned.
 
 ## Icons
 
-`desktop/icons/` contains the Dingo dingo-head mark generated from the same SVG
-path as the web UI favicon: PNG sizes used by Tauri, `icon.icns` (16–1024 px),
+`desktop/icons/` contains the logo, Alpha on a bright tile (`dingo.svg`, and
+`dingo-small.svg` for 24 px and below), rendered to the PNG sizes used by Tauri, `icon.icns` (16–1024 px),
 `icon.ico` (16–256 px) and Windows Store tile logos. Regenerate with:
 
 ```sh
 python3 desktop/scripts/generate_icons.py
 ```
 
-Requires Pillow.
+Requires Pillow, Playwright with Chromium, and macOS (`iconutil`).
 
 ## Verification
 
