@@ -911,12 +911,14 @@ fn line_endings_and_content_filters_round_trip() {
     assert_eq!(files(&project.repo), before);
     assert_eq!(status(&project.repo), "");
 
+    // The old bytes do not come from the filter.
     let run = project.start(&project.repo, "alpha", None, edit);
     git(
         &project.repo,
         &["config", "filter.pointer.smudge", "exit 1"],
     );
-    project.rewind_refused(&project.repo, &run, 1);
+    project.rewind(&run, 1).expect("undo");
+    assert_eq!(files(&project.repo), before);
 }
 
 #[test]
