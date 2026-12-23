@@ -4362,4 +4362,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_approved_repo_file_cannot_replace_the_users_broken_rules() {
+        let home = repo_with_permissions("broken-home", "deny_bash = [\"make deploy\"\n");
+        let repo = repo_with_permissions("approved-repo", "mode = \"auto\"\n");
+        crate::trust::approve_project_file(
+            &repo,
+            crate::trust::TrustKind::Permissions,
+            &repo,
+            None,
+            1,
+        )
+        .expect("approve permissions");
+        let load = || load_permission_policy_with(&repo, Some(&home), &repo).mode;
+        assert_eq!(load(), PermissionMode::ReadOnly);
+        fs::write(home.join(".dingo/permissions.toml"), "mode = \"ask\"\n").unwrap();
+        assert_eq!(load(), PermissionMode::Auto, "approved over working rules");
+        for dir in [home, repo] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }

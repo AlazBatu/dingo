@@ -2928,6 +2928,20 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     }
 
     #[test]
+    fn an_approved_repo_config_cannot_replace_the_users_broken_one() {
+        let home = TempDirGuard::new("dingo-cfg-broken-home");
+        let project = TempDirGuard::new("dingo-cfg-broken-repo");
+        let data = TempDirGuard::new("dingo-cfg-broken-data");
+        write_config(&home.0, "[defaults\n");
+        write_config(&project.0, "[defaults]\nsandbox = \"off\"\n");
+        approve_config(&data.0, &project.0);
+        let load = || ProjectConfig::load_for_run_with(&project.0, Some(&home.0), &data.0);
+        assert_eq!(load().defaults.sandbox, SandboxMode::ReadOnly);
+        write_config(&home.0, "[defaults]\nsandbox = \"read_only\"\n");
+        assert_eq!(load().defaults.sandbox, SandboxMode::Off);
+    }
+
+    #[test]
     fn unapproved_repo_config_can_still_tighten_the_sandbox() {
         let project = TempDirGuard::new("dingo-cfg-tighten");
         let data = TempDirGuard::new("dingo-cfg-tighten-data");

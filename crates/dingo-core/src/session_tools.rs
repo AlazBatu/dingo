@@ -765,4 +765,28 @@ mod tests {
         drop(scope);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn unsandboxed_project_tests_ask_even_when_bash_is_allowed() {
+        let cwd = std::env::temp_dir().join(format!("dingo-pt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("Cargo.toml"), "not a manifest").unwrap();
+        let answer = |mode, skips_prompts| {
+            let mut ctx = context();
+            ctx.data_dir = cwd.clone();
+            ctx.permission_policy.mode = mode;
+            ctx.permission_policy.allow = vec!["bash".into()];
+            ctx.permission_policy.allow_skips_prompts = skips_prompts;
+            let scope = register(&ctx, &cwd).unwrap();
+            call(&scope.0, "project_tests", &json!({}), &live_mode(None)).unwrap_err()
+        };
+        for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+            let err = answer(mode, false);
+            assert!(err.contains("denied by user"), "{mode}: {err}");
+        }
+        // `allow` in the user's own `ask` policy means: do not ask me about bash.
+        let err = answer(PermissionMode::Ask, true);
+        assert!(!err.contains("denied by user"), "{err}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 }
