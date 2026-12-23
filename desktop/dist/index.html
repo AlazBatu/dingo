@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,39 +8,42 @@
     <style>
       :root {
         color-scheme: light dark;
-        --bg: #f5f5f7;
-        --text: #1d1d1f;
-        --muted: #5f636b;
+        --bg: #efedeb;
+        --text: #1d1b19;
+        --muted: #605c57;
         --surface: #ffffff;
-        --line: rgb(0 0 0 / 9%);
+        --line: rgb(40 28 12 / 10%);
         --surface-shadow: 0 10px 30px rgb(0 0 0 / 7%), 0 1px 2px rgb(0 0 0 / 4%);
         --mark-shadow: 0 8px 20px rgb(120 92 12 / 22%);
         --spinner-track: rgb(28 25 20 / 16%);
-        --accent: #f5c542;
-        --accent-hover: #ffd75e;
-        --accent-press: #e7b62f;
-        --accent-text: #1c1914;
-        --focus: #0071e3;
+        --accent: #edae3b;
+        --accent-hover: #f2ba52;
+        --accent-press: #dfa030;
+        --accent-text: #281801;
+        --focus: #a06a0f;
         --hint-bg: rgb(0 0 0 / 3.5%);
-        --code-bg: #f7f7f9;
-        --code-text: #34363b;
+        --code-bg: #f8f6f5;
+        --code-text: #423f3b;
         --secondary-hover: rgb(0 0 0 / 4%);
       }
 
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #0f1115;
-          --text: #f2f4f8;
-          --muted: #a1a8b5;
-          --surface: #171a21;
-          --line: rgb(255 255 255 / 9%);
+          --accent: #f2c05f;
+          --accent-hover: #f9ce75;
+          --accent-press: #e5b04c;
+          --bg: #0c0c0b;
+          --text: #efeeec;
+          --muted: #a8a5a1;
+          --surface: #181817;
+          --line: rgb(255 248 238 / 8%);
           --surface-shadow: 0 16px 40px rgb(0 0 0 / 35%), 0 1px 2px rgb(0 0 0 / 30%);
           --mark-shadow: 0 10px 26px rgb(0 0 0 / 42%);
           --spinner-track: rgb(245 197 66 / 24%);
-          --focus: #6cb4ff;
+          --focus: #f3c46b;
           --hint-bg: rgb(255 255 255 / 4.5%);
-          --code-bg: #0d0f13;
-          --code-text: #c9d1dd;
+          --code-bg: #121211;
+          --code-text: #cac8c5;
           --secondary-hover: rgb(255 255 255 / 6%);
         }
       }
@@ -55,7 +58,7 @@
           :root {
             --muted: #d6dae2;
             --line: rgb(255 255 255 / 32%);
-            --focus: #a8d4ff;
+            --focus: #ffe0a3;
           }
         }
       }
@@ -294,7 +297,7 @@
         font-family:
           ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
           "Liberation Mono", monospace;
-        font-size: 11.5px;
+        font-size: 12px;
         line-height: 1.5;
         white-space: pre-wrap;
         overflow-wrap: anywhere;
@@ -359,27 +362,27 @@
       >
         <div class="status-row">
           <span class="spinner" aria-hidden="true"></span>
-          <p id="status" class="status">Dingo başlatılıyor…</p>
+          <p id="status" class="status">Starting Dingo…</p>
         </div>
       </section>
 
       <section id="error-view" class="error-view" role="alert" hidden>
-        <h2>Dingo başlatılamadı</h2>
+        <h2>Dingo could not start</h2>
         <p id="error-message" class="message"></p>
         <p id="error-hint" class="hint"></p>
         <div class="actions">
-          <button id="retry" class="primary" type="button">Yeniden Dene</button>
-          <button id="copy" class="secondary" type="button">Tanılamayı Kopyala</button>
+          <button id="retry" class="primary" type="button">Retry</button>
+          <button id="copy" class="secondary" type="button">Copy diagnostics</button>
         </div>
         <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
         <details id="details">
-          <summary>Teknik ayrıntılar</summary>
+          <summary>Technical details</summary>
           <pre id="diagnostics" tabindex="0"></pre>
         </details>
       </section>
 
       <noscript>
-        <p class="status">Bu ekranı kullanmak için JavaScript gerekli.</p>
+        <p class="status">This screen requires JavaScript.</p>
       </noscript>
     </main>
 
@@ -398,13 +401,13 @@
         const diagnosticsEl = document.getElementById("diagnostics");
 
         const STAGE_LABELS = {
-          locating: "Dingo CLI hazırlanıyor…",
-          starting: "Yerel sunucu başlatılıyor…",
-          waiting: "Arayüz hazırlanıyor…",
-          opening: "Arayüz açılıyor…",
+          locating: "Preparing Dingo CLI…",
+          starting: "Starting local server…",
+          waiting: "Preparing interface…",
+          opening: "Opening interface…",
         };
         const DEFAULT_HINT =
-          "Yeniden deneyin. Sorun sürerse teknik ayrıntıları kopyalayıp paylaşın.";
+          "Retry. If the problem persists, copy and share the technical details.";
 
         let pollSeq = 0;
         let copyText = "";
@@ -425,11 +428,11 @@
           if (internals && typeof internals.invoke === "function") {
             return internals.invoke(command);
           }
-          return Promise.reject(new Error("Tauri IPC kullanılamıyor."));
+          return Promise.reject(new Error("Tauri IPC is unavailable."));
         }
 
         function setStatusLabel(stage) {
-          const label = STAGE_LABELS[stage] || "Dingo başlatılıyor…";
+          const label = STAGE_LABELS[stage] || "Starting Dingo…";
           if (label !== lastStatusText) {
             lastStatusText = label;
             statusEl.textContent = label;
@@ -453,7 +456,7 @@
           }
           const log = typeof data.log === "string" ? data.log.trim() : "";
           if (log) {
-            parts.push("Sunucu çıktısı:\n" + log);
+            parts.push("Server output:\n" + log);
           }
           return parts.join("\n\n");
         }
@@ -465,7 +468,7 @@
           loadingViewEl.setAttribute("aria-busy", "false");
           errorViewEl.hidden = false;
           retryEl.disabled = false;
-          messageEl.textContent = data.message || "Bilinmeyen bir başlatma hatası oluştu.";
+          messageEl.textContent = data.message || "An unknown startup error occurred.";
           hintEl.textContent = data.hint || DEFAULT_HINT;
           hintEl.hidden = !hintEl.textContent;
 
@@ -474,7 +477,7 @@
           detailsEl.hidden = !copyText;
           detailsEl.open = false;
           copyEl.disabled = !copyText;
-          copyEl.textContent = "Tanılamayı Kopyala";
+          copyEl.textContent = "Copy diagnostics";
           copyStatusEl.textContent = "";
 
           if (!wasError) {
@@ -509,9 +512,9 @@
             ipcFailures += 1;
             if (ipcFailures >= 20) {
               showError({
-                message: "Uygulama arayüzüyle bağlantı kurulamadı.",
-                hint: "Uygulamayı kapatıp yeniden açın. Sorun sürerse yeniden yükleyin.",
-                diagnostics: ["Tauri IPC 20 denemede yanıt vermedi."],
+                message: "Could not connect to the app interface.",
+                hint: "Quit and reopen the app. If the problem persists, reinstall it.",
+                diagnostics: ["Tauri IPC did not respond after 20 attempts."],
               });
               return;
             }
@@ -576,8 +579,8 @@
           } catch (error) {
             const message = error && error.message ? error.message : String(error);
             showError({
-              message: "Dingo yeniden başlatılamadı: " + message,
-              hint: "Uygulamayı kapatıp yeniden açın.",
+              message: "Could not restart Dingo: " + message,
+              hint: "Quit and reopen the app.",
               diagnostics: [message],
             });
           }
@@ -592,10 +595,10 @@
           copyEl.disabled = false;
           window.clearTimeout(copyResetTimer);
           if (ok) {
-            copyStatusEl.textContent = "Tanılama panoya kopyalandı.";
+            copyStatusEl.textContent = "Diagnostics copied to clipboard.";
           } else {
             copyStatusEl.textContent =
-              "Panoya kopyalanamadı. Teknik ayrıntıları açıp metni seçerek kopyalayın.";
+              "Could not copy. Open Technical details, select the text and copy it.";
             detailsEl.open = true;
           }
           copyResetTimer = window.setTimeout(() => {

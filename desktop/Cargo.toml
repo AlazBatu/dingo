@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
-description = "Dingo masaüstü uygulaması (Tauri v2)"
+description = "Dingo desktop app (Tauri v2)"
 
 [build-dependencies]
 tauri-build = { version = "=2.8.0", features = [] }

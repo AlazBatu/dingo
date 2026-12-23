@@ -82,7 +82,7 @@ fn expected_bundled_path() -> Option<PathBuf> {
 
 fn diagnostics_lines(inner: &Inner) -> Vec<String> {
     let mut lines = vec![format!(
-        "Sürüm: {} ({}/{})",
+        "Version: {} ({}/{})",
         env!("CARGO_PKG_VERSION"),
         env::consts::OS,
         env::consts::ARCH
@@ -97,27 +97,25 @@ fn diagnostics_lines(inner: &Inner) -> Vec<String> {
         None => {
             let expected = expected_bundled_path()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| format!("yanında {}", binary_name()));
-            lines.push(format!(
-                "Dingo CLI: henüz bulunamadı (beklenen: {expected})"
-            ));
+                .unwrap_or_else(|| format!("{} next to the app", binary_name()));
+            lines.push(format!("Dingo CLI: not found yet (expected: {expected})"));
         }
     }
 
     if let Some(url) = &inner.web_url {
-        lines.push(format!("Açılan adres: {url}"));
+        lines.push(format!("Opened URL: {url}"));
     } else if let Some(port) = inner.port {
-        lines.push(format!("Sunucu adresi: {}", web_url(port)));
+        lines.push(format!("Server URL: {}", web_url(port)));
     }
 
     if let Some(dir) = &inner.working_dir {
-        lines.push(format!("Çalışma dizini: {}", dir.display()));
+        lines.push(format!("Working directory: {}", dir.display()));
     }
 
     match &inner.git {
         Some(git) => lines.push(format!("Git: {}", git.display())),
         None if inner.path_env.is_some() => {
-            lines.push("Git: PATH içinde bulunamadı".to_owned());
+            lines.push("Git: not found in PATH".to_owned());
         }
         None => {}
     }
@@ -236,10 +234,7 @@ fn launch(
     {
         set_stage(shared, generation, "opening");
         let url = normalize_web_url(&raw_url).map_err(|error| {
-            Failure::new(
-                error,
-                "DINGO_WEB_URL değerini kontrol edin veya geliştirme için bu değişkeni kaldırın.",
-            )
+            Failure::new(error, "Check DINGO_WEB_URL, or unset it for development.")
         })?;
         update_attempt(shared, generation, |inner| {
             inner.web_url = Some(url.clone());
@@ -277,8 +272,8 @@ fn launch(
 
     let port = select_web_port(DEFAULT_WEB_PORT, WEB_PORT_SCAN_ATTEMPTS).map_err(|error| {
         Failure::new(
-            format!("Boş bir yerel port bulunamadı: {error}"),
-            "Diğer uygulamaları kapatıp yeniden deneyin.",
+            format!("No free local port found: {error}"),
+            "Close other apps and retry.",
         )
     })?;
     update_attempt(shared, generation, |inner| {
@@ -300,8 +295,8 @@ fn launch(
     if let Some(mut pipe) = guard.child_mut().stdin.take() {
         writeln!(pipe, "{key}").map_err(|_| {
             Failure::new(
-                "Bot düzenleme oturumu başlatılamadı.".to_owned(),
-                "Dingo sürümünü kontrol edin.".to_owned(),
+                "Could not start the bot editing session.".to_owned(),
+                "Check your Dingo version.".to_owned(),
             )
         })?;
     }
@@ -375,18 +370,18 @@ fn launch(
                 .map(|value| format!(" ({value})"))
                 .unwrap_or_default();
             Err(Failure::new(
-                format!("Dingo web sunucusu başlamadan kapandı{reason}."),
-                "Teknik ayrıntılardaki sunucu çıktısını inceleyin. Sorun sürerse Dingo'yu \
-                 yeniden başlatın veya `dingo doctor` çıktısını kontrol edin.",
+                format!("Dingo web server exited before it was ready{reason}."),
+                "Check the server output in Technical details. If the problem persists, restart \
+                 Dingo or run `dingo doctor`.",
             ))
         }
         WaitOutcome::TimedOut => Err(Failure::new(
             format!(
-                "Dingo web sunucusu {} saniye içinde http://127.0.0.1:{port}/ adresinde yanıt vermedi.",
+                "Dingo web server did not respond at http://127.0.0.1:{port}/ within {} seconds.",
                 WAIT_TIMEOUT.as_secs()
             ),
-            "Yeniden deneyin. Sorun sürerse diğer Dingo süreçlerini kapatın ve teknik \
-             ayrıntıları paylaşın.",
+            "Retry. If the problem persists, close other Dingo processes and share the \
+             technical details.",
         )),
     }
 }
@@ -399,20 +394,17 @@ fn attempt_is_current(shared: &Shared, generation: u64) -> bool {
 fn navigate_to(app: &tauri::AppHandle, url: &str) -> Result<(), Failure> {
     let parsed = tauri::Url::parse(url).map_err(|error| {
         Failure::new(
-            format!("Açılacak adres ayrıştırılamadı: {error}"),
-            "Adresi kontrol edip yeniden deneyin.",
+            format!("Could not parse the URL to open: {error}"),
+            "Check the URL and retry.",
         )
     })?;
-    let window = app.get_webview_window("main").ok_or_else(|| {
-        Failure::new(
-            "Ana Dingo penceresi bulunamadı.",
-            "Uygulamayı kapatıp yeniden açın.",
-        )
-    })?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| Failure::new("Main Dingo window not found.", "Quit and reopen the app."))?;
     window.navigate(parsed).map_err(|error| {
         Failure::new(
-            format!("Dingo arayüzü açılamadı: {error}"),
-            "Uygulamayı kapatıp yeniden açın. Sorun sürerse teknik ayrıntıları paylaşın.",
+            format!("Could not open the Dingo interface: {error}"),
+            "Quit and reopen the app. If the problem persists, share the technical details.",
         )
     })
 }
@@ -450,7 +442,7 @@ fn main() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("Dingo masaüstü uygulaması oluşturulamadı");
+        .expect("failed to build the Dingo desktop app");
 
     app.run(move |_app_handle, event| {
         if matches!(
@@ -474,7 +466,7 @@ mod tests {
         assert!(starting.contains("\"starting\""));
         assert!(starting.contains("\"stage\":\"locating\""));
         assert!(starting.contains("\"diagnostics\""));
-        assert!(starting.contains("Sürüm:"));
+        assert!(starting.contains("Version:"));
 
         {
             let mut inner = lock_inner(&shared);
@@ -498,7 +490,7 @@ mod tests {
         assert!(failed.contains("boom"));
         assert!(failed.contains("try again"));
         assert!(failed.contains("sqlite error: disk full"));
-        assert!(failed.contains("uygulamaya gömülü"));
+        assert!(failed.contains("bundled with the app"));
     }
 
     #[test]
