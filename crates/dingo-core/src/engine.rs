@@ -462,9 +462,12 @@ pub enum EngineError {
 }
 
 /// Recovers direct CLI runs stuck in active non-terminal statuses (`running`, `verifying`,
-/// `reviewing`) whose recorded OS process is no longer alive or whose heartbeat expired.
+/// `reviewing`) whose recorded OS process is no longer alive or whose heartbeat expired, and
+/// `queued` runs that nothing will start any more.
 pub fn recover_stale_direct_runs(store: &SqliteStore) -> Result<Vec<String>, StoreError> {
-    store.recover_stale_direct_runs(DEFAULT_STALE_HEARTBEAT_MS)
+    let mut recovered = store.recover_stale_direct_runs(DEFAULT_STALE_HEARTBEAT_MS)?;
+    recovered.extend(store.recover_unstarted_runs(DEFAULT_STALE_HEARTBEAT_MS)?);
+    Ok(recovered)
 }
 
 /// RAII guard that records the executing process PID and refreshes `heartbeat_at_ms`

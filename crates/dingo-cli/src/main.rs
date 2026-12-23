@@ -4299,10 +4299,10 @@ fn handle_delete(
         RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
     ) {
         return Err(format!(
-            "run '{}' is active ({}); cancel it first with `dingo cancel {}`",
+            "run '{}' is active ({}); {}",
             run.display_name(),
             run.status.as_str(),
-            &run.id[..run.id.len().min(8)]
+            dingo_core::store::HOW_TO_STOP_A_RUN
         ));
     }
 
