@@ -174,6 +174,16 @@ pub fn resolve_cli_binary(name: &str) -> PathBuf {
         .unwrap_or(found)
 }
 
+/// A command that asks the CLI `name` about itself, such as its version, login or models. It
+/// starts in the user's home, so that no repository's settings take part in the answer.
+pub fn probe_command(name: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(resolve_cli_binary(name));
+    if let Some(home) = crate::config::user_home_dir().filter(|home| home.is_dir()) {
+        cmd.current_dir(home);
+    }
+    cmd
+}
+
 fn cli_name_candidates(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {

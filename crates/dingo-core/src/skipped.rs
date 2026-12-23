@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::cli_settings::held_back;
 use crate::config::ProjectConfig;
 use crate::hooks::{HooksConfig, SkippedProjectHooks};
 use crate::mcp::{discover_runnable_mcp_servers_with, SkippedMcpServer};
@@ -14,6 +15,9 @@ use crate::trust::{check_trust, printable, TrustDecision, TrustKind};
 /// repository picks both, and agents read the notice.
 const MAX_NAMED_SERVERS: usize = 5;
 const MAX_NAME_CHARS: usize = 32;
+/// The same for the files behind a vendor CLI's settings, which only `dingo doctor` names.
+const MAX_NAMED_FILES: usize = 5;
+const MAX_FILE_NAME_CHARS: usize = 80;
 
 /// Why a file or MCP server is not used as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub enum Subject {
     McpServer(String),
     /// A file that lists MCP servers, the repository's or the user's, as messages name it.
     McpFile(&'static str),
+    /// What the repository sets for one vendor CLI.
+    Cli(TrustKind),
 }
 
 impl Subject {
@@ -42,6 +48,7 @@ impl Subject {
             Self::File(kind) => kind.project_file().unwrap_or_default(),
             Self::McpServer(name) => name,
             Self::McpFile(file) => file,
+            Self::Cli(kind) => kind.as_str(),
         }
     }
 }
@@ -139,6 +146,26 @@ fn mcp_notice(servers: &[SkippedMcpServer]) -> Option<String> {
 pub fn skipped_in(project_root: &Path, home_dir: Option<&Path>, data_dir: &Path) -> Vec<Skipped> {
     let (mut found, servers) = find(project_root, home_dir, data_dir);
     found.extend(servers.iter().map(Skipped::from));
+    found.extend(TrustKind::VENDOR_CLIS.into_iter().filter_map(|kind| {
+        let held = held_back(kind, project_root, project_root, Some(data_dir))?;
+        let mut names: Vec<String> = held
+            .files
+            .iter()
+            .take(MAX_NAMED_FILES)
+            .map(|name| clip(&printable(name), MAX_FILE_NAME_CHARS))
+            .collect();
+        if let Some(more @ 1..) = held.files.len().checked_sub(names.len()) {
+            names.push(format!("{more} more"));
+        }
+        Some(Skipped {
+            subject: Subject::Cli(kind),
+            effect: match names.as_slice() {
+                [] => held.effect().to_owned(),
+                names => format!("{} ({})", held.effect(), names.join(", ")),
+            },
+            reason: held.reason,
+        })
+    }));
     found
 }
 
@@ -237,7 +264,12 @@ fn effect_of(
             crate::maintenance::load_maintenance_config(project_root).err(),
             "its checks do not run".to_owned(),
         ),
-        TrustKind::Mcp | TrustKind::Skill => (None, String::new()),
+        TrustKind::Mcp
+        | TrustKind::Skill
+        | TrustKind::Claude
+        | TrustKind::OpenCode
+        | TrustKind::Codex
+        | TrustKind::Agy => (None, String::new()),
     }
 }
 

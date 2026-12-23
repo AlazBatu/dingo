@@ -25,6 +25,7 @@ use clap::{Args, Parser, Subcommand};
 use dingo_core::adapter::{
     adapter_for_with_model_effort, AgentEvent, CliKind, EVENT_SCHEMA_VERSION,
 };
+use dingo_core::cli_settings;
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
@@ -1075,9 +1076,10 @@ enum TrustAction {
     /// `DINGO_RUN_ID`: it stops an agent that follows a hint, not one that unsets the variable.
     Approve {
         /// Artifact kind: hook, config, permissions, schedules, or maintenance (the project's
-        /// .dingo/hooks.toml, config.toml, and so on), mcp, or skill.
+        /// .dingo/hooks.toml, config.toml, and so on), mcp, skill, or claude, opencode, codex, or
+        /// agy (all that the project sets for that CLI).
         kind: String,
-        /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
+        /// MCP server name for `mcp`, file path for `skill`; the other kinds take none.
         target: Option<String>,
         /// Project root the approval binds to (defaults to the current directory).
         #[arg(long)]
@@ -1088,9 +1090,10 @@ enum TrustAction {
     },
     /// Remove a recorded approval.
     Revoke {
-        /// Artifact kind: hook, config, permissions, schedules, maintenance, mcp, or skill.
+        /// Artifact kind: hook, config, permissions, schedules, maintenance, mcp, skill, claude,
+        /// opencode, codex, or agy.
         kind: String,
-        /// MCP server name for `mcp`, file path for `skill`; the file kinds take none.
+        /// MCP server name for `mcp`, file path for `skill`; the other kinds take none.
         target: Option<String>,
         /// Project root the approval is bound to (defaults to the current directory).
         #[arg(long)]
@@ -6144,8 +6147,12 @@ fn parse_trust_kind(raw: &str) -> Result<TrustKind, String> {
         "maintenance" | "maintenance.toml" => Ok(TrustKind::Maintenance),
         "mcp" | "mcps" | "mcp-server" | "mcp_server" => Ok(TrustKind::Mcp),
         "skill" | "skills" => Ok(TrustKind::Skill),
+        "claude" => Ok(TrustKind::Claude),
+        "opencode" => Ok(TrustKind::OpenCode),
+        "codex" => Ok(TrustKind::Codex),
+        "agy" => Ok(TrustKind::Agy),
         other => Err(format!(
-            "invalid trust kind '{other}'; expected hook, config, permissions, schedules, maintenance, mcp, or skill"
+            "invalid trust kind '{other}'; expected hook, config, permissions, schedules, maintenance, mcp, skill, claude, opencode, codex, or agy"
         )),
     }
 }
@@ -6173,6 +6180,15 @@ fn trust_key(
         let root = project.clone().unwrap_or_else(|| cwd.to_path_buf());
         fs::canonicalize(&root).unwrap_or(root)
     };
+    if TrustKind::VENDOR_CLIS.contains(&kind) {
+        return match target {
+            None => Ok((Some(project_root()), cli_settings::TRUST_PATH.to_owned())),
+            Some(target) => Err(format!(
+                "{0} approvals take no path (got '{target}'); they cover all that the project sets for {0}",
+                kind.as_str()
+            )),
+        };
+    }
     match (kind.project_file(), kind, target) {
         (Some(file), _, None) => Ok((Some(project_root()), file.to_owned())),
         (Some(file), _, Some(target)) => Err(format!(
@@ -6281,6 +6297,26 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                     );
                     (covered, entry.map_err(|e| e.to_string())?)
                 }
+                (kind, Some(project)) if TrustKind::VENDOR_CLIS.contains(&kind) => {
+                    let (cli, name) = (kind.as_str(), printable_path(&project));
+                    let settings = cli_settings::RepoSettings::read(kind, &project)
+                        .map_err(|e| format!("cannot approve {}", trust::printable(&e)))?;
+                    if settings.is_empty() {
+                        return Err(format!(
+                            "{name} sets nothing for {cli} that needs an approval"
+                        ));
+                    }
+                    let entry = trust::approve_trust(
+                        data_dir,
+                        kind,
+                        Some(&project),
+                        &path,
+                        &settings.approval_content(),
+                        label,
+                        now_ms(),
+                    );
+                    (settings.describe(), entry.map_err(|e| e.to_string())?)
+                }
                 (TrustKind::Mcp, Some(project)) => {
                     let cfg = dingo_core::mcp::find_server(&project, &path)
                         .map_err(|e| format!("{e} in {}", printable_path(&project)))?;
@@ -6332,7 +6368,8 @@ fn handle_trust(cwd: &Path, data_dir: &Path, action: TrustAction) -> Result<Exit
                     "Not covered: the contents of scripts and programs these commands start. They can change without a new approval."
                 );
             }
-            let target = kind.project_file().is_none().then_some(entry.path.as_str());
+            let target =
+                matches!(kind, TrustKind::Mcp | TrustKind::Skill).then_some(entry.path.as_str());
             println!(
                 "Not what you reviewed? Run `{}` from {}.",
                 trust::trust_command(data_dir, "revoke", kind, target),

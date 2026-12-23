@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::cli_settings::held_back_for_run;
 use crate::config::{EffortLevel, TimeoutsConfig};
 use crate::permissions::{ApprovalRequest, PermissionMode};
 use crate::process::{
@@ -672,6 +673,39 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
     Ok(cmd)
 }
 
+/// Makes `claude` read no settings, skills, commands or agents of the repository. That drops
+/// CLAUDE.md as well, so it is added back as the instructions of an extra directory, from which
+/// Claude Code loads nothing else while the `project` source is off.
+fn leave_out_claude_repo_settings(cmd: &mut Command, working_dir: &std::path::Path) {
+    cmd.args(["--setting-sources", "user", "--add-dir"])
+        .arg(working_dir)
+        .env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+}
+
+/// Makes `opencode` read no configuration of the repository. It also skips AGENTS.md and
+/// CLAUDE.md then, which the role instructions carry already. The first name wins over the
+/// second, so a value from the user's environment must not stay in place.
+fn leave_out_opencode_repo_settings(cmd: &mut Command) {
+    cmd.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1");
+}
+
+/// Makes `codex` treat the repository as untrusted. Codex leaves the repository's settings out
+/// of `codex exec` by itself until the user trusts it, but `app-server` marks it as trusted, for
+/// good, when a turn may write. An explicit level stops that and overrules a level it saved
+/// earlier. Every directory with settings of its own is looked up separately.
+fn leave_out_codex_repo_settings(cmd: &mut Command, working_dir: &std::path::Path) {
+    let untrusted: Vec<String> = crate::cli_settings::codex_project_dirs(working_dir)
+        .iter()
+        .map(|dir| {
+            let key = serde_json::json!(dir.to_string_lossy());
+            format!(r#"{key}={{trust_level="untrusted"}}"#)
+        })
+        .collect();
+    cmd.arg("-c")
+        .arg(format!("projects={{{}}}", untrusted.join(",")));
+}
+
 /// MCP servers handed to an external CLI. Repo servers the user has not approved for this
 /// project are left out, as the native MCP pool refuses them; [`crate::skipped`] reports them.
 fn runnable_mcp_servers(
@@ -830,6 +864,9 @@ impl CliAdapter for ClaudeAdapter {
             .arg(&mcp_json)
             .arg("--settings")
             .arg(CLAUDE_RUN_SETTINGS);
+        if held_back_for_run(CliKind::Claude, &request.working_dir).is_some() {
+            leave_out_claude_repo_settings(&mut cmd, &request.working_dir);
+        }
 
         if let Some(ctx) = crate::tools::current_run_context() {
             cmd.arg("--permission-mode").arg(match cli_mode(&ctx) {
@@ -1044,6 +1081,9 @@ impl CliAdapter for OpenCodeAdapter {
                     &mcp_servers,
                 ),
             );
+        if held_back_for_run(CliKind::OpenCode, &request.working_dir).is_some() {
+            leave_out_opencode_repo_settings(&mut cmd);
+        }
         if let Some(ctx) = crate::tools::current_run_context() {
             match cli_mode(&ctx) {
                 PermissionMode::Auto => {
@@ -1230,6 +1270,11 @@ impl CliAdapter for AgyAdapter {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
+        // agy runs the repository's hooks, MCP servers and plugins without asking when it
+        // prints, and neither an option, a setting nor its trust list stops that.
+        if let Some(held) = held_back_for_run(CliKind::Agy, &request.working_dir) {
+            return Err(AdapterError::ExecutionFailed(held.notice()));
+        }
         let has_resume = resume_session_id
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
@@ -1411,6 +1456,9 @@ impl CliAdapter for CodexAdapter {
         cmd.current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if held_back_for_run(CliKind::Codex, &request.working_dir).is_some() {
+            leave_out_codex_repo_settings(&mut cmd, &request.working_dir);
+        }
 
         if let Some(context) = &ctx {
             if context.approval_handler.is_some() {

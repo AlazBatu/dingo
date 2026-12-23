@@ -68,7 +68,7 @@ fn is_shim_block(inside_run: bool, shimmed: bool, exit_code: Option<i32>) -> boo
 fn probe_cli_version(binary: &str, args: &[&str]) -> DoctorCheck {
     let inside_run = std::env::var_os("DINGO_RUN_ID").is_some();
     let shimmed = crate::cli_shims::SHIMMED_CLIS.contains(&binary);
-    let mut cmd = Command::new(crate::cli_shims::resolve_cli_binary(binary));
+    let mut cmd = crate::cli_shims::probe_command(binary);
     cmd.args(args);
     match crate::process::command_output(cmd) {
         Ok(out) if out.status.success() => {
@@ -205,6 +205,7 @@ fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> Doc
         Subject::McpServer(name) => ("mcp", approve(TrustKind::Mcp, Some(name))),
         // Its servers are approved one by one, once it can be read.
         Subject::McpFile(_) => ("mcp", String::new()),
+        Subject::Cli(kind) => ("approval", approve(*kind, None)),
     };
     let (detail, hint) = match &skipped.reason {
         Reason::NotApproved => (format!("present but not approved; {effect}"), approve),
@@ -219,7 +220,11 @@ fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> Doc
     };
     DoctorCheck {
         category: category.to_owned(),
-        name: crate::trust::printable(skipped.subject.name()),
+        name: match &skipped.subject {
+            // The CLI itself has a check under its bare name.
+            Subject::Cli(kind) => format!("{} repository settings", kind.as_str()),
+            subject => crate::trust::printable(subject.name()),
+        },
         status: if skipped.effect.is_empty() {
             DoctorStatus::Ok
         } else {
