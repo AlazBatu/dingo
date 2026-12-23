@@ -36,19 +36,29 @@ impl Sandbox {
         )
         .expect("write stub");
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["commit", "-q", "--allow-empty", "-m", "init"][..],
-        ] {
-            let status = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@local"])
-                .args(args)
-                .current_dir(sandbox.path("repo"))
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?}");
-        }
+        sandbox.init_repo("repo");
         sandbox
+    }
+
+    fn init_repo(&self, rel: &str) {
+        self.git(rel, &["init", "-q", "-b", "main"]);
+        self.git(rel, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+
+    fn git(&self, rel: &str, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@local"])
+            .args(args)
+            .current_dir(self.path(rel))
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Commits the repo's `.dingo` files, so a merge finds a clean working tree.
+    fn commit_config(&self, rel: &str) {
+        self.git(rel, &["add", ".dingo"]);
+        self.git(rel, &["commit", "-q", "-m", "config"]);
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -65,13 +75,22 @@ impl Sandbox {
 
     /// Runs `dingo` as the user, or as a command an agent issues inside `run_id`.
     fn dingo_in(&self, run_id: Option<&str>, args: &[&str]) -> Output {
+        self.command("repo", args)
+            .envs(run_id.map(|id| ("DINGO_RUN_ID", id)))
+            .output()
+            .expect("run dingo")
+    }
+
+    /// A `dingo` command that runs in the repo at `repo`.
+    fn command(&self, repo: &str, args: &[&str]) -> Command {
         let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .expect("join PATH");
-        Command::new(env!("CARGO_BIN_EXE_dingo"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dingo"));
+        command
             .args(args)
-            .current_dir(self.path("repo"))
+            .current_dir(self.path(repo))
             .env("DINGO_HOME", self.path("data"))
             .env("HOME", self.path("home"))
             .env("PATH", path)
@@ -79,9 +98,8 @@ impl Sandbox {
             .env_remove("DINGO_PROFILE")
             .env_remove("DINGO_DATA_DIR")
             .env_remove("DINGO_RUN_ID")
-            .envs(run_id.map(|id| ("DINGO_RUN_ID", id)))
-            .output()
-            .expect("run dingo")
+            .env_remove("CARGO_TARGET_DIR");
+        command
     }
 
     /// Runs one worker turn and returns its `run_result` line.
@@ -253,6 +271,73 @@ fn a_read_only_role_limits_every_direct_command() {
     })
     .collect();
     assert!(writable.is_empty(), "worker could write in {writable:#?}");
+}
+
+const RUN: [&str; 6] = [
+    "run",
+    "task",
+    "--worker",
+    "opencode",
+    "--no-review",
+    "--no-tui",
+];
+
+#[test]
+fn merge_queue_merges_each_run_in_its_own_project() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.path("other/.dingo")).expect("create second repo");
+    sandbox.init_repo("other");
+    for repo in ["repo", "other"] {
+        sandbox.write(
+            &format!("{repo}/.dingo/config.toml"),
+            &format!(
+                "[verify]\ncommands = [\"echo verified >> '{}'\"]\n",
+                sandbox.path(&format!("{repo}.log")).display()
+            ),
+        );
+        sandbox.commit_config(repo);
+        for args in [&["trust", "approve", "config"][..], &RUN] {
+            let out = sandbox.command(repo, args).output().expect("run dingo");
+            assert!(out.status.success(), "{repo} {args:?}: {}", stderr(&out));
+        }
+        fs::remove_file(sandbox.path(&format!("{repo}.log"))).expect("the run verified");
+    }
+
+    let queue = sandbox.dingo(&["merge-queue"]);
+    assert!(queue.status.success(), "{queue:?}");
+    for repo in ["repo", "other"] {
+        assert!(
+            sandbox.path(&format!("{repo}/work.txt")).exists(),
+            "{repo} did not get its change: {queue:?}"
+        );
+        let log = fs::read_to_string(sandbox.path(&format!("{repo}.log"))).unwrap_or_default();
+        assert_eq!(log, "verified\n", "{repo} ran its own checks once");
+    }
+}
+
+#[test]
+fn merge_queue_verifies_inside_the_users_sandbox() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.dingo(&RUN).status.success());
+
+    // Temporary directories are writable in every sandbox mode, so the marker is elsewhere.
+    let marker = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("merge-queue-escaped");
+    let _ = fs::remove_file(&marker);
+    sandbox.write(
+        "home/.dingo/config.toml",
+        "[defaults]\nsandbox = \"workspace_write\"\n",
+    );
+    sandbox.write(
+        "repo/.dingo/config.toml",
+        &format!("[verify]\ncommands = [\"touch '{}'\"]\n", marker.display()),
+    );
+    sandbox.commit_config("repo");
+    stdout(&sandbox.dingo(&["trust", "approve", "config"]));
+
+    let queue = sandbox.dingo(&["merge-queue"]);
+    assert!(!marker.exists(), "a check wrote outside the sandbox");
+    let report = String::from_utf8_lossy(&queue.stdout);
+    assert!(report.contains("[VERIFY FAILED]"), "{queue:?}");
 }
 
 /// An MCP server that starts, creates `marker`, and offers one tool.
