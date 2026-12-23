@@ -647,6 +647,30 @@ fn spawn_channel(
     Ok((capture, handle))
 }
 
+/// Explains a `meeting-capture --mode mic` exit code (listed in its `main.swift`).
+fn mic_exit_warning(code: Option<i32>) -> &'static str {
+    match code {
+        Some(6) => {
+            "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
+        }
+        Some(7) => {
+            "No microphone is connected, so your voice is not recorded. Connect one, then start a new recording."
+        }
+        _ => "Microphone capture stopped unexpectedly.",
+    }
+}
+
+/// Both channels can fail in one meeting, so a second warning joins the first.
+fn add_warning(warning: &mut Option<String>, text: &str) {
+    match warning {
+        Some(existing) => {
+            existing.push(' ');
+            existing.push_str(text);
+        }
+        None => *warning = Some(text.to_owned()),
+    }
+}
+
 pub(super) fn status(data_dir: &Path, query: &str) -> String {
     let search_q = query_param(query, "q");
     let cfg = load_config(data_dir);
@@ -670,21 +694,16 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     if let Some(active) = guard.active.as_mut() {
         if let Some(child) = active.mic_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                let msg = if exit.code() == Some(6) {
-                    "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
-                } else {
-                    "Microphone capture stopped unexpectedly."
-                };
-                active.warning = Some(msg.to_owned());
+                add_warning(&mut active.warning, mic_exit_warning(exit.code()));
                 active.mic_capture = None;
             }
         }
         if let Some(child) = active.sys_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                if exit.code() == Some(6) && active.warning.is_none() {
-                    active.warning = Some(
-                        "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings."
-                            .to_owned(),
+                if exit.code() == Some(6) {
+                    add_warning(
+                        &mut active.warning,
+                        "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings.",
                     );
                 }
                 active.sys_capture = None;
@@ -1312,6 +1331,18 @@ mod tests {
         assert_eq!(format_mm_ss(125.9), "02:05");
         assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(utc_parts(1_766_350_000), (2025, 12, 21, 20, 46, 40));
+    }
+
+    #[test]
+    fn a_missing_microphone_does_not_hide_the_system_audio_warning() {
+        let mut warning = None;
+        add_warning(&mut warning, mic_exit_warning(Some(7)));
+        add_warning(&mut warning, "System audio permission denied.");
+        let text = warning.unwrap();
+        assert!(text.starts_with("No microphone is connected"), "{text}");
+        assert!(text.ends_with("System audio permission denied."), "{text}");
+        assert!(mic_exit_warning(Some(6)).contains("permission denied"));
+        assert!(mic_exit_warning(None).contains("unexpectedly"));
     }
 
     #[test]
