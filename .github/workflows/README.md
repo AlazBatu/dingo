@@ -61,7 +61,7 @@ Inputs:
 - Root Rust workspace and the standalone desktop workspace (`desktop/Cargo.lock`
   is used with `--locked`).
 - Rust stable >= 1.92 for Tauri v2.
-- Tauri CLI v2 (`cargo install tauri-cli --version "^2" --locked`, installed by the workflow).
+- Tauri CLI v2 (the published build, pinned in `scripts/ci/install_tauri_cli.py`, installed by the workflow).
 - Linux: `build-essential`, `curl`, `file`, `libayatana-appindicator3-dev`,
   `librsvg2-dev`, `libssl-dev`, `libwebkit2gtk-4.1-dev`, `libxdo-dev`,
   `patchelf`, `wget` (Ubuntu 24.04 package names, installed by the workflow).

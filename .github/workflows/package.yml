@@ -87,8 +87,9 @@ jobs:
           workspaces: |
             . -> target
             desktop -> desktop/target
+            desktop/tinyasr-helper -> desktop/tinyasr-helper/target
       - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
+        run: python scripts/ci/install_tauri_cli.py
       - name: Prepare build metadata
         id: prep
         run: >

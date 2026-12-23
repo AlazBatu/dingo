@@ -18,6 +18,10 @@ Always install local release builds with:
 - Rust changes: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - Web UI (`crates/dingo-cli/src/web/index.html`) changes: `python3 crates/dingo-cli/tests/workspace.py` (no `innerHTML` anywhere in `index.html`).
 
+## Releases
+
+Follow `.claude/skills/release/SKILL.md` for every release: it lists what has to change (version, README, pictures, site, GitHub page) and in which order. `python3 scripts/release.py check` fails when a place names another version.
+
 ## Interface Work
 
 `DESIGN.md` is the quality standard for every screen. Read it before you touch the UI, and work to it, not to the code that happens to be there.

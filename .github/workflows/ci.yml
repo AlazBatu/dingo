@@ -111,5 +111,9 @@ jobs:
         run: python -m pip install "PyYAML>=6,<7"
       - name: Test workflows and CI helper logic
         run: python scripts/ci/test_ci_helpers.py
+      - name: Every place names the same version
+        run: python scripts/release.py check
+      - name: Test the release script
+        run: python scripts/ci/test_release.py
       - name: Test the macOS/Linux installer
         run: python scripts/ci/test_install_sh.py
