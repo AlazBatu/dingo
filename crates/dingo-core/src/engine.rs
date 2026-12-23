@@ -3086,6 +3086,7 @@ pub fn execute_queued_run_with_routing(
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
         &home,
+        &options.data_dir,
         &config.defaults.sandbox_extra_writable,
         config.defaults.sandbox,
     );
@@ -3609,6 +3610,7 @@ pub fn continue_run(
     let home = crate::config::user_home_dir().unwrap_or_default();
     let extra_writable = crate::sandbox::extra_writable_paths(
         &home,
+        &options.data_dir,
         &config.defaults.sandbox_extra_writable,
         config.defaults.sandbox,
     );

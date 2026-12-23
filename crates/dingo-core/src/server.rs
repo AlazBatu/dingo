@@ -4229,6 +4229,7 @@ fn merge_project_runs(
         .map(|home| {
             crate::sandbox::extra_writable_paths(
                 &home,
+                data_dir,
                 &config.defaults.sandbox_extra_writable,
                 config.defaults.sandbox,
             )
