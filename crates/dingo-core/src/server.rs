@@ -4702,14 +4702,11 @@ fn execute_delete(
         ));
     }
 
-    let is_shared = if let Some(ref wt) = run.worktree_path {
-        store
-            .list_runs(10_000)
-            .map_err(|err| err.to_string())?
-            .iter()
-            .any(|other| other.id != run.id && other.worktree_path.as_ref() == Some(wt))
-    } else {
-        false
+    let is_shared = match &run.worktree_path {
+        Some(wt) => store
+            .is_worktree_shared(&run.id, wt)
+            .map_err(|err| err.to_string())?,
+        None => false,
     };
     crate::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
