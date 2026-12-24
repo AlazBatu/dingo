@@ -2214,10 +2214,11 @@ fn load_commits_message(data_dir: &Path, run_id: &str, limit: usize) -> ServerMe
         .unwrap_or(&run.project_root);
     let capped = limit.clamp(1, 50);
     let count_arg = format!("-n{capped}");
-    let out = std::process::Command::new("git")
-        .args(["log", &count_arg, "--stat", "--decorate", "--oneline"])
-        .current_dir(dir)
-        .output();
+    let out = crate::workspace::git_command().and_then(|mut git| {
+        git.args(["log", &count_arg, "--stat", "--decorate", "--oneline"])
+            .current_dir(dir)
+            .output()
+    });
     let commits = match out {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -4364,7 +4365,8 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let output = std::process::Command::new("git")
+    let output = crate::workspace::git_command()
+        .ok()?
         .args(args)
         .current_dir(dir)
         .output()

@@ -543,11 +543,12 @@ pub(crate) fn cli_binary_on_path(name: &str) -> bool {
     resolved != Path::new(name)
 }
 
-fn env_or_keychain_present(env_var: &str, provider: &str) -> bool {
-    let in_env = std::env::var(env_var)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    in_env || crate::providers::read_provider_api_key(provider).is_some()
+fn in_env(env_var: &str) -> bool {
+    std::env::var(env_var).is_ok_and(|value| !value.trim().is_empty())
+}
+
+fn has_api_key(env_var: &str, provider: &str) -> bool {
+    in_env(env_var) || crate::providers::read_provider_api_key(provider).is_some()
 }
 
 fn has_claude_credentials_file() -> bool {
@@ -613,7 +614,7 @@ fn probe_claude_cli_auth() -> ProviderAuthState {
             return ProviderAuthState::available(kind, "Claude CLI logged in");
         }
     }
-    if has_claude_credentials_file() || env_or_keychain_present("ANTHROPIC_API_KEY", "anthropic") {
+    if has_claude_credentials_file() || in_env("ANTHROPIC_API_KEY") {
         ProviderAuthState::available(kind, "Claude credentials found")
     } else {
         ProviderAuthState::unavailable(
@@ -621,6 +622,27 @@ fn probe_claude_cli_auth() -> ProviderAuthState {
             "Claude CLI is not logged in",
             Some("run `claude auth login` or configure a fallback backend".to_owned()),
         )
+    }
+}
+
+fn agy_login() -> Result<(), String> {
+    match crate::providers::resolve_antigravity_token() {
+        Ok(_) => return Ok(()),
+        Err(err) if cfg!(target_os = "macos") => return Err(err.to_string()),
+        Err(_) => {}
+    }
+    // Its token can be read on macOS only. Elsewhere, listing models needs the login.
+    let mut cmd = crate::cli_shims::probe_command("agy");
+    cmd.arg("models");
+    cmd.env_remove("DINGO_RUN_ID");
+    let options = crate::process::RunCommandOptions {
+        wall_timeout: Some(Duration::from_secs(6)),
+        ..crate::process::RunCommandOptions::default()
+    };
+    match crate::process::run_command_capture(cmd, &options, None) {
+        Ok(out) if out.success() && !out.stdout.trim().is_empty() => Ok(()),
+        Ok(_) => Err("`agy models` lists no models".to_owned()),
+        Err(err) => Err(format!("`agy models` did not run: {err}")),
     }
 }
 
@@ -652,8 +674,8 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
                     Some("install Antigravity CLI and run `agy login`".to_owned()),
                 );
             }
-            match crate::providers::resolve_antigravity_token() {
-                Ok(_) => ProviderAuthState::available(kind, "agy CLI and login ready"),
+            match agy_login() {
+                Ok(()) => ProviderAuthState::available(kind, "agy CLI and login ready"),
                 Err(err) => ProviderAuthState::unavailable(
                     kind,
                     format!("agy CLI is not logged in: {err}"),
@@ -685,7 +707,8 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
             let auth_file = user_home_dir()
                 .map(|home| home.join(".codex").join("auth.json").is_file())
                 .unwrap_or(false);
-            if auth_file || env_or_keychain_present("OPENAI_API_KEY", "openai") {
+            // Dingo hands a stored key to its own API client only, never to a CLI.
+            if auth_file || in_env("OPENAI_API_KEY") {
                 ProviderAuthState::available(kind, "codex CLI login found")
             } else {
                 ProviderAuthState::unavailable(
@@ -696,57 +719,57 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
             }
         }
         CliKind::OpenAi => {
-            if env_or_keychain_present("OPENAI_API_KEY", "openai") {
+            if has_api_key("OPENAI_API_KEY", "openai") {
                 ProviderAuthState::available(kind, "OpenAI API key configured")
             } else {
                 ProviderAuthState::unavailable(
                     kind,
                     "OPENAI_API_KEY is missing",
-                    Some("set OPENAI_API_KEY or configure a fallback backend".to_owned()),
+                    Some("store a key with `/key openai <api-key>`, set OPENAI_API_KEY or configure a fallback backend".to_owned()),
                 )
             }
         }
         CliKind::OpenRouter => {
-            if env_or_keychain_present("OPENROUTER_API_KEY", "openrouter") {
+            if has_api_key("OPENROUTER_API_KEY", "openrouter") {
                 ProviderAuthState::available(kind, "OpenRouter API key configured")
             } else {
                 ProviderAuthState::unavailable(
                     kind,
                     "OPENROUTER_API_KEY is missing",
-                    Some("set OPENROUTER_API_KEY or configure a fallback backend".to_owned()),
+                    Some("store a key with `/key openrouter <api-key>`, set OPENROUTER_API_KEY or configure a fallback backend".to_owned()),
                 )
             }
         }
         CliKind::DeepSeek => {
-            if env_or_keychain_present("DEEPSEEK_API_KEY", "deepseek") {
+            if has_api_key("DEEPSEEK_API_KEY", "deepseek") {
                 ProviderAuthState::available(kind, "DeepSeek API key configured")
             } else {
                 ProviderAuthState::unavailable(
                     kind,
                     "DEEPSEEK_API_KEY is missing",
-                    Some("set DEEPSEEK_API_KEY or configure a fallback backend".to_owned()),
+                    Some("store a key with `/key deepseek <api-key>`, set DEEPSEEK_API_KEY or configure a fallback backend".to_owned()),
                 )
             }
         }
         CliKind::Anthropic => {
-            if env_or_keychain_present("ANTHROPIC_API_KEY", "anthropic") {
+            if has_api_key("ANTHROPIC_API_KEY", "anthropic") {
                 ProviderAuthState::available(kind, "Anthropic API key configured")
             } else {
                 ProviderAuthState::unavailable(
                     kind,
                     "ANTHROPIC_API_KEY is missing",
-                    Some("set ANTHROPIC_API_KEY or configure a fallback backend".to_owned()),
+                    Some("store a key with `/key anthropic <api-key>`, set ANTHROPIC_API_KEY or configure a fallback backend".to_owned()),
                 )
             }
         }
         CliKind::Refuseless => {
-            if env_or_keychain_present("REFUSELESS_API_KEY", "refuseless") {
+            if has_api_key("REFUSELESS_API_KEY", "refuseless") {
                 ProviderAuthState::available(kind, "Refuseless API key configured")
             } else {
                 ProviderAuthState::unavailable(
                     kind,
                     "REFUSELESS_API_KEY is missing",
-                    Some("set REFUSELESS_API_KEY or configure a fallback backend".to_owned()),
+                    Some("store a key with `/key refuseless <api-key>`, set REFUSELESS_API_KEY or configure a fallback backend".to_owned()),
                 )
             }
         }
