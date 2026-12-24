@@ -571,7 +571,13 @@ mod tests {
         let Some(home) = crate::test_home::enter(name) else {
             return;
         };
-        for key in ["NVM_DIR", "FNM_DIR", "PNPM_HOME", "MISE_DATA_DIR", "ASDF_DATA_DIR"] {
+        for key in [
+            "NVM_DIR",
+            "FNM_DIR",
+            "PNPM_HOME",
+            "MISE_DATA_DIR",
+            "ASDF_DATA_DIR",
+        ] {
             std::env::remove_var(key);
         }
         for dir in [

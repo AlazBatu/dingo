@@ -149,6 +149,8 @@ pub enum NoRepo {
     /// `/usr/bin/git` is there, but only to ask for Apple's command line developer tools.
     AppleToolsMissing,
     NotARepo,
+    /// Not a repository either, and `git init` would be bad advice.
+    HomeFolder,
     NoCommit,
     /// Git refused the folder for another reason, in its own words.
     Refused(String),
@@ -164,6 +166,9 @@ impl NoRepo {
                 .to_owned(),
             Self::NotARepo => {
                 "this folder is not a Git repository. Run `git init` and make a commit".to_owned()
+            }
+            Self::HomeFolder => {
+                "this is your home folder, not a Git repository. Open a project folder".to_owned()
             }
             Self::NoCommit => {
                 "this Git repository has no commit yet. Make a first commit".to_owned()
@@ -219,7 +224,7 @@ pub fn git_is_apple_stub() -> bool {
 }
 
 /// A `git` command, or an error when git would only open Apple's install dialog.
-pub(crate) fn git_command() -> std::io::Result<Command> {
+pub fn git_command() -> std::io::Result<Command> {
     if git_is_apple_stub() {
         let missing = "git needs Apple's command line developer tools";
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing));
@@ -295,6 +300,10 @@ fn find_repo_root(dir: &Path) -> Result<PathBuf, NoRepo> {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("not a git repository") {
+        let home = crate::config::user_home_dir().and_then(|home| home.canonicalize().ok());
+        if home.is_some() && dir.canonicalize().ok() == home {
+            return Err(NoRepo::HomeFolder);
+        }
         return Err(NoRepo::NotARepo);
     }
     let why = stderr.lines().next().unwrap_or_default();
