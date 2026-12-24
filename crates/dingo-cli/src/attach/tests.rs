@@ -93,10 +93,6 @@ fn parse_input_routes_commands_and_follow_ups() {
         }
     );
     assert_eq!(
-        parse_input_action("/filter", Some("r1"), root, CliKind::OpenCode),
-        InputAction::CycleFilter
-    );
-    assert_eq!(
         parse_input_action("/quit", Some("r1"), root, CliKind::OpenCode),
         InputAction::Quit
     );
@@ -211,7 +207,6 @@ fn parse_input_routes_commands_and_follow_ups() {
         InputAction::Follow {
             run_id: "r1".to_owned(),
             prompt: "add edge case".to_owned(),
-            draft: FollowDraft::Chat,
         }
     );
     assert_eq!(
@@ -228,83 +223,19 @@ fn parse_input_routes_commands_and_follow_ups() {
 }
 
 #[test]
-fn session_tree_nests_children_below_parent_and_guards_cycles() {
-    fn mk_run(id: &str, parent: Option<&str>) -> RunRecord {
-        RunRecord {
-            routing: None,
-            bot_id: None,
-            bot_revision_id: None,
-            project_id: None,
-            trigger: None,
-            id: id.to_owned(),
-            project_root: PathBuf::from("/tmp/repo"),
-            parent_run_id: parent.map(str::to_owned),
-            role_name: if parent.is_some() {
-                "worker".to_owned()
-            } else {
-                "orchestrator".to_owned()
-            },
-            prompt: id.to_owned(),
-            worker: CliKind::Claude,
-            reviewer: None,
-            status: RunStatus::Running,
-            merge_policy: dingo_core::workspace::MergePolicy::ManualApproval,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            session_id: None,
-            compacted_context: None,
-            context_used: None,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-            summary: None,
-            error: None,
-            worktree_path: None,
-            branch_name: None,
-            base_branch: None,
-            name: Some(format!("N-{id}")),
-        }
-    }
-
-    let runs = vec![
-        mk_run("c1", Some("p1")),
-        mk_run("p2", None),
-        mk_run("p1", None),
-        mk_run("gc1", Some("c1")),
-        mk_run("cyc_a", Some("cyc_b")),
-        mk_run("cyc_b", Some("cyc_a")),
-    ];
-    let tree = build_session_tree(&runs);
-    let mapped: Vec<(&str, usize)> = tree
-        .iter()
-        .map(|r| (runs[r.run_idx].id.as_str(), r.depth))
-        .collect();
-    assert_eq!(
-        mapped,
-        vec![
-            ("p2", 0),
-            ("p1", 0),
-            ("c1", 1),
-            ("gc1", 2),
-            ("cyc_a", 0),
-            ("cyc_b", 1),
-        ]
-    );
-}
-
-#[test]
 fn consecutive_system_notices_stay_on_separate_lines() {
     let mut entries = Vec::new();
     for text in ["[warning] one", "[warning] two"] {
         let text = text.to_owned();
         push_agent_event(&mut entries, "system", &AgentEvent::TextDelta { text });
     }
-    let shown: Vec<String> = render_chat_entries(&entries, RoleFilter::All)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(shown, ["  • [warning] one", "  • [warning] two"]);
+    assert_eq!(
+        entries,
+        [ChatEntry::AgentText {
+            role: "system".to_owned(),
+            text: "[warning] one\n[warning] two".to_owned(),
+        }]
+    );
 }
 
 #[test]
@@ -340,49 +271,6 @@ fn consecutive_text_deltas_merge_into_single_flowing_entry() {
             text: "Hello world!\nSecond line.".to_owned(),
         }
     );
-}
-
-#[test]
-fn role_filter_cycles_and_matches_chat_entries() {
-    let worker_msg = ChatEntry::AgentText {
-        role: "worker".to_owned(),
-        text: "hi".to_owned(),
-    };
-    let reviewer_msg = ChatEntry::AgentText {
-        role: "reviewer".to_owned(),
-        text: "ok".to_owned(),
-    };
-    let verify_msg = ChatEntry::Verify {
-        command: "cargo test".to_owned(),
-        exit_code: 0,
-        passed: true,
-    };
-
-    let f = RoleFilter::All;
-    assert!(f.matches(&worker_msg));
-    assert!(f.matches(&reviewer_msg));
-    assert!(f.matches(&verify_msg));
-    assert_eq!(f.label(), "All");
-
-    let f = f.next();
-    assert_eq!(f, RoleFilter::Worker);
-    assert_eq!(f.label(), "Hunter");
-    assert!(f.matches(&worker_msg));
-    assert!(!f.matches(&reviewer_msg));
-    assert!(!f.matches(&verify_msg));
-
-    let f = f.next();
-    assert_eq!(f, RoleFilter::Reviewer);
-    assert_eq!(f.label(), "Watchdog");
-    assert!(f.matches(&reviewer_msg));
-    assert!(!f.matches(&worker_msg));
-
-    let f = f.next();
-    assert_eq!(f, RoleFilter::Verify);
-    assert_eq!(f.label(), "Verify");
-    assert!(f.matches(&verify_msg));
-    assert!(!f.matches(&worker_msg));
-    assert_eq!(f.next(), RoleFilter::All);
 }
 
 #[test]
@@ -430,11 +318,7 @@ fn parses_plan_and_cancel_commands() {
     );
     assert_eq!(
         parse_input_action("/map", Some("r1"), root, CliKind::Claude),
-        InputAction::ToggleSubagentPane
-    );
-    assert_eq!(
-        parse_input_action("/sidebar", Some("r1"), root, CliKind::Claude),
-        InputAction::ToggleSidebar
+        InputAction::ShowAgents
     );
     assert_eq!(
         parse_input_action("/workflows", Some("r1"), root, CliKind::Claude),
@@ -707,421 +591,6 @@ for line in sys.stdin:
     let _ = fs::remove_dir_all(&data_dir);
 }
 
-fn graph_run(
-    id: &str,
-    name: &str,
-    role: &str,
-    parent: Option<&str>,
-    status: RunStatus,
-) -> RunRecord {
-    RunRecord {
-        routing: None,
-        bot_id: None,
-        bot_revision_id: None,
-        project_id: None,
-        trigger: None,
-        id: id.to_owned(),
-        project_root: PathBuf::from("/tmp/repo"),
-        parent_run_id: parent.map(str::to_owned),
-        role_name: role.to_owned(),
-        prompt: format!("task for {name}"),
-        worker: CliKind::ClaudeOauth,
-        reviewer: None,
-        status,
-        merge_policy: dingo_core::workspace::MergePolicy::ManualApproval,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        session_id: None,
-        compacted_context: None,
-        context_used: None,
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        summary: None,
-        error: None,
-        worktree_path: None,
-        branch_name: None,
-        base_branch: None,
-        name: Some(name.to_owned()),
-    }
-}
-
-fn assert_lines_fit(lines: &[Line<'static>], width: usize) {
-    use unicode_width::UnicodeWidthStr;
-    for line in lines {
-        let text = line.to_string();
-        let actual = UnicodeWidthStr::width(text.as_str());
-        assert!(
-            actual <= width,
-            "line width {actual} exceeds {width}: {text:?}"
-        );
-    }
-}
-
-#[test]
-fn collects_and_renders_2d_subagent_graph_with_live_activity() {
-    let runs = vec![
-        graph_run(
-            "root-1",
-            "Atlas",
-            "orchestrator",
-            None,
-            RunStatus::Completed,
-        ),
-        graph_run(
-            "child-1",
-            "Kestrel",
-            "planner",
-            Some("root-1"),
-            RunStatus::Completed,
-        ),
-        graph_run(
-            "child-2",
-            "Zephyr",
-            "worker",
-            Some("root-1"),
-            RunStatus::Running,
-        ),
-    ];
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 1).expect("root & desc");
-    assert_eq!(root_idx, 0);
-    assert_eq!(desc, vec![(1, 1), (2, 1)]);
-
-    let active = HashSet::from(["child-2".to_owned()]);
-    let activity = HashMap::from([("child-2".to_owned(), "edit".to_owned())]);
-    let rendered = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 1, 0, 80);
-    assert_lines_fit(&rendered, 80);
-    let text: Vec<String> = rendered.iter().map(|l| l.to_string()).collect();
-    let joined = text.join("\n");
-    assert!(joined.contains("Atlas"), "{joined}");
-    assert!(joined.contains(" · Alpha"), "{joined}");
-    assert!(joined.contains("Kestrel"), "{joined}");
-    assert!(joined.contains(" · Scout"), "{joined}");
-    assert!(joined.contains("Zephyr"), "{joined}");
-    assert!(joined.contains(" · Hunter"), "{joined}");
-    assert!(joined.contains("[edit]"), "{joined}");
-    assert!(joined.contains("task for Zephyr"), "{joined}");
-    assert!(joined.contains("claude-oauth"), "{joined}");
-    assert!(joined.contains("▶ "), "{joined}");
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line_text(line).contains("Zephyr") && line_text(line).contains('┃')),
-        "selected card must use the thick border"
-    );
-}
-
-#[test]
-fn agent_map_respects_narrow_and_wide_width_without_overflow() {
-    let mut root = graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running);
-    root.branch_name = Some("main/agent-map".to_owned());
-    let mut child = graph_run(
-        "child",
-        "LongSubagentCallsignName",
-        "worker",
-        Some("root"),
-        RunStatus::Running,
-    );
-    child.prompt =
-        "refactor the colored terminal agent map renderer so every card fits narrow panes cleanly"
-            .to_owned();
-    child.branch_name = Some("feature/agent-map".to_owned());
-    child.routing = Some(dingo_core::config::RoleModelConfig {
-        worker: Some(CliKind::OpenCode),
-        model: Some("deepseek-v4.1".to_owned()),
-        effort: None,
-    });
-    let mut sibling = graph_run(
-        "sibling",
-        "Kestrel",
-        "reviewer",
-        Some("root"),
-        RunStatus::Completed,
-    );
-    sibling.branch_name = Some("review/kestrel".to_owned());
-
-    let runs = vec![root, child, sibling];
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
-    let active = HashSet::from(["child".to_owned()]);
-    let activity = HashMap::from([("child".to_owned(), "read".to_owned())]);
-
-    for width in [28usize, 36, 40, 80] {
-        let rendered =
-            render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, width);
-        assert_lines_fit(&rendered, width);
-        assert!(!rendered.is_empty());
-    }
-    let narrow = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 28);
-    let narrow_text = narrow.iter().map(line_text).collect::<Vec<_>>().join("\n");
-    assert!(
-        narrow_text.contains('…') || narrow_text.contains("..."),
-        "narrow cards must truncate with an ellipsis: {narrow_text}"
-    );
-    let wide = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 80);
-    let wide_text = wide.iter().map(line_text).collect::<Vec<_>>().join("\n");
-    assert!(
-        wide_text.contains("feature/agent-map"),
-        "wide cards show the branch name: {wide_text}"
-    );
-    assert!(
-        wide_text.contains("opencode/deepseek-v4.1"),
-        "wide cards show the worker/model label: {wide_text}"
-    );
-}
-
-#[test]
-fn agent_map_selection_highlights_accent_border_and_marker() {
-    let runs = vec![
-        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
-        graph_run(
-            "c1",
-            "Kestrel",
-            "planner",
-            Some("root"),
-            RunStatus::Completed,
-        ),
-        graph_run("c2", "Zephyr", "worker", Some("root"), RunStatus::Running),
-    ];
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
-    let active = HashSet::from(["c2".to_owned()]);
-    let activity = HashMap::new();
-
-    let first = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 64);
-    let second = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 1, 0, 64);
-    assert_ne!(first, second, "changing selection must redraw the cards");
-
-    let title_idx = |lines: &[Line<'static>], name: &str| -> usize {
-        lines
-            .iter()
-            .position(|line| {
-                let text = line_text(line);
-                text.contains(name) && (text.contains('│') || text.contains('┃'))
-            })
-            .unwrap_or_else(|| panic!("missing card row for {name}"))
-    };
-
-    let kestrel_first_idx = title_idx(&first, "Kestrel");
-    let kestrel_second_idx = title_idx(&second, "Kestrel");
-    let kestrel_first_top = &first[kestrel_first_idx - 1];
-    let kestrel_second_top = &second[kestrel_second_idx - 1];
-    assert!(
-        line_text(kestrel_first_top).contains("▶ ")
-            && !line_text(kestrel_second_top).contains("▶ "),
-        "only the selected card carries the marker"
-    );
-    let zephyr_second_idx = title_idx(&second, "Zephyr");
-    assert!(line_text(&second[zephyr_second_idx - 1]).contains("▶ "));
-    assert!(
-        line_text(&first[kestrel_first_idx]).contains('┃')
-            && line_text(&second[kestrel_second_idx]).contains('│'),
-        "selected card switches to the thick border"
-    );
-    assert!(
-        first[kestrel_first_idx].spans.iter().any(|span| {
-            span.content.contains('┃')
-                && span.style.fg == Some(theme::accent())
-                && span.style.add_modifier.contains(Modifier::BOLD)
-        }),
-        "selected card border must use the accent color and bold"
-    );
-    let zephyr_first_idx = title_idx(&first, "Zephyr");
-    assert!(
-        line_text(kestrel_first_top).contains('┏')
-            && !line_text(&first[zephyr_first_idx - 1]).contains('┏'),
-        "first render highlights only Kestrel"
-    );
-    assert!(
-        line_text(kestrel_second_top).contains('╭')
-            && line_text(&second[zephyr_second_idx - 1]).contains('┏'),
-        "second render highlights only Zephyr"
-    );
-}
-
-#[test]
-fn agent_map_uses_role_accent_and_status_colors() {
-    let mut runs = vec![
-        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
-        graph_run(
-            "c1",
-            "Kestrel",
-            "planner",
-            Some("root"),
-            RunStatus::ReadyForMerge,
-        ),
-        graph_run("c2", "Zephyr", "worker", Some("root"), RunStatus::Failed),
-        graph_run("c3", "Watch", "reviewer", Some("root"), RunStatus::Running),
-    ];
-    runs[1].branch_name = Some("feature/plan".to_owned());
-    runs[3].routing = Some(dingo_core::config::RoleModelConfig {
-        worker: Some(CliKind::OpenCode),
-        model: Some("gpt-5".to_owned()),
-        effort: None,
-    });
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
-    let active = HashSet::from(["c3".to_owned()]);
-    let activity = HashMap::from([("c3".to_owned(), "review".to_owned())]);
-    let rendered = render_subagent_graph(&runs, &active, &activity, root_idx, &desc, 0, 0, 80);
-    assert_lines_fit(&rendered, 80);
-
-    let all_spans: Vec<&Span<'static>> = rendered.iter().flat_map(|line| &line.spans).collect();
-    let has_span = |needle: &str, color: Color, bold: bool| {
-        all_spans.iter().any(|span| {
-            span.content.contains(needle)
-                && span.style.fg == Some(color)
-                && span.style.add_modifier.contains(Modifier::BOLD) == bold
-        })
-    };
-    assert!(
-        has_span("✓ ", Color::Green, true),
-        "merge-ready status glyph"
-    );
-    assert!(has_span("✗ ", Color::Red, true), "failed status glyph");
-    assert!(has_span("● ", Color::Yellow, true), "active status glyph");
-    assert!(has_span("[review]", Color::Yellow, true), "activity badge");
-    assert!(
-        has_span(" · Scout", Color::Cyan, true),
-        "planner role display name and color"
-    );
-    assert!(
-        has_span(" · Hunter", Color::LightBlue, true),
-        "worker role display name and color"
-    );
-    assert!(
-        has_span(" · Watchdog", Color::Magenta, true),
-        "reviewer role display name and color"
-    );
-    assert!(
-        has_span(" · Alpha", role_accent("orchestrator"), true),
-        "orchestrator role display name and color"
-    );
-    assert!(
-        has_span("feature/plan", role_accent("planner"), false)
-            || all_spans
-                .iter()
-                .any(|span| span.content.contains("branch:feature/plan")),
-        "branch label is rendered"
-    );
-    let joined = rendered
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("opencode/gpt-5"), "{joined}");
-    assert!(joined.contains("branch:feature/plan"), "{joined}");
-}
-
-#[test]
-fn agent_map_empty_state_keeps_sleeping_pup_and_fits_narrow_width() {
-    let runs = vec![graph_run(
-        "root",
-        "Atlas",
-        "orchestrator",
-        None,
-        RunStatus::Completed,
-    )];
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root");
-    assert!(desc.is_empty());
-
-    for width in [28usize, 80] {
-        let rendered = render_subagent_graph(
-            &runs,
-            &HashSet::new(),
-            &HashMap::new(),
-            root_idx,
-            &desc,
-            0,
-            0,
-            width,
-        );
-        assert_lines_fit(&rendered, width);
-        let joined = rendered
-            .iter()
-            .map(line_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("Atlas"), "{joined}");
-        assert!(joined.contains("No subagents running"), "{joined}");
-        assert!(joined.contains("/spawn"), "{joined}");
-        assert!(
-            joined.contains("⠤") || joined.contains('⡤'),
-            "sleeping pup mascot must be visible: {joined}"
-        );
-        assert!(!joined.contains('▶'), "no selectable node in empty state");
-    }
-    assert!(
-        render_subagent_graph(&[], &HashSet::new(), &HashMap::new(), 0, &[], 0, 0, 40).is_empty()
-    );
-}
-
-#[test]
-fn agent_map_draws_branch_connectors_for_descendant_depths() {
-    let runs = vec![
-        graph_run("root", "Atlas", "orchestrator", None, RunStatus::Running),
-        graph_run(
-            "c1",
-            "Kestrel",
-            "planner",
-            Some("root"),
-            RunStatus::Completed,
-        ),
-        graph_run("gc", "Griffin", "worker", Some("c1"), RunStatus::Running),
-        graph_run(
-            "c2",
-            "Zephyr",
-            "reviewer",
-            Some("root"),
-            RunStatus::Completed,
-        ),
-    ];
-    let (root_idx, desc) = collect_root_and_descendants(&runs, 0).expect("root & desc");
-    assert_eq!(desc, vec![(1, 1), (2, 2), (3, 1)]);
-    let active = HashSet::from(["gc".to_owned()]);
-    let rendered =
-        render_subagent_graph(&runs, &active, &HashMap::new(), root_idx, &desc, 0, 0, 64);
-    assert_lines_fit(&rendered, 64);
-    let joined = rendered
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("◆ "), "root marker: {joined}");
-    let title_idx = |name: &str| -> usize {
-        rendered
-            .iter()
-            .position(|line| {
-                let text = line_text(line);
-                text.contains(name) && (text.contains('│') || text.contains('┃'))
-            })
-            .unwrap_or_else(|| panic!("missing title row for {name}"))
-    };
-    let child_idx = title_idx("Kestrel");
-    let grandchild_idx = title_idx("Griffin");
-    let sibling_idx = title_idx("Zephyr");
-    let child_top = line_text(&rendered[child_idx - 1]);
-    let grandchild_top = line_text(&rendered[grandchild_idx - 1]);
-    let sibling_top = line_text(&rendered[sibling_idx - 1]);
-    assert!(
-        child_top.contains("├─ "),
-        "first child continues: {child_top}"
-    );
-    assert!(
-        grandchild_top.contains("│  └─ "),
-        "grandchild keeps ancestor lane and closes its branch: {grandchild_top}"
-    );
-    assert!(
-        sibling_top.contains("└─ "),
-        "last child closes: {sibling_top}"
-    );
-    assert!(
-        line_text(&rendered[grandchild_idx])
-            .find("Griffin")
-            .unwrap()
-            > line_text(&rendered[child_idx]).find("Kestrel").unwrap(),
-        "deeper depth is indented further right"
-    );
-}
-
 #[test]
 fn expand_at_file_references_attaches_safe_files_and_ignores_escapes_and_emails() {
     let nanos = std::time::SystemTime::now()
@@ -1155,7 +624,7 @@ fn parses_goal_todos_and_help_slash_commands() {
     );
     assert_eq!(
         parse_input_action("/todos", Some("r1"), root, CliKind::Claude),
-        InputAction::ListTodos
+        InputAction::ShowAgents
     );
     assert!(matches!(
         parse_input_action("/goal", Some("r1"), root, CliKind::Claude),
@@ -1364,7 +833,7 @@ fn new_session_draft_waits_and_shows_target_model() {
     state.open_new_session_draft();
     assert!(state.new_session_draft);
     assert!(state.input_buf.is_empty());
-    assert_eq!(state.focus, FocusPane::Chat);
+    assert_eq!(state.screen, Screen::Chat);
     assert_eq!(state.new_session_target_label(), "opencode");
 
     state.role_models.insert(
@@ -1421,7 +890,7 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
     assert_eq!(root_cmds.len(), 8);
     assert_eq!(root_cmds[0].label, "/new");
 
-    assert!(root_cmds[0].description.contains("Alpha"));
+    assert!(root_cmds[0].description.contains("session"));
     for query in ["/model ", "/model al"] {
         let suggestions = compute_slash_suggestions(query);
         assert!(suggestions.iter().any(|s| s.insert_text == "/model Alpha "));
@@ -1534,58 +1003,19 @@ fn truncate_measures_display_width_for_wide_and_multibyte_text() {
     assert_eq!(truncate("hello world", 40), "hello world");
 
     let ascii = truncate("abcdefghijklmnop", 8);
-    assert!(ascii.ends_with("..."), "{ascii}");
+    assert!(ascii.ends_with('…'), "{ascii}");
     assert!(UnicodeWidthStr::width(ascii.as_str()) <= 8, "{ascii}");
 
     let cjk = truncate("你好世界你好世界", 10);
-    assert!(cjk.ends_with("..."), "{cjk}");
+    assert!(cjk.ends_with('…'), "{cjk}");
     assert!(UnicodeWidthStr::width(cjk.as_str()) <= 10, "{cjk}");
 
     let turkish = truncate("İstanbulİstanbul", 9);
-    assert!(turkish.ends_with("..."), "{turkish}");
+    assert!(turkish.ends_with('…'), "{turkish}");
     assert!(UnicodeWidthStr::width(turkish.as_str()) <= 9, "{turkish}");
 
     let narrow = truncate("你好世界", 1);
     assert!(UnicodeWidthStr::width(narrow.as_str()) <= 1, "{narrow}");
-}
-
-#[test]
-fn compute_wrapped_max_scroll_matches_paragraph_line_count() {
-    let lines = vec![Line::from("abcdefghij"), Line::from("klm"), Line::default()];
-    let inner_width = 10u16 - PANE_INSET;
-    let expected = Paragraph::new(lines.clone())
-        .wrap(Wrap { trim: false })
-        .line_count(inner_width)
-        .saturating_sub(1);
-    assert_eq!(compute_wrapped_max_scroll(&lines, 10, 3), expected);
-
-    assert_eq!(compute_wrapped_max_scroll(&lines, 10, 40), 0);
-}
-
-#[test]
-fn compute_wrapped_max_scroll_exceeds_u16_for_large_transcripts() {
-    let lines: Vec<Line<'static>> = (0..70_000)
-        .map(|i| Line::from(format!("row number {i}")))
-        .collect();
-    let max_scroll = compute_wrapped_max_scroll(&lines, 20, 10);
-    assert!(max_scroll > u16::MAX as usize, "max_scroll = {max_scroll}");
-}
-
-#[test]
-fn scroll_offset_beyond_u16_max_slices_then_scrolls() {
-    let lines: Vec<Line<'static>> = (0..70_000)
-        .map(|i| Line::from(format!("row {i}")))
-        .collect();
-    let scroll = 65_600usize;
-    let (visible, residual) = prepare_scroll(&lines, 80, scroll, 24);
-
-    assert!(visible.len() < lines.len());
-    assert!(residual <= u16::MAX - 24);
-    assert_eq!(lines.len() - visible.len() + usize::from(residual), scroll);
-
-    let (same, rem) = prepare_scroll(&lines, 80, 10, 24);
-    assert_eq!(same.len(), lines.len());
-    assert_eq!(rem, 10);
 }
 
 #[test]
@@ -1672,58 +1102,6 @@ fn dirty_flag_tracks_server_and_key_mutations() {
     assert!(state.dirty, "key event marks dirty");
 }
 
-#[test]
-fn render_cache_reuses_until_version_changes() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.buffers.insert(
-        "r1".to_owned(),
-        vec![ChatEntry::Status {
-            tag: StatusTag::Info,
-            text: "hello".to_owned(),
-        }],
-    );
-
-    state.ensure_chat_cache(Some("r1"));
-    let first_len = state
-        .render_cache
-        .as_ref()
-        .expect("cache populated")
-        .lines
-        .len();
-
-    state.ensure_chat_cache(Some("r1"));
-    assert_eq!(
-        state
-            .render_cache
-            .as_ref()
-            .expect("cache populated")
-            .lines
-            .len(),
-        first_len
-    );
-
-    state
-        .buffers
-        .get_mut("r1")
-        .unwrap()
-        .push(ChatEntry::Status {
-            tag: StatusTag::Info,
-            text: "world".to_owned(),
-        });
-    state.transcript_version = state.transcript_version.wrapping_add(1);
-    state.ensure_chat_cache(Some("r1"));
-    assert!(
-        state
-            .render_cache
-            .as_ref()
-            .expect("cache populated")
-            .lines
-            .len()
-            > first_len,
-        "cache should rebuild after transcript_version bump"
-    );
-}
-
 fn test_run_record(id: &str) -> RunRecord {
     RunRecord {
         routing: None,
@@ -1756,94 +1134,6 @@ fn test_run_record(id: &str) -> RunRecord {
         base_branch: None,
         name: None,
     }
-}
-
-#[test]
-fn ctrl_q_quits_but_plain_q_does_not() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.focus = FocusPane::Sessions;
-
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit, "plain q in the Sessions pane must not quit");
-
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(quit, "Ctrl+Q must quit");
-}
-
-#[test]
-fn ctrl_c_never_quits_and_cancels_or_dismisses_modals() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.focus = FocusPane::Chat;
-
-    // No active run: still never quits.
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit, "Ctrl+C must never quit");
-
-    // Active run: cancels instead of quitting.
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.active_run_ids.insert("r1".to_owned());
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit, "Ctrl+C must not quit while cancelling");
-    assert!(
-        state
-            .banner
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Cancelling"),
-        "Ctrl+C should cancel the selected active run"
-    );
-
-    // Approval modal: dismissed (denied), not trapped.
-    state.pending_approvals.push(ApprovalRequest {
-        request_id: "req-1".to_owned(),
-        run_id: "r1".to_owned(),
-        tool_name: "shell".to_owned(),
-        summary: "run command".to_owned(),
-        input_preview: "ls".to_owned(),
-        input_json: String::new(),
-    });
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit);
-    assert!(
-        state.pending_approvals.is_empty(),
-        "Ctrl+C must dismiss an approval modal"
-    );
-
-    // Delete confirmation modal: dismissed.
-    state.confirm_delete = Some("r1".to_owned());
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit);
-    assert!(
-        state.confirm_delete.is_none(),
-        "Ctrl+C must dismiss a confirm modal"
-    );
 }
 
 fn approval_request(id: &str, run_id: &str, summary: &str) -> ApprovalRequest {
@@ -1907,42 +1197,6 @@ fn queue_approvals(state: &mut AttachState, requests: &[ApprovalRequest]) {
 }
 
 #[test]
-fn approval_modal_title_shows_queue_position_and_front_body() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    state.focus = FocusPane::Chat;
-    queue_approvals(
-        &mut state,
-        &[
-            approval_request("req-1", "r1", "first-command"),
-            approval_request("req-2", "r2", "second-command"),
-            approval_request("req-3", "r3", "third-command"),
-        ],
-    );
-
-    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let screen = screen_text(terminal.backend().buffer());
-    assert!(
-        screen.contains("Approval (1 of 3)"),
-        "title must show the queue position: {screen}"
-    );
-    assert!(screen.contains("first-command"));
-    assert!(
-        !screen.contains("second-command"),
-        "only the front request is shown in the modal"
-    );
-    assert!(
-        screen.contains("^C:deny front"),
-        "footer must mention that Ctrl+C denies only the front request"
-    );
-}
-
-#[test]
 fn approval_queue_keeps_fifo_order_and_dedupes_replayed_ids() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     queue_approvals(
@@ -1965,14 +1219,6 @@ fn approval_queue_keeps_fifo_order_and_dedupes_replayed_ids() {
     );
     assert_eq!(state.pending_approvals.position(), 1);
     assert_eq!(state.pending_approvals.total(), 3);
-    assert!(
-        state
-            .banner
-            .as_deref()
-            .unwrap_or_default()
-            .contains("3 queued"),
-        "banner should carry the queued count instead of one banner per request"
-    );
 
     // A replayed id refreshes the entry in place, keeping its position.
     state
@@ -1985,140 +1231,6 @@ fn approval_queue_keeps_fifo_order_and_dedupes_replayed_ids() {
         .map(|r| r.summary.as_str())
         .collect();
     assert_eq!(summaries, vec!["first", "second-updated", "third"]);
-}
-
-#[test]
-fn failed_send_keeps_the_front_approval_queued() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.focus = FocusPane::Chat;
-    queue_approvals(&mut state, &[approval_request("req-1", "r1", "first")]);
-
-    // A writer whose peer is gone makes send_request fail without reaching the daemon.
-    let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
-    drop(peer);
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit);
-    assert_eq!(
-        state.pending_approvals.len(),
-        1,
-        "a failed send must not drop the approval"
-    );
-    assert_eq!(
-        state
-            .pending_approvals
-            .front()
-            .map(|r| r.request_id.as_str()),
-        Some("req-1")
-    );
-    assert!(
-        state.banner.as_deref().is_some_and(|b| !b.is_empty()),
-        "the send error should be shown"
-    );
-}
-
-#[test]
-fn failed_follow_restores_the_draft_marks_it_and_requests_reconnect() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
-    let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
-    drop(peer);
-
-    for ch in "retry me".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    press(&mut state, &mut writer, KeyCode::Enter);
-
-    assert_eq!(
-        state.input_buf.as_str(),
-        "retry me",
-        "a failed follow-up restores the draft"
-    );
-    assert!(
-        state.reconnecting && !state.connected,
-        "a broken socket must enter reconnect mode"
-    );
-    let entries = state.buffers.get("r1").expect("run buffer");
-    assert!(
-        !entries
-            .iter()
-            .any(|entry| matches!(entry, ChatEntry::User(text) if text == "retry me")),
-        "an undelivered message must not look sent"
-    );
-    assert!(
-        matches!(
-            entries.last(),
-            Some(ChatEntry::Status {
-                tag: StatusTag::Error,
-                text
-            }) if text.contains("not delivered")
-        ),
-        "the transcript must mark the failed delivery: {entries:?}"
-    );
-}
-
-#[test]
-fn retrying_a_failed_follow_sends_exactly_one_request() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
-
-    // First attempt hits a dead socket and restores the draft.
-    let (mut dead, peer) = LocalStream::pair().expect("unix stream pair");
-    drop(peer);
-    for ch in "retry me".chars() {
-        press(&mut state, &mut dead, KeyCode::Char(ch));
-    }
-    press(&mut state, &mut dead, KeyCode::Enter);
-    assert_eq!(state.input_buf.as_str(), "retry me");
-
-    // Retrying sends the restored draft once with a stable message_id and clears it.
-    let (mut writer, mut reader) = approval_pair();
-    press(&mut state, &mut writer, KeyCode::Enter);
-    match read_sent_request(&mut reader) {
-        ClientRequest::FollowOnce {
-            run_id,
-            message_id,
-            prompt,
-            no_review,
-        } => {
-            assert_eq!(run_id, "r1");
-            assert!(!message_id.is_empty());
-            assert_eq!(prompt, "retry me");
-            assert!(!no_review);
-        }
-        other => panic!("expected FollowOnce, got {other:?}"),
-    }
-    assert!(
-        take_sent_request(&mut reader).is_none(),
-        "one retry must produce exactly one follow-up task"
-    );
-    assert!(state.input_buf.as_str().is_empty());
-}
-
-#[test]
-fn mouse_events_are_ignored_while_modal_is_open() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.runs = vec![test_run_record("r1"), test_run_record("r2")];
-    state.selected_idx = 0;
-    state.last_sessions_area = Some(ratatui::layout::Rect::new(0, 0, 30, 10));
-    state.confirm_delete = Some("r1".to_owned());
-
-    let (mut writer, _reader) = approval_pair();
-    let click = crossterm::event::MouseEvent {
-        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        column: 5,
-        row: 3,
-        modifiers: KeyModifiers::NONE,
-    };
-    handle_mouse_event(&mut state, click, &mut writer);
-    assert_eq!(state.selected_idx, 0, "modal must block background clicks");
 }
 
 #[test]
@@ -2166,7 +1278,6 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
     state.role_models.insert(
         "orchestrator".to_owned(),
         (Some(CliKind::OpenCode), Some("old-model".to_owned())),
@@ -2189,118 +1300,6 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
         "model changes share the reconnect path"
     );
     assert!(state.banner.as_deref().is_some_and(|b| !b.is_empty()));
-}
-
-#[test]
-fn approving_front_sends_only_that_id_then_advances() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.focus = FocusPane::Chat;
-    queue_approvals(
-        &mut state,
-        &[
-            approval_request("req-1", "r1", "first"),
-            approval_request("req-2", "r2", "second"),
-        ],
-    );
-    let (mut writer, mut reader) = approval_pair();
-
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit);
-    assert_eq!(
-        read_sent_request(&mut reader),
-        ClientRequest::Approve {
-            request_id: "req-1".to_owned(),
-            approved: true,
-        },
-        "only the front id may be answered"
-    );
-    assert_eq!(
-        state
-            .pending_approvals
-            .front()
-            .map(|r| r.request_id.as_str()),
-        Some("req-2"),
-        "approving the front advances to the next request"
-    );
-    assert_eq!(state.pending_approvals.position(), 2);
-    assert_eq!(state.pending_approvals.total(), 2);
-    assert_eq!(
-        take_sent_request(&mut reader),
-        None,
-        "queued-but-not-shown requests must not be answered"
-    );
-
-    handle_key_event(
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &mut state,
-        &mut writer,
-    );
-    assert_eq!(
-        read_sent_request(&mut reader),
-        ClientRequest::Approve {
-            request_id: "req-2".to_owned(),
-            approved: false,
-        }
-    );
-    assert!(
-        state.pending_approvals.is_empty(),
-        "resolving the last approval closes the modal"
-    );
-    assert!(state.pending_approvals.front().is_none());
-}
-
-#[test]
-fn ctrl_c_denies_front_and_shows_the_next_queued_approval() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.focus = FocusPane::Chat;
-    queue_approvals(
-        &mut state,
-        &[
-            approval_request("req-1", "r1", "first"),
-            approval_request("req-2", "r2", "second"),
-        ],
-    );
-    let (mut writer, mut reader) = approval_pair();
-
-    let quit = handle_key_event(
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        &mut state,
-        &mut writer,
-    );
-    assert!(!quit);
-    assert_eq!(
-        read_sent_request(&mut reader),
-        ClientRequest::Approve {
-            request_id: "req-1".to_owned(),
-            approved: false,
-        },
-        "Ctrl+C denies only the front request"
-    );
-    assert_eq!(
-        state
-            .pending_approvals
-            .front()
-            .map(|r| r.request_id.as_str()),
-        Some("req-2"),
-        "the next queued approval must stay visible"
-    );
-    assert_eq!(
-        take_sent_request(&mut reader),
-        None,
-        "the queued request must not be denied as well"
-    );
-    assert!(
-        state
-            .banner
-            .as_deref()
-            .unwrap_or_default()
-            .contains("1 queued"),
-        "banner should mention the remaining queue"
-    );
 }
 
 #[test]
@@ -2344,55 +1343,6 @@ fn approval_resolved_and_cancelled_events_prune_the_queue_by_id() {
         .map(|r| r.request_id.as_str())
         .collect();
     assert_eq!(ids, vec!["req-3"]);
-}
-
-fn line_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>()
-}
-
-#[test]
-fn renders_markdown_headings_bold_inline_code_and_fences() {
-    let text = "# Başlık\n**kalın** ve `kod`\n```rust\nlet x = 1;\n```";
-    let lines = render_markdown(text);
-    let joined = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
-
-    assert!(joined.contains("Başlık"));
-    assert!(!joined.contains("# "), "heading marker should be stripped");
-    assert!(joined.contains("kalın"));
-    assert!(!joined.contains("**"), "bold markers should be stripped");
-    assert!(joined.contains("kod"));
-    assert!(!joined.contains('`'), "code markers should be stripped");
-    assert!(joined.contains("let x = 1;"));
-    assert!(!joined.contains("```"), "fence markers should be stripped");
-
-    let has_bold = lines
-        .iter()
-        .flat_map(|l| l.spans.iter())
-        .any(|s| s.content.contains("kalın") && s.style.add_modifier.contains(Modifier::BOLD));
-    assert!(has_bold, "**bold** must render with Modifier::BOLD");
-
-    let has_code = lines
-        .iter()
-        .flat_map(|l| l.spans.iter())
-        .any(|s| s.content.contains("kod") && s.style.fg == Some(Color::Yellow));
-    assert!(has_code, "`code` must render with a distinct color");
-}
-
-#[test]
-fn markdown_unclosed_markers_fall_back_literal_and_utf8_safe() {
-    let lines = render_markdown("**kapanmamış ve `açık ğüş öç");
-    let joined = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
-    assert!(
-        joined.contains("**kapanmamış"),
-        "unclosed bold stays literal"
-    );
-    assert!(
-        joined.contains("`açık ğüş öç"),
-        "unclosed code stays literal"
-    );
 }
 
 #[test]
@@ -2461,43 +1411,9 @@ fn parses_copy_commands_and_extracts_borderless_transcript() {
 }
 
 #[test]
-fn transcript_renders_role_display_names_with_custom_passthrough() {
-    let entries = vec![
-        ChatEntry::AgentText {
-            role: "orchestrator".to_owned(),
-            text: "plan".to_owned(),
-        },
-        ChatEntry::AgentText {
-            role: "planner".to_owned(),
-            text: "scope".to_owned(),
-        },
-        ChatEntry::AgentText {
-            role: "worker".to_owned(),
-            text: "build".to_owned(),
-        },
-        ChatEntry::AgentText {
-            role: "reviewer".to_owned(),
-            text: "audit".to_owned(),
-        },
-        ChatEntry::AgentText {
-            role: "designer".to_owned(),
-            text: "polish".to_owned(),
-        },
-    ];
-    let rendered = render_chat_entries(&entries, RoleFilter::All);
-    let text: Vec<String> = rendered.iter().map(line_text).collect();
-    let joined = text.join("\n");
-    for label in ["Alpha", "Scout", "Hunter", "Watchdog", "designer"] {
-        assert!(joined.contains(label), "missing {label}: {joined}");
-    }
-    for raw in ["orchestrator", "planner", "reviewer"] {
-        assert!(!joined.contains(raw), "raw role leaked {raw}: {joined}");
-    }
-}
-
-#[test]
 fn session_search_matches_display_role_names() {
-    let run = graph_run("r1", "Atlas", "worker", None, RunStatus::Running);
+    let mut run = test_run_record("r1");
+    run.role_name = "worker".to_owned();
     assert!(run_matches_query(&run, "worker"));
     assert!(run_matches_query(&run, "Hunter"));
     assert!(run_matches_query(&run, "hunter"));
@@ -2596,13 +1512,8 @@ fn parses_skill_inspect_and_run_actions() {
 fn parses_learn_slash_commands_and_prompts() {
     let root = Path::new("/tmp/repo");
     match parse_input_action("/learn", Some("r1"), root, CliKind::Claude) {
-        InputAction::Follow {
-            run_id,
-            prompt,
-            draft,
-        } => {
+        InputAction::Follow { run_id, prompt } => {
             assert_eq!(run_id, "r1");
-            assert_eq!(draft, FollowDraft::Chat);
             assert!(prompt.contains("Extract a reusable skill"), "{prompt}");
             assert!(prompt.contains("`learn_skill`"), "{prompt}");
             assert!(prompt.contains("overwrite=false"), "{prompt}");
@@ -3017,567 +1928,6 @@ fn live_steps_label_summarises_checklists_and_ignores_other_tools() {
     );
 }
 
-#[test]
-fn column_boxes_keep_blank_padding_next_to_vertical_borders() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.new_session_draft = false;
-    state.runs = vec![test_run_record("run-1")];
-    state.all_runs = state.runs.clone();
-    state.buffers.insert(
-        "run-1".to_owned(),
-        vec![ChatEntry::User("hello from the chat column".to_owned())],
-    );
-
-    let backend = TestBackend::new(200, 40);
-    let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-
-    let buf = terminal.backend().buffer().clone();
-    let (w, h) = (buf.area.width, buf.area.height);
-    let first_char = |x: u16, y: u16| buf[(x, y)].symbol().chars().next().unwrap_or(' ');
-    let mut borders = 0;
-    let mut saw_chat_text = false;
-    let mut saw_session_text = false;
-    // Body rows only: skip the 3-row header and the input/status rows at the bottom.
-    for y in 4..h.saturating_sub(6) {
-        let row: String = (0..w).map(|x| buf[(x, y)].symbol().to_owned()).collect();
-        saw_chat_text |= row.contains("hello from the chat column");
-        saw_session_text |= row.contains("do a thing");
-        for x in 0..w {
-            if !matches!(first_char(x, y), '│' | '┃') {
-                continue;
-            }
-            borders += 1;
-            if x + 1 < w {
-                assert!(
-                    !first_char(x + 1, y).is_alphanumeric(),
-                    "row {y} col {x}: text touches the border on its right: {row}"
-                );
-            }
-            if x > 0 {
-                assert!(
-                    !first_char(x - 1, y).is_alphanumeric(),
-                    "row {y} col {x}: text touches the border on its left: {row}"
-                );
-            }
-        }
-    }
-    assert!(borders > 0, "expected to find column borders");
-    assert!(
-        saw_chat_text,
-        "chat text must be rendered for this test to mean anything"
-    );
-    assert!(
-        saw_session_text,
-        "session row must be rendered for this test to mean anything"
-    );
-}
-
-fn sess_run(id: &str, parent: Option<&str>, root: &str) -> RunRecord {
-    let mut run = test_run_record(id);
-    run.parent_run_id = parent.map(str::to_owned);
-    run.project_root = PathBuf::from(root);
-    run
-}
-
-fn run_ids(runs: &[RunRecord], rows: &[SessionRow]) -> Vec<String> {
-    rows.iter()
-        .map(|row| match row {
-            SessionRow::Header { label, runs, .. } => format!("#{label}({runs})"),
-            SessionRow::Run(r) => runs[r.run_idx].id.clone(),
-        })
-        .collect()
-}
-
-#[test]
-fn session_rows_collapse_children_by_default_and_expand_on_demand() {
-    let runs = vec![
-        sess_run("p", None, "/tmp/a"),
-        sess_run("c1", Some("p"), "/tmp/a"),
-        sess_run("c2", Some("p"), "/tmp/a"),
-        sess_run("gc", Some("c1"), "/tmp/a"),
-        sess_run("solo", None, "/tmp/a"),
-    ];
-    let root = Path::new("/tmp/a");
-    let mut expanded = HashSet::new();
-
-    let rows = build_session_rows(&runs, &expanded, 4, root);
-    assert_eq!(run_ids(&runs, &rows), ["p", "solo"]);
-    let SessionRow::Run(p) = &rows[0] else {
-        panic!()
-    };
-    assert!(p.collapsed && p.has_children);
-    assert_eq!(
-        p.hidden.len(),
-        3,
-        "hides every descendant, not just children"
-    );
-
-    expanded.insert("p".to_owned());
-    let rows = build_session_rows(&runs, &expanded, 4, root);
-    // c1 has a child of its own and stays collapsed until opened itself.
-    assert_eq!(run_ids(&runs, &rows), ["p", "c1", "c2", "solo"]);
-    let SessionRow::Run(c1) = &rows[1] else {
-        panic!()
-    };
-    assert!(c1.collapsed && c1.hidden == vec![3]);
-
-    expanded.insert("c1".to_owned());
-    let rows = build_session_rows(&runs, &expanded, 4, root);
-    assert_eq!(run_ids(&runs, &rows), ["p", "c1", "gc", "c2", "solo"]);
-}
-
-#[test]
-fn session_rows_never_hide_the_selected_run() {
-    let runs = vec![
-        sess_run("p", None, "/tmp/a"),
-        sess_run("c1", Some("p"), "/tmp/a"),
-        sess_run("gc", Some("c1"), "/tmp/a"),
-    ];
-    // Selecting the grandchild forces its ancestors open even though nothing is expanded.
-    let rows = build_session_rows(&runs, &HashSet::new(), 2, Path::new("/tmp/a"));
-    assert_eq!(run_ids(&runs, &rows), ["p", "c1", "gc"]);
-}
-
-#[test]
-fn session_rows_group_by_project_with_current_project_first() {
-    let runs = vec![
-        sess_run("b1", None, "/tmp/beta"),
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b2", None, "/tmp/beta"),
-        sess_run("a1c", Some("a1"), "/tmp/alpha"),
-    ];
-    let rows = build_session_rows(&runs, &HashSet::new(), 0, Path::new("/tmp/alpha"));
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["#/tmp/alpha(2)", "a1", "#/tmp/beta(2)", "b1", "b2"],
-        "current project first; collapsed child still counts toward its group"
-    );
-    assert_eq!(selectable_run_order(&rows), vec![1, 0, 2]);
-
-    // A single project shows no heading at all.
-    let single = vec![
-        sess_run("x", None, "/tmp/alpha"),
-        sess_run("y", None, "/tmp/alpha"),
-    ];
-    let rows = build_session_rows(&single, &HashSet::new(), 0, Path::new("/tmp/alpha"));
-    assert_eq!(run_ids(&single, &rows), ["x", "y"]);
-}
-
-#[test]
-fn project_group_collapse_hides_runs_but_keeps_a_marked_header() {
-    let runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("a2", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-    ];
-    let collapsed = HashSet::from([PathBuf::from("/tmp/beta")]);
-    let rows = build_session_rows_filtered(
-        &runs,
-        &HashSet::new(),
-        0,
-        Path::new("/tmp/alpha"),
-        &collapsed,
-        "",
-        &HashSet::new(),
-    );
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["#/tmp/alpha(2)", "a1", "a2", "#/tmp/beta(1)"],
-        "a collapsed group keeps its heading and run count but hides its runs"
-    );
-    let Some(SessionRow::Header {
-        runs: count,
-        collapsed: is_collapsed,
-        ..
-    }) = rows.last()
-    else {
-        panic!("expected a beta heading");
-    };
-    assert!(*is_collapsed && *count == 1);
-    assert!(
-        rows.iter().take(rows.len() - 1).all(|row| !matches!(
-            row,
-            SessionRow::Header {
-                collapsed: true,
-                ..
-            }
-        )),
-        "the expanded group keeps a plain heading"
-    );
-
-    // A single project renders no headings, so collapse has nothing to act on.
-    let single = vec![
-        sess_run("x", None, "/tmp/alpha"),
-        sess_run("y", None, "/tmp/alpha"),
-    ];
-    let rows = build_session_rows_filtered(
-        &single,
-        &HashSet::new(),
-        0,
-        Path::new("/tmp/alpha"),
-        &HashSet::from([PathBuf::from("/tmp/alpha")]),
-        "",
-        &HashSet::new(),
-    );
-    assert_eq!(run_ids(&single, &rows), ["x", "y"]);
-}
-
-#[test]
-fn session_filter_shows_matches_inside_a_collapsed_project() {
-    let mut a1 = sess_run("a1", None, "/tmp/alpha");
-    a1.prompt = "needle alpha".to_owned();
-    let mut b1 = sess_run("b1", None, "/tmp/beta");
-    b1.prompt = "needle beta".to_owned();
-    let runs = vec![a1, b1];
-    let rows = build_session_rows_filtered(
-        &runs,
-        &HashSet::new(),
-        0,
-        Path::new("/tmp/alpha"),
-        &HashSet::from([PathBuf::from("/tmp/beta")]),
-        "needle",
-        &HashSet::new(),
-    );
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["#/tmp/alpha(1)", "a1", "#/tmp/beta(1)", "b1"],
-        "an active filter overrides project collapse so matches stay visible"
-    );
-    assert!(rows.iter().all(|row| !matches!(
-        row,
-        SessionRow::Header {
-            collapsed: true,
-            ..
-        }
-    )));
-}
-
-fn visible_run_ids(state: &AttachState) -> Vec<String> {
-    visible_session_rows(state)
-        .iter()
-        .filter_map(|row| match row {
-            SessionRow::Run(run) => Some(state.runs[run.run_idx].id.clone()),
-            SessionRow::Header { .. } => None,
-        })
-        .collect()
-}
-
-#[test]
-fn p_toggles_the_selected_project_group_and_snaps_the_selection() {
-    let dir = unique_temp_dir("collapsed-projects");
-    let alpha = std::env::temp_dir().join("dingo-alpha");
-    let beta = std::env::temp_dir().join("dingo-beta");
-    let alpha_str = alpha.to_string_lossy().into_owned();
-    let beta_str = beta.to_string_lossy().into_owned();
-    let mut state = AttachState::new(alpha.clone(), CliKind::Claude).with_data_dir(dir.clone());
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("a1", None, &alpha_str),
-        sess_run("b1", None, &beta_str),
-        sess_run("b2", None, &beta_str),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-
-    press(&mut state, &mut writer, KeyCode::Char('p'));
-    assert!(state.collapsed_projects.contains(&alpha));
-    assert_eq!(
-        state.selected_run_id().as_deref(),
-        Some("b1"),
-        "the selection snaps to the nearest visible row instead of a hidden run"
-    );
-    assert_eq!(visible_run_ids(&state), ["b1", "b2"]);
-    assert!(
-        state
-            .banner
-            .as_deref()
-            .is_some_and(|b| b.starts_with("collapsed project")),
-        "banner confirms the collapse: {:?}",
-        state.banner
-    );
-
-    let raw = fs::read_to_string(dir.join("ui-state.json")).expect("ui-state written");
-    let map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(&raw).expect("valid json");
-    let saved = map
-        .get("collapsed_projects")
-        .and_then(|v| v.as_array())
-        .expect("collapsed_projects key");
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].as_str(), Some(alpha_str.as_str()));
-
-    // Collapsing the only remaining open group is refused so the list is never run-less.
-    press(&mut state, &mut writer, KeyCode::Char('p'));
-    assert_eq!(state.collapsed_projects, HashSet::from([alpha]));
-    assert!(state
-        .banner
-        .as_deref()
-        .is_some_and(|b| b.contains("last open project group")));
-
-    press(&mut state, &mut writer, KeyCode::Char('P'));
-    assert!(state.collapsed_projects.is_empty());
-    assert_eq!(visible_run_ids(&state), ["a1", "b1", "b2"]);
-    assert_eq!(
-        theme_load_collapsed(&dir),
-        Vec::<String>::new(),
-        "the cleared set is persisted too"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn shift_o_reopens_collapsed_groups_one_at_a_time() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-        sess_run("c1", None, "/tmp/gamma"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    state.collapsed_projects =
-        HashSet::from([PathBuf::from("/tmp/beta"), PathBuf::from("/tmp/gamma")]);
-
-    press(&mut state, &mut writer, KeyCode::Char('O'));
-    assert_eq!(
-        state.collapsed_projects,
-        HashSet::from([PathBuf::from("/tmp/gamma")]),
-        "the first group in sorted order reopens"
-    );
-    assert!(
-        state
-            .banner
-            .as_deref()
-            .is_some_and(|b| b.contains("O for next")),
-        "banner points at the next group: {:?}",
-        state.banner
-    );
-
-    press(&mut state, &mut writer, KeyCode::Char('O'));
-    assert!(state.collapsed_projects.is_empty());
-    assert_eq!(visible_run_ids(&state), ["a1", "b1", "c1"]);
-
-    press(&mut state, &mut writer, KeyCode::Char('O'));
-    assert!(state
-        .banner
-        .as_deref()
-        .is_some_and(|b| b.contains("no collapsed project groups")));
-}
-
-#[test]
-fn p_is_paused_while_a_sessions_filter_is_active() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    state.session_query.set_text("a1".to_owned());
-
-    press(&mut state, &mut writer, KeyCode::Char('p'));
-    assert!(state.collapsed_projects.is_empty());
-    assert!(state
-        .banner
-        .as_deref()
-        .is_some_and(|b| b.contains("clear the Sessions filter")));
-}
-
-#[test]
-fn clearing_the_filter_reopens_a_collapsed_group_around_the_selection() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.show_all_projects = true;
-    let mut b1 = sess_run("b1", None, "/tmp/beta");
-    b1.prompt = "needle".to_owned();
-    state.runs = vec![sess_run("a1", None, "/tmp/alpha"), b1];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 1;
-    state.session_query.set_text("needle".to_owned());
-    state.collapsed_projects.insert(PathBuf::from("/tmp/beta"));
-
-    // The filter overrides collapse, so the selected match is visible; clearing it must not
-    // hide the selection behind a collapsed project.
-    press(&mut state, &mut writer, KeyCode::Esc);
-    assert!(state.session_query.is_empty());
-    assert!(
-        state.collapsed_projects.is_empty(),
-        "the selected run's group is reopened"
-    );
-    assert_eq!(state.selected_run_id().as_deref(), Some("b1"));
-    assert!(visible_run_ids(&state).contains(&"b1".to_owned()));
-}
-
-fn theme_load_collapsed(dir: &Path) -> Vec<String> {
-    let raw = fs::read_to_string(dir.join("ui-state.json")).unwrap_or_default();
-    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
-        .ok()
-        .and_then(|map| {
-            map.get("collapsed_projects")
-                .and_then(|v| v.as_array())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-        })
-        .unwrap_or_default()
-}
-
-#[test]
-fn session_rows_keep_children_with_their_parent_across_project_roots() {
-    // A subagent spawned from a worktree has a different project_root but must stay under its parent.
-    let runs = vec![
-        sess_run("p", None, "/tmp/alpha"),
-        sess_run("c", Some("p"), "/tmp/alpha-worktree"),
-        sess_run("q", None, "/tmp/beta"),
-    ];
-    let mut expanded = HashSet::new();
-    expanded.insert("p".to_owned());
-    let rows = build_session_rows(&runs, &expanded, 0, Path::new("/tmp/alpha"));
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["#/tmp/alpha(2)", "p", "c", "#/tmp/beta(1)", "q"]
-    );
-}
-
-#[test]
-fn left_right_keys_collapse_expand_and_navigate_the_session_tree() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![
-        sess_run("p", None, "/tmp/a"),
-        sess_run("c", Some("p"), "/tmp/a"),
-        sess_run("solo", None, "/tmp/a"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    let visible = |s: &AttachState| {
-        run_ids(
-            &s.runs,
-            &build_session_rows(&s.runs, &s.expanded_runs, s.selected_idx, &s.project_root),
-        )
-    };
-
-    assert_eq!(visible(&state), ["p", "solo"]);
-    apply_branch_action(&mut state, BranchAction::Expand, &mut writer);
-    assert_eq!(visible(&state), ["p", "c", "solo"]);
-    // Right on an open branch steps into the first child.
-    apply_branch_action(&mut state, BranchAction::Expand, &mut writer);
-    assert_eq!(state.selected_run_id().as_deref(), Some("c"));
-    // Left on a leaf goes back to the parent; left on the open parent collapses it.
-    apply_branch_action(&mut state, BranchAction::Collapse, &mut writer);
-    assert_eq!(state.selected_run_id().as_deref(), Some("p"));
-    apply_branch_action(&mut state, BranchAction::Collapse, &mut writer);
-    assert_eq!(visible(&state), ["p", "solo"]);
-    assert_eq!(state.selected_run_id().as_deref(), Some("p"));
-    apply_branch_action(&mut state, BranchAction::Toggle, &mut writer);
-    assert_eq!(visible(&state), ["p", "c", "solo"]);
-
-    // Arrow stepping skips hidden rows.
-    apply_branch_action(&mut state, BranchAction::Toggle, &mut writer);
-    step_tree_selection(&mut state, 1, &mut writer);
-    assert_eq!(state.selected_run_id().as_deref(), Some("solo"));
-}
-
-#[test]
-fn sessions_list_renders_fold_markers_hidden_counts_and_project_headers() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("par", None, "/tmp/alpha"),
-        sess_run("kid1", Some("par"), "/tmp/alpha"),
-        sess_run("kid2", Some("par"), "/tmp/alpha"),
-        sess_run("other", None, "/tmp/beta"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-
-    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let buf = terminal.backend().buffer().clone();
-    // Only the sidebar columns: the Subagent Map to the right legitimately lists the children.
-    let sidebar_width = 36;
-    let mut screen = String::new();
-    for y in 0..buf.area.height {
-        for x in 0..sidebar_width {
-            screen.push_str(buf[(x, y)].symbol());
-        }
-        screen.push('\n');
-    }
-    assert!(
-        screen.contains("alpha (3)"),
-        "project heading with run count"
-    );
-    assert!(screen.contains("beta (1)"), "second project heading");
-    assert!(screen.contains("▸ "), "collapsed marker");
-    assert!(screen.contains("+2"), "hidden descendant count");
-    assert!(
-        !screen.contains("kid1"),
-        "collapsed children must not be listed"
-    );
-}
-
-#[test]
-fn collapsed_project_group_renders_a_marker_and_hides_its_runs() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    state.collapsed_projects.insert(PathBuf::from("/tmp/beta"));
-
-    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let buf = terminal.backend().buffer().clone();
-    let sidebar_width = 40;
-    let mut screen = String::new();
-    for y in 0..buf.area.height {
-        for x in 0..sidebar_width {
-            screen.push_str(buf[(x, y)].symbol());
-        }
-        screen.push('\n');
-    }
-    assert!(
-        screen.contains("beta (1)"),
-        "collapsed heading keeps its count"
-    );
-    assert!(screen.contains("▸ /tmp/beta"), "collapsed heading marker");
-    assert!(
-        !screen.contains("b1"),
-        "a collapsed project's runs must not be listed"
-    );
-    assert!(screen.contains("a1"), "the expanded project stays visible");
-}
-
 fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
     let mut screen = String::new();
     for y in 0..buf.area.height {
@@ -3591,83 +1941,6 @@ fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
 
 fn press(state: &mut AttachState, writer: &mut LocalStream, code: KeyCode) {
     let _ = handle_key_event(KeyEvent::new(code, KeyModifiers::NONE), state, writer);
-}
-
-#[test]
-fn session_filter_keeps_matches_with_ancestors_and_opens_their_branches() {
-    let mut runs = vec![
-        sess_run("par", None, "/tmp/a"),
-        sess_run("kid", Some("par"), "/tmp/a"),
-        sess_run("sib", Some("par"), "/tmp/a"),
-        sess_run("solo", None, "/tmp/a"),
-    ];
-    runs[1].prompt = "refactor the parser".to_owned();
-    let root = Path::new("/tmp/a");
-    let rows = |q: &str| {
-        run_ids(
-            &runs,
-            &build_session_rows_filtered(
-                &runs,
-                &HashSet::new(),
-                0,
-                root,
-                &HashSet::new(),
-                q,
-                &HashSet::new(),
-            ),
-        )
-    };
-    assert_eq!(rows(""), ["par", "solo"], "no filter keeps default folding");
-    assert_eq!(
-        rows("PARSER"),
-        ["par", "kid"],
-        "case-insensitive; ancestor kept, branch open"
-    );
-    assert_eq!(rows("solo"), ["solo"]);
-    assert_eq!(
-        rows("refactor nomatch"),
-        Vec::<String>::new(),
-        "all terms must match"
-    );
-}
-
-#[test]
-fn session_filter_keeps_event_text_matches_with_ancestors() {
-    let runs = vec![
-        sess_run("par", None, "/tmp/a"),
-        sess_run("kid", Some("par"), "/tmp/a"),
-        sess_run("solo", None, "/tmp/a"),
-    ];
-    let root = Path::new("/tmp/a");
-    let hits = HashSet::from(["kid".to_owned()]);
-    let rows = build_session_rows_filtered(
-        &runs,
-        &HashSet::new(),
-        0,
-        root,
-        &HashSet::new(),
-        "hyperdrive",
-        &hits,
-    );
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["par", "kid"],
-        "an event-text hit survives and keeps its ancestors"
-    );
-
-    let rows = build_session_rows_filtered(
-        &runs,
-        &HashSet::new(),
-        0,
-        root,
-        &HashSet::new(),
-        "hyperdrive",
-        &HashSet::new(),
-    );
-    assert!(
-        rows.is_empty(),
-        "without FTS hits only the run field match applies"
-    );
 }
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -3685,7 +1958,8 @@ fn seed_run_with_event(
     id: &str,
     event_text: &str,
 ) -> RunRecord {
-    let mut run = sess_run(id, None, "/tmp/a");
+    let mut run = test_run_record(id);
+    run.project_root = PathBuf::from("/tmp/a");
     run.prompt = "plain task".to_owned();
     store.insert_run(&run).expect("insert run");
     store
@@ -3742,7 +2016,7 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
         AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude).with_data_dir(dir.clone());
     state.runs = vec![hit.clone(), miss.clone()];
     state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Sessions;
+    state.screen = Screen::Sessions;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     state.session_query.set_text("hyperdrive");
@@ -3750,7 +2024,10 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
     assert_eq!(state.session_fts_query.as_deref(), Some("hyperdrive"));
     assert_eq!(state.session_event_hits, HashSet::from([hit.id.clone()]));
     assert_eq!(
-        run_ids(&state.runs, &visible_session_rows(&state)),
+        session_items(&state)
+            .iter()
+            .map(|item| state.runs[item.run_idx].id.as_str())
+            .collect::<Vec<_>>(),
         [hit.id.as_str()],
         "an event-only match stays in the Sessions list"
     );
@@ -3777,7 +2054,6 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
     sync_session_search(&mut state);
     assert_eq!(state.session_event_hits, HashSet::from([miss.id.clone()]));
 
-    state.session_search_editing = true;
     press(&mut state, &mut writer, KeyCode::Esc);
     assert!(state.session_query.is_empty());
     assert!(
@@ -3800,7 +2076,7 @@ fn finished_run_refreshes_event_search_hits_for_the_active_filter() {
         AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude).with_data_dir(dir.clone());
     state.runs = vec![hit.clone()];
     state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Sessions;
+    state.screen = Screen::Sessions;
     state.session_query.set_text("quasar");
     // Prime the cache with a stale empty result so the refresh below is observable.
     state.session_event_hits = HashSet::new();
@@ -3819,319 +2095,6 @@ fn finished_run_refreshes_event_search_hits_for_the_active_filter() {
     assert_eq!(state.session_fts_query.as_deref(), Some("quasar"));
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn sessions_search_keys_filter_snap_selection_and_clear() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![
-        sess_run("alpha", None, "/tmp/a"),
-        sess_run("beta", None, "/tmp/a"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    state.focus = FocusPane::Sessions;
-
-    press(&mut state, &mut writer, KeyCode::Char('/'));
-    assert!(state.session_search_editing);
-    // Letters that are hotkeys elsewhere (`d`, `a`) must be typed, not executed.
-    for ch in "beta".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    assert_eq!(state.session_query, "beta");
-    assert_eq!(state.focus, FocusPane::Sessions);
-    assert_eq!(
-        state.selected_run_id().as_deref(),
-        Some("beta"),
-        "selection snaps to the first match"
-    );
-    press(&mut state, &mut writer, KeyCode::Enter);
-    assert!(!state.session_search_editing);
-    assert_eq!(state.session_query, "beta", "Enter keeps the filter");
-    press(&mut state, &mut writer, KeyCode::Esc);
-    assert!(state.session_query.is_empty(), "Esc clears a kept filter");
-}
-
-#[test]
-fn long_message_wraps_inside_the_focused_column_and_stays_visible() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Chat;
-    state
-        .input_buf
-        .set_text(format!("{} ENDMARK", "word ".repeat(80)));
-
-    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let buf = terminal.backend().buffer().clone();
-    let screen = screen_text(&buf);
-    let row = screen
-        .lines()
-        .position(|l| l.contains("ENDMARK"))
-        .expect("the end of a long message must stay visible");
-    let col = screen.lines().nth(row).unwrap().find("ENDMARK").unwrap();
-    // The message box is bound to the chat column, which starts right of the sidebar (18%).
-    assert!(
-        col >= 36,
-        "message box must not spill into the sidebar (col {col})"
-    );
-    let word_rows = screen.lines().filter(|l| l.contains("word word")).count();
-    assert!(
-        word_rows >= 3,
-        "long input must wrap onto several rows, got {word_rows}"
-    );
-}
-
-#[test]
-fn sessions_focus_shows_search_box_and_tooltip_in_the_sidebar() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Sessions;
-    state.banner = Some("some banner".to_owned());
-
-    let mut terminal = Terminal::new(TestBackend::new(200, 40)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let screen = screen_text(&terminal.backend().buffer().clone());
-    assert!(
-        screen.contains("to search sessions"),
-        "search placeholder in sidebar"
-    );
-    assert!(screen.contains("Space fold"), "tooltip above the box");
-    let last = screen.lines().last().unwrap_or("");
-    let help = screen
-        .lines()
-        .rev()
-        .find(|l| l.contains("some banner"))
-        .unwrap_or(last);
-    assert!(
-        help.contains("/:search"),
-        "bottom bar keeps focus hints beside a banner: {help}"
-    );
-    assert!(
-        help.contains("Space:fold") || help.contains("←/→/Space:fold"),
-        "{help}"
-    );
-}
-
-#[test]
-fn subagent_chat_typing_sends_a_follow_up_to_that_subagent() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![
-        sess_run("par", None, "/tmp/a"),
-        sess_run("kid", Some("par"), "/tmp/a"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Subagent;
-    state.subagent_view = SubagentViewMode::Chat("kid".to_owned());
-
-    // `g`/`j`/`k` used to be scroll/back hotkeys here; they are plain text now.
-    for ch in "go".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    assert_eq!(state.subagent_input, "go");
-    press(&mut state, &mut writer, KeyCode::Enter);
-    assert!(state.subagent_input.is_empty());
-    let sent = state
-        .buffers
-        .get("kid")
-        .map(|b| {
-            b.iter()
-                .any(|e| matches!(e, ChatEntry::User(t) if t == "go"))
-        })
-        .unwrap_or(false);
-    assert!(
-        sent,
-        "follow-up must be recorded in the subagent's own buffer"
-    );
-
-    press(&mut state, &mut writer, KeyCode::Char('x'));
-    press(&mut state, &mut writer, KeyCode::Esc);
-    assert!(
-        state.subagent_input.is_empty(),
-        "first Esc clears the draft"
-    );
-    assert!(matches!(state.subagent_view, SubagentViewMode::Chat(_)));
-    press(&mut state, &mut writer, KeyCode::Esc);
-    assert!(matches!(state.subagent_view, SubagentViewMode::Graph));
-}
-
-#[test]
-fn fit_hints_drops_middle_items_but_keeps_the_last() {
-    let items = ["aaaa", "bbbb", "cccc", "^Q:quit"];
-    let full = fit_hints(" ", &items, 80);
-    assert!(full.contains("bbbb") && full.ends_with("^Q:quit"));
-    let tight = fit_hints(" ", &items, 14);
-    assert!(tight.ends_with("^Q:quit"), "{tight}");
-    assert!(!tight.contains("cccc"), "{tight}");
-}
-
-fn draw_sessions_at(state: &mut AttachState, width: u16, height: u16) -> String {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, state))
-        .expect("draw");
-    screen_text(terminal.backend().buffer())
-}
-
-fn sessions_state_for_width() -> AttachState {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    state.show_sidebar = true;
-    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Sessions;
-    state
-}
-
-#[test]
-fn narrow_sessions_tooltip_and_footer_keep_critical_hints_without_clipping() {
-    let mut state = sessions_state_for_width();
-    let screen = draw_sessions_at(&mut state, 40, 24);
-    let lines: Vec<&str> = screen.lines().collect();
-    let footer = lines
-        .iter()
-        .rev()
-        .find(|line| line.contains("^Q:quit"))
-        .unwrap_or_else(|| panic!("footer must keep ^Q:quit at width 40: {screen}"));
-    assert!(
-        footer.trim_end().ends_with("^Q:quit"),
-        "footer must not clip the quit hint: {footer:?}"
-    );
-    assert!(
-        !footer.contains("..."),
-        "footer must drop hints rather than clip them: {footer:?}"
-    );
-
-    let tooltip_allowed = [
-        "←/→/Space fold",
-        "fold",
-        "p: project",
-        "p",
-        "P/O: expand",
-        "P/O",
-        "/ search",
-        "/",
-        "wheel: scroll",
-        "wheel",
-        "click: select",
-        "click",
-    ];
-    let tooltip = lines
-        .iter()
-        .find(|line| line.contains("fold"))
-        .unwrap_or_else(|| panic!("tooltip must keep fold hint at width 40: {screen}"));
-    assert!(
-        !tooltip.contains("...") && !tooltip.contains("wheel: scr"),
-        "tooltip must not clip a hint mid-word: {tooltip:?}"
-    );
-    let tooltip_text = tooltip.trim_matches(|c: char| c == ' ' || c == '│');
-    for token in tooltip_text.split(" · ") {
-        assert!(
-            tooltip_allowed.contains(&token),
-            "tooltip only renders complete labels or short labels: {tooltip:?}"
-        );
-    }
-}
-
-#[test]
-fn moderate_sessions_footer_prioritizes_map_and_keeps_quit() {
-    let mut state = sessions_state_for_width();
-    let screen = draw_sessions_at(&mut state, 60, 24);
-    let footer = screen
-        .lines()
-        .rev()
-        .find(|line| line.contains("^Q:quit"))
-        .unwrap_or_else(|| panic!("footer must keep ^Q:quit at width 60: {screen}"));
-    assert!(
-        footer.contains("g:map"),
-        "important map hint survives before lower-priority hints: {footer:?}"
-    );
-    assert!(
-        footer.trim_end().ends_with("^Q:quit"),
-        "quit hint stays intact: {footer:?}"
-    );
-    assert!(
-        !footer.contains("..."),
-        "footer has no clipped label: {footer:?}"
-    );
-}
-
-#[test]
-fn narrow_footer_keeps_quit_hint_beside_a_long_banner() {
-    let mut state = sessions_state_for_width();
-    state.banner =
-        Some("a long status message that would otherwise crowd the shortcuts".to_owned());
-    let screen = draw_sessions_at(&mut state, 24, 24);
-    let footer = screen
-        .lines()
-        .rev()
-        .find(|line| line.contains("^Q:quit") || line.contains("a long"))
-        .unwrap_or_else(|| panic!("footer must keep quit hint at width 24: {screen}"));
-    assert!(
-        footer.trim_end().ends_with("^Q:quit"),
-        "critical quit shortcut survives the banner in a 24-column terminal: {footer:?}"
-    );
-}
-
-#[test]
-fn wide_sessions_hints_show_all_important_controls() {
-    let mut state = sessions_state_for_width();
-    let footer_screen = draw_sessions_at(&mut state, 240, 40);
-    let footer = footer_screen.lines().last().unwrap_or("");
-    for label in [
-        "↑/↓:select",
-        "←/→/Space:fold",
-        "/:search",
-        "m:merge",
-        "g:map",
-        "Tab:chat",
-        "^N:new",
-        "wheel:scroll",
-        "click:select",
-        "^Q:quit",
-    ] {
-        assert!(
-            footer.contains(label),
-            "wide footer shows {label}: {footer:?}"
-        );
-    }
-
-    let tooltip_screen = draw_sessions_at(&mut state, 400, 40);
-    let tooltip = tooltip_screen
-        .lines()
-        .find(|line| line.contains("Space fold"))
-        .unwrap_or_else(|| panic!("sessions tooltip missing: {tooltip_screen}"));
-    for label in [
-        "←/→/Space fold",
-        "p: project",
-        "P/O: expand",
-        "/ search",
-        "wheel: scroll",
-        "click: select",
-    ] {
-        assert!(
-            tooltip.contains(label),
-            "wide tooltip shows {label}: {tooltip:?}"
-        );
-    }
 }
 
 #[test]
@@ -4162,7 +2125,6 @@ fn press_with(
 fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.focus = FocusPane::Chat;
 
     for ch in "hello world".chars() {
         press(&mut state, &mut writer, KeyCode::Char(ch));
@@ -4214,7 +2176,6 @@ fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
 fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.focus = FocusPane::Chat;
 
     for ch in "helo".chars() {
         press(&mut state, &mut writer, KeyCode::Char(ch));
@@ -4237,7 +2198,6 @@ fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
 fn multiline_up_down_walk_wrapped_lines_before_history() {
     let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.focus = FocusPane::Chat;
     state.prompt_history = vec!["older prompt".to_owned()];
     state.last_input_width = 20;
     state.input_buf.set_text("word ".repeat(40));
@@ -4256,74 +2216,6 @@ fn multiline_up_down_walk_wrapped_lines_before_history() {
     let (row, _) = state.input_buf.cursor_line_col(20);
     let total = wrapped_line_count(state.input_buf.as_str(), 20);
     assert_eq!(row, total - 1, "↓ returns to the last wrapped line");
-}
-
-#[test]
-fn sessions_search_and_subagent_inputs_share_the_editing_keys() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Sessions;
-    press(&mut state, &mut writer, KeyCode::Char('/'));
-    for ch in "beta".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    press(&mut state, &mut writer, KeyCode::Left);
-    press_with(
-        &mut state,
-        &mut writer,
-        KeyCode::Char('w'),
-        KeyModifiers::CONTROL,
-    );
-    assert_eq!(state.session_query.as_str(), "a");
-
-    state.focus = FocusPane::Subagent;
-    state.subagent_view = SubagentViewMode::Chat("alpha".to_owned());
-    for ch in "go".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    press(&mut state, &mut writer, KeyCode::Left);
-    press(&mut state, &mut writer, KeyCode::Char('o'));
-    assert_eq!(state.subagent_input.as_str(), "goo");
-    press(&mut state, &mut writer, KeyCode::Home);
-    press(&mut state, &mut writer, KeyCode::Delete);
-    assert_eq!(state.subagent_input.as_str(), "oo");
-}
-
-#[test]
-fn message_box_reports_the_real_cursor_position() {
-    use ratatui::backend::{Backend, TestBackend};
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
-    state.show_sidebar = false;
-    state.runs = vec![sess_run("alpha", None, "/tmp/a")];
-    state.all_runs = state.runs.clone();
-    state.focus = FocusPane::Chat;
-    state.input_buf.set_text("ab");
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    press(&mut state, &mut writer, KeyCode::Left);
-
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
-    terminal
-        .draw(|frame| draw_attach_ui(frame, &mut state))
-        .expect("draw");
-    let cursor = terminal
-        .backend_mut()
-        .get_cursor_position()
-        .expect("cursor position");
-    let screen = screen_text(&terminal.backend().buffer().clone());
-    let line = screen.lines().nth(cursor.y as usize).unwrap_or("");
-    assert_eq!(
-        line.chars().nth(cursor.x as usize),
-        Some('b'),
-        "cursor sits before 'b', not after a fake '_': {line}"
-    );
-    assert!(
-        !line.contains("ab_"),
-        "the fake trailing underscore is gone: {line}"
-    );
 }
 
 #[test]
@@ -4368,252 +2260,6 @@ fn parses_and_suggests_key_slash_command() {
     assert!(!contains_secret_command("/key refuseless clear"));
     assert!(!contains_secret_command("/key"));
     assert!(!contains_secret_command("normal prompt"));
-}
-
-#[test]
-fn passive_updates_keep_reading_position_and_flag_unseen_output() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.new_session_draft = false;
-    assert_eq!(state.selected_run_id().as_deref(), Some("r1"));
-
-    // User scrolls up to read history.
-    state.auto_scroll = false;
-    state.scroll = 5;
-    state.last_max_scroll = 20;
-
-    state.apply_server_message(
-        ServerMessage::Compacted {
-            run_id: "r1".to_owned(),
-            summary: "older turns".to_owned(),
-        },
-        &mut writer,
-    );
-    assert!(
-        !state.auto_scroll,
-        "a passive update must not re-lock to the bottom"
-    );
-    assert_eq!(state.scroll, 5, "reading position is kept");
-    assert!(state.unseen_below, "new output below is flagged");
-    assert!(crate::attach::view::chat_title(&state).contains("new messages"));
-
-    // End on an empty input returns to live output.
-    state.focus = FocusPane::Chat;
-    let key = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
-    let _ = handle_key_event(key, &mut state, &mut writer);
-    assert!(state.auto_scroll);
-    assert!(!state.unseen_below);
-}
-
-#[test]
-fn live_update_does_not_move_a_scrolled_up_viewport() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.new_session_draft = false;
-    state.runs = vec![sess_run("r1", None, "/tmp/repo")];
-    state.all_runs = state.runs.clone();
-    state.buffers.insert(
-        "r1".to_owned(),
-        (0..300)
-            .map(|i| ChatEntry::Status {
-                tag: StatusTag::Info,
-                text: format!("history line {i}"),
-            })
-            .collect(),
-    );
-    state.auto_scroll = false;
-    state.scroll = 40;
-
-    let draw = |state: &mut AttachState| {
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
-        terminal
-            .draw(|frame| draw_attach_ui(frame, state))
-            .expect("draw");
-        screen_text(&terminal.backend().buffer().clone())
-    };
-    let first_history_row = |screen: &str| {
-        screen
-            .lines()
-            .find(|line| line.contains("history line"))
-            .map(str::trim_end)
-            .map(str::to_owned)
-    };
-
-    let before = draw(&mut state);
-    let top_before = first_history_row(&before).expect("history is visible");
-    assert!(
-        top_before.contains("history line 40"),
-        "scroll offset selects the first visible row: {top_before}"
-    );
-
-    // A live Progress event arrives while the user reads history.
-    state.apply_server_message(
-        ServerMessage::Progress {
-            run_id: "r1".to_owned(),
-            progress: RunProgress::Agent {
-                role: "worker".to_owned(),
-                event: AgentEvent::TextDelta {
-                    text: "LIVE UPDATE".to_owned(),
-                },
-            },
-        },
-        &mut writer,
-    );
-    assert!(
-        !state.auto_scroll,
-        "a live update must not re-lock to the bottom"
-    );
-    assert_eq!(state.scroll, 40, "reading position is kept");
-
-    let after = draw(&mut state);
-    assert_eq!(
-        first_history_row(&after).as_deref(),
-        Some(top_before.as_str()),
-        "the viewport must not jump when new output arrives"
-    );
-    assert!(
-        after.contains("new messages"),
-        "title flags output that arrived below the viewport"
-    );
-    assert!(
-        !after.contains("LIVE UPDATE"),
-        "new output stays below the viewport"
-    );
-
-    // End on an empty input returns to live output, where the new text is visible.
-    state.focus = FocusPane::Chat;
-    let end = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
-    let _ = handle_key_event(end, &mut state, &mut writer);
-    assert!(state.auto_scroll, "End re-enables live follow");
-    assert!(!state.unseen_below);
-    let live = draw(&mut state);
-    assert!(live.contains("LIVE UPDATE"), "End shows the newest output");
-}
-
-#[test]
-fn passive_update_while_following_does_not_flag_unseen() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.apply_server_message(
-        ServerMessage::Compacted {
-            run_id: "r1".to_owned(),
-            summary: "older turns".to_owned(),
-        },
-        &mut writer,
-    );
-    assert!(state.auto_scroll);
-    assert!(!state.unseen_below);
-}
-
-#[test]
-fn paused_title_needs_content_below_the_viewport() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.last_max_scroll = 0;
-    state.scroll = 0;
-    state.auto_scroll = false;
-
-    let title = crate::attach::view::chat_title(&state);
-    assert!(!title.contains("paused"), "short transcript is not paused");
-
-    state.last_max_scroll = 20;
-    assert!(crate::attach::view::chat_title(&state).contains("paused (End: live)"));
-}
-
-#[test]
-fn end_tip_depends_on_input_and_keeps_the_draft() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-
-    let draw = |state: &mut AttachState| {
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
-        terminal
-            .draw(|frame| draw_attach_ui(frame, state))
-            .expect("draw");
-        screen_text(&terminal.backend().buffer().clone())
-    };
-
-    let empty = draw(&mut state);
-    assert!(
-        empty.contains("End: live"),
-        "empty input offers live follow: {empty}"
-    );
-
-    for ch in "draft".chars() {
-        press(&mut state, &mut writer, KeyCode::Char(ch));
-    }
-    state.auto_scroll = false;
-    let typed = draw(&mut state);
-    assert!(
-        typed.contains("End: line end"),
-        "typing switches the tip to line-end editing: {typed}"
-    );
-
-    press(&mut state, &mut writer, KeyCode::End);
-    assert_eq!(state.input_buf.as_str(), "draft", "End keeps the draft");
-    assert!(
-        !state.auto_scroll,
-        "End with text edits the line; it does not resume live follow"
-    );
-
-    state.input_buf.clear();
-    state.auto_scroll = false;
-    press(&mut state, &mut writer, KeyCode::End);
-    assert!(state.auto_scroll, "End on an empty input goes live");
-    assert_eq!(state.input_buf.as_str(), "");
-}
-
-#[test]
-fn passive_subagent_updates_keep_reading_position_and_flag_unseen_output() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![test_run_record("r1")];
-    state.selected_idx = 0;
-    state.new_session_draft = false;
-    state.subagent_view = SubagentViewMode::Chat("r1".to_owned());
-
-    // User scrolls the subagent chat up to read history.
-    state.subagent_auto_scroll = false;
-    state.subagent_scroll = 4;
-    state.subagent_last_max_scroll = 30;
-
-    state.apply_server_message(
-        ServerMessage::Progress {
-            run_id: "r1".to_owned(),
-            progress: RunProgress::Agent {
-                role: "worker".to_owned(),
-                event: AgentEvent::TextDelta {
-                    text: "still working".to_owned(),
-                },
-            },
-        },
-        &mut writer,
-    );
-    assert!(
-        !state.subagent_auto_scroll,
-        "a passive update must not re-lock the subagent chat"
-    );
-    assert_eq!(state.subagent_scroll, 4, "reading position is kept");
-    assert!(state.subagent_unseen_below, "new output below is flagged");
-
-    // End on an empty input returns the subagent pane to live output.
-    state.focus = FocusPane::Subagent;
-    let key = KeyEvent::new(KeyCode::End, KeyModifiers::NONE);
-    let _ = handle_key_event(key, &mut state, &mut writer);
-    assert!(state.subagent_auto_scroll);
-    assert!(!state.subagent_unseen_below);
 }
 
 #[test]
@@ -4679,271 +2325,6 @@ fn model_and_effort_target_only_the_open_session() {
     }
     assert!(state.role_models.is_empty());
     assert_eq!(state.default_worker, CliKind::OpenCode);
-}
-
-fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
-    MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    }
-}
-
-#[test]
-fn sessions_click_maps_rows_through_scroll_offsets_and_header_heights() {
-    let runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-        sess_run("b2", None, "/tmp/beta"),
-    ];
-    let rows = build_session_rows_filtered(
-        &runs,
-        &HashSet::new(),
-        0,
-        Path::new("/tmp/alpha"),
-        &HashSet::new(),
-        "",
-        &HashSet::new(),
-    );
-    assert_eq!(
-        run_ids(&runs, &rows),
-        ["#/tmp/alpha(1)", "a1", "#/tmp/beta(2)", "b1", "b2"]
-    );
-
-    // Unscrolled: the heading takes one line, every run row takes two.
-    assert_eq!(session_row_at_y(&rows, 0, 0), Some(SessionsHit::Header(0)));
-    assert_eq!(session_row_at_y(&rows, 0, 1), Some(SessionsHit::Run(1)));
-    assert_eq!(session_row_at_y(&rows, 0, 2), Some(SessionsHit::Run(1)));
-    assert_eq!(session_row_at_y(&rows, 0, 3), Some(SessionsHit::Header(2)));
-    assert_eq!(session_row_at_y(&rows, 0, 4), Some(SessionsHit::Run(3)));
-    assert_eq!(session_row_at_y(&rows, 0, 5), Some(SessionsHit::Run(3)));
-    assert_eq!(session_row_at_y(&rows, 0, 6), Some(SessionsHit::Run(4)));
-    assert_eq!(session_row_at_y(&rows, 0, 7), Some(SessionsHit::Run(4)));
-    assert_eq!(session_row_at_y(&rows, 0, 8), None, "below the last row");
-
-    // Scrolled: line 0 is the first *visible* row, not row 0 of the full list.
-    assert_eq!(session_row_at_y(&rows, 2, 0), Some(SessionsHit::Header(2)));
-    assert_eq!(session_row_at_y(&rows, 2, 1), Some(SessionsHit::Run(3)));
-    assert_eq!(session_row_at_y(&rows, 3, 0), Some(SessionsHit::Run(3)));
-    assert_eq!(session_row_at_y(&rows, 3, 2), Some(SessionsHit::Run(4)));
-    assert_eq!(session_row_at_y(&rows, 3, 3), Some(SessionsHit::Run(4)));
-    assert_eq!(session_row_at_y(&rows, 3, 4), None);
-
-    // Empty lists and out-of-range offsets stay resilient.
-    assert_eq!(session_row_at_y(&[], 0, 0), None);
-    assert_eq!(session_row_at_y(&rows, 99, 0), None);
-}
-
-#[test]
-fn wheel_selection_steps_clamp_without_wrapping() {
-    assert_eq!(stepped_index(0, -3, 5), Some(0));
-    assert_eq!(stepped_index(1, -3, 5), Some(0));
-    assert_eq!(stepped_index(3, -3, 5), Some(0));
-    assert_eq!(stepped_index(2, 3, 5), Some(4));
-    assert_eq!(stepped_index(4, 3, 5), Some(4));
-    assert_eq!(stepped_index(0, 0, 5), Some(0));
-    assert_eq!(stepped_index(9, 3, 5), Some(4), "stale index clamps");
-    assert_eq!(stepped_index(0, 3, 0), None, "empty list has no selection");
-}
-
-#[test]
-fn wheel_scroll_clamps_and_pauses_or_resumes_live_follow() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.last_max_scroll = 20;
-    state.scroll = 20;
-    state.auto_scroll = true;
-
-    state.scroll_chat_by(-WHEEL_STEP);
-    assert_eq!(state.scroll, 17);
-    assert!(!state.auto_scroll, "wheel up pauses live follow");
-
-    state.scroll_chat_by(-WHEEL_STEP * 6);
-    assert_eq!(state.scroll, 0, "wheel up stops at the top");
-    assert!(!state.auto_scroll);
-
-    state.scroll_chat_by(WHEEL_STEP);
-    assert_eq!(state.scroll, 3);
-    assert!(!state.auto_scroll, "still paused above the bottom");
-
-    state.scroll_chat_by(WHEEL_STEP * 10);
-    assert_eq!(state.scroll, 20, "wheel down stops at the bottom");
-    assert!(state.auto_scroll, "reaching the bottom resumes live follow");
-
-    // Subagent transcript follows the same rules.
-    state.subagent_last_max_scroll = 9;
-    state.subagent_scroll = 9;
-    state.subagent_auto_scroll = true;
-    state.subagent_unseen_below = true;
-    state.scroll_subagent_by(-WHEEL_STEP);
-    assert_eq!(state.subagent_scroll, 6);
-    assert!(!state.subagent_auto_scroll);
-    state.scroll_subagent_by(WHEEL_STEP);
-    assert_eq!(state.subagent_scroll, 9);
-    assert!(state.subagent_auto_scroll);
-    assert!(!state.subagent_unseen_below);
-
-    // Pure helper: hidden/undersized panes clamp to the given maximum.
-    assert_eq!(wheel_scroll(0, 0, -3), 0);
-    assert_eq!(wheel_scroll(4, 10, 3), 7);
-    assert_eq!(wheel_scroll(9, 10, 3), 10);
-}
-
-#[test]
-fn click_selects_a_session_row_and_folds_a_project_header() {
-    let dir = unique_temp_dir("mouse-click-sessions");
-    let mut state =
-        AttachState::new(PathBuf::from("/tmp/alpha"), CliKind::Claude).with_data_dir(dir);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.show_all_projects = true;
-    state.runs = vec![
-        sess_run("a1", None, "/tmp/alpha"),
-        sess_run("b1", None, "/tmp/beta"),
-        sess_run("b2", None, "/tmp/beta"),
-    ];
-    state.all_runs = state.runs.clone();
-    state.selected_idx = 0;
-    state.last_sessions_area = Some(Rect::new(0, 0, 40, 20));
-    state.last_sessions_offset = 0;
-
-    // Content line 4 is the first line of the "b1" row (heading 0, a1 lines 1-2, beta heading 3).
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 5),
-        &mut writer,
-    );
-    assert_eq!(state.focus, FocusPane::Sessions);
-    assert_eq!(state.selected_run_id().as_deref(), Some("b1"));
-
-    // Content line 3 is the beta heading: clicking folds that group like `p`.
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 4),
-        &mut writer,
-    );
-    assert!(state
-        .collapsed_projects
-        .contains(&PathBuf::from("/tmp/beta")));
-    assert_eq!(
-        state.selected_run_id().as_deref(),
-        Some("a1"),
-        "a hidden selection snaps to the nearest visible row"
-    );
-    assert_eq!(visible_run_ids(&state), ["a1"]);
-
-    // Clicking the same heading again expands it.
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 4),
-        &mut writer,
-    );
-    assert!(state.collapsed_projects.is_empty());
-    assert_eq!(visible_run_ids(&state), ["a1", "b1", "b2"]);
-
-    // Clicks below the last row or without geometry are ignored without panicking.
-    let before = state.selected_idx;
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 19),
-        &mut writer,
-    );
-    assert_eq!(state.selected_idx, before);
-    state.last_sessions_area = None;
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::Down(MouseButton::Left), 3, 5),
-        &mut writer,
-    );
-    assert_eq!(state.selected_idx, before);
-}
-
-#[test]
-fn wheel_over_panes_scrolls_the_pane_under_the_cursor() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![sess_run("a1", None, "/tmp/repo")];
-    state.selected_idx = 0;
-    state.last_max_scroll = 10;
-    state.scroll = 10;
-    state.auto_scroll = true;
-    state.subagent_last_max_scroll = 8;
-    state.subagent_scroll = 8;
-    state.subagent_auto_scroll = true;
-    state.subagent_view = SubagentViewMode::Chat("a1".to_owned());
-    state.last_sessions_area = Some(Rect::new(0, 0, 20, 10));
-    state.last_chat_area = Some(Rect::new(20, 0, 60, 10));
-    state.last_subagent_area = Some(Rect::new(80, 0, 40, 10));
-
-    // Wheel over the chat column pauses live follow.
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollUp, 40, 5),
-        &mut writer,
-    );
-    assert_eq!(state.scroll, 7);
-    assert!(!state.auto_scroll);
-    assert_eq!(state.subagent_scroll, 8, "the subagent pane is untouched");
-
-    // Wheel over the subagent column only scrolls that transcript.
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollUp, 90, 5),
-        &mut writer,
-    );
-    assert_eq!(state.subagent_scroll, 5);
-    assert!(!state.subagent_auto_scroll);
-    assert_eq!(state.scroll, 7);
-
-    // Wheel over the Sessions list is left to the tree selection; the transcript is untouched.
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollDown, 5, 5),
-        &mut writer,
-    );
-    assert_eq!(state.scroll, 7);
-    assert_eq!(state.subagent_scroll, 5);
-}
-
-#[test]
-fn wheel_in_graph_view_steps_node_selection_and_clamps() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    state.runs = vec![
-        sess_run("p", None, "/tmp/repo"),
-        sess_run("c1", Some("p"), "/tmp/repo"),
-        sess_run("c2", Some("p"), "/tmp/repo"),
-    ];
-    state.selected_idx = 0;
-    state.graph_selected_idx = 0;
-    state.subagent_view = SubagentViewMode::Graph;
-    state.last_subagent_area = Some(Rect::new(80, 0, 40, 10));
-    state.subagent_scroll = 0;
-    state.subagent_last_max_scroll = 5;
-
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollDown, 90, 5),
-        &mut writer,
-    );
-    assert_eq!(state.graph_selected_idx, 1);
-    assert_eq!(
-        state.subagent_scroll, 0,
-        "the graph moves the node, not the transcript"
-    );
-
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollDown, 90, 5),
-        &mut writer,
-    );
-    assert_eq!(state.graph_selected_idx, 1, "clamped to the last node");
-
-    handle_mouse_event(
-        &mut state,
-        mouse_event(MouseEventKind::ScrollUp, 90, 5),
-        &mut writer,
-    );
-    assert_eq!(state.graph_selected_idx, 0);
 }
 
 #[test]
@@ -5168,7 +2549,6 @@ fn per_session_drafts_keep_text_and_cursor_with_each_run() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     state.runs = vec![test_run_record("r1"), test_run_record("r2")];
     state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "alpha".chars() {
@@ -5211,7 +2591,6 @@ fn per_session_drafts_keep_text_and_cursor_with_each_run() {
 #[test]
 fn failed_start_restores_the_typed_prompt_for_a_retry() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    state.focus = FocusPane::Chat;
     let (mut dead, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
@@ -5241,7 +2620,6 @@ fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
-    state.focus = FocusPane::Chat;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "keep me".chars() {
@@ -5266,7 +2644,7 @@ fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
     assert_eq!(state.last_stashed_draft.as_deref(), Some("keep me"));
     assert_eq!(
         state.banner.as_deref(),
-        Some("Draft saved — press Ctrl+N again to clear")
+        Some("Your draft stays with its session")
     );
 
     // Esc leaves the draft: the session's text is restored, not lost.
@@ -5327,45 +2705,6 @@ fn daemon_errors_land_in_chat_and_banners_expire_after_eight_seconds() {
             ))),
         "the transcript entry outlives the banner"
     );
-}
-
-#[test]
-fn header_ctx_percentage_matches_the_context_command() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
-    let mut run = test_run_record("r1");
-    // Cumulative billing counters must not drive the window estimate any more.
-    run.cache_read_tokens = 9_999_999;
-    run.input_tokens = 9_999_999;
-    state.runs = vec![run.clone()];
-    state.selected_idx = 0;
-    state.buffers.insert(
-        "r1".to_owned(),
-        vec![
-            ChatEntry::User("hello world".to_owned()),
-            ChatEntry::Tool {
-                role: "worker".to_owned(),
-                summary: "read: server.rs".to_owned(),
-                is_error: false,
-            },
-        ],
-    );
-
-    let (used, window) = context_usage(&state, &run);
-    let expected = context_pct(used, window);
-    assert_ne!(expected, "100%", "cache reads must not saturate the bar");
-
-    let header = context_pct_label(&mut state, &run);
-    assert_eq!(header, expected, "the header uses the shared estimate");
-
-    let lines = format_context_lines(&context_inputs(&state, &run));
-    assert!(
-        lines.get(1).is_some_and(|line| line.contains(&expected)),
-        "/context reports the same percentage: {lines:?}"
-    );
-
-    // The memoized value must stay stable across redraws.
-    assert_eq!(context_pct_label(&mut state, &run), expected);
-    assert_eq!(context_usage(&state, &run), (used, window));
 }
 
 #[test]
@@ -5481,4 +2820,538 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
     execute_input_action(action, &mut state, &mut writer);
     let banner = state.banner.clone().unwrap_or_default();
     assert!(banner.starts_with("Reload failed:"), "{banner}");
+}
+
+// ---------------------------------------------------------------- the window
+
+/// A window with `runs`, the first of them open, and the daemon's end of the connection.
+fn window(runs: Vec<RunRecord>) -> (AttachState, LocalStream, BufReader<LocalStream>) {
+    let (mut writer, reader) = approval_pair();
+    let mut state = AttachState::new(PathBuf::from("/tmp/project"), CliKind::Claude);
+    let snapshot = ServerMessage::Snapshot {
+        runs,
+        active_run_ids: Vec::new(),
+    };
+    state.apply_server_message(snapshot, &mut writer);
+    (state, writer, reader)
+}
+
+fn run_with(id: &str, prompt: &str, status: RunStatus) -> RunRecord {
+    let mut run = test_run_record(id);
+    run.project_root = PathBuf::from("/tmp/project");
+    run.prompt = prompt.to_owned();
+    run.status = status;
+    run.name = None;
+    run
+}
+
+fn ctrl(state: &mut AttachState, writer: &mut LocalStream, ch: char) -> bool {
+    let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    handle_key_event(key, state, writer)
+}
+
+fn type_text(state: &mut AttachState, writer: &mut LocalStream, text: &str) {
+    for ch in text.chars() {
+        press(state, writer, KeyCode::Char(ch));
+    }
+}
+
+fn screen(state: &mut AttachState, width: u16, height: u16) -> String {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| draw_attach_ui(frame, state))
+        .expect("draw");
+    screen_text(terminal.backend().buffer())
+}
+
+/// Requests that act on something, without the ones that only load what is shown.
+fn actions(reader: &mut BufReader<LocalStream>) -> Vec<ClientRequest> {
+    std::iter::from_fn(|| take_sent_request(reader))
+        .filter(|request| {
+            !matches!(
+                request,
+                ClientRequest::GetEvents { .. }
+                    | ClientRequest::GetTodos { .. }
+                    | ClientRequest::GetDiff { .. }
+                    | ClientRequest::Snapshot { .. }
+            )
+        })
+        .collect()
+}
+
+fn open_guard(state: &mut AttachState) {
+    state.approval_since = Instant::now().checked_sub(APPROVAL_GUARD);
+}
+
+#[test]
+fn typed_letters_never_answer_an_approval() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Push it", RunStatus::Running)]);
+    let request = approval_request("a1", "r1", "bash: git push");
+    let asked = ServerMessage::ApprovalRequested { request };
+    state.apply_server_message(asked, &mut writer);
+    open_guard(&mut state);
+
+    type_text(&mut state, &mut writer, "why? yes, no");
+    assert_eq!(state.input_buf.as_str(), "why? yes, no");
+    assert_eq!(state.pending_approvals.len(), 1);
+    assert!(screen(&mut state, 100, 30).contains("Send or clear your message, then answer"));
+
+    ctrl(&mut state, &mut writer, 'c');
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(state.pending_approvals.is_empty());
+    assert_eq!(
+        actions(&mut reader),
+        [ClientRequest::Approve {
+            request_id: "a1".to_owned(),
+            approved: false,
+        }]
+    );
+}
+
+#[test]
+fn enter_does_not_answer_an_approval_that_just_appeared() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Push it", RunStatus::Running)]);
+    for id in ["a1", "a2"] {
+        let request = approval_request(id, "r1", "bash: git push");
+        let asked = ServerMessage::ApprovalRequested { request };
+        state.apply_server_message(asked, &mut writer);
+    }
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.pending_approvals.len(), 2, "sent by accident");
+
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    // The next one gets its own moment.
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.pending_approvals.len(), 1);
+    assert_eq!(
+        actions(&mut reader),
+        [ClientRequest::Approve {
+            request_id: "a1".to_owned(),
+            approved: true,
+        }]
+    );
+}
+
+#[test]
+fn an_answer_that_cannot_be_sent_keeps_the_approval() {
+    let (mut state, mut writer, reader) =
+        window(vec![run_with("r1", "Push it", RunStatus::Running)]);
+    let request = approval_request("a1", "r1", "bash: git push");
+    let asked = ServerMessage::ApprovalRequested { request };
+    state.apply_server_message(asked, &mut writer);
+    open_guard(&mut state);
+    drop(reader);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.pending_approvals.len(), 1);
+    assert!(state.reconnecting);
+}
+
+#[test]
+fn a_message_to_a_working_session_waits_for_the_turn_to_end() {
+    let run = run_with("r1", "Fix it", RunStatus::Running);
+    let (mut state, mut writer, mut reader) = window(vec![run.clone()]);
+    state.active_run_ids.insert("r1".to_owned());
+
+    for text in ["first", "second"] {
+        type_text(&mut state, &mut writer, text);
+        press(&mut state, &mut writer, KeyCode::Enter);
+    }
+    assert!(
+        actions(&mut reader).is_empty(),
+        "the daemon would refuse it"
+    );
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("Next  first") && shown.contains("Next  second"),
+        "{shown}"
+    );
+
+    // ↑ takes the last one back.
+    press(&mut state, &mut writer, KeyCode::Up);
+    assert_eq!(state.input_buf.as_str(), "second");
+
+    let mut done = run;
+    done.status = RunStatus::Completed;
+    state.apply_server_message(ServerMessage::RunCompleted { run: done }, &mut writer);
+    let sent = actions(&mut reader);
+    assert!(
+        matches!(&sent[..], [ClientRequest::FollowOnce { run_id, prompt, .. }]
+            if run_id == "r1" && prompt == "first"),
+        "{sent:?}"
+    );
+    assert!(state.queued.is_empty());
+    assert_eq!(state.input_buf.as_str(), "second", "the draft stays");
+}
+
+#[test]
+fn a_message_that_cannot_be_sent_comes_back_with_the_same_id() {
+    let (mut state, mut writer, reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    drop(reader);
+    type_text(&mut state, &mut writer, "go on");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.input_buf.as_str(), "go on");
+    let id = state.pending_follow_id.clone().expect("kept for a retry").2;
+
+    let (mut writer, mut reader) = approval_pair();
+    press(&mut state, &mut writer, KeyCode::Enter);
+    let sent = actions(&mut reader);
+    assert!(
+        matches!(&sent[..], [ClientRequest::FollowOnce { message_id, .. }] if *message_id == id),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_message_can_have_several_lines() {
+    let (mut state, mut writer, _reader) = window(Vec::new());
+    type_text(&mut state, &mut writer, "one");
+    ctrl(&mut state, &mut writer, 'j');
+    type_text(&mut state, &mut writer, "two");
+    press_with(&mut state, &mut writer, KeyCode::Enter, KeyModifiers::ALT);
+    press_with(&mut state, &mut writer, KeyCode::Enter, KeyModifiers::SHIFT);
+    state.input_buf.insert_str("three\r\n\tfour");
+    assert_eq!(state.input_buf.as_str(), "one\ntwo\n\nthree\n    four");
+    let shown = screen(&mut state, 80, 24);
+    assert!(
+        shown.lines().any(|line| line.trim_end().ends_with("› one")),
+        "{shown}"
+    );
+    assert!(shown.lines().any(|line| line.trim() == "two"), "{shown}");
+}
+
+#[test]
+fn ctrl_c_takes_back_one_thing_at_a_time_and_closes_on_the_second_press() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Running)]);
+    state.active_run_ids.insert("r1".to_owned());
+    type_text(&mut state, &mut writer, "draft");
+    assert!(!ctrl(&mut state, &mut writer, 'c'));
+    assert!(state.input_buf.is_empty());
+    assert_eq!(
+        state.prompt_history.last().map(String::as_str),
+        Some("draft")
+    );
+
+    assert!(!ctrl(&mut state, &mut writer, 'c'));
+    assert!(
+        matches!(&actions(&mut reader)[..], [ClientRequest::Cancel { run_id }] if run_id == "r1")
+    );
+
+    state.active_run_ids.clear();
+    assert!(!ctrl(&mut state, &mut writer, 'c'));
+    press(&mut state, &mut writer, KeyCode::Char('x'));
+    press(&mut state, &mut writer, KeyCode::Backspace);
+    assert!(
+        !ctrl(&mut state, &mut writer, 'c'),
+        "another key starts over"
+    );
+    assert!(ctrl(&mut state, &mut writer, 'c'));
+}
+
+#[test]
+fn escape_stops_the_agent_only_from_an_empty_message_box() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Running)]);
+    state.active_run_ids.insert("r1".to_owned());
+    type_text(&mut state, &mut writer, "draft");
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert_eq!(state.input_buf.as_str(), "draft");
+    assert!(actions(&mut reader).is_empty());
+    ctrl(&mut state, &mut writer, 'c');
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert!(matches!(
+        &actions(&mut reader)[..],
+        [ClientRequest::Cancel { .. }]
+    ));
+}
+
+fn started(run_id: &str, parent: Option<&str>) -> ServerMessage {
+    ServerMessage::Progress {
+        run_id: run_id.to_owned(),
+        progress: RunProgress::RunStarted {
+            run_id: run_id.to_owned(),
+            parent_run_id: parent.map(str::to_owned),
+            role_name: "alpha".to_owned(),
+            worker: CliKind::Claude,
+            reviewer: None,
+            prompt: "New work".to_owned(),
+            name: None,
+            exec_dir: None,
+            worktree_path: None,
+        },
+    }
+}
+
+#[test]
+fn only_a_session_started_here_takes_over_the_window() {
+    let (mut state, mut writer, _reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    state.apply_server_message(started("routine", None), &mut writer);
+    state.apply_server_message(started("agent", Some("r1")), &mut writer);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r1"));
+    assert_eq!(
+        state.buffers["r1"].last(),
+        Some(&ChatEntry::Agent("agent".to_owned()))
+    );
+
+    ctrl(&mut state, &mut writer, 'n');
+    type_text(&mut state, &mut writer, "Start here");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    state.apply_server_message(started("mine", None), &mut writer);
+    assert_eq!(state.selected_run_id().as_deref(), Some("mine"));
+}
+
+#[test]
+fn the_short_list_after_a_turn_does_not_drop_older_sessions() {
+    let many: Vec<RunRecord> = (0..120)
+        .map(|n| run_with(&format!("r{n}"), "Task", RunStatus::Completed))
+        .collect();
+    let (mut state, mut writer, _reader) = window(many.clone());
+    let mut newest = many[..50].to_vec();
+    newest[3].status = RunStatus::Failed;
+    let short = ServerMessage::Snapshot {
+        runs: newest,
+        active_run_ids: Vec::new(),
+    };
+    state.apply_server_message(short, &mut writer);
+    assert_eq!(state.all_runs.len(), 120);
+    assert_eq!(state.run("r3").unwrap().status, RunStatus::Failed);
+}
+
+#[test]
+fn the_list_puts_what_waits_first_and_finds_sessions_and_commands() {
+    let mut agent = run_with("agent", "Count the lines", RunStatus::Running);
+    agent.parent_run_id = Some("ask".to_owned());
+    let (mut state, mut writer, _reader) = window(vec![
+        run_with("old", "Explain the cart", RunStatus::Completed),
+        run_with("ready", "Fix the queue", RunStatus::ReadyForMerge),
+        run_with("ask", "Publish the package", RunStatus::Running),
+        agent,
+    ]);
+    state.active_run_ids.insert("agent".to_owned());
+    let request = approval_request("a1", "agent", "bash: wc");
+    let asked = ServerMessage::ApprovalRequested { request };
+    state.apply_server_message(asked, &mut writer);
+
+    press(&mut state, &mut writer, KeyCode::Tab);
+    let shown = screen(&mut state, 100, 30);
+    let at = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("{text} in {shown}"))
+    };
+    assert!(at("Waiting for you") < at("Publish the package"));
+    assert!(at("Publish the package") < at("Ready to merge"));
+    assert!(at("Fix the queue") < at("Earlier"));
+    assert!(at("Earlier") < at("Explain the cart"));
+
+    // The words of an agent find its session.
+    type_text(&mut state, &mut writer, "count lines");
+    assert_eq!(list_entries(&state).len(), 1);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.selected_run_id().as_deref(), Some("ask"));
+    assert_eq!(state.screen, Screen::Chat);
+
+    press(&mut state, &mut writer, KeyCode::Tab);
+    type_text(&mut state, &mut writer, "rename");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(state.input_buf.as_str(), "/rename ");
+}
+
+#[test]
+fn deleting_starts_with_the_safe_answer() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    press(&mut state, &mut writer, KeyCode::Tab);
+    ctrl(&mut state, &mut writer, 'x');
+    assert!(screen(&mut state, 80, 24).contains("Delete this session?"));
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(actions(&mut reader).is_empty());
+
+    ctrl(&mut state, &mut writer, 'x');
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(
+        matches!(&actions(&mut reader)[..], [ClientRequest::DeleteRun { run_id, .. }] if run_id == "r1")
+    );
+}
+
+#[test]
+fn changes_lead_to_the_merge() {
+    let mut run = run_with("r1", "Fix it", RunStatus::ReadyForMerge);
+    run.branch_name = Some("dingo/fix".to_owned());
+    run.base_branch = Some("main".to_owned());
+    let (mut state, mut writer, mut reader) = window(vec![run]);
+    let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let loaded = ServerMessage::Diff {
+        run_id: "r1".to_owned(),
+        diff: diff.to_owned(),
+    };
+    state.apply_server_message(loaded, &mut writer);
+    assert!(screen(&mut state, 100, 30).contains("Ready to merge   1 file  +1 −1"));
+
+    ctrl(&mut state, &mut writer, 'd');
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("+ new") && shown.contains("− old"),
+        "{shown}"
+    );
+    press(&mut state, &mut writer, KeyCode::Char('m'));
+    assert!(screen(&mut state, 100, 30).contains("Merge into main?"));
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(matches!(
+        &actions(&mut reader)[..],
+        [ClientRequest::Merge { squash: true, .. }]
+    ));
+}
+
+#[test]
+fn a_plan_is_asked_for_once() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    press(&mut state, &mut writer, KeyCode::BackTab);
+    type_text(&mut state, &mut writer, "Split it");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    type_text(&mut state, &mut writer, "Do it");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    let prompts: Vec<String> = actions(&mut reader)
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::FollowOnce { prompt, .. } => Some(prompt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [format!("{PLAN_DIRECTIVE}Split it"), "Do it".to_owned()]
+    );
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("Plan first") && !shown.contains("PLAN MODE"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn reading_further_up_is_not_disturbed_by_new_text() {
+    let (mut state, mut writer, _reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Running)]);
+    let say = |text: String| ServerMessage::Progress {
+        run_id: "r1".to_owned(),
+        progress: RunProgress::Agent {
+            role: "alpha".to_owned(),
+            event: AgentEvent::TextDelta { text },
+        },
+    };
+    for n in 0..80 {
+        state.apply_server_message(say(format!("Line {n}\n")), &mut writer);
+    }
+    assert!(screen(&mut state, 80, 24).contains("Line 79"));
+    press(&mut state, &mut writer, KeyCode::PageUp);
+    let before = screen(&mut state, 80, 24);
+    state.apply_server_message(say("Line 80\n".to_owned()), &mut writer);
+    let after = screen(&mut state, 80, 24);
+    assert_eq!(before.lines().nth(4), after.lines().nth(4));
+    assert!(after.contains("New text below"), "{after}");
+    press(&mut state, &mut writer, KeyCode::End);
+    assert!(screen(&mut state, 80, 24).contains("Line 80"));
+}
+
+#[test]
+fn a_click_opens_the_row_under_the_pointer() {
+    let (mut state, mut writer, _reader) = window(vec![
+        run_with("r1", "First", RunStatus::Completed),
+        run_with("r2", "Second", RunStatus::Completed),
+    ]);
+    press(&mut state, &mut writer, KeyCode::Tab);
+    let shown = screen(&mut state, 80, 24);
+    let row = shown
+        .lines()
+        .position(|line| line.contains("Second"))
+        .unwrap();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 20,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut state, click, &mut writer);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r2"));
+}
+
+#[test]
+fn every_screen_draws_in_every_size() {
+    let mut agent = run_with("agent", "Count", RunStatus::Running);
+    agent.parent_run_id = Some("r1".to_owned());
+    let (mut state, mut writer, _reader) = window(vec![
+        run_with("r1", &"A long task ".repeat(30), RunStatus::Running),
+        agent,
+    ]);
+    let request = approval_request("a1", "agent", &"bash: x ".repeat(200));
+    let asked = ServerMessage::ApprovalRequested { request };
+    state.apply_server_message(asked, &mut writer);
+    state.input_buf.set_text("line\n".repeat(30));
+    let run_id = "r1".to_owned();
+    for screen_kind in [
+        Screen::Chat,
+        Screen::Sessions,
+        Screen::Changes,
+        Screen::Agents,
+        Screen::Help,
+    ] {
+        for (width, height) in [(1, 1), (40, 12), (80, 24), (120, 40), (300, 90)] {
+            for question in [
+                None,
+                Some(Question::Delete {
+                    run_id: run_id.clone(),
+                }),
+            ] {
+                state.question = question;
+                state.open_screen(screen_kind);
+                screen(&mut state, width, height);
+            }
+        }
+    }
+    state.question = None;
+    state.new_session_draft = true;
+    screen(&mut state, 40, 12);
+}
+
+#[test]
+fn the_keys_page_names_only_keys_that_work() {
+    let page: Vec<(&str, &str)> = KEYS
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().copied())
+        .collect();
+    for (name, expected) in [
+        ("Tab", Screen::Sessions),
+        ("Ctrl+D", Screen::Changes),
+        ("Ctrl+T", Screen::Agents),
+        ("F1", Screen::Help),
+    ] {
+        assert!(
+            page.iter().any(|(key, _)| *key == name),
+            "{name} is missing"
+        );
+        let (mut state, mut writer, _reader) =
+            window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+        match name.strip_prefix("Ctrl+") {
+            Some(letter) => {
+                let ch = letter.to_lowercase().chars().next().unwrap();
+                ctrl(&mut state, &mut writer, ch);
+            }
+            None if name == "Tab" => press(&mut state, &mut writer, KeyCode::Tab),
+            None => press(&mut state, &mut writer, KeyCode::F(1)),
+        }
+        assert_eq!(state.screen, expected, "{name}");
+        press(&mut state, &mut writer, KeyCode::Esc);
+        assert_eq!(state.screen, Screen::Chat, "Esc leaves {expected:?}");
+    }
 }

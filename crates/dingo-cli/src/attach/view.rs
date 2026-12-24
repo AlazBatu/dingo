@@ -1,1495 +1,1283 @@
-use ratatui::widgets::{BorderType, Padding};
-
-/// Blank columns kept between a column box's border and its text, on each side.
-const PANE_PADDING_X: u16 = 1;
-/// Total horizontal cells a bordered, padded column box consumes (borders + padding).
-pub(crate) const PANE_INSET: u16 = 2 + 2 * PANE_PADDING_X;
-
-fn pane_padding() -> Padding {
-    Padding::horizontal(PANE_PADDING_X)
-}
+//! Draws the window. One conversation fills it; every other screen opens over it.
 
 use super::*;
+use ratatui::buffer::Buffer;
+use unicode_width::UnicodeWidthStr;
 
-fn render_welcome_lines(state: &AttachState) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    lines.push(Line::from(""));
-    lines.extend(render_portrait_lines());
-    lines.push(Line::from(""));
-    let target = state.new_session_target_label();
-    let effort = state.effort.map(|e| e.as_str()).unwrap_or("default");
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  dingo> ",
-            Style::default()
-                .fg(theme::accent())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "pack assembled, ready for orchestration.",
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "  model: {target}  ·  mode: {}  ·  effort: {effort}",
-            state.permission_mode
-        ),
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Type a prompt below and press Enter to start a session.",
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  Commands: /login  /model  /effort  /goal  /spawn  /skills  /learn  /commits  /diff  /help",
-        Style::default().fg(Color::DarkGray),
-    )));
-    lines.push(Line::from(Span::styled(
-        "  Tip: type $skill-name or @path in any prompt to attach skills or files.",
-        Style::default().fg(Color::DarkGray),
-    )));
-    if !state.draft_entries.is_empty() {
-        lines.push(Line::from(""));
-        lines.extend(render_chat_entries(&state.draft_entries, RoleFilter::All));
-    }
-    lines
+/// Column of the lane, shared with [`render_trail`].
+const LANE_X: u16 = 1;
+/// Column of the text in the message box.
+const INPUT_X: u16 = 7;
+/// First row below the title.
+const TOP: u16 = 2;
+/// From this width on, the changed files stand beside the change.
+const WIDE: u16 = 100;
+
+pub(crate) type Spans = Vec<Span<'static>>;
+
+fn text(content: impl Into<String>, ink: Ink) -> Span<'static> {
+    Span::styled(content.into(), theme::ink(ink))
 }
 
-pub(crate) fn status_icon_and_color(
-    run: &RunRecord,
-    active_run_ids: &HashSet<String>,
-) -> (&'static str, Color) {
-    if active_run_ids.contains(&run.id) {
-        ("●", Color::Yellow)
-    } else {
-        match run.status {
-            RunStatus::ReadyForMerge => ("✓", Color::Green),
-            RunStatus::Completed => ("★", Color::Green),
-            RunStatus::Failed => ("✗", Color::Red),
-            _ => ("○", Color::DarkGray),
-        }
-    }
+fn strong(content: impl Into<String>, ink: Ink) -> Span<'static> {
+    Span::styled(content.into(), theme::bold(ink))
 }
 
-pub(crate) fn compute_wrapped_max_scroll(lines: &[Line<'_>], width: u16, height: u16) -> usize {
-    let inner_width = width.saturating_sub(PANE_INSET).max(1);
-    let inner_height = height.saturating_sub(2) as usize;
-    let wrapped_count = Paragraph::new(lines.to_vec())
-        .wrap(Wrap { trim: false })
-        .line_count(inner_width);
-    wrapped_count.saturating_sub(inner_height)
-}
-
-/// Number of terminal rows `line` occupies when word-wrapped to `inner_width`.
-fn wrapped_line_height(line: &Line<'_>, inner_width: u16) -> usize {
-    Paragraph::new(vec![line.clone()])
-        .wrap(Wrap { trim: false })
-        .line_count(inner_width)
-}
-
-/// Returns the slice of `lines` and the residual `u16` scroll offset such that
-/// `Paragraph::scroll` can render an offset beyond `u16::MAX`.
-///
-/// Whole original lines are skipped until the remaining wrapped offset fits in
-/// a `u16`; the visible paragraph then scrolls by the residual amount.
-pub(crate) fn prepare_scroll<'a, 'b>(
-    lines: &'a [Line<'b>],
-    inner_width: u16,
-    scroll: usize,
-    screen_bottom: u16,
-) -> (&'a [Line<'b>], u16) {
-    // Ratatui adds the viewport height and screen origin before subtracting scroll.
-    let limit = usize::from(u16::MAX - screen_bottom);
-    if scroll <= limit {
-        return (lines, scroll as u16);
-    }
-
-    let mut consumed = 0usize;
-    let mut skip = 0usize;
-    while skip < lines.len() && scroll.saturating_sub(consumed) > limit {
-        let next = consumed.saturating_add(wrapped_line_height(&lines[skip], inner_width));
-        if next > scroll {
-            break;
-        }
-        consumed = next;
-        skip += 1;
-    }
-    let remainder = scroll.saturating_sub(consumed).min(limit) as u16;
-    (&lines[skip..], remainder)
-}
-
-/// Renders the borderless single-column chat used by `Ctrl+S` select mode.
-fn draw_select_mode_body(frame: &mut ratatui::Frame<'_>, state: &mut AttachState, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(area);
-
-    let indicator = Paragraph::new(Line::from(Span::styled(
-        " SELECT MODE (Ctrl+S to exit, /copy to copy)",
-        Style::default()
-            .bg(Color::Blue)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    )));
-    frame.render_widget(indicator, chunks[0]);
-
-    let chat_area = chunks[1];
-    let selected_id = state.selected_run_id();
-    state.ensure_chat_cache(selected_id.as_deref());
-    state.last_chat_area = Some(chat_area);
-
-    let width = chat_area.width.max(1);
-    let height = chat_area.height as usize;
-    let max_scroll = {
-        let lines: &[Line<'static>] = state
-            .render_cache
-            .as_ref()
-            .map(|cache| cache.lines.as_slice())
-            .unwrap_or(&[]);
-        Paragraph::new(lines.to_vec())
-            .wrap(Wrap { trim: false })
-            .line_count(width)
-            .saturating_sub(height)
-    };
-    state.last_max_scroll = max_scroll;
-    if state.auto_scroll || state.scroll > max_scroll {
-        state.scroll = max_scroll;
-    }
-
-    let (visible, residual) = {
-        let lines: &[Line<'static>] = state
-            .render_cache
-            .as_ref()
-            .map(|cache| cache.lines.as_slice())
-            .unwrap_or(&[]);
-        prepare_scroll(lines, width, state.scroll, frame.area().bottom())
-    };
-
-    let panel: Paragraph<'static> = Paragraph::new(visible.to_vec())
-        .wrap(Wrap { trim: false })
-        .scroll((residual, 0));
-    frame.render_widget(panel, chat_area);
-}
-
-/// Main chat title; while the user reads history it says how to get back to live output.
-pub(crate) fn chat_title(state: &AttachState) -> String {
-    let base = format!("Main Chat [filter: {}]", state.role_filter.label());
-    let more_below = state.scroll < state.last_max_scroll;
-    if state.unseen_below && more_below {
-        format!("{base} · ↓ new messages (End: jump)")
-    } else if !state.auto_scroll && more_below {
-        format!("{base} · paused (End: live)")
-    } else {
-        base
-    }
-}
-
-/// What the message box shows and how it is styled.
-struct InputContent {
-    title: String,
-    text: String,
-    /// Dim hint text rather than something the user typed.
-    placeholder: bool,
-    border: Style,
-    /// Byte offset of the edit cursor inside `text`; `None` for read-only boxes.
-    cursor: Option<usize>,
-}
-
-/// Builds the message box content for the focused column.
-fn input_content(state: &AttachState, selected_id: Option<&str>) -> InputContent {
-    let accent = Style::default().fg(theme::accent());
-    let plain = |title: &str, text: String, border: Style| InputContent {
-        title: title.to_owned(),
-        text,
-        placeholder: false,
-        border,
-        cursor: None,
-    };
-    let editable = |title: &str, prefix: &str, input: &TextInput, border: Style| InputContent {
-        title: title.to_owned(),
-        text: format!("{prefix}{}", input.as_str()),
-        placeholder: false,
-        border,
-        cursor: Some(prefix.len() + input.cursor()),
-    };
-    if let Some(req) = state.pending_approvals.front() {
-        let queue = &state.pending_approvals;
-        let title = if queue.total() > 1 {
-            format!(
-                "Approval ({} of {}) (y: allow | n/Esc: deny)",
-                queue.position(),
-                queue.total()
-            )
-        } else {
-            "Approval Required (y: allow | n/Esc: deny)".to_owned()
-        };
-        return plain(
-            &title,
-            format!(
-                " [{}] {}  {}",
-                state.run_label(&req.run_id),
-                req.summary,
-                req.input_preview
-            ),
-            Style::default().fg(Color::Magenta),
-        );
-    }
-    let danger = Style::default().fg(Color::Red);
-    if let Some((ref run_id, squash)) = state.confirm_merge {
-        let action = if squash { "Squash merge" } else { "Merge" };
-        return plain(
-            "Confirm Merge",
-            format!(
-                " {action} {} into base branch? Press 'y' to confirm, any other key to cancel",
-                state.run_label(run_id)
-            ),
-            accent,
-        );
-    }
-    if let Some((ref run_id, steps)) = state.confirm_rewind {
-        return plain(
-            "Confirm Rewind",
-            confirm_text(&state.run_label(run_id), steps),
-            danger,
-        );
-    }
-    if let Some(ref run_id) = state.confirm_delete {
-        return plain(
-            "Confirm Delete",
-            format!(
-                " Delete session {} permanently? Press 'y' to confirm, any other key to cancel",
-                state.run_label(run_id)
-            ),
-            danger,
-        );
-    }
-    if state.select_mode {
-        return plain(
-            "Select mode (mouse capture off)",
-            " Drag to select and copy text. Ctrl+S or Esc returns to normal mode.".to_owned(),
-            Style::default().fg(Color::DarkGray),
-        );
-    }
-    match state.focus {
-        FocusPane::Sessions => {
-            if state.session_search_editing {
-                editable(
-                    "Search sessions (Enter: keep | Esc: clear)",
-                    " / ",
-                    &state.session_query,
-                    accent,
-                )
-            } else if !state.session_query.is_empty() {
-                plain(
-                    "Filter (/: edit | Esc: clear)",
-                    format!(" / {}", state.session_query),
-                    accent,
-                )
-            } else {
-                InputContent {
-                    title: "Search".to_owned(),
-                    text: " Press / to search sessions".to_owned(),
-                    placeholder: true,
-                    border: accent,
-                    cursor: None,
-                }
-            }
-        }
-        FocusPane::Subagent => match &state.subagent_view {
-            SubagentViewMode::Chat(sub_id) => {
-                let prefix = format!(" [{}] > ", state.run_label(sub_id));
-                editable(
-                    "Message subagent (Enter: send | Esc: back)",
-                    &prefix,
-                    &state.subagent_input,
-                    accent,
-                )
-            }
-            SubagentViewMode::Graph => InputContent {
-                title: "Subagent".to_owned(),
-                text: " Select a node and press Enter to chat with it".to_owned(),
-                placeholder: true,
-                border: accent,
-                cursor: None,
-            },
-        },
-        FocusPane::Chat if state.new_session_draft => {
-            let prefix = format!(" [new session · {}] > ", state.new_session_target_label());
-            editable(
-                "New session (Enter: start | /model: change model | Esc: cancel)",
-                &prefix,
-                &state.input_buf,
-                accent,
-            )
-        }
-        FocusPane::Chat => {
-            let target = selected_id
-                .map(|id| state.run_label(id))
-                .unwrap_or_else(|| "new session".to_owned());
-            let prefix = format!(" [{target}] > ");
-            editable(
-                "Message (Enter: send | Tab: pane | Esc: sessions)",
-                &prefix,
-                &state.input_buf,
-                accent,
-            )
-        }
-    }
-}
-
-/// Priority tier of a hint: higher tiers are kept first when space is tight.
-const HINT_OPTIONAL: u8 = 0;
-const HINT_NORMAL: u8 = 1;
-const HINT_IMPORTANT: u8 = 2;
-const HINT_CRITICAL: u8 = 3;
-
-#[derive(Clone, Copy)]
-pub(crate) struct Hint<'a> {
-    label: &'a str,
-    /// Compact fallback shown when the full label does not fit.
-    short: &'a str,
-    priority: u8,
-}
-
-const fn hint<'a>(label: &'a str, short: &'a str, priority: u8) -> Hint<'a> {
-    Hint {
-        label,
-        short,
-        priority,
-    }
-}
-
-/// One-line contextual tip shown right above the message box.
-fn focus_tooltip(state: &AttachState) -> Option<Vec<Hint<'static>>> {
-    if !state.pending_approvals.is_empty()
-        || state.confirm_merge.is_some()
-        || state.confirm_rewind.is_some()
-        || state.confirm_delete.is_some()
-        || state.select_mode
-    {
-        return None;
-    }
-    Some(match state.focus {
-        FocusPane::Sessions if state.session_search_editing => vec![
-            hint("type to filter", "filter", HINT_IMPORTANT),
-            hint("←/→ edit", "←/→", HINT_NORMAL),
-            hint("Enter keep", "Enter", HINT_IMPORTANT),
-            hint("Esc clear", "Esc", HINT_IMPORTANT),
-            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
-        ],
-        FocusPane::Sessions if !state.session_query.is_empty() => vec![
-            hint("filter on", "filter", HINT_IMPORTANT),
-            hint("/ edit", "/", HINT_IMPORTANT),
-            hint("Esc clear", "Esc", HINT_IMPORTANT),
-            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
-        ],
-        FocusPane::Sessions => vec![
-            hint("←/→/Space fold", "fold", HINT_IMPORTANT),
-            hint("p: project", "p", HINT_NORMAL),
-            hint("P/O: expand", "P/O", HINT_NORMAL),
-            hint("/ search", "/", HINT_IMPORTANT),
-            hint("wheel: scroll", "wheel", HINT_OPTIONAL),
-            hint("click: select", "click", HINT_OPTIONAL),
-        ],
-        FocusPane::Chat if state.new_session_draft => vec![
-            hint("Enter start", "Enter", HINT_IMPORTANT),
-            hint("Esc cancel", "Esc", HINT_IMPORTANT),
-        ],
-        FocusPane::Chat if state.input_buf.starts_with('/') => vec![
-            hint("Tab complete", "Tab", HINT_IMPORTANT),
-            hint("↑/↓ choose", "↑/↓", HINT_IMPORTANT),
-            hint("←/→ edit", "←/→", HINT_NORMAL),
-        ],
-        FocusPane::Chat => {
-            if state.input_buf.is_empty() {
-                vec![
-                    hint("End: live", "End", HINT_IMPORTANT),
-                    hint("wheel: scroll", "wheel", HINT_OPTIONAL),
-                    hint("/help", "/help", HINT_IMPORTANT),
-                ]
-            } else {
-                vec![
-                    hint("Enter send", "Enter", HINT_IMPORTANT),
-                    hint("End: line end", "End", HINT_IMPORTANT),
-                    hint("Ctrl+V:image", "paste", HINT_NORMAL),
-                    hint("←/→ edit", "←/→", HINT_NORMAL),
-                    hint("/help", "/help", HINT_NORMAL),
-                ]
-            }
-        }
-        FocusPane::Subagent => match state.subagent_view {
-            SubagentViewMode::Graph => vec![
-                hint("↑/↓ node", "↑/↓", HINT_IMPORTANT),
-                hint("Enter open chat", "Enter", HINT_IMPORTANT),
-            ],
-            SubagentViewMode::Chat(_) if state.subagent_input.is_empty() => vec![
-                hint("Enter send", "Enter", HINT_IMPORTANT),
-                hint("Ctrl+V:image", "paste", HINT_NORMAL),
-                hint("End: live", "End", HINT_IMPORTANT),
-                hint("↑/↓ or wheel: scroll", "↑/↓", HINT_OPTIONAL),
-                hint("Esc back", "Esc", HINT_IMPORTANT),
-            ],
-            SubagentViewMode::Chat(_) => vec![
-                hint("Enter send", "Enter", HINT_IMPORTANT),
-                hint("Ctrl+V:image", "paste", HINT_NORMAL),
-                hint("End: line end", "End", HINT_IMPORTANT),
-                hint("↑/↓ or wheel: scroll", "↑/↓", HINT_OPTIONAL),
-                hint("Esc back", "Esc", HINT_IMPORTANT),
-            ],
-        },
-    })
-}
-
-/// Fits ranked hints after `lead`, joining them with `sep` and staying within `width` columns.
-///
-/// Higher-priority hints are placed first; each tries its full label, then its short label.
-/// Hints that still do not fit are skipped, so the line never ends in a clipped word.
-pub(crate) fn fit_hint_items(lead: &str, items: &[Hint<'_>], width: usize, sep: &str) -> String {
-    use unicode_width::UnicodeWidthStr;
-    let sep_width = UnicodeWidthStr::width(sep);
-    let join = |chosen: &[Option<&str>], lead: &str| {
-        let mut out = String::from(lead);
-        for (count, item) in chosen.iter().flatten().enumerate() {
-            if count > 0 || !lead.is_empty() {
-                out.push_str(sep);
-            }
-            out.push_str(item);
-        }
-        out
-    };
-
-    let critical_indices: Vec<usize> = items
+fn width_of(spans: &[Span<'_>]) -> u16 {
+    spans
         .iter()
-        .enumerate()
-        .filter(|(_, item)| item.priority >= HINT_CRITICAL)
-        .map(|(index, _)| index)
-        .collect();
-    let critical_min = if critical_indices.is_empty() {
-        0
-    } else {
-        critical_indices
-            .iter()
-            .map(|&index| UnicodeWidthStr::width(items[index].label))
-            .sum::<usize>()
-            + sep_width * (critical_indices.len() - 1)
-            + sep_width * usize::from(!lead.is_empty())
-    };
-    let max_lead = width.saturating_sub(critical_min);
-    let lead = if UnicodeWidthStr::width(lead) > max_lead {
-        if max_lead == 0 {
-            String::new()
-        } else {
-            truncate(lead.trim_end(), max_lead)
-        }
-    } else {
-        lead.to_owned()
-    };
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum::<usize>()
+        .min(u16::MAX as usize) as u16
+}
 
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(items[index].priority));
-    let mut chosen: Vec<Option<&str>> = vec![None; items.len()];
-    for index in order {
-        let item = &items[index];
-        let candidates = [Some(item.label), Some(item.short)];
-        for candidate in candidates.into_iter().flatten() {
-            chosen[index] = Some(candidate);
-            if UnicodeWidthStr::width(join(&chosen, &lead).as_str()) <= width {
-                break;
+/// Writes `spans` from column `x`, cut at the right edge.
+fn put(buf: &mut Buffer, x: u16, y: u16, spans: &[Span<'static>]) {
+    let area = buf.area;
+    if y < area.height && x < area.width {
+        buf.set_line(x, y, &Line::from(spans.to_vec()), area.width - x);
+    }
+}
+
+/// Writes `spans` so that they end one column before the right edge.
+fn put_right(buf: &mut Buffer, y: u16, spans: &[Span<'static>]) {
+    let x = buf.area.width.saturating_sub(width_of(spans) + 1);
+    put(buf, x, y, spans);
+}
+
+fn mark_row(buf: &mut Buffer, y: u16, from: u16, to: u16) {
+    let area = Rect::new(from, y, to.saturating_sub(from), 1).intersection(buf.area);
+    buf.set_style(area, theme::row());
+}
+
+/// `Tab sessions   F1 keys`.
+fn hint_spans(hints: &[(&str, &str)]) -> Spans {
+    let mut spans = Vec::new();
+    for (idx, (key, what)) in hints.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(text(*key, Ink::Soft));
+        spans.push(text(format!(" {what}"), Ink::Mute));
+    }
+    spans
+}
+
+/// The bottom row: how things are on the left, the keys that work here on the right. Keys
+/// that do not fit are left out from the front, so the last one always stays.
+fn footer(buf: &mut Buffer, state: &AttachState, left: Spans, hints: &[(&str, &str)]) {
+    let y = buf.area.height - 1;
+    let news = state.banner.as_ref().or(state.status_msg.as_ref());
+    let left = match news {
+        _ if state.reconnecting => vec![text("Dingo does not answer. Trying again.", Ink::Wait)],
+        Some(news) => vec![text(news.clone(), Ink::Text)],
+        None => left,
+    };
+    let room = buf.area.width.saturating_sub(4);
+    let left_width = width_of(&left).min(room * 3 / 5);
+    let mut shown = hints;
+    while shown.len() > 1 && width_of(&hint_spans(shown)) + left_width > room {
+        shown = &shown[1..];
+    }
+    let hints = hint_spans(shown);
+    let left_room = room.saturating_sub(width_of(&hints)) as usize;
+    put(buf, 1, y, &cut_spans(left, left_room));
+    put_right(buf, y, &hints);
+}
+
+/// Cuts `spans` to `width` columns and marks the cut.
+fn cut_spans(spans: Spans, width: usize) -> Spans {
+    if usize::from(width_of(&spans)) <= width {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut left = width.saturating_sub(1);
+    for span in spans {
+        let mut kept = String::new();
+        for ch in span.content.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w > left {
+                kept.push('…');
+                out.push(Span::styled(kept, span.style));
+                return out;
             }
-            chosen[index] = None;
+            left -= w;
+            kept.push(ch);
         }
+        out.push(Span::styled(kept, span.style));
     }
-
-    let line = join(&chosen, &lead);
-    if UnicodeWidthStr::width(line.as_str()) <= width {
-        return line;
-    }
-    if let Some(item) = items
-        .iter()
-        .max_by_key(|item| item.priority)
-        .map(|item| item.short)
-    {
-        return truncate(item, width);
-    }
-    String::new()
-}
-
-/// Fits plain hints after `lead`, keeping the final item as the critical shortcut.
-pub(crate) fn fit_hints(lead: &str, items: &[&str], width: usize) -> String {
-    let hints: Vec<Hint<'_>> = items
-        .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let priority = if index + 1 == items.len() {
-                HINT_CRITICAL
-            } else {
-                HINT_NORMAL
-            };
-            hint(label, label, priority)
-        })
-        .collect();
-    fit_hint_items(lead, &hints, width, "  ")
-}
-
-/// Height of the message box (borders included) for `text` wrapped to `width`.
-fn input_box_height(text: &str, width: u16, max_height: u16) -> u16 {
-    let inner = width.saturating_sub(2).max(1);
-    let lines = Paragraph::new(text.to_owned())
-        .wrap(Wrap { trim: false })
-        .line_count(inner)
-        .min(u16::MAX as usize - 2) as u16;
-    (lines + 2).clamp(3, max_height.max(3))
+    out
 }
 
 pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
-    state.last_terminal_width = frame.area().width;
-    // Mouse geometry is rebuilt every frame so hidden panes never keep a stale rect.
-    state.last_sessions_area = None;
-    state.last_sessions_offset = 0;
-    state.last_chat_area = None;
-    state.last_subagent_area = None;
-    let root_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
-    // Reserve a one-line live status band at the bottom of the body for the selected active run.
-    let live_status = state
-        .selected_run_id()
-        .and_then(|id| state.live_status_line(&id));
-    let (body_area, band_area) = if live_status.is_some() && root_chunks[1].height > 8 {
-        let r = root_chunks[1];
-        (
-            Rect::new(r.x, r.y, r.width, r.height - 1),
-            Some(Rect::new(r.x, r.y + r.height - 1, r.width, 1)),
-        )
-    } else {
-        (root_chunks[1], None)
-    };
+    state.last_rows.clear();
+    let area = frame.area();
+    if area.width < 40 || area.height < 12 {
+        let note = "Dingo needs a window of at least 40 by 12.";
+        put(frame.buffer_mut(), 0, 0, &[text(note, Ink::Text)]);
+        return;
+    }
+    match state.screen {
+        Screen::Chat => draw_chat(frame, state),
+        Screen::Sessions => draw_sessions(frame, state),
+        Screen::Changes => draw_changes(frame, state),
+        Screen::Agents => draw_agents(frame, state),
+        Screen::Help => draw_help(frame, state),
+    }
+    draw_login_modal(frame, state);
+}
 
-    let conn_label = if state.reconnecting {
-        "reconnecting"
-    } else if state.connected {
-        "connected"
+// ---------------------------------------------------------------- conversation
+
+fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let area = frame.area();
+    let selected = state.selected_run_id().filter(|_| !state.new_session_draft);
+    let empty = selected.is_none() && state.draft_entries.is_empty();
+
+    let input_width = area.width.saturating_sub(INPUT_X + 1).max(1);
+    state.last_input_width = input_width;
+    let input = state.input_buf.as_str().to_owned();
+    let input_rows = visual_lines(&input, input_width as usize);
+    let shown_rows = input_rows
+        .len()
+        .clamp(1, (area.height as usize / 3).clamp(1, 10));
+
+    let asking = question_rows(state, area.width);
+    let waiting = queue_rows(state, selected.as_deref(), area.width);
+    let footer_rows = 2;
+    let mut input_y = area.height - footer_rows - shown_rows as u16;
+    let lane = if asking.is_some() {
+        asking.as_ref().map_or(Ink::Accent, |(ink, _)| *ink)
     } else {
-        "offline"
+        Ink::Accent
     };
-    let spinner = if state.active_run_ids.is_empty() {
+    let dashed = asking.is_some();
+    let mark = if dashed { "┆" } else { "│" };
+
+    if empty {
+        let logo = logo_lines();
+        let height = logo.len() as u16 + 3 + shown_rows as u16;
+        let top = area.height.saturating_sub(footer_rows + height) / 2;
+        draw_start(frame.buffer_mut(), state, top, &logo);
+        let below = top + logo.len() as u16;
+        for y in below + 1..below + 3 {
+            put(frame.buffer_mut(), LANE_X, y, &[text(mark, lane)]);
+        }
+        input_y = below + 3;
+    } else {
+        draw_title(frame.buffer_mut(), state, selected.as_deref());
+    }
+
+    // From the message box upwards: waiting messages, the open question, the conversation.
+    let mut bottom = input_y;
+    if !empty && asking.is_none() {
+        bottom -= 1;
+        put(frame.buffer_mut(), LANE_X, bottom, &[text(mark, lane)]);
+    }
+    let asked = asking.map(|(_, rows)| rows).unwrap_or_default();
+    for rows in [waiting, asked] {
+        let space = bottom.saturating_sub(TOP) as usize;
+        let from = rows.len().saturating_sub(space);
+        let kept = &rows[from..];
+        bottom -= kept.len() as u16;
+        for (idx, row) in kept.iter().enumerate() {
+            put(frame.buffer_mut(), 0, bottom + idx as u16, &row.spans);
+        }
+    }
+    if !empty {
+        draw_trail(
+            frame.buffer_mut(),
+            state,
+            selected.as_deref(),
+            bottom,
+            mark,
+            lane,
+        );
+    }
+
+    // The message box is the end of the trail.
+    let (row, col) =
+        wrapped_cursor_position(&input, state.input_buf.cursor(), input_width as usize);
+    let scroll = scroll_for_cursor(row, shown_rows, input_rows.len());
+    let buf = frame.buffer_mut();
+    put(
+        buf,
+        LANE_X,
+        input_y,
+        &[text("╰──", lane), Span::raw(" "), strong("›", lane)],
+    );
+    if input.is_empty() {
+        let hint = placeholder(state, selected.as_deref());
+        put(buf, INPUT_X, input_y, &[text(hint, Ink::Mute)]);
+    }
+    for (idx, line) in input_rows.iter().skip(scroll).take(shown_rows).enumerate() {
+        put(
+            buf,
+            INPUT_X,
+            input_y + idx as u16,
+            &[text(line.clone(), Ink::Text)],
+        );
+    }
+    draw_suggestions(buf, state, input_y);
+
+    let left = status_spans(state, selected.as_deref());
+    let working = selected
+        .as_deref()
+        .is_some_and(|id| state.active_run_ids.contains(id));
+    let hints: &[(&str, &str)] = if state.select_mode {
+        &[("Esc", "gives the mouse back")]
+    } else if working {
+        &[
+            ("Ctrl+D", "changes"),
+            ("Esc", "stop"),
+            ("Tab", "sessions"),
+            ("F1", "keys"),
+        ]
+    } else if empty {
+        &[
+            ("Shift+Tab", "plan first"),
+            ("Tab", "sessions"),
+            ("F1", "keys"),
+        ]
+    } else {
+        &[("Ctrl+D", "changes"), ("Tab", "sessions"), ("F1", "keys")]
+    };
+    footer(buf, state, left, hints);
+    if state.login.is_none() {
+        frame.set_cursor_position(Position::new(
+            (INPUT_X + col as u16).min(area.width - 1),
+            input_y + row.saturating_sub(scroll) as u16,
+        ));
+    }
+}
+
+fn draw_start(buf: &mut Buffer, state: &AttachState, top: u16, logo: &[Line<'static>]) {
+    for (idx, line) in logo.iter().enumerate() {
+        put(buf, LANE_X, top + idx as u16, &line.spans);
+    }
+    let x = LANE_X + LOGO_WIDTH + 3;
+    let y = top + (logo.len() as u16 / 2).saturating_sub(2);
+    if theme::colors() != theme::Colors::None {
+        put(buf, x, y, &[strong("Dingo", Ink::Text)]);
+    }
+    put(
+        buf,
+        x,
+        y + 1,
+        &[text(project_label(&state.project_root), Ink::Mute)],
+    );
+    let items = session_items(state);
+    let count = |group| items.iter().filter(|item| item.group == group).count();
+    let (waiting, working) = (count(Group::Waiting), count(Group::Working));
+    let news = match (waiting, working) {
+        (0, 0) => None,
+        (0, 1) => Some(text("1 session is working", Ink::Accent)),
+        (0, n) => Some(text(format!("{n} sessions are working"), Ink::Accent)),
+        (1, _) => Some(text("1 session waits for you", Ink::Wait)),
+        (n, _) => Some(text(format!("{n} sessions wait for you"), Ink::Wait)),
+    };
+    if let Some(news) = news {
+        put(buf, x, y + 2, &[news]);
+    }
+}
+
+fn draw_title(buf: &mut Buffer, state: &AttachState, selected: Option<&str>) {
+    let Some(run) = selected.and_then(|id| state.run(id)) else {
+        put(buf, 1, 0, &[text("New session", Ink::Soft)]);
+        return;
+    };
+    let (note, ink) = state.run_note(run);
+    let mark = match ink {
+        Ink::Wait => "◆",
+        Ink::Accent => "●",
+        Ink::Good => "✓",
+        Ink::Bad => "✕",
+        _ => "○",
+    };
+    let note = if ink == Ink::Accent {
+        "working".to_owned()
+    } else {
+        note
+    };
+    let right = [text(format!("{mark} {note}"), ink)];
+    let mut left = Vec::new();
+    let parent = run.parent_run_id.as_deref().and_then(|id| state.run(id));
+    if let Some(parent) = parent {
+        left.push(text(
+            format!("{} › ", truncate(&state.run_title(parent), 30)),
+            Ink::Mute,
+        ));
+        left.push(strong(
+            format!("{} ", run.display_name()),
+            theme::role_ink(&run.role_name),
+        ));
+    }
+    left.push(text(state.run_title(run), Ink::Soft));
+    let room = buf.area.width.saturating_sub(width_of(&right) + 4) as usize;
+    put(buf, 1, 0, &cut_spans(left, room));
+    put_right(buf, 0, &right);
+}
+
+fn draw_trail(
+    buf: &mut Buffer,
+    state: &mut AttachState,
+    selected: Option<&str>,
+    bottom: u16,
+    mark: &'static str,
+    lane: Ink,
+) {
+    let width = buf.area.width as usize - 1;
+    let height = bottom.saturating_sub(TOP) as usize;
+    let draft;
+    let tail = selected
+        .map(|id| tail_rows(state, id, width))
+        .unwrap_or_default();
+    state.ensure_chat_cache(selected, width);
+    let lines: &[Line<'static>] = match (&state.render_cache, selected) {
+        (Some(cache), Some(_)) => &cache.lines,
+        _ => {
+            draft = render_trail(&TrailInput {
+                entries: &state.draft_entries,
+                agents: &|_| Vec::new(),
+                lane: Ink::Accent,
+                width,
+                show_steps: false,
+            });
+            &draft
+        }
+    };
+    let total = lines.len() + tail.len();
+    let max_scroll = total.saturating_sub(height);
+    let scroll = if state.auto_scroll {
+        max_scroll
+    } else {
+        state.scroll.min(max_scroll)
+    };
+    let shown = lines.iter().chain(&tail).skip(scroll).take(height);
+    let mut y = TOP;
+    for line in shown {
+        put(buf, 0, y, &line.spans);
+        y += 1;
+    }
+    for y in y..bottom {
+        put(buf, LANE_X, y, &[text(mark, lane)]);
+    }
+    if scroll < max_scroll && height > 2 {
+        let words = if state.unseen_below {
+            "New text below"
+        } else {
+            "More below"
+        };
+        let hint = [
+            text(format!("  {words}  "), Ink::Accent),
+            text("End", Ink::Soft),
+        ];
+        let x = buf.area.width.saturating_sub(width_of(&hint) + 1);
+        put(buf, x, bottom - 1, &hint);
+    }
+    state.scroll = scroll;
+    state.last_max_scroll = max_scroll;
+    if scroll >= max_scroll {
+        state.unseen_below = false;
+    }
+}
+
+/// Rows after the last entry: what the agent does now, or what the person can do next.
+fn tail_rows(state: &AttachState, run_id: &str, width: usize) -> Vec<Line<'static>> {
+    let Some(run) = state.run(run_id) else {
+        return Vec::new();
+    };
+    let lane = theme::role_ink(&run.role_name);
+    let gap = Line::from(vec![Span::raw(" "), text("│", lane)]);
+    let entries = state.buffers.get(run_id).map(Vec::as_slice).unwrap_or(&[]);
+    let pad = text_column(entries) - 2;
+    let row = |mark: Span<'static>, mut spans: Spans| {
+        let mut all = vec![Span::raw(" "), mark, Span::raw(" ".repeat(pad))];
+        all.append(&mut spans);
+        Line::from(cut_spans(all, width))
+    };
+    if state.active_run_ids.contains(run_id) {
+        if state.pending_approvals.iter().any(|a| a.run_id == run_id) {
+            return Vec::new();
+        }
+        let mark = if state.spinner_frame % 6 < 3 {
+            "●"
+        } else {
+            "○"
+        };
+        let mut spans = vec![text(
+            state
+                .live_status_line(run_id)
+                .unwrap_or_else(|| "Thinking".to_owned()),
+            Ink::Soft,
+        )];
+        if let Some(started) = state.turn_started.get(run_id) {
+            spans.push(text(
+                format!("   {}", duration(started.elapsed())),
+                Ink::Mute,
+            ));
+        }
+        return vec![gap, row(text(mark, lane), spans)];
+    }
+    if run.status != RunStatus::ReadyForMerge {
+        return Vec::new();
+    }
+    let mut spans = vec![strong("Ready to merge", Ink::Good)];
+    if let Some(diff) = state.diffs.get(run_id) {
+        let files = parse_diff(diff);
+        let (added, removed) = change_totals(&files);
+        spans.push(text(
+            format!(
+                "   {} {}",
+                files.len(),
+                if files.len() == 1 { "file" } else { "files" }
+            ),
+            Ink::Soft,
+        ));
+        spans.push(text(format!("  +{added}"), Ink::Good));
+        spans.push(text(format!(" −{removed}"), Ink::Bad));
+    }
+    spans.push(text("   Ctrl+D shows the changes", Ink::Mute));
+    vec![gap, row(text("✓", Ink::Good), spans)]
+}
+
+/// `48 s`, `3 min 12 s`, `1 h 5 min`.
+fn duration(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    match seconds {
+        0..=59 => format!("{seconds} s"),
+        60..=3599 => format!("{} min {} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+fn queue_rows(state: &AttachState, selected: Option<&str>, width: u16) -> Vec<Line<'static>> {
+    let Some(waiting) = selected.and_then(|id| state.queued.get(id)) else {
+        return Vec::new();
+    };
+    let mut rows = vec![Line::from(vec![Span::raw(" "), text("┆", Ink::Accent)])];
+    for message in waiting {
+        rows.push(Line::from(cut_spans(
+            vec![
+                Span::raw(" "),
+                text("┆ ", Ink::Accent),
+                text("Next  ", Ink::Mute),
+                text(
+                    message.split_whitespace().collect::<Vec<_>>().join(" "),
+                    Ink::Soft,
+                ),
+            ],
+            width as usize - 2,
+        )));
+    }
+    rows
+}
+
+fn placeholder(state: &AttachState, selected: Option<&str>) -> String {
+    if state.plan_first {
+        return "What should the plan cover?".to_owned();
+    }
+    let Some(run) = selected.and_then(|id| state.run(id)) else {
+        return "What should the pack do?".to_owned();
+    };
+    if !state.pending_approvals.is_empty() {
+        return "Write a message, or answer above".to_owned();
+    }
+    if state.active_run_ids.contains(&run.id) {
+        return "Write the next message. It is sent when this turn ends.".to_owned();
+    }
+    let who = if run.parent_run_id.is_some() {
+        run.display_name()
+    } else {
+        role_label(&run.role_name)
+    };
+    format!("Message {who}")
+}
+
+/// Model, effort and permissions of the next turn.
+fn status_spans(state: &mut AttachState, selected: Option<&str>) -> Spans {
+    let run = selected.and_then(|id| state.run(id)).cloned();
+    let mut spans = Vec::new();
+    if state.plan_first {
+        spans.push(text("Plan first   ", Ink::Accent));
+    }
+    let mut parts = Vec::new();
+    match &run {
+        Some(run) => {
+            let route = run.routing.clone().unwrap_or_default();
+            let worker = route.worker.unwrap_or(run.worker);
+            parts.push(route.model.unwrap_or_else(|| worker.to_string()));
+            parts.extend(route.effort.map(|effort| effort.as_str().to_owned()));
+        }
+        None => {
+            parts.push(state.new_session_target_label());
+            parts.extend(state.effort.map(|effort| effort.as_str().to_owned()));
+        }
+    }
+    parts.push(
+        match state.permission_mode {
+            PermissionMode::Auto => "works on its own",
+            PermissionMode::Ask => "asks first",
+            PermissionMode::ReadOnly => "changes nothing",
+        }
+        .to_owned(),
+    );
+    if let Some(run) = &run {
+        let used = context_pct_label(state, run);
+        if used != "0%" && used != "-" {
+            parts.push(format!("{used} of memory"));
+        }
+    }
+    spans.push(text(parts.join("  "), Ink::Mute));
+    spans
+}
+
+fn draw_suggestions(buf: &mut Buffer, state: &mut AttachState, input_y: u16) {
+    let suggestions = state.open_suggestions();
+    if suggestions.is_empty() {
+        return;
+    }
+    let height = suggestions
+        .len()
+        .min(10)
+        .min(input_y.saturating_sub(1) as usize);
+    let selected = state.slash_selected_idx.min(suggestions.len() - 1);
+    let from = (selected + 1).saturating_sub(height);
+    let top = input_y - height as u16;
+    let label_width = suggestions
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.label.as_str()))
+        .max()
+        .unwrap_or(0)
+        .clamp(14, 44) as u16;
+    let area = buf.area;
+    Clear.render(
+        Rect::new(0, top.saturating_sub(1), area.width, height as u16 + 1),
+        buf,
+    );
+    for (idx, item) in suggestions.iter().enumerate().skip(from).take(height) {
+        let y = top + (idx - from) as u16;
+        put(buf, LANE_X, y, &[text("│", Ink::Accent)]);
+        let ink = if idx == selected {
+            Ink::Accent
+        } else {
+            Ink::Text
+        };
+        put(
+            buf,
+            INPUT_X,
+            y,
+            &[text(truncate(&item.label, label_width as usize), ink)],
+        );
+        let room = area.width.saturating_sub(INPUT_X + label_width + 4) as usize;
+        put(
+            buf,
+            INPUT_X + label_width + 2,
+            y,
+            &[text(truncate(&item.description, room), Ink::Mute)],
+        );
+        if idx == selected {
+            mark_row(buf, y, INPUT_X - 1, area.width - 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- questions
+
+/// The open approval or question as rows above the message box, with its color.
+fn question_rows(state: &AttachState, width: u16) -> Option<(Ink, Vec<Line<'static>>)> {
+    let room = (width as usize).saturating_sub(12).min(100);
+    let (ink, title, body, answers, pick) = if let Some(question) = &state.question {
+        let (ink, title, body) = question_text(state, question);
+        (ink, title, body, question.answers(), state.question_pick)
+    } else {
+        let request = state.pending_approvals.front()?;
+        let (title, body) = approval_text(state, request);
+        (
+            Ink::Wait,
+            title,
+            body,
+            APPROVAL_ANSWERS,
+            state.approval_pick,
+        )
+    };
+    let lane = |mark: &'static str| vec![Span::raw(" "), text(mark, ink)];
+    let row = |spans: Spans| {
+        let mut all = lane("┆");
+        all.push(Span::raw(" ".repeat(7)));
+        all.extend(spans);
+        Line::from(all)
+    };
+    let mut rows = vec![Line::from(lane("┆"))];
+    let mut head = lane("◆");
+    head.push(Span::raw(" ".repeat(7)));
+    head.push(strong(title, ink));
+    let total = state.pending_approvals.total();
+    if state.question.is_none() && total > 1 {
+        let position = state.pending_approvals.position();
+        head.push(text(format!("   {position} of {total}"), Ink::Mute));
+    }
+    rows.push(Line::from(head));
+    rows.push(Line::from(lane("┆")));
+    let mut lines: Vec<Line<'static>> = body
+        .lines()
+        .flat_map(|line| {
+            wrap_line(
+                Line::from(strong(line.replace('\t', "    "), Ink::Text)),
+                room,
+            )
+        })
+        .collect();
+    const MOST: usize = 8;
+    if lines.len() > MOST {
+        let hidden = lines.len() - MOST;
+        lines.truncate(MOST);
+        lines.push(Line::from(text(format!("{hidden} more lines"), Ink::Wait)));
+    }
+    rows.extend(lines.into_iter().map(|line| row(line.spans)));
+    rows.push(Line::from(lane("┆")));
+    // An answer needs an empty message box, so that no typed letter or Enter can give it.
+    let live = state.question.is_some() || state.input_buf.is_empty();
+    let mut spans = Vec::new();
+    for (idx, answer) in answers.iter().enumerate() {
+        let label = format!(" {answer} ");
+        spans.push(if live && idx == pick {
+            Span::styled(label, theme::chosen(ink))
+        } else {
+            text(label, Ink::Soft)
+        });
+        spans.push(Span::raw("  "));
+    }
+    spans.push(if live {
+        text(" ← →  Enter", Ink::Mute)
+    } else {
+        text(" Send or clear your message, then answer", Ink::Mute)
+    });
+    rows.push(row(spans));
+    rows.push(Line::from(lane("┆")));
+    Some((ink, rows))
+}
+
+pub(crate) const APPROVAL_ANSWERS: &[&str] = &["Allow once", "Deny"];
+
+fn question_text(state: &AttachState, question: &Question) -> (Ink, String, String) {
+    let title = state
+        .run(question.run_id())
+        .map_or_else(|| "this session".to_owned(), |run| state.run_title(run));
+    let title = truncate(&title, 60);
+    match question {
+        Question::Merge { run_id } => {
+            let base = state
+                .run(run_id)
+                .and_then(|run| run.base_branch.clone())
+                .unwrap_or_else(|| "your branch".to_owned());
+            let files = state.diffs.get(run_id).map(|diff| parse_diff(diff).len());
+            let what = match files {
+                Some(1) => "1 file changes in your project.".to_owned(),
+                Some(n) => format!("{n} files change in your project."),
+                None => "The changes go into your project.".to_owned(),
+            };
+            (
+                Ink::Accent,
+                format!("Merge into {base}?"),
+                format!("{title}\n{what}"),
+            )
+        }
+        Question::Delete { .. } => (
+            Ink::Bad,
+            "Delete this session?".to_owned(),
+            format!("{title}\nThe conversation and its unmerged changes are gone for good."),
+        ),
+        Question::Rewind { steps, .. } => (
+            Ink::Wait,
+            format!(
+                "Go back {}?",
+                if *steps == 1 {
+                    "one turn".to_owned()
+                } else {
+                    format!("{steps} turns")
+                }
+            ),
+            format!("{title}\nThe conversation and the files these turns changed go back."),
+        ),
+    }
+}
+
+/// Who wants what, and the command or file in full.
+fn approval_text(state: &AttachState, request: &ApprovalRequest) -> (String, String) {
+    let run = state.run(&request.run_id);
+    let here = state.selected_run_id().as_deref() == Some(request.run_id.as_str())
+        && !state.new_session_draft;
+    let who = match run {
+        Some(run) if here && run.parent_run_id.is_none() => role_label(&run.role_name),
+        Some(run) => run.display_name(),
+        None => "An agent".to_owned(),
+    };
+    let what = match step_kind(&request.tool_name) {
+        StepKind::Run => "wants to run a command",
+        StepKind::Change => "wants to change a file",
+        StepKind::Read => "wants to read a file",
+        StepKind::Ask => "wants to start another agent",
+        _ => "asks for your permission",
+    };
+    let place = match run {
+        Some(run) if !here => {
+            let root = run
+                .parent_run_id
+                .as_deref()
+                .and_then(|id| state.run(id))
+                .unwrap_or(run);
+            format!(" in “{}”", truncate(&state.run_title(root), 30))
+        }
+        _ => String::new(),
+    };
+    let input: serde_json::Value = serde_json::from_str(&request.input_preview).unwrap_or_default();
+    let field = ["command", "path", "file_path"]
+        .iter()
+        .find_map(|name| input.get(name).and_then(serde_json::Value::as_str));
+    let body = field.unwrap_or_else(|| {
+        let own = format!("{}: ", request.tool_name);
+        request
+            .summary
+            .strip_prefix(&own)
+            .unwrap_or(&request.summary)
+    });
+    (format!("{who} {what}{place}"), body.to_owned())
+}
+
+/// Puts the open question over the bottom of another screen. Returns the first row it uses.
+fn draw_question(buf: &mut Buffer, state: &AttachState) -> u16 {
+    let end = buf.area.height - 1;
+    if state.question.is_none() {
+        return end;
+    }
+    let Some((_, rows)) = question_rows(state, buf.area.width) else {
+        return end;
+    };
+    let top = end.saturating_sub(rows.len() as u16);
+    Clear.render(Rect::new(0, top, buf.area.width, end - top), buf);
+    for (idx, row) in rows.iter().enumerate() {
+        put(buf, 0, top + idx as u16, &row.spans);
+    }
+    top
+}
+
+const ANSWER_HINTS: &[(&str, &str)] = &[("← →", "choose"), ("Enter", "answer"), ("Esc", "cancel")];
+
+// ---------------------------------------------------------------- sessions
+
+enum ListRow {
+    Blank,
+    Head(&'static str),
+    Entry(usize),
+}
+
+fn draw_sessions(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let area = frame.area();
+    let entries = list_entries(state);
+    state.list_sel = state.list_sel.min(entries.len().saturating_sub(1));
+    let buf = frame.buffer_mut();
+    put(buf, 1, 0, &[strong("Sessions", Ink::Text)]);
+    let scope = if state.show_all_projects {
+        ("all projects".to_owned(), "only this one")
+    } else {
+        (project_label(&state.project_root), "all projects")
+    };
+    put_right(
+        buf,
+        0,
+        &[
+            text(format!("{}   ", truncate_start(&scope.0, 40)), Ink::Mute),
+            text("Ctrl+A", Ink::Soft),
+            text(format!(" {}", scope.1), Ink::Mute),
+        ],
+    );
+    put(buf, 1, 2, &[strong("› ", Ink::Accent)]);
+    let query = state.session_query.as_str().to_owned();
+    if query.is_empty() {
+        put(
+            buf,
+            3,
+            2,
+            &[text("Find a session, a message or a command", Ink::Mute)],
+        );
+    } else {
+        put(buf, 3, 2, &[text(query.clone(), Ink::Text)]);
+    }
+
+    let mut rows = Vec::new();
+    let mut head = "";
+    for (idx, entry) in entries.iter().enumerate() {
+        let title = match entry {
+            ListEntry::Session(item) => item.group.title(),
+            ListEntry::Command(_) => "Commands",
+        };
+        if title != head {
+            if !rows.is_empty() {
+                rows.push(ListRow::Blank);
+            }
+            rows.push(ListRow::Head(title));
+            head = title;
+        }
+        rows.push(ListRow::Entry(idx));
+    }
+    let top = 4;
+    let end = draw_question(buf, state);
+    let height = end.saturating_sub(top + 1) as usize;
+    let selected = rows
+        .iter()
+        .position(|row| matches!(row, ListRow::Entry(idx) if *idx == state.list_sel))
+        .unwrap_or(0);
+    // The heading above the first entry stays visible with it.
+    let first = if selected <= 1 { 0 } else { selected };
+    state.list_top = state
+        .list_top
+        .min(first)
+        .max((selected + 1).saturating_sub(height))
+        .min(rows.len().saturating_sub(height));
+    let now = dingo_core::store::now_ms();
+    let mut clickable = Vec::new();
+    for (offset, row) in rows.iter().skip(state.list_top).take(height).enumerate() {
+        let y = top + offset as u16;
+        match row {
+            ListRow::Blank => {}
+            ListRow::Head(title) => put(buf, 1, y, &[text(*title, Ink::Mute)]),
+            ListRow::Entry(idx) => {
+                clickable.push((y, *idx));
+                let on = *idx == state.list_sel;
+                match &entries[*idx] {
+                    ListEntry::Session(item) => session_row(buf, state, item, y, on, now),
+                    ListEntry::Command(command) => {
+                        put(buf, 3, y, &[text(command.label.clone(), Ink::Text)]);
+                        put(buf, 24, y, &[text(command.description.clone(), Ink::Mute)]);
+                    }
+                }
+                if on {
+                    mark_row(buf, y, 0, area.width);
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        let words = if query.is_empty() {
+            "No sessions yet. Ctrl+N starts the first one."
+        } else {
+            "Nothing matches. Esc clears the search."
+        };
+        put(buf, 3, top, &[text(words, Ink::Soft)]);
+    }
+    state.last_rows = clickable;
+    let count = session_items(state).len();
+    let left = if state.all_runs.len() >= SESSION_LIMIT {
+        format!("The newest {SESSION_LIMIT} are listed. /search finds older ones.")
+    } else {
+        format!(
+            "{count} {}",
+            if count == 1 { "session" } else { "sessions" }
+        )
+    };
+    let hints: &[(&str, &str)] = if state.question.is_some() {
+        ANSWER_HINTS
+    } else {
+        &[
+            ("Ctrl+X", "delete"),
+            ("Ctrl+N", "new"),
+            ("Enter", "open"),
+            ("Esc", "back"),
+        ]
+    };
+    footer(buf, state, vec![text(left, Ink::Mute)], hints);
+    if state.question.is_none() {
+        let (_, col) = wrapped_cursor_position(&query, state.session_query.cursor(), 500);
+        frame.set_cursor_position(Position::new((3 + col as u16).min(area.width - 1), 2));
+    }
+}
+
+fn session_row(
+    buf: &mut Buffer,
+    state: &AttachState,
+    item: &SessionItem,
+    y: u16,
+    on: bool,
+    now: i64,
+) {
+    let run = &state.runs[item.run_idx];
+    let asking = item.agents.iter().chain([&item.run_idx]).any(|&idx| {
+        state
+            .pending_approvals
+            .iter()
+            .any(|a| a.run_id == state.runs[idx].id)
+    });
+    let working = item
+        .agents
+        .iter()
+        .filter(|&&idx| state.active_run_ids.contains(&state.runs[idx].id))
+        .count();
+    let (note, ink) = match item.group {
+        Group::Waiting if asking => ("waits for your answer".to_owned(), Ink::Wait),
+        Group::Working if working == 1 => ("1 agent working".to_owned(), Ink::Accent),
+        Group::Working if working > 1 => (format!("{working} agents working"), Ink::Accent),
+        Group::Working => ("working".to_owned(), Ink::Accent),
+        _ => state.run_note(run),
+    };
+    let mark = match item.group {
+        Group::Waiting => "◆",
+        _ if ink == Ink::Bad => "✕",
+        _ if ink == Ink::Mute => "○",
+        _ => "●",
+    };
+    let mark_ink = if item.group == Group::Earlier && ink == Ink::Good {
+        Ink::Mute
+    } else {
+        ink
+    };
+    // The session's lane with a stop for each agent, as in the conversation.
+    let mut lane = vec![text(mark, mark_ink)];
+    for &idx in item.agents.iter().take(3) {
+        lane.push(text("─", Ink::Line));
+        lane.push(text("●", theme::role_ink(&state.runs[idx].role_name)));
+    }
+    if item.agents.len() > 3 {
+        lane.push(text(format!("+{}", item.agents.len() - 3), Ink::Mute));
+    }
+    put(buf, 1, y, &lane);
+    let note = if item.group == Group::Earlier && ink == Ink::Good {
         String::new()
     } else {
-        const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
-        format!(" {}", FRAMES[(state.spinner_frame as usize) % FRAMES.len()])
+        note
     };
-    let conn_dot = if state.connected {
-        Span::styled(" ● ", Style::default().fg(Color::Green))
+    let note = if state.show_all_projects && note.is_empty() {
+        run.project_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
     } else {
-        Span::styled(" ○ ", Style::default().fg(Color::Red))
+        note
     };
-    let effort_suffix = state
-        .effort
-        .map(|e| format!(" · effort: {}", e.as_str()))
+    let age = short_age(run.updated_at_ms, now);
+    let width = buf.area.width;
+    let title_x = 12;
+    let age_x = width.saturating_sub(UnicodeWidthStr::width(age.as_str()) as u16 + 1);
+    let note_x = width.saturating_sub(9 + UnicodeWidthStr::width(note.as_str()) as u16);
+    let room = note_x.saturating_sub(title_x + 2) as usize;
+    let style = if on {
+        theme::bold(Ink::Text)
+    } else {
+        theme::ink(Ink::Soft)
+    };
+    put(
+        buf,
+        title_x,
+        y,
+        &[Span::styled(truncate(&state.run_title(run), room), style)],
+    );
+    let note_ink = if ink == Ink::Good || ink == Ink::Accent {
+        Ink::Mute
+    } else {
+        ink
+    };
+    put(buf, note_x, y, &[text(note, note_ink)]);
+    put(buf, age_x, y, &[text(age, Ink::Mute)]);
+}
+
+// ---------------------------------------------------------------- changes
+
+fn draw_changes(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let area = frame.area();
+    let run_id = state.selected_run_id().unwrap_or_default();
+    let title = state
+        .run(&run_id)
+        .map(|run| state.run_title(run))
         .unwrap_or_default();
-    let selected_run = state.selected_run().cloned();
-    let header_line = match selected_run {
-        Some(run) => {
-            let route = run.routing.as_ref();
-            let worker = route.and_then(|r| r.worker).unwrap_or(run.worker);
-            let model = route.and_then(|r| r.model.as_deref()).unwrap_or("auto");
-            let effort = route.and_then(|r| r.effort).map(|e| e.as_str()).unwrap_or("default");
-            let effort_suffix = format!(" · next: {worker}/{model} · effort: {effort}");
-            let cache = compute_cache_hit_pct(
-                run.input_tokens,
-                run.cache_read_tokens,
-                run.cache_write_tokens,
-            )
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "-".to_owned());
-            let ctx_pct = context_pct_label(state, &run);
-            let quota_suffix = state
-                .quota_snapshot
-                .as_ref()
-                .and_then(format_header_quota_badge)
-                .map(|b| format!(" · {b}"))
-                .unwrap_or_default();
-            let branch = run.branch_name.as_deref().unwrap_or("none");
-            Line::from(vec![
-                Span::styled(
-                    " dingo> ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                conn_dot,
-                Span::raw(format!(
-                    "{conn_label}{spinner} · {} · {} ({}) · {}{effort_suffix} · branch: {} · in/out: {}/{} · cache: {} · ctx: {}{quota_suffix}",
-                    state.permission_mode,
-                    run.display_name(),
-                    run.status.as_str(),
-                    run.worker,
-                    branch,
-                    run.input_tokens,
-                    run.output_tokens,
-                    cache,
-                    ctx_pct
-                )),
-            ])
+    let files = state.diffs.get(&run_id).map(|diff| parse_diff(diff));
+    let buf = frame.buffer_mut();
+    let mut right = Vec::new();
+    if let Some(files) = files.as_ref().filter(|files| !files.is_empty()) {
+        let (added, removed) = change_totals(files);
+        let count = files.len();
+        right.push(text(
+            format!("{count} {}  ", if count == 1 { "file" } else { "files" }),
+            Ink::Mute,
+        ));
+        right.push(text(format!("+{added}"), Ink::Good));
+        right.push(text(format!(" −{removed}"), Ink::Bad));
+    }
+    let room = area.width.saturating_sub(width_of(&right) + 4) as usize;
+    let left = vec![strong("Changes  ", Ink::Text), text(title, Ink::Soft)];
+    put(buf, 1, 0, &cut_spans(left, room));
+    put_right(buf, 0, &right);
+
+    let end = draw_question(buf, state);
+    let mergeable = state.run(&run_id).is_some_and(can_merge);
+    let mut clickable = Vec::new();
+    let mut max_scroll = 0;
+    match files.as_deref() {
+        None => put(buf, 1, TOP, &[text("Reading the changes", Ink::Mute)]),
+        Some([]) => {
+            let words = "This session has no changes of its own to merge.";
+            put(buf, 1, TOP, &[text(words, Ink::Soft)]);
         }
-        None => Line::from(vec![
-            Span::styled(
-                " dingo> ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(theme::accent())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            conn_dot,
-            Span::raw(format!(
-                "{conn_label}{spinner} · mode: {} · backend: {}{effort_suffix}{} · type a task below and press Enter",
-                state.permission_mode,
-                state.default_worker,
-                state
-                    .quota_snapshot
-                    .as_ref()
-                    .and_then(format_header_quota_badge)
-                    .map(|b| format!(" · {b}"))
-                    .unwrap_or_default()
-            )),
-        ]),
-    };
-    let header = Paragraph::new(header_line).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray))
-            .title(Span::styled(
-                " Dingo Workspace ",
-                Style::default()
-                    .fg(theme::accent())
-                    .add_modifier(Modifier::BOLD),
-            )),
-    );
-    frame.render_widget(header, root_chunks[0]);
-
-    let selected_id = state.selected_run_id();
-    let show_subagent = state.is_subagent_pane_visible(frame.area().width);
-
-    // The message box lives inside the focused column and is bound to its width.
-    let mut body_chunks: Vec<Rect> = if state.select_mode {
-        vec![body_area]
-    } else {
-        let body_constraints: Vec<Constraint> = match (state.show_sidebar, show_subagent) {
-            (true, true) => vec![
-                Constraint::Percentage(18),
-                Constraint::Percentage(44),
-                Constraint::Percentage(38),
-            ],
-            (false, true) => vec![Constraint::Percentage(52), Constraint::Percentage(48)],
-            (true, false) => vec![Constraint::Percentage(26), Constraint::Percentage(74)],
-            (false, false) => vec![Constraint::Percentage(100)],
-        };
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(body_constraints)
-            .split(body_area)
-            .to_vec()
-    };
-    let chat_col = usize::from(state.show_sidebar);
-    let input_col = if state.select_mode {
-        0
-    } else {
-        match state.focus {
-            FocusPane::Sessions if state.show_sidebar => 0,
-            FocusPane::Subagent if show_subagent => chat_col + 1,
-            _ => chat_col,
-        }
-    };
-    let input = input_content(state, selected_id.as_deref());
-    let col_rect = body_chunks[input_col];
-    let box_h = input_box_height(
-        &input.text,
-        col_rect.width,
-        (col_rect.height * 2 / 3).max(3),
-    );
-    let box_h = box_h.min(col_rect.height);
-    let tip = focus_tooltip(state).filter(|_| col_rect.height >= box_h + 8);
-    let tip_h = u16::from(tip.is_some());
-    let content_h = col_rect.height.saturating_sub(box_h + tip_h);
-    body_chunks[input_col] = Rect::new(col_rect.x, col_rect.y, col_rect.width, content_h);
-    let tip_rect = Rect::new(col_rect.x, col_rect.y + content_h, col_rect.width, tip_h);
-    let input_rect = Rect::new(
-        col_rect.x,
-        col_rect.y + content_h + tip_h,
-        col_rect.width,
-        box_h,
-    );
-    state.last_input_area = Some(input_rect);
-    state.last_input_focus = state.focus;
-
-    if state.select_mode {
-        draw_select_mode_body(frame, state, body_chunks[0]);
-    } else {
-        let mut chunk_idx = 0usize;
-        if state.show_sidebar {
-            let sidebar_area = body_chunks[chunk_idx];
-            chunk_idx += 1;
-
-            let (session_border, session_border_type) = if state.focus == FocusPane::Sessions {
-                (
-                    Style::default()
-                        .fg(theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                    BorderType::Thick,
-                )
-            } else {
-                (Style::default().fg(Color::DarkGray), BorderType::Rounded)
-            };
-            let session_inner_width = sidebar_area.width.saturating_sub(PANE_INSET) as usize;
-            let rows = visible_session_rows(state);
-            let mut items: Vec<ListItem<'_>> = rows
+        Some(files) => {
+            state.change_file = state.change_file.min(files.len() - 1);
+            let file = &files[state.change_file];
+            let height = end.saturating_sub(TOP + 3) as usize;
+            let wide = area.width >= WIDE;
+            let x = if wide { 36 } else { 1 };
+            if wide {
+                let from = (state.change_file + 1).saturating_sub(height);
+                for (idx, file) in files.iter().enumerate().skip(from).take(height) {
+                    let y = TOP + (idx - from) as u16;
+                    clickable.push((y, idx));
+                    put(
+                        buf,
+                        1,
+                        y,
+                        &[text(truncate_start(&file.path, 21), Ink::Soft)],
+                    );
+                    put(buf, 24, y, &[text(format!("+{}", file.added), Ink::Good)]);
+                    if file.removed > 0 {
+                        put(buf, 29, y, &[text(format!("−{}", file.removed), Ink::Bad)]);
+                    }
+                    if idx == state.change_file {
+                        mark_row(buf, y, 0, 34);
+                    }
+                }
+            }
+            let mut head = Vec::new();
+            if !wide && files.len() > 1 {
+                let place = format!("{} of {}   ", state.change_file + 1, files.len());
+                head.push(text(place, Ink::Mute));
+            }
+            head.push(strong(file.path.clone(), Ink::Text));
+            if !file.note.is_empty() {
+                head.push(text(format!("   {}", file.note), Ink::Mute));
+            }
+            put(buf, x, TOP, &head);
+            max_scroll = file.lines.len().saturating_sub(height);
+            state.change_scroll = state.change_scroll.min(max_scroll);
+            for (idx, line) in file
+                .lines
                 .iter()
-                .map(|row| {
-                    let row = match row {
-                        SessionRow::Header {
-                            label,
-                            runs,
-                            collapsed,
-                            ..
-                        } => {
-                            return ListItem::new(Line::from(Span::styled(
-                                {
-                                    let suffix = format!(" ({runs}) ──");
-                                    let lead = if *collapsed { "── ▸ " } else { "── " };
-                                    let room = session_inner_width.saturating_sub(
-                                        lead.chars().count() + suffix.chars().count(),
-                                    );
-                                    format!(
-                                        "{lead}{}{suffix}",
-                                        super::text::truncate_start(label, room)
-                                    )
-                                },
-                                Style::default()
-                                    .fg(theme::accent())
-                                    .add_modifier(Modifier::BOLD),
-                            )));
-                        }
-                        SessionRow::Run(run_row) => run_row,
-                    };
-                    let run = &state.runs[row.run_idx];
-                    let icon = if state.active_run_ids.contains(&run.id) {
-                        "●"
-                    } else {
-                        match run.status {
-                            RunStatus::ReadyForMerge => "✓",
-                            RunStatus::Completed => "★",
-                            RunStatus::Failed => "✗",
-                            _ => "·",
-                        }
-                    };
-                    let fold = if row.collapsed {
-                        "▸ "
-                    } else if row.has_children {
-                        "▾ "
-                    } else {
-                        ""
-                    };
-                    let indent = if row.depth > 0 {
-                        format!("{}  └─ {fold}", "  ".repeat(row.depth.saturating_sub(1)))
-                    } else if fold.is_empty() {
-                        "  ".to_owned()
-                    } else {
-                        fold.to_owned()
-                    };
-                    let prefix_chars = indent.chars().count();
-                    let prompt_width = session_inner_width.saturating_sub(2 + prefix_chars).max(10);
-                    let canonical_role = dingo_core::role_id_for_name(&run.role_name);
-                    let role_tag = if canonical_role == "alpha" {
-                        " · Alpha".to_owned()
-                    } else if canonical_role == "scout" {
-                        " · Scout".to_owned()
-                    } else if canonical_role != "hunter" {
-                        format!(" · {}", dingo_core::role_display_name(&canonical_role))
-                    } else {
-                        String::new()
-                    };
-                    let hidden_badge = if row.collapsed {
-                        let active = row
-                            .hidden
-                            .iter()
-                            .filter(|idx| state.active_run_ids.contains(&state.runs[**idx].id))
-                            .count();
-                        if active > 0 {
-                            format!("  +{} ({active} ●)", row.hidden.len())
-                        } else {
-                            format!("  +{}", row.hidden.len())
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let line1 = Line::from(format!(
-                        "{indent}{icon} {} · {}{role_tag}{hidden_badge}",
-                        run.display_name(),
-                        run.worker
-                    ));
-                    let line2_pad = " ".repeat(prefix_chars + 2);
-                    let line2 = Line::from(format!(
-                        "{line2_pad}{}",
-                        truncate(&run.prompt, prompt_width)
-                    ));
-                    ListItem::new(vec![line1, line2])
-                })
-                .collect();
-
-            if items.is_empty() && !state.session_query.is_empty() {
-                items.push(ListItem::new(Line::from(Span::styled(
-                    "  no sessions match",
-                    Style::default().fg(Color::DarkGray),
-                ))));
-            }
-            let mut list_state = ListState::default();
-            let selected_row = rows.iter().position(
-                |row| matches!(row, SessionRow::Run(r) if r.run_idx == state.selected_idx),
-            );
-            if let Some(pos) = selected_row.or_else(|| (!rows.is_empty()).then_some(0)) {
-                list_state.select(Some(pos));
-            }
-            let title = if state.show_all_projects {
-                format!("Sessions ({}) [all] (a:cwd)", state.runs.len())
-            } else if state.all_runs.len() > state.runs.len() {
-                format!(
-                    "Sessions ({}/{}) [cwd] (a:all)",
-                    state.runs.len(),
-                    state.all_runs.len()
-                )
-            } else {
-                format!("Sessions ({}) [cwd] (a:all)", state.runs.len())
-            };
-            let sessions_list = List::new(items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(session_border_type)
-                        .padding(pane_padding())
-                        .border_style(session_border)
-                        .title(title),
-                )
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                );
-            frame.render_stateful_widget(sessions_list, sidebar_area, &mut list_state);
-            state.last_sessions_area = Some(sidebar_area);
-            state.last_sessions_offset = list_state.offset();
-        }
-
-        let chat_area = body_chunks[chunk_idx];
-        chunk_idx += 1;
-
-        let (chat_border, chat_border_type) = if state.focus == FocusPane::Chat {
-            (
-                Style::default()
-                    .fg(theme::accent())
-                    .add_modifier(Modifier::BOLD),
-                BorderType::Thick,
-            )
-        } else {
-            (Style::default().fg(Color::DarkGray), BorderType::Rounded)
-        };
-
-        let inner_width = chat_area.width.saturating_sub(PANE_INSET).max(1);
-
-        let diff_lines: Option<Vec<Line<'static>>> = if state.right_mode == RightMode::Diff {
-            Some(
-                selected_id
-                    .as_deref()
-                    .and_then(|id| state.diffs.get(id))
-                    .map(String::as_str)
-                    .unwrap_or("(loading diff or no changes)")
-                    .lines()
-                    .map(|line| {
-                        let style = if line.starts_with('+') && !line.starts_with("+++") {
-                            Style::default().fg(Color::Green)
-                        } else if line.starts_with('-') && !line.starts_with("---") {
-                            Style::default().fg(Color::Red)
-                        } else if line.starts_with("@@") {
-                            Style::default().fg(Color::Cyan)
-                        } else {
-                            Style::default()
-                        };
-                        Line::from(Span::styled(line.to_owned(), style))
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        let commit_lines: Option<Vec<Line<'static>>> = if state.right_mode == RightMode::Commits {
-            Some(
-                selected_id
-                    .as_deref()
-                    .and_then(|id| state.commits.get(id))
-                    .map(String::as_str)
-                    .unwrap_or("(loading commit log...)")
-                    .lines()
-                    .map(|line| {
-                        let style = if line.starts_with(' ') && line.contains('|') {
-                            Style::default().fg(Color::DarkGray)
-                        } else if line.contains("insertion") || line.contains("deletion") {
-                            Style::default().fg(Color::Yellow)
-                        } else {
-                            Style::default().fg(Color::Cyan)
-                        };
-                        Line::from(Span::styled(line.to_owned(), style))
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-
-        let show_welcome = state.right_mode == RightMode::Chat
-            && (state.new_session_draft || selected_id.is_none());
-        let welcome_lines = if show_welcome {
-            Some(render_welcome_lines(state))
-        } else {
-            None
-        };
-
-        let max_scroll = match state.right_mode {
-            RightMode::Chat => {
-                if let Some(ref wlines) = welcome_lines {
-                    compute_wrapped_max_scroll(wlines, chat_area.width, chat_area.height)
-                } else {
-                    state.ensure_chat_cache(selected_id.as_deref());
-                    let lines: &[Line<'static>] = state
-                        .render_cache
-                        .as_ref()
-                        .map(|cache| cache.lines.as_slice())
-                        .unwrap_or(&[]);
-                    compute_wrapped_max_scroll(lines, chat_area.width, chat_area.height)
+                .skip(state.change_scroll)
+                .take(height)
+                .enumerate()
+            {
+                let y = TOP + 2 + idx as u16;
+                let (mark, ink) = match line.kind {
+                    ChangeKind::Added => ("+", Ink::Good),
+                    ChangeKind::Removed => ("−", Ink::Bad),
+                    ChangeKind::Same => (" ", Ink::Soft),
+                    ChangeKind::Part => ("", Ink::Mute),
+                };
+                if let Some(number) = line.number {
+                    put(buf, x, y, &[text(format!("{number:>5}"), Ink::Line)]);
                 }
-            }
-            RightMode::Diff => {
-                let lines: &[Line<'static>] = diff_lines.as_deref().unwrap_or(&[]);
-                compute_wrapped_max_scroll(lines, chat_area.width, chat_area.height)
-            }
-            RightMode::Commits => {
-                let lines: &[Line<'static>] = commit_lines.as_deref().unwrap_or(&[]);
-                compute_wrapped_max_scroll(lines, chat_area.width, chat_area.height)
-            }
-        };
-        state.last_max_scroll = max_scroll;
-        if state.auto_scroll || state.scroll > max_scroll {
-            state.scroll = max_scroll;
-        }
-        if state.auto_scroll || state.scroll >= max_scroll {
-            state.unseen_below = false;
-        }
-
-        let right_title = match state.right_mode {
-            RightMode::Chat if show_welcome => "New Session".to_owned(),
-            RightMode::Chat => chat_title(state),
-            RightMode::Diff => "Worktree Diff (Ctrl+D for chat)".to_owned(),
-            RightMode::Commits => "Commit Log (Ctrl+L for chat)".to_owned(),
-        };
-        let right_panel: Paragraph<'static> = match state.right_mode {
-            RightMode::Chat => {
-                if let Some(wlines) = welcome_lines {
-                    Paragraph::new(wlines)
-                        .block(
-                            Block::default()
-                                .borders(Borders::ALL)
-                                .border_type(chat_border_type)
-                                .padding(pane_padding())
-                                .border_style(chat_border)
-                                .title(right_title),
-                        )
-                        .wrap(Wrap { trim: false })
-                } else {
-                    let lines: &[Line<'static>] = state
-                        .render_cache
-                        .as_ref()
-                        .map(|cache| cache.lines.as_slice())
-                        .unwrap_or(&[]);
-                    let (visible, residual) =
-                        prepare_scroll(lines, inner_width, state.scroll, frame.area().bottom());
-                    Paragraph::new(visible.to_vec())
-                        .block(
-                            Block::default()
-                                .borders(Borders::ALL)
-                                .border_type(chat_border_type)
-                                .padding(pane_padding())
-                                .border_style(chat_border)
-                                .title(right_title),
-                        )
-                        .wrap(Wrap { trim: false })
-                        .scroll((residual, 0))
-                }
-            }
-            RightMode::Diff => {
-                let owned = diff_lines.unwrap_or_default();
-                let (visible, residual) =
-                    prepare_scroll(&owned, inner_width, state.scroll, frame.area().bottom());
-                Paragraph::new(visible.to_vec())
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(chat_border_type)
-                            .padding(pane_padding())
-                            .border_style(chat_border)
-                            .title(right_title),
-                    )
-                    .wrap(Wrap { trim: false })
-                    .scroll((residual, 0))
-            }
-            RightMode::Commits => {
-                let owned = commit_lines.unwrap_or_default();
-                let (visible, residual) =
-                    prepare_scroll(&owned, inner_width, state.scroll, frame.area().bottom());
-                Paragraph::new(visible.to_vec())
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(chat_border_type)
-                            .padding(pane_padding())
-                            .border_style(chat_border)
-                            .title(right_title),
-                    )
-                    .wrap(Wrap { trim: false })
-                    .scroll((residual, 0))
-            }
-        };
-        frame.render_widget(right_panel, chat_area);
-        state.last_chat_area = Some(chat_area);
-
-        if show_subagent {
-            let full_sub_area = body_chunks[chunk_idx];
-            state.last_subagent_area = Some(full_sub_area);
-            let active_todos = if state.new_session_draft {
-                None
-            } else {
-                selected_id
-                    .as_deref()
-                    .and_then(|id| state.todos_by_run.get(id))
-                    .filter(|items| !items.is_empty())
-            };
-            let (sub_area, todo_area) = if let Some(items) = active_todos {
-                if full_sub_area.height >= 12 {
-                    let todo_h = (items.len() as u16 + 2).clamp(4, full_sub_area.height / 2);
-                    let parts = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(5), Constraint::Length(todo_h)])
-                        .split(full_sub_area);
-                    (parts[0], Some(parts[1]))
-                } else {
-                    (full_sub_area, None)
-                }
-            } else {
-                (full_sub_area, None)
-            };
-            let (sub_border, sub_border_type) = if state.focus == FocusPane::Subagent {
-                (
-                    Style::default()
-                        .fg(theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                    BorderType::Thick,
-                )
-            } else {
-                (Style::default().fg(Color::DarkGray), BorderType::Rounded)
-            };
-
-            let (sub_title, sub_lines, sub_scroll) = if state.new_session_draft {
-                let mut lines = Vec::new();
-                lines.push(Line::from(""));
-                lines.extend(render_sleeping_pup_lines(state.mascot_frame));
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "  New session draft.",
-                    Style::default()
-                        .fg(theme::accent())
-                        .add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "  Subagents will wake up here once started.",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                state.subagent_last_max_scroll = 0;
-                ("Subagent Map (0) (Ctrl+G:hide)".to_owned(), lines, 0)
-            } else {
-                match state.subagent_view.clone() {
-                    SubagentViewMode::Graph => {
-                        let (lines, count) = if let Some((root_idx, desc)) =
-                            collect_root_and_descendants(&state.runs, state.selected_idx)
-                        {
-                            let len = desc.len();
-                            if len > 0 && state.graph_selected_idx >= len {
-                                state.graph_selected_idx = len - 1;
-                            }
-                            let rendered = render_subagent_graph(
-                                &state.runs,
-                                &state.active_run_ids,
-                                &state.last_activity,
-                                root_idx,
-                                &desc,
-                                state.graph_selected_idx,
-                                state.mascot_frame,
-                                sub_area.width.saturating_sub(PANE_INSET).max(1) as usize,
-                            );
-                            (rendered, len)
-                        } else {
-                            let mut lines = Vec::new();
-                            lines.push(Line::from(""));
-                            lines.extend(render_sleeping_pup_lines(state.mascot_frame));
-                            lines.push(Line::from(""));
-                            lines.push(Line::from(Span::styled(
-                                "  Select a session to view its subagent map.",
-                                Style::default().fg(Color::DarkGray),
-                            )));
-                            (lines, 0)
-                        };
-                        state.subagent_last_max_scroll = 0;
-                        (format!("Subagent Map ({count}) (Ctrl+G:hide)"), lines, 0)
-                    }
-                    SubagentViewMode::Chat(sub_id) => {
-                        let entries = state.buffers.get(&sub_id).map(Vec::as_slice).unwrap_or(&[]);
-                        let lines = render_chat_entries(entries, state.role_filter);
-                        let sub_max =
-                            compute_wrapped_max_scroll(&lines, sub_area.width, sub_area.height);
-                        state.subagent_last_max_scroll = sub_max;
-                        if state.subagent_auto_scroll || state.subagent_scroll > sub_max {
-                            state.subagent_scroll = sub_max;
-                        }
-                        if state.subagent_auto_scroll || state.subagent_scroll >= sub_max {
-                            state.subagent_unseen_below = false;
-                        }
-                        let label = state.run_label(&sub_id);
-                        let mut title = format!("Subagent: {label} (Esc:map)");
-                        if state.subagent_scroll < sub_max {
-                            if state.subagent_unseen_below {
-                                title.push_str(" · ↓ new messages (End: jump)");
-                            } else if !state.subagent_auto_scroll {
-                                title.push_str(" · paused (End: live)");
-                            }
-                        }
-                        (title, lines, state.subagent_scroll)
-                    }
-                }
-            };
-
-            let sub_inner_width = sub_area.width.saturating_sub(PANE_INSET).max(1);
-            let (sub_visible, sub_residual) = prepare_scroll(
-                &sub_lines,
-                sub_inner_width,
-                sub_scroll,
-                frame.area().bottom(),
-            );
-            let sub_panel: Paragraph<'static> = Paragraph::new(sub_visible.to_vec())
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(sub_border_type)
-                        .padding(pane_padding())
-                        .border_style(sub_border)
-                        .title(sub_title),
-                )
-                .wrap(Wrap { trim: false })
-                .scroll((sub_residual, 0));
-            frame.render_widget(sub_panel, sub_area);
-            if let (Some(t_area), Some(items)) = (todo_area, active_todos) {
-                let done = items
-                    .iter()
-                    .filter(|t| t.status == TodoStatus::Completed)
-                    .count();
-                let todo_lines: Vec<Line<'static>> = items
-                    .iter()
-                    .map(|item| {
-                        let (mark, style) = match item.status {
-                            TodoStatus::Completed => ("[✓] ", Style::default().fg(Color::Green)),
-                            TodoStatus::InProgress => {
-                                ("[~] ", Style::default().fg(theme::accent()))
-                            }
-                            TodoStatus::Pending => ("[ ] ", Style::default().fg(Color::DarkGray)),
-                            TodoStatus::Cancelled => ("[x] ", Style::default().fg(Color::Red)),
-                        };
-                        Line::from(vec![
-                            Span::styled(mark, style),
-                            Span::raw(item.content.clone()),
-                        ])
-                    })
-                    .collect();
-                let todo_panel = Paragraph::new(todo_lines)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(Color::DarkGray))
-                            .padding(pane_padding())
-                            .title(format!("Todos ({done}/{})", items.len())),
-                    )
-                    .wrap(Wrap { trim: false });
-                frame.render_widget(todo_panel, t_area);
+                put(buf, x + 7, y, &[text(format!("{mark} {}", line.text), ink)]);
             }
         }
     }
+    state.last_max_scroll = max_scroll;
+    state.last_rows = clickable;
+    let hints: &[(&str, &str)] = match (&state.question, mergeable) {
+        (Some(_), _) => ANSWER_HINTS,
+        (None, true) => &[
+            ("↑ ↓", "scroll"),
+            ("← →", "file"),
+            ("m", "merge"),
+            ("Esc", "back"),
+        ],
+        (None, false) => &[("↑ ↓", "scroll"), ("← →", "file"), ("Esc", "back")],
+    };
+    let more = max_scroll.saturating_sub(state.change_scroll);
+    let left = if more > 0 {
+        vec![text(format!("{more} more lines"), Ink::Mute)]
+    } else {
+        Vec::new()
+    };
+    footer(buf, state, left, hints);
+}
 
-    if let Some(items) = tip {
-        let text = fit_hint_items("", &items, tip_rect.width.saturating_sub(2) as usize, " · ");
-        let line = Paragraph::new(text)
-            .style(Style::default().add_modifier(Modifier::DIM | Modifier::ITALIC));
-        frame.render_widget(
-            line,
-            Rect::new(
-                tip_rect.x + 1,
-                tip_rect.y,
-                tip_rect.width.saturating_sub(1),
+// ---------------------------------------------------------------- agents
+
+/// All agents of the open session, whichever of them is open.
+pub(crate) fn session_agents(state: &AttachState) -> Vec<AgentLine> {
+    let Some((root, _)) = collect_root_and_descendants(&state.runs, state.selected_idx) else {
+        return Vec::new();
+    };
+    state
+        .children_of(&state.runs[root].id)
+        .iter()
+        .flat_map(|id| state.agent_lines(id))
+        .collect()
+}
+
+fn draw_agents(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let agents = session_agents(state);
+    state.list_sel = state.list_sel.min(agents.len().saturating_sub(1));
+    let root = collect_root_and_descendants(&state.runs, state.selected_idx)
+        .map(|(root, _)| &state.runs[root]);
+    let (root_id, title) = root
+        .map(|run| (run.id.clone(), state.run_title(run)))
+        .unwrap_or_default();
+    let buf = frame.buffer_mut();
+    let area = buf.area;
+    let left = vec![strong("Agents  ", Ink::Text), text(title, Ink::Soft)];
+    put(buf, 1, 0, &cut_spans(left, area.width as usize - 2));
+    let plan = state
+        .todos_by_run
+        .get(&root_id)
+        .cloned()
+        .unwrap_or_default();
+    let mut y = TOP;
+    let end = area.height - 2;
+    if agents.is_empty() {
+        let words = "This session works alone. Alpha starts agents when a task has several parts.";
+        put(buf, 1, y, &[text(words, Ink::Soft)]);
+        y += 1;
+    }
+    let height = (end.saturating_sub(TOP) as usize)
+        .saturating_sub(if plan.is_empty() {
+            0
+        } else {
+            plan.len().min(8) + 2
+        })
+        .max(3);
+    let from = (state.list_sel + 1).saturating_sub(height);
+    let mut clickable = Vec::new();
+    for (idx, agent) in agents.iter().enumerate().skip(from).take(height) {
+        clickable.push((y, idx));
+        let x = 1 + (agent.depth.min(4) as u16 - 1) * 2;
+        let ink = theme::role_ink(&agent.role);
+        put(
+            buf,
+            x,
+            y,
+            &[text(if agent.running { "◉" } else { "●" }, ink)],
+        );
+        put(
+            buf,
+            10,
+            y,
+            &[text(truncate(&role_label(&agent.role), 9), Ink::Mute)],
+        );
+        put(buf, 20, y, &agent_text(agent, area.width as usize - 21));
+        if idx == state.list_sel {
+            mark_row(buf, y, 0, area.width);
+        }
+        y += 1;
+    }
+    if !plan.is_empty() {
+        y += 1;
+        put(buf, 1, y, &[text("Plan", Ink::Mute)]);
+        for item in &plan {
+            y += 1;
+            if y >= end {
+                break;
+            }
+            let (mark, ink) = match item.status {
+                TodoStatus::Completed => ("✓", Ink::Good),
+                TodoStatus::InProgress => ("●", Ink::Accent),
+                TodoStatus::Pending => ("○", Ink::Mute),
+                TodoStatus::Cancelled => ("✕", Ink::Mute),
+            };
+            put(
+                buf,
                 1,
-            ),
-        );
-    }
-    state.last_input_width = input_rect.width.saturating_sub(2).max(1);
-    {
-        let inner_w = state.last_input_width as usize;
-        let total = wrapped_line_count(&input.text, inner_w);
-        let visible = input_rect.height.saturating_sub(2) as usize;
-        let mut cursor_cell = None;
-        let scroll = match input.cursor {
-            Some(offset) => {
-                let (row, col) = wrapped_cursor_position(&input.text, offset, inner_w);
-                let col = col.min(inner_w.saturating_sub(1));
-                let scroll = scroll_for_cursor(row, visible, total);
-                cursor_cell = Some((row, col, scroll));
-                scroll
-            }
-            None => total.saturating_sub(visible),
-        };
-        let text_style = if input.placeholder {
-            Style::default().add_modifier(Modifier::DIM)
-        } else {
-            Style::default()
-        };
-        let input_box = Paragraph::new(input.text.clone())
-            .style(text_style)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(input.border)
-                    .title(input.title.clone()),
+                y,
+                &[
+                    text(mark, ink),
+                    Span::raw(" "),
+                    text(item.content.clone(), Ink::Soft),
+                ],
             );
-        frame.render_widget(input_box, input_rect);
-        if let Some((row, col, scroll)) = cursor_cell {
-            let x = input_rect.x + 1 + col as u16;
-            let y = input_rect.y + 1 + row.saturating_sub(scroll) as u16;
-            if x + 1 < input_rect.x + input_rect.width && y + 1 < input_rect.y + input_rect.height {
-                frame.set_cursor_position(Position::new(x, y));
-            }
         }
     }
+    state.last_rows = clickable;
+    footer(
+        buf,
+        state,
+        Vec::new(),
+        &[("↑ ↓", "choose"), ("Enter", "open"), ("Esc", "back")],
+    );
+}
 
-    if let (Some(area), Some(text)) = (band_area, live_status.as_deref()) {
-        let max_w = area.width.saturating_sub(4) as usize;
-        let band = Paragraph::new(Line::from(vec![
-            Span::styled(" ⟳ ", Style::default().fg(theme::accent())),
-            Span::styled(
-                truncate(text, max_w),
-                Style::default()
-                    .fg(Color::Gray)
-                    .add_modifier(Modifier::ITALIC),
-            ),
-        ]));
-        frame.render_widget(band, area);
+// ---------------------------------------------------------------- keys
+
+pub(crate) const KEYS: [(&str, &[(&str, &str)]); 3] = [
+    (
+        "Everywhere",
+        &[
+            ("Tab", "Sessions, search and commands"),
+            ("Ctrl+N", "New session"),
+            ("Ctrl+D", "Changes, and merge from there"),
+            ("Ctrl+T", "Agents and the plan"),
+            ("Ctrl+O", "Show or hide the steps"),
+            ("Ctrl+S", "Select text with the mouse"),
+            ("F1", "This page"),
+            ("Ctrl+C twice", "Close. Sessions keep working."),
+        ],
+    ),
+    (
+        "Message box",
+        &[
+            ("Enter", "Send"),
+            ("Ctrl+J", "New line, also Alt+Enter"),
+            ("Shift+Tab", "Plan first, change nothing"),
+            ("Esc", "Stop the agent, from an empty box"),
+            ("↑", "Take back a waiting or earlier message"),
+            ("PgUp PgDn", "Scroll. End goes back down."),
+            ("Ctrl+V", "Add a picture from the clipboard"),
+            ("@ $ /", "Files, skills and commands"),
+        ],
+    ),
+    (
+        "Lists",
+        &[
+            ("↑ ↓ Enter", "Choose and open"),
+            ("Ctrl+A", "All projects or only this one"),
+            ("Ctrl+X", "Delete a session"),
+            ("← →", "Next file, next answer"),
+            ("m", "Merge, on the Changes page"),
+        ],
+    ),
+];
+
+fn draw_help(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let buf = frame.buffer_mut();
+    let area = buf.area;
+    put(buf, 1, 0, &[strong("Keys", Ink::Text)]);
+    let columns = if area.width >= 110 { 2 } else { 1 };
+    let mut heights = [0usize; 2];
+    let mut placed: Vec<(u16, usize, Spans)> = Vec::new();
+    for (idx, (title, keys)) in KEYS.iter().enumerate() {
+        let column = if columns == 2 { idx % 2 } else { 0 };
+        let x = 1 + column as u16 * (area.width / 2);
+        let start = heights[column];
+        placed.push((x, start, vec![text(*title, Ink::Mute)]));
+        for (row, (key, what)) in keys.iter().enumerate() {
+            placed.push((
+                x,
+                start + 1 + row,
+                vec![
+                    strong(format!("{key:<14}"), Ink::Text),
+                    text(*what, Ink::Soft),
+                ],
+            ));
+        }
+        heights[column] += keys.len() + 2;
     }
-
-    if state.focus == FocusPane::Chat
-        && !state.slash_dismissed
-        && state.login.is_none()
-        && state.pending_approvals.is_empty()
-        && state.confirm_merge.is_none()
-        && state.confirm_delete.is_none()
-        && state.confirm_rewind.is_none()
-    {
-        let suggestions = compute_input_suggestions(
-            &state.input_buf,
-            state.quota_snapshot.as_ref(),
-            &state.skills,
-        );
-        if !suggestions.is_empty() && body_area.height >= 3 {
-            let max_rows = suggestions.len().min(12) as u16;
-            let popup_height = (max_rows + 2).min(body_area.height);
-            let popup_width = frame.area().width.saturating_sub(input_rect.x).min(96);
-            let popup_y = input_rect.y.saturating_sub(popup_height);
-            let popup_rect = Rect::new(input_rect.x, popup_y, popup_width, popup_height);
-
-            let items: Vec<ListItem<'_>> = suggestions
-                .iter()
-                .map(|s| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!(" {:<24} ", s.label),
-                            Style::default()
-                                .fg(theme::accent())
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(s.description.clone(), Style::default().fg(Color::Gray)),
-                    ]))
-                })
-                .collect();
-
-            let mut list_state = ListState::default();
-            let selected = state.slash_selected_idx.min(suggestions.len() - 1);
-            list_state.select(Some(selected));
-
-            let is_skill_popup = state.input_buf.starts_with("/skill")
-                || suggestions
-                    .first()
-                    .is_some_and(|s| s.label.starts_with('$'));
-            let popup_title = if is_skill_popup {
-                "Skills (Tab/Enter: insert | ↑/↓: select | Esc: close)"
-            } else {
-                "Slash Commands (Tab: complete | ↑/↓: select | Esc: close)"
-            };
-
-            frame.render_widget(Clear, popup_rect);
-            let popup_list = List::new(items)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(theme::accent()))
-                        .title(popup_title),
-                )
-                .highlight_style(
-                    Style::default()
-                        .bg(Color::Blue)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                );
-            frame.render_stateful_widget(popup_list, popup_rect, &mut list_state);
+    let height = area.height.saturating_sub(TOP + 1) as usize;
+    state.last_max_scroll = heights[0].max(heights[1]).saturating_sub(height + 1);
+    state.list_top = state.list_top.min(state.last_max_scroll);
+    for (x, row, spans) in placed {
+        if row >= state.list_top && row - state.list_top < height {
+            put(buf, x, TOP + (row - state.list_top) as u16, &spans);
         }
     }
-
-    let width = root_chunks[2].width as usize;
-    let help_line = if state.reconnecting {
-        fit_hints(" Reconnecting to daemon...", &["Ctrl+Q: quit"], width)
+    let hints: &[(&str, &str)] = if state.last_max_scroll > 0 {
+        &[("↑ ↓", "scroll"), ("Esc", "back")]
     } else {
-        let mut hints: Vec<Hint<'_>> = match state.focus {
-            FocusPane::Sessions if state.session_search_editing => vec![
-                hint("←/→:edit", "←/→", HINT_IMPORTANT),
-                hint("Home/End", "Home", HINT_NORMAL),
-                hint("^W/^U:del", "^W", HINT_NORMAL),
-                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
-                hint("Enter:keep", "Enter", HINT_IMPORTANT),
-                hint("Esc:clear", "Esc", HINT_IMPORTANT),
-                hint("Tab:chat", "Tab", HINT_NORMAL),
-                hint("^Q:quit", "^Q", HINT_CRITICAL),
-            ],
-            FocusPane::Sessions => vec![
-                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
-                hint("←/→/Space:fold", "fold", HINT_IMPORTANT),
-                hint("/:search", "/", HINT_IMPORTANT),
-                hint("a:all/cwd", "a", HINT_NORMAL),
-                hint("x:del", "x", HINT_NORMAL),
-                hint("d:diff", "d", HINT_NORMAL),
-                hint("m:merge", "m", HINT_NORMAL),
-                hint("g:map", "g", HINT_IMPORTANT),
-                hint("Tab:chat", "Tab", HINT_IMPORTANT),
-                hint("^N:new", "^N", HINT_IMPORTANT),
-                hint("wheel:scroll", "wheel", HINT_OPTIONAL),
-                hint("click:select", "click", HINT_OPTIONAL),
-                hint("^S:select", "^S", HINT_NORMAL),
-                hint("^C:cancel", "^C", HINT_NORMAL),
-                hint("^Q:quit", "^Q", HINT_CRITICAL),
-            ],
-            FocusPane::Chat => vec![
-                hint("Enter:send", "Enter", HINT_IMPORTANT),
-                hint("←/→:edit", "←/→", HINT_NORMAL),
-                if state.input_buf.is_empty() {
-                    hint("End:live", "End", HINT_IMPORTANT)
-                } else {
-                    hint("End:line end", "End", HINT_IMPORTANT)
-                },
-                hint("Alt+←/→:word", "Alt+←/→", HINT_NORMAL),
-                hint("Del", "Del", HINT_NORMAL),
-                hint("^W/^U:del", "^W", HINT_NORMAL),
-                hint("↑/↓:history", "↑/↓", HINT_NORMAL),
-                hint("wheel:scroll", "wheel", HINT_OPTIONAL),
-                hint("Tab:pane", "Tab", HINT_IMPORTANT),
-                hint("^N:new", "^N", HINT_IMPORTANT),
-                hint("^S:select", "^S", HINT_NORMAL),
-                hint("^C:cancel", "^C", HINT_NORMAL),
-                hint("^G:map", "^G", HINT_NORMAL),
-                hint("/help", "/help", HINT_NORMAL),
-                hint("^Q:quit", "^Q", HINT_CRITICAL),
-            ],
-            FocusPane::Subagent => match state.subagent_view {
-                SubagentViewMode::Graph => vec![
-                    hint("↑/↓:node", "↑/↓", HINT_IMPORTANT),
-                    hint("Enter:chat", "Enter", HINT_IMPORTANT),
-                    hint("Tab:pane", "Tab", HINT_IMPORTANT),
-                    hint("g/^G:hide", "g/^G", HINT_NORMAL),
-                    hint("Esc:main chat", "Esc", HINT_IMPORTANT),
-                    hint("^Q:quit", "^Q", HINT_CRITICAL),
-                ],
-                SubagentViewMode::Chat(_) => vec![
-                    hint("Enter:send", "Enter", HINT_IMPORTANT),
-                    hint("←/→:edit", "←/→", HINT_NORMAL),
-                    if state.subagent_input.is_empty() {
-                        hint("End:live", "End", HINT_IMPORTANT)
-                    } else {
-                        hint("End:line end", "End", HINT_IMPORTANT)
-                    },
-                    hint("^W/^U:del", "^W", HINT_NORMAL),
-                    hint("↑/↓:scroll", "↑/↓", HINT_NORMAL),
-                    hint("wheel:scroll", "wheel", HINT_OPTIONAL),
-                    hint("Esc:back", "Esc", HINT_IMPORTANT),
-                    hint("Tab:pane", "Tab", HINT_IMPORTANT),
-                    hint("^G:hide", "^G", HINT_NORMAL),
-                    hint("^Q:quit", "^Q", HINT_CRITICAL),
-                ],
-            },
-        };
-        if state.login.is_some() {
-            hints = vec![
-                hint("↑/↓:select", "↑/↓", HINT_IMPORTANT),
-                hint("j/k:select", "j/k", HINT_NORMAL),
-                hint("Enter:sign in / set key", "Enter", HINT_IMPORTANT),
-                hint("x:remove key", "x", HINT_NORMAL),
-                hint("c:copy cmd", "c", HINT_NORMAL),
-                hint("r:refresh", "r", HINT_NORMAL),
-                hint("Esc:close", "Esc", HINT_CRITICAL),
-            ];
-        } else if !state.pending_approvals.is_empty() {
-            // One modal at a time: advertise the queue advance, not the pane keys.
-            hints = vec![
-                hint("y:allow", "y", HINT_CRITICAL),
-                hint("n/Esc:deny", "n", HINT_CRITICAL),
-                hint("^C:deny front", "^C", HINT_IMPORTANT),
-                hint("then next queued", "next", HINT_OPTIONAL),
-            ];
-        }
-        match state.banner.as_ref().or(state.status_msg.as_ref()) {
-            Some(msg) => {
-                // Keep the message readable and the focus hints available beside it.
-                let msg_budget = (width / 2).max(20);
-                let lead = format!(" {}  |", truncate(msg, msg_budget));
-                fit_hint_items(&lead, &hints, width, "  ")
-            }
-            None => fit_hint_items(" ", &hints, width, "  "),
-        }
+        &[("Esc", "back")]
     };
-    let help = Paragraph::new(help_line).style(Style::default().add_modifier(Modifier::DIM));
-    frame.render_widget(help, root_chunks[2]);
-
-    // The Connections overlay is drawn last so it covers panes and popups.
-    draw_login_modal(frame, state);
+    footer(buf, state, Vec::new(), hints);
 }

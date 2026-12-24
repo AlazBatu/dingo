@@ -3,23 +3,15 @@
 //! Everything here is side-effect free so the TUI glue in `exec.rs` / `state.rs`
 //! only has to gather data and push the returned lines into the chat buffer.
 
-use dingo_core::engine::RunStatus;
-use dingo_core::server::compute_cache_hit_pct;
-use dingo_core::store::{RunRecord, TodoItem, TodoStatus, UsageRow, UsageScope};
-
-use dingo_core::transport::LocalStream;
-
 use dingo_core::config::{
     clamp_auto_compact_threshold_pct, load_run_role_instructions, resolve_context_window_for_model,
     resolve_provider_default_model, ProjectConfig,
 };
 use dingo_core::mcp::{discover_mcp_servers, format_mcp_catalog};
-use dingo_core::server::ClientRequest;
+use dingo_core::server::compute_cache_hit_pct;
+use dingo_core::store::{RunRecord, UsageRow, UsageScope};
 
-use super::super::{
-    collect_root_and_descendants, short_id, truncate, AttachState, ChatEntry, InputAction,
-    StatusTag,
-};
+use super::super::{AttachState, ChatEntry, InputAction, StatusTag};
 
 const USAGE_HINT: &str = "usage: /usage [session|project|today]";
 const BAR_WIDTH: usize = 24;
@@ -31,8 +23,7 @@ pub(crate) fn parse_view_command(trimmed: &str) -> Option<InputAction> {
         None => (trimmed, ""),
     };
     match cmd {
-        "/tasks" if rest.is_empty() => Some(InputAction::ShowTasks),
-        "/tasks" => Some(InputAction::Notice("usage: /tasks".to_owned())),
+        "/tasks" if rest.is_empty() => Some(InputAction::ShowAgents),
         "/context" if rest.is_empty() => Some(InputAction::ShowContext),
         "/context" => Some(InputAction::Notice("usage: /context".to_owned())),
         "/usage" => Some(match rest.to_ascii_lowercase().as_str() {
@@ -65,98 +56,6 @@ fn bar(pct: u64) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled))
 }
 
-fn run_state_label(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "pending",
-        RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing => "running",
-        RunStatus::ReadyForMerge | RunStatus::Completed => "done",
-        RunStatus::Failed => "failed",
-        RunStatus::Cancelled => "cancelled",
-    }
-}
-
-fn todo_state_label(status: TodoStatus) -> &'static str {
-    match status {
-        TodoStatus::Pending => "pending",
-        TodoStatus::InProgress => "running",
-        TodoStatus::Completed => "done",
-        TodoStatus::Cancelled => "cancelled",
-    }
-}
-
-/// Unified `/tasks` table: subagent runs (with nesting depth) followed by checklist items.
-///
-/// `todos` is `None` when the checklist has not been loaded yet.
-pub(crate) fn format_tasks_lines(
-    root: &RunRecord,
-    descendants: &[(&RunRecord, usize)],
-    todos: Option<&[TodoItem]>,
-) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Tasks for {} ({}):",
-        short_id(&root.id),
-        run_state_label(root.status)
-    )];
-    lines.push(format!(
-        "  {:<9} {:<8} {:<16} {:<13} {:<9} TASK",
-        "KIND", "ID", "ROLE", "BACKEND", "STATUS"
-    ));
-    let mut rows = 0usize;
-    for (run, depth) in descendants {
-        rows += 1;
-        let indent = "·".repeat(depth.saturating_sub(1));
-        lines.push(format!(
-            "  {:<9} {:<8} {:<16} {:<13} {:<9} {}",
-            "subagent",
-            short_id(&run.id),
-            truncate(
-                &format!("{indent}{}", dingo_core::role_display_name(&run.role_name)),
-                16
-            ),
-            run.worker.to_string(),
-            run_state_label(run.status),
-            truncate(&run.prompt, 48),
-        ));
-    }
-    match todos {
-        Some(items) => {
-            for item in items {
-                rows += 1;
-                lines.push(format!(
-                    "  {:<9} {:<8} {:<16} {:<13} {:<9} {}",
-                    "todo",
-                    truncate(&item.id, 8),
-                    "-",
-                    "-",
-                    todo_state_label(item.status),
-                    truncate(&item.content, 60),
-                ));
-            }
-        }
-        None => lines.push("  (checklist not loaded yet; run /tasks again)".to_owned()),
-    }
-    if rows == 0 && todos.is_some() {
-        lines.push("  (no subagents or checklist items)".to_owned());
-    }
-    let running = descendants
-        .iter()
-        .filter(|(r, _)| run_state_label(r.status) == "running")
-        .count();
-    let done_todos = todos
-        .map(|t| {
-            t.iter()
-                .filter(|i| i.status == TodoStatus::Completed)
-                .count()
-        })
-        .unwrap_or(0);
-    lines.push(format!(
-        "  {} subagents ({running} running) · {done_todos}/{} todos done",
-        descendants.len(),
-        todos.map_or(0, <[TodoItem]>::len),
-    ));
-    lines
-}
-
 fn push_info_lines(state: &mut AttachState, lines: Vec<String>) {
     let Some(run_id) = state.selected_run_id() else {
         return;
@@ -175,33 +74,6 @@ fn push_info_lines(state: &mut AttachState, lines: Vec<String>) {
 pub(crate) fn push_usage_lines(state: &mut AttachState, scope: UsageScope, rows: &[UsageRow]) {
     state.banner = Some(format!("Local usage ({}) loaded", scope.as_str()));
     push_info_lines(state, format_usage_lines(scope, rows));
-}
-
-/// `/tasks`: renders from cached runs/todos immediately; requests todos when not cached yet.
-pub(crate) fn show_tasks(state: &mut AttachState, writer: &mut LocalStream) {
-    let Some((root_idx, descendants)) =
-        collect_root_and_descendants(&state.runs, state.selected_idx)
-    else {
-        state.banner = Some("Select a session to view /tasks".to_owned());
-        return;
-    };
-    let root = state.runs[root_idx].clone();
-    let todos = state.todos_by_run.get(&root.id).cloned();
-    if todos.is_none() {
-        state.send_or_warn(
-            writer,
-            &ClientRequest::GetTodos {
-                run_id: root.id.clone(),
-            },
-        );
-    }
-    let children: Vec<(&RunRecord, usize)> = descendants
-        .iter()
-        .map(|&(idx, depth)| (&state.runs[idx], depth))
-        .collect();
-    let lines = format_tasks_lines(&root, &children, todos.as_deref());
-    state.banner = Some(format!("Tasks: {} subagents", children.len()));
-    push_info_lines(state, lines);
 }
 
 /// `/context`: estimates the selected session's context usage from the loaded transcript.
@@ -315,7 +187,8 @@ pub(crate) fn transcript_char_totals(entries: &[ChatEntry]) -> (usize, usize) {
         match entry {
             ChatEntry::User(text) => messages += text.chars().count(),
             ChatEntry::AgentText { text, .. } => messages += text.chars().count(),
-            ChatEntry::Tool { summary, .. } => tools += summary.chars().count(),
+            ChatEntry::Agent(_) | ChatEntry::Thinking(_) => {}
+            ChatEntry::Tool(step) => tools += step.label.chars().count(),
             ChatEntry::Verify { command, .. } => tools += command.chars().count(),
             ChatEntry::Status { .. } => {}
         }
@@ -459,48 +332,13 @@ pub(crate) fn format_usage_lines(scope: UsageScope, rows: &[UsageRow]) -> Vec<St
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::{Step, StepKind, StepState};
     use super::*;
     use dingo_core::adapter::CliKind;
-    use dingo_core::workspace::MergePolicy;
-    use std::path::PathBuf;
-
-    fn run(id: &str, parent: Option<&str>, status: RunStatus) -> RunRecord {
-        RunRecord {
-            routing: None,
-            bot_id: None,
-            bot_revision_id: None,
-            project_id: None,
-            trigger: None,
-            id: id.to_owned(),
-            parent_run_id: parent.map(ToOwned::to_owned),
-            role_name: "worker".to_owned(),
-            project_root: PathBuf::from("/tmp/p"),
-            prompt: format!("do {id}"),
-            worker: CliKind::Claude,
-            reviewer: None,
-            status,
-            merge_policy: MergePolicy::ManualApproval,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            session_id: None,
-            compacted_context: None,
-            context_used: None,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-            summary: None,
-            error: None,
-            worktree_path: None,
-            branch_name: None,
-            base_branch: None,
-            name: None,
-        }
-    }
 
     #[test]
     fn parses_view_commands_and_arguments() {
-        assert_eq!(parse_view_command("/tasks"), Some(InputAction::ShowTasks));
+        assert_eq!(parse_view_command("/tasks"), Some(InputAction::ShowAgents));
         assert_eq!(
             parse_view_command("/context"),
             Some(InputAction::ShowContext)
@@ -527,47 +365,13 @@ mod tests {
             parse_view_command("/usage week"),
             Some(InputAction::Notice(USAGE_HINT.to_owned()))
         );
-        assert!(matches!(
-            parse_view_command("/tasks now"),
-            Some(InputAction::Notice(_))
-        ));
+        assert_eq!(parse_view_command("/tasks now"), None);
         assert!(matches!(
             parse_view_command("/context x"),
             Some(InputAction::Notice(_))
         ));
         assert_eq!(parse_view_command("/taskset"), None);
         assert_eq!(parse_view_command("/todos"), None);
-    }
-
-    #[test]
-    fn tasks_table_merges_subagents_and_todos() {
-        let root = run("root0001", None, RunStatus::Running);
-        let c1 = run("child001", Some("root0001"), RunStatus::Running);
-        let c2 = run("child002", Some("root0001"), RunStatus::Failed);
-        let todos = vec![
-            TodoItem {
-                id: "1".to_owned(),
-                content: "write tests".to_owned(),
-                status: TodoStatus::Completed,
-            },
-            TodoItem {
-                id: "2".to_owned(),
-                content: "ship".to_owned(),
-                status: TodoStatus::Pending,
-            },
-        ];
-        let lines = format_tasks_lines(&root, &[(&c1, 1), (&c2, 1)], Some(&todos));
-        let text = lines.join("\n");
-        assert!(text.contains("child001"));
-        assert!(text.contains("running"));
-        assert!(text.contains("failed"));
-        assert!(text.contains("write tests"));
-        assert!(text.contains("2 subagents (1 running) · 1/2 todos done"));
-
-        let unloaded = format_tasks_lines(&root, &[], None).join("\n");
-        assert!(unloaded.contains("not loaded yet"));
-        let empty = format_tasks_lines(&root, &[], Some(&[])).join("\n");
-        assert!(empty.contains("no subagents or checklist items"));
     }
 
     #[test]
@@ -609,11 +413,14 @@ mod tests {
                 role: "worker".to_owned(),
                 text: "efgh".to_owned(),
             },
-            ChatEntry::Tool {
+            ChatEntry::Tool(Step {
                 role: "worker".to_owned(),
-                summary: "xyz".to_owned(),
-                is_error: false,
-            },
+                tool: String::new(),
+                kind: StepKind::Other,
+                label: "xyz".to_owned(),
+                state: StepState::Done,
+                error: String::new(),
+            }),
         ];
         assert_eq!(transcript_char_totals(&entries), (8, 3));
         assert_eq!(estimate_tokens(5), 2);

@@ -1,83 +1,52 @@
 use super::*;
 
+/// What fills the window. Everything except the conversation closes with Esc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoleFilter {
-    All,
-    Worker,
-    Reviewer,
-    Verify,
-}
-
-impl RoleFilter {
-    pub fn next(self) -> Self {
-        match self {
-            Self::All => Self::Worker,
-            Self::Worker => Self::Reviewer,
-            Self::Reviewer => Self::Verify,
-            Self::Verify => Self::All,
-        }
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::All => "All".to_owned(),
-            Self::Worker => dingo_core::role_display_name("hunter"),
-            Self::Reviewer => dingo_core::role_display_name("watchdog"),
-            Self::Verify => "Verify".to_owned(),
-        }
-    }
-
-    pub(crate) fn matches(&self, entry: &ChatEntry) -> bool {
-        match self {
-            Self::All => true,
-            Self::Worker => match entry {
-                ChatEntry::User(_) | ChatEntry::Status { .. } => true,
-                ChatEntry::AgentText { role, .. } | ChatEntry::Tool { role, .. } => {
-                    dingo_core::role_id_for_name(role) != "watchdog"
-                }
-                ChatEntry::Verify { .. } => false,
-            },
-            Self::Reviewer => match entry {
-                ChatEntry::AgentText { role, .. } | ChatEntry::Tool { role, .. } => {
-                    dingo_core::role_id_for_name(role) == "watchdog"
-                }
-                ChatEntry::Status {
-                    tag: StatusTag::Error,
-                    ..
-                } => true,
-                _ => false,
-            },
-            Self::Verify => matches!(
-                entry,
-                ChatEntry::Verify { .. }
-                    | ChatEntry::Status {
-                        tag: StatusTag::Error,
-                        ..
-                    }
-            ),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RightMode {
+pub(crate) enum Screen {
     Chat,
-    Diff,
-    Commits,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FocusPane {
     Sessions,
-    Chat,
-    Subagent,
+    Changes,
+    Agents,
+    Help,
 }
 
+/// A question that has to be answered before anything irreversible happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SubagentViewMode {
-    Graph,
-    Chat(String),
+pub(crate) enum Question {
+    Merge { run_id: String },
+    Delete { run_id: String },
+    Rewind { run_id: String, steps: usize },
 }
+
+impl Question {
+    /// The answers in the order they are shown. The first one is chosen at the start, so for
+    /// a loss it is the safe one.
+    pub(crate) const fn answers(&self) -> &'static [&'static str] {
+        match self {
+            Self::Merge { .. } => &["Merge", "Merge as one commit", "Cancel"],
+            Self::Delete { .. } => &["Keep", "Delete"],
+            Self::Rewind { .. } => &["Cancel", "Go back"],
+        }
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        match self {
+            Self::Merge { run_id } | Self::Delete { run_id } | Self::Rewind { run_id, .. } => {
+                run_id
+            }
+        }
+    }
+}
+
+/// How long a new approval ignores Enter, so that a message sent at that moment does not
+/// answer it.
+pub(crate) const APPROVAL_GUARD: Duration = Duration::from_millis(700);
+
+/// Sessions asked from the daemon at once.
+pub(crate) const SESSION_LIMIT: usize = 1_000;
+
+/// The daemon sends this many sessions on its own after a turn.
+const BROADCAST_LIMIT: usize = 50;
 
 /// Returns `true` when `prompt` contains a `/key <provider> <secret>` command that must never
 /// be persisted in plaintext prompt history.
@@ -114,14 +83,19 @@ pub fn runs_match_project(run_root: &Path, active_root: &Path) -> bool {
     left == right
 }
 
+/// Key of the waiting messages in `ui-state.json`.
+const QUEUE_KEY: &str = "__queued_messages";
+
 /// How long a one-line banner stays visible before the event loop clears it.
 pub(crate) const BANNER_TTL: Duration = Duration::from_secs(8);
 
-/// Cached rendered transcript lines for one `(run_id, role_filter, version)` key.
+/// Rendered rows of one conversation and everything they depend on.
 pub(crate) struct RenderCache {
     pub(crate) run_id: String,
-    pub(crate) filter: RoleFilter,
     pub(crate) version: u64,
+    pub(crate) width: usize,
+    pub(crate) show_steps: bool,
+    pub(crate) colors: theme::Colors,
     pub(crate) lines: Vec<Line<'static>>,
 }
 
@@ -148,11 +122,11 @@ impl ApprovalQueue {
     }
 
     /// Requests in FIFO order (front first); tests inspect the exact ordering.
-    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &ApprovalRequest> {
         self.entries.iter()
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -269,10 +243,6 @@ pub(crate) struct AttachState {
     pub(crate) quota_display_pending: bool,
     pub(crate) all_runs: Vec<RunRecord>,
     pub(crate) show_all_projects: bool,
-    /// Parent runs whose child subagents are expanded in the Sessions list (default: collapsed).
-    pub(crate) expanded_runs: HashSet<String>,
-    /// Project roots whose Sessions group is collapsed (`p` in the Sessions pane).
-    pub(crate) collapsed_projects: HashSet<PathBuf>,
     pub(crate) runs: Vec<RunRecord>,
     pub(crate) active_run_ids: HashSet<String>,
     pub(crate) selected_idx: usize,
@@ -281,33 +251,43 @@ pub(crate) struct AttachState {
     pub(crate) buffers: HashMap<String, Vec<ChatEntry>>,
     pub(crate) draft_entries: Vec<ChatEntry>,
     pub(crate) skills: Vec<dingo_core::skills::SkillSummary>,
+    /// Files of the project, read when the person types `@`.
+    pub(crate) project_files: Option<Vec<String>>,
     /// Least-recently-used order of run buffers (most recent last).
     pub(crate) buffer_lru: Vec<String>,
     pub(crate) diffs: HashMap<String, String>,
-    pub(crate) commits: HashMap<String, String>,
     pub(crate) todos_by_run: HashMap<String, Vec<dingo_core::store::TodoItem>>,
-    pub(crate) right_mode: RightMode,
-    pub(crate) role_filter: RoleFilter,
-    pub(crate) focus: FocusPane,
-    pub(crate) show_sidebar: bool,
-    pub(crate) subagent_pane_override: Option<bool>,
-    pub(crate) subagent_view: SubagentViewMode,
-    pub(crate) graph_selected_idx: usize,
-    pub(crate) subagent_scroll: usize,
-    pub(crate) subagent_last_max_scroll: usize,
-    pub(crate) subagent_auto_scroll: bool,
-    /// Passive updates arrived in the subagent chat while the user was scrolled up.
-    pub(crate) subagent_unseen_below: bool,
-    pub(crate) last_terminal_width: u16,
+    pub(crate) screen: Screen,
+    /// Cursor in the list of the open screen.
+    pub(crate) list_sel: usize,
+    /// First visible row of that list.
+    pub(crate) list_top: usize,
+    /// File shown on the Changes screen, and its scroll offset.
+    pub(crate) change_file: usize,
+    pub(crate) change_scroll: usize,
+    /// The steps between two answers are listed one by one.
+    pub(crate) show_steps: bool,
+    /// This window asked for a new session that the daemon has not announced yet.
+    pub(crate) awaiting_start: bool,
+    /// The next message asks for a plan and forbids changes.
+    pub(crate) plan_first: bool,
+    /// Messages waiting for the running turn of their session to end.
+    pub(crate) queued: HashMap<String, VecDeque<String>>,
+    /// When the turn that runs now was started, as far as this window saw it.
+    pub(crate) turn_started: HashMap<String, Instant>,
+    /// Ctrl+C was pressed once with nothing to stop.
+    pub(crate) quit_armed: Option<Instant>,
     pub(crate) last_activity: HashMap<String, String>,
     /// Latest checklist/steps line per run (`update_steps` / `todo_write`).
     pub(crate) live_steps: HashMap<String, String>,
     /// Latest tool-call summary per run (`read: server.rs`).
     pub(crate) live_tool: HashMap<String, String>,
-    pub(crate) confirm_merge: Option<(String, bool)>,
-    pub(crate) confirm_delete: Option<String>,
-    /// Pending `/rewind` confirmation: `(run_id, steps)`.
-    pub(crate) confirm_rewind: Option<(String, usize)>,
+    pub(crate) question: Option<Question>,
+    /// Chosen answer of [`Self::question`].
+    pub(crate) question_pick: usize,
+    /// Chosen answer of the open approval: 0 allows, 1 denies.
+    pub(crate) approval_pick: usize,
+    pub(crate) approval_since: Option<Instant>,
     /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
     pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
@@ -321,9 +301,7 @@ pub(crate) struct AttachState {
     pub(crate) draft_key: Option<String>,
     /// Last non-empty draft stashed by `Ctrl+N`, so no keystrokes are silently discarded.
     pub(crate) last_stashed_draft: Option<String>,
-    /// Draft message for the subagent chat column.
-    pub(crate) subagent_input: TextInput,
-    /// Sessions filter text (`/` in the Sessions pane); empty means no filter.
+    /// What the person typed on the Sessions screen.
     pub(crate) session_query: TextInput,
     /// Run ids matched by event text (FTS5) for [`Self::session_fts_query`].
     pub(crate) session_event_hits: HashSet<String>,
@@ -331,19 +309,8 @@ pub(crate) struct AttachState {
     pub(crate) session_fts_query: Option<String>,
     /// Inner width of the message box from the last draw; keys use it for wrapped-line moves.
     pub(crate) last_input_width: u16,
-    /// Last drawn Sessions list rect (borders included); `None` when hidden or in select mode.
-    pub(crate) last_sessions_area: Option<Rect>,
-    /// First visible Sessions row from the last list render (mouse scroll offset).
-    pub(crate) last_sessions_offset: usize,
-    /// Last drawn main chat rect; `None` when hidden.
-    pub(crate) last_chat_area: Option<Rect>,
-    /// Last drawn subagent column rect (todos included); `None` when hidden.
-    pub(crate) last_subagent_area: Option<Rect>,
-    /// Last drawn message box rect and the pane that owned it.
-    pub(crate) last_input_area: Option<Rect>,
-    pub(crate) last_input_focus: FocusPane,
-    /// The Sessions search box is capturing keystrokes.
-    pub(crate) session_search_editing: bool,
+    /// Screen rows of the open list: `(y, entry)`, for the mouse.
+    pub(crate) last_rows: Vec<(u16, usize)>,
     pub(crate) prompt_history: Vec<String>,
     pub(crate) history_idx: Option<usize>,
     pub(crate) context_window_tokens: u64,
@@ -366,8 +333,6 @@ pub(crate) struct AttachState {
     pub(crate) reconnecting: bool,
     /// Advances only while at least one run is active (drives the header spinner).
     pub(crate) spinner_frame: u32,
-    /// Advances slowly (~700ms) for subtle sleeping/peeking pup animations.
-    pub(crate) mascot_frame: u32,
     /// Set whenever observable state changes; drives redraw-on-demand.
     pub(crate) dirty: bool,
     /// Monotonic counter bumped whenever any run transcript buffer changes.
@@ -403,8 +368,6 @@ impl AttachState {
             quota_display_pending: false,
             all_runs: Vec::new(),
             show_all_projects: false,
-            expanded_runs: HashSet::new(),
-            collapsed_projects: HashSet::new(),
             runs: Vec::new(),
             active_run_ids: HashSet::new(),
             selected_idx: 0,
@@ -413,28 +376,28 @@ impl AttachState {
             buffers: HashMap::new(),
             draft_entries: Vec::new(),
             skills,
+            project_files: None,
             buffer_lru: Vec::new(),
             diffs: HashMap::new(),
-            commits: HashMap::new(),
             todos_by_run: HashMap::new(),
-            right_mode: RightMode::Chat,
-            role_filter: RoleFilter::All,
-            focus: FocusPane::Sessions,
-            show_sidebar: true,
-            subagent_pane_override: None,
-            subagent_view: SubagentViewMode::Graph,
-            graph_selected_idx: 0,
-            subagent_scroll: 0,
-            subagent_last_max_scroll: 0,
-            subagent_auto_scroll: true,
-            subagent_unseen_below: false,
-            last_terminal_width: 140,
+            screen: Screen::Chat,
+            list_sel: 0,
+            list_top: 0,
+            change_file: 0,
+            change_scroll: 0,
+            show_steps: false,
+            awaiting_start: false,
+            plan_first: false,
+            queued: HashMap::new(),
+            turn_started: HashMap::new(),
+            quit_armed: None,
             last_activity: HashMap::new(),
             live_steps: HashMap::new(),
             live_tool: HashMap::new(),
-            confirm_merge: None,
-            confirm_delete: None,
-            confirm_rewind: None,
+            question: None,
+            question_pick: 0,
+            approval_pick: 0,
+            approval_since: None,
             login: None,
             pending_approvals: ApprovalQueue::new(),
             permission_mode: PermissionMode::default(),
@@ -442,18 +405,11 @@ impl AttachState {
             session_drafts: HashMap::new(),
             draft_key: None,
             last_stashed_draft: None,
-            subagent_input: TextInput::new(),
             session_query: TextInput::new(),
             session_event_hits: HashSet::new(),
             session_fts_query: None,
             last_input_width: 80,
-            last_sessions_area: None,
-            last_sessions_offset: 0,
-            last_chat_area: None,
-            last_subagent_area: None,
-            last_input_area: None,
-            last_input_focus: FocusPane::Sessions,
-            session_search_editing: false,
+            last_rows: Vec::new(),
             prompt_history: Vec::new(),
             history_idx: None,
             context_window_tokens,
@@ -469,7 +425,6 @@ impl AttachState {
             connected: true,
             reconnecting: false,
             spinner_frame: 0,
-            mascot_frame: 0,
             dirty: true,
             transcript_version: 0,
             render_cache: None,
@@ -568,13 +523,6 @@ impl AttachState {
         }
     }
 
-    /// Same contract as [`Self::note_passive_update`] for the subagent chat column.
-    pub(crate) fn note_passive_subagent_update(&mut self) {
-        if !self.subagent_auto_scroll {
-            self.subagent_unseen_below = true;
-        }
-    }
-
     /// Enforces the per-run entry cap and the global buffer LRU cap.
     pub(crate) fn enforce_buffers(&mut self) {
         for buffer in self.buffers.values_mut() {
@@ -617,29 +565,200 @@ impl AttachState {
         }
     }
 
-    /// Rebuilds the cached rendered lines for `run_id` when the transcript
-    /// version or role filter changed.
-    pub(crate) fn ensure_chat_cache(&mut self, run_id: Option<&str>) {
+    /// Renders the conversation of `run_id` again when something it depends on has changed.
+    pub(crate) fn ensure_chat_cache(&mut self, run_id: Option<&str>, width: usize) {
         let Some(id) = run_id else {
             self.render_cache = None;
             return;
         };
-        let filter = self.role_filter;
-        let version = self.transcript_version;
+        let (version, show_steps, colors) =
+            (self.transcript_version, self.show_steps, theme::colors());
         let fresh = self.render_cache.as_ref().is_some_and(|cache| {
-            cache.run_id == id && cache.filter == filter && cache.version == version
+            cache.run_id == id
+                && cache.version == version
+                && cache.width == width
+                && cache.show_steps == show_steps
+                && cache.colors == colors
         });
         if fresh {
             return;
         }
-        let entries = self.buffers.get(id).map(Vec::as_slice).unwrap_or(&[]);
-        let lines = render_chat_entries(entries, filter);
+        let lane = self
+            .run(id)
+            .map_or(Ink::Accent, |run| theme::role_ink(&run.role_name));
+        let lines = render_trail(&TrailInput {
+            entries: self.buffers.get(id).map(Vec::as_slice).unwrap_or(&[]),
+            agents: &|agent| self.agent_lines(agent),
+            lane,
+            width,
+            show_steps,
+        });
         self.render_cache = Some(RenderCache {
             run_id: id.to_owned(),
-            filter,
             version,
+            width,
+            show_steps,
+            colors,
             lines,
         });
+    }
+
+    pub(crate) fn run(&self, run_id: &str) -> Option<&RunRecord> {
+        self.all_runs
+            .iter()
+            .chain(self.runs.iter())
+            .find(|run| run.id == run_id)
+    }
+
+    /// `run_id` as an agent, followed by the agents it started itself.
+    pub(crate) fn agent_lines(&self, run_id: &str) -> Vec<AgentLine> {
+        fn visit(state: &AttachState, run_id: &str, depth: usize, out: &mut Vec<AgentLine>) {
+            let Some(run) = state.run(run_id) else {
+                return;
+            };
+            if depth > 8 || out.iter().any(|line| line.run_id == run_id) {
+                return;
+            }
+            let (note, tone) = state.run_note(run);
+            out.push(AgentLine {
+                run_id: run.id.clone(),
+                depth,
+                name: run.display_name(),
+                role: run.role_name.clone(),
+                task: strip_directives(&run.prompt).0,
+                note,
+                tone,
+                running: state.active_run_ids.contains(run_id),
+            });
+            for child in state.children_of(run_id) {
+                visit(state, &child, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit(self, run_id, 1, &mut out);
+        out
+    }
+
+    /// Ids of the runs that `run_id` started, oldest first.
+    pub(crate) fn children_of(&self, run_id: &str) -> Vec<String> {
+        let mut children: Vec<&RunRecord> = self
+            .all_runs
+            .iter()
+            .filter(|run| run.parent_run_id.as_deref() == Some(run_id) && run.id != run_id)
+            .collect();
+        children.sort_by_key(|run| run.created_at_ms);
+        children.into_iter().map(|run| run.id.clone()).collect()
+    }
+
+    /// How a run stands, in words for its row in a list.
+    pub(crate) fn run_note(&self, run: &RunRecord) -> (String, Ink) {
+        if self.pending_approvals.iter().any(|a| a.run_id == run.id) {
+            return ("waits for your answer".to_owned(), Ink::Wait);
+        }
+        if self.active_run_ids.contains(&run.id) {
+            let doing = self.live_tool.get(&run.id).cloned();
+            return (
+                doing.map_or_else(|| "working".to_owned(), |d| truncate(&d, 28)),
+                Ink::Accent,
+            );
+        }
+        match run.status {
+            RunStatus::ReadyForMerge => ("ready to merge".to_owned(), Ink::Good),
+            RunStatus::Completed => ("done".to_owned(), Ink::Good),
+            RunStatus::Failed => ("stopped by a problem".to_owned(), Ink::Bad),
+            RunStatus::Cancelled => ("stopped".to_owned(), Ink::Mute),
+            _ => ("waiting to start".to_owned(), Ink::Mute),
+        }
+    }
+
+    /// The name of a session: the one the person gave it, or its first message.
+    pub(crate) fn run_title(&self, run: &RunRecord) -> String {
+        if !run.has_generated_name() {
+            return run.display_name();
+        }
+        let text = strip_directives(&run.prompt).0;
+        let line = text.lines().find(|line| !line.trim().is_empty());
+        line.map_or_else(|| run.display_name(), |line| line.trim().to_owned())
+    }
+
+    /// Opens another screen with its list at the top.
+    pub(crate) fn open_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.list_sel = 0;
+        self.list_top = 0;
+        self.dirty = true;
+    }
+
+    /// The list over the message box follows the text again.
+    pub(crate) fn reset_suggestions(&mut self) {
+        self.slash_selected_idx = 0;
+        self.slash_dismissed = false;
+    }
+
+    /// Commands, skills or files that continue what stands in the message box.
+    pub(crate) fn open_suggestions(&mut self) -> Vec<SlashSuggestion> {
+        if self.slash_dismissed || self.login.is_some() || self.question.is_some() {
+            return Vec::new();
+        }
+        let input = self.input_buf.as_str();
+        let Some(query) = file_query(input) else {
+            self.project_files = None;
+            return compute_input_suggestions(input, self.quota_snapshot.as_ref(), &self.skills);
+        };
+        let files = self
+            .project_files
+            .get_or_insert_with(|| list_project_files(&self.project_root));
+        suggest_files(input, query, files)
+    }
+
+    /// Whether the open approval already takes an answer.
+    pub(crate) fn approval_is_live(&self) -> bool {
+        self.approval_since
+            .map_or(true, |since| since.elapsed() >= APPROVAL_GUARD)
+    }
+
+    /// Keeps `text` until the running turn of `run_id` ends.
+    pub(crate) fn queue_message(&mut self, run_id: &str, text: String) {
+        self.queued
+            .entry(run_id.to_owned())
+            .or_default()
+            .push_back(text);
+        self.persist_queue();
+    }
+
+    /// Takes the newest waiting message of the open session back into the message box.
+    pub(crate) fn unqueue_message(&mut self) -> Option<String> {
+        let run_id = self.selected_run_id()?;
+        let text = self.queued.get_mut(&run_id)?.pop_back();
+        self.queued.retain(|_, waiting| !waiting.is_empty());
+        self.persist_queue();
+        text
+    }
+
+    fn persist_queue(&self) {
+        if let Some(ref data_dir) = self.data_dir {
+            theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(self.queued));
+        }
+    }
+
+    /// Sends the oldest waiting message of `run_id`, if the session is free.
+    pub(crate) fn send_next_queued(&mut self, run_id: &str, writer: &mut LocalStream) {
+        if self.active_run_ids.contains(run_id) {
+            return;
+        }
+        let Some(text) = self.queued.get_mut(run_id).and_then(VecDeque::pop_front) else {
+            return;
+        };
+        self.queued.retain(|_, waiting| !waiting.is_empty());
+        self.persist_queue();
+        execute_input_action(
+            InputAction::Follow {
+                run_id: run_id.to_owned(),
+                prompt: text,
+            },
+            self,
+            writer,
+        );
     }
 
     pub(crate) fn selected_run_id(&self) -> Option<String> {
@@ -652,21 +771,6 @@ impl AttachState {
             .find(|r| r.id == run_id)
             .map(RunRecord::display_name)
             .unwrap_or_else(|| short_id(run_id).to_owned())
-    }
-
-    pub(crate) fn is_subagent_pane_visible(&self, width: u16) -> bool {
-        let has_children = collect_root_and_descendants(&self.runs, self.selected_idx)
-            .is_some_and(|(_, desc)| !desc.is_empty());
-        self.subagent_pane_override
-            .unwrap_or(has_children && width >= 120)
-    }
-
-    pub(crate) fn toggle_subagent_pane(&mut self) {
-        let next = !self.is_subagent_pane_visible(self.last_terminal_width);
-        self.subagent_pane_override = Some(next);
-        if !next && self.focus == FocusPane::Subagent {
-            self.focus = FocusPane::Chat;
-        }
     }
 
     /// Draft key the composer should be bound to: the selected run, or `None` for a new session.
@@ -722,14 +826,14 @@ impl AttachState {
             self.session_drafts
                 .insert(self.draft_key.clone(), self.input_buf.clone());
             self.last_stashed_draft = Some(stashed);
-            self.set_banner("Draft saved — press Ctrl+N again to clear");
+            self.set_banner("Your draft stays with its session");
         } else {
             self.banner = None;
             self.banner_seen = None;
             self.banner_set_at = None;
         }
         self.new_session_draft = true;
-        self.focus = FocusPane::Chat;
+        self.open_screen(Screen::Chat);
         self.slash_selected_idx = 0;
         self.slash_dismissed = false;
         self.history_idx = None;
@@ -759,7 +863,7 @@ impl AttachState {
         }
     }
 
-    /// Turns mouse capture off so the terminal can select and copy text, or back on.
+    /// Gives the mouse to the terminal, so that it can select and copy text, or takes it back.
     pub(crate) fn toggle_select_mode(&mut self) {
         self.select_mode = !self.select_mode;
         let result = if self.select_mode {
@@ -768,38 +872,8 @@ impl AttachState {
             crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
         };
         if let Err(err) = result {
-            self.banner = Some(format!("mouse capture toggle failed: {err}"));
+            self.banner = Some(format!("The terminal kept the mouse: {err}"));
         }
-    }
-
-    pub(crate) fn toggle_sidebar(&mut self) {
-        self.show_sidebar = !self.show_sidebar;
-        if !self.show_sidebar && self.focus == FocusPane::Sessions {
-            self.focus = FocusPane::Chat;
-        }
-    }
-
-    pub(crate) fn cycle_focus(&mut self) {
-        let has_sub = self.is_subagent_pane_visible(self.last_terminal_width);
-        self.focus = match self.focus {
-            FocusPane::Sessions => FocusPane::Chat,
-            FocusPane::Chat => {
-                if has_sub {
-                    FocusPane::Subagent
-                } else if self.show_sidebar {
-                    FocusPane::Sessions
-                } else {
-                    FocusPane::Chat
-                }
-            }
-            FocusPane::Subagent => {
-                if self.show_sidebar {
-                    FocusPane::Sessions
-                } else {
-                    FocusPane::Chat
-                }
-            }
-        };
     }
 
     /// Attaches `data_dir` for persistent prompt history (`prompt-history.jsonl`),
@@ -809,9 +883,12 @@ impl AttachState {
         self.permission_mode = load_permission_policy(&self.project_root, &data_dir).mode;
         self.prompt_history = load_prompt_history(&data_dir);
         self.preferred_run_id = load_last_selected_run(&data_dir, &self.project_root);
-        self.collapsed_projects = super::theme::load_collapsed_projects(&data_dir);
-        if let Some(theme) = super::theme::load_theme(&data_dir) {
-            super::theme::set_current(theme);
+        self.queued = theme::read_ui_state(&data_dir)
+            .get(QUEUE_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        if let Some(theme) = theme::load_theme(&data_dir) {
+            theme::set_current(theme);
         }
         self.data_dir = Some(data_dir);
         self
@@ -853,7 +930,18 @@ impl AttachState {
                         run_id: run_id.clone(),
                     },
                 );
-                self.send_or_warn(writer, &ClientRequest::GetTodos { run_id });
+                self.send_or_warn(
+                    writer,
+                    &ClientRequest::GetTodos {
+                        run_id: run_id.clone(),
+                    },
+                );
+                if self
+                    .run(&run_id)
+                    .is_some_and(|run| run.status == RunStatus::ReadyForMerge)
+                {
+                    self.send_or_warn(writer, &ClientRequest::GetDiff { run_id });
+                }
             }
         }
     }
@@ -905,64 +993,8 @@ impl AttachState {
         } else {
             self.selected_idx = 0;
         }
-        // A restored selection can point into a collapsed project group; reopen it so the
-        // selection never lands on a hidden run.
-        self.reveal_selected_project();
         self.sync_draft_key();
         self.ensure_selected_loaded(writer);
-    }
-
-    /// Project root that owns `run_idx` in the Sessions grouping: subagents stay with their root
-    /// even when spawned from a worktree.
-    pub(crate) fn project_group_of(&self, run_idx: usize) -> Option<PathBuf> {
-        let (root_idx, _) = collect_root_and_descendants(&self.runs, run_idx)?;
-        self.runs.get(root_idx).map(|run| run.project_root.clone())
-    }
-
-    /// `true` when the Sessions group for `root` is collapsed.
-    pub(crate) fn project_is_collapsed(&self, root: &Path) -> bool {
-        self.collapsed_projects
-            .iter()
-            .any(|entry| runs_match_project(entry, root))
-    }
-
-    /// Flips the collapsed state of the group owning `root`; returns whether it is collapsed now.
-    pub(crate) fn toggle_collapsed_project(&mut self, root: &Path) -> bool {
-        if self.remove_collapsed_project(root) {
-            false
-        } else {
-            self.collapsed_projects.insert(root.to_path_buf());
-            true
-        }
-    }
-
-    /// Removes every entry matching `root`; returns `true` when something was removed.
-    fn remove_collapsed_project(&mut self, root: &Path) -> bool {
-        let before = self.collapsed_projects.len();
-        self.collapsed_projects
-            .retain(|entry| !runs_match_project(entry, root));
-        self.collapsed_projects.len() != before
-    }
-
-    /// Persists [`Self::collapsed_projects`] to `ui-state.json` (no-op without a data dir).
-    pub(crate) fn persist_collapsed_projects(&self) {
-        if let Some(ref data_dir) = self.data_dir {
-            super::theme::save_collapsed_projects(data_dir, &self.collapsed_projects);
-        }
-    }
-
-    /// Reopens the selected run's project group when collapse (or a filter clear) hid it, so
-    /// the selection never points at a row that is not rendered.
-    pub(crate) fn reveal_selected_project(&mut self) {
-        let Some(group) = self.project_group_of(self.selected_idx) else {
-            return;
-        };
-        if self.project_is_collapsed(&group)
-            && !selectable_run_order(&visible_session_rows(self)).contains(&self.selected_idx)
-        {
-            self.remove_collapsed_project(&group);
-            self.persist_collapsed_projects();
-        }
     }
 
     /// Drops the event-text hit cache when a Sessions filter is active, so events persisted by a
@@ -973,27 +1005,14 @@ impl AttachState {
             return;
         }
         self.session_fts_query = None;
-        super::keys::sync_session_search(self);
+        sync_session_search(self);
     }
 
     pub(crate) fn toggle_all_projects(&mut self, writer: &mut LocalStream) {
         self.show_all_projects = !self.show_all_projects;
         self.rebuild_visible_runs(writer);
-        let dir_name = self
-            .project_root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("project");
-        self.banner = Some(if self.show_all_projects {
-            format!("Showing sessions across all projects ({})", self.runs.len())
-        } else {
-            format!(
-                "Showing sessions for '{dir_name}' ({}/{})",
-                self.runs.len(),
-                self.all_runs.len()
-            )
-        });
+        self.list_sel = 0;
+        self.list_top = 0;
     }
 
     pub(crate) fn apply_server_message(&mut self, msg: ServerMessage, writer: &mut LocalStream) {
@@ -1017,23 +1036,45 @@ impl AttachState {
                 }
             }
             ServerMessage::Commits { run_id, commits } => {
-                self.commits.insert(run_id, commits);
+                let entries = self.buffers.entry(run_id).or_default();
+                entries.push(ChatEntry::AgentText {
+                    role: "system".to_owned(),
+                    text: if commits.trim().is_empty() {
+                        "This session has no commits yet.".to_owned()
+                    } else {
+                        commits
+                    },
+                });
+                self.auto_scroll = true;
             }
             ServerMessage::Snapshot {
                 runs,
                 active_run_ids,
             } => {
-                self.all_runs = runs;
                 self.active_run_ids = active_run_ids.into_iter().collect();
+                if runs.len() <= BROADCAST_LIMIT && self.all_runs.len() > runs.len() {
+                    // The short list the daemon sends after each turn. It only updates.
+                    for run in runs {
+                        match self.all_runs.iter_mut().find(|known| known.id == run.id) {
+                            Some(known) => *known = run,
+                            None => self.all_runs.push(run),
+                        }
+                    }
+                    self.all_runs
+                        .sort_by_key(|run| std::cmp::Reverse(run.created_at_ms));
+                } else {
+                    self.all_runs = runs;
+                }
                 self.rebuild_visible_runs(writer);
-
-                if !self.has_initial_snapshot {
-                    self.has_initial_snapshot = true;
-                    self.focus = if self.runs.is_empty() {
-                        FocusPane::Chat
-                    } else {
-                        FocusPane::Sessions
-                    };
+                self.has_initial_snapshot = true;
+                let idle: Vec<String> = self
+                    .queued
+                    .keys()
+                    .filter(|id| !self.active_run_ids.contains(*id) && self.run(id).is_some())
+                    .cloned()
+                    .collect();
+                for run_id in idle {
+                    self.send_next_queued(&run_id, writer);
                 }
             }
             ServerMessage::Events {
@@ -1046,9 +1087,23 @@ impl AttachState {
                 if let Some(run) = self.runs.iter().find(|r| r.id == run_id) {
                     entries.push(ChatEntry::User(run.prompt.clone()));
                 }
-                for StoredEvent { role, event, .. } in events {
+                let mut agents = self.children_of(&run_id).into_iter().peekable();
+                for StoredEvent {
+                    role,
+                    event,
+                    created_at_ms,
+                    ..
+                } in events
+                {
+                    while let Some(agent) = agents.next_if(|id| {
+                        self.run(id)
+                            .is_some_and(|run| run.created_at_ms <= created_at_ms)
+                    }) {
+                        entries.push(ChatEntry::Agent(agent));
+                    }
                     push_agent_event(&mut entries, &role, &event);
                 }
+                entries.extend(agents.map(ChatEntry::Agent));
                 for ver in verifications {
                     push_verification(&mut entries, &ver);
                 }
@@ -1058,7 +1113,6 @@ impl AttachState {
             }
             ServerMessage::Diff { run_id, diff } => {
                 self.diffs.insert(run_id, diff);
-                self.scroll = 0;
             }
             ServerMessage::Progress { run_id, progress } => {
                 let entries = self.buffers.entry(run_id.clone()).or_default();
@@ -1078,9 +1132,6 @@ impl AttachState {
                 if self.selected_run_id().as_deref() == Some(run_id.as_str()) {
                     self.note_passive_update();
                 }
-                if matches!(self.subagent_view, SubagentViewMode::Chat(ref id) if id == &run_id) {
-                    self.note_passive_subagent_update();
-                }
             }
             ServerMessage::RunCompleted { run } => {
                 self.active_run_ids.remove(&run.id);
@@ -1088,8 +1139,22 @@ impl AttachState {
                 self.last_activity.remove(&run.id);
                 self.live_steps.remove(&run.id);
                 self.live_tool.remove(&run.id);
-                let label = run.display_name();
-                self.banner = Some(format!("Run {label} finished ({})", run.status.as_str()));
+                self.turn_started.remove(&run.id);
+                let run_id = run.id.clone();
+                if self.selected_run_id().as_deref() != Some(run_id.as_str())
+                    && run.parent_run_id.is_none()
+                {
+                    let (note, _) = self.run_note(&run);
+                    self.banner = Some(format!("{}: {note}", truncate(&self.run_title(&run), 40)));
+                }
+                if run.status == RunStatus::ReadyForMerge {
+                    self.send_or_warn(
+                        writer,
+                        &ClientRequest::GetDiff {
+                            run_id: run_id.clone(),
+                        },
+                    );
+                }
                 if let Some(slot) = self.all_runs.iter_mut().find(|r| r.id == run.id) {
                     *slot = run;
                 } else {
@@ -1097,16 +1162,27 @@ impl AttachState {
                 }
                 self.rebuild_visible_runs(writer);
                 self.refresh_session_search_after_run_change();
+                self.send_next_queued(&run_id, writer);
             }
             ServerMessage::Merged { run_id, message } => {
                 self.banner = Some(format!("{message} ({})", short_id(&run_id)));
                 self.diffs.remove(&run_id);
-                self.send_or_warn(writer, &ClientRequest::Snapshot { limit: Some(200) });
+                self.send_or_warn(
+                    writer,
+                    &ClientRequest::Snapshot {
+                        limit: Some(SESSION_LIMIT),
+                    },
+                );
             }
             ServerMessage::MergeQueuePreview { .. } => {}
             ServerMessage::MergeQueueCompleted { summary } => {
                 self.banner = Some(summary);
-                self.send_or_warn(writer, &ClientRequest::Snapshot { limit: Some(200) });
+                self.send_or_warn(
+                    writer,
+                    &ClientRequest::Snapshot {
+                        limit: Some(SESSION_LIMIT),
+                    },
+                );
             }
             ServerMessage::Compacted { run_id, summary } => {
                 let entries = self.buffers.entry(run_id.clone()).or_default();
@@ -1150,21 +1226,22 @@ impl AttachState {
                     self.auto_scroll = true;
                 }
                 self.banner = Some(format!("Rewound {} to {label}", short_id(&run_id)));
-                self.send_or_warn(writer, &ClientRequest::Snapshot { limit: Some(200) });
+                self.send_or_warn(
+                    writer,
+                    &ClientRequest::Snapshot {
+                        limit: Some(SESSION_LIMIT),
+                    },
+                );
             }
             ServerMessage::Cancelled { run_id } => {
                 // The daemon answers dropped approvals with `false` internally but
                 // broadcasts no `ApprovalResolved`, so drop this run's entries here.
                 self.pending_approvals.remove_run(&run_id);
                 let entries = self.buffers.entry(run_id.clone()).or_default();
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Error,
-                    text: "cancel requested by user".to_owned(),
-                });
+                entries.push(info("You stopped the agent"));
                 if self.selected_run_id().as_deref() == Some(run_id.as_str()) {
                     self.auto_scroll = true;
                 }
-                self.banner = Some(format!("Cancelling {}...", short_id(&run_id)));
             }
             ServerMessage::Deleted { run_id, name } => {
                 self.all_runs.retain(|r| r.id != run_id);
@@ -1174,47 +1251,29 @@ impl AttachState {
                 self.active_run_ids.remove(&run_id);
                 self.pending_approvals.remove_run(&run_id);
                 self.session_drafts.remove(&Some(run_id.clone()));
-                if self.confirm_delete.as_deref() == Some(run_id.as_str()) {
-                    self.confirm_delete = None;
-                }
-                if self.confirm_rewind.as_ref().map(|(id, _)| id.as_str()) == Some(run_id.as_str())
-                {
-                    self.confirm_rewind = None;
-                }
-                if matches!(self.subagent_view, SubagentViewMode::Chat(ref id) if id == &run_id) {
-                    self.subagent_view = SubagentViewMode::Graph;
+                self.queued.remove(&run_id);
+                self.persist_queue();
+                if self.question.as_ref().map(Question::run_id) == Some(run_id.as_str()) {
+                    self.question = None;
                 }
                 self.rebuild_visible_runs(writer);
                 self.banner = Some(format!("Deleted session {name}"));
             }
             ServerMessage::ApprovalRequested { request } => {
-                let entries = self.buffers.entry(request.run_id.clone()).or_default();
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Info,
-                    text: format!("approval requested: {}", request.summary),
-                });
-                if self.selected_run_id().as_deref() == Some(request.run_id.as_str()) {
-                    self.auto_scroll = true;
+                if self.pending_approvals.is_empty() {
+                    self.show_next_approval();
                 }
-                let summary = request.summary.clone();
                 self.pending_approvals.push(request);
-                let queued = self.pending_approvals.len();
-                self.banner = Some(if queued > 1 {
-                    format!("approval requested ({queued} queued)")
-                } else {
-                    format!("Approve {summary}? (y/n)")
-                });
             }
             ServerMessage::ApprovalResolved {
                 request_id,
                 approved,
             } => {
-                self.pending_approvals.remove(&request_id);
-                self.banner = Some(if approved {
-                    "Approved tool execution".to_owned()
-                } else {
-                    "Denied tool execution".to_owned()
-                });
+                if self.pending_approvals.remove(&request_id) {
+                    // Answered in another window.
+                    self.show_next_approval();
+                    self.banner = Some(if approved { "Allowed" } else { "Denied" }.to_owned());
+                }
             }
             ServerMessage::PermissionModeChanged { mode } => {
                 self.permission_mode = mode;
@@ -1399,43 +1458,7 @@ impl AttachState {
                 }
             }
             ServerMessage::Todos { run_id, items } => {
-                let done = items
-                    .iter()
-                    .filter(|t| t.status == TodoStatus::Completed)
-                    .count();
-                self.todos_by_run.insert(run_id.clone(), items.clone());
-                self.banner = Some(format!(
-                    "Checklist ({}): {done}/{} completed",
-                    short_id(&run_id),
-                    items.len()
-                ));
-                let entries = self.buffers.entry(run_id.clone()).or_default();
-                if items.is_empty() {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: "Checklist is empty".to_owned(),
-                    });
-                } else {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!("Checklist ({done}/{} completed):", items.len()),
-                    });
-                    for item in items {
-                        let mark = match item.status {
-                            TodoStatus::Completed => "[x]",
-                            TodoStatus::InProgress => "[~]",
-                            TodoStatus::Cancelled => "[-]",
-                            TodoStatus::Pending => "[ ]",
-                        };
-                        entries.push(ChatEntry::Status {
-                            tag: StatusTag::Info,
-                            text: format!("  {mark} ({}) {}", item.id, item.content),
-                        });
-                    }
-                }
-                if self.selected_run_id().as_deref() == Some(run_id.as_str()) {
-                    self.note_passive_update();
-                }
+                self.todos_by_run.insert(run_id, items);
             }
             ServerMessage::Memories { query, entries } => {
                 let heading = match query.as_deref() {
@@ -1500,6 +1523,7 @@ impl AttachState {
             }
             ServerMessage::Usage { scope, rows } => push_usage_lines(self, scope, &rows),
             ServerMessage::Error { message } => {
+                self.awaiting_start = false;
                 self.set_banner(format!("Error: {message}"));
                 self.push_error_entry(&message);
             }
@@ -1511,6 +1535,12 @@ impl AttachState {
             self.touch_buffer(&selected_id);
         }
         self.dirty = true;
+    }
+
+    /// Starts the next approval with "Allow" chosen and a moment in which Enter does nothing.
+    pub(crate) fn show_next_approval(&mut self) {
+        self.approval_pick = 0;
+        self.approval_since = Some(Instant::now());
     }
 
     /// One-line live status for an active run: checklist progress plus the latest tool call.
@@ -1541,6 +1571,14 @@ impl AttachState {
             } => {
                 self.active_run_ids.insert(run_id.to_owned());
                 self.loaded_runs.insert(run_id.to_owned());
+                self.turn_started.insert(run_id.to_owned(), Instant::now());
+                if let Some(parent) = parent_run_id {
+                    let entries = self.buffers.entry(parent.clone()).or_default();
+                    let agent = ChatEntry::Agent(run_id.to_owned());
+                    if !entries.contains(&agent) {
+                        entries.push(agent);
+                    }
+                }
                 self.live_steps.remove(run_id);
                 self.live_tool.remove(run_id);
                 if !self.all_runs.iter().any(|r| r.id == run_id) {
@@ -1566,8 +1604,8 @@ impl AttachState {
                         session_id: None,
                         compacted_context: None,
                         context_used: None,
-                        created_at_ms: 0,
-                        updated_at_ms: 0,
+                        created_at_ms: dingo_core::store::now_ms(),
+                        updated_at_ms: dingo_core::store::now_ms(),
                         summary: None,
                         error: None,
                         worktree_path: None,
@@ -1579,8 +1617,11 @@ impl AttachState {
                     if !self.runs.iter().any(|r| r.id == run_id) {
                         let had_selection = !self.runs.is_empty();
                         self.runs.insert(0, created);
-                        if parent_run_id.is_some() && had_selection {
-                            // A spawned subagent must not hijack the user's current chat selection.
+                        let mine =
+                            parent_run_id.is_none() && std::mem::take(&mut self.awaiting_start);
+                        if had_selection && !mine {
+                            // Agents, routines and other windows start sessions too. They must
+                            // not take the person away from what is open.
                             self.selected_idx =
                                 self.selected_idx.saturating_add(1).min(self.runs.len() - 1);
                         } else {
@@ -1620,7 +1661,7 @@ impl AttachState {
                     self.live_steps.insert(run_id.to_owned(), steps);
                 } else {
                     self.live_tool
-                        .insert(run_id.to_owned(), format_tool_call_summary(name, input));
+                        .insert(run_id.to_owned(), step_label(name, input));
                 }
             }
             RunProgress::WorktreeCreated { path, branch } => {
@@ -1708,7 +1749,7 @@ pub(crate) fn append_prompt_history(data_dir: &Path, prompt: &str) {
 }
 
 pub(crate) fn load_last_selected_run(data_dir: &Path, project_root: &Path) -> Option<String> {
-    let map = super::theme::read_ui_state(data_dir);
+    let map = theme::read_ui_state(data_dir);
     let key = fs::canonicalize(project_root)
         .unwrap_or_else(|_| project_root.to_path_buf())
         .display()
@@ -1724,5 +1765,5 @@ pub(crate) fn save_last_selected_run(data_dir: &Path, project_root: &Path, run_i
         .unwrap_or_else(|_| project_root.to_path_buf())
         .display()
         .to_string();
-    super::theme::update_ui_state(data_dir, &key, serde_json::Value::String(run_id.to_owned()));
+    theme::update_ui_state(data_dir, &key, serde_json::Value::String(run_id.to_owned()));
 }

@@ -11,7 +11,6 @@
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -472,19 +471,18 @@ impl LoginState {
 
     /// Rows rendered inside the modal body.
     fn lines(&self) -> Vec<Line<'static>> {
-        let accent = theme::accent();
         let mut lines = Vec::with_capacity(self.providers.len() + 5);
         lines.push(Line::from(Span::styled(
             format!(" {:<28}{:<11}{:<9}ACTION", "ADAPTER", "STATUS", "AUTH"),
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            theme::bold(Ink::Accent),
         )));
         for (idx, provider) in self.providers.iter().enumerate() {
             let selected = idx == self.selected;
             let dot = if provider.connected { "●" } else { "○" };
             let dot_color = if provider.connected {
-                Color::Green
+                Ink::Good
             } else {
-                Color::Red
+                Ink::Bad
             };
             let auth = provider.source.unwrap_or("-");
             let hint = provider.action_hint();
@@ -498,43 +496,33 @@ impl LoginState {
             if selected {
                 lines.push(Line::from(Span::styled(
                     format!(" {dot} {tail}"),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(accent)
-                        .add_modifier(Modifier::BOLD),
+                    theme::chosen(Ink::Accent),
                 )));
             } else {
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
-                    Span::styled(tail, Style::default().fg(Color::Gray)),
+                    Span::styled(format!(" {dot} "), theme::ink(dot_color)),
+                    Span::styled(tail, theme::ink(Ink::Soft)),
                 ]));
             }
         }
         if let Some(masked) = self.masked_key() {
             lines.push(Line::from(vec![
-                Span::styled(self.input_prefix(), Style::default().fg(theme::accent())),
-                Span::styled(
-                    masked,
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(self.input_prefix(), theme::ink(Ink::Accent)),
+                Span::styled(masked, theme::bold(Ink::Wait)),
                 Span::styled(
                     "  (Enter: save · Esc: cancel · Ctrl+U: clear)",
-                    Style::default().fg(Color::DarkGray),
+                    theme::ink(Ink::Mute),
                 ),
             ]));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!(" {}", self.status),
-            Style::default().fg(Color::Gray),
+            theme::ink(Ink::Soft),
         )));
         lines.push(Line::from(Span::styled(
             format!(" {LOGIN_FOOTER}"),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
+            theme::ink(Ink::Mute),
         )));
         lines
     }
@@ -710,13 +698,8 @@ pub(crate) fn draw_login_modal(frame: &mut ratatui::Frame<'_>, state: &AttachSta
     let body = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::accent()))
-            .title(Span::styled(
-                " Connections — adapters, logins & API keys ",
-                Style::default()
-                    .fg(theme::accent())
-                    .add_modifier(Modifier::BOLD),
-            )),
+            .border_style(theme::ink(Ink::Accent))
+            .title(Span::styled(" Connections ", theme::bold(Ink::Accent))),
     );
     frame.render_widget(body, rect);
 

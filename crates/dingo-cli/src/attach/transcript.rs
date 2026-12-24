@@ -20,8 +20,41 @@ pub(crate) fn enforce_chat_cap(entries: &mut Vec<ChatEntry>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusTag {
     Info,
-    Worktree,
     Error,
+}
+
+/// What a tool call does, as far as the person cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepKind {
+    Read,
+    Change,
+    Run,
+    Search,
+    /// Starts another agent, which has its own line in the trail.
+    Ask,
+    /// Updates the plan, which has its own place on the Agents screen.
+    Plan,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) role: String,
+    /// The tool's own name, to find the call a result belongs to.
+    pub(crate) tool: String,
+    pub(crate) kind: StepKind,
+    /// A short sentence: `Read src/queue.py`.
+    pub(crate) label: String,
+    pub(crate) state: StepState,
+    /// What a failed call said.
+    pub(crate) error: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +64,11 @@ pub(crate) enum ChatEntry {
         role: String,
         text: String,
     },
-    Tool {
-        role: String,
-        summary: String,
-        is_error: bool,
-    },
+    /// What the model thought, shown only with the steps.
+    Thinking(String),
+    Tool(Step),
+    /// Another agent started here. Its state is read from its own run.
+    Agent(String),
     Verify {
         command: String,
         exit_code: i32,
@@ -47,10 +80,25 @@ pub(crate) enum ChatEntry {
     },
 }
 
+pub(crate) fn info(text: impl Into<String>) -> ChatEntry {
+    ChatEntry::Status {
+        tag: StatusTag::Info,
+        text: text.into(),
+    }
+}
+
+pub(crate) fn problem(text: impl Into<String>) -> ChatEntry {
+    ChatEntry::Status {
+        tag: StatusTag::Error,
+        text: text.into(),
+    }
+}
+
 pub(crate) fn apply_progress_to_entries(entries: &mut Vec<ChatEntry>, progress: &RunProgress) {
     match progress {
         RunProgress::RunStarted { prompt, .. } => {
-            if entries.last() != Some(&ChatEntry::User(prompt.clone())) {
+            if !prompt.trim().is_empty() && entries.last() != Some(&ChatEntry::User(prompt.clone()))
+            {
                 entries.push(ChatEntry::User(prompt.clone()));
             }
         }
@@ -59,17 +107,17 @@ pub(crate) fn apply_progress_to_entries(entries: &mut Vec<ChatEntry>, progress: 
             attempt,
             max_attempts,
         } => {
-            entries.push(ChatEntry::Status {
-                tag: StatusTag::Info,
-                text: format!("{} (attempt {}/{})", status.as_str(), attempt, max_attempts),
-            });
+            // The title line shows the state. Only a further attempt is news.
+            if *status == RunStatus::Running && *attempt > 1 {
+                entries.push(info(format!(
+                    "Trying again, attempt {attempt} of {max_attempts}"
+                )));
+            }
+            if status.is_terminal() {
+                finish_steps(entries);
+            }
         }
-        RunProgress::WorktreeCreated { branch, .. } => {
-            entries.push(ChatEntry::Status {
-                tag: StatusTag::Worktree,
-                text: format!("worktree {branch}"),
-            });
-        }
+        RunProgress::WorktreeCreated { .. } => {}
         RunProgress::Agent { role, event } => {
             push_agent_event(entries, role, event);
         }
@@ -77,39 +125,39 @@ pub(crate) fn apply_progress_to_entries(entries: &mut Vec<ChatEntry>, progress: 
             push_verification(entries, res);
         }
         RunProgress::ReviewOutcome { approved, feedback } => {
-            if *approved {
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Info,
-                    text: "review VERDICT: APPROVE".to_owned(),
-                });
+            entries.push(if *approved {
+                info("The review found no problems")
             } else {
-                let msg = feedback.as_deref().unwrap_or("rejected");
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Error,
-                    text: format!("review VERDICT: REJECT: {msg}"),
-                });
+                problem(format!(
+                    "The review asks for changes: {}",
+                    feedback.as_deref().unwrap_or("no reason given")
+                ))
+            });
+        }
+    }
+}
+
+/// No call keeps running after its turn has ended, even without a result.
+fn finish_steps(entries: &mut [ChatEntry]) {
+    for entry in entries.iter_mut().rev() {
+        match entry {
+            ChatEntry::Tool(step) if step.state == StepState::Running => {
+                step.state = StepState::Done;
             }
+            ChatEntry::User(_) => return,
+            _ => {}
         }
     }
 }
 
 pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: &AgentEvent) {
     match event {
-        AgentEvent::Started { cli, model, .. } => {
-            let label = dingo_core::role_display_name(role);
-            let text = match model {
-                Some(m) => format!("{label} started ({cli} / {m})"),
-                None => format!("{label} started ({cli})"),
-            };
-            entries.push(ChatEntry::Status {
-                tag: StatusTag::Info,
-                text,
-            });
-        }
+        AgentEvent::Started { .. } => {}
         AgentEvent::TextDelta { text } => {
             if role == "user" {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() && entries.last() != Some(&ChatEntry::User(text.clone())) {
+                    finish_steps(entries);
                     entries.push(ChatEntry::User(text.clone()));
                 }
                 return;
@@ -134,23 +182,33 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             });
         }
         AgentEvent::ToolCall { name, input } => {
-            entries.push(ChatEntry::Tool {
+            entries.push(ChatEntry::Tool(Step {
                 role: role.to_owned(),
-                summary: format_tool_call_summary(name, input),
-                is_error: false,
-            });
+                tool: name.clone(),
+                kind: step_kind(name),
+                label: step_label(name, input),
+                state: StepState::Running,
+                error: String::new(),
+            }));
         }
-        AgentEvent::ToolResult { name, is_error, .. } => {
-            if *is_error {
-                entries.push(ChatEntry::Tool {
-                    role: role.to_owned(),
-                    summary: format!("tool_result: {name} (error)"),
-                    is_error: true,
-                });
+        AgentEvent::ToolResult {
+            name,
+            is_error,
+            output,
+        } => finish_step(entries, role, name, *is_error, output),
+        AgentEvent::Thinking { text } => {
+            if text.trim().is_empty() {
+                return;
+            }
+            if let Some(ChatEntry::Thinking(last)) = entries.last_mut() {
+                last.push_str(text);
+            } else {
+                entries.push(ChatEntry::Thinking(text.clone()));
             }
         }
-        AgentEvent::Thinking { .. } | AgentEvent::Usage { .. } => {}
+        AgentEvent::Usage { .. } => {}
         AgentEvent::Completed { summary } => {
+            finish_steps(entries);
             if let Some(text) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let already_streamed = !matches!(role, "goal" | "system")
                     && matches!(
@@ -167,22 +225,51 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             }
         }
         AgentEvent::Failed { message } => {
+            finish_steps(entries);
             let label = dingo_core::role_display_name(role);
-            entries.push(ChatEntry::Status {
-                tag: StatusTag::Error,
-                text: format!("{label} failed: {message}"),
-            });
+            entries.push(problem(format!("{label} stopped: {message}")));
         }
         AgentEvent::Unknown => {}
     }
 }
 
+/// Files a result under its call. Some tools answer with a call id instead of the tool's
+/// name, so without a match by name it belongs to the oldest call that still runs.
+fn finish_step(entries: &mut [ChatEntry], role: &str, name: &str, failed: bool, output: &str) {
+    let mut oldest = None;
+    let mut named = None;
+    for (idx, entry) in entries.iter().enumerate().rev() {
+        match entry {
+            ChatEntry::User(_) => break,
+            ChatEntry::Tool(step) if step.state == StepState::Running && step.role == role => {
+                oldest = Some(idx);
+                if step.tool == name {
+                    named = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(ChatEntry::Tool(step)) = named.or(oldest).and_then(|idx| entries.get_mut(idx)) else {
+        return;
+    };
+    step.state = if failed {
+        StepState::Failed
+    } else {
+        StepState::Done
+    };
+    if failed {
+        step.error = output.trim().chars().take(600).collect();
+    }
+}
+
 pub(crate) fn push_verification(entries: &mut Vec<ChatEntry>, res: &VerificationResult) {
     if res.not_run {
-        entries.push(ChatEntry::Status {
-            tag: StatusTag::Error,
-            text: format!("verify not run: {} ({})", res.command, res.detail()),
-        });
+        entries.push(problem(format!(
+            "The check did not run: {} ({})",
+            res.command,
+            res.detail()
+        )));
         return;
     }
     entries.push(ChatEntry::Verify {
@@ -192,26 +279,13 @@ pub(crate) fn push_verification(entries: &mut Vec<ChatEntry>, res: &Verification
     });
 }
 
-fn role_label_and_color(role: &str) -> (String, Color) {
-    let color = match dingo_core::role_id_for_name(role)
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "alpha" => Color::Cyan,
-        "scout" => Color::Blue,
-        "watchdog" => Color::Magenta,
-        "hunter" => Color::Green,
-        "goal" => Color::Yellow,
-        "adviser" | "advisor" => Color::Cyan,
-        _ => Color::Cyan,
-    };
-    let label = match role.trim().to_ascii_lowercase().as_str() {
+pub(crate) fn role_label(role: &str) -> String {
+    match role.trim().to_ascii_lowercase().as_str() {
         "goal" => "Goal".to_owned(),
         "adviser" | "advisor" => "Adviser".to_owned(),
         "" => "Agent".to_owned(),
         _ => dingo_core::role_display_name(role),
-    };
-    (label, color)
+    }
 }
 
 fn push_plain(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
@@ -251,7 +325,7 @@ fn markdown_inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
                 push_plain(&mut spans, &text[plain_start..i], base);
                 let inner = text[i + 1..end].to_owned();
                 if !inner.is_empty() {
-                    spans.push(Span::styled(inner, base.fg(Color::Yellow)));
+                    spans.push(Span::styled(inner, base.patch(theme::ink(Ink::Code))));
                 }
                 i = end + 1;
                 plain_start = i;
@@ -267,36 +341,13 @@ fn markdown_inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
 }
 
 fn split_markdown_heading(line: &str) -> Option<(&str, Style)> {
-    if let Some(content) = line.strip_prefix("### ") {
-        return Some((
-            content,
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some(content) = line.strip_prefix("## ") {
-        return Some((
-            content,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if let Some(content) = line.strip_prefix("# ") {
-        return Some((
-            content,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        ));
-    }
-    None
+    let content = line
+        .strip_prefix("#### ")
+        .or_else(|| line.strip_prefix("### "))
+        .or_else(|| line.strip_prefix("## "))
+        .or_else(|| line.strip_prefix("# "))?;
+    Some((content, theme::bold(Ink::Text)))
 }
-
-/// Fallback width used when the terminal size cannot be detected (`COLUMNS`
-/// unset and the process has no tty, e.g. piped output or tests).
-const DEFAULT_MARKDOWN_WIDTH: usize = 100;
 
 /// Minimum readable content width per table column. Below this the horizontal
 /// grid is abandoned in favour of a vertical "label: value" list.
@@ -316,33 +367,9 @@ struct MarkdownTable {
     rows: Vec<Vec<String>>,
 }
 
-/// Picks the column budget for Markdown rendering.
-///
-/// `COLUMNS` wins when present (it is what most terminals export and it keeps
-/// output stable in scripts); otherwise the real terminal width is queried. A
-/// small margin is subtracted so the outer chat pane owns the last columns.
-fn markdown_render_width() -> usize {
-    if let Ok(raw) = std::env::var("COLUMNS") {
-        if let Ok(cols) = raw.trim().parse::<usize>() {
-            if cols > 0 {
-                return cols.saturating_sub(2).max(1);
-            }
-        }
-    }
-    match crossterm::terminal::size() {
-        Ok((cols, _)) if cols > 0 => (cols as usize).saturating_sub(2).max(1),
-        _ => DEFAULT_MARKDOWN_WIDTH,
-    }
-}
-
-/// Renders a lightweight, zero-dependency Markdown text block to terminal lines.
-pub(crate) fn render_markdown(text: &str) -> Vec<Line<'static>> {
-    render_markdown_with_width(text, markdown_render_width())
-}
-
-/// Renders Markdown for a fixed column budget. Split out from [`render_markdown`]
-/// so table layout is deterministic and testable without a real tty.
-fn render_markdown_with_width(text: &str, width: usize) -> Vec<Line<'static>> {
+/// Renders Markdown for `width` columns. Tables are laid out to fit; other lines still have
+/// to be wrapped with [`wrap_line`].
+pub(crate) fn render_markdown(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let raws: Vec<&str> = text.split('\n').collect();
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -351,62 +378,124 @@ fn render_markdown_with_width(text: &str, width: usize) -> Vec<Line<'static>> {
 
     while i < raws.len() {
         let raw = raws[i];
-
+        let fence = raw.trim_start().starts_with("```");
+        i += 1;
+        if fence {
+            in_code = !in_code;
+            continue;
+        }
         if in_code {
-            if raw.trim_start().starts_with("```") {
-                lines.push(Line::from(Span::styled(
-                    "  ╰─",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                in_code = false;
-                i += 1;
-                continue;
-            }
-            lines.push(Line::from(Span::styled(
-                format!("  │ {raw}"),
-                Style::default().fg(Color::Cyan),
-            )));
-            i += 1;
+            lines.push(Line::from(vec![
+                Span::styled("│ ", theme::ink(Ink::Line)),
+                Span::styled(raw.replace('\t', "    "), theme::ink(Ink::Code)),
+            ]));
             continue;
         }
-
-        if let Some(rest) = raw.trim_start().strip_prefix("```") {
-            in_code = true;
-            let lang = rest.trim();
-            let frame = Style::default().fg(Color::DarkGray);
-            if lang.is_empty() {
-                lines.push(Line::from(Span::styled("  ╭─", frame)));
-            } else {
-                lines.push(Line::from(Span::styled(format!("  ╭─ {lang}"), frame)));
-            }
-            i += 1;
-            continue;
-        }
-
         if let Some((content, style)) = split_markdown_heading(raw) {
             lines.push(Line::from(markdown_inline_spans(content, style)));
-            i += 1;
             continue;
         }
-
-        if let Some((table, consumed)) = table_at(&raws, i) {
+        if let Some((table, consumed)) = table_at(&raws, i - 1) {
             render_table(&table, width, &mut lines);
-            i += consumed;
+            i += consumed - 1;
             continue;
         }
-
-        lines.push(Line::from(markdown_inline_spans(raw, Style::default())));
-        i += 1;
-    }
-
-    if in_code {
-        lines.push(Line::from(Span::styled(
-            "  ╰─",
-            Style::default().fg(Color::DarkGray),
+        let body = raw.trim_start();
+        let indent = &raw[..raw.len() - body.len()];
+        if let Some(item) = body.strip_prefix("- ").or_else(|| body.strip_prefix("* ")) {
+            let mut spans = vec![Span::styled(format!("{indent}• "), theme::ink(Ink::Mute))];
+            spans.extend(markdown_inline_spans(item, theme::ink(Ink::Text)));
+            lines.push(Line::from(spans));
+            continue;
+        }
+        lines.push(Line::from(markdown_inline_spans(
+            raw,
+            theme::ink(Ink::Text),
         )));
     }
-
     lines
+}
+
+/// Wraps one styled line to `width` columns. Further rows of a list item start under its text,
+/// and further rows of code keep the rule on the left.
+pub(crate) fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(8);
+    if spans_width(&line.spans) <= width {
+        return vec![line];
+    }
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let body = text.trim_start();
+    let indent = text.len() - body.len();
+    let code = body.starts_with("│ ");
+    let number = body
+        .find(". ")
+        .filter(|&n| n > 0 && n < 4 && body[..n].bytes().all(|b| b.is_ascii_digit()));
+    let hang = if code || body.starts_with("• ") {
+        indent + 2
+    } else {
+        number.map_or(indent, |n| indent + n + 2)
+    }
+    .min(width / 2);
+
+    let chars: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(|ch| (ch, span.style)))
+        .collect();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let lead = if rows.is_empty() { 0 } else { hang };
+        let mut used = lead;
+        let mut end = start;
+        let mut space = None;
+        while end < chars.len() {
+            let w = UnicodeWidthChar::width(chars[end].0).unwrap_or(0);
+            if used + w > width {
+                break;
+            }
+            if chars[end].0 == ' ' {
+                space = Some(end);
+            }
+            used += w;
+            end += 1;
+        }
+        let mut next = end;
+        if end < chars.len() && !code {
+            if chars[end].0 == ' ' {
+                next = end + 1;
+            } else if let Some(space) = space.filter(|&at| at > start + hang.min(at)) {
+                end = space;
+                next = space + 1;
+            }
+        }
+        // A character wider than the whole row must not stop the loop.
+        next = next.max(start + 1);
+        let mut spans = Vec::new();
+        if lead > 0 {
+            spans.push(if code {
+                Span::styled("│ ", theme::ink(Ink::Line))
+            } else {
+                Span::raw(" ".repeat(lead))
+            });
+        }
+        spans.extend(join_chars(&chars[start..end.max(start)]));
+        rows.push(Line::from(spans));
+        start = next;
+    }
+    rows
+}
+
+/// Joins neighbours of the same style into spans.
+fn join_chars(chars: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for &(ch, style) in chars {
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(ch),
+            _ => spans.push(Span::styled(ch.to_string(), style)),
+        }
+    }
+    spans
 }
 
 /// True when `line` looks like a table row: leading pipe plus at least one more
@@ -607,22 +696,7 @@ fn wrap_inline(text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>>
         lines.push(line);
     }
 
-    lines
-        .into_iter()
-        .map(|line| {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            for (ch, style) in line {
-                if let Some(last) = spans.last_mut() {
-                    if last.style == style {
-                        last.content.to_mut().push(ch);
-                        continue;
-                    }
-                }
-                spans.push(Span::styled(ch.to_string(), style));
-            }
-            spans
-        })
-        .collect()
+    lines.into_iter().map(|line| join_chars(&line)).collect()
 }
 
 /// Pads one rendered line to `width` columns according to `align`.
@@ -655,8 +729,8 @@ fn render_table(table: &MarkdownTable, max_width: usize, lines: &mut Vec<Line<'s
     };
 
     let cols = table.headers.len();
-    let border = Style::default().fg(Color::DarkGray);
-    let header_style = Style::default().add_modifier(Modifier::BOLD);
+    let border = theme::ink(Ink::Line);
+    let header_style = theme::bold(Ink::Text);
 
     let mut header_wrapped: Vec<Vec<Vec<Span<'static>>>> = Vec::with_capacity(cols);
     for (col, header) in table.headers.iter().enumerate() {
@@ -676,7 +750,7 @@ fn render_table(table: &MarkdownTable, max_width: usize, lines: &mut Vec<Line<'s
     for row in &table.rows {
         let mut wrapped: Vec<Vec<Vec<Span<'static>>>> = Vec::with_capacity(cols);
         for (col, cell) in row.iter().enumerate() {
-            wrapped.push(wrap_inline(cell, Style::default(), widths[col]));
+            wrapped.push(wrap_inline(cell, theme::ink(Ink::Text), widths[col]));
         }
         push_table_row(&wrapped, &widths, &table.aligns, &border, lines);
     }
@@ -710,8 +784,8 @@ fn push_table_row(
 
 /// Vertical fallback: one `label: value` line per cell, grouped per row.
 fn render_table_vertical(table: &MarkdownTable, lines: &mut Vec<Line<'static>>) {
-    let label_style = Style::default().add_modifier(Modifier::BOLD);
-    let colon_style = Style::default().fg(Color::DarkGray);
+    let label_style = theme::bold(Ink::Text);
+    let colon_style = theme::ink(Ink::Mute);
 
     if table.rows.is_empty() {
         for header in &table.headers {
@@ -727,7 +801,7 @@ fn render_table_vertical(table: &MarkdownTable, lines: &mut Vec<Line<'static>>) 
         for (col, header) in table.headers.iter().enumerate() {
             let mut spans = markdown_inline_spans(header, label_style);
             spans.push(Span::styled(": ", colon_style));
-            spans.extend(markdown_inline_spans(&row[col], Style::default()));
+            spans.extend(markdown_inline_spans(&row[col], theme::ink(Ink::Text)));
             lines.push(Line::from(spans));
         }
     }
@@ -765,10 +839,11 @@ pub(crate) fn extract_plain_transcript(entries: &[ChatEntry], latest_only: bool)
                 if role == "system" || text.trim().is_empty() {
                     continue;
                 }
-                let (label, _) = role_label_and_color(role);
+                let label = role_label(role);
                 blocks.push(format!("{label}:\n{}", text.trim()));
             }
-            ChatEntry::Tool { summary, .. } => blocks.push(format!("- {summary}")),
+            ChatEntry::Tool(step) => blocks.push(format!("- {}", step.label)),
+            ChatEntry::Agent(_) | ChatEntry::Thinking(_) => {}
             ChatEntry::Verify {
                 command, passed, ..
             } => blocks.push(format!(
@@ -779,89 +854,6 @@ pub(crate) fn extract_plain_transcript(entries: &[ChatEntry], latest_only: bool)
         }
     }
     blocks.join("\n\n")
-}
-
-pub(crate) fn render_chat_entries(entries: &[ChatEntry], filter: RoleFilter) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-
-    for entry in entries.iter().filter(|e| filter.matches(e)) {
-        match entry {
-            ChatEntry::User(prompt) => {
-                if !lines.is_empty() {
-                    lines.push(Line::default());
-                }
-                lines.push(Line::from(Span::styled(
-                    "You",
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for raw in prompt.split('\n') {
-                    lines.push(Line::from(Span::raw(raw.to_owned())));
-                }
-            }
-            ChatEntry::AgentText { role, text } => {
-                if role == "system" {
-                    for raw in text.split('\n') {
-                        lines.push(Line::from(Span::styled(
-                            format!("  • {raw}"),
-                            Style::default().fg(Color::Cyan),
-                        )));
-                    }
-                    continue;
-                }
-                if !lines.is_empty() {
-                    lines.push(Line::default());
-                }
-                let (label, color) = role_label_and_color(role);
-                lines.push(Line::from(Span::styled(
-                    label,
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                )));
-                lines.extend(render_markdown(text));
-            }
-            ChatEntry::Tool {
-                summary, is_error, ..
-            } => {
-                let style = if *is_error {
-                    Style::default().fg(Color::Red)
-                } else {
-                    Style::default().add_modifier(Modifier::DIM)
-                };
-                lines.push(Line::from(Span::styled(format!("  ↳ {summary}"), style)));
-            }
-            ChatEntry::Verify {
-                command,
-                exit_code,
-                passed,
-            } => {
-                if *passed {
-                    lines.push(Line::from(Span::styled(
-                        format!("  ✓ verify: {command}"),
-                        Style::default().fg(Color::Green),
-                    )));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        format!("  ✗ verify: {command} (exit {exit_code})"),
-                        Style::default().fg(Color::Red),
-                    )));
-                }
-            }
-            ChatEntry::Status { tag, text } => {
-                let color = match tag {
-                    StatusTag::Info => Color::Cyan,
-                    StatusTag::Worktree => Color::Blue,
-                    StatusTag::Error => Color::Red,
-                };
-                lines.push(Line::from(Span::styled(
-                    format!("  • {text}"),
-                    Style::default().fg(color),
-                )));
-            }
-        }
-    }
-
-    lines
 }
 
 fn short_path_label(raw: &str) -> String {
@@ -904,63 +896,73 @@ pub(crate) fn live_steps_label(name: &str, input: &serde_json::Value) -> Option<
     })
 }
 
-pub(crate) fn format_tool_call_summary(name: &str, input: &serde_json::Value) -> String {
-    if name == "update_steps" {
-        if let Some(steps) = input.get("steps").and_then(serde_json::Value::as_array) {
-            let total = steps.len();
-            let done = steps
-                .iter()
-                .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("done"))
-                .count();
-            let active = steps
-                .iter()
-                .find(|s| s.get("status").and_then(|v| v.as_str()) == Some("in_progress"))
-                .and_then(|s| s.get("title").and_then(|v| v.as_str()));
-            if let Some(title) = active {
-                return format!("steps ({done}/{total}): ▶ {}", truncate(title, 64));
-            }
-            return format!("steps ({done}/{total} done)");
+/// The tool's own name without the prefix of the server that offers it.
+fn bare_tool_name(name: &str) -> String {
+    name.rsplit("__")
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn step_kind(name: &str) -> StepKind {
+    match bare_tool_name(name).as_str() {
+        "read" | "read_file" | "view" | "cat" | "view_file" | "list_dir" | "ls" => StepKind::Read,
+        "edit" | "write" | "multiedit" | "write_file" | "edit_file" | "apply_patch" | "patch"
+        | "str_replace" | "create_file" | "notebookedit" => StepKind::Change,
+        "bash" | "shell" | "run_command" | "exec" | "exec_command" => StepKind::Run,
+        "grep" | "glob" | "search" | "find" | "websearch" | "web_search" | "grep_search"
+        | "codebase_search" => StepKind::Search,
+        "dispatch" | "task" | "agent" | "spawn" | "spawn_subagent" | "dispatch_agent" => {
+            StepKind::Ask
         }
+        "update_steps" | "todo_write" | "todowrite" | "update_plan" => StepKind::Plan,
+        _ => StepKind::Other,
     }
-    if name == "todo_write" {
-        if let Some(items) = input.get("items").and_then(serde_json::Value::as_array) {
-            let done = items
-                .iter()
-                .filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("completed"))
-                .count();
-            return format!("todo_write: {done}/{} completed", items.len());
-        }
+}
+
+/// Says what a tool call does in a few words, for example `Read src/queue.py`.
+pub(crate) fn step_label(name: &str, input: &serde_json::Value) -> String {
+    if let Some(plan) = live_steps_label(name, input) {
+        return format!("Plan: {plan}");
     }
-    let path_arg = input
-        .get("path")
-        .or_else(|| input.get("Path"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(path) = path_arg {
-        let short = short_path_label(path);
-        if !short.is_empty() {
-            return format!("{name}: {short}");
-        }
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .filter_map(|n| input.get(n).and_then(serde_json::Value::as_str))
+            .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|v| !v.is_empty())
+    };
+    let path = field(&[
+        "path",
+        "Path",
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "AbsolutePath",
+    ])
+    .map(|p| short_path_label(&p))
+    .filter(|p| !p.is_empty());
+    let command = field(&["command", "CommandLine", "cmd"]);
+    let query = field(&["pattern", "query", "Query"]);
+    let kind = step_kind(name);
+    let tool = bare_tool_name(name).replace('_', " ");
+    let (verb, what) = match kind {
+        StepKind::Read => ("Read", path.or(query)),
+        StepKind::Change => ("Changed", path),
+        StepKind::Run => ("Ran", command),
+        StepKind::Search => ("Searched for", query.or(path)),
+        StepKind::Ask => ("Asked", field(&["prompt", "task", "description"])),
+        StepKind::Plan => ("Updated the plan", None),
+        StepKind::Other => (
+            "Used",
+            path.or(command).or(query).map(|w| format!("{tool}: {w}")),
+        ),
+    };
+    match what {
+        Some(what) => format!("{verb} {what}"),
+        None if kind == StepKind::Plan => verb.to_owned(),
+        None => format!("Used {tool}"),
     }
-    let cmd_arg = input
-        .get("command")
-        .or_else(|| input.get("CommandLine"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(cmd) = cmd_arg {
-        let single: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !single.is_empty() {
-            return format!("{name}: {}", truncate(&single, 72));
-        }
-    }
-    if let Some(pattern) = input
-        .get("pattern")
-        .or_else(|| input.get("query"))
-        .and_then(serde_json::Value::as_str)
-    {
-        if !pattern.trim().is_empty() {
-            return format!("{name}: {}", truncate(pattern.trim(), 56));
-        }
-    }
-    format!("tool_call: {name}")
 }
 
 #[cfg(test)]
@@ -975,10 +977,7 @@ mod tests {
     }
 
     fn rendered(text: &str, width: usize) -> Vec<String> {
-        render_markdown_with_width(text, width)
-            .iter()
-            .map(line_text)
-            .collect()
+        render_markdown(text, width).iter().map(line_text).collect()
     }
 
     #[test]
@@ -995,7 +994,7 @@ mod tests {
             ]
         );
 
-        let header = render_markdown_with_width(text, 80);
+        let header = render_markdown(text, 80);
         let has_bold_header = header[0].spans.iter().any(|span| {
             span.content.contains("Ad") && span.style.add_modifier.contains(Modifier::BOLD)
         });
@@ -1082,7 +1081,7 @@ mod tests {
     #[test]
     fn markdown_table_renders_inline_markup_inside_cells() {
         let text = "| Başlık | Not |\n|---|---|\n| **kalın** | `kod` |";
-        let lines = render_markdown_with_width(text, 80);
+        let lines = render_markdown(text, 80);
 
         let has_bold_cell = lines.iter().flat_map(|line| line.spans.iter()).any(|span| {
             span.content.contains("kalın") && span.style.add_modifier.contains(Modifier::BOLD)
@@ -1092,7 +1091,7 @@ mod tests {
         let has_code_cell = lines
             .iter()
             .flat_map(|line| line.spans.iter())
-            .any(|span| span.content.contains("kod") && span.style.fg == Some(Color::Yellow));
+            .any(|span| span.content.contains("kod") && span.style == theme::ink(Ink::Code));
         assert!(has_code_cell, "`code` inside a cell must keep its color");
     }
 }
