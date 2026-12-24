@@ -33,16 +33,23 @@ pub(crate) fn register(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration>
     if ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly {
         return None;
     }
-    register_scoped(ctx, cwd, false)
+    register_scoped(ctx, cwd, "")
 }
 
 pub(crate) fn register_board(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
     ctx.actor.bot_id.as_ref()?;
-    register_scoped(ctx, cwd, true)
+    register_scoped(ctx, cwd, "board-")
 }
 
-fn register_scoped(ctx: &ToolRunContext, cwd: &Path, board_only: bool) -> Option<Registration> {
-    let prefix = if board_only { "board-" } else { "" };
+/// For an agent that gets no other session tool.
+pub(crate) fn register_browser(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
+    if !crate::browser::available(ctx) {
+        return None;
+    }
+    register_scoped(ctx, cwd, "browser-")
+}
+
+fn register_scoped(ctx: &ToolRunContext, cwd: &Path, prefix: &str) -> Option<Registration> {
     let id = format!("{prefix}{}", uuid::Uuid::new_v4());
     sessions().lock().ok()?.insert(
         id.clone(),
@@ -121,6 +128,7 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
         return Ok((tool, args.clone()));
     }
     match name {
+        crate::browser::TOOL => Ok((crate::browser::TOOL, args.clone())),
         "create_routine" => Ok(("create_routine", args.clone())),
         "spawn_subagent"
             if fields
@@ -240,7 +248,11 @@ pub(crate) fn call(
     }
     let (tool, input) = operation(name, args)?;
     let board = crate::store::board::TOOLS.contains(&tool);
-    if id.starts_with("board-") && !board {
+    let browser = tool == crate::browser::TOOL;
+    if id.starts_with("browser-") && !browser {
+        return Err("Browser tool only".into());
+    }
+    if id.starts_with("board-") && !board && !browser {
         return Err("Board tools only".into());
     }
     if (live.mode == Some(PermissionMode::ReadOnly) && tool != "read_board")

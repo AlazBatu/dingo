@@ -472,7 +472,9 @@ fn delegate_session_server(
     crate::mcp::McpServerConfig,
 )> {
     let ctx = crate::tools::current_run_context().filter(|c| {
-        c.actor.delegate_only || (c.actor.bot_id.is_some() && c.approval_handler.is_some())
+        c.actor.delegate_only
+            || (c.actor.bot_id.is_some() && c.approval_handler.is_some())
+            || crate::browser::available(c)
     })?;
     let exe = std::env::current_exe().ok()?;
     delegate_endpoint(&ctx, &exe, working_dir)
@@ -494,17 +496,22 @@ fn delegate_endpoint(
             } else {
                 None
             };
-        if let Some(registration) =
-            registration.or_else(|| crate::session_tools::register_board(ctx, working_dir))
+        if let Some(registration) = registration
+            .or_else(|| crate::session_tools::register_board(ctx, working_dir))
+            .or_else(|| crate::session_tools::register_browser(ctx, working_dir))
         {
             let socket = crate::server::socket_path(&ctx.data_dir);
+            let mut args = vec![
+                "session-tools".to_owned(),
+                socket.to_string_lossy().into_owned(),
+                registration.0.clone(),
+            ];
+            if crate::browser::available(ctx) {
+                args.push("--browser".to_owned());
+            }
             let server = crate::mcp::McpServerConfig {
                 command,
-                args: vec![
-                    "session-tools".to_owned(),
-                    socket.to_string_lossy().into_owned(),
-                    registration.0.clone(),
-                ],
+                args,
                 ..Default::default()
             };
             return Some((Some(registration), server));
@@ -969,6 +976,12 @@ impl CliAdapter for ClaudeAdapter {
                     crate::store::board::TOOLS
                         .map(|t| format!("mcp__{DELEGATE_SESSION_SERVER}__{t}")),
                 );
+            }
+            if crate::browser::available(&ctx) {
+                allowed.push(format!(
+                    "mcp__{DELEGATE_SESSION_SERVER}__{}",
+                    crate::browser::TOOL
+                ));
             }
             if !allowed.is_empty() {
                 cmd.arg("--allowedTools").arg(allowed.join(","));
@@ -1508,10 +1521,16 @@ impl CodexAdapter {
 }
 
 // Only these turn-scoped MCP operations delegate their permission checks to Dingo.
-fn codex_session_config(exe: &std::path::Path, socket: &std::path::Path, turn: &str) -> String {
-    let tools = r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"}}"#;
+fn codex_session_config(
+    exe: &std::path::Path,
+    socket: &std::path::Path,
+    turn: &str,
+    browser: bool,
+) -> String {
+    let flag = if browser { r#","--browser""# } else { "" };
+    let tools = r#"{browser={approval_mode="approve"},spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"}}"#;
     format!(
-        r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}],tool_timeout_sec=620,tools={tools}}}"#,
+        r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}{flag}],tool_timeout_sec=620,tools={tools}}}"#,
         serde_json::json!(exe.to_string_lossy()),
         serde_json::json!(socket.to_string_lossy()),
         serde_json::json!(turn)
@@ -1568,14 +1587,22 @@ impl CliAdapter for CodexAdapter {
             if context.approval_handler.is_some() {
                 if let Some(scope) = crate::session_tools::register(context, &request.working_dir)
                     .or_else(|| crate::session_tools::register_board(context, &request.working_dir))
+                    .or_else(|| {
+                        crate::session_tools::register_browser(context, &request.working_dir)
+                    })
                 {
                     let exe = std::env::current_exe()?;
                     let socket = crate::server::socket_path(&context.data_dir);
                     cmd.arg("app-server")
                         .args(["-c", "approvals_reviewer=\"user\""])
                         .arg("-c")
-                        .arg(codex_session_config(&exe, &socket, &scope.0));
-                    if !scope.0.starts_with("board-") {
+                        .arg(codex_session_config(
+                            &exe,
+                            &socket,
+                            &scope.0,
+                            crate::browser::available(context),
+                        ));
+                    if !scope.0.starts_with("board-") && !scope.0.starts_with("browser-") {
                         prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
                     }
                     let mut turn =
@@ -3118,13 +3145,15 @@ mod tests {
             std::path::Path::new("/tmp/with spaces/dingo"),
             std::path::Path::new("/tmp/dingo.sock"),
             "turn",
+            false,
         );
         let parsed = config.parse::<toml::Table>().unwrap();
         let server = &parsed["mcp_servers"]["dingo_session"];
         assert!(server.get("default_tools_approval_mode").is_none());
         let tools = server["tools"].as_table().unwrap();
-        assert_eq!(tools.len(), 4 + crate::store::board::TOOLS.len());
+        assert_eq!(tools.len(), 5 + crate::store::board::TOOLS.len());
         for name in [
+            crate::browser::TOOL,
             "spawn_subagent",
             "read_subagent",
             "project_tests",

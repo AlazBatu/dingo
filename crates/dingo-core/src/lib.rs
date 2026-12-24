@@ -4,6 +4,7 @@ pub mod actor;
 pub mod adapter;
 pub mod antigravity_client;
 pub mod bots;
+pub mod browser;
 pub mod capabilities;
 pub mod cli_settings;
 pub mod cli_shims;

@@ -867,6 +867,10 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "session_search" => tool_session_search(working_dir, input),
             "diagnostics" => tool_diagnostics(working_dir, input),
             "web_fetch" => tool_web_fetch(input),
+            crate::browser::TOOL => ctx
+                .as_ref()
+                .ok_or_else(|| "no active run".to_owned())
+                .and_then(|ctx| crate::browser::call(ctx, input)),
             other => Err(format!("unknown tool '{other}'")),
         };
         match result {
@@ -4356,7 +4360,14 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                 "required": ["run_id"],
             }
         }),
-    ].into_iter().chain(crate::store::board::schemas("input_schema")).chain([crate::store::routines::schema("input_schema")]).collect()
+    ].into_iter().chain(crate::store::board::schemas("input_schema")).chain([crate::store::routines::schema("input_schema")]).chain(browser_schema()).collect()
+}
+
+/// The browser tool, when this run may use it.
+fn browser_schema() -> Option<Value> {
+    current_run_context()
+        .filter(crate::browser::available)
+        .map(|_| crate::browser::schema("input_schema"))
 }
 
 /// Returns the tool list in Gemini `functionDeclarations` format.
