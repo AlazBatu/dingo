@@ -4837,7 +4837,11 @@ fn execute_delete(
     )?;
 
     let name = run.display_name();
-    store.delete_run(&run.id).map_err(|err| err.to_string())?;
+    let left = store
+        .delete_run_rows(&run.id)
+        .map_err(|err| err.to_string())?;
+    // Nobody has to wait for this: the run is gone already.
+    thread::spawn(move || store.clean_up_deleted_runs(&left));
     // Clipboard image attachments are keyed by run id; drop them with the run.
     let _ = fs::remove_dir_all(data_dir.join("attachments").join(&run.id));
     // Spilled tool output is keyed by run id too; the run is gone, so sweep it.

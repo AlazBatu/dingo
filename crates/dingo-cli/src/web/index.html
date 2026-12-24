@@ -11806,6 +11806,34 @@
         .catch(function (e) { toast(e.message, 'error'); });
     }
 
+    /* The session leaves the list at once and the server deletes it meanwhile. If that fails,
+       the session comes back with its draft and its queued messages. */
+    var deletingRuns = {};
+    function hideDeletedRun(run) {
+      var queue = queueStore[run.id];
+      deletingRuns[run.id] = true;
+      if (state.selectedId === run.id) selectRun(null);
+      if (queue) {
+        delete queueStore[run.id];
+        persistQueue();
+        renderQueue();
+      }
+      state.runs = state.runs.filter(function (r) { return r.id !== run.id; });
+      renderSidebar();
+      apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: false })
+        .then(function () { drafts.delete(run.id); })
+        .catch(function (e) {
+          delete deletingRuns[run.id];
+          if (queue) {
+            queueStore[run.id] = queue;
+            persistQueue();
+            renderQueue();
+          }
+          toast('“' + runName(run) + '” was not deleted: ' + e.message, 'error');
+        })
+        .then(pollRuns);
+    }
+
     function doDelete(run) {
       if (!run) return;
       var queued = queueFor(run.id, false).length;
@@ -11824,20 +11852,8 @@
         cancelLabel: 'Cancel',
         returnFocus: document.querySelector('#run-header button[aria-label="More actions"]'),
         onConfirm: function (token) {
-          apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: false })
-            .then(function () {
-              closeModal(token);
-              toast('Deleted session');
-              if (state.selectedId === run.id) selectRun(null);
-              drafts.delete(run.id);
-              if (queueStore[run.id]) {
-                delete queueStore[run.id];
-                persistQueue();
-                renderQueue();
-              }
-              pollRuns();
-            })
-            .catch(function (e) { toast(e.message, 'error'); });
+          closeModal(token);
+          hideDeletedRun(run);
         }
       });
     }
@@ -14598,7 +14614,7 @@
         var previousSignature = state.runs.map(function (r) {
           return [r.id, r.updated_at_ms, r.status, r.name, JSON.stringify(r.routing)].join(':');
         }).join('|');
-        state.runs = data.runs || [];
+        state.runs = (data.runs || []).filter(function (r) { return !deletingRuns[r.id]; });
         state.runs.forEach(function (r) {
           var guard = optimisticBusy[r.id];
           if (!guard) return;

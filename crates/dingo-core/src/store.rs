@@ -2324,16 +2324,20 @@ impl SqliteStore {
     /// verifications, checkpoints, todos, conversation history) and cleans orphaned child links
     /// inside an explicit SQLite transaction.
     pub fn delete_run(&self, run_id: &str) -> Result<(), StoreError> {
+        let left = self.delete_run_rows(run_id)?;
+        self.clean_up_deleted_runs(&left);
+        Ok(())
+    }
+
+    /// The quick part of [`Self::delete_run`]: afterwards the run is gone for every reader. What
+    /// it returns is for [`Self::clean_up_deleted_runs`], which can take seconds.
+    pub fn delete_run_rows(&self, run_id: &str) -> Result<Vec<DeletedCheckpoint>, StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let target = find_run_by_prefix_conn(&tx, run_id)?
             .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
 
-        // Clean FTS virtual tables explicitly (not covered by FK cascades).
-        let _ = tx.execute(
-            "DELETE FROM events_fts WHERE run_id = ?1",
-            params![target.id],
-        );
+        // Not covered by FK cascades.
         let _ = tx.execute("DELETE FROM runs_fts WHERE run_id = ?1", params![target.id]);
 
         // Delete associated auxiliary rows explicitly.
@@ -2361,8 +2365,40 @@ impl SqliteStore {
 
         tx.execute("DELETE FROM runs WHERE id = ?1", params![target.id])?;
         tx.commit()?;
-        drop(conn);
-        delete_checkpoint_refs(&deleted);
+        Ok(deleted)
+    }
+
+    /// Removes the Git refs of deleted checkpoints, and the text of deleted runs from the search
+    /// index. Finding that text means reading the whole index, so do it once for many runs. It
+    /// also finds what an earlier process left behind when it ended too soon.
+    pub fn clean_up_deleted_runs(&self, checkpoints: &[DeletedCheckpoint]) {
+        delete_checkpoint_refs(checkpoints);
+        // Without FTS5 there is no index.
+        let _ = self.remove_deleted_runs_from_search();
+    }
+
+    fn remove_deleted_runs_from_search(&self) -> Result<(), StoreError> {
+        let mut conn = self.lock_conn()?;
+        // Read first, so that other processes can write meanwhile.
+        let gone: Vec<(i64, String)> = conn
+            .prepare(
+                "SELECT rowid, run_id FROM events_fts WHERE run_id NOT IN (SELECT id FROM runs)",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            // The number of a row that another process deleted can belong to a new row by now.
+            let mut delete =
+                tx.prepare("DELETE FROM events_fts WHERE rowid = ?1 AND run_id = ?2")?;
+            for (row, run_id) in &gone {
+                delete.execute(params![row, run_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -4463,7 +4499,7 @@ fn opened_before(path: &Path) -> bool {
 }
 
 /// A deleted checkpoint row's git ref and the project whose repository holds it.
-struct DeletedCheckpoint {
+pub struct DeletedCheckpoint {
     project_root: PathBuf,
     ref_name: String,
 }
@@ -5888,6 +5924,34 @@ pub(crate) mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("db-wal"));
         let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn a_deleted_run_leaves_search_and_the_others_stay_in_it() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        for id in ["first", "second", "kept"] {
+            store.insert_run(&sample_run(id, 100)).expect("insert run");
+            let text = format!("word_of_{id}");
+            store
+                .append_event(id, 0, "worker", &AgentEvent::TextDelta { text })
+                .expect("append event");
+        }
+        let indexed = |id: &str| -> i64 {
+            let conn = store.lock_conn().expect("lock");
+            let sql = "SELECT COUNT(*) FROM events_fts WHERE run_id = ?1";
+            conn.query_row(sql, params![id], |r| r.get(0))
+                .expect("count")
+        };
+
+        // As when the process ends before the clean-up of the first run.
+        store.delete_run_rows("first").expect("delete first");
+        assert!(store.get_run("first").expect("get").is_none());
+        assert!(store.search_runs("word_of_first", 5).unwrap().is_empty());
+
+        let left = store.delete_run_rows("second").expect("delete second");
+        store.clean_up_deleted_runs(&left);
+        assert_eq!(["first", "second", "kept"].map(indexed), [0, 0, 1]);
+        assert_eq!(store.search_runs("word_of_kept", 5).unwrap().len(), 1);
     }
 
     #[test]
