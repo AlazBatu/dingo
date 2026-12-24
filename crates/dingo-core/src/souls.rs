@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{user_home_dir, validate_role_name, ConfigError};
+use crate::security::contains_words;
 
 /// Risk profile of a persona; even `Bold` stays inside Dingo's sandbox and verify gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -74,6 +75,9 @@ pub struct SoulMatch {
 }
 
 /// Returns the five built-in Dingo personas.
+///
+/// A trigger changes the instructions of a run, so it is a phrase that asks for the style and
+/// not a word that also describes ordinary work ("fast", "exact", "redesign").
 pub fn builtin_souls() -> Vec<SoulSpec> {
     vec![
         SoulSpec {
@@ -82,12 +86,14 @@ pub fn builtin_souls() -> Vec<SoulSpec> {
             tagline: "Minimal diff, fast execution, zero side-quests".into(),
             triggers: vec![
                 "hemen yap".into(),
-                "hızlıca".into(),
-                "hizlica".into(),
-                "çabuk".into(),
-                "cabuk".into(),
-                "quick fix".into(),
-                "fast".into(),
+                "hızlıca yap".into(),
+                "hizlica yap".into(),
+                "hızlıca hallet".into(),
+                "hizlica hallet".into(),
+                "çabucak hallet".into(),
+                "cabucak hallet".into(),
+                "just a quick fix".into(),
+                "keep it quick".into(),
             ],
             effort: Some("low".into()),
             risk: SoulRisk::Conservative,
@@ -99,12 +105,14 @@ pub fn builtin_souls() -> Vec<SoulSpec> {
             label: "Deepdiver".into(),
             tagline: "Root-cause investigation, call-chain evidence, thorough verification".into(),
             triggers: vec![
-                "derinlemesine".into(),
-                "kök neden".into(),
-                "kok neden".into(),
+                "derinlemesine araştır".into(),
+                "derinlemesine arastir".into(),
+                "derinlemesine incele".into(),
                 "iyice araştır".into(),
                 "iyice arastir".into(),
-                "deep dive".into(),
+                "kök nedenini bul".into(),
+                "kok nedenini bul".into(),
+                "do a deep dive".into(),
                 "investigate thoroughly".into(),
             ],
             effort: Some("high".into()),
@@ -119,10 +127,10 @@ pub fn builtin_souls() -> Vec<SoulSpec> {
             triggers: vec![
                 "dediğimi yap".into(),
                 "dedigimi yap".into(),
-                "sadece bunu".into(),
+                "sadece bunu yap".into(),
                 "ekleme çıkarma yok".into(),
-                "exact".into(),
-                "literally".into(),
+                "do exactly this".into(),
+                "do only this".into(),
             ],
             effort: None,
             risk: SoulRisk::Conservative,
@@ -134,10 +142,10 @@ pub fn builtin_souls() -> Vec<SoulSpec> {
             label: "Mentor".into(),
             tagline: "Explains trade-offs, architecture terms, and why each step matters".into(),
             triggers: vec![
-                "anlatarak".into(),
-                "öğret".into(),
-                "ogret".into(),
-                "nedenini açıkla".into(),
+                "anlatarak yap".into(),
+                "anlatarak ilerle".into(),
+                "bana öğret".into(),
+                "bana ogret".into(),
                 "explain as you go".into(),
                 "teach me".into(),
             ],
@@ -155,8 +163,8 @@ pub fn builtin_souls() -> Vec<SoulSpec> {
                 "bastan yap".into(),
                 "kökten değiştir".into(),
                 "kokten degistir".into(),
-                "from scratch".into(),
-                "redesign".into(),
+                "rewrite it from scratch".into(),
+                "redesign it from scratch".into(),
             ],
             effort: Some("high".into()),
             risk: SoulRisk::Bold,
@@ -493,7 +501,8 @@ fn title_case(s: &str) -> String {
     }
 }
 
-/// Finds the first soul whose trigger phrase appears in `prompt` (case-insensitive).
+/// Finds the first soul whose trigger phrase appears in `prompt` as whole words
+/// (case-insensitive). The web UI follows the same rule in `resolveActiveSoul`.
 /// Longer triggers are checked first so specific phrases win over shorter ones.
 pub fn match_soul_in_prompt(souls: &[SoulSpec], prompt: &str) -> Option<SoulMatch> {
     let lower = prompt.to_lowercase();
@@ -504,7 +513,7 @@ pub fn match_soul_in_prompt(souls: &[SoulSpec], prompt: &str) -> Option<SoulMatc
             if t_lower.is_empty() {
                 continue;
             }
-            if lower.contains(&t_lower) {
+            if contains_words(&lower, &t_lower) {
                 let len = t_lower.len();
                 if best.map_or(true, |(best_len, _, _)| len > best_len) {
                     best = Some((len, soul, trigger.as_str()));
@@ -614,18 +623,46 @@ mod tests {
     #[test]
     fn match_soul_in_prompt_matches_turkish_and_english_triggers() {
         let souls = builtin_souls();
-        let m1 = match_soul_in_prompt(&souls, "Şu işi hemen yapalım lütfen").expect("sprinter");
+        let m1 = match_soul_in_prompt(&souls, "Şu işi hemen yap lütfen").expect("sprinter");
         assert_eq!(m1.soul.name, "sprinter");
 
         let m2 =
             match_soul_in_prompt(&souls, "Bu hatayı derinlemesine araştır").expect("deepdiver");
         assert_eq!(m2.soul.name, "deepdiver");
 
-        let m3 = match_soul_in_prompt(&souls, "Bu modülü baştan yapıyoruz").expect("bold");
+        let m3 = match_soul_in_prompt(&souls, "Bu modülü baştan yap").expect("bold");
         assert_eq!(m3.soul.name, "bold");
         assert_eq!(m3.soul.risk, SoulRisk::Bold);
 
         assert!(match_soul_in_prompt(&souls, "Merhaba nasılsın").is_none());
+    }
+
+    #[test]
+    fn ordinary_words_do_not_pick_a_persona() {
+        let souls = builtin_souls();
+        for prompt in [
+            "Make the search faster",
+            "The fast path is broken",
+            "Show exactly one row",
+            "The exact error is below",
+            "It literally crashes",
+            "Build the image FROM scratch",
+            "The redesign is merged, update the docs",
+            "Revert the quick fix from yesterday",
+            "Hızlıca açılmıyor",
+            "Do it as teach mentions",
+        ] {
+            let hit = match_soul_in_prompt(&souls, prompt).map(|m| m.matched_trigger);
+            assert_eq!(hit, None, "{prompt}");
+        }
+        for (prompt, name) in [
+            ("Teach me how the store works", "mentor"),
+            ("Rewrite it from scratch.", "bold"),
+            ("just a quick fix, please", "sprinter"),
+        ] {
+            let hit = match_soul_in_prompt(&souls, prompt).expect(prompt);
+            assert_eq!(hit.soul.name, name);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Interactive Connections overlay: adapter login & API key manager.
 //!
 //! Opened with `/login` (aliases `/auth`, `/providers`). It lists every adapter
-//! with a live-probed status, the auth source (OAuth / Keychain / Env / CLI /
+//! with a live-probed status, the auth source (OAuth / Keys / Env / CLI /
 //! Local) and one exact action per row. API-key providers get a masked inline
 //! key entry; CLI/OAuth/Local providers expose their login command.
 //!
@@ -9,7 +9,6 @@
 //! line: only the masked width leaves this module.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
@@ -25,7 +24,7 @@ pub(crate) const LOGIN_FOOTER: &str =
 /// How an adapter authenticates and what the user can do about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthMode {
-    /// Key stored in an env var or the macOS Keychain.
+    /// Key from an env var or the key store of this computer.
     ApiKey(&'static str),
     /// External CLI that owns its login (`claude`, `codex`, `opencode`, `agy`).
     Cli(&'static str),
@@ -34,6 +33,11 @@ pub(crate) enum AuthMode {
     /// Local runtime with no credentials (`ollama serve`).
     Local(&'static str),
 }
+
+/// `AUTH` column for a key that Dingo stores.
+const STORED_KEY: &str = "Keys";
+/// `AUTH` column for a running Ollama that has nothing to run.
+const NO_MODEL: &str = "No model";
 
 impl AuthMode {
     pub(crate) fn command(self) -> Option<&'static str> {
@@ -50,7 +54,7 @@ impl AuthMode {
     /// Static auth-source label shown in the `AUTH` column.
     fn source_label(self) -> &'static str {
         match self {
-            Self::ApiKey(_) => "Keychain",
+            Self::ApiKey(_) => STORED_KEY,
             Self::Cli(_) => "CLI",
             Self::OAuth(_) => "OAuth",
             Self::Local(_) => "Local",
@@ -153,25 +157,38 @@ pub(crate) struct ProviderStatus {
 }
 
 impl ProviderStatus {
+    /// Command that makes this row ready.
+    fn command(&self) -> Option<&'static str> {
+        if self.source == Some(NO_MODEL) {
+            return Some(dingo_core::openai_compat::OLLAMA_PULL_COMMAND);
+        }
+        self.mode.command()
+    }
+
     /// Exact hint for the selected row.
     pub(crate) fn action_hint(&self) -> String {
         match self.mode {
-            AuthMode::ApiKey(_) => {
-                if self.connected {
+            AuthMode::ApiKey(env_var) => {
+                if self.source != Some(STORED_KEY) && crate::web::key_store().is_none() {
+                    format!("Set {env_var}")
+                } else if self.connected {
                     "Enter: replace key · x: remove".to_owned()
                 } else {
                     "Enter: paste API key".to_owned()
                 }
             }
             _ => {
-                let cmd = self.mode.command().unwrap_or("login");
+                let cmd = self.command().unwrap_or("login");
                 format!("Enter/c: {cmd}")
             }
         }
     }
 
     fn status_word(&self) -> &'static str {
-        if self.connected {
+        // Only the CLI itself knows whether its login still works.
+        if self.connected && matches!(self.mode, AuthMode::Cli(_)) {
+            "installed"
+        } else if self.connected {
             "connected"
         } else {
             "missing"
@@ -186,6 +203,8 @@ pub(crate) struct LoginState {
     pub(crate) selected: usize,
     /// Masked inline API-key entry; `Some` while the user is typing a key.
     pub(crate) key_input: Option<TextInput>,
+    /// Where a typed key is saved; `None` when only environment variables work.
+    pub(crate) key_store: Option<&'static str>,
     pub(crate) status: String,
 }
 
@@ -198,6 +217,7 @@ impl LoginState {
             providers,
             selected: 0,
             key_input: None,
+            key_store: crate::web::key_store(),
             status: format!(
                 "Connections: {ready}/{} ready · Enter to sign in or set a key",
                 PROVIDERS.len()
@@ -323,7 +343,12 @@ impl LoginState {
         false
     }
 
-    /// Stores the typed key in the Keychain and refreshes that row immediately.
+    /// Name of the key store for a sentence.
+    fn store_name(&self) -> &'static str {
+        self.key_store.unwrap_or("the key store")
+    }
+
+    /// Stores the typed key and refreshes that row immediately.
     fn save_key(&mut self) -> bool {
         let Some(input) = self.key_input.as_mut() else {
             return false;
@@ -345,7 +370,8 @@ impl LoginState {
                 self.key_input = None;
                 self.refresh_one(idx);
                 self.status = format!(
-                    "Saved {id} API key to Keychain (hidden, {})",
+                    "Saved {id} API key to {} (hidden, {})",
+                    self.store_name(),
                     masked_len(&key)
                 );
             }
@@ -362,11 +388,15 @@ impl LoginState {
         let Some(provider) = self.selected_provider() else {
             return;
         };
-        if provider.mode.is_api_key() {
+        if let AuthMode::ApiKey(env_var) = provider.mode {
             let id = provider.id;
-            self.key_input = Some(TextInput::new());
-            self.status =
-                format!("Type or paste the {id} key · Enter saves to Keychain · Esc cancels");
+            self.status = match self.key_store {
+                Some(store) => {
+                    self.key_input = Some(TextInput::new());
+                    format!("Type or paste the {id} key · Enter saves to {store} · Esc cancels")
+                }
+                None => format!("Set {env_var} in your environment, then start Dingo again"),
+            };
             return;
         }
         self.copy_selected_command();
@@ -377,7 +407,7 @@ impl LoginState {
         let Some(provider) = self.selected_provider() else {
             return;
         };
-        let Some(command) = provider.mode.command() else {
+        let Some(command) = provider.command() else {
             self.status = format!("{} uses an API key — press Enter to set it", provider.id);
             return;
         };
@@ -394,7 +424,7 @@ impl LoginState {
         let Some(provider) = self.selected_provider() else {
             return;
         };
-        let Some(command) = provider.mode.command() else {
+        let Some(command) = provider.command() else {
             return;
         };
         let bin = command.split_whitespace().next().unwrap_or(command);
@@ -429,9 +459,9 @@ impl LoginState {
                     .get(idx)
                     .is_some_and(|p| p.connected && p.source == Some("Env"));
                 self.status = if still_env {
-                    format!("Removed {id} Keychain key (env var still provides it)")
+                    format!("Removed the stored {id} key (env var still provides it)")
                 } else {
-                    format!("Removed {id} API key from Keychain")
+                    format!("Removed {id} API key from {}", self.store_name())
                 };
             }
             Err(err) => {
@@ -514,7 +544,7 @@ fn masked_len(key: &str) -> String {
     format!("{} char(s)", key.chars().count())
 }
 
-/// Probes one adapter: env → Keychain → OAuth cache → CLI binary → local port.
+/// Probes one adapter: env → key store → OAuth cache → CLI binary → local port.
 fn probe_provider(def: &ProviderDef) -> ProviderStatus {
     let (source, connected) = match def.mode {
         AuthMode::ApiKey(env_var) => {
@@ -524,7 +554,7 @@ fn probe_provider(def: &ProviderDef) -> ProviderStatus {
             if in_env {
                 (Some("Env"), true)
             } else if dingo_core::providers::read_provider_api_key(def.id).is_some() {
-                (Some("Keychain"), true)
+                (Some(STORED_KEY), true)
             } else {
                 (None, false)
             }
@@ -541,10 +571,10 @@ fn probe_provider(def: &ProviderDef) -> ProviderStatus {
             };
             (Some(AuthMode::OAuth("").source_label()), creds)
         }
-        AuthMode::Local(_) => {
-            let running = ollama_reachable();
-            (Some(AuthMode::Local("").source_label()), running)
-        }
+        AuthMode::Local(_) => match dingo_core::openai_compat::installed_ollama_models() {
+            Some(models) if models.is_empty() => (Some(NO_MODEL), false),
+            models => (Some(AuthMode::Local("").source_label()), models.is_some()),
+        },
     };
     ProviderStatus {
         id: def.id,
@@ -584,24 +614,6 @@ fn antigravity_credentials_present() -> bool {
         || dingo_home()
             .map(|dir| dir.join("antigravity-token.json"))
             .is_some_and(|p| p.is_file())
-}
-
-/// Short TCP probe of the default Ollama port; never blocks the UI for long.
-fn ollama_reachable() -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let host = std::env::var("OLLAMA_HOST")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .unwrap_or_else(|| "127.0.0.1:11434".to_owned());
-    let addr = if host.contains(':') {
-        host
-    } else {
-        format!("{host}:11434")
-    };
-    let Ok(mut addrs) = addr.to_socket_addrs() else {
-        return false;
-    };
-    addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok())
 }
 
 /// Opens Terminal with `command` on macOS, unless the TUI is running headless in tests.
