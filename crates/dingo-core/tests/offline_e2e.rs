@@ -571,3 +571,70 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
         "unexpected error: {err}"
     );
 }
+
+/// Runs a worker that writes a file in a folder without a commit, then a follow-up. Returns
+/// what the run says about the missing worktree.
+fn notices_without_a_worktree(repo: &TempDir) -> Vec<String> {
+    let data = TempDir::new("dingo-e2e-data");
+    let store = SqliteStore::open_in_memory().expect("store");
+    let worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let options = options(repo, &data, &[], false, None);
+    let record = execute_run(&store, &worker, None, &options, &mut |_| {}).expect("run");
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+    assert_eq!(record.worktree_path, None);
+    assert!(repo.0.join("feature.txt").exists());
+
+    let follow_up = ContinueOptions {
+        data_dir: data.0.clone(),
+        follow_up_prompt: "more".to_owned(),
+        reviewer: None,
+        max_retries: 0,
+        max_tool_calls: 80,
+        context_window_tokens: 200_000,
+        auto_compact_threshold_pct: 80,
+        verify: Default::default(),
+        role_instructions: None,
+        reviewer_instructions: None,
+        cancel_flag: None,
+        permission_policy: PermissionPolicy::default(),
+        approval_handler: None,
+    };
+    let worker = Scripted::new(Some(("second.txt", "hello\n")));
+    let record = continue_run(&store, &record.id, &worker, None, &follow_up, &mut |_| {});
+    let record = record.expect("follow-up");
+    assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
+
+    let events = store.list_events(&record.id).expect("events").into_iter();
+    let texts = events.filter_map(|stored| match stored.event {
+        AgentEvent::TextDelta { text } if stored.role == "system" => Some(text),
+        _ => None,
+    });
+    texts.filter(|text| text.contains("copy")).collect()
+}
+
+#[test]
+fn a_run_without_a_repository_says_once_that_it_edits_the_real_files() {
+    let folder = TempDir::new("dingo-e2e-plain");
+    let notices = notices_without_a_worktree(&folder);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("not a Git repository"), "{notices:?}");
+    assert!(notices[0].contains("works directly on the files"));
+
+    git(&folder.0, &["init", "-b", "main"]);
+    let notices = notices_without_a_worktree(&folder);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("no commit yet"), "{notices:?}");
+}
+
+#[test]
+fn a_run_that_asked_for_a_worktree_does_not_start_without_one() {
+    let folder = TempDir::new("dingo-e2e-plain");
+    let data = TempDir::new("dingo-e2e-data");
+    let store = SqliteStore::open_in_memory().expect("store");
+    let worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let options = options(&folder, &data, &[], true, None);
+    let err = execute_run(&store, &worker, None, &options, &mut |_| {}).expect_err("no worktree");
+    assert!(err.to_string().contains("not a Git repository"), "{err}");
+    assert_eq!(*worker.calls.borrow(), 0);
+    assert!(!folder.0.join("feature.txt").exists());
+}

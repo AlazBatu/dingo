@@ -51,8 +51,8 @@ impl<'a> Git<'a> {
         self.dir
     }
 
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new("git");
+    fn command(&self, args: &[&str]) -> io::Result<Command> {
+        let mut command = crate::workspace::git_command()?;
         command.args(args).current_dir(self.dir);
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
@@ -61,11 +61,11 @@ impl<'a> Git<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command
+        Ok(command)
     }
 
     pub(super) fn output(&self, args: &[&str], stdin: &[u8]) -> io::Result<Output> {
-        let mut child = self.command(args).spawn()?;
+        let mut child = self.command(args)?.spawn()?;
         let mut pipe = child.stdin.take();
         std::thread::scope(|scope| {
             // On its own thread: git may fill its output pipe before it has read everything.
@@ -278,7 +278,7 @@ impl<'a> Git<'a> {
             return Ok(());
         }
         let asked: String = blobs.iter().map(|(oid, _)| format!("{oid}\n")).collect();
-        let mut child = self.command(&["cat-file", "--batch"]).spawn()?;
+        let mut child = self.command(&["cat-file", "--batch"])?.spawn()?;
         let broken = || io::Error::from(io::ErrorKind::BrokenPipe);
         let mut stdin = child.stdin.take().ok_or_else(broken)?;
         let stdout = child.stdout.take().ok_or_else(broken)?;

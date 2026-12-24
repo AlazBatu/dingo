@@ -11,11 +11,8 @@ const ATTEMPTS: u32 = 3;
 
 /// Writes at most `max_bytes` of `url` to `dest`. Check the size and the hash afterwards.
 pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new()
-        .try_proxy_from_env(true)
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let (connect, read) = (Duration::from_secs(30), Duration::from_secs(60));
+    let agent = crate::http::agent_builder(url, connect, read).build();
     let mut attempt = 1;
     loop {
         let result = agent

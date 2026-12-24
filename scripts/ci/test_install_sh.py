@@ -26,8 +26,8 @@ def platform_tag() -> str:
     return f"{system}-{arch}"
 
 
-def archive_bytes(version: str) -> bytes:
-    body = f"#!/bin/sh\necho 'dingo {version}'\n".encode()
+def archive_bytes(version: str, body: bytes = b"") -> bytes:
+    body = body or f"#!/bin/sh\necho 'dingo {version}'\n".encode()
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         info = tarfile.TarInfo("dingo-cli/dingo")
@@ -63,11 +63,11 @@ class InstallShTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def publish(self, version: str, checksums: bool = True) -> Path:
+    def publish(self, version: str, checksums: bool = True, body: bytes = b"") -> Path:
         release = self.site / "download" / f"v{version}"
         release.mkdir(parents=True)
         archive = release / f"dingo-cli-{version}-{platform_tag()}-unsigned.tar.gz"
-        archive.write_bytes(archive_bytes(version))
+        archive.write_bytes(archive_bytes(version, body))
         if checksums:
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             (release / "SHA256SUMS.txt").write_text(
@@ -125,6 +125,19 @@ class InstallShTests(unittest.TestCase):
     def test_tampered_archive_is_refused(self):
         self.publish("1.2.3").write_bytes(archive_bytes("evil"))
         self.assert_refused(self.install(DINGO_VERSION="1.2.3"), "checksum mismatch")
+
+    def test_a_program_that_cannot_start_is_refused_with_its_error(self):
+        loader = "libc.so.6: version `GLIBC_2.39' not found"
+        for version, error, advice in (
+            ("1.2.3", loader, "older than the ones"),
+            ("1.2.4", "bad CPU type", "does not start on this computer"),
+        ):
+            with self.subTest(error=error):
+                body = f'#!/bin/sh\necho "{error}" >&2\nexit 1\n'
+                self.publish(version, body=body.replace("`", "\\`").encode())
+                result = self.install(DINGO_VERSION=version)
+                self.assert_refused(result, advice)
+                self.assertIn(error, result.stderr)
 
     def test_missing_checksum_file_is_refused(self):
         self.publish("1.2.3", checksums=False)

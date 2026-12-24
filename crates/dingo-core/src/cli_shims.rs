@@ -273,9 +273,24 @@ fn install_bin_dirs() -> Vec<PathBuf> {
             .filter(|p| p.is_absolute())
             .or_else(|| home.as_ref().map(|p| p.join(".nvm")));
         if let Some(root) = nvm {
-            dirs.extend(nvm_bin_dirs(&root));
+            dirs.extend(node_bin_dirs(&root.join("versions/node"), "bin"));
         }
+        let from_env = |key: &str| {
+            let dir = std::env::var_os(key).map(PathBuf::from);
+            dir.filter(|dir| dir.is_absolute())
+        };
+        dirs.extend(from_env("PNPM_HOME"));
+        dirs.extend(from_env("MISE_DATA_DIR").map(|dir| dir.join("shims")));
+        dirs.extend(from_env("ASDF_DATA_DIR").map(|dir| dir.join("shims")));
+        let mut fnm: Vec<PathBuf> = from_env("FNM_DIR").into_iter().collect();
         if let Some(home) = home {
+            for root in [
+                ".local/share/fnm",
+                "Library/Application Support/fnm",
+                ".fnm",
+            ] {
+                fnm.push(home.join(root));
+            }
             for rel in [
                 ".local/bin",
                 ".opencode/bin",
@@ -284,9 +299,20 @@ fn install_bin_dirs() -> Vec<PathBuf> {
                 ".npm-global/bin",
                 ".bun/bin",
                 ".cargo/bin",
+                ".local/share/mise/shims",
+                ".asdf/shims",
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".nix-profile/bin",
             ] {
                 dirs.push(home.join(rel));
             }
+        }
+        for root in fnm {
+            dirs.extend(node_bin_dirs(
+                &root.join("node-versions"),
+                "installation/bin",
+            ));
         }
         dirs.extend(
             [
@@ -316,6 +342,7 @@ fn install_bin_dirs() -> Vec<PathBuf> {
             if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
                 let base = PathBuf::from(value);
                 dirs.push(base.join("npm"));
+                dirs.push(base.join("pnpm"));
                 dirs.push(base.join("Programs"));
                 dirs.push(base.join("Microsoft").join("WinGet").join("Links"));
             }
@@ -327,10 +354,11 @@ fn install_bin_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-// A daemon started outside an interactive shell may never source nvm.sh.
+/// The `bin` folders of the Node versions that nvm or fnm keep in `versions`, newest first. A
+/// daemon started outside an interactive shell may never source nvm.sh.
 #[cfg(not(windows))]
-fn nvm_bin_dirs(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root.join("versions/node")) else {
+fn node_bin_dirs(versions_dir: &Path, bin: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
         return Vec::new();
     };
     let mut versions = Vec::new();
@@ -341,7 +369,7 @@ fn nvm_bin_dirs(root: &Path) -> Vec<PathBuf> {
         };
         let parts: Result<Vec<u32>, _> = version.split('.').map(str::parse).collect();
         if let Ok(parts) = parts {
-            let bin = entry.path().join("bin");
+            let bin = entry.path().join(bin);
             if parts.len() == 3 && is_executable_file(&bin.join("node")) {
                 versions.push((parts, bin));
             }
@@ -518,6 +546,53 @@ mod tests {
         let dirs: Vec<PathBuf> = std::env::split_paths(&again).collect();
         assert_eq!(dirs[0], shims);
         assert_eq!(dirs.iter().filter(|d| **d == shims).count(), 1);
+    }
+
+    #[test]
+    fn node_versions_sort_as_numbers_newest_first() {
+        let dir = temp_dir("node-versions");
+        for version in ["v9.11.2", "v22.1.0", "v22.10.0", "v18.20.4", "system"] {
+            let bin = dir.join(version).join("installation/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("node"), "").unwrap();
+            set_executable(&bin.join("node")).unwrap();
+        }
+        let found = node_bin_dirs(&dir, "installation/bin");
+        let expected = ["v22.10.0", "v22.1.0", "v18.20.4", "v9.11.2"];
+        assert_eq!(
+            found,
+            expected.map(|v| dir.join(v).join("installation/bin"))
+        );
+    }
+
+    #[test]
+    fn finds_clis_that_version_managers_install() {
+        let name = "cli_shims::tests::finds_clis_that_version_managers_install";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        for key in [
+            "NVM_DIR",
+            "FNM_DIR",
+            "PNPM_HOME",
+            "MISE_DATA_DIR",
+            "ASDF_DATA_DIR",
+        ] {
+            std::env::remove_var(key);
+        }
+        for dir in [
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".local/share/pnpm",
+            "Library/pnpm",
+        ] {
+            let cli = home.join(dir).join("codex");
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+            set_executable(&cli).unwrap();
+            assert_eq!(resolve_cli_binary("codex"), cli);
+            std::fs::remove_file(cli).unwrap();
+        }
     }
 
     #[test]

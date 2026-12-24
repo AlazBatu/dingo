@@ -1058,6 +1058,9 @@ fn an_unapproved_repo_entry_cannot_switch_off_the_users_mcp_server() {
     assert_eq!(events, "");
 }
 
+/// What every run in the home folder says, because Dingo cannot make a worktree of it.
+const NO_REPO_AT_HOME: &str = "this is your home folder, not a Git repository";
+
 #[test]
 fn a_session_in_the_home_directory_uses_the_users_own_mcp_servers() {
     let sandbox = Sandbox::new();
@@ -1065,7 +1068,9 @@ fn a_session_in_the_home_directory_uses_the_users_own_mcp_servers() {
     sandbox.write("home/.dingo/mcp.json", mcp);
     fs::remove_dir_all(sandbox.path("repo")).expect("remove repo");
     std::os::unix::fs::symlink(sandbox.path("home"), sandbox.path("repo")).expect("link repo");
-    assert_eq!(sandbox.system_events("opencode"), Vec::<String>::new());
+    let events = sandbox.system_events("opencode");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].contains(NO_REPO_AT_HOME), "{events:?}");
     let report = stdout(&sandbox.dingo(&["doctor"]));
     assert!(!report.contains("not approved"), "{report}");
 }
@@ -1547,7 +1552,8 @@ fn in_the_home_directory_only_claude_leaves_project_settings_out() {
     for (cli, _, _, left_out) in VENDOR_CLIS {
         let (events, log) = sandbox.turn(cli);
         assert_eq!(log.contains(left_out), cli == "claude", "{log}");
-        assert_eq!(events, "");
+        assert_eq!(events.matches("[warning]").count(), 1, "{events}");
+        assert!(events.contains(NO_REPO_AT_HOME), "{events}");
     }
     assert!(sandbox.turn("agy").1.contains("start agy --"));
 }
