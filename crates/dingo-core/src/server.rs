@@ -4969,6 +4969,14 @@ fn notify_root_run_finished(data_dir: &Path, run: &RunRecord) {
     {
         return;
     }
+    // A lead can end its turn while a subagent works. It goes on when that one is done.
+    let goes_on = run.status == RunStatus::Completed
+        && SqliteStore::open(&data_dir.join("state.db"))
+            .and_then(|store| store.has_active_children(&run.id))
+            .unwrap_or(false);
+    if goes_on {
+        return;
+    }
     let summary = run
         .error
         .clone()

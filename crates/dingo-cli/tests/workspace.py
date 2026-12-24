@@ -4356,6 +4356,23 @@ def check_thinking_and_titles(page):
         note = get("#timeline .note")
         expect(note).to_contain_text("Lyra-9 finished")
         expect(note).not_to_contain_text("read_subagent")
+        # What Dingo writes for the agent stays out, and a warning is a sentence.
+        put("completed", 10100, role="system", summary="[workdir changed: /a -> /b; earlier turns compacted, fresh session]")
+        put("text_delta", 10200, role="system", text="[warning] the file changes of this turn cannot be undone: it went on in another directory")
+        refresh(page)
+        expect(note.last).to_contain_text("The agent went on in another folder.")
+        expect(get("#timeline")).not_to_contain_text("workdir changed")
+        # The lead ended its turn, its agent still works: that is not done yet.
+        sign = get(f'.run-row [data-run-state="{run["id"]}"]')
+        before = run["status"], helper["status"]
+        run["status"], helper["status"] = "completed", "running"
+        refresh(page)
+        expect(sign).to_have_text("Waiting")
+        helper["status"] = "completed"
+        refresh(page)
+        expect(sign).not_to_have_text("Waiting")
+        run["status"], helper["status"] = before
+        refresh(page)
         crew = get("#timeline .crew-row")
         expect(crew).to_contain_text("Find the 401 handler")
         crew.click()

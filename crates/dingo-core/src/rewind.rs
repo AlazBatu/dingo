@@ -48,6 +48,8 @@ pub struct TurnRecorder<'a> {
     checkpoint_id: i64,
     turn: Result<OpenTurn, EngineError>,
     finished: bool,
+    /// The turn writes no files, so nobody has to know that it cannot be undone.
+    writes_nothing: bool,
 }
 
 impl<'a> TurnRecorder<'a> {
@@ -87,6 +89,7 @@ impl<'a> TurnRecorder<'a> {
                 checkpoint_id,
                 turn,
                 finished: false,
+                writes_nothing: writes == Writes::Nothing,
             }))
         };
         let turn_seq = match (turn_seq, &newest) {
@@ -158,6 +161,7 @@ impl<'a> TurnRecorder<'a> {
                 "this turn changed files that Dingo keeps no copy of, too large or not readable: {}. Its file changes cannot be undone while they are changed",
                 undo::listed(&without_copy)
             )),
+            Err(_) if self.writes_nothing => None,
             Err(err) => Some(format!("the file changes of this turn cannot be undone: {}", reason(&err))),
         }
     }

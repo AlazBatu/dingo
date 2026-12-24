@@ -40,7 +40,7 @@ pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
         id: COMPACT,
         title: "Shorten a long session",
-        about: "Dingo replaces the history with a summary before your next message. Sooner uses fewer tokens, later keeps more details.",
+        about: "Dingo replaces the history with a summary before your next message. Sooner uses fewer tokens, later keeps more details. Codex decides this itself.",
         switch: false,
         options: &[OptionDef {
             key: "percent",

@@ -13,6 +13,30 @@ const PDF_WIDTH: f32 = 1400.0;
 
 type Result<T> = std::result::Result<T, String>;
 
+/// How this process ends when a document needs more memory than it may have.
+pub const OUT_OF_MEMORY: i32 = 77;
+
+/// Ends this process when it holds more than `limit` bytes. A small file can unpack to
+/// gigabytes, and macOS does not keep a process below a limit.
+pub fn limit_memory(limit: u64) {
+    std::thread::spawn(move || {
+        let (Ok(me), Ok(mut system)) = (sysinfo::get_current_pid(), sysinfo::System::new()) else {
+            return;
+        };
+        loop {
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[me]),
+                true,
+                sysinfo::ProcessRefreshKind::nothing().with_memory(),
+            );
+            if system.process(me).is_some_and(|p| p.memory() > limit) {
+                std::process::exit(OUT_OF_MEMORY);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
 pub fn run(format: &str, path: &Path, part: usize, from: usize) -> Result<Value> {
     match format {
         "office" => office(path),

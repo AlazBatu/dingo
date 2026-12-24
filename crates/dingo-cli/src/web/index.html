@@ -2657,6 +2657,10 @@
       return { mood: 'think', text: 'Starting' };
     }
     var DAY_MS = 86400000;
+    /* A lead can end its turn while its agents work. Dingo wakes it with their results. */
+    function waitsForAgents(run) {
+      return run.status === 'completed' && state.runs.some(function (r) { return r.parent_run_id === run.id && ACTIVE_STATUSES[r.status]; });
+    }
     function runSign(run) {
       if (state.pendingApprovals.some(function (a) { return a.run_id === run.id; }) || openQuestions(run.id).length) return { mood: 'wait', text: 'Needs you', tone: 'need' };
       if (ACTIVE_STATUSES[run.status]) {
@@ -2669,6 +2673,7 @@
           : { mood: 'run', text: 'Working' };
         return { mood: sign.mood, text: sign.text, tone: 'busy' };
       }
+      if (waitsForAgents(run)) return { mood: 'wait', text: 'Waiting', tone: 'busy' };
       var updated = run.updated_at_ms || run.created_at_ms || 0;
       if (run.status === 'failed') return { mood: 'fail', text: 'Failed', tone: 'bad' };
       if (run.status === 'ready_for_merge') return { mood: 'idle', text: 'Ready to merge', tone: 'need' };
@@ -4730,7 +4735,7 @@
       if (!away.from || featureValue('away', '', true) === false) return [];
       var waits = waitingResults().map(function (r) { return r.id; });
       return state.runs.filter(function (r) {
-        return !r.parent_run_id && !ACTIVE_STATUSES[r.status] && (r.updated_at_ms || 0) > away.from && !waits.includes(r.id) && !seenResults().includes(resultKey(r));
+        return !r.parent_run_id && !ACTIVE_STATUSES[r.status] && !waitsForAgents(r) && (r.updated_at_ms || 0) > away.from && !waits.includes(r.id) && !seenResults().includes(resultKey(r));
       }).slice(0, 20);
     }
     function buildAwayRow(run) {
@@ -9187,6 +9192,8 @@
         if (etype === 'completed') {
           var summary = inner.summary ? String(inner.summary).trim() : '';
           var dupPrev = prev && prev.kind === 'text' && prev.text.trim() === summary;
+          /* Dingo tells the agent that its folder changed. The person has no use for it. */
+          if (/^\[workdir changed:/.test(summary)) return;
           if (summary && !dupPrev && (role === 'system' || summary[0] === '[')) {
             items.push({ kind: 'status', text: summary, seq: ev.seq });
           }
@@ -9430,7 +9437,10 @@
         return { icon: bad ? 'close' : 'check', bad: done[2] === 'failed', label: done[1] + (done[2] === 'failed' ? ' failed' : done[2] === 'cancelled' ? ' stopped' : ' finished'), text: summary || 'No summary' };
       }
       var warning = /^\[warning\]\s*([\s\S]+)$/i.exec(text);
-      return warning ? { icon: 'bell', bad: false, label: 'Warning', text: warning[1].trim() } : null;
+      if (!warning) return null;
+      var said = warning[1].trim().replace(/^the file changes of this turn cannot be undone: it went on in another directory$/,
+        'The file changes of this turn cannot be undone. The agent went on in another folder.');
+      return { icon: 'bell', bad: false, label: 'Warning', text: said[0].toUpperCase() + said.slice(1) };
     }
     function messageTime(ms) {
       if (!ms) return '';

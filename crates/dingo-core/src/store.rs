@@ -2501,6 +2501,17 @@ impl SqliteStore {
         }
     }
 
+    /// Whether a subagent of `run_id` still works.
+    pub fn has_active_children(&self, run_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE parent_run_id = ?1
+                 AND status IN ('queued', 'running', 'verifying', 'reviewing'))",
+            [run_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Whether any run in any project is queued, running, verifying, or reviewing.
     pub fn has_active_runs(&self) -> Result<bool, StoreError> {
         let conn = self.lock_conn()?;
@@ -6002,6 +6013,25 @@ pub(crate) mod tests {
             drop(conn);
             drop(store);
             let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn a_lead_has_active_children_until_the_last_one_ends() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.insert_run(&sample_run("lead", 1)).unwrap();
+        assert!(!store.has_active_children("lead").unwrap());
+        for id in ["one", "two"] {
+            let mut child = sample_run(id, 2);
+            child.parent_run_id = Some("lead".to_owned());
+            child.status = RunStatus::Running;
+            store.insert_run(&child).unwrap();
+        }
+        for (id, left) in [("one", true), ("two", false)] {
+            store
+                .transition_run_status(id, RunStatus::Failed, None, None)
+                .unwrap();
+            assert_eq!(store.has_active_children("lead").unwrap(), left);
         }
     }
 
