@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_LIVE_ENTRIES: usize = 500;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB transcript preview guard
@@ -41,6 +41,8 @@ struct ActiveSession {
     started_at: Instant,
     last_speech_at: Instant,
     mic_level: u8,
+    /// Whether the microphone ever delivered a sound.
+    mic_heard: bool,
     sys_level: u8,
     mic_capture: Option<Child>,
     sys_capture: Option<Child>,
@@ -634,6 +636,7 @@ fn spawn_channel(
                         let lvl = val["level"].as_u64().unwrap_or(0).min(100) as u8;
                         if mode == "mic" {
                             active.mic_level = lvl;
+                            active.mic_heard |= lvl > 0;
                         } else {
                             active.sys_level = lvl;
                         }
@@ -701,6 +704,13 @@ fn capture_warning(mic: bool, code: Option<i32>, windows: bool) -> &'static str 
         }
         (false, _) => "Computer sound is not being recorded, only your microphone.",
     }
+}
+
+/// A recorder can run and deliver only silence. Say so while there is time to fix it.
+fn silent_mic_warning(recording: bool, heard: bool, elapsed: Duration) -> Option<&'static str> {
+    (recording && !heard && elapsed > Duration::from_secs(10)).then_some(
+        "No sound from your microphone yet. Check that it is not muted and that your computer uses the right one.",
+    )
 }
 
 /// Both channels can fail in one meeting, so a second warning joins the first.
@@ -800,7 +810,9 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
             "silent_secs": a.last_speech_at.elapsed().as_secs(),
             "mic_level": a.mic_level,
             "sys_level": a.sys_level,
-            "warning": a.warning,
+            "warning": a.warning.as_deref().or_else(|| {
+                silent_mic_warning(a.mic_capture.is_some(), a.mic_heard, a.started_at.elapsed())
+            }),
             "partial_mic": visible_partial_mic,
             "partial_system": a.partial_system,
             "entries": entries,
@@ -1394,6 +1406,7 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
             started_at: now,
             last_speech_at: now,
             mic_level: 0,
+            mic_heard: false,
             sys_level: 0,
             mic_capture: Some(mic_child),
             sys_capture: sys_child,
@@ -1426,7 +1439,7 @@ fn stop_child(child: &mut Child) {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
-        thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1634,6 +1647,15 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_that_stays_silent_is_reported() {
+        let seconds = Duration::from_secs;
+        assert!(silent_mic_warning(true, false, seconds(11)).is_some());
+        assert!(silent_mic_warning(true, false, seconds(3)).is_none());
+        assert!(silent_mic_warning(true, true, seconds(60)).is_none());
+        assert!(silent_mic_warning(false, false, seconds(60)).is_none());
+    }
+
+    #[test]
     fn suppresses_speaker_bleed_in_both_orders_and_keeps_real_mic() {
         let tmp = std::env::temp_dir().join(format!("dingo-meetings-echo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1652,6 +1674,7 @@ mod tests {
             started_at: Instant::now(),
             last_speech_at: Instant::now(),
             mic_level: 0,
+            mic_heard: false,
             sys_level: 0,
             mic_capture: None,
             sys_capture: None,

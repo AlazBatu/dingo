@@ -86,6 +86,10 @@ jobs:
         run: cargo check --manifest-path desktop/Cargo.toml --locked
       - name: Test desktop helpers
         run: cargo test --manifest-path desktop/Cargo.toml --locked
+      - name: Check the sound of the meeting recorder (macOS)
+        if: runner.os == 'macOS'
+        working-directory: desktop/meeting-capture
+        run: swiftc Sources/Sound.swift Checks/main.swift -o "$RUNNER_TEMP/sound-check" && "$RUNNER_TEMP/sound-check"
       # Its sound functions run everywhere, the recorder itself on Windows only.
       - name: Check the meeting recorder for Windows
         shell: bash
