@@ -140,6 +140,12 @@ retry_workflow_state = {"on": False, "retried": False, "pending_graphs": 0}
 uploads = []
 deleted_meetings = []
 pending_approvals = []
+waiting_decisions = []
+features = [dict(id="questions", title="Questions from agents", about="An agent can ask you to choose.", enabled=True, own=False, options=[
+    dict(key="no_answer", title="When you do not answer", value="continue", choices=[
+        dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
+    dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
+])]
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
 fail_maintenance = {"on": False}
@@ -452,6 +458,14 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if path.endswith("/api/features"):
+        if request.method == "POST":
+            change = request.post_data_json
+            part = next(f for f in features if f["id"] == change["id"])
+            part["enabled"] = change.get("enabled", part["enabled"])
+            for option in part["options"]:
+                option["value"] = change.get("options", {}).get(option["key"], option["value"])
+        return route.fulfill(json=dict(features=features))
     if path.endswith("/api/caffeinate"):
         return route.fulfill(json={"active": False, "supported": machine["awake"], "elapsed_secs": 0, "remaining_secs": None})
     if path.endswith("/api/tts"):
@@ -980,7 +994,7 @@ def respond(route):
         data = dict(runs=runs)
     elif path.endswith("/status"):
         data = dict(daemon_running=True, cwd="/work/dingo", permission_mode="auto", git_hash="629a8a8",
-                    pending_approvals=pending_approvals, **status_state)
+                    pending_approvals=pending_approvals, waiting_decisions=waiting_decisions, **status_state)
     elif path.endswith("/config"):
         data = dict(
             workflows=[dict(name="sample", description=workflow["spec"]["description"],
@@ -2809,7 +2823,7 @@ def check_settings_and_mcp(page):
     expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "true")
     expect(get("#settings-nav-general")).to_have_attribute("aria-current", "page")
     expect(get("#settings-nav-general")).to_be_visible()
-    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(10)
+    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(11)
     get("#settings-nav-voice").click()
     expect(get("#settings-pane-voice")).to_be_visible()
     get("#settings-nav-voice").click()
@@ -3405,6 +3419,104 @@ def check_maintenance_scope(page):
     to_chat(page)
 
 
+QUESTION = dict(
+    title="Where should files be converted?", recommended="worker", reversible=False,
+    options=[
+        dict(id="worker", label="In its own process", outcomes={"If a file is damaged": "Only the preview closes"},
+             parts=dict(d="reads the file", w="converts here", p="shows it")),
+        dict(id="inside", label="Inside Dingo", outcomes={"If a file is damaged": "Dingo may stop"},
+             parts=dict(d="converts here", p="shows it")),
+    ],
+    diagram=dict(parts=[dict(id="d", label="Dingo"), dict(id="w", label="Worker"), dict(id="p", label="Preview")],
+                 links=[{"from": "d", "to": "w"}, {"from": "w", "to": "p"}, {"from": "d", "to": "p"}]),
+)
+
+
+def decision(id, kind, body, status):
+    return dict(id=id, run_id="vega", kind=kind, body=body, status=status, answer=None, due_ms=None,
+                created_ms=NOW, resolved_ms=None, owner=dict(name="Vega", project_root="/work/dingo", can_try_both=True))
+
+
+def check_decisions(page):
+    get = page.locator
+    number = get("#count-waiting")
+    before = int(number.text_content() or 0)
+    waiting_decisions.extend([
+        decision(1, "question", QUESTION, "open"),
+        decision(2, "assumption", dict(decided="Reports use A4", because="All others do.", instead="Use Letter"), "assumed"),
+        decision(3, "question", dict(title="Which language?", recommended="en", reversible=True, options=[
+            dict(id="en", label="English"), dict(id="tr", label="Turkish")]), "assumed"),
+    ])
+    refresh(page)
+    # What the agent already did does not count as waiting.
+    expect(number).to_have_text(str(before + 1))
+    page.click("#tab-waiting")
+    card = get('#waiting-list .decision[data-decision="1"]')
+    part = lambda id: card.locator(f'.part[data-part="{id}"]')
+    expect(part("w")).to_have_class(re.compile(r"\bon\b"))
+    # The link past the worker has its own way, so no line crosses a part.
+    boxes = {id: part(id).bounding_box() for id in "dwp"}
+    assert boxes["w"]["y"] > boxes["d"]["y"] + boxes["d"]["height"], boxes
+    card.locator('.choice[data-option="inside"]').click()
+    expect(part("w")).not_to_have_class(re.compile(r"\bon\b"))
+    expect(part("d")).to_contain_text("converts here")
+    expect(card.locator(".outcomes")).to_contain_text("Dingo may stop")
+    part("d").click()
+    card.locator("textarea").fill("Keep it small")
+    # A poll must not take away what is being typed.
+    refresh(page)
+    page.wait_for_timeout(200)
+    expect(card.locator("textarea")).to_have_value("Keep it small")
+    card.get_by_role("button", name="Try two ways").click()
+    card.get_by_role("button", name="Send answer").click()
+    expect(card.get_by_role("status")).to_have_text("Choose a second way first.")
+    card.locator('.choice[data-option="worker"]').click()
+    waiting_decisions.pop(0)
+    card.get_by_role("button", name="Send answer").click()
+    expect(card).to_have_count(0)
+    assert last_post("/api/decisions/1")[1] == dict(
+        action="answer", options=["inside", "worker"], note="", parts=dict(d="Keep it small"))
+    expect(number).to_have_text(str(before) if before else "")
+    made = get('#waiting-list .waiting-row[data-decision="2"]')
+    waiting_decisions.pop(0)
+    made.get_by_role("button", name="Do this instead: Use Letter").click()
+    expect(made).to_have_count(0)
+    assert last_post("/api/decisions/2")[1] == dict(action="answer", note="Use Letter")
+    get("#waiting-list").get_by_role("button", name="Look again").click()
+    late = get('#waiting-list .decision[data-decision="3"]')
+    expect(late.get_by_role("button", name="Keep it")).to_be_visible()
+    late.locator('.choice[data-option="tr"]').click()
+    waiting_decisions.clear()
+    late.get_by_role("button", name="Change it").click()
+    expect(late).to_have_count(0)
+    # A result leaves the list for good once it was looked at.
+    failed = get("#waiting-list .waiting-row").filter(has_text="Orion")
+    failed.get_by_role("button", name="Dismiss").click()
+    expect(failed).to_have_count(0)
+    size = page.viewport_size
+    page.set_viewport_size(dict(width=320, height=800))
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size(size)
+    to_chat(page)
+    posts.clear()
+
+
+def check_features(page):
+    get = page.locator
+    open_settings(page)
+    page.click("#settings-nav-features")
+    expect(get("#feature-questions-wait_minutes")).to_have_count(0)
+    get("#feature-questions-no_answer").select_option("timeout")
+    expect(get("#feature-questions-wait_minutes")).to_be_visible()
+    get("#feature-questions").click()
+    expect(get("#feature-questions")).to_have_attribute("aria-pressed", "false")
+    expect(get("#feature-questions-no_answer")).to_have_count(0)
+    get("#feature-questions").click()
+    expect(get("#feature-questions")).to_be_focused()
+    page.keyboard.press("Escape")
+    posts.clear()
+
+
 def check_routines(page):
     def respond_routines(route):
         req=route.request
@@ -3841,6 +3953,8 @@ def test_workspace():
         check_maintenance_scope(page)
         check_room(page)
         check_routines(page)
+        check_decisions(page)
+        check_features(page)
         check_visible_role_names(page)
         check_agent_faces(page)
         check_bots_and_simple_mode(page)
@@ -4378,7 +4492,10 @@ def test_readable_text():
                     return getComputedStyle(n).color === want;
                 }""", token)
                 assert same, f"{theme}: .{tone} lost {token} in the open group"
-            for tab in ("map", "timeline", "checks", "skills", "memory", "costs"):
+            waiting_decisions[:] = [decision(1, "question", QUESTION, "open"),
+                                    decision(2, "assumption", dict(decided="Reports use A4"), "assumed")]
+            refresh(page)
+            for tab in ("map", "timeline", "checks", "waiting", "skills", "memory", "costs"):
                 page.click(f"#tab-{tab}")
                 audit(tab)
             page.click("#tab-memory")
