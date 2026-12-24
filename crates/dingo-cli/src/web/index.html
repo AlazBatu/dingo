@@ -979,6 +979,7 @@
     .row-head .chev { width: 12px; height: 12px; stroke-width: 1.9; transition: rotate .15s ease-out; }
     .row-head[aria-expanded="true"] > .chev { rotate: 90deg; }
     .row-head .end { flex: none; margin-left: auto; padding-left: 12px; font-size: var(--t2); font-variant-numeric: tabular-nums; }
+    .row-head .turn-time { flex: none; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
     .row-head .end .plus { color: var(--green); } .row-head .end .minus { color: var(--red); }
     .row-head.err .lbl, .row-head.err > .glyph:first-child { color: var(--red); }
     @media (hover: hover) { button.row-head:hover :is(.lbl, .chev) { color: var(--text); } }
@@ -999,6 +1000,7 @@
     .step.err .io-pre.out { color: var(--red); }
     .crew { margin: 4px 0 10px; padding: 4px; border-radius: var(--r2); box-shadow: inset 0 0 0 1px var(--line); }
     .crew-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; padding: 7px 10px 7px 8px; border: 0; border-radius: var(--r1); background: none; text-align: left; }
+    .panel-agents { flex: 1; min-height: 0; padding: 4px 8px; overflow-y: auto; }
     .crew-row strong { font-weight: 500; }
     .crew-row small { margin-left: 8px; color: var(--faint); font: var(--t1) var(--font-mono); }
     .crew-row .task { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--t2); }
@@ -1169,12 +1171,11 @@
     .send-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--ctl); height: var(--ctl); margin-left: 4px; padding: 0; border: 0; border-radius: var(--rf); background: var(--accent); box-shadow: inset 0 1px 0 rgb(255 255 255 / .3), 0 0 0 1px var(--accent-edge); color: var(--on-accent); }
     .send-btn .glyph { width: 16px; height: 16px; stroke-width: 2.9; }
     .send-btn[data-empty="true"] { background: var(--active); box-shadow: none; color: var(--faint); }
-    .stop-btn { display: inline-flex; align-items: center; gap: 8px; flex: none; height: var(--ctl); margin-left: 4px; padding: 0 13px 0 8px; border: 0; border-radius: var(--rf); background: var(--fill); box-shadow: var(--control); font-size: var(--t2); font-weight: 500; }
+    .stop-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; flex: none; min-width: var(--ctl); height: var(--ctl); margin-left: 4px; padding: 0; border: 0; border-radius: var(--rf); background: var(--fill); box-shadow: var(--control); font-size: var(--t2); font-weight: 500; }
     .stop-btn svg { width: 18px; height: 18px; flex: none; fill: currentColor; }
     .stop-btn .rail, .stop-btn .arc, .gauge .rail, .gauge .arc { fill: none; stroke: var(--line-2); stroke-width: 1.6; }
     .stop-btn .arc { stroke: var(--agent, var(--accent)); stroke-dasharray: 28 72; stroke-linecap: round; transform-origin: center; }
-    .stop-btn .clock { min-width: 4ch; color: var(--muted); font-weight: 400; text-align: right; font-variant-numeric: tabular-nums; }
-    .stop-btn.tight { padding: 0 6px; } .stop-btn.tight :is(.word, .clock) { display: none; }
+    .stop-btn .word { padding-right: 13px; } .stop-btn:has(.word:not([hidden])) { padding-left: 8px; }
     .stop-btn[data-state="stopping"] .arc { stroke-dasharray: none; stroke: var(--line-2); }
     @media (hover: hover) { .stop-btn:not(:disabled):hover { background: var(--active); } }
     #dictate-btn[aria-pressed="true"], #room-dictate-btn[aria-pressed="true"] { background: var(--red-soft); color: var(--red); }
@@ -1689,7 +1690,7 @@
     @container (max-width: 360px) { .top { gap: 3px; padding: 0 6px; } .tabs [role="tab"] { padding: 0 6px; } .top-actions { gap: 2px; } .top-actions .btn-secondary, .top-actions .btn-primary { padding: 0 8px; } }
     @container composer (max-width: 480px) {
       .pick-text.wide, .bar-sep, .pick > .glyph:first-child, #pick-pack > .glyph { display: none; }
-      .pick { padding: 0 5px; } #pick-effort { flex-shrink: 0; } .stop-btn .clock { display: none; }
+      .pick { padding: 0 5px; } #pick-effort { flex-shrink: 0; }
     }
     @media (max-width: 980px) {
       .right-pane.wide { width: calc(100vw - 2 * var(--gutter)); }
@@ -2112,6 +2113,7 @@
         </div>
         <div id="subagent-chat-wrap" class="subagent-chat-wrap">
           <div id="subagent-chat-head" class="subagent-chat-head"></div>
+          <div id="panel-agents" class="panel-agents" hidden></div>
           <div id="subagent-chat-scroll" class="pane-scroll">
             <div id="subagent-timeline" class="timeline"></div>
           </div>
@@ -3556,8 +3558,8 @@
       return hasText || hasAtt || hasQuotes;
     }
 
-    /* Stop is its own control. It says what it does, shows how long the turn has
-       run and wears the agent's color, and Send stays next to it for queueing. */
+    /* Stop is its own control in the agent's color, and Send stays next to it for queueing.
+       It needs words only when it stops agents other than the one in this chat. */
     function buildStopButton(btn, onStop) {
       if (!btn || btn.firstChild) return;
       var ring = svgNode('svg', { viewBox: '0 0 18 18', 'aria-hidden': 'true' });
@@ -3566,13 +3568,8 @@
         svgNode('circle', { cx: 9, cy: 9, r: 7.4, class: 'arc', pathLength: 100 }),
         svgNode('rect', { x: 6, y: 6, width: 6, height: 6, rx: 1.5 })
       );
-      btn.append(ring, el('span', 'word', 'Stop'), el('span', 'clock'));
+      btn.append(ring, el('span', 'word'));
       btn.addEventListener('click', onStop);
-    }
-    function clockText(since) {
-      var s = Math.max(0, Math.floor((Date.now() - since) / 1000));
-      var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
-      return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0');
     }
     /* Stopping a lead does not stop the agents it started; they are runs of their own. */
     function workingAgents(runId) {
@@ -3605,23 +3602,37 @@
       var stopping = (busy ? [run] : left).every(function (r) { return state.stopping[r.id]; });
       var bot = botForRun(left.length === 1 ? left[0] : run);
       btn.style.setProperty('--agent', (bot && bot.profile && bot.profile.color) || 'var(--accent)');
-      btn.classList.toggle('tight', typed);
       btn.disabled = stopping;
       btn.dataset.state = stopping ? 'stopping' : 'running';
-      btn.querySelector('.word').textContent = stopping ? 'Stopping' : busy ? 'Stop' : 'Stop ' + (left.length === 1 ? runName(left[0]) : left.length + ' agents');
-      var clock = btn.querySelector('.clock');
-      clock.dataset.since = busy ? turnStart(run, events) : Math.min.apply(null, left.map(function (r) { return r.created_at_ms; }));
-      clock.textContent = clockText(Number(clock.dataset.since));
-      var what = busy ? 'Stop ' + agentName(run) : btn.querySelector('.word').textContent;
+      var what = (stopping ? 'Stopping ' : 'Stop ') + (busy ? agentName(run) : left.length === 1 ? runName(left[0]) : left.length + ' agents');
+      var word = btn.querySelector('.word');
+      word.hidden = busy || typed;
+      word.textContent = word.hidden ? '' : stopping ? 'Stopping' : what;
       btn.setAttribute('aria-label', what);
-      btn.title = busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent is' : 'These agents are') + ' still working.';
+      btn.title = stopping ? what : busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent is' : 'These agents are') + ' still working.';
     }
+    /* How long the work takes so far, next to the last thing that moves in the chat. It counts
+       from the message, so it does not start again with every step. */
+    function paintTurnTime(container, run, events) {
+      var spinning = container.querySelectorAll('.row-head > .spin'), row = spinning.length ? spinning[spinning.length - 1].parentNode : null;
+      var left = run && !ACTIVE_STATUSES[run.status] ? workingAgents(run.id) : [];
+      var since = !run ? 0 : ACTIVE_STATUSES[run.status] ? turnStart(run, events) : left.length ? Math.min.apply(null, left.map(function (r) { return r.created_at_ms; })) : 0;
+      container.querySelectorAll('.turn-time').forEach(function (n) { if (!since || n.parentNode !== row) n.remove(); });
+      if (!row || !since) return;
+      var time = row.querySelector('.turn-time');
+      if (!time) {
+        time = el('span', 'turn-time');
+        (row.querySelector('.sub') || row.querySelector('.lbl')).after(time);
+      }
+      time.dataset.since = since;
+      time.textContent = sinceText(since);
+    }
+    function sinceText(since) { return formatDurationMs(Math.max(0, Math.floor((Date.now() - since) / 1000)) * 1000); }
     setInterval(function () {
       if (document.hidden) return;
       document.querySelectorAll('[data-since]').forEach(function (n) {
         if (n.offsetParent === null) return;
-        var since = Number(n.dataset.since);
-        var next = n.dataset.unit === 's' ? formatDurationMs(Math.floor((Date.now() - since) / 1000) * 1000) : clockText(since);
+        var next = sinceText(Number(n.dataset.since));
         if (n.textContent !== next) n.textContent = next;
       });
     }, 500);
@@ -6701,6 +6712,9 @@
       ink.style.width = on ? on.offsetWidth + 'px' : '0';
       if (on) ink.style.left = on.offsetLeft + 'px';
     }
+    /* Hidden tabs have no size. The highlight gets its place when they show or change width. */
+    var tabSizes = new ResizeObserver(function (seen) { seen.forEach(function (e) { moveInk(e.target); }); });
+    document.querySelectorAll('.tabs').forEach(function (tabs) { tabSizes.observe(tabs); });
 
     /* -------------------------------------------------------------------
        Side panel. Closed until asked for: another agent's conversation, the
@@ -7732,11 +7746,6 @@
       if (!node) {
         node = el('div', 'thinking live');
         var head = rowHead({ busy: true, label: 'Thinking', sub: '' });
-        var time = el('span', 'end');
-        time.dataset.since = t.startedAt;
-        time.dataset.unit = 's';
-        time.textContent = formatDurationMs(Math.floor((Date.now() - t.startedAt) / 1000) * 1000);
-        head.append(time);
         var fold = el('div', 'fold'), inner = el('div');
         inner.append(el('div', 'think'));
         fold.append(inner);
@@ -7789,6 +7798,18 @@
       return next;
     }
 
+    function crewRow(run) {
+      var row = el('button', 'crew-row');
+      row.type = 'button';
+      row.dataset.run = run.id;
+      row.title = 'Open the conversation with ' + runName(run);
+      var who = el('span', 'cut');
+      var route = run.routing || {};
+      who.append(el('strong', '', runName(run)), el('small', '', packRoleLabel(run.role) + ', ' + modelLabel(route.worker || run.worker, route.model)), el('span', 'task', taskSummary(run)));
+      row.append(runAvatar(run, 28), who, stateNode(run));
+      row.addEventListener('click', function () { openAgent(run.id); });
+      return row;
+    }
     /* Agents this session started, where it started them. */
     function buildCrew(runs, keyPrefix) {
       var active = runs.some(function (r) { return ACTIVE_STATUSES[r.status]; });
@@ -7797,16 +7818,7 @@
       }, function (box) {
         var crew = el('div', 'crew');
         runs.forEach(function (run) {
-          var row = el('button', 'crew-row');
-          row.type = 'button';
-          row.dataset.run = run.id;
-          row.title = 'Open the conversation with ' + runName(run);
-          var who = el('span', 'cut');
-          var route = run.routing || {};
-          who.append(el('strong', '', runName(run)), el('small', '', packRoleLabel(run.role) + ', ' + modelLabel(route.worker || run.worker, route.model)), el('span', 'task', taskSummary(run)));
-          row.append(runAvatar(run, 28), who, stateNode(run));
-          row.addEventListener('click', function () { openAgent(run.id); });
-          crew.append(row);
+          crew.append(crewRow(run));
         });
         box.append(crew);
       }, active);
@@ -9461,6 +9473,7 @@
         } });
       }
       reconcile(container, units);
+      paintTurnTime(container, cur, events);
       container.__sig = sig;
       if (scrollEl) {
         if (autoFollow) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -13291,16 +13304,36 @@
     }
 
     function renderSubagentChatHeader(family) {
-      var head = document.getElementById('subagent-chat-head');
-      var sel = family && family.byId[state.mapSelectedId];
-      var alone = !family || family.members.length < 2;
-      document.querySelector('#subagent-chat-wrap .composer').hidden = !sel || sel.id === state.selectedId;
-      document.getElementById('subagent-chat-scroll').hidden = !sel || sel.id === state.selectedId;
-      head.textContent = '';
-      if (sel) document.getElementById('subagent-input').placeholder = 'Message ' + runName(sel);
-      if (!sel || sel.id === state.selectedId) {
-        head.append(el('span', 'grow', alone ? 'No other agents in this session yet.' : 'Pick an agent from the list on the left.'));
+      var head = document.getElementById('subagent-chat-head'), list = document.getElementById('panel-agents');
+      var others = family ? family.members.map(function (m) { return m.run; }).filter(function (r) { return r.id !== state.selectedId; }) : [];
+      var sel = others.find(function (r) { return r.id === state.mapSelectedId; });
+      document.querySelector('#subagent-chat-wrap .composer').hidden = !sel;
+      document.getElementById('subagent-chat-scroll').hidden = !sel;
+      head.hidden = !sel;
+      list.hidden = !!sel;
+      if (!sel) {
+        reconcile(list, others.length ? others.map(function (r) {
+          return { key: r.id, sig: runName(r) + taskSummary(r), build: function () { return crewRow(r); } };
+        }) : [{ key: 'none', sig: '', build: function () { return el('p', 'wf-empty', 'No other agents in this session yet.'); } }]);
         return;
+      }
+      document.getElementById('subagent-input').placeholder = 'Message ' + runName(sel);
+      /* The face and the state follow the run on their own; the buttons keep their focus. */
+      var key = JSON.stringify([sel.id, runName(sel), sel.role, sel.worker, sel.routing, others.length > 1]);
+      if (head.key === key) return;
+      head.key = key;
+      head.textContent = '';
+      if (others.length > 1) {
+        var back = iconButton('icon-btn', 'back');
+        back.setAttribute('aria-label', 'All agents');
+        back.title = 'All agents of this session';
+        back.addEventListener('click', function () {
+          state.mapSelectedId = state.selectedId;
+          renderPanel();
+          var row = list.querySelector('[data-run="' + sel.id + '"]');
+          if (row) row.focus();
+        });
+        head.append(back);
       }
       var who = el('span', 'grow');
       var route = sel.routing || {};

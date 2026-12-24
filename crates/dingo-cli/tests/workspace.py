@@ -2080,7 +2080,11 @@ def check_sent_message(page):
     held = []
     page.route("**/api/runs/vega/events*", lambda route: route.fulfill(json=dict(events=recorded, truncated=False)))
     page.route("**/api/runs/vega/follow", lambda route: held.append(route))
+    # The tabs were hidden on the start screen; the highlight still takes the size of its tab.
+    page.click("#new-session-btn")
+    expect(get("#session-tabs")).to_be_hidden()
     page.click('[data-run-id="vega"]')
+    page.wait_for_function("document.querySelector('#session-tabs .ink').offsetWidth === document.getElementById('tab-chat').offsetWidth")
     expect(get("#timeline")).to_contain_text("Ready.")
     bubble = get("#timeline .msg-user", has_text="Start the next step")
     for accepted in (False, True):
@@ -4535,11 +4539,20 @@ def test_workspace():
         get("#backlog-rail .rail-toggle").filter(has_text="Clear").click()
         expect(get("#main-input")).to_have_value("")
         page.set_viewport_size({"width": 1440, "height": 900})
-        # Stop is its own button with a clock; Send appears next to it once there is text to queue.
+        # Stop is its own button; Send appears next to it once there is text to queue.
         stop, send = get("#main-stop-btn"), get("#main-send-btn")
         expect(stop).to_be_visible()
-        expect(stop).to_contain_text("Stop")
-        expect(stop.locator(".clock")).to_have_text(re.compile(r"^\d+:\d\d"))
+        expect(stop).to_have_text("")
+        expect(stop).to_have_attribute("aria-label", "Stop Alpha")
+        assert stop.bounding_box()["width"] == stop.bounding_box()["height"]
+        # The time of the whole turn stands once, next to the last thing that moves.
+        time = get("#timeline .turn-time")
+        expect(time).to_have_count(1)
+        expect(time).to_have_text(re.compile(r"^(\d+[hms] ?)+$"))
+        assert page.evaluate("""() => {
+          const spinning = [...document.querySelectorAll('#timeline .row-head > .spin')];
+          return spinning[spinning.length - 1].parentNode.contains(document.querySelector('#timeline .turn-time'));
+        }""")
         expect(send).to_be_hidden()
         get("#main-input").fill("next step")
         expect(send).to_be_visible()
@@ -4590,6 +4603,16 @@ def test_workspace():
         expect(get(".run-group.on .run-row.child")).to_have_count(5)
         suffix.locator(".agent-ref").first.click()
         expect(get("#subagent-chat-head")).to_contain_text("Aegis")
+        expect(get(".run-title")).to_have_text("Zephyr")
+        # The panel lists the agents of the session itself and opens one without leaving the chat.
+        get("#subagent-chat-head").get_by_role("button", name="All agents").click()
+        agents = get("#panel-agents .crew-row")
+        expect(agents).to_have_count(5)
+        expect(agents.filter(has_text="Aegis").first).to_be_focused()
+        expect(get("#subagent-input")).to_be_hidden()
+        agents.filter(has_text="Terra").click()
+        expect(get("#subagent-chat-head")).to_contain_text("Terra")
+        expect(get("#panel-agents")).to_be_hidden()
         expect(get(".run-title")).to_have_text("Zephyr")
         page.click("#close-right-btn")
         expect(get("#conn-hash")).to_have_text("629a8a8")
