@@ -195,7 +195,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year + i64::from(month <= 2), month, day)
 }
 
-/// Local timezone offset in seconds at `at_ms`. Non-Unix platforms fall back to UTC.
+/// Local timezone offset in seconds at `at_ms`.
 #[cfg(unix)]
 fn local_offset_seconds(at_ms: i64) -> i32 {
     let secs = at_ms.div_euclid(1000) as libc::time_t;
@@ -209,9 +209,58 @@ fn local_offset_seconds(at_ms: i64) -> i32 {
     i32::try_from(tm.tm_gmtoff).unwrap_or(0)
 }
 
-#[cfg(not(unix))]
+/// Asks Windows for the wall clock at `at_ms`, with the daylight saving rules of that year, and
+/// takes the difference. Falls back to UTC when Windows cannot say.
+#[cfg(windows)]
+fn local_offset_seconds(at_ms: i64) -> i32 {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
+    };
+    let Some(ticks) = filetime_ticks(at_ms) else {
+        return 0;
+    };
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_parts = SYSTEMTIME::default();
+    let mut local_parts = SYSTEMTIME::default();
+    let mut local = FILETIME::default();
+    // SAFETY: every pointer is to a live value of the documented type; a null time zone means
+    // the one the user has set.
+    let is_known = unsafe {
+        FileTimeToSystemTime(&utc, &mut utc_parts) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc_parts, &mut local_parts)
+                != 0
+            && SystemTimeToFileTime(&local_parts, &mut local) != 0
+    };
+    if !is_known {
+        return 0;
+    }
+    let local = u64::from(local.dwHighDateTime) << 32 | u64::from(local.dwLowDateTime);
+    offset_between(ticks, local)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn local_offset_seconds(_at_ms: i64) -> i32 {
     0
+}
+
+/// A Windows file time: steps of 100 ns since 1601, here cut to whole milliseconds.
+#[cfg(any(test, windows))]
+fn filetime_ticks(at_ms: i64) -> Option<u64> {
+    const UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
+    u64::try_from(at_ms.checked_add(UNIX_EPOCH_MS)?)
+        .ok()?
+        .checked_mul(10_000)
+}
+
+/// Seconds from one file time to the other.
+#[cfg(any(test, windows))]
+fn offset_between(utc: u64, local: u64) -> i32 {
+    let ticks = i128::from(local) - i128::from(utc);
+    i32::try_from(ticks / 10_000_000).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -247,6 +296,31 @@ mod tests {
             format_iso8601(1_796_627_553_000, 3 * 3_600),
             "2026-12-07T10:12:33+03:00"
         );
+    }
+
+    #[test]
+    fn windows_file_times_give_the_offset() {
+        // 2026-12-07T07:12:33Z, as `w32tm /ntte` reads it.
+        let utc = filetime_ticks(1_796_627_553_000).unwrap();
+        assert_eq!(utc, 134_411_011_530_000_000);
+        let hour = 36_000_000_000;
+        assert_eq!(offset_between(utc, utc + 3 * hour), 3 * 3_600);
+        assert_eq!(offset_between(utc, utc - 5 * hour - hour / 2), -19_800);
+        assert_eq!(filetime_ticks(i64::MIN), None);
+    }
+
+    /// SQLite asks the operating system on its own, so both have to agree in every season.
+    #[test]
+    fn local_offset_is_the_one_of_the_operating_system() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for at in [1_796_627_553_i64, 1_782_889_200] {
+            let local: i64 = conn
+                .query_row("SELECT unixepoch(?,'unixepoch','localtime')", [at], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(i64::from(local_offset_seconds(at * 1000)), local - at);
+        }
     }
 
     #[test]
