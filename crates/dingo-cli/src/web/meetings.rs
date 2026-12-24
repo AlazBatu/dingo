@@ -5,7 +5,10 @@
 //! directly to a local Markdown file. Intentionally has zero dependency on Dingo
 //! runs, rooms, bots, or inbox so meeting speech can never trigger bot commands.
 
-use super::{dictation::helper_path, json_error, query_param, voice_packs, Command, Stdio};
+use super::{
+    dictation::{helper_command, helper_path},
+    json_error, query_param, voice_packs, Command, Stdio,
+};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -13,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_LIVE_ENTRIES: usize = 500;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB transcript preview guard
@@ -166,7 +169,8 @@ fn is_partial_mic_echo(
 }
 
 impl ActiveSession {
-    fn rewrite_transcript_file(&mut self) {
+    /// Whether the file now holds `entries`. If not, it is as it was before.
+    fn rewrite_transcript_file(&mut self) -> bool {
         let mut body = self.header.clone();
         for e in &self.entries {
             body.push_str(&format!(
@@ -175,11 +179,14 @@ impl ActiveSession {
             ));
         }
         let tmp = self.file_path.with_extension("md.tmp");
-        if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &self.file_path).is_ok() {
-            self.output_file = OpenOptions::new().append(true).open(&self.file_path).ok();
-        } else {
+        // Windows does not replace a file on every disk while it is open.
+        self.output_file = None;
+        let replaced = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &self.file_path).is_ok();
+        if !replaced {
             let _ = fs::remove_file(&tmp);
         }
+        self.output_file = OpenOptions::new().append(true).open(&self.file_path).ok();
+        replaced
     }
 
     fn record_commit(&mut self, is_mic: bool, label: &str, start_secs: f64, text: &str) {
@@ -218,9 +225,10 @@ impl ActiveSession {
                 && (e.start_secs - start_secs).abs() <= ECHO_WINDOW_SECS
                 && is_mic_echo(e.start_secs, &e.text, &snapshot))
         });
-        if self.entries.len() < before {
-            self.rewrite_transcript_file();
-        } else if let Some(file) = self.output_file.as_mut() {
+        if self.entries.len() < before && self.rewrite_transcript_file() {
+            return;
+        }
+        if let Some(file) = self.output_file.as_mut() {
             let _ = writeln!(file, "- **[{ts}] {label}:** {text}");
             let _ = file.flush();
         }
@@ -246,16 +254,15 @@ fn state() -> &'static Arc<Mutex<MeetingState>> {
     STATE.get_or_init(|| Arc::new(Mutex::new(MeetingState::default())))
 }
 
-/// Recording a meeting needs `meeting-capture`, which exists for macOS only.
-pub(super) const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Recording a meeting needs `meeting-capture`, which exists for macOS and Windows.
+pub(super) const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
 fn helper_ok(file_name: &str) -> bool {
-    helper_path(file_name).is_some_and(|path| {
-        Command::new(path)
+    helper_command(file_name).is_some_and(|mut command| {
+        command
             .arg("--check")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
     })
@@ -263,7 +270,7 @@ fn helper_ok(file_name: &str) -> bool {
 
 fn default_output_dir() -> PathBuf {
     let home = crate::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join("Documents/Dingo/Meetings")
+    home.join("Documents").join("Dingo").join("Meetings")
 }
 
 fn config_path(data_dir: &Path) -> PathBuf {
@@ -454,6 +461,7 @@ fn list_recent_files(dir: &Path, search_query: Option<&str>) -> Vec<serde_json::
         .collect()
 }
 
+#[cfg(any(not(windows), test))]
 fn utc_parts(epoch_secs: u64) -> (i64, u32, u32, u64, u64, u64) {
     let days = (epoch_secs / 86_400) as i64;
     let rem = epoch_secs % 86_400;
@@ -491,7 +499,39 @@ fn month_short(m: u32) -> &'static str {
     }
 }
 
-/// Returns `(file_prefix, human_full_date, short_title_stamp)` in local time when available.
+/// Returns `(file_prefix, human_full_date, short_title_stamp)`.
+fn date_labels(
+    (y, m, d): (i64, u32, u32),
+    (hh, mm, ss): (u64, u64, u64),
+) -> (String, String, String) {
+    let mon = month_short(m);
+    (
+        format!("{y:04}-{m:02}-{d:02}_{hh:02}-{mm:02}-{ss:02}"),
+        format!("{d:02} {mon} {y:04} · {hh:02}:{mm:02}"),
+        format!("{d:02} {mon} {hh:02}:{mm:02}"),
+    )
+}
+
+/// Windows has no `date` program, and UTC would put the wrong hour on every meeting.
+#[cfg(windows)]
+fn local_date_labels() -> (String, String, String) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        // SYSTEMTIME: year, month, day of week, day, hour, minute, second, milliseconds.
+        fn GetLocalTime(time: *mut [u16; 8]);
+    }
+    let mut time = [0u16; 8];
+    // SAFETY: `time` has the size and layout of a SYSTEMTIME, which this call only fills.
+    unsafe { GetLocalTime(&mut time) };
+    let [y, m, _, d, hh, mm, ss, _] = time;
+    date_labels(
+        (y.into(), m.into(), d.into()),
+        (hh.into(), mm.into(), ss.into()),
+    )
+}
+
+/// Local time when `date` is available.
+#[cfg(not(windows))]
 fn local_date_labels() -> (String, String, String) {
     if let Ok(out) = Command::new("date")
         .arg("+%Y-%m-%d_%H-%M-%S|%d %b %Y · %H:%M|%d %b %H:%M")
@@ -511,22 +551,16 @@ fn local_date_labels() -> (String, String, String) {
             }
         }
     }
-    let secs = SystemTime::now()
+    let secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let (y, m, d, hh, mm, ss) = utc_parts(secs);
-    let mon = month_short(m);
-    (
-        format!("{y:04}-{m:02}-{d:02}_{hh:02}-{mm:02}-{ss:02}"),
-        format!("{d:02} {mon} {y:04} · {hh:02}:{mm:02}"),
-        format!("{d:02} {mon} {hh:02}:{mm:02}"),
-    )
+    date_labels((y, m, d), (hh, mm, ss))
 }
 
 struct ChannelSpec<'a> {
     capture_bin: &'a Path,
-    asr_bin: &'a Path,
     mode: &'static str,
     channel_label: &'static str,
     lang: &'a str,
@@ -542,7 +576,12 @@ fn spawn_channel(
     let channel_label = spec.channel_label;
     let mut capture = Command::new(spec.capture_bin)
         .args(["--mode", mode])
-        .stdin(Stdio::null())
+        // The Windows recorder records until its stdin closes, see `stop_child`.
+        .stdin(if cfg!(windows) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -553,7 +592,10 @@ fn spawn_channel(
         .take()
         .ok_or_else(|| format!("Missing stdout pipe for {mode} capture"))?;
 
-    let mut asr_cmd = Command::new(spec.asr_bin);
+    let Some(mut asr_cmd) = helper_command("dictation-tinyasr") else {
+        let _ = capture.kill();
+        return Err(format!("Missing speech helper for {mode}"));
+    };
     asr_cmd.args(["--stream", "--lang", spec.lang]);
     if mode == "system" {
         asr_cmd.arg("--diarize");
@@ -564,7 +606,6 @@ fn spawn_channel(
     let mut asr = asr_cmd
         .stdin(Stdio::from(capture_out))
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| {
             let _ = capture.kill();
@@ -641,6 +682,23 @@ fn spawn_channel(
     Ok((capture, handle))
 }
 
+/// What to tell the user when a recorder ended by itself. Code 6 means that the system denied it.
+fn capture_warning(mic: bool, code: Option<i32>, windows: bool) -> &'static str {
+    match (mic, code == Some(6)) {
+        (true, true) if windows => {
+            "Microphone access is off. In Windows Settings, under Privacy & security > Microphone, let desktop apps access your microphone."
+        }
+        (true, true) => {
+            "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
+        }
+        (true, false) => "Your microphone is not being recorded. Check that it is connected.",
+        (false, true) if !windows => {
+            "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings."
+        }
+        (false, _) => "Computer sound is not being recorded, only your microphone.",
+    }
+}
+
 pub(super) fn status(data_dir: &Path, query: &str) -> String {
     let search_q = query_param(query, "q");
     let cfg = load_config(data_dir);
@@ -662,6 +720,8 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
         Some("app")
     } else if !asr_ok {
         Some("language")
+    } else if cfg!(windows) && !capture_ok {
+        Some("device")
     } else {
         None
     };
@@ -676,22 +736,15 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     if let Some(active) = guard.active.as_mut() {
         if let Some(child) = active.mic_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                let msg = if exit.code() == Some(6) {
-                    "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
-                } else {
-                    "Microphone capture stopped unexpectedly."
-                };
-                active.warning = Some(msg.to_owned());
+                active.warning = Some(capture_warning(true, exit.code(), cfg!(windows)).to_owned());
                 active.mic_capture = None;
             }
         }
         if let Some(child) = active.sys_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                if exit.code() == Some(6) && active.warning.is_none() {
-                    active.warning = Some(
-                        "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings."
-                            .to_owned(),
-                    );
+                if active.warning.is_none() {
+                    active.warning =
+                        Some(capture_warning(false, exit.code(), cfg!(windows)).to_owned());
                 }
                 active.sys_capture = None;
             }
@@ -751,6 +804,19 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     .to_string()
 }
 
+/// `fs::canonicalize` answers `\\?\C:\Users` on Windows. Explorer does not open that, and it
+/// is not what a person would call the folder.
+fn plain_path(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    match rest.strip_prefix(r"UNC\") {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        None => path,
+    }
+}
+
 fn resolve_meeting_file(
     output_dir: &Path,
     name: &str,
@@ -776,7 +842,20 @@ fn resolve_meeting_file(
             json_error("Transcript file is outside meetings folder"),
         ));
     }
-    Ok((base, resolved))
+    Ok((plain_path(base), plain_path(resolved)))
+}
+
+/// Whether the meeting in `resolved`, from `resolve_meeting_file`, is being recorded right now.
+fn is_recording(resolved: &Path) -> bool {
+    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .active
+        .as_ref()
+        .is_some_and(|active| is_same_file(&active.file_path, resolved))
+}
+
+fn is_same_file(path: &Path, resolved: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|path| plain_path(path) == resolved)
 }
 
 pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
@@ -811,25 +890,65 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
     )
 }
 
+/// Windows PowerShell comes with every Windows and can show the folder dialog. The invisible owner
+/// is on top because a window of a background program opens behind Dingo otherwise. The answer
+/// goes out as UTF-8 bytes: the code page of the console would lose letters such as `ş`.
+#[cfg(windows)]
+const PICK_FOLDER: &str = "$ErrorActionPreference = 'Stop'; \
+Add-Type -AssemblyName System.Windows.Forms; \
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
+$dialog.Description = 'Choose Meetings folder'; \
+$dialog.SelectedPath = $env:DINGO_MEETINGS_FOLDER; \
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }; \
+if ($dialog.ShowDialog($owner) -eq 'OK') { \
+$bytes = [Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath); \
+[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length) }";
+
+#[cfg(windows)]
+fn powershell(script: &str) -> Command {
+    let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut command =
+        Command::new(Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    command.args(["-NoProfile", "-STA", "-Command", script]);
+    command
+}
+
+#[cfg(windows)]
+fn folder_dialog(current: &Path) -> Command {
+    let mut command = powershell(PICK_FOLDER);
+    command.env("DINGO_MEETINGS_FOLDER", current);
+    command
+}
+
+#[cfg(not(windows))]
+fn folder_dialog(_current: &Path) -> Command {
+    let mut command = Command::new("osascript");
+    command.args([
+        "-e",
+        r#"POSIX path of (choose folder with prompt "Choose Meetings folder")"#,
+    ]);
+    command
+}
+
 pub(super) fn pick_folder(data_dir: &Path) -> (u16, String) {
-    if !cfg!(target_os = "macos") {
+    if !SUPPORTED {
         return (
             501,
-            json_error("Native folder picker is supported on macOS"),
+            json_error("Native folder picker is supported on macOS and Windows"),
         );
     }
-    let out = match Command::new("osascript")
-        .args([
-            "-e",
-            r#"POSIX path of (choose folder with prompt "Choose Meetings folder")"#,
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
+    let current = fs::canonicalize(load_config(data_dir).output_dir)
+        .map(plain_path)
+        .unwrap_or_default();
+    let out = match folder_dialog(&current).stdin(Stdio::null()).output() {
         Ok(o) => o,
         Err(e) => return (500, json_error(&format!("Cannot open folder picker: {e}"))),
     };
     if !out.status.success() {
+        // `osascript` fails when the user cancels, PowerShell only when there was no dialog.
+        if cfg!(windows) {
+            return (500, json_error("Cannot open folder picker"));
+        }
         return (200, serde_json::json!({"cancelled": true}).to_string());
     }
     let chosen = String::from_utf8_lossy(&out.stdout)
@@ -847,33 +966,60 @@ pub(super) fn pick_folder(data_dir: &Path) -> (u16, String) {
     (200, status(data_dir, ""))
 }
 
+/// Explorer reads its command line itself and wants the quotes around the path only.
+#[cfg(any(windows, test))]
+fn explorer_select(file: &Path) -> String {
+    format!("/select,\"{}\"", file.display())
+}
+
+/// Opens the folder in Finder or Explorer, with `path` selected when it is a file.
+fn reveal_command(path: &Path, is_file: bool) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("explorer");
+        if is_file {
+            command.raw_arg(explorer_select(path));
+        } else {
+            command.arg(path);
+        }
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("open");
+        if is_file {
+            command.arg("-R");
+        }
+        command.arg(path);
+        command
+    }
+}
+
 pub(super) fn reveal(data_dir: &Path, body: &str) -> (u16, String) {
+    if !SUPPORTED {
+        return (
+            501,
+            json_error("Showing the folder is supported on macOS and Windows"),
+        );
+    }
     let cfg = load_config(data_dir);
     let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
-    let target = if let Some(name) = parsed["name"].as_str().filter(|s| !s.is_empty()) {
+    let (path, is_file) = if let Some(name) = parsed["name"].as_str().filter(|s| !s.is_empty()) {
         match resolve_meeting_file(&cfg.output_dir, name) {
-            Ok((_, resolved)) => (true, resolved),
+            Ok((_, resolved)) => (resolved, true),
             Err(err) => return err,
         }
     } else {
         let _ = fs::create_dir_all(&cfg.output_dir);
-        (false, cfg.output_dir)
+        let folder = fs::canonicalize(&cfg.output_dir).map(plain_path);
+        (folder.unwrap_or(cfg.output_dir), false)
     };
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("open");
-        if target.0 {
-            cmd.arg("-R");
-        }
-        let _ = cmd
-            .arg(&target.1)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = target;
+    let _ = reveal_command(&path, is_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
     (200, serde_json::json!({"ok": true}).to_string())
 }
 
@@ -893,18 +1039,11 @@ pub(super) fn rename_meeting(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    {
-        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .active
-            .as_ref()
-            .is_some_and(|a| a.file_path == resolved)
-        {
-            return (
-                409,
-                json_error("Stop recording before renaming this meeting"),
-            );
-        }
+    if is_recording(&resolved) {
+        return (
+            409,
+            json_error("Stop recording before renaming this meeting"),
+        );
     }
     let Ok(content) = fs::read_to_string(&resolved) else {
         return (500, json_error("Cannot read transcript file"));
@@ -975,18 +1114,11 @@ pub(super) fn delete_meeting(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    {
-        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .active
-            .as_ref()
-            .is_some_and(|a| a.file_path == resolved)
-        {
-            return (
-                409,
-                json_error("Stop recording before deleting this meeting"),
-            );
-        }
+    if is_recording(&resolved) {
+        return (
+            409,
+            json_error("Stop recording before deleting this meeting"),
+        );
     }
     if let Err(e) = fs::remove_file(&resolved) {
         return (500, json_error(&format!("Cannot delete meeting: {e}")));
@@ -1121,17 +1253,20 @@ pub(super) fn update_settings(data_dir: &Path, body: &str) -> (u16, String) {
 
 pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
     if !SUPPORTED {
-        return (501, json_error("Meetings can be recorded on macOS only"));
+        return (
+            501,
+            json_error("Meetings can be recorded on macOS and Windows only"),
+        );
     }
     let Some(capture_bin) = helper_path("meeting-capture") else {
         return (503, json_error("Meeting capture helper is unavailable"));
     };
-    let Some(asr_bin) = helper_path("dictation-tinyasr") else {
+    if helper_path("dictation-tinyasr").is_none() {
         return (
             503,
             json_error("Install a speech language in Settings → Voice first"),
         );
-    };
+    }
 
     let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
     let mut cfg = load_config(data_dir);
@@ -1196,7 +1331,6 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
     let (mic_child, mic_handle) = match spawn_channel(
         ChannelSpec {
             capture_bin: &capture_bin,
-            asr_bin: &asr_bin,
             mode: "mic",
             channel_label: "You",
             lang: &cfg.lang,
@@ -1212,7 +1346,6 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
     let sys_child = match spawn_channel(
         ChannelSpec {
             capture_bin: &capture_bin,
-            asr_bin: &asr_bin,
             mode: "system",
             channel_label: "Others",
             lang: &cfg.lang,
@@ -1255,21 +1388,25 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
     (200, status(data_dir, ""))
 }
 
+/// Asks a recorder to end, so that the last words still reach the transcript.
 fn stop_child(child: &mut Child) {
     #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        for _ in 0..20 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(std::time::Duration::from_millis(50));
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Windows has no such signal. Its recorder ends when stdin closes, after it passed on what
+    // speech recognition has not read yet, which takes longer on a slow computer.
+    #[cfg(not(unix))]
+    drop(child.stdin.take());
+    let tries = if cfg!(windows) { 100 } else { 20 };
+    for _ in 0..tries {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
         }
+        thread::sleep(std::time::Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1322,6 +1459,101 @@ mod tests {
         assert_eq!(format_mm_ss(125.9), "02:05");
         assert_eq!(utc_parts(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(utc_parts(1_766_350_000), (2025, 12, 21, 20, 46, 40));
+    }
+
+    #[test]
+    fn dates_have_the_same_shape_on_every_system() {
+        assert_eq!(
+            date_labels((2026, 12, 4), (9, 5, 7)),
+            (
+                "2026-12-04_09-05-07".to_owned(),
+                "04 Dec 2026 · 09:05".to_owned(),
+                "04 Dec 09:05".to_owned()
+            )
+        );
+        let (prefix, long, short) = local_date_labels();
+        assert_eq!(
+            (prefix.len(), long.chars().count(), short.len()),
+            (19, 19, 12)
+        );
+    }
+
+    #[test]
+    fn paths_are_the_ones_a_person_and_explorer_know() {
+        for (from, to) in [
+            (r"\\?\C:\Users\Ayşe\Meetings", r"C:\Users\Ayşe\Meetings"),
+            (r"\\?\UNC\server\team\Meetings", r"\\server\team\Meetings"),
+            (r"\\?\Volume{1}\Meetings", r"\\?\Volume{1}\Meetings"),
+            ("/Users/ayse/Meetings", "/Users/ayse/Meetings"),
+        ] {
+            assert_eq!(plain_path(PathBuf::from(from)), PathBuf::from(to));
+        }
+        assert_eq!(
+            explorer_select(Path::new(r"C:\My Meetings\a.md")),
+            r#"/select,"C:\My Meetings\a.md""#
+        );
+    }
+
+    #[test]
+    fn a_meeting_being_recorded_is_found_by_its_full_path() {
+        let tmp =
+            std::env::temp_dir().join(format!("dingo-meetings-active-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("now.md"), "# Now\n").unwrap();
+        // The folder in the settings is rarely the path that the system answers.
+        let output_dir = tmp.join("sub").join("..");
+        let (_, resolved) = resolve_meeting_file(&output_dir, "now.md").unwrap();
+        assert!(!is_recording(&resolved));
+        assert!(is_same_file(&output_dir.join("now.md"), &resolved));
+        assert!(!is_same_file(&output_dir.join("other.md"), &resolved));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn warnings_name_the_settings_of_the_system() {
+        for mic in [true, false] {
+            for code in [None, Some(5), Some(6)] {
+                assert!(!capture_warning(mic, code, true).contains("System Settings"));
+            }
+            assert!(capture_warning(mic, Some(6), false).contains("System Settings"));
+        }
+        assert!(capture_warning(true, Some(6), true).contains("Privacy & security > Microphone"));
+        assert!(!capture_warning(true, Some(5), true).contains("Privacy"));
+    }
+
+    /// `sort` prints when its input ends, as the recorder passes on the last words.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_lets_the_recorder_finish() {
+        use std::io::Read;
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let mut child = Command::new(Path::new(&system).join(r"System32\sort.exe"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "last words").unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stop_child(&mut child);
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).unwrap();
+        assert_eq!(text.trim(), "last words");
+    }
+
+    /// Nobody can click a dialog in a test, but a typing mistake in the script shows here.
+    #[cfg(windows)]
+    #[test]
+    fn the_folder_dialog_script_is_valid() {
+        let output = powershell("$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [void][ScriptBlock]::Create($env:SCRIPT); [void](New-Object System.Windows.Forms.Form -Property @{ TopMost = $true })")
+            .env("SCRIPT", PICK_FOLDER)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -1453,6 +1685,18 @@ mod tests {
         assert!(disk.contains("- **[00:08] Speaker 2:** Alpha var."));
         assert!(disk.contains("sürüm tarihini haftaya mı alıyoruz?"));
         assert!(disk.contains("- **[00:20] Mic:** Tamam."));
+
+        // When the file cannot be replaced, the new line is still added to it.
+        fs::create_dir(path.with_extension("md.tmp")).unwrap();
+        session.record_commit(true, "Mic", 40.0, "Bütçeyi cuma günü tekrar konuşalım.");
+        session.record_commit(
+            false,
+            "Speaker 1",
+            40.2,
+            "Bütçeyi cuma günü tekrar konuşalım.",
+        );
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("- **[00:40] Speaker 1:** Bütçeyi cuma"));
 
         // Live partial echo suppression.
         assert!(is_partial_mic_echo(

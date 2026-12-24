@@ -167,6 +167,7 @@ cargo fmt --manifest-path desktop/scripts/prepare-sidecar/Cargo.toml -- --check
 cargo check --manifest-path desktop/Cargo.toml
 cargo test --manifest-path desktop/Cargo.toml
 cargo test --manifest-path desktop/scripts/prepare-sidecar/Cargo.toml
+cargo test --manifest-path desktop/meeting-capture-win/Cargo.toml
 ```
 
 ## Current limits
@@ -174,8 +175,10 @@ cargo test --manifest-path desktop/scripts/prepare-sidecar/Cargo.toml
 - No code signing, notarization or auto-update yet.
 - The Linux packages are built and smoke-tested in CI, but nobody has used the
   app on a real Linux computer yet.
-- Speech recognition ships with the macOS and Windows apps, recording of
-  meetings with the macOS app only.
+- Speech recognition and recording of meetings ship with the macOS and Windows
+  apps, not with the Linux packages.
+- The Windows recorder (`meeting-capture-win`) hears what the default output
+  device plays. A call on another device is not recorded.
 - The web UI itself lives in `crates/dingo-cli/src/web/index.html` and is
   maintained separately; this crate only ships the startup/retry surface.
 - Native menu extras, tray icon, deep links and protocol handlers are not

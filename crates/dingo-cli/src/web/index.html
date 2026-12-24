@@ -19179,7 +19179,7 @@
       return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
     }
     function folderBasename(p) {
-      var parts = String(p || '').replace(/\/+$/, '').split('/').filter(Boolean);
+      var parts = String(p || '').split(/[\\/]/).filter(Boolean);
       return parts.length ? parts[parts.length - 1] : 'Meetings';
     }
 
@@ -19589,14 +19589,16 @@
         var warnText = el('div', 'settings-row-text');
         // Only a missing language can be fixed in the settings.
         var why = data.blocked_by === 'platform'
-          ? ['Recording works on macOS only', 'Dingo cannot record meetings on this computer yet. Dictation and saved meetings work.']
+          ? ['Recording works on macOS and Windows only', 'Dingo cannot record meetings on this computer yet. You can still read saved meetings.']
           : data.blocked_by === 'app'
             ? ['Recording needs the desktop app', 'This is the command line version of Dingo, which has no recorder.']
+          : data.blocked_by === 'device'
+            ? ['No microphone or speakers found', 'Connect a microphone or a headset, then open Meetings again.']
             : ['Speech language required', 'Install a speech language in Settings → Voice to transcribe meetings locally.'];
         warnText.appendChild(el('span', 'settings-row-title', why[0]));
         warnText.appendChild(el('span', 'settings-row-desc', why[1]));
         warnRow.appendChild(warnText);
-        if (data.blocked_by !== 'platform' && data.blocked_by !== 'app') {
+        if (['platform', 'app', 'device'].indexOf(data.blocked_by) < 0) {
           var warnCtrl = el('div', 'settings-row-control');
           var openVoice = el('button', 'btn-primary', 'Open Voice settings');
           openVoice.type = 'button';
@@ -19612,7 +19614,7 @@
         var liveHead = el('div', 'meetings-doc-head');
         var liveInfo = el('div', 'meetings-title-wrap');
         liveInfo.appendChild(el('h3', '', active.title || 'Live meeting'));
-        liveInfo.appendChild(el('p', 'meetings-doc-meta', 'Recording privately on your Mac · Speech never triggers bots'));
+        liveInfo.appendChild(el('p', 'meetings-doc-meta', 'Recording privately on this computer · Speech never triggers bots'));
         liveHead.appendChild(liveInfo);
 
         var meters = el('div', 'meetings-meters');
@@ -19868,6 +19870,7 @@
       var wordsBtn = document.getElementById('meeting-words-btn');
       var folderPick = document.getElementById('meeting-folder-pick');
       var folderReveal = document.getElementById('meeting-folder-reveal');
+      if (folderReveal && !IS_MAC) folderReveal.textContent = 'Explorer';
       var searchEl = document.getElementById('meeting-search-input');
       var readerEl = document.getElementById('meetings-reader');
 

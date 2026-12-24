@@ -385,6 +385,21 @@ def check_speech_helper(sidecar: Path) -> str | None:
     return helper.name
 
 
+def check_meeting_recorder(sidecar: Path) -> str | None:
+    """The macOS and Windows apps ship the recorder. It refuses arguments it does not know with 4,
+    with or without a sound device, which a placeholder cannot do."""
+    if sys.platform not in ("darwin", "win32"):
+        return None
+    helper = sidecar.with_name("meeting-capture" + (".exe" if os.name == "nt" else ""))
+    if not helper.is_file():
+        raise SmokeFailure(f"meeting recorder not packaged: {helper}")
+    with temp_dir("meeting-recorder") as home:
+        result = run_command([str(helper), "--mode", "none"], clean_env(home, path_value=helper.parent), home, check=False)
+    if result.returncode != 4:
+        raise SmokeFailure(f"meeting recorder: expected exit code 4, got {result.returncode}: {result.stderr}")
+    return helper.name
+
+
 def smoke_sidecar(binary: Path, package_roots: list[str]) -> str:
     if package_roots:
         checked = []
@@ -398,9 +413,10 @@ def smoke_sidecar(binary: Path, package_roots: list[str]) -> str:
             rel = sidecar.relative_to(root) if sidecar.is_relative_to(root) else sidecar
             check_sidecar_binary(sidecar, f"packaged sidecar {rel}")
             checked.append(str(rel))
-            helper = check_speech_helper(sidecar)
-            if helper:
-                checked.append(helper)
+            for check_helper in (check_speech_helper, check_meeting_recorder):
+                helper = check_helper(sidecar)
+                if helper:
+                    checked.append(helper)
         return "verified packaged sidecar(s): " + ", ".join(checked)
 
     with temp_dir("staged-package") as package:

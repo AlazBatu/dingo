@@ -2910,12 +2910,25 @@ def check_settings_and_mcp(page):
 
     page.route("**/api/meetings", without_recorder)
     get("#tab-meetings").click()
-    expect(get("#meetings-reader")).to_contain_text("Recording works on macOS only")
+    expect(get("#meetings-reader")).to_contain_text("Recording works on macOS and Windows only")
     expect(get("#meetings-reader")).not_to_contain_text("Speech language required")
     expect(get("#meetings-reader").get_by_role("button", name="Open Voice settings")).to_have_count(0)
     for control in ("meeting-toggle-btn", "meeting-title-input", "meeting-lang-select", "meeting-folder-pick", "meeting-folder-reveal"):
         expect(get(f"#{control}")).to_be_hidden()
     page.unroute("**/api/meetings", without_recorder)
+    # A Windows computer without a sound device has a language, so the page must not ask for one.
+    def without_device(route):
+        route.fulfill(json={"available": False, "blocked_by": "device", "active": None, "recent_files": [],
+                            "output_dir": "C:\\Users\\Test\\Team notes",
+                            "installed_languages": [{"code": "tr", "label": "Turkish (tr)"}]})
+
+    page.route("**/api/meetings", without_device)
+    get("#tab-chat").dispatch_event("click")
+    get("#tab-meetings").click()
+    expect(get("#meetings-reader")).to_contain_text("No microphone or speakers found")
+    expect(get("#meetings-reader").get_by_role("button", name="Open Voice settings")).to_have_count(0)
+    expect(get("#meeting-folder-label")).to_have_text("Team notes")
+    page.unroute("**/api/meetings", without_device)
     get("#tab-chat").dispatch_event("click")
 
     get("#tab-meetings").click()
