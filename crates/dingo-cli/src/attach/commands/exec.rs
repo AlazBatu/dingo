@@ -1330,24 +1330,36 @@ pub(crate) fn execute_input_action(
 /// takes one turn at a time.
 fn follow(state: &mut AttachState, run_id: String, prompt: String, writer: &mut LocalStream) {
     let plan = std::mem::take(&mut state.plan_first);
-    let prompt = if plan {
+    let message = if plan {
         format!("{PLAN_DIRECTIVE}{prompt}")
     } else {
-        prompt
+        prompt.clone()
     };
     if state.active_run_ids.contains(&run_id) {
-        state.queue_message(&run_id, prompt);
-        return;
+        state.queue_message(&run_id, message);
+    } else if !send_follow(state, &run_id, &message, writer) && state.input_buf.is_empty() {
+        // The person just wrote it in this box, so it goes back there.
+        state.input_buf.set_text(prompt);
+        state.plan_first = plan;
     }
-    let plan = strip_directives(&prompt).1;
-    let no_review = plan
-        || state.run(&run_id).is_some_and(|run| {
+}
+
+/// Sends `prompt` to an idle session. Returns `false` when it did not leave this window; the
+/// caller still has the text then.
+pub(crate) fn send_follow(
+    state: &mut AttachState,
+    run_id: &str,
+    prompt: &str,
+    writer: &mut LocalStream,
+) -> bool {
+    let no_review = strip_directives(prompt).1
+        || state.run(run_id).is_some_and(|run| {
             matches!(
                 dingo_core::role_id_for_name(&run.role_name).as_str(),
                 "alpha" | "scout"
             )
         });
-    let (expanded, attached) = expand_prompt_references(&state.project_root, &prompt);
+    let (expanded, attached) = expand_prompt_references(&state.project_root, prompt);
     // The same id for a second try, so that the daemon never takes one message twice.
     let message_id = match state.pending_follow_id.take() {
         Some((run, text, id)) if run == run_id && text == prompt => id,
@@ -1356,24 +1368,23 @@ fn follow(state: &mut AttachState, run_id: String, prompt: String, writer: &mut 
     let sent = state.send_or_warn(
         writer,
         &ClientRequest::FollowOnce {
-            run_id: run_id.clone(),
+            run_id: run_id.to_owned(),
             message_id: message_id.clone(),
             prompt: expanded,
             no_review,
         },
     );
     if !sent {
-        if state.input_buf.is_empty() {
-            state.input_buf.set_text(strip_directives(&prompt).0);
-            state.plan_first = plan;
-        }
-        state.pending_follow_id = Some((run_id, prompt, message_id));
-        return;
+        state.pending_follow_id = Some((run_id.to_owned(), prompt.to_owned(), message_id));
+        return false;
     }
-    let entries = state.buffers.entry(run_id).or_default();
-    entries.push(ChatEntry::User(prompt));
+    state.unconfirmed = Some((run_id.to_owned(), prompt.to_owned()));
+    let entries = state.buffers.entry(run_id.to_owned()).or_default();
+    entries.push(ChatEntry::User(prompt.to_owned()));
     if !attached.is_empty() {
         entries.push(info(format!("Attached {}", attached.join(", "))));
     }
+    state.transcript_version = state.transcript_version.wrapping_add(1);
     state.auto_scroll = true;
+    true
 }

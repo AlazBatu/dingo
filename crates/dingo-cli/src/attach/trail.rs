@@ -294,14 +294,17 @@ fn steps_summary(steps: &[ChatEntry]) -> Option<Line<'static>> {
             _ => None,
         })
         .collect();
-    // Reading one file twice is still one file.
     let count = |kind: StepKind| {
-        calls
+        let labels = calls
             .iter()
             .filter(|step| step.kind == kind)
-            .map(|step| step.label.as_str())
-            .collect::<HashSet<_>>()
-            .len()
+            .map(|step| step.label.as_str());
+        // Reading one file twice is still one file, but a command that ran twice ran twice.
+        if matches!(kind, StepKind::Read | StepKind::Change) {
+            labels.collect::<HashSet<_>>().len()
+        } else {
+            labels.count()
+        }
     };
     let parts: Vec<String> = [
         (StepKind::Read, "file read", "files read"),
@@ -607,6 +610,16 @@ mod tests {
         let closed = rows(&entries, &[], false);
         assert_eq!(closed.len(), 1);
         assert!(closed[0].ends_with("1 file read, 1 command run, 1 failed"));
+
+        let mut twice = entries.clone();
+        call(
+            &mut twice,
+            "Bash",
+            serde_json::json!({"command": "pytest -q"}),
+        );
+        result(&mut twice, "Bash", "ok", false);
+        let counted = rows(&twice, &[], false);
+        assert!(counted[0].contains("2 commands run"), "{counted:?}");
 
         let open = rows(&entries, &[], true).join("\n");
         assert!(open.contains("✓ Read src/queue.py"), "{open}");

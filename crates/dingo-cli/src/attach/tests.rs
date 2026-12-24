@@ -3469,3 +3469,143 @@ fn the_start_screen_keeps_the_end_of_a_long_path() {
         "{shown}"
     );
 }
+
+fn ask_for(state: &mut AttachState, writer: &mut LocalStream, id: &str, run: &str, input: &str) {
+    let mut request = approval_request(id, run, "bash: x");
+    request.input_preview = input.to_owned();
+    state.apply_server_message(ServerMessage::ApprovalRequested { request }, writer);
+}
+
+#[test]
+fn a_long_request_has_to_be_read_before_it_can_be_allowed() {
+    let (mut state, mut writer, mut reader) =
+        window(vec![run_with("r1", "Push it", RunStatus::Running)]);
+    let command: Vec<String> = (0..40).map(|n| format!("echo {n}")).collect();
+    let input = serde_json::json!({ "command": format!("{}\nrm -rf /", command.join("\n")) });
+    ask_for(&mut state, &mut writer, "a1", "r1", &input.to_string());
+    let shown = screen(&mut state, 90, 24);
+    assert!(
+        shown.contains("Lines 1 to 12 of 42") && !shown.contains("rm -rf /"),
+        "{shown}"
+    );
+    let mut pages = 0;
+    while state.approval_rest > 0 {
+        open_guard(&mut state);
+        press(&mut state, &mut writer, KeyCode::Enter);
+        screen(&mut state, 90, 24);
+        pages += 1;
+        assert!(pages < 10);
+    }
+    assert!(
+        actions(&mut reader).is_empty(),
+        "turning a page allows nothing"
+    );
+    assert!(screen(&mut state, 90, 24).contains("rm -rf /"));
+    // The last page has its own moment too.
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(actions(&mut reader).is_empty());
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(matches!(
+        &actions(&mut reader)[..],
+        [ClientRequest::Approve { approved: true, .. }]
+    ));
+}
+
+#[test]
+fn a_request_that_moves_up_starts_with_its_own_moment() {
+    let runs = vec![
+        run_with("r1", "One", RunStatus::Running),
+        run_with("r2", "Two", RunStatus::Running),
+    ];
+    let mut ended = runs[0].clone();
+    ended.status = RunStatus::Failed;
+    let (mut state, mut writer, mut reader) = window(runs);
+    ask_for(&mut state, &mut writer, "a1", "r1", r#"{"command":"ls"}"#);
+    ask_for(&mut state, &mut writer, "a2", "r2", r#"{"command":"rm x"}"#);
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Left);
+
+    let ended = ServerMessage::RunCompleted { run: ended };
+    state.apply_server_message(ended, &mut writer);
+    assert_eq!(state.pending_approvals.len(), 1);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(
+        actions(&mut reader).is_empty(),
+        "nobody has read the second request"
+    );
+}
+
+#[test]
+fn a_waiting_message_survives_a_broken_connection_and_a_refusal() {
+    let run = run_with("r1", "Fix it", RunStatus::Completed);
+    let other = run_with("r2", "Other", RunStatus::Completed);
+    let (mut state, mut writer, reader) = window(vec![run.clone(), other]);
+    state.queue_message("r1", "do not lose me".to_owned());
+    // Another session is open, with a draft of its own.
+    select_run_idx(&mut state, 1, &mut writer);
+    type_text(&mut state, &mut writer, "my draft");
+    drop(reader);
+    state.send_next_queued("r1", &mut writer);
+    assert_eq!(state.queued["r1"], ["do not lose me"]);
+    assert_eq!(state.input_buf.as_str(), "my draft");
+
+    let (mut writer, _reader) = approval_pair();
+    state.send_next_queued("r1", &mut writer);
+    assert!(state.queued.is_empty());
+    let message = "run 'r1' is already active".to_owned();
+    state.apply_server_message(ServerMessage::Error { message }, &mut writer);
+    assert_eq!(state.queued["r1"], ["do not lose me"]);
+    let sent = ChatEntry::User("do not lose me".to_owned());
+    assert!(!state.buffers["r1"].contains(&sent));
+}
+
+#[test]
+fn a_draft_outlives_a_command_and_a_restart() {
+    let dir = unique_temp_dir("attach-drafts");
+    let (state, mut writer, _reader) = window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    let mut state = state.with_data_dir(dir.clone());
+    type_text(&mut state, &mut writer, "half a thought");
+    state.write_command("/model ");
+    assert_eq!(state.input_buf.as_str(), "/model ");
+    ctrl(&mut state, &mut writer, 'c');
+    state.prompt_history.retain(|text| text != "/model");
+    press(&mut state, &mut writer, KeyCode::Up);
+    assert_eq!(state.input_buf.as_str(), "half a thought");
+    state.persist_drafts();
+
+    let next = AttachState::new(PathBuf::from("/tmp/project"), CliKind::Claude);
+    let mut next = next.with_data_dir(dir.clone());
+    let snapshot = ServerMessage::Snapshot {
+        runs: vec![run_with("r1", "Fix it", RunStatus::Completed)],
+        active_run_ids: Vec::new(),
+    };
+    next.apply_server_message(snapshot, &mut writer);
+    assert_eq!(next.input_buf.as_str(), "half a thought");
+    next.input_buf.set_text("/key openai sk-secret");
+    next.persist_drafts();
+    let kept = fs::read_to_string(dir.join("ui-state.json")).unwrap();
+    assert!(!kept.contains("sk-secret"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permissions_change_only_after_a_choice() {
+    let (mut state, mut writer, mut reader) = window(Vec::new());
+    state.permission_mode = PermissionMode::ReadOnly;
+    state.open_page(PageKind::Settings);
+    ask(&mut state, Question::Permissions);
+    assert!(screen(&mut state, 90, 30).contains("What may agents do?"));
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert_eq!(state.permission_mode, PermissionMode::ReadOnly);
+    ask(&mut state, Question::Permissions);
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert_eq!(
+        actions(&mut reader),
+        [ClientRequest::SetPermissionMode {
+            mode: PermissionMode::Ask
+        }]
+    );
+}

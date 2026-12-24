@@ -50,17 +50,21 @@ impl Theme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Colors {
-    /// The terminal's own 16 colors. They fit any background, so this is also the choice
-    /// when the background is not known.
+    /// The terminal's own 16 colors, for a terminal that has no others. Its theme decides how
+    /// they look, so teal can turn out purple.
     Terminal,
     Dark,
     Light,
+    /// The background is not known: medium colors that can be read on a dark and on a light one.
+    Any,
+    /// The same with the 256 fixed colors.
+    Any256,
     /// `NO_COLOR` is set: only bold, dim and reversed text.
     None,
 }
 
 static THEME: AtomicU8 = AtomicU8::new(Theme::Auto as u8);
-static BACKGROUND: AtomicU8 = AtomicU8::new(Colors::Terminal as u8);
+static BACKGROUND: AtomicU8 = AtomicU8::new(Colors::Any as u8);
 
 pub(crate) fn current() -> Theme {
     let stored = THEME.load(Ordering::Relaxed);
@@ -79,7 +83,7 @@ pub(crate) fn set_background(dark: Option<bool>) {
     let colors = match dark {
         Some(true) => Colors::Dark,
         Some(false) => Colors::Light,
-        None => Colors::Terminal,
+        None => Colors::Any,
     };
     BACKGROUND.store(colors as u8, Ordering::Relaxed);
 }
@@ -88,21 +92,26 @@ pub(crate) fn colors() -> Colors {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
     choose_colors(
         !env("NO_COLOR").is_empty(),
-        matches!(env("COLORTERM").as_str(), "truecolor" | "24bit"),
+        match env("COLORTERM").as_str() {
+            "truecolor" | "24bit" => Colors::Any,
+            _ if env("TERM").contains("256color") => Colors::Any256,
+            _ => Colors::Terminal,
+        },
         current(),
         BACKGROUND.load(Ordering::Relaxed),
     )
 }
 
-fn choose_colors(no_color: bool, true_color: bool, theme: Theme, background: u8) -> Colors {
+/// `able` is the best the terminal can show without knowing its background.
+fn choose_colors(no_color: bool, able: Colors, theme: Theme, background: u8) -> Colors {
     match theme {
         _ if no_color => Colors::None,
-        _ if !true_color => Colors::Terminal,
+        _ if able != Colors::Any => able,
         Theme::Dark => Colors::Dark,
         Theme::Light => Colors::Light,
         Theme::Auto if background == Colors::Dark as u8 => Colors::Dark,
         Theme::Auto if background == Colors::Light as u8 => Colors::Light,
-        Theme::Auto => Colors::Terminal,
+        Theme::Auto => Colors::Any,
     }
 }
 
@@ -135,32 +144,58 @@ pub(crate) enum Ink {
     Helper,
 }
 
+/// The nearest of the 216 fixed colors.
+fn nearest_256(hex: u32) -> Color {
+    let step = |value: u32| match value & 0xff {
+        0..=47 => 0u32,
+        48..=114 => 1,
+        value => (value - 35) / 40,
+    };
+    Color::Indexed((16 + 36 * step(hex >> 16) + 6 * step(hex >> 8) + step(hex)) as u8)
+}
+
+/// A color for dark, for light and for unknown backgrounds, and the terminal's own.
+type Shades = (u32, u32, u32, Color);
+
+const fn shades(ink: Ink) -> Option<Shades> {
+    Some(match ink {
+        Ink::Accent => (0x45c6b2, 0x0c7a6c, 0x1f9484, Color::Cyan),
+        Ink::Wait => (0xf0bd62, 0x8a5a00, 0xb0750f, Color::Yellow),
+        Ink::Good => (0x93cf70, 0x3f7212, 0x5a9132, Color::Green),
+        Ink::Bad => (0xf2807c, 0xb52d2d, 0xd9534f, Color::Red),
+        Ink::Code => (0xd9b98c, 0x8a5a1c, 0xa87a3c, Color::Cyan),
+        Ink::Hunter => (0xe39a5b, 0xb05f1a, 0xc8712c, Color::LightRed),
+        Ink::Scout => (0x7fb2ee, 0x23609f, 0x4a86c8, Color::Blue),
+        Ink::Watchdog => (0xb596ea, 0x7146b8, 0x9270d0, Color::Magenta),
+        Ink::Helper => (0xe58fb8, 0xa33a6e, 0xc75c91, Color::LightMagenta),
+        Ink::Text | Ink::Soft | Ink::Mute | Ink::Line => return None,
+    })
+}
+
 pub(crate) fn ink(ink: Ink) -> Style {
     let plain = Style::default();
-    let pair = |dark: u32, light: u32, terminal: Style| match colors() {
+    let colors = colors();
+    if let Some((dark, light, any, terminal)) = shades(ink) {
+        return match colors {
+            Colors::Dark => plain.fg(rgb(dark)),
+            Colors::Light => plain.fg(rgb(light)),
+            Colors::Any => plain.fg(rgb(any)),
+            Colors::Any256 => plain.fg(nearest_256(any)),
+            Colors::Terminal => plain.fg(terminal),
+            Colors::None => plain,
+        };
+    }
+    // Plain text keeps the terminal's own color unless its background is known.
+    let (dark, light, other) = match ink {
+        Ink::Soft => (0xb9b4ae, 0x4d4843, plain),
+        Ink::Mute => (0x918b84, 0x6b655e, plain.add_modifier(Modifier::DIM)),
+        Ink::Line => (0x57524d, 0xb9b2aa, plain.add_modifier(Modifier::DIM)),
+        _ => (0xebe8e4, 0x211e1b, plain),
+    };
+    match colors {
         Colors::Dark => plain.fg(rgb(dark)),
         Colors::Light => plain.fg(rgb(light)),
-        Colors::Terminal => terminal,
-        Colors::None => Style {
-            fg: None,
-            ..terminal
-        },
-    };
-    let dim = plain.add_modifier(Modifier::DIM);
-    match ink {
-        Ink::Text => pair(0xebe8e4, 0x211e1b, plain),
-        Ink::Soft => pair(0xb9b4ae, 0x4d4843, plain),
-        Ink::Mute => pair(0x918b84, 0x6b655e, dim),
-        Ink::Line => pair(0x57524d, 0xb9b2aa, dim),
-        Ink::Accent => pair(0x45c6b2, 0x0c7a6c, plain.fg(Color::Cyan)),
-        Ink::Wait => pair(0xf0bd62, 0x8a5a00, plain.fg(Color::Yellow)),
-        Ink::Good => pair(0x93cf70, 0x3f7212, plain.fg(Color::Green)),
-        Ink::Bad => pair(0xf2807c, 0xb52d2d, plain.fg(Color::Red)),
-        Ink::Code => pair(0xd9b98c, 0x8a5a1c, plain.fg(Color::Cyan)),
-        Ink::Hunter => pair(0xe39a5b, 0xb05f1a, plain.fg(Color::LightRed)),
-        Ink::Scout => pair(0x7fb2ee, 0x23609f, plain.fg(Color::Blue)),
-        Ink::Watchdog => pair(0xb596ea, 0x7146b8, plain.fg(Color::Magenta)),
-        Ink::Helper => pair(0xe58fb8, 0xa33a6e, plain.fg(Color::LightMagenta)),
+        _ => other,
     }
 }
 
@@ -170,10 +205,14 @@ pub(crate) fn bold(which: Ink) -> Style {
 
 /// The row under the cursor in a list.
 pub(crate) fn row() -> Style {
+    // One color for the whole row, because its own colors would turn into patches.
+    let plain = Style::default().remove_modifier(Modifier::DIM);
     match colors() {
         Colors::Dark => Style::default().bg(rgb(0x33302d)),
         Colors::Light => Style::default().bg(rgb(0xe9e4de)),
-        Colors::Terminal | Colors::None => Style::default().add_modifier(Modifier::REVERSED),
+        Colors::Any => plain.fg(rgb(0xffffff)).bg(rgb(0x1f7a6e)),
+        Colors::Any256 => plain.fg(Color::Indexed(231)).bg(Color::Indexed(23)),
+        Colors::Terminal | Colors::None => plain.fg(Color::Reset).add_modifier(Modifier::REVERSED),
     }
 }
 
@@ -286,21 +325,58 @@ mod tests {
 
     #[test]
     fn colors_follow_the_terminal_and_the_choice() {
-        let (dark, unknown) = (Colors::Dark as u8, Colors::Terminal as u8);
-        assert_eq!(choose_colors(true, true, Theme::Dark, dark), Colors::None);
+        let (dark, unknown) = (Colors::Dark as u8, Colors::Any as u8);
+        let choose = choose_colors;
+        assert_eq!(choose(true, Colors::Any, Theme::Dark, dark), Colors::None);
+        for able in [Colors::Terminal, Colors::Any256] {
+            assert_eq!(choose(false, able, Theme::Dark, dark), able);
+        }
+        assert_eq!(choose(false, Colors::Any, Theme::Auto, dark), Colors::Dark);
         assert_eq!(
-            choose_colors(false, false, Theme::Dark, dark),
-            Colors::Terminal
+            choose(false, Colors::Any, Theme::Auto, unknown),
+            Colors::Any
         );
-        assert_eq!(choose_colors(false, true, Theme::Auto, dark), Colors::Dark);
         assert_eq!(
-            choose_colors(false, true, Theme::Auto, unknown),
-            Colors::Terminal
-        );
-        assert_eq!(
-            choose_colors(false, true, Theme::Light, dark),
+            choose(false, Colors::Any, Theme::Light, dark),
             Colors::Light
         );
+    }
+
+    #[test]
+    fn colors_for_an_unknown_background_can_be_read_on_both() {
+        let light = |hex: u32| {
+            let part = |shift: u32| {
+                let value = f64::from(hex >> shift & 0xff) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for ink in [
+            Ink::Accent,
+            Ink::Wait,
+            Ink::Good,
+            Ink::Bad,
+            Ink::Code,
+            Ink::Hunter,
+            Ink::Scout,
+            Ink::Watchdog,
+            Ink::Helper,
+        ] {
+            let (_, _, any, _) = shades(ink).unwrap();
+            for background in [0xffffff, 0x1e1e1e, 0x000000] {
+                let found = contrast(any, background);
+                assert!(found > 3.5, "{ink:?} on {background:06x}: {found:.2}");
+            }
+        }
+        assert_eq!(nearest_256(0x1f9484), Color::Indexed(30));
     }
 
     #[test]

@@ -15,9 +15,18 @@ pub(crate) enum Screen {
 /// A question that has to be answered before anything irreversible happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Question {
-    Merge { run_id: String },
-    Delete { run_id: String },
-    Rewind { run_id: String, steps: usize },
+    Merge {
+        run_id: String,
+    },
+    Delete {
+        run_id: String,
+    },
+    Rewind {
+        run_id: String,
+        steps: usize,
+    },
+    /// Which permissions agents get.
+    Permissions,
 }
 
 impl Question {
@@ -28,14 +37,17 @@ impl Question {
             Self::Merge { .. } => &["Merge", "Merge as one commit", "Cancel"],
             Self::Delete { .. } => &["Keep", "Delete"],
             Self::Rewind { .. } => &["Cancel", "Go back"],
+            Self::Permissions => &["Change nothing", "Ask first", "Work on their own"],
         }
     }
 
-    pub(crate) fn run_id(&self) -> &str {
+    /// The session the question is about.
+    pub(crate) fn run_id(&self) -> Option<&str> {
         match self {
             Self::Merge { run_id } | Self::Delete { run_id } | Self::Rewind { run_id, .. } => {
-                run_id
+                Some(run_id)
             }
+            Self::Permissions => None,
         }
     }
 }
@@ -87,6 +99,8 @@ pub fn runs_match_project(run_root: &Path, active_root: &Path) -> bool {
 
 /// Key of the waiting messages in `ui-state.json`.
 const QUEUE_KEY: &str = "__queued_messages";
+/// Key of the drafts, by session id. The draft of a new session has an empty one.
+const DRAFTS_KEY: &str = "__drafts";
 
 /// How long a one-line banner stays visible before the event loop clears it.
 pub(crate) const BANNER_TTL: Duration = Duration::from_secs(8);
@@ -302,6 +316,14 @@ pub(crate) struct AttachState {
     /// Chosen answer of the open approval: 0 allows, 1 denies.
     pub(crate) approval_pick: usize,
     pub(crate) approval_since: Option<Instant>,
+    /// The request those two belong to.
+    pub(crate) approval_shown: Option<String>,
+    /// First line of a long request on screen, the lines below it, and how many fit.
+    pub(crate) approval_scroll: usize,
+    pub(crate) approval_rest: usize,
+    pub(crate) approval_page: usize,
+    /// The last message sent and its session, until the daemon starts the turn.
+    pub(crate) unconfirmed: Option<(String, String)>,
     /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
     pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
@@ -418,6 +440,11 @@ impl AttachState {
             question_pick: 0,
             approval_pick: 0,
             approval_since: None,
+            approval_shown: None,
+            approval_scroll: 0,
+            approval_rest: 0,
+            approval_page: 0,
+            unconfirmed: None,
             login: None,
             pending_approvals: ApprovalQueue::new(),
             permission_mode: PermissionMode::default(),
@@ -771,16 +798,62 @@ impl AttachState {
         let Some(text) = self.queued.get_mut(run_id).and_then(VecDeque::pop_front) else {
             return;
         };
+        if !send_follow(self, run_id, &text, writer) {
+            self.queued
+                .entry(run_id.to_owned())
+                .or_default()
+                .push_front(text);
+        }
         self.queued.retain(|_, waiting| !waiting.is_empty());
         self.persist_queue();
-        execute_input_action(
-            InputAction::Follow {
-                run_id: run_id.to_owned(),
-                prompt: text,
-            },
-            self,
-            writer,
-        );
+    }
+
+    /// Puts a message that the daemon did not take in front of the waiting ones.
+    fn take_back_refused(&mut self, error: &str) {
+        let refused = error.contains("already active") || error.contains("cannot be continued");
+        let Some((run_id, text)) = self
+            .unconfirmed
+            .take_if(|(run_id, _)| refused && error.contains(run_id.as_str()))
+        else {
+            return;
+        };
+        if let Some(entries) = self.buffers.get_mut(&run_id) {
+            let sent = ChatEntry::User(text.clone());
+            if let Some(idx) = entries.iter().rposition(|entry| *entry == sent) {
+                entries.remove(idx);
+            }
+        }
+        self.queued.entry(run_id).or_default().push_front(text);
+        self.persist_queue();
+    }
+
+    /// Fills the message box with a command. A draft that stood there can be brought back.
+    pub(crate) fn write_command(&mut self, command: &str) {
+        let draft = self.input_buf.take();
+        if !draft.trim().is_empty() {
+            self.record_prompt_history(&draft);
+            self.banner = Some("Your draft is kept. Clear the box and press ↑.".to_owned());
+        }
+        self.input_buf.set_text(command);
+        self.reset_suggestions();
+        self.open_screen(Screen::Chat);
+    }
+
+    /// Keeps every draft for the next start.
+    pub(crate) fn persist_drafts(&mut self) {
+        self.bind_draft_key();
+        let mut drafts: HashMap<String, &str> = self
+            .session_drafts
+            .iter()
+            .map(|(key, input)| (key.clone().unwrap_or_default(), input.as_str()))
+            .collect();
+        let open = self.draft_key.clone().unwrap_or_default();
+        drafts.insert(open, self.input_buf.as_str());
+        // An API key must never reach the disk in plain text.
+        drafts.retain(|_, text| !text.trim().is_empty() && !contains_secret_command(text));
+        if let Some(ref data_dir) = self.data_dir {
+            theme::update_ui_state(data_dir, DRAFTS_KEY, serde_json::json!(drafts));
+        }
     }
 
     pub(crate) fn selected_run_id(&self) -> Option<String> {
@@ -897,6 +970,16 @@ impl AttachState {
             .get(QUEUE_KEY)
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
+        let drafts: HashMap<String, String> = theme::read_ui_state(&data_dir)
+            .get(DRAFTS_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        for (key, text) in drafts {
+            let mut input = TextInput::new();
+            input.set_text(text);
+            self.session_drafts
+                .insert(Some(key).filter(|key| !key.is_empty()), input);
+        }
         if let Some(theme) = theme::load_theme(&data_dir) {
             theme::set_current(theme);
         }
@@ -1264,16 +1347,13 @@ impl AttachState {
                 self.session_drafts.remove(&Some(run_id.clone()));
                 self.queued.remove(&run_id);
                 self.persist_queue();
-                if self.question.as_ref().map(Question::run_id) == Some(run_id.as_str()) {
+                if self.question.as_ref().and_then(Question::run_id) == Some(run_id.as_str()) {
                     self.question = None;
                 }
                 self.rebuild_visible_runs(writer);
                 self.banner = Some(format!("Deleted session {name}"));
             }
             ServerMessage::ApprovalRequested { request } => {
-                if self.pending_approvals.is_empty() {
-                    self.show_next_approval();
-                }
                 self.pending_approvals.push(request);
             }
             ServerMessage::ApprovalResolved {
@@ -1282,7 +1362,6 @@ impl AttachState {
             } => {
                 if self.pending_approvals.remove(&request_id) {
                     // Answered in another window.
-                    self.show_next_approval();
                     self.banner = Some(if approved { "Allowed" } else { "Denied" }.to_owned());
                 }
             }
@@ -1535,11 +1614,13 @@ impl AttachState {
             ServerMessage::Usage { scope, rows } => push_usage_lines(self, scope, &rows),
             ServerMessage::Error { message } => {
                 self.awaiting_start = false;
+                self.take_back_refused(&message);
                 self.set_banner(format!("Error: {message}"));
                 self.push_error_entry(&message);
             }
         }
 
+        self.approval_changed();
         self.transcript_version = self.transcript_version.wrapping_add(1);
         self.enforce_buffers();
         if let Some(selected_id) = self.selected_run_id() {
@@ -1548,10 +1629,17 @@ impl AttachState {
         self.dirty = true;
     }
 
-    /// Starts the next approval with "Allow" chosen and a moment in which Enter does nothing.
-    pub(crate) fn show_next_approval(&mut self) {
-        self.approval_pick = 0;
-        self.approval_since = Some(Instant::now());
+    /// Starts over when another request is on screen, whatever took the last one away: an
+    /// answer here or elsewhere, a stopped session, a new connection. Enter then does nothing
+    /// for a moment, so that it cannot answer a request nobody has read.
+    pub(crate) fn approval_changed(&mut self) {
+        let front = self.pending_approvals.front().map(|r| r.request_id.clone());
+        if front != self.approval_shown {
+            self.approval_shown = front;
+            self.approval_pick = 0;
+            self.approval_scroll = 0;
+            self.approval_since = Some(Instant::now());
+        }
     }
 
     /// One-line live status for an active run: checklist progress plus the latest tool call.
@@ -1583,6 +1671,8 @@ impl AttachState {
                 self.active_run_ids.insert(run_id.to_owned());
                 self.loaded_runs.insert(run_id.to_owned());
                 self.turn_started.insert(run_id.to_owned(), Instant::now());
+                self.unconfirmed
+                    .take_if(|(sent_to, _)| sent_to.as_str() == run_id);
                 if let Some(parent) = parent_run_id {
                     let entries = self.buffers.entry(parent.clone()).or_default();
                     let agent = ChatEntry::Agent(run_id.to_owned());

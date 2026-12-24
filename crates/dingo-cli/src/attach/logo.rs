@@ -29,3 +29,11 @@ pub(crate) fn logo_lines() -> Vec<Line<'static>> {
         })
         .collect()
 }
+
+/// The glasses alone, in front of the title of a screen.
+pub(crate) fn glasses() -> [Span<'static>; 2] {
+    [
+        Span::styled("●━●", theme::ink(Ink::Accent)),
+        Span::raw("  "),
+    ]
+}
