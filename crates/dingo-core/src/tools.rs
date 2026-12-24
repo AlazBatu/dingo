@@ -27,7 +27,7 @@ use crate::config::{
     resolve_data_dir, ProjectConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::engine::{RunOptions, RunProgress, RunStatus};
+use crate::engine::{RunOptions, RunProgress};
 use crate::hooks::{
     load_for_run, run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig,
     HooksConfigError,
@@ -2850,12 +2850,11 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("subagent run '{run_id}' not found"))?;
 
-        let is_reported = crate::parent_notify::is_child_completion_status(run.status);
-        if is_reported || run.status == RunStatus::ReadyForMerge {
+        if crate::parent_notify::is_child_completion_status(run.status) {
             // The parent has the result now, so the notice must not start another turn. Sending
             // it here first keeps a later one from the child's own end from doing so.
             let parent = current_run_context().map(|ctx| ctx.run_id);
-            if is_reported && parent.is_some() && run.parent_run_id == parent {
+            if parent.is_some() && run.parent_run_id == parent {
                 let _ =
                     crate::parent_notify::notify_parent_of_child_terminal(&store, &data_dir, &run);
                 let _ = crate::inbox::acknowledge_child_completions(
@@ -4731,6 +4730,7 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::RunStatus;
 
     /// Gemini rejects `array` schemas without `items` (HTTP 400 INVALID_ARGUMENT).
     fn assert_arrays_have_items(schema: &Value, path: &str) {

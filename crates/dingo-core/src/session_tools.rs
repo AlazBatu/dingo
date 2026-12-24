@@ -82,7 +82,7 @@ pub fn schemas() -> Value {
     let mut schemas = json!([
         {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately.",
          "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]}},"required":["prompt"],"additionalProperties":false}},
-        {"name":"wait_subagent","description":"Wait until a child subagent finishes and return its result. Costs nothing while it waits, unlike calling read_subagent again and again. On timed_out call it again.",
+        {"name":"wait_subagent","description":"Wait until a child subagent finishes and return its result, when `next` in the answer of spawn_subagent says so. On timed_out call it again.",
          "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"Child ID from spawn_subagent."},"timeout_secs":{"type":"integer","description":"Default 300, at most 600."}},"required":["run_id"],"additionalProperties":false}},
         {"name":"read_subagent","description":"List the current Dingo session's child subagents and their results.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
@@ -320,9 +320,40 @@ pub(crate) fn call(
     let result = tools::execute_tool(&session.cwd, tool, &input);
     if result.is_error {
         Err(result.output)
+    } else if tool == "spawn_subagent" {
+        Ok(with_next_step(&session.ctx, result.output))
     } else {
         Ok(result.output)
     }
+}
+
+/// Tells the lead how to get the result of the subagent it just started. Codex runs its model
+/// again every few seconds during one long tool call, and each time reads the whole context, so
+/// a chat on Codex ends its turn and the daemon wakes it. Whoever reports to somebody at the end
+/// of the turn has to stay in it.
+fn with_next_step(ctx: &ToolRunContext, output: String) -> String {
+    let Ok(Value::Object(mut answer)) = serde_json::from_str(&output) else {
+        return output;
+    };
+    let ends_turn = ctx.actor.bot_id.is_some()
+        && matches!(
+            ctx.actor.trigger.as_deref(),
+            None | Some("user" | "bot_chat")
+        )
+        && crate::store::SqliteStore::open(&ctx.data_dir.join("state.db"))
+            .and_then(|store| store.get_run(&ctx.run_id))
+            .is_ok_and(|run| {
+                run.is_some_and(|run| {
+                    run.parent_run_id.is_none() && run.worker == crate::adapter::CliKind::Codex
+                })
+            });
+    let next = if ends_turn {
+        "Unless you have other work to do now, end your turn with one short sentence to the user. Dingo starts your next turn with the result when the subagent finishes. Do not wait for it or check on it."
+    } else {
+        "Call wait_subagent when you need the result."
+    };
+    answer.insert("next".to_owned(), json!(next));
+    Value::Object(answer).to_string()
 }
 
 /// Without a daemon the scoped session registry is unreachable over the socket, so a
@@ -628,6 +659,68 @@ mod tests {
         assert!(dispatch_allowed(&ctx));
         ctx.permission_policy.mode = PermissionMode::Ask;
         assert!(!dispatch_allowed(&ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_chat_on_codex_ends_its_turn_while_a_subagent_works() {
+        use crate::adapter::CliKind;
+        let dir = std::env::temp_dir().join(format!("dingo-st-next-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::SqliteStore::open(&dir.join("state.db")).unwrap();
+        let next = |parent: Option<&str>, worker: CliKind, trigger: &str| {
+            let run = crate::store::RunRecord {
+                routing: None,
+                bot_id: None,
+                bot_revision_id: None,
+                project_id: None,
+                trigger: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                parent_run_id: parent.map(Into::into),
+                role_name: "alpha".into(),
+                project_root: dir.clone(),
+                prompt: "check".into(),
+                worker,
+                reviewer: None,
+                status: crate::engine::RunStatus::Running,
+                merge_policy: crate::workspace::MergePolicy::ManualApproval,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                session_id: None,
+                compacted_context: None,
+                context_used: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                summary: None,
+                error: None,
+                worktree_path: None,
+                branch_name: None,
+                base_branch: None,
+                name: None,
+            };
+            store.insert_run(&run).unwrap();
+            let mut ctx = context();
+            ctx.data_dir = dir.clone();
+            ctx.run_id = run.id;
+            ctx.actor = crate::actor::ActorContext::alpha();
+            ctx.actor.trigger = Some(trigger.into());
+            let answer = with_next_step(&ctx, r#"{"child_run_id":"c"}"#.into());
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["child_run_id"], "c");
+            answer["next"].as_str().unwrap().to_owned()
+        };
+        assert!(next(None, CliKind::Codex, "user").contains("end your turn"));
+        for (parent, worker, trigger) in [
+            (Some("p"), CliKind::Codex, "subagent"),
+            (None, CliKind::Claude, "user"),
+            (None, CliKind::Codex, "room"),
+            (None, CliKind::Codex, "routine"),
+        ] {
+            let next = next(parent, worker, trigger);
+            assert!(next.contains("wait_subagent"), "{worker} {trigger}: {next}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
