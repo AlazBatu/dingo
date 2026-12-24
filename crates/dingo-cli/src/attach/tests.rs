@@ -225,7 +225,7 @@ fn parse_input_routes_commands_and_follow_ups() {
 #[test]
 fn consecutive_system_notices_stay_on_separate_lines() {
     let mut entries = Vec::new();
-    for text in ["[warning] one", "[warning] two"] {
+    for text in ["one", "two"] {
         let text = text.to_owned();
         push_agent_event(&mut entries, "system", &AgentEvent::TextDelta { text });
     }
@@ -233,7 +233,7 @@ fn consecutive_system_notices_stay_on_separate_lines() {
         entries,
         [ChatEntry::AgentText {
             role: "system".to_owned(),
-            text: "[warning] one\n[warning] two".to_owned(),
+            text: "one\ntwo".to_owned(),
         }]
     );
 }

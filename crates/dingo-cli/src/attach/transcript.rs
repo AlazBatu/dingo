@@ -20,6 +20,8 @@ pub(crate) fn enforce_chat_cap(entries: &mut Vec<ChatEntry>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusTag {
     Info,
+    /// Something the person has to know before they go on.
+    Warning,
     Error,
 }
 
@@ -64,7 +66,7 @@ pub(crate) enum ChatEntry {
         role: String,
         text: String,
     },
-    /// What the model thought, shown only with the steps.
+    /// What the model thought, or another agent's report. Shown only with the steps.
     Thinking(String),
     Tool(Step),
     /// Another agent started here. Its state is read from its own run.
@@ -162,6 +164,9 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
                 }
                 return;
             }
+            if role == "system" && push_system_note(entries, text) {
+                return;
+            }
             if let Some(ChatEntry::AgentText {
                 role: last_role,
                 text: last_text,
@@ -216,7 +221,8 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
                         Some(ChatEntry::AgentText { role: last_role, text: last_text })
                             if last_role == role && !last_text.trim().is_empty()
                     );
-                if !already_streamed {
+                let noted = role == "system" && push_system_note(entries, text);
+                if !already_streamed && !noted {
                     entries.push(ChatEntry::AgentText {
                         role: role.to_owned(),
                         text: text.to_owned(),
@@ -230,6 +236,74 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             entries.push(problem(format!("{label} stopped: {message}")));
         }
         AgentEvent::Unknown => {}
+    }
+}
+
+/// Dingo writes some lines into the conversation for the model. Tells the person what matters
+/// in them, and returns `false` for any other text.
+fn push_system_note(entries: &mut Vec<ChatEntry>, text: &str) -> bool {
+    let text = text.trim();
+    if text.starts_with("[workdir changed:") {
+        return true;
+    }
+    if let Some(warning) = text.strip_prefix("[warning] ") {
+        let warning = ChatEntry::Status {
+            tag: StatusTag::Warning,
+            text: warning_sentence(warning),
+        };
+        // The same warning after every turn is one warning.
+        if !entries.contains(&warning) {
+            entries.push(warning);
+        }
+        return true;
+    }
+    let Some((name, rest)) = text
+        .strip_prefix("[subagent notification] ")
+        .and_then(|rest| rest.split_once(" ("))
+    else {
+        return false;
+    };
+    let (head, report) = rest.split_once('\n').unwrap_or((rest, ""));
+    let how = match head
+        .rsplit("status ")
+        .next()
+        .map(|s| s.trim_end_matches('.'))
+    {
+        Some("failed") => "was stopped by a problem",
+        Some("cancelled") => "was stopped",
+        _ => "finished",
+    };
+    entries.push(info(format!("{name} {how}")));
+    let report: Vec<&str> = report
+        .lines()
+        .filter(|line| {
+            !["Run: ", "Role: ", "Review its result with "]
+                .iter()
+                .any(|lead| line.starts_with(lead))
+        })
+        .map(|line| line.strip_prefix("Summary: ").unwrap_or(line))
+        .collect();
+    let report = report.join("\n");
+    if !report.trim().is_empty() {
+        entries.push(ChatEntry::Thinking(report));
+    }
+    true
+}
+
+/// A warning as a sentence: `the file changes …: it went on in another directory`.
+fn warning_sentence(warning: &str) -> String {
+    let undo = "the file changes of this turn cannot be undone";
+    if warning == format!("{undo}: it went on in another directory") {
+        return "The file changes of this turn cannot be undone. The agent went on in another folder."
+            .to_owned();
+    }
+    let mut chars = warning.trim().chars();
+    let first = chars.next().map(|ch| ch.to_uppercase().to_string());
+    let sentence = first.unwrap_or_default() + chars.as_str();
+    if sentence.ends_with(['.', '!', '?', ')']) {
+        sentence
+    } else {
+        format!("{sentence}.")
     }
 }
 
@@ -968,6 +1042,65 @@ pub(crate) fn step_label(name: &str, input: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn system(text: &str, completed: bool) -> Vec<ChatEntry> {
+        let text = text.to_owned();
+        let event = if completed {
+            AgentEvent::Completed {
+                summary: Some(text),
+            }
+        } else {
+            AgentEvent::TextDelta { text }
+        };
+        let mut entries = Vec::new();
+        push_agent_event(&mut entries, "system", &event);
+        entries
+    }
+
+    #[test]
+    fn notes_for_the_model_are_not_shown_to_the_person() {
+        let moved = "[workdir changed: /a -> /b; earlier turns compacted, fresh session]";
+        assert!(system(moved, true).is_empty());
+
+        let report = "[subagent notification] Astral (166da65d) finished with status completed.\n\
+            Run: 166da65d-dfe6\nRole: Watchdog\nSummary: All good.\nTwo notes.\n\
+            Review its result with read_subagent or read_run_logs, then continue the parent task.";
+        assert_eq!(
+            system(report, false),
+            [
+                info("Astral finished"),
+                ChatEntry::Thinking("All good.\nTwo notes.".to_owned())
+            ]
+        );
+        let failed = "[subagent notification] Vega (1) finished with status failed.";
+        assert_eq!(
+            system(failed, false),
+            [info("Vega was stopped by a problem")]
+        );
+    }
+
+    #[test]
+    fn a_warning_is_a_plain_sentence() {
+        let sentence = |text: &str| match &system(text, false)[..] {
+            [ChatEntry::Status {
+                tag: StatusTag::Warning,
+                text,
+            }] => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        let undo = "[warning] the file changes of this turn cannot be undone";
+        assert_eq!(
+            sentence(&format!("{undo}: it went on in another directory")),
+            "The file changes of this turn cannot be undone. The agent went on in another folder."
+        );
+        let mut twice = system("[warning] one", false);
+        assert!(push_system_note(&mut twice, "[warning] one"));
+        assert_eq!(twice.len(), 1);
+        assert_eq!(
+            sentence(&format!("{undo}: git is busy")),
+            "The file changes of this turn cannot be undone: git is busy."
+        );
+    }
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans

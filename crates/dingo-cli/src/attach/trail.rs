@@ -263,6 +263,7 @@ pub(crate) fn render_trail(input: &TrailInput<'_>) -> RenderedTrail {
                 }
                 let (mark, ink) = match tag {
                     StatusTag::Info => (trail.lane_mark(), Ink::Soft),
+                    StatusTag::Warning => (Span::styled("!", theme::bold(Ink::Wait)), Ink::Text),
                     StatusTag::Error => (Span::styled("✕", theme::ink(Ink::Bad)), Ink::Text),
                 };
                 let style = theme::ink(ink);
