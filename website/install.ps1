@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $BaseUrl = if ($env:DINGO_BASE_URL) { $env:DINGO_BASE_URL } else { 'https://github.com/AlazBatu/dingo/releases' }
-$Version = if ($env:DINGO_VERSION) { $env:DINGO_VERSION } else { '0.1.2' }
+$Version = if ($env:DINGO_VERSION) { $env:DINGO_VERSION } else { '0.1.3' }
 
 $rawArch = $env:PROCESSOR_ARCHITECTURE
 $arch = switch -Regex ($rawArch) {

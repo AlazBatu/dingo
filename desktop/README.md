@@ -171,9 +171,11 @@ cargo test --manifest-path desktop/scripts/prepare-sidecar/Cargo.toml
 
 ## Current limits
 
-- No code signing, notarization, auto-update or release publishing yet.
-- Windows and Linux packaging/launch have not been exercised on real machines
-  in this environment; macOS bundle smoke, if run, uses an unsigned app.
+- No code signing, notarization or auto-update yet.
+- The Linux packages are built and smoke-tested in CI, but nobody has used the
+  app on a real Linux computer yet.
+- Speech recognition ships with the macOS and Windows apps, recording of
+  meetings with the macOS app only.
 - The web UI itself lives in `crates/dingo-cli/src/web/index.html` and is
   maintained separately; this crate only ships the startup/retry surface.
 - Native menu extras, tray icon, deep links and protocol handlers are not

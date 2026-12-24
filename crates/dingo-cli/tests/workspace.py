@@ -3388,6 +3388,7 @@ def check_dictation_draft(page, port):
 
     page.route("**/api/dictation", voice)
     page.add_init_script("""
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
     navigator.mediaDevices.getUserMedia = async () => {
         const ctx = new AudioContext();
         const out = ctx.createMediaStreamDestination();
@@ -3400,6 +3401,7 @@ def check_dictation_draft(page, port):
     }""")
     page.goto(f"http://127.0.0.1:{port}/#bot-editor={ACCESS_KEY}")
     expect(page.locator(".run-title")).to_have_text("Zephyr")
+    expect(page.locator("#cmd-palette-btn kbd")).to_have_text("Ctrl K")
     box = page.locator("#main-input")
     mic = page.locator("#dictate-btn")
     box.fill("Draft")

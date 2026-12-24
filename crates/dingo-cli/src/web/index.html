@@ -5109,7 +5109,7 @@
         mtgRow.id = 'attach-meeting-btn';
         delete mtgRow.dataset.first;
         list.append(mtgRow);
-        var planRow = optionButton(el('span', '', 'Plan mode'), '⇧ Tab', plan.checked, function () { closePopover(true); setPlanMode(!plan.checked); });
+        var planRow = optionButton(el('span', '', 'Plan mode'), keyLabel('⇧ Tab'), plan.checked, function () { closePopover(true); setPlanMode(!plan.checked); });
         planRow.id = 'plan-mode-btn';
         delete planRow.dataset.first;
         list.append(planRow);
@@ -12583,6 +12583,13 @@
       });
     }
 
+    // The markup and the calls name keys as on a Mac.
+    var IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || '');
+    function keyLabel(keys) {
+      return IS_MAC ? keys : keys.replace('⌘', 'Ctrl ').replace('⇧', 'Shift');
+    }
+    document.querySelector('#cmd-palette-btn kbd').textContent = keyLabel('⌘K');
+
     function openShortcutsModal() {
       openModal('Keyboard shortcuts', function (box) {
         var list = el('div', 'keys-list');
@@ -12598,7 +12605,7 @@
           ['R', 'Refresh now']
         ].forEach(function (row) {
           var line = el('div', 'settings-row');
-          line.append(el('span', 'grow', row[1]), el('kbd', '', row[0]));
+          line.append(el('span', 'grow', row[1]), el('kbd', '', keyLabel(row[0])));
           list.appendChild(line);
         });
         box.appendChild(list);
