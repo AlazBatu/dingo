@@ -4601,6 +4601,19 @@ def test_workspace():
         assert not patches
         # The open session carries its agents in the list, and one click opens them beside it.
         expect(get(".run-group.on .run-row.child")).to_have_count(5)
+        # A click on the open session hides its agents, the next one shows them again.
+        open_row = get('.run-row[data-run-id="zephyr"] .run-name')
+        for agents_shown in (0, 5):
+            open_row.click()
+            expect(get(".run-group.on .run-row.child")).to_have_count(agents_shown)
+            expect(get(".run-title")).to_have_text("Zephyr")
+            page.wait_for_timeout(600)
+        # A double click opens another session and leaves its agents shown.
+        get('.run-row[data-run-id="vega"]').click()
+        expect(get(".run-title")).to_have_text("Vega")
+        open_row.dblclick()
+        expect(get(".run-title")).to_have_text("Zephyr")
+        expect(get(".run-group.on .run-row.child")).to_have_count(5)
         suffix.locator(".agent-ref").first.click()
         expect(get("#subagent-chat-head")).to_contain_text("Aegis")
         expect(get(".run-title")).to_have_text("Zephyr")
