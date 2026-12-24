@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -775,12 +775,7 @@ impl SqliteStore {
         // (e.g. `dingo web` polling while `dingo serve` writes) never fail immediately
         // with SQLITE_BUSY (busy_timeout=0).
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
-        let current_mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap_or_default();
-        if !current_mode.eq_ignore_ascii_case("wal") {
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        }
+        use_wal(&conn)?;
         match read_user_version(&conn)? {
             CURRENT_SCHEMA_VERSION => {}
             older if older < CURRENT_SCHEMA_VERSION => migrate_schema(&mut conn)?,
@@ -3720,6 +3715,31 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, Stor
     Ok(existing)
 }
 
+/// Switches a new database to WAL. SQLite does not wait for another connection here, whatever
+/// the busy timeout is, so two that open the database for the first time would collide.
+fn use_wal(conn: &Connection) -> Result<(), StoreError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let switched = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .and_then(|mode| {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(());
+                }
+                conn.execute_batch("PRAGMA journal_mode = WAL;")
+            });
+        match switched {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return Ok(other?),
+        }
+    }
+}
+
 fn read_user_version(conn: &Connection) -> Result<i32, StoreError> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     Ok(version)
@@ -5941,6 +5961,24 @@ pub(crate) mod tests {
         assert_eq!(ag.runs, 1);
         assert_eq!(ag.input_tokens, 300);
         assert_eq!(ag.cache_read_tokens, 2_000);
+    }
+
+    #[test]
+    fn a_new_database_can_be_opened_by_many_at_once() {
+        for _ in 0..40 {
+            let dir = env::temp_dir().join(format!("dingo-first-open-{}", Uuid::new_v4()));
+            let path = dir.join("state.db");
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        SqliteStore::open(&path).expect("open a new database");
+                    });
+                }
+            });
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
