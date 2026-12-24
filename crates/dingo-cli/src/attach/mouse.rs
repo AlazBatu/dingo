@@ -36,6 +36,12 @@ pub(crate) fn handle_mouse_event(
         MouseEventKind::Down(MouseButton::Left) => {
             let hit = state.last_rows.iter().find(|(y, _)| *y == mouse.row);
             if let Some(&(_, idx)) = hit {
+                // A form on top of the list takes no clicks.
+                if state.page.as_ref().is_some_and(|page| page.form.is_some())
+                    && state.screen == Screen::Page
+                {
+                    return;
+                }
                 state.list_sel = idx;
                 open_list_entry(state, idx, writer);
             }
@@ -51,7 +57,17 @@ pub(crate) fn handle_mouse_event(
                 .change_scroll
                 .saturating_add_signed(delta * WHEEL_STEP);
         }
-        Screen::Sessions | Screen::Agents => {
+        Screen::Page
+            if state
+                .page
+                .as_ref()
+                .is_some_and(|page| page.reading.is_some()) =>
+        {
+            if let Some(page) = state.page.as_mut() {
+                page.scroll = page.scroll.saturating_add_signed(delta * WHEEL_STEP);
+            }
+        }
+        Screen::Sessions | Screen::Agents | Screen::Page => {
             state.list_sel = state.list_sel.saturating_add_signed(delta);
         }
         Screen::Help => state.list_top = state.list_top.saturating_add_signed(delta),

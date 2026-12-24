@@ -65,12 +65,16 @@ fn hint_spans(hints: &[(&str, &str)]) -> Spans {
 
 /// The bottom row: how things are on the left, the keys that work here on the right. Keys
 /// that do not fit are left out from the front, so the last one always stays.
-fn footer(buf: &mut Buffer, state: &AttachState, left: Spans, hints: &[(&str, &str)]) {
+pub(crate) fn footer(buf: &mut Buffer, state: &AttachState, left: Spans, hints: &[(&str, &str)]) {
     let y = buf.area.height - 1;
     let news = state.banner.as_ref().or(state.status_msg.as_ref());
     let left = match news {
         _ if state.reconnecting => vec![text("Dingo does not answer. Trying again.", Ink::Wait)],
         Some(news) => vec![text(news.clone(), Ink::Text)],
+        // The conversation shows the approval itself.
+        None if state.screen != Screen::Chat && !state.pending_approvals.is_empty() => {
+            vec![text("An agent waits for your answer", Ink::Wait)]
+        }
         None => left,
     };
     let room = buf.area.width.saturating_sub(4);
@@ -123,6 +127,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
         Screen::Changes => draw_changes(frame, state),
         Screen::Agents => draw_agents(frame, state),
         Screen::Help => draw_help(frame, state),
+        Screen::Page => draw_page(frame, state),
     }
     draw_login_modal(frame, state);
 }
@@ -478,7 +483,10 @@ fn placeholder(state: &AttachState, selected: Option<&str>) -> String {
         return "What should the plan cover?".to_owned();
     }
     let Some(run) = selected.and_then(|id| state.run(id)) else {
-        return "What should the pack do?".to_owned();
+        return match &state.draft_bot {
+            Some((_, name)) => format!("What should {name} do?"),
+            None => "What should the pack do?".to_owned(),
+        };
     };
     if !state.pending_approvals.is_empty() {
         return "Write a message, or answer above".to_owned();
@@ -1083,6 +1091,7 @@ fn draw_changes(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         (None, true) => &[
             ("↑ ↓", "scroll"),
             ("← →", "file"),
+            ("c", "comment"),
             ("m", "merge"),
             ("Esc", "back"),
         ],
@@ -1211,6 +1220,7 @@ pub(crate) const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("Ctrl+N", "New session"),
             ("Ctrl+D", "Changes, and merge from there"),
             ("Ctrl+T", "Agents and the plan"),
+            ("Ctrl+P", "Pages: routines, bots, notes, settings"),
             ("Ctrl+O", "Show or hide the steps"),
             ("Ctrl+S", "Select text with the mouse"),
             ("F1", "This page"),
@@ -1237,7 +1247,7 @@ pub(crate) const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("Ctrl+A", "All projects or only this one"),
             ("Ctrl+X", "Delete a session"),
             ("← →", "Next file, next answer"),
-            ("m", "Merge, on the Changes page"),
+            ("m  c", "Merge or comment, on the Changes page"),
         ],
     ),
 ];
@@ -1280,4 +1290,203 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         &[("Esc", "back")]
     };
     footer(buf, state, Vec::new(), hints);
+}
+
+// ---------------------------------------------------------------- pages
+
+fn draw_page(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
+    let area = frame.area();
+    let Some(page) = state.page.take() else {
+        return;
+    };
+    let (page, cursor) = draw_page_body(frame.buffer_mut(), state, page);
+    let hints = page_hints(&page);
+    let hints: Vec<(&str, &str)> = hints
+        .iter()
+        .map(|(key, what)| (key.as_str(), what.as_str()))
+        .collect();
+    let left = match (page.deleting, &page.error) {
+        (Some(_), _) => vec![text("Press x again to delete it for good", Ink::Bad)],
+        (None, Some(error)) => vec![text(error.clone(), Ink::Bad)],
+        (None, None) => Vec::new(),
+    };
+    footer(frame.buffer_mut(), state, left, &hints);
+    state.page = Some(page);
+    if let Some((x, y)) = cursor.filter(|_| state.login.is_none()) {
+        frame.set_cursor_position(Position::new(x.min(area.width - 1), y));
+    }
+}
+
+fn draw_page_body(
+    buf: &mut Buffer,
+    state: &mut AttachState,
+    mut page: Page,
+) -> (Page, Option<(u16, u16)>) {
+    let area = buf.area;
+    let width = area.width;
+    let open = page
+        .reading
+        .and_then(|idx| page.rows.as_ref()?.get(idx).cloned());
+    let mut head = vec![strong(page.kind.title(), Ink::Text)];
+    if let Some(row) = &open {
+        head.push(text(format!("  {}", row.title), Ink::Soft));
+    }
+    let note = open
+        .as_ref()
+        .map(|row| row.note.clone())
+        .unwrap_or_default();
+    let right = [text(note, Ink::Mute)];
+    let room = width.saturating_sub(width_of(&right) + 4) as usize;
+    put(buf, 1, 0, &cut_spans(head, room));
+    put_right(buf, 0, &right);
+
+    let mut end = area.height - 2;
+    let mut cursor = None;
+    if let Some(form) = &page.form {
+        let rows = form_rows(form, width, area.height / 2);
+        end = end.saturating_sub(rows.0.len() as u16);
+        for (idx, spans) in rows.0.iter().enumerate() {
+            put(buf, 0, end + idx as u16, spans);
+        }
+        let (x, row) = rows.1;
+        state.last_input_width = width.saturating_sub(FORM_X + 1).max(1);
+        cursor = Some((x, end + row));
+    }
+
+    let height = end.saturating_sub(TOP) as usize;
+    if let Some(row) = &open {
+        let room = (width as usize - 2).min(100);
+        let lines: Vec<Line<'static>> = render_markdown(row.text.trim(), room)
+            .into_iter()
+            .flat_map(|line| wrap_line(line, room))
+            .collect();
+        let most = lines.len().saturating_sub(height);
+        let talk = page.kind == PageKind::Rooms;
+        // A discussion shows its newest words; scrolling counts from there.
+        page.scroll = page.scroll.min(most);
+        let from = if talk {
+            most - page.scroll
+        } else {
+            page.scroll
+        };
+        for (idx, line) in lines.iter().skip(from).take(height).enumerate() {
+            put(buf, 1, TOP + idx as u16, &line.spans);
+        }
+        return (page, cursor);
+    }
+    let Some(rows) = &page.rows else {
+        let words = if page.error.is_some() { "" } else { "Loading" };
+        put(buf, 1, TOP, &[text(words, Ink::Mute)]);
+        return (page, cursor);
+    };
+    if rows.is_empty() && page.form.is_none() {
+        put(buf, 1, TOP, &[text(page.kind.when_empty(), Ink::Soft)]);
+    }
+    state.list_sel = state.list_sel.min(rows.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let new_group = idx == 0 || rows[idx - 1].group != row.group;
+        if new_group && !row.group.is_empty() {
+            if idx > 0 {
+                lines.push(None);
+            }
+            lines.push(Some(Err(row.group.clone())));
+        }
+        lines.push(Some(Ok(idx)));
+    }
+    let selected = lines
+        .iter()
+        .position(|line| matches!(line, Some(Ok(idx)) if *idx == state.list_sel))
+        .unwrap_or(0);
+    let from = (selected + 1).saturating_sub(height);
+    let title_width = if page.kind == PageKind::Index { 16 } else { 0 };
+    for (offset, line) in lines.iter().skip(from).take(height).enumerate() {
+        let y = TOP + offset as u16;
+        match line {
+            None => {}
+            Some(Err(group)) => put(buf, 1, y, &[text(group.clone(), Ink::Mute)]),
+            Some(Ok(idx)) => {
+                let row = &rows[*idx];
+                state.last_rows.push((y, *idx));
+                let on = *idx == state.list_sel && page.form.is_none();
+                let style = if on {
+                    theme::bold(Ink::Text)
+                } else {
+                    theme::ink(Ink::Soft)
+                };
+                let note_room = (width / 2) as usize;
+                let note = truncate(&row.note, note_room);
+                let used = UnicodeWidthStr::width(note.as_str());
+                let room = (width as usize).saturating_sub(used + 6);
+                let title = Span::styled(truncate(&row.title, room), style);
+                if title_width > 0 {
+                    put(buf, 3, y, &[title]);
+                    put(buf, 3 + title_width, y, &[text(row.note.clone(), row.tone)]);
+                } else {
+                    put(buf, 3, y, &[title]);
+                    put_right(buf, y, &[text(note, row.tone)]);
+                }
+                if on {
+                    mark_row(buf, y, 0, width);
+                }
+            }
+        }
+    }
+    (page, cursor)
+}
+
+/// Column where the fields of a form start.
+const FORM_X: u16 = 14;
+
+/// The rows of a form, and the cell of the cursor inside them.
+fn form_rows(form: &Form, width: u16, most: u16) -> (Vec<Spans>, (u16, u16)) {
+    let lane = |mark: &'static str| vec![Span::raw(" "), text(mark, Ink::Accent)];
+    let room = width.saturating_sub(FORM_X + 1).max(1) as usize;
+    let mut rows = vec![lane("│")];
+    if !form.title.is_empty() {
+        let mut head = lane("●");
+        head.push(Span::raw("  "));
+        head.push(strong(form.title.clone(), Ink::Accent));
+        rows.push(head);
+        rows.push(lane("│"));
+    }
+    let mut cursor = (FORM_X, 0);
+    let last = form.fields.len() - 1;
+    for (idx, field) in form.fields.iter().enumerate() {
+        let value = field.input.as_str();
+        let mut lines = visual_lines(value, room);
+        let (row, col) = wrapped_cursor_position(value, field.input.cursor(), room);
+        // A long text shows the part around the cursor.
+        let fits = (most as usize).saturating_sub(form.fields.len() + 4).max(1);
+        let skip = scroll_for_cursor(row, fits, lines.len());
+        lines = lines.into_iter().skip(skip).take(fits).collect();
+        if idx == form.at {
+            cursor = (FORM_X + col as u16, (rows.len() + row - skip) as u16);
+        }
+        let on = idx == form.at;
+        for (line, content) in lines.iter().enumerate() {
+            let mark = if idx == last && line + 1 == lines.len() {
+                "╰──"
+            } else {
+                "│  "
+            };
+            let mut spans = lane(mark);
+            let label = if line == 0 { field.label } else { "" };
+            let ink = if on { Ink::Text } else { Ink::Mute };
+            spans.push(text(format!("{label:<10}"), ink));
+            if value.is_empty() {
+                spans.push(text(field.hint, Ink::Mute));
+            } else {
+                spans.push(text(
+                    content.clone(),
+                    if on { Ink::Text } else { Ink::Soft },
+                ));
+            }
+            rows.push(spans);
+        }
+    }
+    if !form.error.is_empty() {
+        rows.push(vec![Span::raw("     "), text(form.error.clone(), Ink::Bad)]);
+    }
+    (rows, cursor)
 }

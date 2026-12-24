@@ -21,7 +21,7 @@ use dingo_core::quota::{format_header_quota_badge, format_quota_lines, QuotaSnap
 use dingo_core::server::{socket_path, ClientRequest, ServerMessage};
 use dingo_core::skills::{discover_skills, load_skill};
 use dingo_core::store::{MemoryKind, RunRecord, StoredEvent, TodoStatus};
-use dingo_core::workflows::{discover_workflows, load_workflow};
+use dingo_core::workflows::load_workflow;
 use dingo_core::workspace::VerificationResult;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -37,6 +37,7 @@ mod keys;
 mod login;
 mod logo;
 mod mouse;
+mod pages;
 mod paste_image;
 mod protocol;
 mod sessions;
@@ -57,6 +58,7 @@ pub(crate) use self::keys::*;
 pub(crate) use self::login::*;
 pub(crate) use self::logo::*;
 pub(crate) use self::mouse::*;
+pub(crate) use self::pages::*;
 pub(crate) use self::paste_image::*;
 pub(crate) use self::protocol::*;
 pub(crate) use self::sessions::*;
@@ -150,6 +152,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let mut reconnect_attempt: u32 = 0;
     let mut next_reconnect_at: Option<Instant> = None;
     let mut last_spinner = Instant::now();
+    let mut last_refresh = Instant::now();
 
     loop {
         while let Ok(msg) = rx.try_recv() {
@@ -178,6 +181,12 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
             state.dirty = true;
             last_spinner = Instant::now();
         }
+        state.receive_pages();
+        if last_refresh.elapsed() >= Duration::from_secs(2) {
+            state.refresh_live_page();
+            last_refresh = Instant::now();
+        }
+
         if state.reconnecting {
             let now = Instant::now();
             let due = next_reconnect_at.map(|at| now >= at).unwrap_or(true);
@@ -265,6 +274,13 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                     } else if state.screen == Screen::Sessions {
                         state.session_query.insert_str(&one_line());
                         search_changed(&mut state);
+                    } else if let Some(form) = state
+                        .page
+                        .as_mut()
+                        .filter(|_| state.screen == Screen::Page)
+                        .and_then(|page| page.form.as_mut())
+                    {
+                        form.fields[form.at].input.insert_str(&text);
                     } else if state.question.is_none() {
                         state.history_idx = None;
                         state.input_buf.insert_str(&text);

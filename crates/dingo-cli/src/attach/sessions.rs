@@ -83,7 +83,8 @@ pub(crate) fn session_items(state: &AttachState) -> Vec<SessionItem> {
             let wanted = all().any(|run| {
                 run_matches_query(run, query) || state.session_event_hits.contains(&run.id)
             });
-            if !wanted {
+            // What a bot says in a room belongs to the Rooms page. A search still finds it.
+            if !wanted || query.trim().is_empty() && is_room_turn(&runs[run_idx]) {
                 return None;
             }
             let group = if all().any(|run| waiting.contains(run.id.as_str())) {
@@ -104,6 +105,11 @@ pub(crate) fn session_items(state: &AttachState) -> Vec<SessionItem> {
         .collect();
     items.sort_by_key(|item| item.group);
     items
+}
+
+/// Whether a room started this run, not a person or a routine.
+pub(crate) fn is_room_turn(run: &RunRecord) -> bool {
+    matches!(run.trigger.as_deref(), Some("room" | "room_chat"))
 }
 
 pub(crate) fn list_entries(state: &AttachState) -> Vec<ListEntry> {

@@ -8,6 +8,8 @@ pub(crate) enum Screen {
     Changes,
     Agents,
     Help,
+    /// The page in [`AttachState::page`].
+    Page,
 }
 
 /// A question that has to be answered before anything irreversible happens.
@@ -258,6 +260,11 @@ pub(crate) struct AttachState {
     pub(crate) diffs: HashMap<String, String>,
     pub(crate) todos_by_run: HashMap<String, Vec<dingo_core::store::TodoItem>>,
     pub(crate) screen: Screen,
+    pub(crate) page: Option<Page>,
+    /// Where pages receive what they asked for in the background.
+    pub(crate) page_link: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
+    /// Bot for the next new session: its id and name.
+    pub(crate) draft_bot: Option<(String, String)>,
     /// Cursor in the list of the open screen.
     pub(crate) list_sel: usize,
     /// First visible row of that list.
@@ -381,6 +388,9 @@ impl AttachState {
             diffs: HashMap::new(),
             todos_by_run: HashMap::new(),
             screen: Screen::Chat,
+            page: None,
+            page_link: mpsc::channel(),
+            draft_bot: None,
             list_sel: 0,
             list_top: 0,
             change_file: 0,
@@ -833,6 +843,7 @@ impl AttachState {
             self.banner_set_at = None;
         }
         self.new_session_draft = true;
+        self.draft_bot = None;
         self.open_screen(Screen::Chat);
         self.slash_selected_idx = 0;
         self.slash_dismissed = false;
@@ -1143,6 +1154,7 @@ impl AttachState {
                 let run_id = run.id.clone();
                 if self.selected_run_id().as_deref() != Some(run_id.as_str())
                     && run.parent_run_id.is_none()
+                    && !is_room_turn(&run)
                 {
                     let (note, _) = self.run_note(&run);
                     self.banner = Some(format!("{}: {note}", truncate(&self.run_title(&run), 40)));

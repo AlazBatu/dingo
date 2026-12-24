@@ -487,7 +487,7 @@ pub(crate) fn execute_input_action(
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
-                    bot_id: None,
+                    bot_id: state.draft_bot.as_ref().map(|(id, _)| id.clone()),
                     trigger: None,
                     project_root,
                     prompt: expanded_prompt,
@@ -496,7 +496,8 @@ pub(crate) fn execute_input_action(
                     no_review,
                     auto_merge: false,
                     parent_run_id,
-                    role_name: Some(role_name.clone()),
+                    // A bot brings its own role.
+                    role_name: state.draft_bot.is_none().then(|| role_name.clone()),
                     isolated_worktree: false,
                     model: None,
                     effort: None,
@@ -504,6 +505,7 @@ pub(crate) fn execute_input_action(
                 },
             ) {
                 state.awaiting_start = true;
+                state.draft_bot = None;
                 state.new_session_draft = false;
                 state.draft_entries.clear();
                 state.banner = Some(if attached.is_empty() {
@@ -654,6 +656,7 @@ pub(crate) fn execute_input_action(
             state.toggle_all_projects(writer);
             state.open_screen(Screen::Sessions);
         }
+        InputAction::OpenPage(kind) => state.open_page(kind),
         InputAction::ShowHelp => state.open_screen(Screen::Help),
         InputAction::ShowAgents => {
             if let Some(run_id) = state.selected_run_id() {
@@ -842,42 +845,6 @@ pub(crate) fn execute_input_action(
                 });
             } else {
                 state.quota_display_pending = false;
-            }
-        }
-        InputAction::ListWorkflows => {
-            let workflows = discover_workflows(&state.project_root);
-            let default_wf = ProjectConfig::load_from_dir(&state.project_root)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .default_workflow_name()
-                .to_owned();
-            let names: Vec<String> = workflows.iter().map(|w| w.name.clone()).collect();
-            state.banner = Some(format!(
-                "Workflows (default={default_wf}): {}",
-                names.join(", ")
-            ));
-            if let Some(run_id) = state.selected_run_id() {
-                let entries = state.buffers.entry(run_id).or_default();
-                for wf in workflows {
-                    let star = if wf.name.eq_ignore_ascii_case(&default_wf) {
-                        " (default)"
-                    } else {
-                        ""
-                    };
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!(
-                            "{}{} [{}]: {} — {}",
-                            wf.name,
-                            star,
-                            wf.source,
-                            wf.steps.join(" -> "),
-                            wf.description
-                        ),
-                    });
-                }
-                state.auto_scroll = true;
             }
         }
         InputAction::RunWorkflow {
@@ -1070,33 +1037,6 @@ pub(crate) fn execute_input_action(
                 state.banner = Some(format!("Skill '{name}' not found"));
             }
         },
-        InputAction::ListSkills => {
-            let skills = discover_skills(&state.project_root);
-            state.skills = skills.clone();
-            if skills.is_empty() {
-                state.banner = Some("No skills found".to_owned());
-            } else {
-                state.banner = Some(format!(
-                    "Skills ({}) — use $name or /skill <name> <prompt>",
-                    skills.len()
-                ));
-                let mut entries = Vec::with_capacity(skills.len() + 1);
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Info,
-                    text: format!(
-                        "Discovered {} skill(s) (type $name or /skill <name> <prompt>):",
-                        skills.len()
-                    ),
-                });
-                for skill in skills {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!("  ${} — {}", skill.name, skill.description),
-                    });
-                }
-                push_system_entries(state, entries);
-            }
-        }
         InputAction::Cancel { run_id } => {
             if state.send_or_warn(
                 writer,

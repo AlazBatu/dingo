@@ -253,6 +253,10 @@ pub(crate) fn handle_key_event(
             open_changes(state, writer);
             return false;
         }
+        'p' => {
+            state.open_page(PageKind::Index);
+            return false;
+        }
         't' => {
             let next = if state.screen == Screen::Agents {
                 Screen::Chat
@@ -301,6 +305,7 @@ pub(crate) fn handle_key_event(
             KeyCode::Esc => state.open_screen(Screen::Chat),
             _ => {}
         },
+        Screen::Page => handle_page_key(key, state, writer),
         Screen::Help => match key.code {
             KeyCode::Up => state.list_top = state.list_top.saturating_sub(1),
             KeyCode::Down => state.list_top += 1,
@@ -310,6 +315,23 @@ pub(crate) fn handle_key_event(
         },
     }
     false
+}
+
+/// Starts a message about the file on screen. A draft that is already there stays.
+fn comment_on_file(state: &mut AttachState) {
+    let path = state
+        .selected_run_id()
+        .and_then(|id| state.diffs.get(&id))
+        .and_then(|diff| parse_diff(diff).into_iter().nth(state.change_file))
+        .map(|file| file.path);
+    let Some(path) = path else {
+        return;
+    };
+    if !state.input_buf.is_empty() {
+        state.input_buf.insert_char('\n');
+    }
+    state.input_buf.insert_str(&format!("In {path}: "));
+    state.open_screen(Screen::Chat);
 }
 
 fn handle_changes_key(key: KeyEvent, state: &mut AttachState) {
@@ -326,6 +348,7 @@ fn handle_changes_key(key: KeyEvent, state: &mut AttachState) {
         KeyCode::Left => state.change_file = file.saturating_sub(1),
         KeyCode::Right => state.change_file = file + 1,
         KeyCode::Char('m') => trigger_merge_confirm(state, false),
+        KeyCode::Char('c') => comment_on_file(state),
         KeyCode::Tab => state.open_screen(Screen::Sessions),
         KeyCode::Esc => state.open_screen(Screen::Chat),
         _ => {}
@@ -413,6 +436,7 @@ pub(crate) fn open_list_entry(state: &mut AttachState, idx: usize, writer: &mut 
             state.change_file = idx;
             state.change_scroll = 0;
         }
+        Screen::Page => open_page_row(state, idx, writer),
         Screen::Chat | Screen::Help => {}
     }
 }
@@ -433,7 +457,7 @@ pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &m
     state.dirty = true;
 }
 
-fn typed_char(key: &KeyEvent) -> Option<char> {
+pub(crate) fn typed_char(key: &KeyEvent) -> Option<char> {
     match key.code {
         // Ctrl and Alt together are AltGr on Windows, which types letters.
         KeyCode::Char(ch)
@@ -645,7 +669,7 @@ fn submit(
 }
 
 /// Moves the cursor or deletes text. Returns `false` for any other key.
-fn handle_text_edit(input: &mut TextInput, key: KeyEvent, width: usize) -> bool {
+pub(crate) fn handle_text_edit(input: &mut TextInput, key: KeyEvent, width: usize) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
