@@ -261,6 +261,8 @@ fn draw_start(buf: &mut Buffer, state: &AttachState, top: u16, logo: &[Line<'sta
         put(buf, LANE_X, top + idx as u16, &line.spans);
     }
     let x = LANE_X + LOGO_WIDTH + 3;
+    // The end of a path says more than its start.
+    let room = buf.area.width.saturating_sub(x + 1) as usize;
     let y = top + (logo.len() as u16 / 2).saturating_sub(2);
     if theme::colors() != theme::Colors::None {
         put(buf, x, y, &[strong("Dingo", Ink::Text)]);
@@ -269,7 +271,10 @@ fn draw_start(buf: &mut Buffer, state: &AttachState, top: u16, logo: &[Line<'sta
         buf,
         x,
         y + 1,
-        &[text(project_label(&state.project_root), Ink::Mute)],
+        &[text(
+            truncate_start(&project_label(&state.project_root), room),
+            Ink::Mute,
+        )],
     );
     let items = session_items(state);
     let count = |group| items.iter().filter(|item| item.group == group).count();

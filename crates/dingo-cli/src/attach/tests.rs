@@ -3398,3 +3398,14 @@ fn the_keys_page_names_only_keys_that_work() {
         assert_eq!(state.screen, Screen::Chat, "Esc leaves {expected:?}");
     }
 }
+
+#[test]
+fn the_start_screen_keeps_the_end_of_a_long_path() {
+    let (mut state, _writer, _reader) = window(Vec::new());
+    state.project_root = PathBuf::from("/tmp/a/very/long/way/down/to/the/folder/of/my-project");
+    let shown = screen(&mut state, 50, 24);
+    assert!(
+        shown.contains('…') && shown.contains("/my-project"),
+        "{shown}"
+    );
+}
