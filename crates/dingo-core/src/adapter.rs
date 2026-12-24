@@ -455,7 +455,7 @@ fn claude_allowed_tools_arg(delegate_only: bool) -> Option<(&'static str, String
         (
             "--allowedTools",
             format!(
-                "mcp__{DELEGATE_SESSION_SERVER}__spawn_subagent,mcp__{DELEGATE_SESSION_SERVER}__read_subagent"
+                "mcp__{DELEGATE_SESSION_SERVER}__spawn_subagent,mcp__{DELEGATE_SESSION_SERVER}__wait_subagent,mcp__{DELEGATE_SESSION_SERVER}__read_subagent"
             ),
         )
     })
@@ -1168,11 +1168,18 @@ impl CliAdapter for OpenCodeAdapter {
         });
         let mode = crate::tools::current_run_context().map(|ctx| cli_mode(&ctx));
         let held_back = held_back_for_run(CliKind::OpenCode, &request.working_dir);
-        let repo_rules = held_back.as_ref().map(|held| {
+        let mut rules = held_back.as_ref().map_or_else(Vec::new, |held| {
             let is_plan = mode == Some(PermissionMode::ReadOnly);
             let is_auto = mode == Some(PermissionMode::Auto);
             held.rules.opencode_permissions(is_plan, is_auto)
         });
+        // OpenCode puts each skill it may use into every request, with its full description.
+        if let Some(ctx) = crate::tools::current_run_context() {
+            let off = crate::skills::switched_off_skills(Some(&ctx.data_dir), &ctx.project_root);
+            rules.extend(off.into_iter().map(
+                |name| serde_json::json!({"action": "skill", "resource": name, "effect": "deny"}),
+            ));
+        }
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
             .arg("run")
@@ -1188,7 +1195,7 @@ impl CliAdapter for OpenCodeAdapter {
                     std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
                     crate::tools::current_run_context().is_some_and(|ctx| ctx.actor.delegate_only),
                     &mcp_servers,
-                    repo_rules.unwrap_or_default(),
+                    rules,
                 ),
             );
         if held_back.is_some() {
@@ -1530,7 +1537,7 @@ fn codex_session_config(
     browser: bool,
 ) -> String {
     let flag = if browser { r#","--browser""# } else { "" };
-    let tools = r#"{browser={approval_mode="approve"},spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"},ask_user={approval_mode="approve"},note_assumption={approval_mode="approve"},read_decisions={approval_mode="approve"}}"#;
+    let tools = r#"{browser={approval_mode="approve"},spawn_subagent={approval_mode="approve"},wait_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"},ask_user={approval_mode="approve"},note_assumption={approval_mode="approve"},read_decisions={approval_mode="approve"}}"#;
     format!(
         r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}{flag}],tool_timeout_sec=620,tools={tools}}}"#,
         serde_json::json!(exe.to_string_lossy()),
@@ -1559,14 +1566,12 @@ impl CliAdapter for CodexAdapter {
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
         let mut prompt = request.prompt.clone();
-        if let Some(instructions) = request
+        let resume_session_id = resume_session_id.map(str::trim).filter(|s| !s.is_empty());
+        let instructions = request
             .role_instructions
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            prompt = format!("{instructions}\n\n{prompt}");
-        }
+            .filter(|s| !s.is_empty());
 
         let ctx = crate::tools::current_run_context();
         let read_only = ctx
@@ -1607,8 +1612,13 @@ impl CliAdapter for CodexAdapter {
                     if !scope.0.starts_with("board-") && !scope.0.starts_with("browser-") {
                         prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
                     }
-                    let mut turn =
-                        codex_app::Turn::new(self, &request.working_dir, resume_session_id, prompt);
+                    let mut turn = codex_app::Turn::new(
+                        self,
+                        &request.working_dir,
+                        resume_session_id,
+                        instructions,
+                        prompt,
+                    );
                     return run_cli_stream(
                         self.binary(),
                         cmd,
@@ -1648,7 +1658,19 @@ impl CliAdapter for CodexAdapter {
         if let Some(ref model) = self.model_override {
             cmd.arg("--model").arg(model);
         }
-        if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(text) = instructions {
+            // Codex keeps developer instructions with the thread, also when it compacts it.
+            // Text in the prompt would go out again with every turn.
+            if text.len() <= MAX_ARGUMENT_BYTES {
+                cmd.arg("-c").arg(format!(
+                    "developer_instructions={}",
+                    serde_json::json!(text)
+                ));
+            } else if resume_session_id.is_none() {
+                prompt = format!("{text}\n\n{prompt}");
+            }
+        }
+        if let Some(sid) = resume_session_id {
             cmd.arg("resume").arg(sid);
         }
         // `-` makes Codex read the prompt from stdin.
@@ -3155,11 +3177,12 @@ mod tests {
         let tools = server["tools"].as_table().unwrap();
         assert_eq!(
             tools.len(),
-            5 + crate::store::board::TOOLS.len() + crate::store::decisions::TOOLS.len()
+            6 + crate::store::board::TOOLS.len() + crate::store::decisions::TOOLS.len()
         );
         for name in [
             crate::browser::TOOL,
             "spawn_subagent",
+            "wait_subagent",
             "read_subagent",
             "project_tests",
             "create_routine",
@@ -4272,6 +4295,30 @@ mod tests {
         let (args, _, file) = received(CliKind::Claude, &request("Be brief.".to_owned()));
         assert!(args.contains(&"Be brief.".to_owned()), "{args:?}");
         assert_eq!(file, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_gets_instructions_as_a_setting_and_only_the_message_as_prompt() {
+        let request = |instructions: String| AdapterRequest {
+            prompt: "hi".to_owned(),
+            working_dir: PathBuf::new(),
+            role_instructions: Some(instructions),
+        };
+        let (args, stdin, _) = received(CliKind::Codex, &request("Say \"yes\".\nBe brief.".into()));
+        let setting = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("developer_instructions="))
+            .expect("instructions setting");
+        let parsed: toml::Table = format!("text={setting}").parse().unwrap();
+        assert_eq!(parsed["text"].as_str(), Some("Say \"yes\".\nBe brief."));
+        assert_eq!(stdin, "hi");
+
+        // Longer than an argument may be.
+        let long = "Follow the rules.\n".repeat(20_000);
+        let (args, stdin, _) = received(CliKind::Codex, &request(long.clone()));
+        assert!(!args.iter().any(|arg| arg.contains("Follow the rules")));
+        assert!(stdin == format!("{}\n\nhi", long.trim()));
     }
 
     #[cfg(unix)]

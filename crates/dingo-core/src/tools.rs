@@ -27,7 +27,7 @@ use crate::config::{
     resolve_data_dir, ProjectConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::engine::{RunOptions, RunProgress, RunStatus};
+use crate::engine::{RunOptions, RunProgress};
 use crate::hooks::{
     load_for_run, run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig,
     HooksConfigError,
@@ -2850,10 +2850,19 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("subagent run '{run_id}' not found"))?;
 
-        if matches!(
-            run.status,
-            RunStatus::ReadyForMerge | RunStatus::Completed | RunStatus::Failed
-        ) {
+        if crate::parent_notify::is_child_completion_status(run.status) {
+            // The parent has the result now, so the notice must not start another turn. Sending
+            // it here first keeps a later one from the child's own end from doing so.
+            let parent = current_run_context().map(|ctx| ctx.run_id);
+            if parent.is_some() && run.parent_run_id == parent {
+                let _ =
+                    crate::parent_notify::notify_parent_of_child_terminal(&store, &data_dir, &run);
+                let _ = crate::inbox::acknowledge_child_completions(
+                    &data_dir,
+                    parent.as_deref().unwrap_or_default(),
+                    std::slice::from_ref(&run.id),
+                );
+            }
             return serde_json::to_string_pretty(&format_run_inspection(&run))
                 .map_err(|e| e.to_string());
         }
@@ -4721,6 +4730,7 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::RunStatus;
 
     /// Gemini rejects `array` schemas without `items` (HTTP 400 INVALID_ARGUMENT).
     fn assert_arrays_have_items(schema: &Value, path: &str) {
@@ -5602,6 +5612,33 @@ mod tests {
         let parsed_wait: Value = serde_json::from_str(&wait_out.output).expect("parse wait JSON");
         assert_eq!(parsed_wait["status"], "completed");
         assert_eq!(parsed_wait["summary"], "feature implemented cleanly");
+        let finished = store.get_run(&child.id).unwrap().unwrap();
+        let notice =
+            crate::parent_notify::notify_parent_of_child_terminal(&store, &dir.0, &finished);
+        assert!(
+            notice.unwrap().is_none(),
+            "a result that was waited for must not wake the parent again"
+        );
+        let inbox = crate::inbox::load_inbox(&dir.0, &parent.id).unwrap();
+        assert!(inbox.messages.is_empty(), "{:?}", inbox.messages);
+        assert_eq!(store.list_events(&parent.id).unwrap().len(), 1);
+
+        let stopped = RunRecord {
+            id: "stopped-run-9".to_owned(),
+            status: RunStatus::Running,
+            ..child.clone()
+        };
+        store.insert_run(&stopped).expect("insert stopped");
+        store
+            .update_run_status(&stopped.id, RunStatus::Cancelled, None, None)
+            .expect("cancel child");
+        let wait_out = execute_tool(
+            &dir.0,
+            "wait_subagent",
+            &json!({ "run_id": stopped.id, "timeout_secs": 1 }),
+        );
+        let parsed_wait: Value = serde_json::from_str(&wait_out.output).expect("parse wait JSON");
+        assert_eq!(parsed_wait["status"], "cancelled");
     }
 
     fn test_run_context(dir: &Path, run_id: &str) -> ToolRunContext {

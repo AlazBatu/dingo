@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct Turn {
     stdin: Option<ChildStdin>,
     cwd: PathBuf,
+    /// Codex keeps these with the thread, also when it compacts it.
+    instructions: Option<String>,
     prompt: String,
     model: Option<String>,
     effort: Option<String>,
@@ -29,11 +31,13 @@ impl Turn {
         adapter: &CodexAdapter,
         cwd: &Path,
         resume: Option<&str>,
+        instructions: Option<&str>,
         prompt: String,
     ) -> Self {
         Self {
             stdin: None,
             cwd: cwd.into(),
+            instructions: instructions.map(str::to_owned),
             prompt,
             model: adapter.model_override.clone(),
             effort: adapter.effort.map(|e| e.as_str().into()),
@@ -84,7 +88,8 @@ impl Turn {
                     "workspace-write"
                 };
                 let mut params = json!({"cwd":self.cwd,"sandbox":sandbox,
-                    "approvalPolicy":"on-request","model":self.model});
+                    "approvalPolicy":"on-request","model":self.model,
+                    "developerInstructions":self.instructions});
                 let method = if let Some(id) = &self.resume {
                     params["threadId"] = json!(id);
                     "thread/resume"

@@ -1990,7 +1990,7 @@ pub fn build_effective_role_instructions_with_data_dir(
              - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `security`).\n\
              - Use `todo_write` / `todo_read` to track multi-step session checklists (`pending`, `in_progress`, `completed`).\n\
              - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline, and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
-             - Handle analysis and simple questions directly. Delegate implementation to one agent by default, using parallel agents only for independent work. Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; check progress and results with `read_subagent`).\n\
+             - Handle analysis and simple questions directly. Delegate implementation to one agent by default, using parallel agents only for independent work. Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n\
              - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--worker` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
              - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; pass `isolated: true` only for parallel competing experiments.\n\
@@ -3659,7 +3659,19 @@ pub fn continue_run(
         .map(|h| crate::workspace::lock_writer(&h.worktree_path))
         .transpose()?;
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
-    reset_session_when_exec_dir_changes(store, &mut run, previous_exec_dir.as_deref(), &exec_dir)?;
+    // The first subagent creates the session's worktree, so a lead moves there with its next
+    // turn. It writes nothing itself, and Codex takes a thread along to another directory.
+    let moves_with_its_session = run.worker == CliKind::Codex
+        && alpha_delegate_only_for(&run.role_name, &config)
+        && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
+    if !moves_with_its_session {
+        reset_session_when_exec_dir_changes(
+            store,
+            &mut run,
+            previous_exec_dir.as_deref(),
+            &exec_dir,
+        )?;
+    }
     if let Err(err) = store.set_last_exec_dir(&run.id, &exec_dir) {
         eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
     }
@@ -5136,6 +5148,44 @@ mod tests {
                 AgentEvent::Completed { summary: Some(text) } if text.contains("workdir changed")
             )),
             "workdir change must be recorded"
+        );
+        drop(seen);
+
+        // A lead that moves into the worktree its first subagent made keeps its thread.
+        let lead = execute_run(
+            &store,
+            &worker,
+            None,
+            &alpha_options(&data_dir, &work_dir, CliKind::Codex),
+            &mut |_| {},
+        )
+        .expect("lead run");
+        let made = TempDirGuard::new("dingo-cont-moved-made");
+        store
+            .set_worktree(&lead.id, &made.0, "dingo/lead", "main")
+            .unwrap();
+        let options = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Continue".to_owned(),
+            reviewer: None,
+            max_retries: 0,
+            max_tool_calls: 80,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            reviewer_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        continue_run(&store, &lead.id, &worker, None, &options, &mut |_| {}).expect("lead again");
+        let seen = worker.seen_sessions.borrow();
+        assert_eq!(seen[2..], [None, Some("sess-3".to_owned())]);
+        assert_eq!(
+            store.last_exec_dir(&lead.id).unwrap(),
+            Some(made.0.clone()),
+            "the lead did move"
         );
     }
 
