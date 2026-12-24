@@ -43,6 +43,8 @@ struct ActiveSession {
     mic_level: u8,
     /// Whether the microphone ever delivered a sound.
     mic_heard: bool,
+    /// The same for the sound of the computer.
+    sys_heard: bool,
     sys_level: u8,
     mic_capture: Option<Child>,
     sys_capture: Option<Child>,
@@ -639,6 +641,7 @@ fn spawn_channel(
                             active.mic_heard |= lvl > 0;
                         } else {
                             active.sys_level = lvl;
+                            active.sys_heard |= lvl > 0;
                         }
                         if lvl >= 8 {
                             active.last_speech_at = Instant::now();
@@ -707,9 +710,25 @@ fn capture_warning(mic: bool, code: Option<i32>, windows: bool) -> &'static str 
 }
 
 /// A recorder can run and deliver only silence. Say so while there is time to fix it.
+fn silence_warning(active: &ActiveSession) -> Option<&'static str> {
+    let elapsed = active.started_at.elapsed();
+    silent_mic_warning(active.mic_capture.is_some(), active.mic_heard, elapsed).or_else(|| {
+        let recording = active.sys_capture.is_some() && cfg!(target_os = "macos");
+        silent_system_warning(recording, active.sys_heard, elapsed)
+    })
+}
+
 fn silent_mic_warning(recording: bool, heard: bool, elapsed: Duration) -> Option<&'static str> {
     (recording && !heard && elapsed > Duration::from_secs(10)).then_some(
         "No sound from your microphone yet. Check that it is not muted and that your computer uses the right one.",
+    )
+}
+
+/// macOS answers a recorder without permission with silence instead of an error. The other side
+/// can also just be quiet, so this waits longer.
+fn silent_system_warning(recording: bool, heard: bool, elapsed: Duration) -> Option<&'static str> {
+    (recording && !heard && elapsed > Duration::from_secs(60)).then_some(
+        "No computer sound yet. If the others are speaking, allow System Audio Recording for Dingo in System Settings > Privacy & Security.",
     )
 }
 
@@ -810,9 +829,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
             "silent_secs": a.last_speech_at.elapsed().as_secs(),
             "mic_level": a.mic_level,
             "sys_level": a.sys_level,
-            "warning": a.warning.as_deref().or_else(|| {
-                silent_mic_warning(a.mic_capture.is_some(), a.mic_heard, a.started_at.elapsed())
-            }),
+            "warning": a.warning.as_deref().or_else(|| silence_warning(a)),
             "partial_mic": visible_partial_mic,
             "partial_system": a.partial_system,
             "entries": entries,
@@ -1407,6 +1424,7 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
             last_speech_at: now,
             mic_level: 0,
             mic_heard: false,
+            sys_heard: false,
             sys_level: 0,
             mic_capture: Some(mic_child),
             sys_capture: sys_child,
@@ -1647,12 +1665,15 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_that_stays_silent_is_reported() {
+    fn a_recorder_that_stays_silent_is_reported() {
         let seconds = Duration::from_secs;
         assert!(silent_mic_warning(true, false, seconds(11)).is_some());
         assert!(silent_mic_warning(true, false, seconds(3)).is_none());
         assert!(silent_mic_warning(true, true, seconds(60)).is_none());
         assert!(silent_mic_warning(false, false, seconds(60)).is_none());
+        assert!(silent_system_warning(true, false, seconds(61)).is_some());
+        assert!(silent_system_warning(true, false, seconds(30)).is_none());
+        assert!(silent_system_warning(true, true, seconds(90)).is_none());
     }
 
     #[test]
@@ -1675,6 +1696,7 @@ mod tests {
             last_speech_at: Instant::now(),
             mic_level: 0,
             mic_heard: false,
+            sys_heard: false,
             sys_level: 0,
             mic_capture: None,
             sys_capture: None,

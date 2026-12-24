@@ -6,6 +6,8 @@
     <string>Dingo converts your speech into a message draft or local meeting transcript on this Mac.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Dingo opens Terminal with the sign-in command when you press Sign in.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Dingo transcribes the other side of a call on this Mac when you start Meeting Assistant.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Dingo captures system audio locally when you start Meeting Assistant to transcribe the other side of a call.</string>
 </dict>
