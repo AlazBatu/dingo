@@ -26,7 +26,7 @@ pub fn child_completion_message_id(child_run_id: &str) -> String {
 pub const fn is_child_completion_status(status: RunStatus) -> bool {
     matches!(
         status,
-        RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+        RunStatus::Completed | RunStatus::ReadyForMerge | RunStatus::Failed | RunStatus::Cancelled
     )
 }
 
@@ -237,6 +237,7 @@ mod tests {
             RunStatus::Queued,
             RunStatus::Running,
             RunStatus::Completed,
+            RunStatus::ReadyForMerge,
             RunStatus::Failed,
             RunStatus::Cancelled,
         ] {
@@ -250,7 +251,7 @@ mod tests {
         }
 
         let inbox = load_inbox(&dir.0, "parent-run").expect("load inbox");
-        assert_eq!(inbox.messages.len(), 3);
+        assert_eq!(inbox.messages.len(), 4);
         assert!(inbox.messages.iter().all(|m| m.lane == DeliveryLane::Steer));
         assert!(inbox.messages.iter().all(|m| m.wake_on_restart));
         assert!(inbox
@@ -266,7 +267,7 @@ mod tests {
             .iter()
             .any(|m| m.body.contains("status cancelled")));
         let events = store.list_events("parent-run").expect("events");
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert!(events.iter().all(|e| e.role == "system"));
     }
 

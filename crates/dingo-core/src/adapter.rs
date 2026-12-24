@@ -1610,7 +1610,7 @@ impl CliAdapter for CodexAdapter {
                             crate::browser::available(context),
                         ));
                     if !scope.0.starts_with("board-") && !scope.0.starts_with("browser-") {
-                        prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent, wait_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
+                        prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
                     }
                     let mut turn = codex_app::Turn::new(
                         self,
