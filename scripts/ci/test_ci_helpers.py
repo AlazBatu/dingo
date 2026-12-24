@@ -200,6 +200,9 @@ class WorkflowTests(unittest.TestCase):
         entries = package["strategy"]["matrix"]["include"]
         platforms = {entry["platform"] for entry in entries}
         self.assertEqual(platforms, {"macos", "linux", "windows"})
+        # A newer system would build packages that Ubuntu 22.04 and Debian 12 cannot start.
+        systems = {entry["platform"]: entry["os"] for entry in entries}
+        self.assertEqual(systems["linux"], "ubuntu-22.04")
         tauri_steps = [
             step
             for step in job_steps(package)

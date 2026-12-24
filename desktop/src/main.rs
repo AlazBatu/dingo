@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use runtime::{
-    binary_name, build_web_command, bundled_binary_path, classify_spawn_error, normalize_web_url,
-    prepare_child_environment, reports_listening, resolve_binary, select_web_port,
-    spawn_log_reader, wait_until_ready, web_url, ChildEnvironment, ChildGuard, Failure, LogBuffer,
-    ResolvedBinary, WaitOutcome, DEFAULT_WEB_PORT, LOG_CAPACITY, POLL_INTERVAL, WAIT_TIMEOUT,
-    WEB_PORT_SCAN_ATTEMPTS,
+    binary_name, build_web_command, bundled_binary_path, classify_spawn_error, login_shell_path,
+    normalize_web_url, prepare_child_environment, reports_listening, resolve_binary,
+    select_web_port, spawn_log_reader, wait_until_ready, web_url, ChildEnvironment, ChildGuard,
+    Failure, LogBuffer, ResolvedBinary, WaitOutcome, DEFAULT_WEB_PORT, LOG_CAPACITY, POLL_INTERVAL,
+    WAIT_TIMEOUT, WEB_PORT_SCAN_ATTEMPTS,
 };
 use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
@@ -263,8 +263,12 @@ fn launch(
     let path_env = env::var_os("PATH");
 
     let binary = resolve_binary(exe_dir, bin_override.as_deref(), path_env.as_deref())?;
-    let child_env: ChildEnvironment =
-        prepare_child_environment(path_env.as_deref(), home.as_deref(), exe_dir);
+    let child_env: ChildEnvironment = prepare_child_environment(
+        path_env.as_deref(),
+        login_shell_path().as_deref(),
+        home.as_deref(),
+        exe_dir,
+    );
 
     update_attempt(shared, generation, |inner| {
         inner.binary = Some(binary.clone());

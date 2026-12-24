@@ -54,7 +54,10 @@ jobs:
           - os: macos-latest
             platform: macos
             bundles: app,dmg
-          - os: ubuntu-latest
+          # The packages need the glibc of the system that builds them, or a newer one. This is
+          # the oldest one with WebKitGTK 4.1, and its 2.35 covers Debian 12 too. When GitHub
+          # drops the image, build in an `ubuntu:22.04` container instead of on a newer one.
+          - os: ubuntu-22.04
             platform: linux
             bundles: deb,appimage
           - os: windows-latest
