@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Take the pictures of the README, the tour GIF and the website again from the current interface.
+"""Take the pictures of the README and the website again from the current interface.
 
     python3 scripts/readme_pictures.py
 
 Opens the real `index.html` with made-up data: every request is answered here, so no
 session, project, name or path of yours can end up in a picture. Writes to
-`assets/readme/` and `website/img/`. Needs Python Playwright with Chromium, Pillow, and
-ffmpeg for the GIF.
+`assets/readme/` and `website/img/`. Needs Python Playwright with Chromium, and Pillow.
+The film at the top of the README comes from `readme_film.py`.
 """
 
 import os
-import subprocess
+import shutil
 import sys
 import tempfile
 import time
@@ -35,10 +35,6 @@ PROJECT = "/work/acme-payments"
 MEETINGS = "/work/Meetings"
 TITLE = "Sprint Planning · Checkout API"
 SCREEN = dict(width=1360, height=840)
-GIF_SIZE = (1040, 680)
-GIF_LIMIT = 3_000_000
-GIF_HOLD = 2.7
-GIF_FADE = (0.3, 3)  # seconds, steps
 
 
 def at(day, hour, minute, second=0):
@@ -332,9 +328,9 @@ def respond(route):
 # ---- Pictures ---------------------------------------------------------------
 
 
-def site(name, shot, box=None, size=(1920, 1186)):
-    """Save a picture of the README, or the part of it in `box` (in screen points), for the site."""
-    picture = Image.open(OUT / f"{shot}.png").convert("RGB")
+def site(folder, name, shot, box=None, size=(1920, 1186)):
+    """Save a picture, or the part of it in `box` (in screen points), for the site."""
+    picture = Image.open(folder / f"{shot}.png").convert("RGB")
     if box:
         picture = picture.crop([2 * edge for edge in box])
     height = round(picture.height * size[0] / picture.width)
@@ -344,15 +340,16 @@ def site(name, shot, box=None, size=(1920, 1186)):
     print(f"  website/img/{name}.webp")
 
 
-def take_pictures(browser):
+def take_pictures(browser, theme, folder):
     ui.runs[:] = RUNS
     ui.machine_load.update(cpu=34, ram=52, runs=[])
     for bot in ui.bots_state:
         bot["profile"]["instructions"] = BOT_LINES[bot["bot_id"]]
 
     page = browser.new_page(
-        viewport=SCREEN, device_scale_factor=2, color_scheme="dark",
+        viewport=SCREEN, device_scale_factor=2, color_scheme=theme,
         locale="en-US", timezone_id="UTC")
+    page.add_init_script(f"localStorage.setItem('dingo.theme', '{theme}')")
     page.set_default_timeout(8000)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -367,8 +364,7 @@ def take_pictures(browser):
         hidden = page.locator("#chat-scroll").evaluate("p => p.scrollHeight - p.clientHeight")
         if whole_chat and hidden > 0:
             sys.exit(f"{name}: the chat is {hidden}px too long for one screen, shorten its text")
-        page.screenshot(path=OUT / f"{name}.png")
-        print(f"  {name}.png")
+        page.screenshot(path=folder / f"{name}.png")
 
     def open_run(run_id):
         page.locator(f'#run-list .run-row[data-run-id="{run_id}"]').first.click()
@@ -414,124 +410,38 @@ def take_pictures(browser):
     page.locator(".settings-nav-btn", has_text="Voice").first.click()
     shoot("voice-packs")
     page.close()
-    site("map", "02-pack-graph")
-    site("map-m", "02-pack-graph", (574, 133, 1069, 690), (1000, 1125))
-    site("meetings", "05-meetings-live")
-    site("meetings-m", "05-meetings-live", (572, 128, 1332, 657), (1000, 696))
-    site("memory", "memory")
-    site("memory-m", "memory-m", size=(1000, 1191))
-    site("rooms", "04-rooms", (276, 14, 1352, 790), (1200, 866))
-    site("summary", "06-meeting-chat", (415, 78, 1205, 648), (1200, 866))
-    site("routines", "07-routines", (276, 14, 1352, 790), (1200, 866))
-    site("files", "08-files", (276, 14, 1352, 790), (1200, 866))
-    for name in ("memory", "memory-m"):  # only the site shows them
-        (OUT / f"{name}.png").unlink()
     if errors:
         sys.exit(f"The interface reported errors: {errors}")
 
 
-# ---- Tour GIF ---------------------------------------------------------------
-
-TOUR = [
-    ("01-chat", "Chat & Parallel Tasks", "Lead agent delegates work across isolated git worktrees"),
-    ("02-pack-graph", "Live Pack Graph", "Alpha + Hunter, Scout & Watchdog running in parallel branches"),
-    ("03-bots", "Bots & Personas", "Dedicated bot identities with scoped memory and routing"),
-    ("04-rooms", "Rooms", "Multi-bot group chat with @mention routing & voice dictation"),
-    ("05-meetings-live", "Live Meeting Assistant", "Dual-channel on-device transcription with speaker labels"),
-    ("06-meeting-chat", "Meeting → Summary Chat", "One-click isolated chat with decisions & action items"),
-]
-
-# Colors and font come from the interface itself, so a new theme reaches the GIF too.
-CAPTION = """
-([dir, shot, step, steps, title, text]) => {
-  const css = getComputedStyle(document.documentElement);
-  const v = n => css.getPropertyValue(n).trim();
-  const font = getComputedStyle(document.body).fontFamily;
-  document.body.replaceChildren();
-  document.body.style.cssText = `margin:0;display:block;overflow:hidden;background:${v('--bg')};font-family:${font}`;
-  const make = (parent, tag, style, words) => {
-    const node = document.createElement(tag);
-    node.style.cssText = style;
-    if (words) node.textContent = words;
-    return parent.appendChild(node);
-  };
-  const picture = make(document.body, 'img', 'display:block;width:1040px;height:642px');
-  const bar = make(document.body, 'div', `box-sizing:border-box;height:38px;padding:0 16px;display:flex;align-items:center;gap:10px;border-top:1px solid ${v('--line')};font-size:14px;color:${v('--text')}`);
-  make(bar, 'b', 'font-weight:600', `${step + 1}. ${title}`);
-  make(bar, 'span', `color:${v('--muted')}`, text);
-  const dots = make(bar, 'span', 'margin-left:auto;display:flex;gap:6px');
-  for (let i = 0; i < steps; i++)
-    make(dots, 'i', `height:6px;border-radius:3px;width:${i === step ? 18 : 6}px;background:${v(i === step ? '--accent' : '--faint')}`);
-  picture.src = shot;
-  return picture.decode();
-}
-"""
+def make_site_pictures(folder):
+    site(folder, "map", "02-pack-graph")
+    site(folder, "map-m", "02-pack-graph", (574, 133, 1069, 690), (1000, 1125))
+    site(folder, "meetings", "05-meetings-live")
+    site(folder, "meetings-m", "05-meetings-live", (572, 128, 1332, 657), (1000, 696))
+    site(folder, "memory", "memory")
+    site(folder, "memory-m", "memory-m", size=(1000, 1191))
+    site(folder, "rooms", "04-rooms", (276, 14, 1352, 790), (1200, 866))
+    site(folder, "summary", "06-meeting-chat", (415, 78, 1205, 648), (1200, 866))
+    site(folder, "routines", "07-routines", (276, 14, 1352, 790), (1200, 866))
+    site(folder, "files", "08-files", (276, 14, 1352, 790), (1200, 866))
 
 
-def make_gif(browser):
-    width, height = GIF_SIZE
-    target = OUT / "dingo-tour.gif"
-    with tempfile.TemporaryDirectory() as folder:
-        folder = Path(folder)
-        page = browser.new_page(viewport=dict(width=width, height=height), color_scheme="dark")
-
-        def serve(route):
-            name = route.request.url.rsplit("/", 1)[-1]
-            if name.startswith("tour-"):
-                return route.fulfill(path=OUT / name.removeprefix("tour-"))
-            return respond(route)
-
-        page.route("**/*", serve)
-        frames = []
-        for step, (name, title, text) in enumerate(TOUR):
-            page.goto("about:blank")
-            page.goto(ui.PRIVATE_LINK)
-            page.wait_for_selector(".run-title")
-            page.evaluate(CAPTION, [None, f"/tour-{name}.png", step, len(TOUR), title, text])
-            frames.append(folder / f"{step}.png")
-            page.screenshot(path=frames[-1])
-        page.close()
-
-        # Hold each screen, then fade to the next one; the last fades back to the first.
-        seconds, steps = GIF_FADE
-        inputs, chain, order = [], [], []
-        for frame in frames:
-            inputs += ["-i", str(frame)]
-        for i in range(len(frames)):
-            following = (i + 1) % len(frames)
-            uses = 2 * steps + 1
-            chain.append(f"[{i}]format=rgb24,split={uses}" + "".join(f"[s{i}_{k}]" for k in range(uses)))
-            order.append((f"[s{i}_0]null", GIF_HOLD))
-            for k in range(1, steps + 1):
-                mix = k / (steps + 1)
-                order.append((f"[s{i}_{k}][s{following}_{steps + k}]blend=all_expr='A*{1 - mix}+B*{mix}'",
-                              seconds / steps))
-        stills = []
-        for n, (source, _) in enumerate(order):
-            chain.append(f"{source}[o{n}]")
-            stills += ["-map", f"[o{n}]", "-frames:v", "1", "-update", "1", str(folder / f"f{n:03}.png")]
-        ffmpeg("-filter_complex", ";".join(chain), *stills, before=inputs)
-        script = folder / "frames.txt"
-        listed = [f"file 'f{n:03}.png'\nduration {hold}" for n, (_, hold) in enumerate(order)]
-        script.write_text("\n".join(listed + [f"file 'f{len(order) - 1:03}.png'"]))
-        ffmpeg("-filter_complex",
-               "split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=none",
-               "-fps_mode", "vfr", "-loop", "0", str(target),
-               before=["-f", "concat", "-safe", "0", "-i", str(script)])
-    size = target.stat().st_size
-    print(f"  {target.name} ({size / 1e6:.2f} MB)")
-    if size > GIF_LIMIT:
-        sys.exit(f"{target.name} is over {GIF_LIMIT / 1e6:.0f} MB")
-
-
-def ffmpeg(*args, before):
-    subprocess.run(["ffmpeg", "-v", "error", "-y", *before, *args], check=True)
-
+# The README shows the light theme; the website has a dark page and shows the dark one.
+README = ["01-chat", "02-pack-graph", "03-bots", "04-rooms", "05-meetings-live", "06-meeting-chat",
+          "07-routines", "08-files", "voice-packs"]
 
 if __name__ == "__main__":
-    with sync_playwright() as playwright:
+    with tempfile.TemporaryDirectory() as raw, sync_playwright() as playwright:
         chromium = playwright.chromium.launch()
-        print("Writing to assets/readme/")
-        take_pictures(chromium)
-        make_gif(chromium)
+        for theme in ("light", "dark"):
+            folder = Path(raw, theme)
+            folder.mkdir()
+            take_pictures(chromium, theme, folder)
+            if theme == "dark":
+                make_site_pictures(folder)
+                continue
+            for name in README:
+                shutil.copy(folder / f"{name}.png", OUT)
+                print(f"  assets/readme/{name}.png")
         chromium.close()
