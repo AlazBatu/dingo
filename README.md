@@ -277,7 +277,7 @@ Nothing to configure for a first run: Dingo uses the first of `claude`, `codex`,
 | `opencode` | External CLI | OpenCode CLI |
 | `agy` | External CLI | Antigravity CLI. In `auto` mode it edits files but cannot run commands unless its own settings allow them; the transcript shows the first refusal of each session |
 | `anthropic` | Direct API | `ANTHROPIC_API_KEY` or local OAuth (opt-in) |
-| `openai`, `openrouter`, `deepseek` | Direct API | Provider API keys (macOS Keychain / env) |
+| `openai`, `openrouter`, `deepseek` | Direct API | Provider API keys (environment, or stored by Dingo: macOS Keychain, Windows Credential Manager, a private file on Linux) |
 | `ollama`, `vllm`, `lm studio`, `groq`, `gemini` | OpenAI-compatible | Custom profiles in **Settings → Providers** |
 
 ---

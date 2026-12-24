@@ -103,16 +103,19 @@ pub(crate) fn execute_input_action(
                 ("openrouter", "OPENROUTER_API_KEY"),
                 ("deepseek", "DEEPSEEK_API_KEY"),
             ];
-            let mut lines = vec!["Provider API keys (env > macOS Keychain):".to_owned()];
+            let mut lines = vec![format!(
+                "Provider API keys (env first, then {}):",
+                dingo_core::providers::key_store_name()
+            )];
             for (name, env_var) in PROVIDERS {
                 let in_env = std::env::var(env_var)
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty());
-                let in_keychain = dingo_core::providers::read_provider_api_key(name).is_some();
-                let status = match (in_env, in_keychain) {
-                    (true, true) => "env + keychain (env takes precedence)",
+                let stored = dingo_core::providers::read_provider_api_key(name).is_some();
+                let status = match (in_env, stored) {
+                    (true, true) => "env + stored (env takes precedence)",
                     (true, false) => "env",
-                    (false, true) => "keychain",
+                    (false, true) => "stored",
                     (false, false) => "not set",
                 };
                 lines.push(format!("  - {name:<11} {status}  ({env_var})"));
@@ -136,7 +139,8 @@ pub(crate) fn execute_input_action(
             match dingo_core::providers::write_provider_api_key(&provider, &api_key) {
                 Ok(()) => {
                     let msg = format!(
-                        "Saved {provider} API key to Keychain (use `/model {provider}` to switch)"
+                        "Saved {provider} API key to {} (use `/model {provider}` to switch)",
+                        dingo_core::providers::key_store_name()
                     );
                     push_system_entries(
                         state,
@@ -163,7 +167,7 @@ pub(crate) fn execute_input_action(
         InputAction::ClearApiKey { provider } => {
             match dingo_core::providers::delete_provider_api_key(&provider) {
                 Ok(()) => {
-                    let msg = format!("Removed {provider} API key from Keychain");
+                    let msg = format!("Removed the stored {provider} API key");
                     push_system_entries(
                         state,
                         vec![ChatEntry::Status {

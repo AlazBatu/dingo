@@ -23,7 +23,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/key",
         "/key ",
-        "Set/clear provider API key in macOS Keychain (<provider> <key|clear>)",
+        "Store or clear a provider API key (<provider> <key|clear>)",
     ),
     (
         "/login",
@@ -658,7 +658,7 @@ pub fn compute_input_suggestions(
             return vec![SlashSuggestion {
                 label: "clear".to_owned(),
                 insert_text: format!("/key {provider} clear"),
-                description: format!("Remove stored {provider} API key from Keychain"),
+                description: format!("Remove the stored {provider} API key"),
             }];
         }
         return Vec::new();

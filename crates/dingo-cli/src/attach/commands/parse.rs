@@ -113,12 +113,12 @@ pub enum InputAction {
     ShowApiKeys,
     /// `/login` (aliases `/auth`, `/providers`): interactive Connections overlay.
     OpenLoginModal,
-    /// `/key <provider> <api-key>`: store API key in macOS Keychain.
+    /// `/key <provider> <api-key>`: store an API key.
     SetApiKey {
         provider: String,
         api_key: String,
     },
-    /// `/key <provider> clear`: remove API key from macOS Keychain.
+    /// `/key <provider> clear`: remove a stored API key.
     ClearApiKey {
         provider: String,
     },

@@ -885,9 +885,56 @@ impl Drop for ChildGuard {
     }
 }
 
+/// The program that opens `url` in the browser of the user. Only web pages: a link in the answer
+/// of a model must not start a program.
+fn browser_command(url: &str) -> Option<Command> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("/usr/bin/open")
+    } else if cfg!(windows) {
+        // Not `cmd /c start`, which reads `&` in an address as the next command.
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        Command::new("xdg-open")
+    };
+    command.arg(url);
+    Some(command)
+}
+
+pub fn open_in_browser(url: &str) {
+    if let Some(mut command) = browser_command(url) {
+        let _ = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_pages_open_in_the_browser() {
+        let command = browser_command("https://example.com/?a=1&b=2").expect("a web page");
+        assert_eq!(
+            command.get_args().last().unwrap(),
+            "https://example.com/?a=1&b=2"
+        );
+        for other in [
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "ssh://x",
+            "-a Calculator",
+        ] {
+            assert!(browser_command(other).is_none(), "{other}");
+        }
+    }
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};

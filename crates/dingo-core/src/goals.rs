@@ -340,7 +340,7 @@ fn git_rev_parse(dir: &Path, rev: &str) -> Option<String> {
 }
 
 fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
-    if !dir.exists() {
+    if !dir.exists() || crate::workspace::git_is_apple_stub() {
         return None;
     }
     let head = match git_rev_parse(dir, "HEAD") {
@@ -408,7 +408,7 @@ fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
 }
 
 fn git_has_changes_from_base(dir: &Path, base_branch: Option<&str>) -> bool {
-    if !dir.exists() {
+    if !dir.exists() || crate::workspace::git_is_apple_stub() {
         return false;
     }
     if let Ok(status_out) = Command::new("git")
