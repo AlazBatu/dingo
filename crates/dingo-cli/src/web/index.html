@@ -5380,8 +5380,8 @@
             var td = el('td', cell ? (cell.n ? 'num ' : '') + (cell.b ? 'strong' : '') : '', cell ? cell.t : '');
             var span = spans[at + ':' + k];
             if (span) { td.rowSpan = span[2] - span[0] + 1; td.colSpan = span[3] - span[1] + 1; }
-            /* The fill becomes a tint, so the text stays readable in both themes. */
-            if (cell && cell.bg) td.style.backgroundColor = 'color-mix(in srgb, ' + cell.bg + ' 28%, var(--sheet))';
+            /* Behind text the fill becomes a tint, so the text stays readable in both themes. */
+            if (cell && cell.bg) td.style.backgroundColor = cell.t ? 'color-mix(in srgb, ' + cell.bg + ' 28%, var(--sheet))' : cell.bg;
             if (cell) td.title = cell.f ? cell.t + '\n=' + cell.f : cell.t;
             markable(file, td, function () { return 'cell ' + columnName(k) + (at + 1) + (sheet ? ' on sheet ' + sheet : ''); },
               function () { return cell ? cell.t + (cell.f ? ' (formula =' + cell.f + ')' : '') : 'empty'; });
