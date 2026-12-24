@@ -5798,6 +5798,11 @@
       var text = el('div', 'msg-body');
       renderRichText(text, body);
       note.append(el('strong', '', title), text);
+      /* Before the first message the start screen covers the timeline. */
+      if (container.hidden) {
+        document.getElementById('welcome-view').hidden = true;
+        container.hidden = false;
+      }
       container.appendChild(note);
       var scrollEl = document.getElementById('chat-scroll');
       if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -16277,7 +16282,7 @@
               var used = (p.local_7d || {}).input_tokens || (p.local_7d || {}).output_tokens;
               return (p.windows || []).length || used || providerMeta(p.provider).available;
             }).sort(function (a, b) { return (b.windows || []).length - (a.windows || []).length; });
-            grid.replaceChildren.apply(grid, list.length ? list.map(card) : [el('p', 'empty-note', 'No provider is connected yet.')]);
+            grid.replaceChildren.apply(grid, list.length ? list.map(card) : [el('p', 'empty-note', 'Nothing to show yet. A provider appears here once it was used or reports a limit.')]);
           })
           .catch(function (err) {
             refreshBtn.disabled = false;
@@ -17503,7 +17508,7 @@
           actions.appendChild(verifyBtn);
         }
         if (def.keyProvider && provider && !ready) {
-          var keyToggle = el('button', 'btn-secondary', onboardingState.keyOpen[def.key] ? 'Hide key' : 'Use an API key');
+          var keyToggle = el('button', 'btn-secondary', onboardingState.keyOpen[def.key] ? 'Hide' : 'Use an API key');
           keyToggle.type = 'button';
           keyToggle.setAttribute('data-onboarding-key-toggle', def.key);
           keyToggle.setAttribute('aria-expanded', String(!!onboardingState.keyOpen[def.key]));
