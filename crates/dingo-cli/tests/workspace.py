@@ -152,7 +152,7 @@ run_files = [
 ]
 open_files = {
     "Stock.xlsx": dict(kind="sheet", parts=["Stock"], part=0, height=2, width=2, shown_width=2, merged=[], **{"from": 0}, rows=[
-        [dict(t="Item", b=True, bg="#fff2cc"), dict(t="Price")], [dict(t="Bolt"), dict(t="14.50", n=True, f="A1*2")]]),
+        [dict(t="Item", b=True, bg="#fff2cc"), dict(t="", bg="#db2777")], [dict(t="Bolt"), dict(t="14.50", n=True, f="A1*2")]]),
     "offer.docx": dict(kind="office", html='<h1 onclick="window.hacked=1">Offer</h1><p>Three <strong>steps</strong></p>'
                        '<script>window.hacked=1</script><img src="https://evil.test/x.png" onerror="window.hacked=1"><p><a href="javascript:1">Link</a></p>'),
     "notes.md": dict(kind="markdown", text="# Notes\n\nHello", editable=True),
@@ -3755,6 +3755,8 @@ def check_files(page):
     view = get("#files-view")
     cell = view.locator(".sheet td").nth(3)
     expect(cell).to_have_text("14.50")
+    # A color without text is shown as it is; a sheet can be a drawing.
+    expect(view.locator(".sheet td").nth(1)).to_have_css("background-color", "rgb(219, 39, 119)")
     cell.click()
     note = view.get_by_label("What should change?")
     note.fill("Use euros")

@@ -558,3 +558,29 @@ fn a_document_that_needs_too_much_memory_ends_its_reader_only() {
     fs::write(&file, "a,b\n1,2\n").unwrap();
     assert_success(&read("1024"), "small file");
 }
+
+#[test]
+fn a_sheet_with_only_colors_is_not_empty() {
+    let dir = TempDir::new("dingo-preview-colors");
+    let sheet = |part: &str| -> serde_json::Value {
+        let read = dingo_command(&dir.0, &dir.0)
+            .args(["preview-worker", "--part", part, "sheet"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/drawing.xlsx"
+            ))
+            .output()
+            .unwrap();
+        assert_success(&read, "sheet");
+        serde_json::from_slice(&read.stdout).unwrap()
+    };
+    let drawing = sheet("0");
+    // White in F9 adds nothing.
+    assert_eq!(
+        (&drawing["height"], &drawing["width"]),
+        (&4.into(), &4.into())
+    );
+    assert_eq!(drawing["rows"][2][2]["bg"], "#db2777");
+    assert_eq!(drawing["rows"][3][3]["bg"], "#16a34a");
+    assert_eq!(sheet("1")["rows"].as_array().unwrap().len(), 0);
+}

@@ -9,6 +9,8 @@ use super::numfmt;
 
 const ROWS: usize = 400;
 const COLUMNS: usize = 100;
+/// The rows and columns in which cells with only a color are looked for.
+const PAINTED: (u32, u32) = (10_000, 400);
 const PDF_WIDTH: f32 = 1400.0;
 
 type Result<T> = std::result::Result<T, String>;
@@ -126,7 +128,8 @@ fn workbook(path: &Path, part: usize, from: usize) -> Result<Value> {
 fn grid(values: &Range<Data>, extras: &Extras, from: usize) -> Value {
     let end = |r: Option<(u32, u32)>| r.map_or((0, 0), |(r, c)| (r as usize + 1, c as usize + 1));
     let (a, b) = (end(values.end()), end(extras.formulas.end()));
-    let (height, width) = (a.0.max(b.0), a.1.max(b.1));
+    let c = extras.styles.as_ref().map_or((0, 0), painted);
+    let (height, width) = (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1));
     let rows: Vec<Value> = (from..height.min(from.saturating_add(ROWS)))
         .map(|row| {
             (0..width.min(COLUMNS))
@@ -142,6 +145,32 @@ fn grid(values: &Range<Data>, extras: &Extras, from: usize) -> Value {
         .collect();
     json!({"rows": rows, "from": from, "height": height, "width": width,
            "shown_width": width.min(COLUMNS), "merged": merged})
+}
+
+/// The rows and columns up to the last cell with a color. A sheet can be a drawing or a plan
+/// without a single value. White does not count: many people paint a whole sheet white.
+fn painted(styles: &calamine::StyleRange) -> (usize, usize) {
+    let Some((rows, columns)) = styles.end() else {
+        return (0, 0);
+    };
+    let mut end = (0, 0);
+    for row in 0..(rows + 1).min(PAINTED.0) {
+        for column in 0..(columns + 1).min(PAINTED.1) {
+            let color = styles.get((row, column)).and_then(fill);
+            if color.is_some_and(|c| c != "#ffffff") {
+                end = (row as usize + 1, end.1.max(column as usize + 1));
+            }
+        }
+    }
+    end
+}
+
+fn fill(style: &calamine::Style) -> Option<String> {
+    let color = style.fill.as_ref()?.foreground_color?;
+    Some(format!(
+        "#{:02x}{:02x}{:02x}",
+        color.red, color.green, color.blue
+    ))
 }
 
 /// `null` for an empty cell, else the text (`t`) and only the traits that apply: number `n`,
@@ -164,10 +193,7 @@ fn cell(values: &Range<Data>, extras: &Extras, at: (u32, u32)) -> Value {
         }
         other => (other.to_string(), false),
     };
-    let fill = style
-        .and_then(|s| s.fill.as_ref())
-        .and_then(|f| f.foreground_color)
-        .map(|c| format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue));
+    let fill = style.and_then(fill);
     let bold = style
         .and_then(|s| s.font.as_ref())
         .is_some_and(|f| f.is_bold());
