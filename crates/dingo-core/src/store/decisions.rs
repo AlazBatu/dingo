@@ -234,7 +234,7 @@ pub fn schemas(key: &str) -> Vec<Value> {
     let assumption = json!({
         "decided": text("What you decided, in one sentence, in the user's language."),
         "because": text("Why. One sentence."),
-        "instead": text("What you would do if the user disagrees.")
+        "instead": text("The one other way, as a short instruction the user can choose with one press, such as \"Use ISO dates\". At most 80 characters. Leave it out when there is no single other way.")
     });
     [
         (TOOLS[0], "Ask the user to choose when the answer changes what you build and you cannot find it out yourself. Returns at once and tells you whether to continue or to wait. Look at read_decisions first and never ask the same thing twice.", question, vec!["title","options","recommended","reversible"]),
@@ -401,9 +401,9 @@ impl SqliteStore {
                 }
                 let a: Assumption = parse(input)?;
                 within("decided", &a.decided, 240)?;
-                for (name, s) in [("because", &a.because), ("instead", &a.instead)] {
+                for (name, s, max) in [("because", &a.because, 240), ("instead", &a.instead, 80)] {
                     if !s.is_empty() {
-                        within(name, s, 240)?;
+                        within(name, s, max)?;
                     }
                 }
                 let id = self.insert_decision(
