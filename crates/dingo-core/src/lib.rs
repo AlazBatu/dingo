@@ -56,6 +56,7 @@ pub mod server;
 pub mod session_tools;
 pub mod skill_learning;
 pub mod skill_recommend;
+pub mod skill_usage;
 pub mod skills;
 pub mod skipped;
 pub mod souls;

@@ -468,6 +468,11 @@
     .skill-detail-actions { display: flex; align-items: center; gap: 10px; flex: none; }
     .skill-section-label { padding: 0 10px; color: var(--faint); font-size: var(--t1); }
     .skill-lines { min-width: 0; }
+    .usage-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+    .usage-head { padding: 0 10px; } .usage-head h2 { margin: 0; font-size: var(--t6); font-weight: 600; } .usage-head p { max-width: 62ch; margin: 6px 0 0; color: var(--muted); text-wrap: pretty; }
+    .usage-title { margin: 0 0 6px; padding: 0 10px; font-size: var(--t4); font-weight: 600; }
+    .usage-side { display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; text-align: right; }
+    @media (max-width: 720px) { .usage-side { flex-direction: column; align-items: flex-end; gap: 0; } }
     .skill-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 52px; padding: 6px 10px; border-top: 1px solid var(--line); }
     .skill-line:last-child { border-bottom: 1px solid var(--line); }
     .skill-line-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; line-height: 1.35; }
@@ -1037,7 +1042,7 @@
     .approval-text pre { max-height: 7em; margin: 6px 0 0; overflow: auto; color: var(--text-2); font: var(--t2)/1.6 var(--font-mono); white-space: pre-wrap; }
     .approval-actions { display: flex; gap: 8px; margin-top: 12px; }
     /* What waits for the user: questions, requests, results and assumptions. */
-    .waiting-list { gap: 32px; }
+    .waiting-list { gap: 32px; } #waiting-list { width: 100%; } #waiting-list > .settings-row-desc { margin: 0 0 -16px; }
     .waiting-group h2 { margin: 0 0 8px; color: var(--text); font-size: var(--t5); font-weight: 600; }
     .waiting-group h2 small { margin-left: 6px; color: var(--faint); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
     .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); }
@@ -1085,8 +1090,8 @@
     .run-files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 760px; margin: 16px auto 0; padding-left: 52px; }
     .run-files[hidden] { display: none; } .run-files > span { color: var(--faint); font-size: var(--t2); }
     .run-files .btn-secondary { max-width: 260px; } .run-files .btn-secondary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .file-link { color: var(--accent-text); cursor: pointer; }
-    @media (hover: hover) { .file-link:hover { text-decoration: underline; text-underline-offset: 3px; } }
+    .doc-link { color: var(--accent-text); cursor: pointer; }
+    @media (hover: hover) { .doc-link:hover { text-decoration: underline; text-underline-offset: 3px; } }
     .right-pane.wide { width: min(max(var(--right-w), 48vw), 1040px); max-width: none; }
     .files-view { display: flex; flex-direction: column; flex: 1; min-height: 0; } .files-view[hidden] { display: none; }
     .files-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 24px; }
@@ -1125,6 +1130,15 @@
     .file-marks ul { margin: 0 0 10px; padding: 0; list-style: none; } .file-marks li { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
     .file-marks li span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .file-marks p { margin: 0 0 8px; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
     .file-marks .decision-foot { margin-top: 10px; }
+    .run-proof { max-width: 760px; margin: 12px auto 0; padding-left: 52px; } .run-proof[hidden] { display: none; }
+    .run-proof summary { display: flex; align-items: center; gap: 8px; min-height: var(--ctl-sm); color: var(--muted); font-size: var(--t2); }
+    .run-proof summary .glyph { width: 14px; height: 14px; color: var(--green); } .run-proof summary.bad .glyph { color: var(--red); }
+    .proof-body { display: flex; flex-direction: column; gap: 10px; padding: 8px 0 0 22px; }
+    .proof-body p { display: flex; gap: 8px; margin: 0; color: var(--text-2); font-size: var(--t2); overflow-wrap: anywhere; } .proof-body p code { flex: 1; min-width: 0; font: inherit; font-family: var(--font-mono); }
+    .proof-pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .proof-pictures figure { min-width: 0; margin: 0; } .proof-pictures figcaption { margin-top: 4px; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .proof-pictures img { display: block; width: 100%; max-height: 260px; object-fit: contain; border-radius: var(--r1); background: var(--fill); }
+    .waiting-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; } .waiting-top select { width: auto; max-width: 260px; }
     .features-scope { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; color: var(--muted); font-size: var(--t2); }
     .features-scope select { flex: 0 1 260px; min-width: 0; }
     .feature-option { padding-left: 20px; } .feature-option .settings-row-title { font-weight: 400; }
@@ -1306,6 +1320,7 @@
 
     /* ---------- Diff ---------- */
     .diff-files { display: flex; flex-direction: column; gap: 16px; max-width: 960px; margin: 0 auto; }
+    .diff-kind { margin: 18px 0 2px; font-size: var(--t4); font-weight: 600; } .diff-kind:first-child { margin-top: 0; } .diff-kind small { margin-left: 8px; color: var(--muted); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
     .diff-file { overflow: hidden; border-radius: var(--r2); background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
     .diff-file-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 38px; padding: 4px 8px 4px 14px; border: 0; background: none; font: var(--t2) var(--font-mono); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
     .diff-file-body { overflow-x: auto; background: var(--sheet); font: var(--t2)/20px var(--font-mono); }
@@ -1601,7 +1616,7 @@
     }
     @media (max-width: 980px) {
       .right-pane.wide { width: calc(100vw - 2 * var(--gutter)); }
-      .run-files { padding-left: 0; }
+      .run-files, .run-proof { padding-left: 0; }
       .right-pane { position: absolute; top: var(--gutter); right: var(--gutter); bottom: var(--gutter); z-index: 15; width: min(94vw, 440px); box-shadow: var(--shadow-pop); }
       #resizer-right { display: none; }
     }
@@ -1775,6 +1790,7 @@
               <div id="bot-chat-empty" class="bot-chat-empty" hidden></div>
               <div id="timeline" class="timeline" hidden></div>
               <section id="run-files" class="run-files" aria-label="Files from this session" hidden></section>
+              <section id="run-proof" class="run-proof" aria-label="Proof of the result" hidden></section>
               <section id="run-decisions" class="run-decisions" aria-label="Decisions in this session" hidden></section>
             </div>
             <aside id="backlog-rail" class="chat-rail" aria-label="Project backlog" hidden></aside>
@@ -1863,7 +1879,16 @@
           </div>
           <div id="pane-waiting" class="view-pane" data-pane="waiting" role="tabpanel" aria-labelledby="tab-waiting" tabindex="0">
             <div class="pane-scroll">
-              <div id="waiting-list" class="stack-list waiting-list"></div>
+              <div class="stack-list waiting-list">
+                <div class="waiting-top">
+                  <div class="segmented" role="group" aria-label="Needs you view">
+                    <button id="waiting-view-now" class="seg-btn" type="button" aria-pressed="true">Now</button>
+                    <button id="waiting-view-past" class="seg-btn" type="button" aria-pressed="false">Past decisions</button>
+                  </div>
+                  <select id="waiting-project" aria-label="Project" hidden></select>
+                </div>
+                <div id="waiting-list" class="stack-list waiting-list"></div>
+              </div>
             </div>
           </div>
 
@@ -1885,6 +1910,10 @@
                 <input id="skills-search-input" class="search-input" type="search" placeholder="Find a skill, or describe a task and press Enter" aria-label="Find a skill or describe a task">
               </div>
               <div class="subbar-group">
+                <div class="segmented" role="group" aria-label="Skills view">
+                  <button id="skills-view-list" class="seg-btn" type="button" aria-pressed="true">Skills</button>
+                  <button id="skills-view-usage" class="seg-btn" type="button" aria-pressed="false">Usage</button>
+                </div>
                 <span id="skills-saved" class="skills-saved" role="status" aria-live="polite"></span>
                 <button id="skills-scan-btn" class="btn-secondary" type="button" title="Scan idle sessions for reusable skill candidates">Scan sessions</button>
                 <button id="skills-preview-btn" class="btn-secondary" aria-pressed="false" type="button">Prompt preview</button>
@@ -4551,9 +4580,9 @@
       /* Assumptions can wait, so they do not raise the number. */
       var n = open.length + asks.length + results.length;
       document.getElementById('count-waiting').textContent = n ? String(n) : '';
-      if (state.activeTab !== 'waiting') return;
-      var host = document.getElementById('waiting-list');
-      var sig = JSON.stringify([state.decisions.map(function (d) { return [d.id, d.status]; }), asks.map(function (a) { return a.request_id; }), results.map(resultKey)]);
+      if (state.activeTab !== 'waiting' || pastDecisions.open) return;
+      var host = document.getElementById('waiting-list'), away = finishedWhileAway();
+      var sig = JSON.stringify([state.decisions.map(function (d) { return [d.id, d.status]; }), asks.map(function (a) { return a.request_id; }), results.map(resultKey), away.map(resultKey)]);
       redraw(host, sig, function () {
         var groups = [];
         function group(title, items, build) {
@@ -4567,6 +4596,7 @@
         group('Questions', open, function (d) { return buildQuestion(d, 'page'); });
         group('Requests', asks, buildApprovalRow);
         group('Results', results, buildResultRow);
+        group('While you were away', away, buildAwayRow);
         group('Still open to change', changed, function (d) { return buildFoldedQuestion(d); });
         group('Decided without asking you', made, function (d) { return buildAssumption(d, 'page'); });
         if (groups.length) return groups;
@@ -4576,6 +4606,87 @@
         return [empty];
       });
     }
+    /* Being away is a long gap between two looks at Dingo. What finished in the gap stays
+       listed until the next one, so a reload does not lose it. */
+    var away = { from: Number(localStorage.getItem('dingo.awayFrom')) || 0 };
+    function noteLook() {
+      if (document.hidden) return;
+      var now = Date.now(), last = Number(localStorage.getItem('dingo.lastLook')) || now;
+      if (now - last > Number(featureValue('away', 'after', '60')) * 60000) {
+        away.from = last;
+        localStorage.setItem('dingo.awayFrom', String(last));
+      }
+      localStorage.setItem('dingo.lastLook', String(now));
+    }
+    noteLook();
+    setInterval(noteLook, 60000);
+    document.addEventListener('visibilitychange', noteLook);
+    function finishedWhileAway() {
+      if (!away.from || featureValue('away', '', true) === false) return [];
+      var waits = waitingResults().map(function (r) { return r.id; });
+      return state.runs.filter(function (r) {
+        return !r.parent_run_id && !ACTIVE_STATUSES[r.status] && (r.updated_at_ms || 0) > away.from && !waits.includes(r.id) && !seenResults().includes(resultKey(r));
+      }).slice(0, 20);
+    }
+    function buildAwayRow(run) {
+      var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
+      var said = String(run.summary || '').split('\n').map(function (l) { return l.replace(/^[#>*\s-]+/, '').replace(/[*`]/g, '').trim(); }).find(Boolean) || '';
+      text.append(el('strong', '', sessionTitle(run)));
+      if (said) text.append(el('p', '', said.length > 200 ? said.slice(0, 199) + '…' : said));
+      text.append(el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms)));
+      acts.append(plainButton('btn-secondary', 'Open', function () { markResultSeen(run); setActiveTab('chat'); selectRun(run.id); }),
+        plainButton('quiet-btn', 'Dismiss', function () { markResultSeen(run); }));
+      row.append(text, acts);
+      return row;
+    }
+
+    /* What the user settled. Agents read the same list before they ask. */
+    var pastDecisions = { open: false, project: '' };
+    function showPastDecisions(open) {
+      pastDecisions.open = open;
+      document.getElementById('waiting-view-now').setAttribute('aria-pressed', String(!open));
+      document.getElementById('waiting-view-past').setAttribute('aria-pressed', String(open));
+      var pick = document.getElementById('waiting-project'), host = document.getElementById('waiting-list');
+      pick.hidden = !open;
+      host.__sig = null;
+      if (!open) return renderWaiting();
+      var roots = Array.from(new Set(state.runs.map(function (r) { return r.project_root; }).filter(Boolean)));
+      var wanted = pastDecisions.project || getProjectRoot();
+      pick.replaceChildren.apply(pick, roots.map(function (root) { return new Option(folderName(root), root); }));
+      pick.value = roots.includes(wanted) ? wanted : roots[0] || '';
+      pastDecisions.project = pick.value;
+      host.replaceChildren(el('p', 'settings-row-desc', 'Loading…'));
+      apiGet('/api/decisions?project_root=' + encodeURIComponent(pick.value)).then(function (data) {
+        if (!pastDecisions.open || pastDecisions.project !== pick.value) return;
+        var rows = data.decisions || [];
+        if (!rows.length) return host.replaceChildren(el('p', 'settings-row-desc', 'Nothing settled in this project yet. Your answers collect here, and agents read them before they ask again.'));
+        host.replaceChildren(el('p', 'settings-row-desc', 'Agents read this list before they ask. Forget what no longer holds.'));
+        var list = el('div');
+        rows.forEach(function (d) { list.append(buildPastDecision(d)); });
+        host.append(list);
+      }).catch(function (e) { host.replaceChildren(el('p', 'settings-row-desc', e.message), plainButton('btn-secondary', 'Try again', function () { showPastDecisions(true); })); });
+    }
+    function buildPastDecision(d) {
+      var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts'), said = d.answer || {};
+      var asked = d.kind === 'question';
+      text.append(el('strong', '', asked ? d.body.title : d.body.decided));
+      var chosen = asked ? (said.options || [d.status === 'accepted' ? d.body.recommended : '']).map(function (id) { var o = d.body.options.find(function (x) { return x.id === id; }); return o && o.label; }).filter(Boolean) : [];
+      text.append(el('p', '', (chosen.concat(said.note || []).join('. ')) || 'You agreed'));
+      Object.keys(said.parts || {}).forEach(function (id) {
+        var part = d.body.diagram && d.body.diagram.parts.find(function (p) { return p.id === id; });
+        if (part) text.append(el('p', '', part.label + ': ' + said.parts[id]));
+      });
+      text.append(el('small', '', decisionOwner(d) + ', ' + relTime(d.resolved_ms)));
+      acts.append(plainButton('quiet-btn', 'Open session', function () { openDecisionRun(d); }), plainButton('quiet-btn', 'Forget', function () {
+        apiPost('/api/decisions/' + d.id, { action: 'forget' }).then(function () { showPastDecisions(true); toast('Forgotten'); }).catch(function (e) { toast(e.message, 'error'); });
+      }));
+      row.append(text, acts);
+      return row;
+    }
+    document.getElementById('waiting-view-now').addEventListener('click', function () { showPastDecisions(false); });
+    document.getElementById('waiting-view-past').addEventListener('click', function () { showPastDecisions(true); });
+    document.getElementById('waiting-project').addEventListener('change', function () { pastDecisions.project = this.value; showPastDecisions(true); });
+
     function buildFoldedQuestion(d) {
       var chosen = d.body.options.find(function (o) { return o.id === d.body.recommended; });
       var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
@@ -4644,6 +4755,62 @@
       return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? Math.round(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB';
     }
 
+    /* The claim "done" next to what backs it up. Only facts Dingo has itself: check results,
+       pictures on disk and the diff. Nothing here is the agent's word. */
+    function drawProof() {
+      var host = document.getElementById('run-proof'), run = getRun(state.selectedId);
+      var checks = (state.details.verifications || []).filter(function (v) { return !v.not_run; });
+      var pictures = filesState.runId === state.selectedId ? filesState.files.filter(function (f) { return f.made && f.kind === 'image'; }).slice(0, 6) : [];
+      var changed = document.getElementById('count-diff').textContent;
+      var done = run && !ACTIVE_STATUSES[run.status] && run.status !== 'failed' && run.status !== 'cancelled';
+      host.hidden = !done || featureValue('proof', '', true) === false || !(checks.length || pictures.length);
+      if (host.hidden) { host.__sig = null; host.replaceChildren(); return; }
+      redraw(host, JSON.stringify([run.id, checks.map(function (v) { return [v.command, v.passed]; }), pictures.map(function (f) { return [f.path, f.modified_ms]; }), changed, featureValue('proof', 'shows', 'line')]), function () {
+        var failed = checks.filter(function (v) { return !v.passed; }).length, facts = [];
+        if (checks.length) facts.push(failed ? failed + ' of ' + checks.length + ' checks failed' : checks.length + (checks.length === 1 ? ' check passed' : ' checks passed'));
+        if (pictures.length) facts.push(pictures.length + (pictures.length === 1 ? ' picture' : ' pictures'));
+        if (changed) facts.push(changed + (changed === '1' ? ' changed file' : ' changed files'));
+        var box = el('details'), head = el('summary', failed ? 'bad' : ''), body = el('div', 'proof-body');
+        head.append(icon(failed ? 'info' : checks.length ? 'check' : 'file'), el('span', '', facts.join(', ')));
+        box.append(head, body);
+        function fill() {
+          if (body.firstChild) return;
+          checks.forEach(function (v) {
+            var line = el('p');
+            line.append(el('code', '', v.command), el('span', '', v.passed ? 'passed' : 'failed'));
+            body.append(line);
+          });
+          if (pictures.length) body.append(proofPictures(pictures));
+          if (changed) body.append(plainButton('btn-secondary', 'Review changes', function () { setActiveTab('diff'); }));
+          if (body.lastChild.tagName === 'BUTTON') body.lastChild.style.alignSelf = 'flex-start';
+        }
+        box.addEventListener('toggle', function () { if (box.open) fill(); });
+        if (featureValue('proof', 'shows', 'line') === 'open') box.open = true;
+        return [box];
+      });
+    }
+    function proofPictures(pictures) {
+      var grid = el('div', 'proof-pictures');
+      pictures.forEach(function (f) {
+        function figure(label, query) {
+          var fig = el('figure'), img = el('img');
+          img.alt = label + ' ' + folderName(f.path);
+          fig.append(img, el('figcaption', '', label ? label + ', ' + folderName(f.path) : folderName(f.path)));
+          setApiImage(img, fileUrl(f.path, '/raw', '&v=' + f.modified_ms + query));
+          return fig;
+        }
+        var now = figure('', '');
+        grid.append(now);
+        /* A picture that is new has no version before the session. */
+        apiFetch(fileUrl(f.path, '/raw', '&v=' + f.modified_ms + '&before=1')).then(function (r) {
+          if (!r.ok) return;
+          now.before(figure('Before', '&before=1'));
+          now.querySelector('figcaption').textContent = 'After, ' + folderName(f.path);
+        }).catch(function () {});
+      });
+      return grid;
+    }
+
     /* A file name in an answer opens that file. The longest match wins, so a plain name
        never hides a full path; a name two files share stays text. */
     function fileNamed(text) {
@@ -4655,17 +4822,17 @@
     }
     function linkFiles() {
       if (!filesState.files.length) return;
-      document.querySelectorAll('#timeline .msg-body :not(pre) > code:not(.file-link), #timeline .file-ref:not(.file-link)').forEach(function (n) {
+      document.querySelectorAll('#timeline .msg-body :not(pre) > code:not(.doc-link), #timeline .file-ref:not(.doc-link)').forEach(function (n) {
         var file = fileNamed(n.title || n.textContent) || fileNamed(n.textContent);
         if (!file) return;
-        n.classList.add('file-link');
+        n.classList.add('doc-link');
         n.setAttribute('role', 'link');
         n.tabIndex = 0;
         n.dataset.file = file.path;
       });
     }
     function followFileLink(e) {
-      var link = e.target.closest && e.target.closest('.file-link');
+      var link = e.target.closest && e.target.closest('.doc-link');
       if (!link || (e.type === 'keydown' && e.key !== 'Enter')) return;
       e.preventDefault();
       showFile(link.dataset.file);
@@ -4697,6 +4864,7 @@
 
     function drawFiles() {
       drawRunFiles();
+      drawProof();
       if (state.panelTab !== 'files') return;
       var host = document.getElementById('files-view');
       document.getElementById('right-pane').classList.toggle('wide', !!openFile);
@@ -5208,6 +5376,7 @@
       if (tab.hidden && state.panelTab === 'files') openPanel('details');
       document.getElementById('run-files').__sig = null;
       drawFiles();
+      if (state.activeTab === 'diff' && state.diffLoaded) renderDiff();
     }
 
     /* Settings draws itself from what the server declares. */
@@ -9233,6 +9402,39 @@
       return head;
     }
 
+    /* Kinds of change, in the order they deserve a look. The first rule that fits wins. */
+    var CHANGE_KINDS = [
+      ['Generated', /(^|\/)(node_modules|dist|build|vendor|__generated__|target)\/|\.(min\.(js|css)|map|snap)$|\.(gen|generated)\.[^/]+$/i],
+      ['Dependencies', /(^|\/)(package(-lock)?\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|cargo\.(toml|lock)|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pipfile(\.lock)?|go\.(mod|sum)|gemfile(\.lock)?|composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?|podfile(\.lock)?|package\.(swift|resolved))$/i],
+      ['Database changes', /(^|\/)(migrations?|migrate|alembic|flyway)\/|\.sql$|(^|\/)schema\.(prisma|rb)$/i],
+      ['Tests', /(^|\/)(tests?|__tests__|specs?|e2e|fixtures|testdata)\/|[._-](test|tests|spec)\.[^/]+$|(^|\/)(test_[^/]+|conftest)\.py$/i],
+      ['Build and release', /(^|\/)(\.github|\.gitlab|\.circleci|ci)\/|(^|\/)(dockerfile|docker-compose[^/]*|jenkinsfile|makefile|\.gitlab-ci\.yml)$/i],
+      ['Agent instructions', /(^|\/)(agents|claude|gemini|skill)\.md$|(^|\/)\.(claude|agents|cursor|dingo|codex)\//i],
+      ['Docs', /\.(md|mdx|rst|adoc|txt)$|(^|\/)docs?\//i],
+      ['Settings', /\.(ya?ml|toml|ini|cfg|conf|env|properties|json)$|(^|\/)\.[^/]+$/i]
+    ];
+    var CHANGE_ORDER = ['Database changes', 'Code', 'Settings', 'Dependencies', 'Build and release', 'Agent instructions', 'Tests', 'Docs', 'Generated'];
+    function changeKind(path) {
+      var rule = CHANGE_KINDS.find(function (k) { return k[1].test(path); });
+      return rule ? rule[0] : 'Code';
+    }
+    function groupDiff(files) {
+      var wrap = document.getElementById('diff-files'), groups = {};
+      if (featureValue('diff_groups', '', true) === false) return;
+      files.forEach(function (f) {
+        var kind = changeKind(f.name), g = groups[kind] || (groups[kind] = { files: 0, add: 0, del: 0, names: {} });
+        g.files++; g.add += f.add || 0; g.del += f.del || 0; g.names[f.name] = true;
+      });
+      if (Object.keys(groups).length < 2) return;
+      var boxes = Array.from(wrap.children);
+      CHANGE_ORDER.filter(function (k) { return groups[k]; }).forEach(function (kind) {
+        var g = groups[kind], head = el('h3', 'diff-kind', kind);
+        head.append(el('small', '', g.files + (g.files === 1 ? ' file' : ' files') + ', +' + g.add + ' −' + g.del));
+        wrap.append(head);
+        boxes.forEach(function (b) { if (g.names[b.dataset.path]) wrap.append(b); });
+      });
+    }
+
     function renderDiff() {
       var wrap = document.getElementById('diff-files');
       var stats = document.getElementById('diff-stats');
@@ -9302,6 +9504,7 @@
           box.appendChild(body);
           wrap.appendChild(box);
         });
+        groupDiff(summaryList);
         return;
       }
 
@@ -9354,6 +9557,7 @@
         box.appendChild(body);
         wrap.appendChild(box);
       });
+      groupDiff(files);
     }
 
     function loadDetails() {
@@ -9369,6 +9573,7 @@
         var n = state.details.verifications.length + state.details.todos.length + state.details.checkpoints.length;
         document.getElementById('count-checks').textContent = n ? String(n) : '';
         renderChecks();
+        drawProof();
       }).catch(function (err) {
         if (request !== checksRequest || state.selectedId !== runId) return;
         document.getElementById('count-checks').textContent = '';
@@ -11017,6 +11222,91 @@
       shell.appendChild(list);
     }
 
+    /* Usage answers one question: which skills do I carry around for nothing? */
+    function setSkillsView(usage) {
+      skillsState.usageOpen = usage;
+      document.getElementById('skills-view-list').setAttribute('aria-pressed', String(!usage));
+      document.getElementById('skills-view-usage').setAttribute('aria-pressed', String(usage));
+      ['skills-scan-btn', 'skills-preview-btn', 'skills-search-input'].forEach(function (id) { document.getElementById(id).hidden = usage; });
+      if (usage) loadSkillUsage();
+      renderSkills();
+    }
+    document.getElementById('skills-view-list').addEventListener('click', function () { setSkillsView(false); });
+    document.getElementById('skills-view-usage').addEventListener('click', function () { setSkillsView(true); });
+    function loadSkillUsage() {
+      var days = skillsState.usageDays || 30, everywhere = !!skillsState.usageEverywhere, root = skillsState.projectRoot || getProjectRoot();
+      skillsState.usage = null;
+      skillsState.usageError = '';
+      apiGet('/api/skills/usage?days=' + days + (everywhere ? '' : '&project_root=' + encodeURIComponent(root))).then(function (data) {
+        if (days !== (skillsState.usageDays || 30) || everywhere !== !!skillsState.usageEverywhere) return;
+        skillsState.usage = data;
+        renderSkills();
+      }).catch(function (e) { skillsState.usageError = e.message; renderSkills(); });
+    }
+    function choiceBar(label, options, current, pick) {
+      var bar = el('div', 'segmented');
+      bar.setAttribute('role', 'group');
+      bar.setAttribute('aria-label', label);
+      options.forEach(function (o) {
+        var b = plainButton('seg-btn', o[1], function () { pick(o[0]); });
+        b.setAttribute('aria-pressed', String(o[0] === current));
+        bar.append(b);
+      });
+      return bar;
+    }
+    function renderSkillUsage(shell) {
+      var data = skillsState.usage, bar = el('div', 'usage-bar');
+      bar.append(choiceBar('Period', [[7, '7 days'], [30, '30 days'], [90, '90 days']], skillsState.usageDays || 30, function (d) { skillsState.usageDays = d; loadSkillUsage(); renderSkills(); }),
+        choiceBar('Projects', [[false, 'This project'], [true, 'Every project']], !!skillsState.usageEverywhere, function (e) { skillsState.usageEverywhere = e; loadSkillUsage(); renderSkills(); }));
+      shell.append(bar);
+      if (skillsState.usageError) { shell.append(el('p', 'skills-empty', skillsState.usageError), plainButton('btn-secondary', 'Try again', loadSkillUsage)); return; }
+      if (!data) { shell.append(el('p', 'skills-empty', 'Reading your sessions…')); return; }
+      if (!data.usage.sessions) { shell.append(el('p', 'skills-empty', 'No session ran in this period.')); return; }
+      var rows = skillsState.skills.filter(function (s) { return !s.disabled; }).map(function (s) {
+        var key = s.name.toLowerCase();
+        var cost = data.costs[key] || { listed: 0, loaded: 0 };
+        /* The list is short. A skill past its end costs nothing until an agent looks for it. */
+        var listed = skillsState.promptPreview.includes('- ' + s.name + ':') || skillsState.promptPreview.includes('- ' + s.name + ' (');
+        return { skill: s, used: data.usage.skills[key], cost: { listed: listed ? cost.listed : 0, loaded: cost.loaded } };
+      });
+      var idle = rows.filter(function (x) { return !x.used; }).sort(function (a, b) { return b.cost.listed - a.cost.listed || a.skill.name.localeCompare(b.skill.name); });
+      var busy = rows.filter(function (x) { return x.used; }).sort(function (a, b) { return b.used.calls - a.used.calls; });
+      var head = el('div', 'usage-head');
+      head.append(el('h2', '', idle.length ? idle.length + ' of ' + rows.length + ' skills were not used' : 'Every skill was used'),
+        el('p', '', 'In ' + data.usage.sessions.toLocaleString() + (data.usage.sessions === 1 ? ' session' : ' sessions') + ' of the last ' + data.days + ' days. The list agents see adds about ' +
+          formatTokens(Math.round(skillsState.promptPreview.length / 4)) + ' tokens to each one.'));
+      shell.append(head);
+      function line(title, note, right, action) {
+        var row = el('div', 'skill-line'), main = el('div', 'skill-line-main'), side = el('div', 'usage-side');
+        main.append(el('strong', '', title), el('small', '', note));
+        side.append(el('span', '', right));
+        if (action) side.append(action);
+        row.append(main, side);
+        return row;
+      }
+      function section(title, items) {
+        if (!items.length) return;
+        var box = el('section', 'skill-lines');
+        box.append(el('h3', 'usage-title', title));
+        items.forEach(function (n) { box.append(n); });
+        shell.append(box);
+      }
+      function times(used) { return used.calls + (used.calls === 1 ? ' time' : ' times') + ', last ' + relTime(used.last_ms); }
+      section('Not used', idle.map(function (x) {
+        return line(x.skill.name, x.skill.description, x.cost.listed ? 'about ' + formatTokens(x.cost.listed) + ' tokens a session' : 'not in the list',
+          plainButton('quiet-btn', 'Turn off', function () { toggleSkillDisabled(x.skill.name); }));
+      }));
+      section('Used', busy.map(function (x) {
+        return line(x.skill.name, x.skill.description, times(x.used) + ', reads ' + formatTokens(x.cost.loaded) + ' tokens');
+      }));
+      var servers = data.servers.concat(Object.keys(data.usage.servers).filter(function (n) { return !data.servers.includes(n); }));
+      section('MCP servers', servers.map(function (name) {
+        var used = data.usage.servers[name];
+        return line(name, data.servers.includes(name) ? 'Starts with sessions that can use it' : 'No longer set up', used ? times(used) : 'not used',
+          used || !data.servers.includes(name) ? null : plainButton('quiet-btn', 'Open settings', function () { openSettingsPage('mcp'); }));
+      }));
+    }
+
     function renderSkills() {
       var shell = document.getElementById('skills-shell');
       if (!shell) return;
@@ -11024,6 +11314,9 @@
       var packs = skillPackList();
       if (!skillsState.skills.length) {
         shell.appendChild(el('div', 'skills-empty', 'No skills found for this project yet. Skills are folders with a SKILL.md file; Dingo reads them from ~/.agents/skills, ~/.claude/skills and this project.'));
+      } else if (skillsState.usageOpen) {
+        renderSkillUsage(shell);
+        return;
       } else if (skillsState.query.trim()) {
         renderSkillSearch(shell, packs);
       } else {
@@ -16312,14 +16605,14 @@
         if (tab === 'map') requestAnimationFrame(fitMapToView);
         if (state.selectedId) loadWorkflowGraph(state.selectedId);
       }
-      if (tab === 'waiting') renderWaiting();
+      if (tab === 'waiting') showPastDecisions(false);
       if (tab === 'meetings') loadMeetings();
       if (tab === 'board') loadBoard();
       if (tab === 'diff') loadDiff();
       if (tab === 'chat' && state.followLive) jumpToLatest();
       if (tab === 'checks') { loadDetails(); loadMaintenance(); loadRetrospective(); }
       if (tab === 'memory') loadMemory();
-      if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); }
+      if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); if (skillsState.usageOpen) loadSkillUsage(); }
       if (tab === 'costs') loadCostsOrPerf();
     }
     SESSION_TABS.concat(['waiting', 'meetings', 'board', 'skills', 'memory', 'costs']).forEach(function (t) {

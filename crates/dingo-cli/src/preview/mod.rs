@@ -367,6 +367,36 @@ pub fn media(path: &Path) -> Result<(&'static str, Vec<u8>), String> {
     ))
 }
 
+/// The picture as it was on the branch the session started from.
+pub fn before(run: &RunRecord, path: &Path) -> Result<(&'static str, Vec<u8>), String> {
+    let base = run.base_branch.as_deref().unwrap_or("HEAD");
+    media_before(&roots(run), base, path)
+}
+
+fn media_before(
+    roots: &[PathBuf],
+    base: &str,
+    path: &Path,
+) -> Result<(&'static str, Vec<u8>), String> {
+    const NONE: &str = "There is no earlier version.";
+    let Some(Kind::Media(content_type)) = Kind::of(path) else {
+        return Err(NONE.into());
+    };
+    let (root, inside) = roots
+        .iter()
+        .find_map(|r| Some((r, path.strip_prefix(r).ok()?.to_str()?)))
+        .filter(|_| !base.starts_with('-'))
+        .ok_or(NONE)?;
+    let object = format!("{base}:./{}", inside.replace('\\', "/"));
+    let out = dingo_core::workspace::git_command()
+        .and_then(|mut git| git.arg("-C").arg(root).args(["show", &object]).output())
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() || out.stdout.len() as u64 > MAX_MEDIA_BYTES {
+        return Err(NONE.into());
+    }
+    Ok((content_type, out.stdout))
+}
+
 /// Replaces a text file, unless someone changed it since `seen` was read.
 pub fn save(path: &Path, text: &str, seen: &str) -> Result<String, String> {
     if !matches!(Kind::of(path), Some(Kind::Text(_))) {
@@ -435,6 +465,37 @@ mod tests {
             assert!(found.seen.contains(name), "{name} missing: {found:?}");
         }
         assert!(!found.seen.contains("secret.txt"));
+    }
+
+    #[test]
+    fn a_changed_picture_can_be_compared_with_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("dingo-before-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = dingo_core::workspace::git_command().unwrap();
+            let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let out = cmd
+                .arg("-C")
+                .arg(&dir)
+                .args(who)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        std::fs::write(dir.join("img/a.png"), "old").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        for name in ["img/a.png", "img/new.png"] {
+            std::fs::write(dir.join(name), "new").unwrap();
+        }
+        let root = dir.canonicalize().unwrap();
+        let before = |name: &str| media_before(&[root.clone()], "main", &root.join(name));
+        assert_eq!(before("img/a.png").unwrap().1, b"old");
+        assert!(before("img/new.png").is_err());
+        assert!(media_before(&[root.clone()], "--output=x", &root.join("img/a.png")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

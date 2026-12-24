@@ -142,6 +142,7 @@ uploads = []
 deleted_meetings = []
 pending_approvals = []
 waiting_decisions = []
+past_decisions = []
 run_files = [
     dict(path="/work/dingo/out/Stock.xlsx", shown="out/Stock.xlsx", made=True, modified_ms=NOW, size=7016, kind="sheet"),
     dict(path="/work/dingo/out/offer.docx", shown="out/offer.docx", made=True, modified_ms=NOW, size=900, kind="office"),
@@ -471,6 +472,11 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if path.endswith("/api/skills/usage"):
+        return route.fulfill(json=dict(days=30, servers=["docs"], usage=dict(
+            sessions=12, skills={"queue-fixer": dict(calls=3, sessions=2, last_ms=NOW)}, servers={}), costs={}))
+    if path.endswith("/api/decisions") and request.method == "GET":
+        return route.fulfill(json=dict(decisions=past_decisions))
     if re.search(r"/runs/[^/]+/files$", path):
         return route.fulfill(json=dict(files=run_files if "/runs/zephyr/" in path else [], more=0))
     if re.search(r"/runs/[^/]+/file$", path):
@@ -3522,6 +3528,61 @@ def check_decisions(page):
     posts.clear()
 
 
+def check_past_decisions(page):
+    get = page.locator
+    past_decisions[:] = [
+        dict(decision(7, "question", QUESTION, "answered"), answer=dict(action="answer", options=["inside"], note="Keep it small", parts={}), resolved_ms=NOW),
+        dict(decision(8, "question", QUESTION, "accepted"), answer=dict(action="accept"), resolved_ms=NOW),
+    ]
+    page.click("#tab-waiting")
+    page.click("#waiting-view-past")
+    rows = get("#waiting-list .waiting-row")
+    expect(rows.nth(0)).to_contain_text("Inside Dingo. Keep it small")
+    expect(rows.nth(1)).to_contain_text("In its own process")
+    past_decisions.pop(0)
+    rows.nth(0).get_by_role("button", name="Forget").click()
+    expect(rows).to_have_count(1)
+    assert last_post("/api/decisions/7")[1] == dict(action="forget")
+    page.click("#waiting-view-now")
+    expect(get("#waiting-project")).to_be_hidden()
+    to_chat(page)
+    posts.clear()
+
+
+def check_change_kinds(page):
+    """A branch is sorted by what a reviewer has to look at first."""
+    was = list(diff_review_files)
+    names = ["README.md", "src/app.ts", "src/app.test.ts", "db/migrations/001_users.sql", "package.json",
+             ".github/workflows/ci.yml", "AGENTS.md", "config/app.toml", "web/dist/app.min.js"]
+    diff_review_files[:] = [dict(was[0], path=n) for n in names]
+    page.click("#tab-diff")
+    refresh(page)
+    kinds = page.locator("#diff-files .diff-kind")
+    expect(kinds).to_have_count(9)
+    assert [k.split("1 file")[0].strip() for k in kinds.all_inner_texts()] == [
+        "Database changes", "Code", "Settings", "Dependencies", "Build and release",
+        "Agent instructions", "Tests", "Docs", "Generated"]
+    expect(kinds.first.locator("xpath=following-sibling::*[1]")).to_have_attribute("data-path", "db/migrations/001_users.sql")
+    diff_review_files[:] = was
+    to_chat(page)
+
+
+def check_skill_usage(page):
+    get = page.locator
+    page.click("#tab-skills")
+    page.click("#skills-view-usage")
+    shell = get("#skills-shell")
+    on = sum(1 for s in skills_state["skills"] if not s.get("disabled"))
+    first = next(s["name"] for s in skills_state["skills"] if not s.get("disabled"))
+    expect(shell.locator("h2")).to_have_text(re.compile(rf"\d+ of {on} skills were not used"))
+    expect(shell.locator(".skill-line").filter(has_text="docs")).to_contain_text("not used")
+    expect(shell.locator(".skill-line", has_text=first).first).to_be_visible()
+    page.click("#skills-view-list")
+    expect(get("#skills-search-input")).to_be_visible()
+    to_chat(page)
+    posts.clear()
+
+
 def check_files(page):
     get = page.locator
     to_chat(page)
@@ -4024,6 +4085,8 @@ def test_workspace():
         check_routines(page)
         check_decisions(page)
         check_files(page)
+        check_past_decisions(page)
+        check_skill_usage(page)
         check_features(page)
         check_visible_role_names(page)
         check_agent_faces(page)
@@ -4419,6 +4482,7 @@ def test_workspace():
         assert retrospective_saved
 
         # Diff Review: summary, hunk & file approve/reject persistence
+        check_change_kinds(page)
         page.click("#tab-diff")
         expect(get("#diff-review-summary")).to_contain_text("2 pending")
         first_hunk = get('.diff-hunk[data-hunk-id="0:0"]')
