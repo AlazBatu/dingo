@@ -508,6 +508,7 @@
     .auth-model-count { font-size: var(--t1); color: var(--faint); white-space: nowrap; }
     .auth-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .auth-key-input { flex: 1 1 190px; width: auto; font: var(--t2) var(--font-mono); }
+    .auth-install { display: flex; flex-direction: column; gap: 6px; }
     .auth-hint { font-size: var(--t1); color: var(--faint); overflow-wrap: anywhere; }
     .auth-banner { border: 1px solid var(--line-2);  border-radius: var(--r1); padding: 7px 9px; background: var(--raised); font-size: var(--t2); color: var(--muted); display: flex; flex-direction: column; gap: 5px; }
     .auth-cmd { font-family: var(--font-mono); font-size: var(--t1); overflow-wrap: anywhere; background: var(--code); border-radius: var(--r1); padding: 4px 7px; color: var(--text); }
@@ -680,6 +681,7 @@
     .onboarding-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-size: var(--t2); font-weight: 500; color: var(--muted); }
     .onboarding-section-title { margin: 0; font-size: var(--t3); font-weight: 600; color: var(--text); }
     .onboarding-scenarios, .onboarding-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; min-width: 0; }
+    .onboarding-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .onboarding-scenario-btn, .onboarding-card { min-width: 0; border: 0; border-radius: var(--r3); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background-color .12s ease-out; }
     .onboarding-scenario-btn { padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
     @media (hover: hover) { .onboarding-scenario-btn:hover { background: var(--active); } }
@@ -694,7 +696,6 @@
     .onboarding-connections-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .onboarding-connections-head p { margin: 0; font-size: var(--t2); color: var(--faint); line-height: 1.4; flex: 1 1 260px; min-width: 0; }
     .onboarding-card { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; cursor: default; }
-    .onboarding-card.needs-setup { box-shadow: inset 0 0 0 1px var(--amber-line); }
     .onboarding-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
     .onboarding-card-title { font-size: var(--t3); font-weight: 600; color: var(--text); }
     .onboarding-card-status { font-size: var(--t2); color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
@@ -1307,12 +1308,10 @@
     .settings-row-title { display: block; font-weight: 500; }
     .settings-row-desc { color: var(--muted); font-size: var(--t2); text-wrap: pretty; }
     .settings-row-control { display: flex; justify-content: flex-end; flex: 0 1 220px; min-width: 0; }
-    .settings-check { display: flex; align-items: center; justify-content: space-between; flex-direction: row-reverse; gap: 12px; min-height: 48px; border-top: 1px solid var(--line); cursor: pointer; }
-    .settings-check + .settings-section-sub { margin-top: 12px; font-size: var(--t2); }
-    .switch, .settings-check input { position: relative; appearance: none; -webkit-appearance: none; flex: none; width: 38px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--rf); background: var(--track); box-shadow: inset 0 1px 2px rgb(0 0 0 / .2); cursor: pointer; transition: background-color .15s ease-out; }
-    :is(.switch, .settings-check input)::after { content: ""; position: absolute; inset: 2px auto auto 2px; width: 18px; height: 18px; border-radius: var(--rf); background: #ffffff; box-shadow: 0 1px 3px rgb(0 0 0 / .35); transition: translate .2s var(--ease); }
-    :is(.switch[aria-pressed="true"], .settings-check input:checked) { background: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-edge); }
-    :is(.switch[aria-pressed="true"], .settings-check input:checked)::after { translate: 16px 0; }
+    .switch { position: relative; appearance: none; -webkit-appearance: none; flex: none; width: 38px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--rf); background: var(--track); box-shadow: inset 0 1px 2px rgb(0 0 0 / .2); cursor: pointer; transition: background-color .15s ease-out; }
+    .switch::after { content: ""; position: absolute; inset: 2px auto auto 2px; width: 18px; height: 18px; border-radius: var(--rf); background: #ffffff; box-shadow: 0 1px 3px rgb(0 0 0 / .35); transition: translate .2s var(--ease); }
+    .switch[aria-pressed="true"] { background: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-edge); }
+    .switch[aria-pressed="true"]::after { translate: 16px 0; }
     #auth-list { max-height: none; gap: 0; overflow: visible; }
     .auth-shell { gap: 0; }
     .auth-group { margin: 20px 0 6px; color: var(--faint); font-size: var(--t2); font-weight: 500; }
@@ -1955,7 +1954,6 @@
           <button id="settings-close-btn" class="settings-back" type="button" aria-label="Close settings"><i data-icon="back"></i><span id="settings-title">Settings</span></button>
           <h3>Workspace</h3>
           <button id="settings-nav-general" class="settings-nav-btn" type="button" role="tab" aria-selected="true" aria-controls="settings-pane-general" data-settings-section="general" aria-current="page"><i data-icon="settings"></i><span>General</span></button>
-          <button id="settings-nav-notifications" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-notifications" data-settings-section="notifications" aria-current="false"><i data-icon="bell"></i><span>Notifications</span></button>
           <h3>Agents</h3>
           <button id="settings-nav-pack" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-pack" data-settings-section="pack" aria-current="false"><i data-icon="cube"></i><span>Pack and models</span></button>
           <button id="auth-btn" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-providers" data-settings-section="providers" aria-current="false"><i data-icon="lock"></i><span>Providers</span><span id="auth-badge" class="auth-badge" hidden></span></button>
@@ -2067,7 +2065,7 @@
                 <label>Profile ID<input id="endpoint-id" required pattern="[a-z0-9_]{1,48}" placeholder="team"></label>
                 <label>Base URL<input id="endpoint-url" type="url" required placeholder="https://host.example/v1"></label>
                 <label>Model ID<input id="endpoint-model" required placeholder="vendor/model"></label>
-                <label>API key (macOS Keychain)<input id="endpoint-key" type="password" autocomplete="new-password" placeholder="Optional for local servers"></label>
+                <label id="endpoint-key-field" hidden><span></span><input id="endpoint-key" type="password" autocomplete="new-password" placeholder="Optional for local servers"></label>
                 <button type="submit" class="btn-secondary">Save profile</button>
               </form>
               <p class="settings-section-sub" id="endpoint-env"></p>
@@ -2081,21 +2079,6 @@
 
           <section id="settings-pane-mcp" class="settings-pane" role="tabpanel" aria-labelledby="settings-nav-mcp" data-settings-pane="mcp" hidden>
             <div id="settings-mcp-host"></div>
-          </section>
-
-          <section id="settings-pane-notifications" class="settings-pane" role="tabpanel" aria-labelledby="settings-nav-notifications" data-settings-pane="notifications" hidden>
-            <div class="settings-section-head">
-              <div>
-                <h3>Notifications</h3>
-                <p class="settings-section-sub">Local notification preferences for this browser. Channel pairing for Telegram and other integrations lives in the <code>dingo notify</code> CLI.</p>
-              </div>
-            </div>
-            <div class="settings-card">
-              <label class="settings-check"><input type="checkbox" id="notify-run-complete"> Notify when a run completes</label>
-              <label class="settings-check"><input type="checkbox" id="notify-run-failed"> Notify when a run fails</label>
-              <label class="settings-check"><input type="checkbox" id="notify-approval"> Notify when an approval is waiting</label>
-              <div class="settings-section-sub">Preferences are stored in this browser only.</div>
-            </div>
           </section>
 
           <section id="settings-pane-voice" class="settings-pane" role="tabpanel" aria-labelledby="settings-nav-voice" data-settings-pane="voice" hidden>
@@ -3941,12 +3924,20 @@
       banner.hidden = false;
     }
 
+    /* Where this computer keeps API keys, in words. Empty when Dingo cannot save
+       one here and a key has to come from an environment variable. */
+    function keyStore() { return (state.config && state.config.key_store) || ''; }
+    function envKeyHint(name) { return 'Set ' + name + ' in your environment, then start Dingo again.'; }
+
     function loadConfig() {
       setConfigError(null);
       return apiGet('/api/config').then(function (cfg) {
         state.config = cfg;
         if (cfg.cwd) state.cwd = cfg.cwd;
         populateSoulSelect(cfg.souls || []);
+        var keyField = document.getElementById('endpoint-key-field');
+        keyField.hidden = !keyStore();
+        keyField.firstChild.textContent = 'API key (' + keyStore() + ')';
         paintRoutes();
         renderBrandMark();
         if (cfg.providers && cfg.providers.providers) {
@@ -5118,7 +5109,7 @@
         var souls = (state.config && state.config.souls) || [];
         if (souls.length) {
           list.append(el('h3', 'pop-head', 'Persona'));
-          [{ name: 'auto', label: 'Auto', tagline: 'Match words in the message' }].concat(souls).forEach(function (s) {
+          [{ name: 'auto', label: 'Auto', tagline: 'Follows a request such as “teach me”' }].concat(souls).forEach(function (s) {
             var label = el('span', '', s.label || s.name);
             if (s.tagline) label.append(el('span', 'hint', s.tagline));
             var row = optionButton(label, '', (state.soulManual || 'auto') === s.name, function () {
@@ -5292,7 +5283,7 @@
       var list = detectedProviderList();
       var readyById = {};
       list.forEach(function (p) { if (p && p.id && p.available === true) readyById[p.id] = p; });
-      var order = ['claude', 'codex', 'opencode', 'agy', 'claude-oauth', 'antigravity', 'anthropic', 'openai', 'openrouter', 'deepseek', 'ollama'];
+      var order = ['claude', 'codex', 'opencode', 'agy', 'claude-oauth', 'antigravity', 'anthropic', 'openai', 'openrouter', 'deepseek', 'refuseless', 'ollama'];
       for (var i = 0; i < order.length; i++) {
         if (readyById[order[i]]) return order[i];
       }
@@ -10571,6 +10562,14 @@
       if (sel.value !== prev) { sel.value = 'auto'; state.soulManual = 'auto'; }
     }
 
+    /* Whole words only, as in `match_soul_in_prompt`: "fast" is not in "faster". */
+    function hasWords(text, words) {
+      for (var at = text.indexOf(words); at >= 0; at = text.indexOf(words, at + 1)) {
+        if (!/[\p{L}\p{N}]$/u.test(text.slice(0, at)) && !/^[\p{L}\p{N}]/u.test(text.slice(at + words.length))) return true;
+      }
+      return false;
+    }
+
     function resolveActiveSoul(promptText) {
       var souls = (state.config && Array.isArray(state.config.souls)) ? state.config.souls : [];
       if (!souls.length) return null;
@@ -10584,7 +10583,7 @@
       souls.forEach(function (s) {
         (s.triggers || []).forEach(function (trig) {
           var tl = String(trig || '').trim().toLowerCase();
-          if (tl && lower.indexOf(tl) >= 0) {
+          if (tl && hasWords(lower, tl)) {
             if (!best || tl.length > best.len) best = { len: tl.length, soul: s, trigger: trig };
           }
         });
@@ -11844,7 +11843,7 @@
     var SLASH_COMMANDS = [
       { cmd: '/model', insert: '/model ', desc: 'Set backend/model ([role] <backend> [model])' },
       { cmd: '/alpha', insert: '/alpha ', desc: 'Set default Alpha backend' },
-      { cmd: '/key', insert: '/key', desc: 'Show or store provider API keys in Keychain' },
+      { cmd: '/key', insert: '/key', desc: 'Show or store provider API keys' },
       { cmd: '/login', insert: '/login', desc: 'Manage provider logins & API keys' },
       { cmd: '/effort', insert: '/effort ', desc: 'Set reasoning effort (low, medium, high, xhigh, default)' },
       { cmd: '/mode', insert: '/mode ', desc: 'Set permission mode (auto, ask, read-only)' },
@@ -11864,10 +11863,15 @@
       { cmd: '/cancel', insert: '/cancel', desc: 'Cancel active running session' },
       { cmd: '/diff', insert: '/diff', desc: 'Switch to Diff tab' },
       { cmd: '/memory', insert: '/memory', desc: 'Switch to Memory tab' },
+      { cmd: '/quota', insert: '/quota', desc: 'Show usage and what each provider still allows' },
       { cmd: '/reload', insert: '/reload', desc: 'Reload project config, roles, skills, and MCP servers' },
       { cmd: '/caffeinate', insert: '/caffeinate', desc: 'Keep Mac awake (toggle, or /caffeinate 60 for minutes)' },
       { cmd: '/help', insert: '/help', desc: 'Show available slash commands' }
     ];
+    /* Only a Mac can be kept awake, so other systems do not offer the command. */
+    function slashCommands() {
+      return SLASH_COMMANDS.filter(function (c) { return c.cmd !== '/caffeinate' || state.canStayAwake; });
+    }
     var KEY_PROVIDERS = ['anthropic', 'refuseless', 'openai', 'openrouter', 'deepseek'];
     var slashState = { items: [], selected: 0, title: 'Slash Commands' };
 
@@ -12009,19 +12013,19 @@
           return {
             title: 'API Key Providers',
             items: KEY_PROVIDERS.filter(function (p) { return !qk || p.indexOf(qk) >= 0; })
-              .map(function (p) { return { label: p, insert: '/key ' + p + ' ', desc: 'Store or clear Keychain key' }; })
+              .map(function (p) { return { label: p, insert: '/key ' + p + ' ', desc: 'Store or clear the key' }; })
           };
         }
         if (kp.length === 2 && !trk && kp[1].length >= 2 && 'clear'.indexOf(kp[1].toLowerCase()) === 0) {
           return {
             title: 'Key Action',
-            items: [{ label: 'clear', insert: '/key ' + kp[0].toLowerCase() + ' clear', desc: 'Remove key from Keychain' }]
+            items: [{ label: 'clear', insert: '/key ' + kp[0].toLowerCase() + ' clear', desc: 'Remove the stored key' }]
           };
         }
         return { title: '', items: [] };
       }
 
-      if (raw.indexOf('/caffeinate ') === 0) {
+      if (state.canStayAwake && raw.indexOf('/caffeinate ') === 0) {
         var qc = raw.slice(12).trim().toLowerCase();
         var copts = [
           { label: 'on', insert: '/caffeinate on', desc: 'Keep Mac awake until turned off' },
@@ -12067,7 +12071,7 @@
 
       if (raw.indexOf(' ') >= 0) return { title: '', items: [] };
       var query = raw.toLowerCase();
-      var matches = SLASH_COMMANDS.filter(function (c) {
+      var matches = slashCommands().filter(function (c) {
         return c.cmd.indexOf(query) >= 0;
       }).slice(0, 12).map(function (c) {
         return { label: c.cmd, insert: c.insert, desc: c.desc };
@@ -12266,7 +12270,12 @@
         if (cmd === '/goal') { openGoalModal(rest); return; }
         if (cmd === '/diff') { setActiveTab('diff'); return; }
         if (cmd === '/memory') { setActiveTab('memory'); return; }
+        if (cmd === '/quota') { openQuotaModal(rest === 'refresh'); return; }
         if (cmd === '/caffeinate' || cmd === '/caffinate') {
+          if (!state.canStayAwake) {
+            slashNotice('Not on this computer', 'Dingo can keep only a Mac awake.', false);
+            return;
+          }
           var arg = rest.toLowerCase();
           var payload = { action: 'toggle' };
           if (arg === 'on') payload.action = 'on';
@@ -12276,7 +12285,7 @@
           return;
         }
         if (cmd === '/help') {
-          var helpLines = SLASH_COMMANDS.map(function (c) { return '- `' + c.cmd + '` — ' + c.desc; }).join('\n');
+          var helpLines = slashCommands().map(function (c) { return '- `' + c.cmd + '` — ' + c.desc; }).join('\n');
           appendLocalNotice('Slash Commands', helpLines, false);
           return;
         }
@@ -12330,9 +12339,11 @@
           if (!rest) {
             apiGet('/api/keys').then(function (data) {
               var rows = (data.keys || []).map(function (k) {
-                return '- `' + k.provider + '` — **' + k.status + '** (`' + k.env_var + '`)';
+                return '- `' + k.provider + '` — **' + String(k.status).replace('keychain', keyStore()) + '** (`' + k.env_var + '`)';
               }).join('\n');
-              appendLocalNotice('Provider API Keys', rows + '\n\nUsage: `/key <provider> <api-key>` or `/key <provider> clear`', false);
+              appendLocalNotice('Provider API Keys', rows + '\n\n' + (keyStore()
+                ? 'Usage: `/key <provider> <api-key>` or `/key <provider> clear`'
+                : 'Set the variable in your environment, then start Dingo again.'), false);
             }).catch(function (e) { recoverDraft(); toast(e.message, 'error'); });
             return;
           }
@@ -12343,17 +12354,21 @@
             slashNotice('Usage', '`/key ' + prov + ' <api-key>` or `/key ' + prov + ' clear`', false);
             return;
           }
+          if (!keyStore()) {
+            slashNotice('Key not saved', envKeyHint('`' + prov.toUpperCase() + '_API_KEY`'), true);
+            return;
+          }
           var isClear = ['clear', 'delete', 'remove', 'unset'].indexOf(val.toLowerCase()) >= 0;
           apiPost('/api/keys', isClear ? { provider: prov, clear: true } : { provider: prov, api_key: val })
             .then(function () {
               var msg = isClear
-                ? 'Removed `' + prov + '` API key from Keychain.'
-                : 'Saved `' + prov + '` API key to Keychain. Run `/model ' + prov + '` to switch to it.';
-              appendLocalNotice('Keychain', msg, false);
+                ? 'Removed the stored `' + prov + '` API key.'
+                : 'Saved `' + prov + '` API key to ' + keyStore() + '. Run `/model ' + prov + '` to switch to it.';
+              appendLocalNotice('API key', msg, false);
               toast(isClear ? 'Key removed' : 'Key saved', 'success');
             })
             .catch(function (e) {
-              slashNotice('Keychain Error', e.message, true);
+              slashNotice('API key error', e.message, true);
               toast(e.message, 'error');
             });
           return;
@@ -15360,7 +15375,7 @@
     /* ===================================================================
        Connections & Login Manager
        One surface for "why can't this provider run a turn?" — CLI sign-in,
-       OAuth accounts, and Keychain API keys.
+       OAuth accounts, and stored API keys.
        =================================================================== */
     var authState = {
       providers: [],
@@ -15397,8 +15412,8 @@
     function authSourceLabel(source) {
       switch (String(source || '')) {
         case 'env': return 'Env';
-        case 'keychain': return 'Keychain';
-        case 'env+keychain': return 'Env + Keychain';
+        case 'keychain': return keyStore();
+        case 'env+keychain': return 'Env + ' + keyStore();
         case 'oauth': return 'OAuth';
         case 'cli': return 'CLI';
         case 'local': return 'Local';
@@ -15414,7 +15429,7 @@
       }
       if (kind === 'local') return (p && p.status) || 'Local server offline';
       if (kind === 'api_key') return (p && p.status) || 'API key missing';
-      if (p && p.cli_installed === false) return 'CLI not installed';
+      if (p && p.cli_installed === false) return 'Not installed';
       return (p && p.status) || 'Not logged in';
     }
 
@@ -15587,11 +15602,55 @@
       else selectSettingsSection('providers', { focusProviderId: authState.focusId });
     }
 
+    /* A command to run by hand, or a page to open, with a button that copies it.
+       The page shows its address, because the desktop window opens no browser. */
+    function copyRow(text, link) {
+      var row = el('div', 'auth-row');
+      var value = el(link ? 'a' : 'code', link ? 'md-link' : 'auth-cmd', link ? text.replace('https://', '') : text);
+      if (link) {
+        value.href = text;
+        value.target = '_blank';
+        value.rel = 'noopener noreferrer';
+      }
+      var copyBtn = el('button', 'btn-secondary', 'Copy');
+      copyBtn.type = 'button';
+      copyBtn.setAttribute('aria-label', link ? 'Copy the address' : 'Copy the command');
+      copyBtn.addEventListener('click', function () {
+        copyToClipboard(text, function (ok) {
+          copyBtn.textContent = ok ? 'Copied' : 'Copy';
+          if (!ok) toast('Could not copy. Select the text instead.', 'error');
+          else setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1800);
+        });
+      });
+      row.append(value, copyBtn);
+      return row;
+    }
+
+    function installNode(p) {
+      var node = el('div', 'auth-install');
+      node.appendChild(el('div', 'auth-hint', 'Not installed yet. Get it from its official page, then check again.'));
+      if (p.install_url) node.appendChild(copyRow(p.install_url, true));
+      return node;
+    }
+
+    /* Says what the server did: it may have opened a terminal, or the person has
+       to run the command. */
+    function loginBanner(res) {
+      var launched = !!(res && res.launched);
+      return {
+        kind: launched ? 'ok' : (res && res.ok === false ? 'error' : 'info'),
+        text: (res && res.message) || 'Run the login command in a terminal, then check again.',
+        command: (res && res.command) || '',
+        url: (res && res.install_url) || ''
+      };
+    }
+
     function authBannerNode(banner) {
       var node = el('div', 'auth-banner' + (banner.kind === 'ok' ? ' is-ok' : (banner.kind === 'error' ? ' is-error' : '')));
       node.setAttribute('role', 'status');
       node.appendChild(el('div', '', banner.text));
-      if (banner.command) node.appendChild(el('code', 'auth-cmd', banner.command));
+      if (banner.command) node.appendChild(copyRow(banner.command));
+      if (banner.url) node.appendChild(copyRow(banner.url, true));
       return node;
     }
 
@@ -15600,15 +15659,10 @@
       btn.textContent = 'Opening…';
       apiPost('/api/providers/login', { provider: p.id })
         .then(function (res) {
-          authState.banners[p.id] = {
-            kind: 'ok',
-            text: (res && res.message) || ('Sign-in started for ' + (p.label || p.id) + '.'),
-            command: res && res.command ? res.command : ''
-          };
-          if (res && res.launched === false) authState.banners[p.id].kind = 'info';
+          authState.banners[p.id] = loginBanner(res);
           startAuthPolling(p.id, shell, token);
           if (authShellLive(shell, token)) renderAuthShell(shell, token);
-          toast('Sign-in started for ' + (p.label || p.id), 'success');
+          if (res && res.launched) toast('Sign-in opened in a terminal', 'success');
         })
         .catch(function (err) {
           authState.banners[p.id] = { kind: 'error', text: (err && err.message) || 'Could not start sign-in.' };
@@ -15642,6 +15696,10 @@
     function buildAuthKeySection(p, shell, token) {
       var card = document.createDocumentFragment();
       var row = el('div', 'auth-row');
+      if (!keyStore()) {
+        card.appendChild(el('div', 'auth-hint', envKeyHint(p.env_var)));
+        return card;
+      }
       var input = el('input', 'auth-key-input');
       input.type = authState.revealed[p.id] ? 'text' : 'password';
       input.autocomplete = 'off';
@@ -15676,7 +15734,7 @@
           .then(function () {
             authState.keyDrafts[p.id] = '';
             authState.revealed[p.id] = false;
-            toast((p.label || p.id) + ' API key saved to Keychain', 'success');
+            toast((p.label || p.id) + ' API key saved', 'success');
             return loadAuthData(true);
           })
           .then(function () {
@@ -15699,13 +15757,13 @@
       if (keyRow && keyRow.configured) {
         var removeBtn = el('button', 'btn-secondary', 'Remove');
         removeBtn.type = 'button';
-        removeBtn.title = 'Remove the saved key from macOS Keychain';
+        removeBtn.title = 'Remove the saved key from ' + keyStore();
         removeBtn.addEventListener('click', function () {
           removeBtn.disabled = true;
           apiPost('/api/keys', { provider: p.id, clear: true })
             .then(function () {
               authState.keyDrafts[p.id] = '';
-              toast((p.label || p.id) + ' key removed from Keychain', 'success');
+              toast((p.label || p.id) + ' key removed', 'success');
               return loadAuthData(true);
             })
             .then(function () {
@@ -15719,7 +15777,7 @@
         row.appendChild(removeBtn);
       }
       card.appendChild(row);
-      card.appendChild(el('div', 'auth-hint', 'Dingo keeps keys in the macOS Keychain and never shows a saved one again.'));
+      card.appendChild(el('div', 'auth-hint', 'Dingo keeps keys in ' + keyStore() + ' and never shows a saved one again.'));
       return card;
     }
 
@@ -15735,36 +15793,14 @@
         signIn.addEventListener('click', function () { loginAuthProvider(p, signIn, shell, token); });
         row.appendChild(signIn);
       }
-      if (cmd) {
-        var copyBtn = el('button', 'btn-secondary', 'Copy command');
-        copyBtn.type = 'button';
-        copyBtn.addEventListener('click', function () {
-          copyToClipboard(cmd, function (ok) {
-            if (ok) {
-              copyBtn.textContent = 'Copied';
-              toast('Login command copied', 'success');
-              setTimeout(function () {
-                if (document.body.contains(copyBtn)) copyBtn.textContent = 'Copy command';
-              }, 1800);
-            } else {
-              toast('Could not copy — copy the command shown below', 'error');
-            }
-          });
-        });
-        row.appendChild(copyBtn);
-      }
       var checkBtn = el('button', 'btn-secondary', 'Check again');
       checkBtn.type = 'button';
       checkBtn.addEventListener('click', function () { verifyAuthProvider(p.id, checkBtn, shell, token); });
       row.appendChild(checkBtn);
       card.appendChild(row);
 
-      if (!installed) {
-        var warn = el('div', 'auth-banner is-error');
-        warn.setAttribute('role', 'status');
-        warn.appendChild(el('div', '', 'CLI not installed. Install it, then run the login command.'));
-        if (cmd) warn.appendChild(el('code', 'auth-cmd', cmd));
-        card.appendChild(warn);
+      if (!installed && p.available !== true) {
+        card.insertBefore(installNode(p), row);
       } else if (authState.banners[p.id]) {
         card.appendChild(authBannerNode(authState.banners[p.id]));
         if (authState.pollProvider === p.id && authState.pollTimer) {
@@ -15775,7 +15811,7 @@
         waiting.appendChild(el('div', 'auth-poll', 'Waiting for sign-in — checking every 3s…'));
         card.appendChild(waiting);
       } else if (cmd) {
-        card.appendChild(el('div', 'auth-hint', 'Or run ' + cmd + ' in a terminal.'));
+        card.append(el('div', 'auth-hint', 'Or run this in a terminal.'), copyRow(cmd));
       }
       return card;
     }
@@ -15783,28 +15819,16 @@
     function buildAuthLocalSection(p, shell, token) {
       var card = document.createDocumentFragment();
       var row = el('div', 'auth-row');
-      var copyBtn = el('button', 'btn-secondary', 'Copy serve command');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', function () {
-        copyToClipboard('ollama serve', function (ok) {
-          if (ok) {
-            copyBtn.textContent = 'Copied';
-            toast('`ollama serve` copied', 'success');
-            setTimeout(function () {
-              if (document.body.contains(copyBtn)) copyBtn.textContent = 'Copy serve command';
-            }, 1800);
-          } else {
-            toast('Could not copy — run `ollama serve` in a terminal', 'error');
-          }
-        });
-      });
-      row.appendChild(copyBtn);
       var checkBtn = el('button', 'btn-secondary', 'Check again');
       checkBtn.type = 'button';
       checkBtn.addEventListener('click', function () { verifyAuthProvider(p.id, checkBtn, shell, token); });
       row.appendChild(checkBtn);
       card.appendChild(row);
-      card.appendChild(el('div', 'auth-hint', 'Start the local server first, then check again.'));
+      if (p.available !== true) {
+        card.insertBefore(copyRow(p.login_command), row);
+        card.insertBefore(el('div', 'auth-hint', 'Run this in a terminal, then check again.'), row.previousSibling);
+        if (p.install_url) card.append(el('div', 'auth-hint', 'Not installed yet? Get it from its official page.'), copyRow(p.install_url, true));
+      }
       return card;
     }
 
@@ -15842,7 +15866,7 @@
         signIn.addEventListener('click', function () { loginAuthProvider(p, signIn, shell, token); });
         head.appendChild(signIn);
       }
-      var more = el('button', 'quiet-btn auth-toggle', open ? 'Close' : ready ? 'Manage' : kind === 'api_key' ? 'Add key' : 'Set up');
+      var more = el('button', 'quiet-btn auth-toggle', open ? 'Close' : ready ? 'Manage' : kind === 'api_key' && keyStore() ? 'Add key' : 'Set up');
       more.type = 'button';
       more.setAttribute('aria-expanded', String(open));
       more.setAttribute('aria-label', more.textContent + ' ' + (p.label || p.id));
@@ -15944,7 +15968,7 @@
        Unified Settings Page
        ===================================================================== */
     var settingsState = { open: false, section: 'general', returnFocus: null };
-    var SETTINGS_SECTIONS = ['general', 'pack', 'providers', 'quota', 'mcp', 'notifications', 'voice', 'learning', 'maintenance', 'merge', 'about'];
+    var SETTINGS_SECTIONS = ['general', 'pack', 'providers', 'quota', 'mcp', 'voice', 'learning', 'maintenance', 'merge', 'about'];
 
     function settingsProjectRoot() {
       return (state.config && state.config.cwd) || state.cwd || state.draftProject || getProjectRoot() || '.';
@@ -16084,34 +16108,6 @@
         });
     }
 
-    function renderNotificationsPane() {
-      var ids = ['notify-run-complete', 'notify-run-failed', 'notify-approval'];
-      var prefs = {};
-      try {
-        var raw = window.localStorage.getItem('dingo.notify.prefs');
-        if (raw) prefs = JSON.parse(raw) || {};
-      } catch (_) { prefs = {}; }
-      ids.forEach(function (id) {
-        var input = document.getElementById(id);
-        if (input) input.checked = !!prefs[id];
-      });
-    }
-    (function bindNotificationPrefs() {
-      ['notify-run-complete', 'notify-run-failed', 'notify-approval'].forEach(function (id) {
-        var input = document.getElementById(id);
-        if (!input) return;
-        input.addEventListener('change', function () {
-          var prefs = {};
-          try {
-            var raw = window.localStorage.getItem('dingo.notify.prefs');
-            if (raw) prefs = JSON.parse(raw) || {};
-          } catch (_) { prefs = {}; }
-          prefs[id] = !!input.checked;
-          try { window.localStorage.setItem('dingo.notify.prefs', JSON.stringify(prefs)); } catch (_) {}
-        });
-      });
-    })();
-
     function selectSettingsSection(section, opts) {
       opts = opts || {};
       if (SETTINGS_SECTIONS.indexOf(section) < 0) section = 'general';
@@ -16132,7 +16128,6 @@
       else if (section === 'providers') enterProvidersSection(opts);
       else if (section === 'quota') renderQuotaPane(!!opts.quotaForce);
       else if (section === 'mcp') { renderMcpPane(); loadMcpServers(); }
-      else if (section === 'notifications') renderNotificationsPane();
       else if (section === 'voice') loadVoicePacks();
       else if (section === 'learning') populateLearningSettings();
       else if (section === 'maintenance') { renderSettingsMaintenance(); loadMaintenance(); }
@@ -16276,7 +16271,7 @@
             state.quotaAt = Date.now();
             renderUsage();
             refreshBtn.disabled = false;
-            status.textContent = 'What this Mac used, and what each provider still allows. Read ' + (relTime(snap.fetched_at_ms || Date.now()) || 'now') + ' ago.';
+            status.textContent = 'What this computer used, and what each provider still allows. Read ' + (relTime(snap.fetched_at_ms || Date.now()) || 'now') + ' ago.';
             /* A provider that is not connected and was not used says nothing here. */
             var list = (snap.providers || []).filter(function (p) {
               var used = (p.local_7d || {}).input_tokens || (p.local_7d || {}).output_tokens;
@@ -17125,10 +17120,12 @@
       keyOpen: {}, keyDrafts: {}, keySaving: {}, banners: {}, refreshing: false,
       project: '', projectTouched: false, agent: '', agentTouched: false, connectionsOpen: false, connectionsTouched: false
     };
+    /* `loginId` signs in with the tool, `keyProvider` works with a key alone. */
     var ONBOARDING_ADAPTERS = [
-      { key: 'claude', title: 'Claude', providerIds: ['claude', 'claude-oauth'], keyProvider: 'anthropic', keyPlaceholder: 'ANTHROPIC_API_KEY' },
-      { key: 'codex', title: 'Codex', providerIds: ['codex'], keyProvider: 'openai', keyPlaceholder: 'OPENAI_API_KEY' },
-      { key: 'gemini', title: 'Gemini', providerIds: ['antigravity', 'agy', 'gemini'], keyProvider: '', keyPlaceholder: '' }
+      { key: 'claude', title: 'Claude', loginId: 'claude', providerIds: ['claude', 'claude-oauth', 'anthropic'], keyProvider: 'anthropic', keyEnv: 'ANTHROPIC_API_KEY' },
+      { key: 'codex', title: 'Codex', loginId: 'codex', providerIds: ['codex', 'openai'], keyProvider: 'openai', keyEnv: 'OPENAI_API_KEY' },
+      { key: 'opencode', title: 'OpenCode', loginId: 'opencode', providerIds: ['opencode'] },
+      { key: 'gemini', title: 'Gemini', loginId: 'antigravity', providerIds: ['antigravity', 'agy', 'gemini'] }
     ];
     var ONBOARDING_SCENARIOS = [
       { title: 'Fix failing tests', desc: 'Run the tests, find failures, and fix them.', prompt: 'Find and fix the failing tests in this project. Re-run the tests after the changes and summarize the result briefly.' },
@@ -17151,23 +17148,10 @@
       return fallback;
     }
 
-    function onboardingAdapterSummary() {
-      var list = (authState.providers && authState.providers.length)
-        ? authState.providers
-        : (packDrawerState.providers || []);
-      var ready = 0;
-      var missing = [];
-      ONBOARDING_ADAPTERS.forEach(function (def) {
-        var provider = onboardingFindProvider(def);
-        if (provider && provider.available === true) ready++;
-        else missing.push(def.title);
-      });
-      return {
-        loaded: list.length > 0,
-        total: ONBOARDING_ADAPTERS.length,
-        ready: ready,
-        missing: missing
-      };
+    /* One ready provider is enough to start, whichever it is. */
+    function onboardingReadiness() {
+      var list = detectedProviderList();
+      return { loaded: list.length > 0, ready: list.filter(function (p) { return p && p.available === true; }).length };
     }
 
     function onboardingLogin(def, providerId) {
@@ -17178,14 +17162,10 @@
       renderOnboardingWizard();
       apiPost('/api/providers/login', { provider: providerId }).then(function (res) {
         onboardingState.loginBusy[def.key] = false;
-        onboardingState.banners[def.key] = {
-          kind: (res && res.launched === false) ? 'info' : 'ok',
-          text: (res && res.message) || ('Sign-in started for ' + (def.title || providerId) + '.'),
-          command: (res && res.command) ? res.command : ''
-        };
+        onboardingState.banners[def.key] = loginBanner(res);
         if (res && Array.isArray(res.providers)) applyProviders(res.providers);
         if (onboardingState.open) renderOnboardingWizard();
-        toast('Sign-in started for ' + (def.title || providerId), 'success');
+        if (res && res.launched) toast('Sign-in opened in a terminal', 'success');
       }).catch(function (err) {
         onboardingState.loginBusy[def.key] = false;
         onboardingState.banners[def.key] = { kind: 'error', text: (err && err.message) || 'Could not start sign-in.' };
@@ -17298,10 +17278,10 @@
     }
 
     function autoPickReadyOnboardingAgent() {
-      if (onboardingState.agentTouched || onboardingState.agent) return;
+      if (onboardingState.agentTouched) return;
       var cfg = state.config || {};
       var list = detectedProviderList();
-      if (!list.length) return;
+      if (!list.length || list.some(function (p) { return p && p.id === onboardingState.agent && p.available === true; })) return;
       var defWorker = cfg.default_worker || '';
       var defReady = list.some(function (p) { return p && p.id === defWorker && p.available === true; });
       /* On first run the default is the built-in fallback, not a choice. */
@@ -17318,10 +17298,8 @@
       onboardingState.projectTouched = false;
       onboardingState.agent = state.draftRoute ? state.draftRoute.worker : '';
       onboardingState.agentTouched = !!onboardingState.agent;
-      autoPickReadyOnboardingAgent();
       onboardingState.connectionsTouched = false;
-      var initial = onboardingAdapterSummary();
-      onboardingState.connectionsOpen = !initial.loaded || initial.ready < initial.total;
+      onboardingState.connectionsOpen = !onboardingReadiness().ready;
       var back = document.getElementById('onboarding-backdrop');
       if (back) {
         back.hidden = false;
@@ -17332,11 +17310,7 @@
       if (dialog) dialog.focus();
       loadAuthData(false).then(function () {
         if (!onboardingState.open) return;
-        autoPickReadyOnboardingAgent();
-        if (!onboardingState.connectionsTouched) {
-          var next = onboardingAdapterSummary();
-          onboardingState.connectionsOpen = !next.loaded || next.ready < next.total;
-        }
+        if (!onboardingState.connectionsTouched) onboardingState.connectionsOpen = !onboardingReadiness().ready;
         renderOnboardingWizard();
       });
     }
@@ -17344,6 +17318,8 @@
     function renderOnboardingWizard() {
       var dialog = document.getElementById('onboarding-dialog');
       if (!dialog) return;
+      /* A provider can become ready at any step, so the choice follows it. */
+      autoPickReadyOnboardingAgent();
       dialog.textContent = '';
       var head = el('div', 'onboarding-head');
       var mark = el('div', 'onboarding-mark');
@@ -17353,7 +17329,7 @@
       var title = el('h2', '', 'Welcome to Dingo');
       title.id = 'onboarding-title';
       headText.appendChild(title);
-      headText.appendChild(el('p', 'onboarding-sub', 'Pick a project and agent, then start with a task. Connect a provider only if you do not have one yet.'));
+      headText.appendChild(el('p', 'onboarding-sub', 'Pick a project and an agent, then start with a task. One connected provider is enough.'));
       head.appendChild(headText);
       dialog.appendChild(head);
 
@@ -17398,12 +17374,12 @@
       var allProvs = detectedProviderList();
       if (allProvs.length) {
         var readyProvs = allProvs.filter(function (p) { return p && p.available === true; });
-        var installedNeedAuth = allProvs.filter(function (p) { return p && !p.available && p.cli_installed === true; });
+        var installedNeedAuth = allProvs.filter(function (p) { return p && !p.available && p.cli_installed === true && authKind(p) === 'cli_oauth'; });
         var det = el('div', 'onboarding-detected');
         det.id = 'onboarding-detected';
         var activeWorker = onboardingState.agent || ((state.config && state.config.default_worker) || '');
         if (readyProvs.length || installedNeedAuth.length) {
-          det.appendChild(el('span', 'onboarding-detected-label', readyProvs.length ? 'Detected & ready:' : 'Detected CLIs:'));
+          det.appendChild(el('span', 'onboarding-detected-label', 'Found:'));
           readyProvs.forEach(function (p) {
             var chip = el('button', 'onboarding-detected-chip' + (activeWorker === p.id ? ' is-selected' : ''));
             chip.type = 'button';
@@ -17433,7 +17409,7 @@
             det.appendChild(chip);
           });
         } else {
-          det.appendChild(el('span', 'onboarding-detected-empty', 'No local CLI detected yet — sign in or add an API key below.'));
+          det.appendChild(el('span', 'onboarding-detected-empty', 'No agent is installed yet. Set one up below.'));
         }
         start.appendChild(det);
       }
@@ -17457,28 +17433,23 @@
       start.appendChild(scenarios);
       dialog.appendChild(start);
 
-      var summary = onboardingAdapterSummary();
+      var summary = onboardingReadiness();
       var connections = document.createElement('details');
       connections.id = 'onboarding-connections';
       connections.className = 'onboarding-connections';
       var summaryRow = el('summary');
       summaryRow.appendChild(el('span', 'onboarding-connections-title', 'Provider setup'));
-      var summaryText = !summary.loaded
-        ? 'Checking connections…'
-        : (summary.ready === summary.total
-          ? summary.total + ' of ' + summary.total + ' ready'
-          : summary.ready + ' of ' + summary.total + ' ready · ' + summary.missing.join(', ') +
-            (summary.missing.length === 1 ? ' needs setup' : ' need setup'));
       var statusEl = el('span',
-        'onboarding-connections-status' + (summary.loaded && summary.ready < summary.total ? ' needs-setup' : ''),
-        summaryText);
+        'onboarding-connections-status' + (summary.loaded && !summary.ready ? ' needs-setup' : ''),
+        !summary.loaded ? 'Checking connections…'
+          : summary.ready ? plural(summary.ready, 'provider') + ' ready. One is enough.' : 'Connect one to start');
       statusEl.id = 'onboarding-connections-status';
       summaryRow.appendChild(statusEl);
       connections.appendChild(summaryRow);
       var connBody = el('div', 'onboarding-connections-body');
       var connHead = el('div', 'onboarding-connections-head');
       connHead.appendChild(el('p', '',
-        'Claude, Codex and Gemini can run sessions. Sign in with a CLI or add an API key; more providers live in Settings.'));
+        'Sign in to a tool you already use, or use an API key. More providers are in Settings.'));
       var refreshBtn = el('button', 'btn-secondary', onboardingState.refreshing ? 'Refreshing…' : 'Refresh');
       refreshBtn.type = 'button';
       refreshBtn.id = 'onboarding-refresh-btn';
@@ -17499,63 +17470,70 @@
       ONBOARDING_ADAPTERS.forEach(function (def) {
         var provider = onboardingFindProvider(def);
         var ready = !!(provider && provider.available === true);
-        var card = el('div', 'onboarding-card' + (provider ? (ready ? ' is-ready' : ' needs-setup') : ''));
+        var login = authProviderById(def.loginId) || provider;
+        var missing = !ready && !!login && login.cli_installed === false;
+        var card = el('div', 'onboarding-card' + (ready ? ' is-ready' : ''));
         card.setAttribute('data-onboarding-adapter', def.key);
         var cardHead = el('div', 'onboarding-card-head');
         cardHead.appendChild(el('span', 'onboarding-card-title', def.title));
-        var statusPill = el('span', 'auth-pill' + (ready ? ' is-ready' : (provider ? ' is-partial' : '')),
-          provider ? (ready ? 'Ready' : 'Setup') : 'Loading');
-        cardHead.appendChild(statusPill);
+        cardHead.appendChild(el('span', 'auth-pill' + (ready ? ' is-ready' : ''),
+          provider ? (ready ? 'Ready' : 'Not set up') : 'Loading'));
         card.appendChild(cardHead);
-        card.appendChild(el('div', 'onboarding-card-status',
-          provider ? authStatusText(provider) : 'Loading provider info…'));
+        if (missing) card.appendChild(installNode(login));
+        else card.appendChild(el('div', 'onboarding-card-status',
+          provider ? authStatusText(ready ? provider : login) : 'Loading provider info…'));
 
         var actions = el('div', 'onboarding-card-actions');
-        var kind = provider ? authKind(provider) : 'cli_oauth';
-        if (provider && kind !== 'api_key' && kind !== 'local') {
+        if (provider && !ready && !missing) {
           var loginBusy = !!onboardingState.loginBusy[def.key];
-          var loginBtn = el('button', ready ? 'btn-secondary' : 'btn-primary', loginBusy ? 'Opening…' : 'Sign in');
+          var loginBtn = el('button', 'btn-secondary', loginBusy ? 'Opening…' : 'Sign in');
           loginBtn.type = 'button';
           loginBtn.setAttribute('data-onboarding-login', def.key);
-          loginBtn.disabled = loginBusy || !provider;
-          loginBtn.addEventListener('click', function () { onboardingLogin(def, provider.id); });
+          loginBtn.disabled = loginBusy;
+          loginBtn.addEventListener('click', function () { onboardingLogin(def, login.id); });
           actions.appendChild(loginBtn);
         }
-        var verifyBusy = !!onboardingState.verifyBusy[def.key];
-        if (provider) {
-          var verifyBtn = el('button', 'btn-secondary', verifyBusy ? 'Checking…' : 'Check status');
+        if (provider && !ready) {
+          var verifyBusy = !!onboardingState.verifyBusy[def.key];
+          var verifyBtn = el('button', 'btn-secondary', verifyBusy ? 'Checking…' : 'Check again');
           verifyBtn.type = 'button';
           verifyBtn.setAttribute('data-onboarding-verify', def.key);
           verifyBtn.disabled = verifyBusy;
-          verifyBtn.addEventListener('click', function () { onboardingVerify(def, provider.id); });
+          verifyBtn.addEventListener('click', function () { onboardingVerify(def, login.id); });
           actions.appendChild(verifyBtn);
         }
-        if (def.keyProvider) {
-          var keyToggle = el('button', 'btn-secondary', onboardingState.keyOpen[def.key] ? 'Hide' : 'Add API key');
+        if (def.keyProvider && provider && !ready) {
+          var keyToggle = el('button', 'btn-secondary', onboardingState.keyOpen[def.key] ? 'Hide key' : 'Use an API key');
           keyToggle.type = 'button';
           keyToggle.setAttribute('data-onboarding-key-toggle', def.key);
+          keyToggle.setAttribute('aria-expanded', String(!!onboardingState.keyOpen[def.key]));
           keyToggle.addEventListener('click', function () {
             onboardingState.connectionsTouched = true;
             onboardingState.keyOpen[def.key] = !onboardingState.keyOpen[def.key];
             renderOnboardingWizard();
+            var next = document.querySelector('[data-onboarding-key-input="' + def.key + '"]')
+              || document.querySelector('[data-onboarding-key-toggle="' + def.key + '"]');
+            if (next) next.focus();
           });
           actions.appendChild(keyToggle);
         }
-        card.appendChild(actions);
+        if (actions.childNodes.length) card.appendChild(actions);
 
-        if (def.keyProvider && onboardingState.keyOpen[def.key]) {
+        if (def.keyProvider && !ready && onboardingState.keyOpen[def.key] && !keyStore()) {
+          card.appendChild(el('div', 'auth-hint', envKeyHint(def.keyEnv)));
+        } else if (def.keyProvider && !ready && onboardingState.keyOpen[def.key]) {
           var keyRow = el('div', 'onboarding-key-row');
           var keyInput = el('input');
-          keyInput.type = onboardingState.keyDrafts[def.key] ? 'text' : 'password';
+          keyInput.type = 'password';
           keyInput.autocomplete = 'off';
           keyInput.spellcheck = false;
           keyInput.setAttribute('data-onboarding-key-input', def.key);
           keyInput.setAttribute('aria-label', def.title + ' API key');
-          keyInput.placeholder = (authKeyState(def.keyProvider) && authKeyState(def.keyProvider).env_var) || def.keyPlaceholder || 'API key';
+          keyInput.placeholder = def.keyEnv;
           keyInput.value = onboardingState.keyDrafts[def.key] || '';
           keyInput.addEventListener('input', function () { onboardingState.keyDrafts[def.key] = keyInput.value; });
           keyRow.appendChild(keyInput);
-          var saveKeyBtn = el('button', 'btn-primary', onboardingState.keySaving[def.key] ? 'Saving…' : 'Save');
+          var saveKeyBtn = el('button', 'btn-secondary', onboardingState.keySaving[def.key] ? 'Saving…' : 'Save');
           saveKeyBtn.type = 'button';
           saveKeyBtn.setAttribute('data-onboarding-key-save', def.key);
           saveKeyBtn.disabled = !!onboardingState.keySaving[def.key];
@@ -19981,6 +19959,7 @@
 
     function updateCaffeinatePill(data) {
       var pill = document.getElementById('caffeinate-pill');
+      state.canStayAwake = !!(data && data.supported);
       if (!pill) return;
       if (!data || !data.active) {
         pill.hidden = true;
