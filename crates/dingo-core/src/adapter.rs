@@ -351,11 +351,6 @@ pub(crate) fn opencode_runtime_config(
     if let Value::Object(perm_obj) = perm_val {
         perm_obj.insert("subagent".to_owned(), Value::String("deny".to_owned()));
         perm_obj.insert("task".to_owned(), Value::String("deny".to_owned()));
-        // OpenCode puts every installed skill with its full description into each request, also
-        // the ones switched off in Dingo. The role instructions carry Dingo's own short list.
-        perm_obj
-            .entry("skill")
-            .or_insert_with(|| Value::String("deny".to_owned()));
         if delegate_only {
             for tool in ["edit", "write", "patch"] {
                 perm_obj.insert(tool.to_owned(), Value::String("deny".to_owned()));
@@ -1173,11 +1168,18 @@ impl CliAdapter for OpenCodeAdapter {
         });
         let mode = crate::tools::current_run_context().map(|ctx| cli_mode(&ctx));
         let held_back = held_back_for_run(CliKind::OpenCode, &request.working_dir);
-        let repo_rules = held_back.as_ref().map(|held| {
+        let mut rules = held_back.as_ref().map_or_else(Vec::new, |held| {
             let is_plan = mode == Some(PermissionMode::ReadOnly);
             let is_auto = mode == Some(PermissionMode::Auto);
             held.rules.opencode_permissions(is_plan, is_auto)
         });
+        // OpenCode puts each skill it may use into every request, with its full description.
+        if let Some(ctx) = crate::tools::current_run_context() {
+            let off = crate::skills::switched_off_skills(Some(&ctx.data_dir), &ctx.project_root);
+            rules.extend(off.into_iter().map(
+                |name| serde_json::json!({"action": "skill", "resource": name, "effect": "deny"}),
+            ));
+        }
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
             .arg("run")
@@ -1193,7 +1195,7 @@ impl CliAdapter for OpenCodeAdapter {
                     std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
                     crate::tools::current_run_context().is_some_and(|ctx| ctx.actor.delegate_only),
                     &mcp_servers,
-                    repo_rules.unwrap_or_default(),
+                    rules,
                 ),
             );
         if held_back.is_some() {
@@ -3322,16 +3324,6 @@ mod tests {
         assert_eq!(merged["permission"]["bash"], "allow");
         assert_eq!(merged["permission"]["subagent"], "deny");
         assert_eq!(merged["permission"]["task"], "deny");
-    }
-
-    #[test]
-    fn opencode_leaves_its_own_skill_list_out_unless_the_user_set_it() {
-        let config = |existing| -> Value {
-            serde_json::from_str(&opencode_permission_config(existing, false)).unwrap()
-        };
-        assert_eq!(config(None)["permission"]["skill"], "deny");
-        let own = config(Some(r#"{"permission":{"skill":{"tdd":"allow"}}}"#));
-        assert_eq!(own["permission"]["skill"]["tdd"], "allow");
     }
 
     #[test]
