@@ -956,6 +956,11 @@ impl<'a> RunContext<'a> {
             actor,
         });
 
+        let _browser_guard = crate::browser::EndGuard {
+            data_dir: self.data_dir.to_path_buf(),
+            run_id: self.run_id.to_owned(),
+        };
+
         let fallbacks = self.config.defaults.approved_fallbacks(role);
         let mut tried_routes = HashSet::new();
         let starting_model = self

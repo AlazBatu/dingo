@@ -259,7 +259,13 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     #[command(hide = true)]
-    SessionTools { socket: PathBuf, turn: String },
+    SessionTools {
+        socket: PathBuf,
+        turn: String,
+        /// Also offer the browser tool.
+        #[arg(long)]
+        browser: bool,
+    },
     /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
     #[command(hide = true)]
     DelegateTools { parent: String },
@@ -1176,8 +1182,12 @@ fn run_cli() -> Result<ExitCode, String> {
 
     match cli.command {
         None => handle_attach(&cwd, &data_dir, true),
-        Some(Commands::SessionTools { socket, turn }) => {
-            session_tools::serve(&socket, &turn)?;
+        Some(Commands::SessionTools {
+            socket,
+            turn,
+            browser,
+        }) => {
+            session_tools::serve(&socket, &turn, browser)?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::DelegateTools { parent }) => {

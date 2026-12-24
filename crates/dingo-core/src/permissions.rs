@@ -2448,6 +2448,8 @@ pub fn classify_tool_effect(tool_name: &str, _input: &Value) -> EffectClass {
         | "session_search" | "diagnostics" | "web_fetch" | "mcp_list_tools" => EffectClass::Read,
         // Workspace file writes (upgraded to ExternalWrite when outside the workspace).
         "write" | "edit" | "patch" | "multi_edit" | "apply_patch" => EffectClass::LocalWrite,
+        // Opens only pages on this machine, in a profile of its own.
+        crate::browser::TOOL => EffectClass::LocalWrite,
         // Destructive local actions.
         "memory_delete" | "delete_run" | "delete_bot" => EffectClass::DestructiveLocal,
         // Privileged administration.
