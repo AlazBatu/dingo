@@ -1149,6 +1149,7 @@
     .right-pane .composer { flex: none; padding: 0 12px 12px; }
     .right-pane .composer-input { min-height: 44px; padding: 12px 14px 6px; font-size: var(--t3); }
     #overview { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 24px; }
+    #browser-setting-control { align-items: center; }
     .browser-view { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 24px; }
     .browser-bar { display: flex; align-items: center; gap: 12px; min-height: 56px; }
     .browser-bar code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: var(--t2) var(--font-mono); }
@@ -2035,6 +2036,14 @@
               </div>
             </div>
             <div class="settings-card">
+              <div class="settings-row">
+                <div class="settings-row-text">
+                  <span class="settings-row-title">Browser testing</span>
+                  <span class="settings-row-desc">Agents open the pages of your project in a separate browser, try them out and show you pictures. That browser has none of your logins and reaches only this computer.</span>
+                  <div id="browser-setting-note" class="settings-row-desc" role="status"></div>
+                </div>
+                <div id="browser-setting-control" class="settings-row-control"></div>
+              </div>
               <div class="settings-row">
                 <div class="settings-row-text">
                   <span class="settings-row-title">Setup wizard</span>
@@ -16274,7 +16283,8 @@
         if (on) pane.removeAttribute('hidden');
         else pane.setAttribute('hidden', '');
       });
-      if (section === 'pack') { document.getElementById('settings-pack-host').replaceChildren(buildPackTable(null)); loadProviders(false); }
+      if (section === 'general') loadBrowserSetting();
+      else if (section === 'pack') { document.getElementById('settings-pack-host').replaceChildren(buildPackTable(null)); loadProviders(false); }
       else if (section === 'providers') enterProvidersSection(opts);
       else if (section === 'quota') renderQuotaPane(!!opts.quotaForce);
       else if (section === 'mcp') { renderMcpPane(); loadMcpServers(); }
@@ -16286,6 +16296,58 @@
         renderAboutPane();
         if (!updateState.loaded && !updateState.loading) loadUpdateInfo(false);
       }
+    }
+
+    /* Browser testing: one download, then a switch. */
+    function loadBrowserSetting() {
+      apiGet('/api/browser').then(renderBrowserSetting).catch(function (e) {
+        document.getElementById('browser-setting-note').textContent = e.message || 'Could not load this setting.';
+      });
+    }
+    function changeBrowserSetting(action) {
+      document.querySelectorAll('#browser-setting-control button').forEach(function (b) { b.disabled = true; });
+      apiPost('/api/browser', { action: action }).then(renderBrowserSetting).catch(function (e) {
+        toast(e.message || 'Could not change this setting', 'error');
+        loadBrowserSetting();
+      });
+    }
+    function renderBrowserSetting(data) {
+      var note = document.getElementById('browser-setting-note');
+      var control = document.getElementById('browser-setting-control');
+      var hadFocus = control.contains(document.activeElement);
+      function button(cls, text, action) {
+        var b = el('button', cls, text);
+        b.type = 'button';
+        b.addEventListener('click', function () { changeBrowserSetting(action); });
+        return b;
+      }
+      control.replaceChildren();
+      note.title = '';
+      if (data.state === 'unsupported') { note.textContent = 'Not available on this computer yet. For now it works on macOS.'; return; }
+      if (!data.has_browser) { note.textContent = 'It needs Google Chrome, Chromium or Microsoft Edge, and Dingo found none of them.'; return; }
+      if (data.state === 'ready') {
+        note.textContent = data.enabled ? 'New turns can use it.' : '';
+        var toggle = button('switch', '', data.enabled ? 'disable' : 'enable');
+        toggle.setAttribute('aria-label', 'Browser testing');
+        toggle.setAttribute('aria-pressed', String(!!data.enabled));
+        if (!data.enabled) control.append(button('quiet-btn', 'Delete download', 'delete'));
+        control.append(toggle);
+        if (hadFocus) toggle.focus();
+        return;
+      }
+      var size = Math.round(data.size / 1e6) + ' MB';
+      if (data.state === 'installing') {
+        note.textContent = 'Downloading ' + size + '…';
+        control.append(el('span', 'spin'));
+        setTimeout(function () { if (control.offsetParent) loadBrowserSetting(); }, 1000);
+        return;
+      }
+      /* The part in brackets is for whoever looks into it. */
+      note.title = data.failure || '';
+      note.textContent = data.failure ? data.failure.replace(/ \([\s\S]*\)$/, '') : 'Dingo downloads agent-browser ' + data.version + ' (' + size + ') from github.com/vercel-labs and checks it.';
+      var install = button('btn-secondary', data.failure ? 'Try again' : 'Download and turn on', 'install');
+      control.append(install);
+      if (hadFocus) install.focus();
     }
 
     function initEndpoints() {

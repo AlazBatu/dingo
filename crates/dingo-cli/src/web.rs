@@ -658,6 +658,13 @@ fn handle_connection(
             let (status, body) = api_draft_attachment(data_dir, &request.body_bytes);
             respond_json(&mut stream, status, &body);
         }
+        ("GET", Route::BrowserSettings) => {
+            respond_json(&mut stream, 200, &browser::settings(data_dir));
+        }
+        ("POST", Route::BrowserSettings) => {
+            let (status, body) = browser::change_settings(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Browser(run_id)) => browser::watch(&mut stream, data_dir, &run_id),
         ("POST", Route::Browser(run_id)) => {
             let (status, body) = browser::stop(data_dir, &run_id);
@@ -1174,6 +1181,7 @@ enum Route {
     RunWorkflow(String),
     Follow(String),
     Browser(String),
+    BrowserSettings,
     Cancel(String),
     Merge(String),
     Compact(String),
@@ -1386,6 +1394,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/runs/:id/workflow", |p| {
         Some(Route::RunWorkflow(p[0].to_owned()))
     }),
+    ("/api/browser", |_| Some(Route::BrowserSettings)),
     ("/api/runs/:id/browser", |p| {
         Some(Route::Browser(p[0].to_owned()))
     }),

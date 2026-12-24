@@ -47,32 +47,56 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(40);
 const SETTLE: Duration = Duration::from_millis(200);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `[browser]` in the user's own `~/.dingo/config.toml`. A repository cannot turn this on or
-/// choose the program, so its file is not read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub enabled: bool,
-    /// Absolute path of the `agent-browser` program.
-    pub program: PathBuf,
-    /// Absolute path of the browser. Without it `agent-browser` looks for an installed Chrome.
-    pub chrome: Option<PathBuf>,
+/// The release of `agent-browser` this code was tested with.
+pub const VERSION: &str = "0.45.1";
+const SETTINGS_FILE: &str = "browser-settings.json";
+
+/// Where Dingo keeps the program. Nothing is added to `PATH`.
+pub fn program_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("tools")
+        .join(format!("agent-browser-{VERSION}"))
+        .join("agent-browser")
 }
 
-impl Settings {
-    fn parse(raw: &str) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct File {
-            browser: Settings,
-        }
-        let settings = toml::from_str::<File>(raw).ok()?.browser;
-        (settings.enabled && settings.program.is_absolute()).then_some(settings)
-    }
+/// The switch in Settings. It lives in Dingo's data folder, so a repository cannot turn it on.
+pub fn is_enabled(data_dir: &Path) -> bool {
+    std::fs::read(data_dir.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .is_some_and(|settings| settings["enabled"] == true)
+}
 
-    /// The settings when the user turned the browser on.
-    pub fn load() -> Option<Self> {
-        let path = crate::config::user_home_dir()?.join(".dingo/config.toml");
-        Self::parse(&std::fs::read_to_string(path).ok()?)
+pub fn set_enabled(data_dir: &Path, enabled: bool) -> Result<(), String> {
+    let raw = json!({ "enabled": enabled }).to_string();
+    std::fs::write(data_dir.join(SETTINGS_FILE), raw)
+        .map_err(|e| format!("Cannot save the setting: {e}"))
+}
+
+/// An installed browser that agents can use with an empty profile.
+pub fn find_browser() -> Option<PathBuf> {
+    const APPS: [&str; 3] = ["Google Chrome", "Chromium", "Microsoft Edge"];
+    let home = crate::config::user_home_dir()?;
+    [PathBuf::from("/Applications"), home.join("Applications")]
+        .iter()
+        .flat_map(|dir| APPS.map(|app| dir.join(format!("{app}.app/Contents/MacOS")).join(app)))
+        .find(|program| program.is_file())
+}
+
+/// Both programs, when the user turned the browser on and they are there.
+struct Programs {
+    driver: PathBuf,
+    browser: PathBuf,
+}
+
+impl Programs {
+    fn load(data_dir: &Path) -> Option<Self> {
+        let driver = program_path(data_dir);
+        (is_enabled(data_dir) && driver.is_file()).then_some(())?;
+        Some(Self {
+            driver,
+            browser: find_browser()?,
+        })
     }
 }
 
@@ -81,7 +105,7 @@ pub fn available(ctx: &ToolRunContext) -> bool {
     ctx.approval_handler.is_some()
         && !ctx.read_only
         && !ctx.actor.delegate_only
-        && Settings::load().is_some()
+        && Programs::load(&ctx.data_dir).is_some()
 }
 
 /// What another process needs to show or stop the browser of a run.
@@ -89,6 +113,7 @@ pub fn available(ctx: &ToolRunContext) -> bool {
 struct Record {
     folder: PathBuf,
     program: PathBuf,
+    browser: PathBuf,
     /// Port of the proxy the browser was started with.
     proxy: u16,
     #[serde(default)]
@@ -243,15 +268,16 @@ fn port_of(input: &Value) -> Result<u16, String> {
         .ok_or_else(|| "`port` must be a number from 1 to 65535".to_owned())
 }
 
-fn command(settings: &Settings, folder: &Path, proxy: u16, args: &[impl AsRef<OsStr>]) -> Command {
+fn command(record: &Record, args: &[impl AsRef<OsStr>]) -> Command {
+    let folder = &record.folder;
     // Chrome leaves out a proxy for this machine unless it is told not to.
     let chrome_args = [
-        &format!("--proxy-server=http://127.0.0.1:{proxy}"),
+        &format!("--proxy-server=http://127.0.0.1:{}", record.proxy),
         "--proxy-bypass-list=<-loopback>",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]
     .join("\n");
-    let mut cmd = Command::new(&settings.program);
+    let mut cmd = Command::new(&record.program);
     // Nothing from the user's environment: no proxy, no API key, and an empty home, so the
     // program finds neither its own configuration nor a saved login.
     cmd.env_clear()
@@ -268,12 +294,10 @@ fn command(settings: &Settings, folder: &Path, proxy: u16, args: &[impl AsRef<Os
         .env("AGENT_BROWSER_MAX_OUTPUT", MAX_OUTPUT)
         .env("AGENT_BROWSER_NO_WEBMCP", "1")
         .env("AGENT_BROWSER_NO_VERSION_CHECK", "1")
+        .env("AGENT_BROWSER_EXECUTABLE_PATH", &record.browser)
         .current_dir(folder)
-        .stdin(Stdio::null());
-    if let Some(chrome) = &settings.chrome {
-        cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
-    }
-    cmd.args(args);
+        .stdin(Stdio::null())
+        .args(args);
     cmd
 }
 
@@ -326,7 +350,8 @@ const STOPPED: &str =
 /// Runs one action of the agent. Permission checks have already happened, except for the
 /// questions only this tool asks.
 pub fn call(ctx: &ToolRunContext, working_dir: &Path, input: &Value) -> Result<String, String> {
-    let settings = Settings::load().ok_or("The browser is off in Dingo's settings.")?;
+    let programs = Programs::load(&ctx.data_dir)
+        .ok_or("The browser is off in Dingo's settings, or Chrome is missing.")?;
     if !available(ctx) {
         return Err("The browser is not available in this session.".into());
     }
@@ -369,7 +394,7 @@ pub fn call(ctx: &ToolRunContext, working_dir: &Path, input: &Value) -> Result<S
     }
     let record = match read_record(&ctx.data_dir, &ctx.run_id) {
         Some(record) => record,
-        None if matches!(action, "open" | "serve" | "allow") => begin(ctx, working_dir, &settings)?,
+        None if matches!(action, "open" | "serve" | "allow") => begin(ctx, working_dir, programs)?,
         None => return Err("No page is open. Use `open` first.".into()),
     };
     if let (Some(port), Some(open)) = (allowed_port, open_sites().get(&ctx.run_id)) {
@@ -377,7 +402,7 @@ pub fn call(ctx: &ToolRunContext, working_dir: &Path, input: &Value) -> Result<S
     }
     let folder = &record.folder;
     let ask = |args: &[String]| {
-        let cmd = command(&settings, folder, record.proxy, args);
+        let cmd = command(&record, args);
         run(cmd, folder, COMMAND_TIMEOUT)
     };
     let args = match action {
@@ -436,12 +461,13 @@ pub fn call(ctx: &ToolRunContext, working_dir: &Path, input: &Value) -> Result<S
 }
 
 /// Opens the run's proxy and folder. Chrome starts with the first page.
-fn begin(ctx: &ToolRunContext, working_dir: &Path, settings: &Settings) -> Result<Record, String> {
+fn begin(ctx: &ToolRunContext, working_dir: &Path, programs: Programs) -> Result<Record, String> {
     let site = site::Site::start(working_dir, ctx.permission_policy.clone())
         .map_err(|e| format!("cannot start the browser's proxy: {e}"))?;
     let record = Record {
         folder: new_folder()?,
-        program: settings.program.clone(),
+        program: programs.driver,
+        browser: programs.browser,
         proxy: site.port(),
         server: None,
         stopped: false,
@@ -687,20 +713,11 @@ fn end_processes(record: &Record) {
     if !ours {
         return;
     }
-    let settings = Settings {
-        enabled: true,
-        program: record.program.clone(),
-        chrome: None,
-    };
     let daemon = std::fs::read_to_string(folder.join(format!("{SESSION}.pid")))
         .ok()
         .and_then(|pid| pid.trim().parse::<u32>().ok())
         .filter(|pid| process_command(*pid).contains(&*record.program.to_string_lossy()));
-    let _ = run(
-        command(&settings, folder, record.proxy, &["close"]),
-        folder,
-        CLOSE_TIMEOUT,
-    );
+    let _ = run(command(record, &["close"]), folder, CLOSE_TIMEOUT);
     if let Some(pid) = daemon {
         let deadline = Instant::now() + Duration::from_secs(1);
         while crate::process::is_process_alive(pid) && Instant::now() < deadline {
@@ -787,16 +804,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_is_off_unless_the_user_names_a_program() {
-        assert_eq!(Settings::parse(""), None);
-        assert_eq!(Settings::parse("[browser]\nenabled = true\n"), None);
-        assert_eq!(
-            Settings::parse("[browser]\nenabled = true\nprogram = \"agent-browser\"\n"),
-            None,
-            "a name would be looked up on PATH"
+    fn it_is_off_until_the_user_turns_it_on() {
+        let dir = std::env::temp_dir().join(format!("dingo-switch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_enabled(&dir));
+        set_enabled(&dir, true).unwrap();
+        assert!(is_enabled(&dir));
+        assert!(
+            Programs::load(&dir).is_none(),
+            "the program is not installed"
         );
-        assert_eq!(Settings::parse("[browser]\nprogram = \"/opt/ab\"\n"), None);
-        assert!(Settings::parse("[browser]\nenabled = true\nprogram = \"/opt/ab\"\n").is_some());
+        set_enabled(&dir, false).unwrap();
+        assert!(!is_enabled(&dir));
+        std::fs::write(dir.join(SETTINGS_FILE), "{broken").unwrap();
+        assert!(!is_enabled(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -876,6 +898,7 @@ mod tests {
         end_processes(&Record {
             folder: dir.clone(),
             program: "/bin/echo".into(),
+            browser: "/bin/echo".into(),
             proxy: 9,
             server: None,
             stopped: false,

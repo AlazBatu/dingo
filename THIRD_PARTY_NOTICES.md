@@ -22,3 +22,8 @@ Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop sh
 - **Model weights license:** OpenRAIL-M (cached separately under `~/.cache/supertonic3/`, not committed to this repository)
 - **Integration:** Invoked on demand via an isolated local Python venv (`~/Library/Application Support/Dingo/tts-venv` or `DINGO_TTS_PYTHON`) over stdin/stdout without writing audio to disk.
 - **Python setup:** uses `uv` from the computer, or downloads [astral-sh/uv](https://github.com/astral-sh/uv) (Apache-2.0 / MIT, pinned version, verified by SHA-256) into Dingo's data folder.
+
+## agent-browser (optional browser testing)
+
+- **License:** Apache-2.0 ([vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser))
+- **Integration:** Not part of Dingo's download. When the user turns on browser testing, Dingo downloads the release binary (pinned version, verified by SHA-256) into its data folder and runs it as a separate program.
