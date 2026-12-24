@@ -480,6 +480,9 @@
               showLoading(data.stage);
             } else if (data && data.state === "ready") {
               showLoading("opening");
+              // Not a normal link: the back button would return here.
+              window.location.replace(data.url);
+              return;
             }
           } catch (error) {
             if (seq !== pollSeq) {
@@ -582,6 +585,10 @@
           }, 3000);
         });
 
+        // A page that the web view kept in memory comes back with its scripts as they were.
+        window.addEventListener("pageshow", (event) => {
+          if (event.persisted) startPolling();
+        });
         startPolling();
       })();
     </script>
