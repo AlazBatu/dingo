@@ -869,7 +869,7 @@
     .conn-pill { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px; border: 0; border-radius: var(--r1); background: none; color: var(--muted); font-size: var(--t2); }
     @media (hover: hover) { .conn-pill:hover { background: var(--hover); color: var(--text); } }
     .conn-dot { width: 7px; height: 7px; border-radius: var(--rf); background: var(--green); }
-    #load-pill { gap: 8px; padding: 0 6px; font-size: var(--t1); font-variant-numeric: tabular-nums; white-space: nowrap; } #load-pill .high { color: var(--amber); } #load-pill .full { color: var(--red); }
+    #load-pill { flex: none; gap: 8px; margin-left: -8px; font-variant-numeric: tabular-nums; white-space: nowrap; } #load-pill .high { color: var(--amber); } #load-pill .full { color: var(--red); }
     .load-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; } .load-row > span { flex: 1; min-width: 0; } .load-row :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .load-row strong { font-weight: 500; } .load-row small { color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
     .conn-pill.idle .conn-dot { background: var(--faint); }
     .conn-pill.offline { color: var(--red); }
@@ -1721,7 +1721,6 @@
         </div>
         <footer class="side-foot">
           <button id="settings-btn" class="nav-row" type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-backdrop"><i data-icon="settings"></i><span>Settings</span></button>
-          <button id="load-pill" class="conn-pill" type="button" aria-haspopup="dialog" aria-expanded="false" title="CPU and RAM" hidden></button>
           <button id="reload-build-btn" class="reload-build-btn" type="button" title="Restart web server with the newly installed dingo binary" hidden>Reload</button>
           <button id="conn-pill" class="conn-pill" type="button" aria-haspopup="dialog" aria-expanded="false"><span class="conn-dot" aria-hidden="true"></span><span id="conn-label" role="status">Connecting</span></button>
           <span id="conn-hash" hidden></span>
@@ -2029,6 +2028,7 @@
           <button id="caffeinate-pill" type="button" title="Mac is staying awake — click to turn off (/caffeinate)" hidden></button>
           <span class="grow"></span>
           <button id="usage-summary" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Usage"></button>
+          <button id="load-pill" type="button" aria-haspopup="dialog" aria-expanded="false" title="CPU and RAM" hidden></button>
         </footer>
       </main>
 
