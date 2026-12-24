@@ -1275,7 +1275,7 @@
     .message-result:is(:hover, :focus-visible) { background: var(--hover); }
     .message-result span { color: var(--faint); font-size: var(--t2); } .message-result strong { display: block; font-weight: 400; overflow-wrap: anywhere; }
     .toast-host { position: fixed; right: 16px; bottom: 52px; z-index: 200; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; }
-    .toast { display: flex; gap: 9px; max-width: 400px; padding: 11px 16px 11px 14px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); color: var(--text); font-size: var(--t2); line-height: 1.5; transition: opacity .2s ease-out, translate .25s var(--ease); }
+    .toast { display: flex; gap: 9px; max-width: 400px; overflow-wrap: anywhere; padding: 11px 16px 11px 14px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); color: var(--text); font-size: var(--t2); line-height: 1.5; transition: opacity .2s ease-out, translate .25s var(--ease); }
     @media (prefers-reduced-motion: no-preference) { @starting-style { .toast { opacity: 0; translate: 0 8px; } .modal-backdrop.open > .modal { opacity: 0; scale: .98; translate: 0 6px; } } .modal { transition: opacity .2s ease-out, scale .28s var(--ease), translate .28s var(--ease); } }
     .toast.error { color: var(--text); }
     .toast.success::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--green); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
@@ -2565,7 +2565,7 @@
         body: JSON.stringify(payload || {})
       }).then(function (r) {
         return r.json().then(function (data) {
-          if (!r.ok || data.error) throw Object.assign(new Error(data.error || ('HTTP ' + r.status)), {status:r.status});
+          if (!r.ok || data.error) throw Object.assign(new Error(data.error || ('HTTP ' + r.status)), {status:r.status, data:data});
           return data;
         });
       });
@@ -11809,7 +11809,7 @@
     /* The session leaves the list at once and the server deletes it meanwhile. If that fails,
        the session comes back with its draft and its queued messages. */
     var deletingRuns = {};
-    function hideDeletedRun(run) {
+    function hideDeletedRun(run, force) {
       var queue = queueStore[run.id];
       deletingRuns[run.id] = true;
       if (state.selectedId === run.id) selectRun(null);
@@ -11820,7 +11820,7 @@
       }
       state.runs = state.runs.filter(function (r) { return r.id !== run.id; });
       renderSidebar();
-      apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: false })
+      apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: !!force })
         .then(function () { drafts.delete(run.id); })
         .catch(function (e) {
           delete deletingRuns[run.id];
@@ -11829,9 +11829,31 @@
             persistQueue();
             renderQueue();
           }
-          toast('“' + runName(run) + '” was not deleted: ' + e.message, 'error');
+          if (e.data && e.data.unsaved) confirmDeleteUnsaved(run, e.data);
+          else toast('“' + runName(run) + '” was not deleted: ' + e.message, 'error');
         })
         .then(pollRuns);
+    }
+
+    function confirmDeleteUnsaved(run, found) {
+      var files = found.unsaved.files;
+      var names = files.slice(0, 5).join(', ');
+      if (files.length > 5) names += ' and ' + (files.length - 5) + ' more';
+      var rows = [['Session', runName(run)]];
+      if (files.length) rows.push(['Unsaved files', names]);
+      if (found.unsaved.commits) rows.push(['Unmerged commits', String(found.unsaved.commits)]);
+      rows.push(['Folder', found.folder]);
+      openDangerConfirm({
+        title: 'This session has unsaved work',
+        intro: 'The work below exists only in this session. If you want to keep it, copy it from the folder first.',
+        rows: rows,
+        confirmLabel: 'Delete session and work',
+        cancelLabel: 'Keep session',
+        onConfirm: function (token) {
+          closeModal(token);
+          hideDeletedRun(run, true);
+        }
+      });
     }
 
     function doDelete(run) {
