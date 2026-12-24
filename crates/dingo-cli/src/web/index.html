@@ -3282,6 +3282,16 @@
       return null;
     }
 
+    /* Folders the user chose, newest first. Dingo starts with the last one when it was opened
+       from the desktop and not in a project folder. */
+    function rememberFolder(path) {
+      var folders = storedList('dingo.folders').filter(function (p) { return p !== path; });
+      try { localStorage.setItem('dingo.folders', JSON.stringify([path].concat(folders).slice(0, 8))); } catch (_) {}
+    }
+    function startFolder(info) {
+      return info.cwd_is_home && storedList('dingo.folders')[0] || info.cwd;
+    }
+
     function getProjectRoot() {
       var cur = getRun(state.selectedId);
       return (cur && cur.project_root) || state.draftProject || state.cwd || '.';
@@ -4164,7 +4174,7 @@
       setConfigError(null);
       return apiGet('/api/config').then(function (cfg) {
         state.config = cfg;
-        if (cfg.cwd) state.cwd = cfg.cwd;
+        if (cfg.cwd) state.cwd = startFolder(cfg);
         populateSoulSelect(cfg.souls || []);
         var keyField = document.getElementById('endpoint-key-field');
         keyField.hidden = !keyStore();
@@ -4206,7 +4216,7 @@
         state.daemonRunning = !!st.daemon_running;
         var modeSelect = document.getElementById('perm-mode-select');
         if (st.permission_mode && document.activeElement !== modeSelect) modeSelect.value = st.permission_mode;
-        if (st.cwd) state.cwd = st.cwd;
+        if (st.cwd) state.cwd = startFolder(st);
         var approvalsChanged = JSON.stringify(state.pendingApprovals) !== JSON.stringify(st.pending_approvals || []);
         state.pendingApprovals = st.pending_approvals || [];
         var decisionsChanged = JSON.stringify(state.decisions) !== JSON.stringify(st.waiting_decisions || []);
@@ -6788,14 +6798,28 @@
         input.autocomplete = 'off';
         input.spellcheck = false;
         find.append(icon('folder'), input);
+        if (IS_MAC || IS_WINDOWS) {
+          var pick = el('button', 'quiet-btn', 'Choose folder…');
+          pick.type = 'button';
+          pick.id = 'welcome-project-pick';
+          pick.addEventListener('click', function () {
+            pick.disabled = true;
+            apiPost('/api/projects/pick', { current: getProjectRoot() })
+              .then(function (r) { if (r.path) choose(r.path); })
+              .catch(function (err) { toast(err.message, 'error'); })
+              .finally(function () { pick.disabled = false; });
+          });
+          find.append(pick);
+        }
         var list = el('div', 'pop-list');
         box.append(find, list);
         var roots = [];
-        [state.draftProject, state.cwd].concat(state.runs.map(function (r) { return r.project_root; })).forEach(function (p) {
+        [state.draftProject, state.cwd].concat(storedList('dingo.folders'), state.runs.map(function (r) { return r.project_root; })).forEach(function (p) {
           if (p && p !== '.' && roots.indexOf(p) < 0) roots.push(p);
         });
         function choose(path) {
           state.draftProject = path;
+          rememberFolder(path);
           closePopover(true);
           renderWelcomeStatus();
           renderStatusStrip();
@@ -6814,7 +6838,7 @@
           if (/^(?:[~/]|[A-Za-z]:[\\/]|\\\\)/.test(typed) && roots.indexOf(typed) < 0) {
             list.prepend(optionButton(el('span', 'cut', 'Use ' + typed), '', false, function () { choose(typed); }));
           }
-          if (!list.childElementCount) list.append(el('p', 'pop-note', 'No project matches. Type a full folder path to use a new one.'));
+          if (!list.childElementCount) list.append(el('p', 'pop-note', 'No project matches. Choose its folder, or type the full path.'));
         }
         input.addEventListener('input', paint);
         input.addEventListener('keydown', function (ev) {
@@ -14363,6 +14387,7 @@
 
     // The markup and the calls name keys as on a Mac.
     var IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || '');
+    var IS_WINDOWS = /^Win/.test(navigator.platform || '');
     function keyLabel(keys) {
       return IS_MAC ? keys : keys.replace('⌘', 'Ctrl ').replace('⇧', 'Shift');
     }

@@ -686,6 +686,10 @@ fn handle_connection(
             let (status, body) = meetings::update_settings(data_dir, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("POST", Route::PickProject) => {
+            let (status, body) = meetings::pick_project(&request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("POST", Route::MeetingPickFolder) => {
             let (status, body) = meetings::pick_folder(data_dir);
             respond_json(&mut stream, status, &body);
@@ -1279,6 +1283,7 @@ enum Route {
     MeetingStop,
     MeetingSettings,
     MeetingPickFolder,
+    PickProject,
     MeetingReveal,
     MeetingRename,
     MeetingDelete,
@@ -1418,6 +1423,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/meetings/start", |_| Some(Route::MeetingStart)),
     ("/api/meetings/stop", |_| Some(Route::MeetingStop)),
     ("/api/meetings/settings", |_| Some(Route::MeetingSettings)),
+    ("/api/projects/pick", |_| Some(Route::PickProject)),
     ("/api/meetings/pick-folder", |_| {
         Some(Route::MeetingPickFolder)
     }),
@@ -1905,6 +1911,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
         "daemon_running": daemon_running,
         "daemon_stale": daemon_stale,
         "permission_mode": active_mode.unwrap_or_else(||dingo_core::permissions::load_permission_policy(&cwd, data_dir).mode),
+        "cwd_is_home": is_home(&cwd),
         "cwd": cwd,
         "git_hash": env!("DINGO_GIT_HASH"),
         "update_available": update_available,
@@ -2018,6 +2025,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         .map(str::to_owned);
 
     serde_json::json!({
+        "cwd_is_home": is_home(&project_root),
         "cwd": project_root,
         "daemon_running": is_daemon_running(data_dir),
         "default_worker": default_worker.binary_name(),
@@ -4379,6 +4387,11 @@ fn api_rename_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         ),
         Err(err) => (500, json_error(&err)),
     }
+}
+
+/// The desktop app starts Dingo in the home folder, which is no choice of the user.
+fn is_home(folder: &Path) -> bool {
+    crate::home_dir().is_some_and(|home| home == folder)
 }
 
 fn api_delete_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {

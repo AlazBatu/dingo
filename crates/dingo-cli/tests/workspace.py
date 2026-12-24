@@ -3330,6 +3330,26 @@ def check_desktop_welcome_and_composer(page):
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("dingo")
+    # The window of the system chooses a folder too, and the list keeps it for the next time.
+    chosen = {"path": None}
+    page.route("**/api/projects/pick", lambda route: route.fulfill(json=chosen))
+    for path, name in ((None, "dingo"), ("/Users/pat/Desktop/shop front", "shop front")):
+        chosen["path"] = path
+        page.click("#welcome-project-btn")
+        with page.expect_response("**/api/projects/pick") as asked:
+            page.click("#welcome-project-pick")
+        assert asked.value.request.post_data_json == {"current": "/work/dingo"}
+        expect(get("#welcome-project-name")).to_have_text(name)
+        page.keyboard.press("Escape")
+    page.click("#welcome-project-btn")
+    folder = get(".pop:not(.bye) .opt", has_text="/Users/pat/Desktop/shop front")
+    expect(folder).to_have_count(1)
+    page.fill("#welcome-project", "/work/dingo")
+    page.press("#welcome-project", "Enter")
+    page.click("#welcome-project-btn")
+    expect(folder).to_be_visible()
+    page.keyboard.press("Escape")
+    page.unroute("**/api/projects/pick")
     # Model and effort chosen before the first message travel with it.
     page.click("#pick-model")
     page.click('.pop [data-model="claude-opus-5-6"]')

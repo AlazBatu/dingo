@@ -952,8 +952,8 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
 const PICK_FOLDER: &str = "$ErrorActionPreference = 'Stop'; \
 Add-Type -AssemblyName System.Windows.Forms; \
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
-$dialog.Description = 'Choose Meetings folder'; \
-$dialog.SelectedPath = $env:DINGO_MEETINGS_FOLDER; \
+$dialog.Description = $env:DINGO_FOLDER_PROMPT; \
+$dialog.SelectedPath = $env:DINGO_FOLDER; \
 $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }; \
 if ($dialog.ShowDialog($owner) -eq 'OK') { \
 $bytes = [Text.Encoding]::UTF8.GetBytes($dialog.SelectedPath); \
@@ -969,51 +969,72 @@ fn powershell(script: &str) -> Command {
 }
 
 #[cfg(windows)]
-fn folder_dialog(current: &Path) -> Command {
+fn folder_dialog(prompt: &str, current: &Path) -> Command {
     let mut command = powershell(PICK_FOLDER);
-    command.env("DINGO_MEETINGS_FOLDER", current);
+    command.env("DINGO_FOLDER_PROMPT", prompt);
+    command.env("DINGO_FOLDER", current);
     command
 }
 
 #[cfg(not(windows))]
-fn folder_dialog(_current: &Path) -> Command {
+fn folder_dialog(prompt: &str, current: &Path) -> Command {
+    // The texts are arguments, so nothing in a folder name can become part of the script.
+    const PICK_FOLDER: &str = "on run {title, start}
+activate
+if start is \"\" then return POSIX path of (choose folder with prompt title)
+return POSIX path of (choose folder with prompt title default location (POSIX file start))
+end run";
     let mut command = Command::new("osascript");
-    command.args([
-        "-e",
-        r#"POSIX path of (choose folder with prompt "Choose Meetings folder")"#,
-    ]);
+    command.args(["-e", PICK_FOLDER, prompt]).arg(current);
     command
 }
 
-pub(super) fn pick_folder(data_dir: &Path) -> (u16, String) {
+/// Lets the user choose a folder in the window of the system. `None` when they cancel.
+fn choose_folder(prompt: &str, current: &Path) -> Result<Option<String>, (u16, String)> {
     if !SUPPORTED {
-        return (
+        return Err((
             501,
             json_error("Native folder picker is supported on macOS and Windows"),
-        );
+        ));
     }
-    let current = fs::canonicalize(load_config(data_dir).output_dir)
+    let current = fs::canonicalize(current)
         .map(plain_path)
         .unwrap_or_default();
-    let out = match folder_dialog(&current).stdin(Stdio::null()).output() {
-        Ok(o) => o,
-        Err(e) => return (500, json_error(&format!("Cannot open folder picker: {e}"))),
-    };
+    let out = folder_dialog(prompt, &current)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| (500, json_error(&format!("Cannot open folder picker: {e}"))))?;
     if !out.status.success() {
         // `osascript` fails when the user cancels, PowerShell only when there was no dialog.
         if cfg!(windows) {
-            return (500, json_error("Cannot open folder picker"));
+            return Err((500, json_error("Cannot open folder picker")));
         }
-        return (200, serde_json::json!({"cancelled": true}).to_string());
+        return Ok(None);
     }
     let chosen = String::from_utf8_lossy(&out.stdout)
         .trim()
         .trim_end_matches('/')
         .to_owned();
-    if chosen.is_empty() {
-        return (200, serde_json::json!({"cancelled": true}).to_string());
+    Ok(Some(chosen).filter(|path| !path.is_empty()))
+}
+
+/// The folder for a new session.
+pub(super) fn pick_project(body: &str) -> (u16, String) {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let current = Path::new(parsed["current"].as_str().unwrap_or_default());
+    match choose_folder("Choose a project folder", current) {
+        Ok(path) => (200, serde_json::json!({ "path": path }).to_string()),
+        Err(error) => error,
     }
+}
+
+pub(super) fn pick_folder(data_dir: &Path) -> (u16, String) {
     let mut cfg = load_config(data_dir);
+    let chosen = match choose_folder("Choose Meetings folder", &cfg.output_dir) {
+        Ok(Some(path)) => path,
+        Ok(None) => return (200, serde_json::json!({"cancelled": true}).to_string()),
+        Err(error) => return error,
+    };
     cfg.output_dir = PathBuf::from(&chosen);
     if let Err(err) = save_config(data_dir, &cfg) {
         return (500, json_error(&err));
@@ -1620,6 +1641,27 @@ mod tests {
             .stdin(Stdio::null())
             .output()
             .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_folder_dialog_script_is_valid() {
+        let command = folder_dialog("Choose", Path::new("/a \" b"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[2..], ["Choose", "/a \" b"]);
+        let script = std::env::temp_dir().join(format!("dingo-pick-{}.scpt", std::process::id()));
+        let output = Command::new("osacompile")
+            .args(&args[..2])
+            .arg("-o")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&script);
         assert!(
             output.status.success(),
             "{}",
