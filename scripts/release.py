@@ -40,8 +40,9 @@ PLACES = [
     ("desktop/tauri.conf.json", rf'"version": "({NUMBER})"'),
     ("website/install.sh", rf"DINGO_VERSION:-({NUMBER})\}}"),
     ("website/install.ps1", rf"else \{{ '({NUMBER})' \}}"),
+    ("website/index.html", rf"const VERSION='({NUMBER})'"),
 ]
-# These link to the newest release, so that no release has to touch them.
+# These link to the newest release. The page builds its direct downloads from the VERSION in PLACES.
 UNPINNED = ["README.md", "website/index.html"]
 
 ASSETS = [
