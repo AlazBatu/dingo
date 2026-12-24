@@ -1,18 +1,17 @@
 //! The name on the start screen. Its last two letters wear the round glasses of the logo.
 //!
-//! It is drawn with the same thin lines as the trail. A picture made of character cells looks
-//! coarse in every terminal, while these lines are sharp in all of them.
+//! Every stroke is one cell wide or half a cell high, which is the same thickness in a terminal.
 
 use ratatui::text::{Line, Span};
 
 use super::theme::{self, Ink};
 
 const NAME: [&str; 5] = [
-    "    ╷ •",
-    "╭───┤ ╷ ╭───╮ ╭───╮ ╭───╮",
-    "│   │ │ │   │ │ ● ├─┤ ● │",
-    "╰───╯ ╵ ╵   ╵ ╰───┤ ╰───╯",
-    "              ╰───╯",
+    "    █ ▀",
+    "▄▀▀▀█ █ █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▄",
+    "█   █ █ █   █ █ ● █▀█ ● █",
+    "▀▄▄▄█ █ █   █ ▀▄▄▄█ ▀▄▄▄▀",
+    "              ▄▄▄▄▀",
 ];
 
 /// Column where the glasses start.
