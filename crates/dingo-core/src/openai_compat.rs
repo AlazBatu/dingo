@@ -261,12 +261,13 @@ impl OpenAiCompatAdapter {
             }
         }
 
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(std::time::Duration::from_secs(self.http_connect_secs))
-            .timeout_read(std::time::Duration::from_secs(self.http_read_secs))
-            .timeout_write(std::time::Duration::from_secs(30))
-            .build();
+        let agent = crate::http::agent_builder(
+            &url,
+            std::time::Duration::from_secs(self.http_connect_secs),
+            std::time::Duration::from_secs(self.http_read_secs),
+        )
+        .redirects(0)
+        .build();
         let mut req = agent
             .post(&url)
             .set("content-type", "application/json")

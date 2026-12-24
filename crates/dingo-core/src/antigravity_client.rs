@@ -38,18 +38,15 @@ pub const PREFERRED_MODELS: &[&str] = &[
 /// Fallback model ID if catalog discovery yields no known candidate.
 pub const FALLBACK_MODEL: &str = "gemini-3.8-flash-tiered";
 
-/// Builds a `ureq::Agent` configured with explicit connect and read timeouts.
-pub fn http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(connect_secs.max(1)))
-        .timeout_read(Duration::from_secs(read_secs.max(1)))
-        .timeout_write(Duration::from_secs(30))
-        .build()
+/// Builds a `ureq::Agent` for requests to `url` with explicit connect and read timeouts.
+pub fn http_agent(url: &str, connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    let connect = Duration::from_secs(connect_secs.max(1));
+    crate::http::agent_builder(url, connect, Duration::from_secs(read_secs.max(1))).build()
 }
 
 /// Builds the default timed HTTP agent (10s connect, 300s read).
-pub fn default_http_agent() -> ureq::Agent {
-    http_agent(DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS)
+pub fn default_http_agent(url: &str) -> ureq::Agent {
+    http_agent(url, DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS)
 }
 
 /// Resolves the Antigravity API base URL from an explicit override, `ANTIGRAVITY_BASE_URL`,
@@ -355,7 +352,7 @@ mod tests {
 
     #[test]
     fn default_http_agent_constructs_cleanly() {
-        let _agent = default_http_agent();
-        let _short = http_agent(5, 6);
+        let _agent = default_http_agent(DEFAULT_BASE_URL);
+        let _short = http_agent(DEFAULT_BASE_URL, 5, 6);
     }
 }

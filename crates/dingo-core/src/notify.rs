@@ -717,19 +717,11 @@ pub trait NotificationTransport {
 
 /// Production transport backed by `ureq`.
 #[derive(Debug, Clone)]
-pub struct UreqTransport {
-    agent: ureq::Agent,
-}
+pub struct UreqTransport;
 
 impl UreqTransport {
-    /// Builds a transport with explicit connect and read timeouts.
     pub fn new() -> Self {
-        Self {
-            agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(10))
-                .timeout_read(Duration::from_secs(30))
-                .build(),
-        }
+        Self
     }
 }
 
@@ -741,7 +733,9 @@ impl Default for UreqTransport {
 
 impl NotificationTransport for UreqTransport {
     fn post_json(&self, url: &str, payload: &Value) -> Result<(), String> {
-        match self.agent.post(url).send_json(payload) {
+        let (connect, read) = (Duration::from_secs(10), Duration::from_secs(30));
+        let agent = crate::http::agent_builder(url, connect, read).build();
+        match agent.post(url).send_json(payload) {
             Ok(_) => Ok(()),
             // Status bodies may echo request data; the code is enough for diagnostics.
             Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
