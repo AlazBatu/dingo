@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(any(test, windows))]
+mod cmd_shim;
+
 /// Default grace period between SIGTERM and SIGKILL when terminating a process group.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(500);
 
@@ -516,9 +519,53 @@ fn windows_batch_arg(arg: &str, double_escape: bool) -> io::Result<String> {
     }
 }
 
+/// The command line that makes `cmd.exe` run the script `program` with `args`. `cmd.exe` cannot
+/// take every argument, so the error says what the user can do about it.
+#[cfg(any(test, windows))]
+fn windows_batch_command_line(program: &str, args: &[&str]) -> io::Result<String> {
+    /// `cmd.exe` holds 8,191 characters, its own path and options included.
+    const MAX_LINE: usize = 7_800;
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{program} is a script that Dingo cannot start without cmd.exe, and {why}. Install the program again with its own installer or with npm, then restart Dingo."
+            ),
+        )
+    };
+    let double_escape = is_node_modules_cmd_shim(program);
+    let mut line = escape_windows_cmd_meta(program);
+    for arg in args {
+        let arg = windows_batch_arg(arg, double_escape)
+            .map_err(|_| refuse("cmd.exe takes no line breaks in an argument"))?;
+        line.push(' ');
+        line.push_str(&arg);
+    }
+    if line.encode_utf16().count() > MAX_LINE {
+        return Err(refuse("cmd.exe takes no more than 8191 characters"));
+    }
+    Ok(line)
+}
+
+/// Says in plain words that a command line was too long. Windows only calls it a file name.
+#[cfg(any(test, windows))]
+fn explain_windows_spawn_error(err: io::Error, program: &str) -> io::Error {
+    const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
+    if err.raw_os_error() != Some(ERROR_FILENAME_EXCED_RANGE) {
+        return err;
+    }
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the command line for {program} is longer than the 32767 characters Windows allows"
+        ),
+    )
+}
+
 /// Spawns a command with explicit stdio configuration, resolving `.exe` vs `.cmd` on
-/// Windows. `.cmd`/`.bat` wrappers are launched through `cmd.exe /D /V:OFF /S /C` with every
-/// argument safely quoted; native executables and all Unix commands spawn directly.
+/// Windows. A `.cmd` wrapper of a package manager is skipped for the program it starts; any other
+/// `.cmd`/`.bat` runs through `cmd.exe /D /V:OFF /S /C` with every argument safely quoted.
+/// Native executables and all Unix commands spawn directly.
 pub fn spawn_command(
     mut cmd: Command,
     stdin: Stdio,
@@ -526,19 +573,15 @@ pub fn spawn_command(
     stderr: Stdio,
 ) -> io::Result<Child> {
     #[cfg(windows)]
-    {
-        if let Some(mut wrapped) = windows_prepare_batch_command(&cmd)? {
-            wrapped.stdin(stdin).stdout(stdout).stderr(stderr);
-            return wrapped.spawn();
-        }
-        cmd.stdin(stdin).stdout(stdout).stderr(stderr);
-        cmd.spawn()
+    if let Some(wrapped) = windows_prepare_batch_command(&cmd)? {
+        cmd = wrapped;
     }
-    #[cfg(not(windows))]
-    {
-        cmd.stdin(stdin).stdout(stdout).stderr(stderr);
-        cmd.spawn()
-    }
+    cmd.stdin(stdin).stdout(stdout).stderr(stderr);
+    let spawned = cmd.spawn();
+    #[cfg(windows)]
+    let spawned = spawned
+        .map_err(|err| explain_windows_spawn_error(err, &cmd.get_program().to_string_lossy()));
+    spawned
 }
 
 /// Runs a command to completion with null stdin and captured stdout/stderr, like
@@ -581,22 +624,41 @@ fn windows_prepare_batch_command(cmd: &Command) -> io::Result<Option<Command>> {
             "batch program path contains a control character",
         ));
     }
-    let double_escape = is_node_modules_cmd_shim(program);
-    let mut command_line = escape_windows_cmd_meta(program);
-    for arg in cmd.get_args() {
-        let arg = arg.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "argument is not valid Unicode for cmd.exe batch invocation",
-            )
-        })?;
-        command_line.push(' ');
-        command_line.push_str(&windows_batch_arg(arg, double_escape)?);
-    }
-    let mut wrapped = Command::new(windows_shell_exe());
-    wrapped
-        .args(["/D", "/V:OFF", "/S", "/C"])
-        .raw_arg(format!("\"{command_line}\""));
+    let mut node_path = None;
+    let mut wrapped = if let Some(target) = cmd_shim::shim_target(program, &WindowsFiles)? {
+        let mut direct = Command::new(target.program);
+        direct.args(target.args).args(cmd.get_args());
+        if let Some(mut folders) = target.node_path {
+            let set = cmd.get_envs().find(|(key, _)| *key == "NODE_PATH");
+            let current = match set {
+                Some((_, value)) => value.map(ToOwned::to_owned),
+                None => std::env::var_os("NODE_PATH"),
+            };
+            if let Some(current) = current.filter(|value| !value.is_empty()) {
+                folders = format!("{folders};{}", current.to_string_lossy());
+            }
+            node_path = Some(folders);
+        }
+        direct
+    } else {
+        let args = cmd
+            .get_args()
+            .map(|arg| {
+                arg.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "argument is not valid Unicode for cmd.exe batch invocation",
+                    )
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let command_line = windows_batch_command_line(program, &args)?;
+        let mut shell = Command::new(windows_shell_exe());
+        shell
+            .args(["/D", "/V:OFF", "/S", "/C"])
+            .raw_arg(format!("\"{command_line}\""));
+        shell
+    };
     if let Some(dir) = cmd.get_current_dir() {
         wrapped.current_dir(dir);
     }
@@ -610,8 +672,33 @@ fn windows_prepare_batch_command(cmd: &Command) -> io::Result<Option<Command>> {
             }
         }
     }
+    if let Some(folders) = node_path {
+        wrapped.env("NODE_PATH", folders);
+    }
     wrapped.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     Ok(Some(wrapped))
+}
+
+#[cfg(windows)]
+struct WindowsFiles;
+
+#[cfg(windows)]
+impl cmd_shim::Files for WindowsFiles {
+    fn read(&self, path: &str) -> Option<String> {
+        // Wrappers are short. Do not load a large script only to find that it is none.
+        const MAX_BYTES: u64 = 64 * 1024;
+        let is_short = std::fs::metadata(path).is_ok_and(|meta| meta.len() <= MAX_BYTES);
+        is_short.then(|| std::fs::read_to_string(path).ok())?
+    }
+
+    fn is_file(&self, path: &str) -> bool {
+        Path::new(path).is_file()
+    }
+
+    fn find_on_path(&self, name: &str) -> Option<String> {
+        let found = resolve_program_path(name);
+        found.is_file().then(|| found.to_str().map(str::to_owned))?
+    }
 }
 
 /// Guard that ensures a spawned `Child` process group/tree is terminated and reaped on drop
@@ -1315,6 +1402,34 @@ mod tests {
     }
 
     #[test]
+    fn what_cmd_cannot_take_is_refused_with_the_way_out() {
+        let script = r"C:\tools\claude.cmd";
+        let line = windows_batch_command_line(script, &["-p", "a b"]).unwrap();
+        assert_eq!(line, "C:\\tools\\claude.cmd ^\"-p^\" ^\"a^ b^\"");
+        for (arg, why) in [
+            ("two\nlines".to_owned(), "no line breaks"),
+            ("x".repeat(9_000), "8191 characters"),
+        ] {
+            let error = windows_batch_command_line(script, &[&arg]).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains(script), "{error}");
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("Install the program again"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_that_is_too_long_is_called_that() {
+        let error = explain_windows_spawn_error(io::Error::from_raw_os_error(206), "claude");
+        assert!(
+            error.to_string().contains("longer than the 32767"),
+            "{error}"
+        );
+        let other = explain_windows_spawn_error(io::Error::from_raw_os_error(2), "claude");
+        assert_eq!(other.raw_os_error(), Some(2));
+    }
+
+    #[test]
     fn cmd_shim_detection_and_double_escape_preserve_prompt_data() {
         assert!(is_node_modules_cmd_shim(
             r"C:\work\node_modules\.bin\claude.cmd"
@@ -1389,6 +1504,29 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("hello world"),
             "stdout={:?}",
             String::from_utf8_lossy(&out.stdout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The test program stands in for a CLI. An argument with a line break only gets through when
+    /// `cmd.exe` is not involved.
+    #[cfg(windows)]
+    #[test]
+    fn a_package_manager_wrapper_is_skipped_for_its_program() {
+        let dir = std::env::temp_dir().join(format!("dingo-process-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let exe = std::env::current_exe().expect("test program");
+        let script = dir.join("tool.cmd");
+        let body = format!("@echo off\r\n\"{}\" --list --exact %*\r\n", exe.display());
+        std::fs::write(&script, body).expect("write wrapper");
+        let mut cmd = Command::new(&script);
+        cmd.arg("first line\nsecond 100% & \"quoted\"");
+        let out = command_output(cmd).expect("start through the wrapper");
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("0 tests"),
+            "{out:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

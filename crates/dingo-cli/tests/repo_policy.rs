@@ -37,10 +37,11 @@ impl Sandbox {
             fs::create_dir_all(root.join(dir)).expect("create sandbox dirs");
         }
         let sandbox = Self { root };
-        // Each worker turn logs its arguments and edits a file, so the run has a diff.
+        // Each worker turn logs its arguments and its prompt, which comes through stdin, and edits
+        // a file, so the run has a diff.
         sandbox.stub(
             "opencode",
-            "echo \"$@\" \"$OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\necho change >> work.txt\n\
+            "echo \"$@\" \"$OPENCODE_CONFIG_CONTENT\" \"$(cat)\" >> \"$STUB_LOG\"\necho change >> work.txt\n\
              echo '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"done\"}}'\n\
              echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n",
         );
@@ -1253,10 +1254,10 @@ fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
     assert!(events[0].ends_with("run_command was denied"), "{events:?}");
 }
 
-/// How a stub CLI was started: its arguments, then what it would read of the repository. Dingo
+/// How a stub CLI was started: its arguments and its stdin, then what it would read of the repository. Dingo
 /// also asks for the login, in the home folder. That is no run and is not recorded.
 const LOG_START: &str = "if [ \"$1\" = auth ]; then echo '{\"loggedIn\": true}'; exit; fi\n\
-     echo \"start $(basename \"$0\") $*\" >> \"$STUB_LOG\"\n\
+     echo \"start $(basename \"$0\") $* $(cat)\" >> \"$STUB_LOG\"\n\
      echo \"env $OPENCODE_CONFIG_PROJECT_DISABLE$OPENCODE_DISABLE_PROJECT_CONFIG\" \
      \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" >> \"$STUB_LOG\"\n\
      echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n\
