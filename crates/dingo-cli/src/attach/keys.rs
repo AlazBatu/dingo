@@ -45,7 +45,7 @@ pub(crate) fn can_merge(run: &RunRecord) -> bool {
         && run.branch_name.is_some()
 }
 
-fn ask(state: &mut AttachState, question: Question) {
+pub(crate) fn ask(state: &mut AttachState, question: Question) {
     state.question = Some(question);
     state.question_pick = 0;
     state.dirty = true;
@@ -125,7 +125,7 @@ fn answer_approval(state: &mut AttachState, approved: bool, writer: &mut LocalSt
     };
     if state.send_or_warn(writer, &request) {
         state.pending_approvals.pop_front();
-        state.show_next_approval();
+        state.approval_changed();
         state.transcript_version = state.transcript_version.wrapping_add(1);
     }
 }
@@ -162,9 +162,23 @@ fn answer_question(state: &mut AttachState, writer: &mut LocalStream) {
                 },
             );
         }
+        Question::Permissions => {
+            let mode = PERMISSION_CHOICES[pick.min(2)];
+            if state.send_or_warn(writer, &ClientRequest::SetPermissionMode { mode }) {
+                state.permission_mode = mode;
+                state.load_page();
+            }
+        }
         _ => {}
     }
 }
+
+/// The permissions in the order of [`Question::answers`], strictest first.
+pub(crate) const PERMISSION_CHOICES: [PermissionMode; 3] = [
+    PermissionMode::ReadOnly,
+    PermissionMode::Ask,
+    PermissionMode::Auto,
+];
 
 /// Ctrl+C takes back one thing at a time: a question, the draft, the running turn. With
 /// nothing left it closes the window on the second press. Returns `true` to close.
@@ -298,7 +312,7 @@ pub(crate) fn handle_key_event(
             KeyCode::Esc => state.open_screen(Screen::Chat),
             _ => {}
         },
-        Screen::Page => handle_page_key(key, state, writer),
+        Screen::Page => handle_page_key(key, state),
         Screen::Help => match key.code {
             KeyCode::Up => state.list_top = state.list_top.saturating_sub(1),
             KeyCode::Down => state.list_top += 1,
@@ -408,11 +422,10 @@ pub(crate) fn open_list_entry(state: &mut AttachState, idx: usize, writer: &mut 
                 state.open_screen(Screen::Chat);
             }
             Some(ListEntry::Command(command)) => {
-                state.input_buf.set_text(command.insert_text.clone());
+                let command = command.insert_text.clone();
                 state.session_query.clear();
                 sync_session_search(state);
-                state.reset_suggestions();
-                state.open_screen(Screen::Chat);
+                state.write_command(&command);
             }
             None => {}
         },
@@ -429,7 +442,7 @@ pub(crate) fn open_list_entry(state: &mut AttachState, idx: usize, writer: &mut 
             state.change_file = idx;
             state.change_scroll = 0;
         }
-        Screen::Page => open_page_row(state, idx, writer),
+        Screen::Page => open_page_row(state, idx),
         Screen::Chat | Screen::Help => {}
     }
 }
@@ -489,6 +502,22 @@ fn handle_chat_key(key: KeyEvent, state: &mut AttachState, writer: &mut LocalStr
             KeyCode::Left | KeyCode::Right => {
                 let answers = APPROVAL_ANSWERS.len();
                 state.approval_pick = step_pick(state.approval_pick, key.code, answers);
+                return false;
+            }
+            KeyCode::Up if state.approval_rest + state.approval_scroll > 0 => {
+                state.approval_scroll = state.approval_scroll.saturating_sub(1);
+                return false;
+            }
+            KeyCode::Down if state.approval_rest + state.approval_scroll > 0 => {
+                state.approval_scroll += state.approval_rest.min(1);
+                return false;
+            }
+            // Nobody can allow what they have not seen. Enter turns the page instead.
+            KeyCode::Enter if state.approval_pick == 0 && state.approval_rest > 0 => {
+                if state.approval_is_live() {
+                    state.approval_scroll += state.approval_rest.min(state.approval_page);
+                    state.approval_since = Some(Instant::now());
+                }
                 return false;
             }
             KeyCode::Enter => {

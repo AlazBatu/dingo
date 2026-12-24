@@ -45,6 +45,30 @@ fn put_right(buf: &mut Buffer, y: u16, spans: &[Span<'static>]) {
     put(buf, x, y, spans);
 }
 
+/// The title of a screen that opened over the conversation, and what it shows.
+fn heading(title: &str, about: &str) -> Spans {
+    let mut spans = glasses().to_vec();
+    spans.push(strong(title.to_owned(), Ink::Text));
+    if !about.is_empty() {
+        spans.push(text(format!("  {about}"), Ink::Soft));
+    }
+    spans
+}
+
+/// Draws the name above a page of `rows` rows, if the window has room for both. Returns the
+/// first row below it.
+fn draw_name(buf: &mut Buffer, rows: usize) -> u16 {
+    let logo = logo_lines();
+    let below = logo.len() as u16 + 2;
+    if usize::from(buf.area.height) < usize::from(below) + rows + 2 {
+        return 0;
+    }
+    for (idx, line) in logo.iter().enumerate() {
+        put(buf, 1, 1 + idx as u16, &line.spans);
+    }
+    below
+}
+
 fn mark_row(buf: &mut Buffer, y: u16, from: u16, to: u16) {
     let area = Rect::new(from, y, to.saturating_sub(from), 1).intersection(buf.area);
     buf.set_style(area, theme::row());
@@ -153,12 +177,15 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         .len()
         .clamp(1, (area.height as usize / 3).clamp(1, 10));
 
-    let asking = question_rows(state, area.width);
+    let asking = asked(state, area.width, area.height);
+    (state.approval_rest, state.approval_page) = asking
+        .as_ref()
+        .map_or((0, 0), |asked| (asked.rest, asked.page));
     let waiting = queue_rows(state, selected.as_deref(), area.width);
     let footer_rows = 2;
     let mut input_y = area.height - footer_rows - shown_rows as u16;
     let lane = if asking.is_some() {
-        asking.as_ref().map_or(Ink::Accent, |(ink, _)| *ink)
+        asking.as_ref().map_or(Ink::Accent, |asked| asked.ink)
     } else {
         Ink::Accent
     };
@@ -191,8 +218,8 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         bottom -= 1;
         put(frame.buffer_mut(), LANE_X, bottom, &[text(mark, lane)]);
     }
-    let asked = asking.map(|(_, rows)| rows).unwrap_or_default();
-    for rows in [waiting, asked] {
+    let asking = asking.map(|asked| asked.rows).unwrap_or_default();
+    for rows in [waiting, asking] {
         let space = bottom.saturating_sub(TOP) as usize;
         let from = rows.len().saturating_sub(space);
         let kept = &rows[from..];
@@ -606,15 +633,26 @@ fn draw_suggestions(buf: &mut Buffer, state: &mut AttachState, input_y: u16) {
 
 // ---------------------------------------------------------------- questions
 
-/// The open approval or question as rows above the message box, with its color.
-fn question_rows(state: &AttachState, width: u16) -> Option<(Ink, Vec<Line<'static>>)> {
+/// The open approval or question, drawn above the message box.
+struct Asked {
+    ink: Ink,
+    rows: Vec<Line<'static>>,
+    /// Lines of the request below what fits.
+    rest: usize,
+    /// Lines that fit at once.
+    page: usize,
+}
+
+fn asked(state: &AttachState, width: u16, height: u16) -> Option<Asked> {
     let room = (width as usize).saturating_sub(12).min(100);
     let (ink, title, body, answers, pick) = if let Some(question) = &state.question {
         let (ink, title, body) = question_text(state, question);
-        (ink, title, body, question.answers(), state.question_pick)
+        let body = body.lines().map(|line| (line.to_owned(), Ink::Text));
+        let pick = state.question_pick;
+        (ink, title, body.collect(), question.answers(), pick)
     } else {
         let request = state.pending_approvals.front()?;
-        let (title, body) = approval_text(state, request);
+        let (title, body) = (approval_title(state, request), approval_lines(request));
         (
             Ink::Wait,
             title,
@@ -639,24 +677,48 @@ fn question_rows(state: &AttachState, width: u16) -> Option<(Ink, Vec<Line<'stat
         let position = state.pending_approvals.position();
         head.push(text(format!("   {position} of {total}"), Ink::Mute));
     }
-    rows.push(Line::from(head));
+    rows.push(Line::from(cut_spans(head, width as usize - 1)));
     rows.push(Line::from(lane("┆")));
-    let mut lines: Vec<Line<'static>> = body
-        .lines()
-        .flat_map(|line| {
-            wrap_line(
-                Line::from(strong(line.replace('\t', "    "), Ink::Text)),
-                room,
-            )
+    let lines: Vec<Line<'static>> = body
+        .into_iter()
+        .enumerate()
+        .flat_map(|(idx, (line, ink))| {
+            let span = if idx == 0 {
+                strong(line, ink)
+            } else {
+                text(line, ink)
+            };
+            wrap_line(Line::from(span), room)
         })
         .collect();
-    const MOST: usize = 8;
-    if lines.len() > MOST {
-        let hidden = lines.len() - MOST;
-        lines.truncate(MOST);
-        lines.push(Line::from(text(format!("{hidden} more lines"), Ink::Wait)));
+    // The title, the message box and the rows around the request need the rest of the window.
+    let page = (height as usize).saturating_sub(12).clamp(3, 30);
+    let from = if state.question.is_some() {
+        0
+    } else {
+        state.approval_scroll.min(lines.len().saturating_sub(page))
+    };
+    let rest = lines.len().saturating_sub(from + page);
+    let count = lines.len();
+    rows.extend(
+        lines
+            .into_iter()
+            .skip(from)
+            .take(page)
+            .map(|line| row(line.spans)),
+    );
+    if count > page {
+        let place = format!(
+            "Lines {} to {} of {count}",
+            from + 1,
+            (from + page).min(count)
+        );
+        rows.push(row(vec![
+            text(place, Ink::Wait),
+            text("   ↑ ↓", Ink::Soft),
+            text(" read on", Ink::Mute),
+        ]));
     }
-    rows.extend(lines.into_iter().map(|line| row(line.spans)));
     rows.push(Line::from(lane("┆")));
     // An answer needs an empty message box, so that no typed letter or Enter can give it.
     let live = state.question.is_some() || state.input_buf.is_empty();
@@ -677,17 +739,26 @@ fn question_rows(state: &AttachState, width: u16) -> Option<(Ink, Vec<Line<'stat
     });
     rows.push(row(spans));
     rows.push(Line::from(lane("┆")));
-    Some((ink, rows))
+    Some(Asked {
+        ink,
+        rows,
+        rest,
+        page,
+    })
 }
 
-pub(crate) const APPROVAL_ANSWERS: &[&str] = &["Allow once", "Deny"];
-
 fn question_text(state: &AttachState, question: &Question) -> (Ink, String, String) {
-    let title = state
-        .run(question.run_id())
+    let title = question
+        .run_id()
+        .and_then(|id| state.run(id))
         .map_or_else(|| "this session".to_owned(), |run| state.run_title(run));
     let title = truncate(&title, 60);
     match question {
+        Question::Permissions => (
+            Ink::Wait,
+            "What may agents do?".to_owned(),
+            "This counts for every session that starts its next turn.".to_owned(),
+        ),
         Question::Merge { run_id } => {
             let base = state
                 .run(run_id)
@@ -725,55 +796,13 @@ fn question_text(state: &AttachState, question: &Question) -> (Ink, String, Stri
     }
 }
 
-/// Who wants what, and the command or file in full.
-fn approval_text(state: &AttachState, request: &ApprovalRequest) -> (String, String) {
-    let run = state.run(&request.run_id);
-    let here = state.selected_run_id().as_deref() == Some(request.run_id.as_str())
-        && !state.new_session_draft;
-    let who = match run {
-        Some(run) if here && run.parent_run_id.is_none() => role_label(&run.role_name),
-        Some(run) => run.display_name(),
-        None => "An agent".to_owned(),
-    };
-    let what = match step_kind(&request.tool_name) {
-        StepKind::Run => "wants to run a command",
-        StepKind::Change => "wants to change a file",
-        StepKind::Read => "wants to read a file",
-        StepKind::Ask => "wants to start another agent",
-        _ => "asks for your permission",
-    };
-    let place = match run {
-        Some(run) if !here => {
-            let root = run
-                .parent_run_id
-                .as_deref()
-                .and_then(|id| state.run(id))
-                .unwrap_or(run);
-            format!(" in “{}”", truncate(&state.run_title(root), 30))
-        }
-        _ => String::new(),
-    };
-    let input: serde_json::Value = serde_json::from_str(&request.input_preview).unwrap_or_default();
-    let field = ["command", "path", "file_path"]
-        .iter()
-        .find_map(|name| input.get(name).and_then(serde_json::Value::as_str));
-    let body = field.unwrap_or_else(|| {
-        let own = format!("{}: ", request.tool_name);
-        request
-            .summary
-            .strip_prefix(&own)
-            .unwrap_or(&request.summary)
-    });
-    (format!("{who} {what}{place}"), body.to_owned())
-}
-
 /// Puts the open question over the bottom of another screen. Returns the first row it uses.
 fn draw_question(buf: &mut Buffer, state: &AttachState) -> u16 {
     let end = buf.area.height - 1;
     if state.question.is_none() {
         return end;
     }
-    let Some((_, rows)) = question_rows(state, buf.area.width) else {
+    let Some(Asked { rows, .. }) = asked(state, buf.area.width, buf.area.height) else {
         return end;
     };
     let top = end.saturating_sub(rows.len() as u16);
@@ -799,7 +828,7 @@ fn draw_sessions(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     let entries = list_entries(state);
     state.list_sel = state.list_sel.min(entries.len().saturating_sub(1));
     let buf = frame.buffer_mut();
-    put(buf, 1, 0, &[strong("Sessions", Ink::Text)]);
+    put(buf, 1, 0, &heading("Sessions", ""));
     let scope = if state.show_all_projects {
         ("all projects".to_owned(), "only this one")
     } else {
@@ -1025,7 +1054,7 @@ fn draw_changes(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         right.push(text(format!(" −{removed}"), Ink::Bad));
     }
     let room = area.width.saturating_sub(width_of(&right) + 4) as usize;
-    let left = vec![strong("Changes  ", Ink::Text), text(title, Ink::Soft)];
+    let left = heading("Changes", &title);
     put(buf, 1, 0, &cut_spans(left, room));
     put_right(buf, 0, &right);
 
@@ -1150,7 +1179,7 @@ fn draw_agents(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         .unwrap_or_default();
     let buf = frame.buffer_mut();
     let area = buf.area;
-    let left = vec![strong("Agents  ", Ink::Text), text(title, Ink::Soft)];
+    let left = heading("Agents", &title);
     put(buf, 1, 0, &cut_spans(left, area.width as usize - 2));
     let plan = state
         .todos_by_run
@@ -1275,7 +1304,6 @@ pub(crate) const KEYS: [(&str, &[(&str, &str)]); 3] = [
 fn draw_help(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     let buf = frame.buffer_mut();
     let area = buf.area;
-    put(buf, 1, 0, &[strong("Keys", Ink::Text)]);
     let columns = if area.width >= 110 { 2 } else { 1 };
     let mut heights = [0usize; 2];
     let mut placed: Vec<(u16, usize, Spans)> = Vec::new();
@@ -1296,12 +1324,16 @@ fn draw_help(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         }
         heights[column] += keys.len() + 2;
     }
-    let height = area.height.saturating_sub(TOP + 1) as usize;
-    state.last_max_scroll = heights[0].max(heights[1]).saturating_sub(height + 1);
+    let rows = heights[0].max(heights[1]);
+    let name = draw_name(buf, rows + 1);
+    put(buf, 1, name, &heading("Keys", ""));
+    let top = name + TOP;
+    let height = area.height.saturating_sub(top + 1) as usize;
+    state.last_max_scroll = rows.saturating_sub(height + 1);
     state.list_top = state.list_top.min(state.last_max_scroll);
     for (x, row, spans) in placed {
         if row >= state.list_top && row - state.list_top < height {
-            put(buf, x, TOP + (row - state.list_top) as u16, &spans);
+            put(buf, x, top + (row - state.list_top) as u16, &spans);
         }
     }
     let hints: &[(&str, &str)] = if state.last_max_scroll > 0 {
@@ -1325,6 +1357,11 @@ fn draw_page(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         .iter()
         .map(|(key, what)| (key.as_str(), what.as_str()))
         .collect();
+    let hints = if state.question.is_some() {
+        ANSWER_HINTS.to_vec()
+    } else {
+        hints
+    };
     let left = match (page.deleting, &page.error) {
         (Some(_), _) => vec![text("Press x again to delete it for good", Ink::Bad)],
         (None, Some(error)) => vec![text(error.clone(), Ink::Bad)],
@@ -1347,20 +1384,26 @@ fn draw_page_body(
     let open = page
         .reading
         .and_then(|idx| page.rows.as_ref()?.get(idx).cloned());
-    let mut head = vec![strong(page.kind.title(), Ink::Text)];
-    if let Some(row) = &open {
-        head.push(text(format!("  {}", row.title), Ink::Soft));
-    }
+    let head = heading(
+        page.kind.title(),
+        open.as_ref().map_or("", |row| &row.title),
+    );
     let note = open
         .as_ref()
         .map(|row| row.note.clone())
         .unwrap_or_default();
     let right = [text(note, Ink::Mute)];
     let room = width.saturating_sub(width_of(&right) + 4) as usize;
-    put(buf, 1, 0, &cut_spans(head, room));
-    put_right(buf, 0, &right);
+    let name = if page.kind == PageKind::Index {
+        draw_name(buf, PageKind::ALL.len() + 1)
+    } else {
+        0
+    };
+    put(buf, 1, name, &cut_spans(head, room));
+    put_right(buf, name, &right);
 
-    let mut end = area.height - 2;
+    let top = name + TOP;
+    let mut end = draw_question(buf, state).min(area.height - 2);
     let mut cursor = None;
     if let Some(form) = &page.form {
         let rows = form_rows(form, width, area.height / 2);
@@ -1373,7 +1416,7 @@ fn draw_page_body(
         cursor = Some((x, end + row));
     }
 
-    let height = end.saturating_sub(TOP) as usize;
+    let height = end.saturating_sub(top) as usize;
     if let Some(row) = &open {
         let room = (width as usize - 2).min(100);
         let lines: Vec<Line<'static>> = render_markdown(row.text.trim(), room)
@@ -1390,17 +1433,17 @@ fn draw_page_body(
             page.scroll
         };
         for (idx, line) in lines.iter().skip(from).take(height).enumerate() {
-            put(buf, 1, TOP + idx as u16, &line.spans);
+            put(buf, 1, top + idx as u16, &line.spans);
         }
         return (page, cursor);
     }
     let Some(rows) = &page.rows else {
         let words = if page.error.is_some() { "" } else { "Loading" };
-        put(buf, 1, TOP, &[text(words, Ink::Mute)]);
+        put(buf, 1, top, &[text(words, Ink::Mute)]);
         return (page, cursor);
     };
     if rows.is_empty() && page.form.is_none() {
-        put(buf, 1, TOP, &[text(page.kind.when_empty(), Ink::Soft)]);
+        put(buf, 1, top, &[text(page.kind.when_empty(), Ink::Soft)]);
     }
     state.list_sel = state.list_sel.min(rows.len().saturating_sub(1));
     let mut lines = Vec::new();
@@ -1421,7 +1464,7 @@ fn draw_page_body(
     let from = (selected + 1).saturating_sub(height);
     let title_width = if page.kind == PageKind::Index { 16 } else { 0 };
     for (offset, line) in lines.iter().skip(from).take(height).enumerate() {
-        let y = TOP + offset as u16;
+        let y = top + offset as u16;
         match line {
             None => {}
             Some(Err(group)) => put(buf, 1, y, &[text(group.clone(), Ink::Mute)]),

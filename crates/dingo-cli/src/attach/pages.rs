@@ -292,7 +292,7 @@ impl AttachState {
     }
 
     /// Reads the open page again. What is on screen stays until the answer is there.
-    fn load_page(&mut self) {
+    pub(crate) fn load_page(&mut self) {
         let Some(kind) = self.page.as_ref().map(|page| page.kind) else {
             return;
         };
@@ -856,7 +856,7 @@ pub(crate) fn permission_words(mode: PermissionMode) -> &'static str {
 
 // ---------------------------------------------------------------- keys
 
-pub(crate) fn handle_page_key(key: KeyEvent, state: &mut AttachState, writer: &mut LocalStream) {
+pub(crate) fn handle_page_key(key: KeyEvent, state: &mut AttachState) {
     if state.page.as_ref().is_some_and(|page| page.form.is_some()) {
         handle_form_key(key, state);
         return;
@@ -885,7 +885,7 @@ pub(crate) fn handle_page_key(key: KeyEvent, state: &mut AttachState, writer: &m
         KeyCode::Down => state.list_sel = (list_sel + 1).min(count.saturating_sub(1)),
         KeyCode::PageUp => state.list_sel = list_sel.saturating_sub(10),
         KeyCode::PageDown => state.list_sel = (list_sel + 10).min(count.saturating_sub(1)),
-        KeyCode::Enter if !reading => open_page_row(state, list_sel, writer),
+        KeyCode::Enter if !reading => open_page_row(state, list_sel),
         KeyCode::Char(ch) => {
             let known = page.kind.keys().iter().any(|(key, _)| *key == ch);
             if known {
@@ -897,7 +897,7 @@ pub(crate) fn handle_page_key(key: KeyEvent, state: &mut AttachState, writer: &m
     }
 }
 
-pub(crate) fn open_page_row(state: &mut AttachState, idx: usize, writer: &mut LocalStream) {
+pub(crate) fn open_page_row(state: &mut AttachState, idx: usize) {
     let Some(page) = state.page.as_mut() else {
         return;
     };
@@ -907,22 +907,15 @@ pub(crate) fn open_page_row(state: &mut AttachState, idx: usize, writer: &mut Lo
     match row.open {
         Open::Page(kind) => state.open_page(kind),
         Open::Command(command) => {
-            state.input_buf.set_text(command);
-            state.reset_suggestions();
-            state.open_screen(Screen::Chat);
+            state.write_command(&command);
         }
         Open::Request(call) => state.change(call),
         Open::Connections => open_login_modal(state),
         Open::Permissions => {
-            let mode = match state.permission_mode {
-                PermissionMode::Auto => PermissionMode::Ask,
-                PermissionMode::Ask => PermissionMode::ReadOnly,
-                PermissionMode::ReadOnly => PermissionMode::Auto,
-            };
-            if state.send_or_warn(writer, &ClientRequest::SetPermissionMode { mode }) {
-                state.permission_mode = mode;
-                state.load_page();
-            }
+            let now = state.permission_mode;
+            let pick = PERMISSION_CHOICES.iter().position(|mode| *mode == now);
+            ask(state, Question::Permissions);
+            state.question_pick = pick.unwrap_or(0);
         }
         Open::Load(from) => {
             page.reading = Some(idx);

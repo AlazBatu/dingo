@@ -73,7 +73,13 @@ pub(crate) fn handle_mouse_event(
                 .is_some_and(|page| page.reading.is_some()) =>
         {
             if let Some(page) = state.page.as_mut() {
-                page.scroll = page.scroll.saturating_add_signed(delta * WHEEL_STEP);
+                // A discussion stands at its end and counts from there.
+                let step = if page.kind == PageKind::Rooms {
+                    -delta
+                } else {
+                    delta
+                };
+                page.scroll = page.scroll.saturating_add_signed(step * WHEEL_STEP);
             }
         }
         Screen::Sessions | Screen::Agents | Screen::Page => {

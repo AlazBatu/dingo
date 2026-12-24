@@ -28,6 +28,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 
+mod approvals;
 mod changes;
 mod clipboard;
 mod commands;
@@ -50,6 +51,7 @@ mod trail;
 mod transcript;
 mod view;
 
+pub(crate) use self::approvals::*;
 pub(crate) use self::changes::*;
 pub(crate) use self::clipboard::*;
 pub(crate) use self::commands::*;
@@ -209,6 +211,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                                 next_reconnect_at = None;
                                 state.loaded_runs.clear();
                                 state.pending_approvals.clear();
+                                state.approval_changed();
                                 state.send_or_warn(
                                     &mut writer,
                                     &ClientRequest::Snapshot {
@@ -305,6 +308,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
         }
     }
 
+    state.persist_drafts();
     drop(guard);
     Ok(())
 }
