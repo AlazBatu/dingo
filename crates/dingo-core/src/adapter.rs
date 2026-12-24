@@ -1,7 +1,7 @@
 //! CLI adapter boundary, subprocess runners, and normalized agent event protocol.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -987,14 +987,20 @@ impl CliAdapter for ClaudeAdapter {
         }
 
         let instructions = instructions.join("\n\n");
-        if !instructions.trim().is_empty() {
-            cmd.arg("--append-system-prompt").arg(instructions.trim());
+        let instructions = instructions.trim();
+        let mut _instruction_file = None;
+        if cfg!(windows) || instructions.len() > MAX_ARGUMENT_BYTES {
+            if !instructions.is_empty() {
+                let file = InstructionFile::write(instructions)?;
+                cmd.arg("--append-system-prompt-file").arg(&file.0);
+                _instruction_file = Some(file);
+            }
+        } else if !instructions.is_empty() {
+            cmd.arg("--append-system-prompt").arg(instructions);
         }
 
-        cmd.arg("--")
-            .arg(&request.prompt)
-            .current_dir(&request.working_dir)
-            .stdin(Stdio::null())
+        // Without a prompt argument `claude -p` reads it from stdin.
+        cmd.current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1002,6 +1008,7 @@ impl CliAdapter for ClaudeAdapter {
         let res = run_streaming_command_with_timeouts(
             self.binary(),
             cmd,
+            &request.prompt,
             self.wall_timeout,
             self.idle_timeout,
             |line| parser.parse_line(line),
@@ -1191,11 +1198,8 @@ impl CliAdapter for OpenCodeAdapter {
             cmd.arg("--session").arg(sid);
         }
 
-        cmd.arg("--")
-            .arg(prompt)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // Without a message argument `opencode run` reads it from stdin.
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let fallback_model = self
             .model_override
@@ -1215,6 +1219,7 @@ impl CliAdapter for OpenCodeAdapter {
         run_streaming_command_with_timeouts(
             self.binary(),
             cmd,
+            &prompt,
             self.wall_timeout,
             self.idle_timeout,
             parse_opencode_line,
@@ -1402,10 +1407,17 @@ impl CliAdapter for AgyAdapter {
             cmd.arg("--conversation").arg(sid);
         }
 
-        cmd.arg("--print")
-            .arg(prompt)
-            .current_dir(&request.working_dir)
-            .stdin(Stdio::null())
+        // agy reads a prompt from stdin only as a stream of messages, which older versions do not
+        // know and in which it refuses slash commands. So only a prompt that is too long goes there.
+        let mut input = None;
+        if prompt.len() > MAX_ARGUMENT_BYTES {
+            cmd.args(["--input-format", "stream-json"]);
+            let message = serde_json::json!({"event": "user", "message": {"content": prompt}});
+            input = Some(format!("{message}\n"));
+        } else {
+            cmd.arg("--print").arg(prompt);
+        }
+        cmd.current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -1413,6 +1425,7 @@ impl CliAdapter for AgyAdapter {
         let stderr = run_cli_stream(
             self.binary(),
             cmd,
+            input,
             self.wall_timeout,
             self.idle_timeout,
             Stream::Lines(&mut |line| parser.parse_line(line)),
@@ -1570,6 +1583,7 @@ impl CliAdapter for CodexAdapter {
                     return run_cli_stream(
                         self.binary(),
                         cmd,
+                        None,
                         self.wall_timeout,
                         self.idle_timeout,
                         Stream::Codex(&mut turn),
@@ -1608,11 +1622,13 @@ impl CliAdapter for CodexAdapter {
         if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("resume").arg(sid);
         }
-        cmd.arg("--").arg(&prompt).stdin(Stdio::null());
+        // `-` makes Codex read the prompt from stdin.
+        cmd.arg("-");
 
         run_streaming_command_with_timeouts(
             self.binary(),
             cmd,
+            &prompt,
             self.wall_timeout,
             self.idle_timeout,
             parse_codex_line,
@@ -2026,9 +2042,41 @@ fn plain_notice(stderr: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(MAX_NOTICE_CHARS).collect())
 }
 
+/// Longest text that goes to a CLI as one argument. Windows holds 32,767 characters for the whole
+/// command line, in which every quote and some backslashes count twice. Linux holds 128 KiB for
+/// one argument.
+const MAX_ARGUMENT_BYTES: usize = if cfg!(windows) { 12_000 } else { 120_000 };
+
+/// Instructions for a CLI that reads them from a file. The file is deleted after the turn.
+struct InstructionFile(PathBuf);
+
+impl InstructionFile {
+    fn write(text: &str) -> std::io::Result<Self> {
+        let name = format!("dingo-instructions-{}.md", uuid::Uuid::new_v4());
+        let path = std::env::temp_dir().join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let written = Self(path);
+        file.write_all(text.as_bytes())?;
+        Ok(written)
+    }
+}
+
+impl Drop for InstructionFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Runs a CLI that reads `prompt` from stdin. As an argument it could be too long, and every
+/// user of the computer could read it in the list of processes.
 fn run_streaming_command_with_timeouts<F>(
     binary: &str,
     cmd: Command,
+    prompt: &str,
     wall_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     mut parse_line: F,
@@ -2040,6 +2088,7 @@ where
     run_cli_stream(
         binary,
         cmd,
+        Some(prompt.to_owned()),
         wall_timeout,
         idle_timeout,
         Stream::Lines(&mut parse_line),
@@ -2053,10 +2102,12 @@ enum Stream<'a> {
     Codex(&'a mut codex_app::Turn),
 }
 
-/// Runs a CLI to the end of its turn and returns what it wrote to stderr.
+/// Runs a CLI to the end of its turn and returns what it wrote to stderr. `input` goes to its
+/// stdin, which is then closed.
 fn run_cli_stream(
     binary: &str,
     mut cmd: Command,
+    input: Option<String>,
     wall_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     mut stream: Stream<'_>,
@@ -2085,13 +2136,9 @@ fn run_cli_stream(
     }
     cmd = crate::sandbox::sandbox_external_cli_command(cmd, binary, &workspace_root)
         .map_err(AdapterError::ExecutionFailed)?;
-    if matches!(stream, Stream::Codex(_)) {
-        // Sandbox wrappers may have rebuilt the command with stdin closed.
-        cmd.stdin(Stdio::piped());
-    }
     configure_process_group(&mut cmd);
 
-    let wants_stdin = matches!(stream, Stream::Codex(_));
+    let wants_stdin = input.is_some() || matches!(stream, Stream::Codex(_));
     let child = crate::process::spawn_command(
         cmd,
         if wants_stdin {
@@ -2128,6 +2175,13 @@ fn run_cli_stream(
         .ok_or_else(|| {
             AdapterError::Io(std::io::Error::other("child process missing stderr pipe"))
         })?;
+
+    if let Some(input) = input {
+        let stdin = guard.child_mut().and_then(|c| c.stdin.take());
+        // On its own thread, since the CLI may write before it has read everything. A CLI that
+        // ends without reading breaks the pipe, and says itself why it ended.
+        thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
+    }
 
     let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
     let stderr_activity = Arc::clone(&last_activity_ms);
@@ -3857,6 +3911,7 @@ mod tests {
         let res = run_streaming_command_with_timeouts(
             "sh",
             cmd,
+            "",
             Some(Duration::from_secs(5)),
             Some(Duration::from_secs(5)),
             parse_opencode_line,
@@ -3884,6 +3939,7 @@ mod tests {
         let err = run_streaming_command_with_timeouts(
             "sh",
             cmd,
+            "",
             Some(Duration::from_millis(200)),
             None,
             parse_opencode_line,
@@ -3912,6 +3968,7 @@ mod tests {
         let err = run_streaming_command_with_timeouts(
             "sh",
             cmd,
+            "",
             Some(Duration::from_secs(10)),
             Some(Duration::from_millis(250)),
             parse_opencode_line,
@@ -4045,6 +4102,95 @@ mod tests {
         assert!(opencode.lines().any(|l| l == "--thinking"), "{opencode}");
     }
 
+    /// What a stub CLI got for `request`: its arguments, its stdin, and the instruction file.
+    #[cfg(unix)]
+    fn received(kind: CliKind, request: &AdapterRequest) -> (Vec<String>, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dingo-received-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-cli");
+        // It answers before it reads, as a CLI that logs its start does.
+        let script =
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nhead -c 200000 /dev/zero | tr '\\0' '\\n'\n\
+             printf '%s\\n' \"$@\" > args\ncat > stdin\n: > file\n\
+             while [ $# -gt 0 ]; do\n\
+             [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > file\nshift\ndone\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let request = AdapterRequest {
+            working_dir: dir.clone(),
+            ..request.clone()
+        };
+        let limit = Some(Duration::from_secs(20));
+        let ran = match kind {
+            CliKind::Claude => ClaudeAdapter::with_binary(bin)
+                .with_timeouts(limit, None)
+                .run(&request, &mut |_| {}),
+            CliKind::OpenCode => OpenCodeAdapter::with_binary(bin)
+                .with_timeouts(limit, None)
+                .run(&request, &mut |_| {}),
+            CliKind::Codex => CodexAdapter::with_binary(bin)
+                .with_timeouts(limit, None)
+                .run(&request, &mut |_| {}),
+            CliKind::Agy => AgyAdapter::with_binary(bin)
+                .with_timeouts(limit, None)
+                .run(&request, &mut |_| {}),
+            other => panic!("unsupported {other}"),
+        };
+        ran.expect("stub CLI ran");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let args = read("args").lines().map(str::to_owned).collect();
+        let got = (args, read("stdin"), read("file"));
+        let _ = std::fs::remove_dir_all(&dir);
+        got
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_of_any_size_reaches_the_cli_through_stdin() {
+        let request = AdapterRequest {
+            prompt: format!(
+                "--first line\n{}\nlast \"line\" 100%",
+                "ş".repeat(1_000_000)
+            ),
+            working_dir: PathBuf::new(),
+            role_instructions: None,
+        };
+        for kind in [CliKind::Claude, CliKind::OpenCode, CliKind::Codex] {
+            let (args, stdin, _) = received(kind, &request);
+            assert!(stdin == request.prompt, "{kind} got {} bytes", stdin.len());
+            assert!(!args.iter().any(|arg| arg.contains("first line")), "{kind}");
+        }
+        let (args, stdin, _) = received(CliKind::Agy, &request);
+        let at = args.iter().position(|arg| arg == "--input-format");
+        assert_eq!(args[at.expect("streamed") + 1], "stream-json");
+        assert!(!args.iter().any(|arg| arg == "--print"), "{args:?}");
+        assert_eq!(stdin.lines().count(), 1);
+        let message: Value = serde_json::from_str(&stdin).unwrap();
+        assert_eq!(message["event"], "user");
+        assert!(message["message"]["content"] == *request.prompt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_instructions_reach_claude_in_a_file_that_is_deleted() {
+        let request = |instructions: String| AdapterRequest {
+            prompt: "hi".to_owned(),
+            working_dir: PathBuf::new(),
+            role_instructions: Some(instructions),
+        };
+        let long = "Follow the rules.\n".repeat(20_000);
+        let (args, _, file) = received(CliKind::Claude, &request(long.clone()));
+        assert!(file == long.trim(), "got {} bytes", file.len());
+        let at = args.iter().position(|a| a == "--append-system-prompt-file");
+        let path = &args[at.expect("file argument") + 1];
+        assert!(!std::path::Path::new(path).exists(), "{path} is left over");
+
+        let (args, _, file) = received(CliKind::Claude, &request("Be brief.".to_owned()));
+        assert!(args.contains(&"Be brief.".to_owned()), "{args:?}");
+        assert_eq!(file, "");
+    }
+
     #[cfg(unix)]
     #[test]
     fn thinking_counts_as_activity_for_the_idle_timeout() {
@@ -4057,6 +4203,7 @@ mod tests {
         run_streaming_command_with_timeouts(
             "sh",
             cmd,
+            "",
             None,
             Some(Duration::from_millis(900)),
             parse_opencode_line,
