@@ -491,10 +491,16 @@ mod tests {
             std::fs::write(dir.join(name), "new").unwrap();
         }
         let root = dir.canonicalize().unwrap();
-        let before = |name: &str| media_before(&[root.clone()], "main", &root.join(name));
+        let before =
+            |name: &str| media_before(std::slice::from_ref(&root), "main", &root.join(name));
         assert_eq!(before("img/a.png").unwrap().1, b"old");
         assert!(before("img/new.png").is_err());
-        assert!(media_before(&[root.clone()], "--output=x", &root.join("img/a.png")).is_err());
+        assert!(media_before(
+            std::slice::from_ref(&root),
+            "--output=x",
+            &root.join("img/a.png")
+        )
+        .is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
