@@ -73,6 +73,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | A minor action in a row | `.quiet-btn`, or an action that appears on hover and on focus | Three buttons on every row |
 | An icon action | `iconButton(cls, name)` with an `aria-label` | `×`, `▾` or an emoji typed as text |
 | One of a few options | `.segmented` or `.tabs` | An underline, or loose chips |
+| A choice that changes what gets built | `.choice` cards with what each one leads to, and a `.diagram` when places or links change | A bare list of labels |
 | On or off | `.switch`, applied at once | A checkbox with a Save button |
 | Text or a choice | A plain `input`, `select` or `textarea` in a `.field` | A new field style for one page |
 | A short list of choices | `.menu-pop` or `.pop` | A window |

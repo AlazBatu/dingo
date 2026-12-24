@@ -1036,6 +1036,53 @@
     .approval-text p { margin: 4px 0 0; color: var(--text-2); }
     .approval-text pre { max-height: 7em; margin: 6px 0 0; overflow: auto; color: var(--text-2); font: var(--t2)/1.6 var(--font-mono); white-space: pre-wrap; }
     .approval-actions { display: flex; gap: 8px; margin-top: 12px; }
+    /* What waits for the user: questions, requests, results and assumptions. */
+    .waiting-list { gap: 32px; }
+    .waiting-group h2 { margin: 0 0 8px; color: var(--text); font-size: var(--t5); font-weight: 600; }
+    .waiting-group h2 small { margin-left: 6px; color: var(--faint); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
+    .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); }
+    .waiting-row > div:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .waiting-row strong { color: var(--text); font-size: var(--t4); font-weight: 500; }
+    .waiting-row p { margin: 4px 0 0; color: var(--text-2); }
+    .waiting-row small { display: block; margin-top: 4px; color: var(--faint); font-size: var(--t2); }
+    .waiting-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .waiting-row form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .waiting-row form input { flex: 1 1 220px; min-width: 0; }
+    .waiting-empty { max-width: 46ch; margin: 12vh auto 0; text-align: center; }
+    .waiting-empty h2 { margin: 12px 0 0; font-size: var(--t6); font-weight: 600; }
+    .waiting-empty p { margin: 8px 0 0; color: var(--muted); text-wrap: pretty; }
+    .run-decisions { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 24px auto 0; }
+    .run-decisions:empty, .run-decisions[hidden] { display: none; }
+    .decision { padding: 18px 20px 16px; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); }
+    .waiting-group .decision + .decision { margin-top: 12px; }
+    .decision-from { margin: 0; color: var(--muted); font-size: var(--t2); }
+    .decision h3 { margin: 4px 0 0; font-size: var(--t5); font-weight: 600; text-wrap: balance; }
+    .decision-detail { margin: 6px 0 0; color: var(--text-2); text-wrap: pretty; }
+    .diagram { position: relative; display: grid; gap: 28px 52px; align-items: center; margin: 18px 0; }
+    .diagram svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+    .diagram path { fill: none; stroke: var(--track); stroke-width: 1.5; }
+    .diagram path.on { stroke: var(--accent-text); }
+    .part { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; min-height: var(--ctl-lg); padding: 9px 12px; border: 0; border-radius: var(--r2); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); text-align: center; overflow-wrap: anywhere; cursor: pointer; }
+    .part strong { font-size: var(--t2); font-weight: 500; } .part small { color: var(--muted); font-size: var(--t1); }
+    .part.on { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); color: var(--text); }
+    .part.on small { color: var(--text-2); }
+    .part .glyph { position: absolute; top: 5px; right: 5px; width: 12px; height: 12px; }
+    .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 14px; }
+    .choice { display: flex; flex-direction: column; gap: 3px; min-width: 0; min-height: var(--ctl-lg); padding: 10px 12px; border: 0; border-radius: var(--r2); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+    .choice strong { color: var(--text); font-weight: 500; } .choice small { color: var(--muted); font-size: var(--t2); }
+    .choice[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 0 0 0 1.5px var(--accent-line); }
+    .choice[aria-pressed="true"] small { color: var(--text-2); }
+    @media (hover: hover) { :is(.choice, .part):hover { background: var(--hover); } :is(.choice[aria-pressed="true"], .part.on):hover { background: var(--accent-soft); } }
+    .outcomes { display: grid; gap: 10px 20px; margin: 16px 0 0; }
+    .outcomes > div { min-width: 0; overflow-wrap: anywhere; }
+    .outcomes dt { color: var(--muted); font-size: var(--t2); }
+    .outcomes dd { margin: 2px 0 0; color: var(--text); } .outcomes dd small { display: block; color: var(--faint); font-size: var(--t1); }
+    .decision-note { margin-top: 14px; }
+    .decision-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+    .decision-foot span { flex: 1; min-width: 0; color: var(--muted); font-size: var(--t2); }
+    .features-scope { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; color: var(--muted); font-size: var(--t2); }
+    .features-scope select { flex: 0 1 260px; min-width: 0; }
+    .feature-option { padding-left: 20px; } .feature-option .settings-row-title { font-weight: 400; }
     .composer-card { position: relative; max-width: 752px; margin: 0 auto; border-radius: var(--r4); background: var(--card); box-shadow: var(--shadow-card); container: composer / inline-size; transition: box-shadow .12s ease-out; }
     .composer-card:focus-within { box-shadow: var(--lit), 0 0 0 1px var(--line-2), 0 4px 16px rgb(0 0 0 / .16); }
     .composer-card.drag-over { box-shadow: inset 0 0 0 1px var(--accent); }
@@ -1526,6 +1573,7 @@
       .settings-nav h3 { display: none; } .settings-nav-btn, .settings-back { width: auto; }
       .settings-pane { padding: 24px 16px 48px; }
       .settings-row { flex-wrap: wrap; gap: 8px 16px; }
+      .waiting-row { flex-direction: column; } .waiting-acts { justify-content: flex-start; } .decision { padding: 14px; }
     }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
   </style>
@@ -1560,6 +1608,7 @@
             <button id="run-workflow-btn" class="icon-btn" type="button" title="Run workflow" aria-label="Run workflow"><i data-icon="flow"></i></button>
           </div>
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
+          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><small id="count-waiting"></small></button>
           <button id="routines-btn" class="nav-row" type="button" aria-haspopup="dialog"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
           <button id="tab-board" class="nav-row" data-tab="board" aria-controls="pane-board" type="button"><i data-icon="board"></i><span>Board</span></button>
@@ -1678,6 +1727,7 @@
               </div>
               <div id="bot-chat-empty" class="bot-chat-empty" hidden></div>
               <div id="timeline" class="timeline" hidden></div>
+              <section id="run-decisions" class="run-decisions" aria-label="Decisions in this session" hidden></section>
             </div>
             <aside id="backlog-rail" class="chat-rail" aria-label="Project backlog" hidden></aside>
             <aside id="floating-todo" class="chat-rail" aria-label="Session todo" hidden></aside>
@@ -1763,6 +1813,12 @@
               </div>
             </section>
           </div>
+          <div id="pane-waiting" class="view-pane" data-pane="waiting" role="tabpanel" aria-labelledby="tab-waiting" tabindex="0">
+            <div class="pane-scroll">
+              <div id="waiting-list" class="stack-list waiting-list"></div>
+            </div>
+          </div>
+
           <div id="pane-memory" class="view-pane" data-pane="memory" role="tabpanel" aria-labelledby="tab-memory" tabindex="0">
             <div class="subbar">
               <div class="subbar-group">
@@ -1957,6 +2013,7 @@
           <h3>Agents</h3>
           <button id="settings-nav-pack" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-pack" data-settings-section="pack" aria-current="false"><i data-icon="cube"></i><span>Pack and models</span></button>
           <button id="auth-btn" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-providers" data-settings-section="providers" aria-current="false"><i data-icon="lock"></i><span>Providers</span><span id="auth-badge" class="auth-badge" hidden></span></button>
+          <button id="settings-nav-features" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-features" data-settings-section="features" aria-current="false"><i data-icon="spark"></i><span>Features</span></button>
           <button id="settings-nav-learning" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-learning" data-settings-section="learning" aria-current="false"><i data-icon="skills"></i><span>Learning</span></button>
           <h3>Tools</h3>
           <button id="settings-nav-mcp" class="settings-nav-btn" type="button" role="tab" aria-selected="false" aria-controls="settings-pane-mcp" data-settings-section="mcp" aria-current="false"><i data-icon="flow"></i><span>MCP servers</span></button>
@@ -2071,6 +2128,17 @@
               <p class="settings-section-sub" id="endpoint-env"></p>
               <div id="endpoint-list" role="status"></div>
             </details>
+          </section>
+
+          <section id="settings-pane-features" class="settings-pane" role="tabpanel" aria-labelledby="settings-nav-features" data-settings-pane="features" hidden>
+            <div class="settings-section-head">
+              <div>
+                <h3>Features</h3>
+                <p class="settings-section-sub">Switch off what you do not use. A part that is off does no work in the background.</p>
+              </div>
+            </div>
+            <label class="features-scope">Applies to<select id="features-scope"></select></label>
+            <div id="features-list" class="settings-card"></div>
           </section>
 
           <section id="settings-pane-quota" class="settings-pane" role="tabpanel" aria-labelledby="quota-btn" data-settings-pane="quota" hidden>
@@ -2191,6 +2259,7 @@
       activeRuns: 0,
       cwd: '.',
       pendingApprovals: [],
+      decisions: [],
       selectedId: null,
       mapSelectedId: null,
       page: 'session',         // session | board | skills | memory | costs | routines
@@ -2427,7 +2496,7 @@
     }
     var DAY_MS = 86400000;
     function runSign(run) {
-      if (state.pendingApprovals.some(function (a) { return a.run_id === run.id; })) return { mood: 'wait', text: 'Needs you', tone: 'need' };
+      if (state.pendingApprovals.some(function (a) { return a.run_id === run.id; }) || openQuestions(run.id).length) return { mood: 'wait', text: 'Needs you', tone: 'need' };
       if (ACTIVE_STATUSES[run.status]) {
         if (state.stopping[run.id]) return { mood: 'run', text: 'Stopping', tone: 'busy' };
         if (run.status === 'queued') return { mood: 'idle', text: 'Queued', tone: '' };
@@ -3978,6 +4047,10 @@
         if (st.cwd) state.cwd = st.cwd;
         var approvalsChanged = JSON.stringify(state.pendingApprovals) !== JSON.stringify(st.pending_approvals || []);
         state.pendingApprovals = st.pending_approvals || [];
+        var decisionsChanged = JSON.stringify(state.decisions) !== JSON.stringify(st.waiting_decisions || []);
+        state.decisions = st.waiting_decisions || [];
+        renderWaiting();
+        renderRunDecisions();
         var pill = document.getElementById('conn-pill');
         var lbl = document.getElementById('conn-label');
         var hashEl = document.getElementById('conn-hash');
@@ -4006,7 +4079,8 @@
             reloadBtn.title = 'Restart web server with the newly installed dingo binary';
           }
         }
-        if (approvalsChanged) { renderApprovals(); renderSidebar(); }
+        if (approvalsChanged) renderApprovals();
+        if (approvalsChanged || decisionsChanged) renderSidebar();
         renderWelcomeStatus();
       }).catch(function () {
         var pill = document.getElementById('conn-pill');
@@ -4063,7 +4137,10 @@
       if (state.approvalsStale) {
         bar.appendChild(el('div', 'approval-item approval-stale', 'Connection lost. This request may be out of date.'));
       }
-      state.pendingApprovals.forEach(function (req) {
+      state.pendingApprovals.forEach(function (req) { bar.appendChild(buildApprovalRow(req)); });
+    }
+
+    function buildApprovalRow(req) {
         var row = el('div', 'approval-item');
         row.dataset.request = req.request_id;
         var txt = el('div', 'approval-text');
@@ -4095,13 +4172,429 @@
         denyBtn.addEventListener('click', function () { answer(false); });
         acts.append(approveBtn, denyBtn);
         row.appendChild(acts);
-        bar.appendChild(row);
+        return row;
+    }
+
+    /* -------------------------------------------------------------------
+       Decisions: what an agent asked, and what it decided without asking
+       ------------------------------------------------------------------- */
+    var decisionDrafts = {};
+    function openQuestions(runId) {
+      return state.decisions.filter(function (d) { return d.status === 'open' && (!runId || d.run_id === runId); });
+    }
+    function plainButton(cls, text, act) {
+      var b = el('button', cls, text);
+      b.type = 'button';
+      b.addEventListener('click', act);
+      return b;
+    }
+    function replyDecision(d, reply, done, node) {
+      node.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+      return apiPost('/api/decisions/' + d.id, reply).then(function () {
+        delete decisionDrafts[d.id];
+        state.decisions = state.decisions.filter(function (x) { return x.id !== d.id; });
+        toast(done, 'success');
+        renderWaiting();
+        renderRunDecisions();
+        renderSidebar();
+      }).catch(function (e) {
+        node.querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+        toast(e.message, 'error');
       });
     }
+    function decisionOwner(d) {
+      var run = getRun(d.run_id);
+      return (d.owner && d.owner.name) || (run ? agentName(run) : 'An agent');
+    }
+
+    /* Parts stand in columns by how far they are from a start, so links read left to right.
+       A loop cannot push a part further than the number of parts. */
+    function diagramColumns(diagram) {
+      var column = {};
+      diagram.parts.forEach(function (p) { column[p.id] = 0; });
+      for (var pass = 1; pass < diagram.parts.length; pass++) {
+        (diagram.links || []).forEach(function (l) {
+          var next = column[l.from] + 1;
+          if (next > column[l.to] && next < diagram.parts.length && !leadsTo(diagram, l.to, l.from)) column[l.to] = next;
+        });
+      }
+      return column;
+    }
+    function leadsTo(diagram, from, to) {
+      var seen = {}, queue = [from];
+      while (queue.length) {
+        var at = queue.pop();
+        if (at === to) return true;
+        if (seen[at]) continue;
+        seen[at] = true;
+        (diagram.links || []).forEach(function (l) { if (l.from === at) queue.push(l.to); });
+      }
+      return false;
+    }
+
+    function buildDiagram(diagram, onPart) {
+      var box = el('div', 'diagram');
+      box.setAttribute('role', 'group');
+      box.setAttribute('aria-label', 'Diagram. Press a part to add a note about it.');
+      var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      box.appendChild(svg);
+      var column = diagramColumns(diagram), nodes = {}, filled = {};
+      var columns = Math.max.apply(null, Object.values(column)) + 1;
+      diagram.parts.forEach(function (p) {
+        var node = plainButton('part', '', function () { onPart(p); });
+        node.append(el('strong', '', p.label), el('small', ''));
+        node.dataset.part = p.id;
+        filled[column[p.id]] = (filled[column[p.id]] || 0) + 1;
+        node.__at = [column[p.id] + 1, filled[column[p.id]]];
+        nodes[p.id] = node;
+        box.appendChild(node);
+      });
+      var lines = (diagram.links || []).map(function (l) {
+        var path = document.createElementNS(svg.namespaceURI, 'path');
+        svg.appendChild(path);
+        return { link: l, path: path };
+      });
+      function place() {
+        /* Too narrow for the columns: the same drawing, read from top to bottom. */
+        var down = box.clientWidth < columns * 132;
+        box.style.gridTemplateColumns = 'repeat(' + (down ? Math.max.apply(null, Object.values(filled)) : columns) + ', minmax(0, 1fr))';
+        Object.values(nodes).forEach(function (n) {
+          n.style.gridColumn = down ? n.__at[1] : n.__at[0];
+          n.style.gridRow = down ? n.__at[0] : n.__at[1];
+        });
+        lines.forEach(function (line) {
+          var a = nodes[line.link.from], b = nodes[line.link.to];
+          var ax = a.offsetLeft + a.offsetWidth / 2, ay = a.offsetTop + a.offsetHeight / 2;
+          var bx = b.offsetLeft + b.offsetWidth / 2, by = b.offsetTop + b.offsetHeight / 2;
+          var upright = Math.abs(bx - ax) < (a.offsetWidth + b.offsetWidth) / 2;
+          var from = upright ? [ax, ay + Math.sign(by - ay) * a.offsetHeight / 2] : [ax + Math.sign(bx - ax) * a.offsetWidth / 2, ay];
+          var to = upright ? [bx, by - Math.sign(by - ay) * (b.offsetHeight / 2 + 4)] : [bx - Math.sign(bx - ax) * (b.offsetWidth / 2 + 4), by];
+          var mid = upright ? [from[0], (from[1] + to[1]) / 2, to[0], (from[1] + to[1]) / 2] : [(from[0] + to[0]) / 2, from[1], (from[0] + to[0]) / 2, to[1]];
+          var way = upright ? [0, Math.sign(by - ay)] : [Math.sign(bx - ax), 0];
+          var tip = [[to[0] - way[0] * 5 - way[1] * 4, to[1] - way[1] * 5 - way[0] * 4], [to[0] - way[0] * 5 + way[1] * 4, to[1] - way[1] * 5 + way[0] * 4]];
+          line.path.setAttribute('d', 'M' + from + 'C' + mid + ' ' + to + 'M' + tip[0] + 'L' + to + 'L' + tip[1]);
+        });
+      }
+      new ResizeObserver(place).observe(box);
+      return {
+        node: box,
+        show: function (parts, notes) {
+          Object.keys(nodes).forEach(function (id) {
+            var n = nodes[id], what = parts[id];
+            n.classList.toggle('on', !!what);
+            n.querySelector('small').textContent = what || '';
+            n.querySelectorAll('.glyph').forEach(function (g) { g.remove(); });
+            if (notes[id]) n.appendChild(icon('pencil'));
+            n.setAttribute('aria-label', [n.querySelector('strong').textContent, what, notes[id] ? 'Your note: ' + notes[id] : 'Add a note'].filter(Boolean).join('. '));
+          });
+          lines.forEach(function (l) { l.path.classList.toggle('on', !!parts[l.link.from] && !!parts[l.link.to]); });
+          place();
+        }
+      };
+    }
+
+    function buildQuestion(d, where) {
+      var q = d.body, assumed = d.status === 'assumed';
+      var draft = decisionDrafts[d.id] || (decisionDrafts[d.id] = { options: [q.recommended], both: false, note: '', parts: {}, part: null, writing: false });
+      var card = el('article', 'decision'), who = decisionOwner(d);
+      card.dataset.decision = d.id;
+      var recommended = q.options.find(function (o) { return o.id === q.recommended; });
+      var from = el('p', 'decision-from', assumed ? who + ' continued with “' + recommended.label + '”. You can still change it.'
+        : who + ' asks, and waits for your answer' + (d.due_ms ? ' until ' + new Date(d.due_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''));
+      card.append(from, el('h3', '', q.title));
+      if (q.detail) card.append(el('p', 'decision-detail', q.detail));
+      var diagram = q.diagram && buildDiagram(q.diagram, function (p) {
+        draft.part = p;
+        draft.writing = true;
+        sync();
+        input.focus();
+      });
+      if (diagram) card.append(diagram.node);
+      var choices = el('div', 'choices');
+      choices.setAttribute('role', 'group');
+      choices.setAttribute('aria-label', 'Options');
+      q.options.forEach(function (o) {
+        var b = plainButton('choice', '', function () {
+          if (!draft.both) draft.options = [o.id];
+          else if (draft.options.includes(o.id)) draft.options = draft.options.filter(function (x) { return x !== o.id; });
+          else draft.options = draft.options.concat(o.id).slice(-2);
+          sync();
+        });
+        b.dataset.option = o.id;
+        b.append(el('strong', '', o.label), el('small', '', [o.id === q.recommended ? 'Recommended' : '', o.summary].filter(Boolean).join('. ')));
+        choices.append(b);
+      });
+      var outcomes = el('dl', 'outcomes');
+      outcomes.setAttribute('aria-live', 'polite');
+      var note = el('div', 'field decision-note'), label = el('label'), input = el('textarea');
+      input.rows = 2;
+      input.maxLength = 2000;
+      input.id = 'decision-note-' + where + d.id;
+      label.htmlFor = input.id;
+      input.addEventListener('input', function () {
+        if (!draft.part) draft.note = input.value;
+        else if (input.value.trim()) draft.parts[draft.part.id] = input.value;
+        else delete draft.parts[draft.part.id];
+        if (diagram) diagram.show(shownParts(), draft.parts);
+        foot();
+      });
+      note.append(label, input);
+      var acts = el('div', 'decision-foot'), says = el('span');
+      says.setAttribute('role', 'status');
+      var send = plainButton('btn-primary', '', function () {
+        if (agrees()) return replyDecision(d, { action: 'accept' }, 'Kept', card);
+        if (draft.both && draft.options.length < 2) { says.textContent = 'Choose a second way first.'; return; }
+        replyDecision(d, { action: 'answer', options: draft.options, note: draft.note.trim(), parts: draft.parts }, 'Answer sent', card);
+      });
+      var both = plainButton('btn-secondary', 'Try two ways', function () {
+        draft.both = !draft.both;
+        if (!draft.both) draft.options = [draft.options[0] || q.recommended];
+        sync();
+      });
+      both.hidden = !(d.owner && d.owner.can_try_both);
+      var write = plainButton('quiet-btn', 'Add a note', function () { draft.part = null; draft.writing = true; sync(); input.focus(); });
+      acts.append(send, both, write, says);
+      card.append(choices, outcomes, note, acts);
+      if (where === 'page') write.after(plainButton('quiet-btn', 'Open session', function () { openDecisionRun(d); }));
+
+      function chosen() { return q.options.filter(function (o) { return draft.options.includes(o.id); }); }
+      function agrees() {
+        return assumed && draft.options.length === 1 && draft.options[0] === q.recommended && !draft.note.trim() && !Object.keys(draft.parts).length;
+      }
+      function shownParts() {
+        var parts = {};
+        chosen().forEach(function (o) { Object.keys(o.parts || {}).forEach(function (id) { parts[id] = parts[id] ? parts[id] + ' / ' + o.parts[id] : o.parts[id]; }); });
+        return parts;
+      }
+      function foot() {
+        send.textContent = agrees() ? 'Keep it' : assumed ? 'Change it' : 'Send answer';
+        both.textContent = draft.both ? 'Choose one way' : 'Try two ways';
+        both.setAttribute('aria-pressed', String(draft.both));
+        says.textContent = draft.both ? (draft.options.length < 2 ? 'Choose a second way.' : 'Two agents build one each, then you compare.') : '';
+      }
+      function sync() {
+        choices.querySelectorAll('.choice').forEach(function (b) { b.setAttribute('aria-pressed', String(draft.options.includes(b.dataset.option))); });
+        var names = Object.keys(q.options[0].outcomes || {}), picked = chosen();
+        outcomes.hidden = !names.length || !picked.length;
+        outcomes.style.gridTemplateColumns = 'repeat(auto-fit, minmax(150px, 1fr))';
+        outcomes.replaceChildren.apply(outcomes, names.map(function (name) {
+          var cell = el('div');
+          cell.append(el('dt', '', name));
+          picked.forEach(function (o) {
+            var dd = el('dd', '', o.outcomes[name]);
+            if (picked.length > 1) dd.prepend(el('small', '', o.label));
+            cell.append(dd);
+          });
+          return cell;
+        }));
+        note.hidden = !draft.writing;
+        label.textContent = draft.part ? 'Note about ' + draft.part.label : 'Note for ' + who;
+        input.value = draft.part ? draft.parts[draft.part.id] || '' : draft.note;
+        if (diagram) diagram.show(shownParts(), draft.parts);
+        foot();
+      }
+      sync();
+      return card;
+    }
+
+    function buildAssumption(d, where) {
+      var a = d.body, row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
+      row.dataset.decision = d.id;
+      text.append(el('strong', '', a.decided));
+      if (a.because) text.append(el('p', '', a.because));
+      if (where === 'page') text.append(el('small', '', decisionOwner(d) + ', ' + relTime(d.created_ms)));
+      if (a.instead) acts.append(plainButton('btn-secondary', 'Do this instead: ' + a.instead, function () {
+        replyDecision(d, { action: 'answer', note: a.instead }, 'Correction sent', row);
+      }));
+      acts.append(plainButton('quiet-btn', a.instead ? 'Something else' : 'Change', function () {
+        if (row.querySelector('form')) return row.querySelector('input').focus();
+        var form = el('form'), input = el('input');
+        input.required = true;
+        input.maxLength = 2000;
+        input.placeholder = 'What should be different?';
+        input.setAttribute('aria-label', 'What should be different?');
+        var send = el('button', 'btn-secondary', 'Send');
+        send.type = 'submit';
+        form.append(input, send);
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          if (input.value.trim()) replyDecision(d, { action: 'answer', note: input.value.trim() }, 'Correction sent', row);
+        });
+        text.append(form);
+        input.focus();
+      }));
+      acts.append(plainButton('quiet-btn', 'Fine', function () { replyDecision(d, { action: 'accept' }, 'Kept', row); }));
+      if (where === 'page' && a.instead) { text.append(acts); acts.style.justifyContent = 'flex-start'; acts.style.marginTop = '10px'; row.append(text); }
+      else row.append(text, acts);
+      return row;
+    }
+
+    function openDecisionRun(d) {
+      setActiveTab('chat');
+      selectRun(d.run_id);
+    }
+
+    /* A drawn list is replaced only when its own items change, so typing survives a poll. */
+    function redraw(host, sig, build) {
+      if (host.__sig === sig) return false;
+      host.__sig = sig;
+      host.replaceChildren.apply(host, build());
+      return true;
+    }
+
+    function renderRunDecisions() {
+      var host = document.getElementById('run-decisions');
+      var mine = state.decisions.filter(function (d) { return d.run_id === state.selectedId; });
+      host.hidden = !mine.length;
+      var changed = redraw(host, JSON.stringify([state.selectedId, mine.map(function (d) { return [d.id, d.status]; })]), function () {
+        var asked = mine.filter(function (d) { return d.kind === 'question'; }).map(function (d) { return buildQuestion(d, 'chat'); });
+        var made = mine.filter(function (d) { return d.kind === 'assumption'; });
+        if (!made.length) return asked;
+        var group = el('div', 'decision'), head = el('h3', '', 'Decided without asking you');
+        group.append(head);
+        made.forEach(function (d) { group.append(buildAssumption(d, 'chat')); });
+        return asked.concat(group);
+      });
+      if (changed && !host.hidden && state.followLive && state.activeTab === 'chat') jumpToLatest();
+    }
+
+    /* Results that wait: a session that failed or can be merged, until it is opened. */
+    var WAITING_DAYS = 7;
+    function resultKey(run) { return run.id + ':' + run.status + ':' + (run.updated_at_ms || 0); }
+    function seenResults() {
+      try { return JSON.parse(localStorage.getItem('dingo.seenResults') || '[]'); } catch (_) { return []; }
+    }
+    function markResultSeen(run) {
+      localStorage.setItem('dingo.seenResults', JSON.stringify(seenResults().concat(resultKey(run)).slice(-200)));
+      renderWaiting();
+    }
+    function waitingResults() {
+      var seen = seenResults(), since = Date.now() - WAITING_DAYS * DAY_MS;
+      return state.runs.filter(function (r) {
+        return !r.parent_run_id && (r.status === 'failed' || r.status === 'ready_for_merge') &&
+          (r.updated_at_ms || r.created_at_ms || 0) > since && !seen.includes(resultKey(r));
+      });
+    }
+
+    function renderWaiting() {
+      var questions = state.decisions.filter(function (d) { return d.kind === 'question'; });
+      var open = openQuestions(), changed = questions.filter(function (d) { return d.status === 'assumed'; });
+      var made = state.decisions.filter(function (d) { return d.kind === 'assumption'; });
+      var results = waitingResults(), asks = state.pendingApprovals;
+      /* Assumptions can wait, so they do not raise the number. */
+      var n = open.length + asks.length + results.length;
+      document.getElementById('count-waiting').textContent = n ? String(n) : '';
+      if (state.activeTab !== 'waiting') return;
+      var host = document.getElementById('waiting-list');
+      var sig = JSON.stringify([state.decisions.map(function (d) { return [d.id, d.status]; }), asks.map(function (a) { return a.request_id; }), results.map(resultKey)]);
+      redraw(host, sig, function () {
+        var groups = [];
+        function group(title, items, build) {
+          if (!items.length) return;
+          var g = el('section', 'waiting-group'), h = el('h2', '', title);
+          h.append(el('small', '', items.length));
+          g.append(h);
+          items.forEach(function (item) { g.append(build(item)); });
+          groups.push(g);
+        }
+        group('Questions', open, function (d) { return buildQuestion(d, 'page'); });
+        group('Requests', asks, buildApprovalRow);
+        group('Results', results, buildResultRow);
+        group('Still open to change', changed, function (d) { return buildFoldedQuestion(d); });
+        group('Decided without asking you', made, function (d) { return buildAssumption(d, 'page'); });
+        if (groups.length) return groups;
+        var empty = el('div', 'waiting-empty');
+        empty.append(buildDingoAvatar(botForId('alpha'), 56, { mood: 'sleep', fixedState: true }), el('h2', '', 'Nothing needs you'),
+          el('p', '', 'Questions from agents, permission requests, failed sessions and branches to merge show up here.'));
+        return [empty];
+      });
+    }
+    function buildFoldedQuestion(d) {
+      var chosen = d.body.options.find(function (o) { return o.id === d.body.recommended; });
+      var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
+      text.append(el('strong', '', d.body.title), el('p', '', decisionOwner(d) + ' continued with “' + chosen.label + '”.'));
+      acts.append(plainButton('btn-secondary', 'Look again', function () { row.replaceWith(buildQuestion(d, 'page')); }),
+        plainButton('quiet-btn', 'Fine', function () { replyDecision(d, { action: 'accept' }, 'Kept', row); }));
+      row.append(text, acts);
+      return row;
+    }
+    function buildResultRow(run) {
+      var failed = run.status === 'failed';
+      var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
+      text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? 'The agent stopped with an error.' : 'The work is done and can be merged.'),
+        el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms || run.created_at_ms)));
+      acts.append(plainButton('btn-secondary', failed ? 'Open' : 'Review changes', function () {
+        markResultSeen(run);
+        selectRun(run.id);
+        setActiveTab(failed ? 'chat' : 'diff');
+      }), plainButton('quiet-btn', 'Dismiss', function () { markResultSeen(run); }));
+      row.append(text, acts);
+      return row;
+    }
+
+    /* Settings draws itself from what the server declares. */
+    function loadFeatures() {
+      var scope = document.getElementById('features-scope'), list = document.getElementById('features-list');
+      var roots = Array.from(new Set(state.runs.map(function (r) { return r.project_root; }).filter(Boolean)));
+      var project = scope.value;
+      scope.replaceChildren(new Option('Every project', ''));
+      roots.forEach(function (root) { scope.append(new Option(folderName(root), root)); });
+      scope.value = roots.includes(project) ? project : '';
+      return featuresRequest().then(drawFeatures).catch(function (e) {
+        list.replaceChildren(el('p', 'settings-row-desc', e.message), plainButton('btn-secondary', 'Try again', loadFeatures));
+      });
+    }
+    function featuresRequest(change) {
+      var project = document.getElementById('features-scope').value;
+      var url = '/api/features' + (project ? '?project_root=' + encodeURIComponent(project) : '');
+      return change ? apiPost(url, change) : apiGet(url);
+    }
+    function drawFeatures(data) {
+      var list = document.getElementById('features-list'), project = document.getElementById('features-scope').value;
+      var focused = document.activeElement && document.activeElement.id;
+      function change(what) {
+        featuresRequest(what).then(drawFeatures).catch(function (e) { toast(e.message, 'error'); loadFeatures(); });
+      }
+      function row(title, about, control, cls) {
+        var r = el('div', 'settings-row' + (cls || '')), text = el('div', 'settings-row-text'), side = el('div', 'settings-row-control');
+        text.append(el('span', 'settings-row-title', title));
+        if (about) text.append(el('span', 'settings-row-desc', about));
+        control.setAttribute('aria-label', title);
+        side.append(control);
+        r.append(text, side);
+        list.append(r);
+        return r;
+      }
+      list.replaceChildren();
+      (data.features || []).forEach(function (f) {
+        var toggle = plainButton('switch', '', function () { change({ id: f.id, enabled: !f.enabled }); });
+        toggle.id = 'feature-' + f.id;
+        toggle.setAttribute('aria-pressed', String(f.enabled));
+        var main = row(f.title, f.about, toggle);
+        if (project && f.own) main.lastChild.prepend(plainButton('quiet-btn', 'Use the general setting', function () { change({ id: f.id, reset: true }); }));
+        if (!f.enabled) return;
+        f.options.forEach(function (o) {
+          if (o.key === 'wait_minutes' && !f.options.some(function (x) { return x.value === 'timeout'; })) return;
+          var pick = el('select');
+          pick.id = 'feature-' + f.id + '-' + o.key;
+          o.choices.forEach(function (c) { pick.append(new Option(c.label, c.value)); });
+          pick.value = o.value;
+          pick.addEventListener('change', function () {
+            var options = {};
+            options[o.key] = pick.value;
+            change({ id: f.id, options: options });
+          });
+          row(o.title, '', pick, ' feature-option');
+        });
+      });
+      if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
+    }
+    document.getElementById('features-scope').addEventListener('change', loadFeatures);
     /* The message box belongs to the chat; a permission request shows everywhere. */
     function syncDock() {
       var chat = state.activeTab === 'chat';
-      var asks = document.getElementById('approvals-bar').classList.contains('visible');
+      var asks = state.activeTab !== 'waiting' && document.getElementById('approvals-bar').classList.contains('visible');
       document.querySelector('.dock').hidden = !chat && !asks;
       document.querySelector('.dock .composer-card').hidden = !chat;
       document.getElementById('status-strip').hidden = state.page !== 'session';
@@ -4187,7 +4680,7 @@
         state.sidebarView, state.uiMode, state.selectedBotId, state.directBotDraftId || '',
         state.bots.map(function (b) { return [b.bot_id, b.version, b.profile && b.profile.color, b.profile && b.profile.avatar].join(':'); }).join(','),
         JSON.stringify(state.expandedParents),
-        state.pendingApprovals.map(function (a) { return a.run_id; }).join(','),
+        state.pendingApprovals.map(function (a) { return a.run_id; }).join(','), openQuestions().map(function (d) { return d.run_id; }).join(','),
         JSON.stringify(state.closedProjects), JSON.stringify(state.allAgents), state.activeTab === 'chat' || state.page === 'session',
         Array.from(state.searchHits).sort().join(','),
         Math.floor(Date.now() / 60000),
@@ -5642,6 +6135,7 @@
         document.getElementById('welcome-view').hidden = true;
         document.getElementById('timeline').hidden = false;
       }
+      renderRunDecisions();
       renderFilterNote();
       renderTimeline(document.getElementById('timeline'), state.events, state.evFilter, document.getElementById('chat-scroll'), state.followLive);
       syncDingoAvatarStates();
@@ -14659,6 +15153,7 @@
           }
         }
         ensureSearchHits();
+        renderWaiting();
         loadBacklogRail(nextSignature !== previousSignature);
         /* An idle run lets its next queued message go out; a busy one keeps waiting. */
         flushQueues();
@@ -15089,7 +15584,7 @@
     };
 
     var SESSION_TABS = ['chat', 'map', 'timeline', 'diff', 'checks'];
-    var PAGE_TITLES = { meetings: 'Meetings', board: 'Board', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
+    var PAGE_TITLES = { waiting: 'Needs you', meetings: 'Meetings', board: 'Board', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
     var PAGE_TABS = Object.keys(PAGE_TITLES);
     function setActiveTab(tab) {
       if (dictation && tab !== 'chat') cancelDictation();
@@ -15134,6 +15629,7 @@
         if (tab === 'map') requestAnimationFrame(fitMapToView);
         if (state.selectedId) loadWorkflowGraph(state.selectedId);
       }
+      if (tab === 'waiting') renderWaiting();
       if (tab === 'meetings') loadMeetings();
       if (tab === 'board') loadBoard();
       if (tab === 'diff') loadDiff();
@@ -15143,7 +15639,7 @@
       if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); }
       if (tab === 'costs') loadCostsOrPerf();
     }
-    SESSION_TABS.concat(['meetings', 'board', 'skills', 'memory', 'costs']).forEach(function (t) {
+    SESSION_TABS.concat(['waiting', 'meetings', 'board', 'skills', 'memory', 'costs']).forEach(function (t) {
       document.getElementById('tab-' + t).addEventListener('click', function () { setActiveTab(t); });
     });
 
@@ -16191,6 +16687,7 @@
       else if (section === 'mcp') { renderMcpPane(); loadMcpServers(); }
       else if (section === 'voice') loadVoicePacks();
       else if (section === 'learning') populateLearningSettings();
+      else if (section === 'features') loadFeatures();
       else if (section === 'maintenance') { renderSettingsMaintenance(); loadMaintenance(); }
       else if (section === 'merge') renderMergeQueuePane();
       else if (section === 'about') {
@@ -18223,6 +18720,7 @@
           var cmds = [
             { title: 'Pack and models', sub: 'Provider, model and effort for every role', run: function () { openSettingsPage('pack'); } },
             { title: 'Routines', sub: 'Work that starts on its own', run: function () { document.getElementById('routines-btn').click(); } },
+            { title: 'Needs you', sub: 'Questions, requests and results that wait for you', run: function () { setActiveTab('waiting'); } },
             { title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } },
             { title: 'Settings', sub: 'Everything else', run: function () { openSettingsPage('general'); } },
             { title: 'New session', sub: 'Start a fresh blank chat session', run: function () { beginSession(); } },

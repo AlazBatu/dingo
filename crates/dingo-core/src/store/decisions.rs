@@ -1,0 +1,848 @@
+//! Choices that belong to the user: questions an agent asked and assumptions it made.
+//!
+//! ```text
+//! question    open ──► answered          the user chose
+//!               └────► assumed           nobody answered, the agent took its own advice
+//! assumption  assumed ─► answered        the user corrected it
+//!               └────► accepted          the user agreed
+//! ```
+//! An agent never waits inside the tool call. What it has to hear is kept in `message` until
+//! the daemon has put it in the run's inbox, so a restart loses neither question nor answer.
+use super::*;
+use crate::features::{Features, ASSUMPTIONS, QUESTIONS};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS decisions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+ project TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('question','assumption')),
+ body TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('open','assumed','answered','accepted')),
+ answer TEXT,
+ message TEXT,
+ due_ms INTEGER,
+ created_ms INTEGER NOT NULL,
+ resolved_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS decisions_run ON decisions(run_id,id);
+CREATE INDEX IF NOT EXISTS decisions_project ON decisions(project,status,id);
+"#;
+
+pub const TOOLS: [&str; 3] = ["ask_user", "note_assumption", "read_decisions"];
+
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Question {
+    title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    detail: String,
+    options: Vec<Choice>,
+    recommended: String,
+    /// False when going the wrong way cannot be taken back, such as publishing or deleting.
+    reversible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagram: Option<Diagram>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    id: String,
+    label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    summary: String,
+    /// What the user gets with this choice, in the same words for every choice.
+    #[serde(default)]
+    outcomes: BTreeMap<String, String>,
+    /// Diagram parts this choice uses, each with what happens there.
+    #[serde(default)]
+    parts: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Diagram {
+    parts: Vec<Part>,
+    #[serde(default)]
+    links: Vec<Link>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assumption {
+    decided: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    because: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instead: String,
+}
+
+/// What the user did with a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecisionReply {
+    /// Two options mean "try both and compare".
+    Answer {
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        note: String,
+        /// Notes the user put on parts of the diagram.
+        #[serde(default)]
+        parts: BTreeMap<String, String>,
+    },
+    Accept,
+}
+
+/// A message the daemon still has to hand to a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionMessage {
+    pub id: i64,
+    pub run_id: String,
+    pub inbox_id: String,
+    pub body: String,
+}
+
+fn invalid(s: impl Into<String>) -> StoreError {
+    StoreError::InvalidData(s.into())
+}
+
+fn within(name: &str, s: &str, max: usize) -> Result<(), StoreError> {
+    let n = s.trim().chars().count();
+    if n == 0 || n > max || s.contains('\0') {
+        return Err(invalid(format!("{name}: use 1–{max} characters")));
+    }
+    Ok(())
+}
+
+fn parse<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, StoreError> {
+    serde_json::from_value(input).map_err(|e| invalid(e.to_string()))
+}
+
+impl Question {
+    fn check(&self) -> Result<(), StoreError> {
+        within("title", &self.title, 160)?;
+        if !self.detail.is_empty() {
+            within("detail", &self.detail, 600)?;
+        }
+        if !(2..=4).contains(&self.options.len()) {
+            return Err(invalid("options: give 2 to 4"));
+        }
+        let mut parts = BTreeSet::new();
+        if let Some(d) = &self.diagram {
+            if !(2..=8).contains(&d.parts.len()) || d.links.len() > 12 {
+                return Err(invalid("diagram: use 2 to 8 parts and at most 12 links"));
+            }
+            for p in &d.parts {
+                within("part label", &p.label, 28)?;
+                if !parts.insert(p.id.as_str()) {
+                    return Err(invalid(format!("diagram: part {} appears twice", p.id)));
+                }
+            }
+            for l in &d.links {
+                if l.from == l.to
+                    || ![&l.from, &l.to]
+                        .iter()
+                        .all(|id| parts.contains(id.as_str()))
+                {
+                    return Err(invalid("diagram: a link names a part that is not there"));
+                }
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for o in &self.options {
+            within("option id", &o.id, 32)?;
+            within("option label", &o.label, 48)?;
+            if !o.summary.is_empty() {
+                within("option summary", &o.summary, 160)?;
+            }
+            if !ids.insert(o.id.as_str()) {
+                return Err(invalid(format!("option {} appears twice", o.id)));
+            }
+            if o.outcomes.len() > 4 || !o.outcomes.keys().eq(self.options[0].outcomes.keys()) {
+                return Err(invalid(
+                    "outcomes: give every option the same names, at most 4, so they compare",
+                ));
+            }
+            for (name, value) in &o.outcomes {
+                within("outcome name", name, 40)?;
+                within("outcome", value, 90)?;
+            }
+            for (id, what) in &o.parts {
+                within("what happens at a part", what, 36)?;
+                if !parts.contains(id.as_str()) {
+                    return Err(invalid(format!("option {}: no diagram part {id}", o.id)));
+                }
+            }
+        }
+        if !ids.contains(self.recommended.as_str()) {
+            return Err(invalid("recommended: name one of the options"));
+        }
+        Ok(())
+    }
+
+    fn label(&self, id: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| o.label.as_str())
+    }
+}
+
+pub fn schemas(key: &str) -> Vec<Value> {
+    let text = |about: &str| json!({"type":"string","description":about});
+    let map = |about: &str| json!({"type":"object","description":about,"additionalProperties":{"type":"string"}});
+    let question = json!({
+        "title": text("The question in one short sentence, in the user's language, without code terms."),
+        "detail": text("Why it matters. Optional, at most 600 characters."),
+        "options": {"type":"array","minItems":2,"maxItems":4,"items":{"type":"object","properties":{
+            "id": text("Short id"),
+            "label": text("At most 48 characters"),
+            "summary": text("One line"),
+            "outcomes": map("What the user gets with this option, by name, e.g. {\"If a file is damaged\":\"Only the preview closes\"}. Use the same names in every option."),
+            "parts": map("Diagram part id to what happens there with this option, at most 36 characters each.")
+        },"required":["id","label"],"additionalProperties":false}},
+        "recommended": text("Id of the option you would take"),
+        "reversible": {"type":"boolean","description":"false if the wrong choice cannot be taken back (publish, delete, send, pay, migrate data)."},
+        "diagram": {"type":"object","description":"Add one when the options change where something happens or how parts connect.","properties":{
+            "parts": {"type":"array","minItems":2,"maxItems":8,"items":{"type":"object","properties":{"id":text("Short id"),"label":text("At most 28 characters")},"required":["id","label"],"additionalProperties":false}},
+            "links": {"type":"array","maxItems":12,"items":{"type":"object","properties":{"from":text("Part id"),"to":text("Part id")},"required":["from","to"],"additionalProperties":false}}
+        },"required":["parts"],"additionalProperties":false}
+    });
+    let assumption = json!({
+        "decided": text("What you decided, in one sentence, in the user's language."),
+        "because": text("Why. One sentence."),
+        "instead": text("What you would do if the user disagrees.")
+    });
+    [
+        (TOOLS[0], "Ask the user to choose when the answer changes what you build and you cannot find it out yourself. Returns at once and tells you whether to continue or to wait. Look at read_decisions first and never ask the same thing twice.", question, vec!["title","options","recommended","reversible"]),
+        (TOOLS[1], "Record something you decided without asking that the user might have wanted differently. The user sees the list when you finish and can correct it.", assumption, vec!["decided"]),
+        (TOOLS[2], "Read what the user already decided in this project. Newest first.", json!({}), vec![]),
+    ]
+    .into_iter()
+    .map(|(name, about, properties, required)| {
+        json!({"name":name,"description":about,(key):{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    })
+    .collect()
+}
+
+struct Row {
+    id: i64,
+    run_id: String,
+    kind: String,
+    body: Value,
+    status: String,
+    answer: Option<Value>,
+    due_ms: Option<i64>,
+    created_ms: i64,
+    resolved_ms: Option<i64>,
+}
+
+const COLS: &str = "id,run_id,kind,body,status,answer,due_ms,created_ms,resolved_ms";
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let json = |s: String| serde_json::from_str(&s).unwrap_or(Value::Null);
+    Ok(Row {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        kind: r.get(2)?,
+        body: json(r.get(3)?),
+        status: r.get(4)?,
+        answer: r.get::<_, Option<String>>(5)?.map(json),
+        due_ms: r.get(6)?,
+        created_ms: r.get(7)?,
+        resolved_ms: r.get(8)?,
+    })
+}
+
+impl Row {
+    fn json(&self) -> Value {
+        json!({"id":self.id,"run_id":self.run_id,"kind":self.kind,"body":self.body,
+               "status":self.status,"answer":self.answer,"due_ms":self.due_ms,
+               "created_ms":self.created_ms,"resolved_ms":self.resolved_ms})
+    }
+
+    /// The decision in one line, for an agent that reads the history.
+    fn line(&self) -> String {
+        if self.kind == "assumption" {
+            let decided = self.body["decided"].as_str().unwrap_or_default();
+            return match self.answer.as_ref().and_then(|a| a["note"].as_str()) {
+                Some(note) => format!("Corrected: {decided} → {note}"),
+                None => format!("Agreed: {decided}"),
+            };
+        }
+        let title = self.body["title"].as_str().unwrap_or_default();
+        let said = match (&self.answer, parse::<Question>(self.body.clone())) {
+            (Some(a), Ok(q)) => match parse::<DecisionReply>(a.clone()) {
+                Ok(DecisionReply::Answer { options, note, .. }) => {
+                    let mut said: Vec<&str> = options.iter().filter_map(|o| q.label(o)).collect();
+                    said.extend((!note.is_empty()).then_some(note.as_str()));
+                    said.join(" · ")
+                }
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        format!("{title} → {said}")
+    }
+}
+
+impl SqliteStore {
+    fn decision_project(&self, run_id: &str) -> Result<(RunRecord, String), StoreError> {
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| invalid("Unknown session"))?;
+        let project = canonical_project_key(&run.project_root);
+        Ok((run, project))
+    }
+
+    /// What an agent is told about decisions at the start of a turn.
+    pub(crate) fn decision_hint(&self, run_id: &str, features: &Features) -> Option<String> {
+        let (_, project) = self.decision_project(run_id).ok()?;
+        let on = |id| features.enabled(id, Some(&project));
+        let mut out = String::new();
+        if on(QUESTIONS) {
+            out.push_str("\nWhen a choice belongs to the user and you cannot find the answer yourself, call ask_user instead of guessing or asking in prose.");
+        }
+        if on(ASSUMPTIONS) {
+            out.push_str("\nWhen you decide something the user might have wanted differently, record it with note_assumption.");
+        }
+        let known: i64 = self
+            .lock_conn()
+            .ok()?
+            .query_row(
+                "SELECT COUNT(*) FROM decisions WHERE project=? AND status IN ('answered','accepted')",
+                [&project],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if known > 0 {
+            out.push_str(&format!(
+                "\nThe user already settled {known} decisions in this project. Check read_decisions before you ask or assume."
+            ));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) fn decision_tool(
+        &self,
+        run_id: &str,
+        name: &str,
+        input: Value,
+        features: &Features,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let (_, project) = self.decision_project(run_id)?;
+        let project_key = Some(project.as_str());
+        match name {
+            "ask_user" => {
+                if !features.enabled(QUESTIONS, project_key) {
+                    return Err(invalid(
+                        "The user turned questions off. Decide yourself and say so in your reply",
+                    ));
+                }
+                let q: Question = parse(input)?;
+                q.check()?;
+                let recommended = q.label(&q.recommended).unwrap_or_default().to_owned();
+                let policy = features.option(QUESTIONS, "no_answer", project_key);
+                let (status, due) = match (policy.as_str(), q.reversible) {
+                    ("continue", true) => ("assumed", None),
+                    ("timeout", true) => {
+                        let minutes: i64 = features
+                            .option(QUESTIONS, "wait_minutes", project_key)
+                            .parse()
+                            .unwrap_or(15);
+                        ("open", Some(now + minutes * 60_000))
+                    }
+                    _ => ("open", None),
+                };
+                let id = self.insert_decision(
+                    run_id,
+                    &project,
+                    "question",
+                    &json!(q),
+                    status,
+                    due,
+                    now,
+                )?;
+                Ok(if status == "assumed" {
+                    format!("Question #{id} is in front of the user. Continue with \"{recommended}\" now. If the user chooses differently you get a message; then change course.")
+                } else {
+                    format!("Question #{id} is in front of the user. Do not do anything that depends on the answer. Finish independent work, then end your turn. The answer arrives as a new message. Do not poll.")
+                })
+            }
+            "note_assumption" => {
+                if !features.enabled(ASSUMPTIONS, project_key) {
+                    return Ok("The user does not keep a list of assumptions. Mention it in your reply if it matters.".into());
+                }
+                let a: Assumption = parse(input)?;
+                within("decided", &a.decided, 240)?;
+                for (name, s) in [("because", &a.because), ("instead", &a.instead)] {
+                    if !s.is_empty() {
+                        within(name, s, 240)?;
+                    }
+                }
+                let id = self.insert_decision(
+                    run_id,
+                    &project,
+                    "assumption",
+                    &json!(a),
+                    "assumed",
+                    None,
+                    now,
+                )?;
+                Ok(format!("Recorded as #{id}. Continue."))
+            }
+            "read_decisions" => {
+                let rows = self.decision_rows(
+                    "project=?1 AND status IN ('answered','accepted') ORDER BY resolved_ms DESC, id DESC LIMIT 40",
+                    &project,
+                )?;
+                if rows.is_empty() {
+                    return Ok("The user has not settled any decision in this project yet.".into());
+                }
+                Ok(rows.iter().map(Row::line).collect::<Vec<_>>().join("\n"))
+            }
+            _ => Err(invalid("Unknown decision tool")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_decision(
+        &self,
+        run_id: &str,
+        project: &str,
+        kind: &str,
+        body: &Value,
+        status: &str,
+        due: Option<i64>,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let body = body.to_string();
+        if body.len() > MAX_BODY_BYTES {
+            return Err(invalid("Too long. Shorten the texts"));
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO decisions(run_id,project,kind,body,status,due_ms,created_ms) VALUES(?,?,?,?,?,?,?)",
+            params![run_id, project, kind, body, status, due, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn decision_rows(&self, filter: &str, arg: &str) -> Result<Vec<Row>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!("SELECT {COLS} FROM decisions WHERE {filter}"))?;
+        let rows = stmt.query_map([arg], row)?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Decisions of one session, oldest first.
+    pub fn run_decisions(&self, run_id: &str) -> Result<Vec<Value>, StoreError> {
+        let rows = self.decision_rows("run_id=?1 ORDER BY id LIMIT 200", run_id)?;
+        Ok(rows.iter().map(Row::json).collect())
+    }
+
+    /// Everything still in the user's hands, in every project: questions first, oldest first.
+    pub fn waiting_decisions(&self) -> Result<Vec<Value>, StoreError> {
+        let rows = self.decision_rows(
+            "status IN ('open','assumed') AND ?1='' ORDER BY status='assumed', kind='assumption', id LIMIT 200",
+            "",
+        )?;
+        Ok(rows.iter().map(Row::json).collect())
+    }
+
+    /// The history for one project, newest first.
+    pub fn settled_decisions(&self, project_root: &Path) -> Result<Vec<Value>, StoreError> {
+        let rows = self.decision_rows(
+            "project=?1 AND status IN ('answered','accepted') ORDER BY resolved_ms DESC, id DESC LIMIT 200",
+            &canonical_project_key(project_root),
+        )?;
+        Ok(rows.iter().map(Row::json).collect())
+    }
+
+    /// Records what the user said. The agent hears about it only when that changes its course.
+    pub fn reply_decision(
+        &self,
+        id: i64,
+        reply: &DecisionReply,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let found = self
+            .decision_rows("id=CAST(?1 AS INTEGER)", &id.to_string())?
+            .pop()
+            .ok_or_else(|| invalid("This decision no longer exists"))?;
+        let (status, message) = match reply {
+            DecisionReply::Accept if found.status == "assumed" => ("accepted", None),
+            DecisionReply::Accept => return Err(invalid("Choose an option first")),
+            DecisionReply::Answer {
+                options,
+                note,
+                parts,
+            } => {
+                for s in std::iter::once(note).chain(parts.values()) {
+                    if !s.is_empty() {
+                        within("note", s, 2000)?;
+                    }
+                }
+                (
+                    "answered",
+                    self.answer_message(&found, options, note, parts)?,
+                )
+            }
+        };
+        let changed = self.lock_conn()?.execute(
+            "UPDATE decisions SET status=?1,answer=?2,message=?3,due_ms=NULL,resolved_ms=?4
+             WHERE id=?5 AND status IN ('open','assumed')",
+            params![status, json!(reply).to_string(), message, now, id],
+        )?;
+        if changed != 1 {
+            return Err(invalid("This was already settled"));
+        }
+        Ok(())
+    }
+
+    fn answer_message(
+        &self,
+        found: &Row,
+        options: &[String],
+        note: &str,
+        parts: &BTreeMap<String, String>,
+    ) -> Result<Option<String>, StoreError> {
+        let id = found.id;
+        if found.kind == "assumption" {
+            if note.trim().is_empty() || !options.is_empty() {
+                return Err(invalid("Say what should be different"));
+            }
+            let decided = found.body["decided"].as_str().unwrap_or_default();
+            return Ok(Some(format!(
+                "[assumption #{id} corrected] You decided: {decided}\nThe user wants instead: {note}\nChange what you built on it, and say what changed."
+            )));
+        }
+        let q: Question = parse(found.body.clone())?;
+        let labels: Vec<&str> = options
+            .iter()
+            .map(|o| {
+                q.label(o)
+                    .ok_or_else(|| invalid("That option does not exist"))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut out = format!("[answer to question #{id}] {}\n", q.title);
+        match labels.as_slice() {
+            [] if note.trim().is_empty() => {
+                return Err(invalid("Choose an option or write a note"))
+            }
+            [] => out.push_str("The user chose none of the options."),
+            [one] => {
+                // The agent already went this way, so there is nothing to tell it.
+                if found.status == "assumed"
+                    && options[0] == q.recommended
+                    && note.trim().is_empty()
+                    && parts.is_empty()
+                {
+                    return Ok(None);
+                }
+                out.push_str(&format!("The user chose: {one}"));
+            }
+            [a, b] if options[0] != options[1] => {
+                let (run, _) = self.decision_project(&found.run_id)?;
+                if run.bot_id.as_deref() != Some("alpha") {
+                    return Err(invalid("Only Alpha can try two ways at once"));
+                }
+                out.push_str(&format!(
+                    "The user wants to see both: {a} and {b}. Start one Hunter per way with spawn_subagent, tell each which way to build, then compare the two results for the user and ask which one stays. Merge neither."
+                ));
+            }
+            _ => return Err(invalid("Choose at most two different options")),
+        }
+        if !note.trim().is_empty() {
+            out.push_str(&format!("\nNote from the user: {note}"));
+        }
+        for (part, text) in parts {
+            let label = q
+                .diagram
+                .iter()
+                .flat_map(|d| &d.parts)
+                .find(|p| p.id == *part)
+                .map(|p| p.label.as_str())
+                .ok_or_else(|| invalid("That part is not in the diagram"))?;
+            out.push_str(&format!("\nAbout \"{label}\": {text}"));
+        }
+        if found.status == "assumed" {
+            out.push_str("\nYou continued with your own recommendation meanwhile. Change course where this differs.");
+        }
+        Ok(Some(out))
+    }
+
+    /// Lets questions whose time is up go the recommended way.
+    pub fn expire_decisions(&self, now: i64) -> Result<(), StoreError> {
+        let due = self.decision_rows(
+            "status='open' AND due_ms IS NOT NULL AND due_ms<=CAST(?1 AS INTEGER)",
+            &now.to_string(),
+        )?;
+        for d in due {
+            let q: Question = parse(d.body)?;
+            let message = format!(
+                "[question #{}] {}\nThe user did not answer in time. Continue with \"{}\". If the user chooses differently later you get a message.",
+                d.id, q.title, q.label(&q.recommended).unwrap_or_default()
+            );
+            self.lock_conn()?.execute(
+                "UPDATE decisions SET status='assumed',message=?1,due_ms=NULL WHERE id=?2 AND status='open'",
+                params![message, d.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Messages no inbox holds yet.
+    pub fn unsent_decisions(&self) -> Result<Vec<DecisionMessage>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id,run_id,status,message FROM decisions WHERE message IS NOT NULL ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id = r.get(0)?;
+                let status: String = r.get(2)?;
+                Ok(DecisionMessage {
+                    id,
+                    run_id: r.get(1)?,
+                    inbox_id: format!("decision-{id}-{status}"),
+                    body: r.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Only clears the message that was sent: a newer answer may have replaced it meanwhile.
+    pub fn decision_sent(&self, sent: &DecisionMessage) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE decisions SET message=NULL WHERE id=? AND message=?",
+            params![sent.id, sent.body],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> SqliteStore {
+        let db = SqliteStore::open_in_memory().unwrap();
+        for (id, bot) in [("a", "alpha"), ("h", "hunter")] {
+            let mut r = crate::store::tests::sample_run(id, 1);
+            r.bot_id = Some(bot.into());
+            db.insert_run(&r).unwrap();
+        }
+        db
+    }
+
+    fn question(reversible: bool) -> Value {
+        json!({
+            "title":"Where should files be converted?","recommended":"worker","reversible":reversible,
+            "options":[
+                {"id":"worker","label":"In its own process","outcomes":{"If a file is damaged":"Only the preview closes"},"parts":{"w":"converts here"}},
+                {"id":"inside","label":"Inside Dingo","outcomes":{"If a file is damaged":"Dingo may stop"},"parts":{"d":"converts here"}}
+            ],
+            "diagram":{"parts":[{"id":"d","label":"Dingo"},{"id":"w","label":"Worker"}],"links":[{"from":"d","to":"w"}]}
+        })
+    }
+
+    fn with(options: Value) -> Features {
+        let mut f = Features::default();
+        let change = json!({"id":QUESTIONS,"options":options});
+        f.change(&serde_json::from_value(change).unwrap()).unwrap();
+        f
+    }
+
+    fn answer(options: &[&str], note: &str) -> DecisionReply {
+        DecisionReply::Answer {
+            options: options.iter().map(|s| s.to_string()).collect(),
+            note: note.into(),
+            parts: BTreeMap::new(),
+        }
+    }
+
+    fn status(db: &SqliteStore, run: &str) -> String {
+        db.run_decisions(run).unwrap()[0]["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_no_answer_setting_decides_whether_an_agent_waits() {
+        for (policy, reversible, expected) in [
+            ("continue", true, "assumed"),
+            ("continue", false, "open"),
+            ("wait", true, "open"),
+            ("timeout", false, "open"),
+        ] {
+            let db = db();
+            let f = with(json!({"no_answer":policy}));
+            let told = db
+                .decision_tool("a", "ask_user", question(reversible), &f, 0)
+                .unwrap();
+            assert_eq!(status(&db, "a"), expected, "{policy} {reversible}");
+            assert_eq!(told.contains("end your turn"), expected == "open");
+            // Nothing that cannot be taken back happens because time passed.
+            db.expire_decisions(i64::MAX).unwrap();
+            assert_eq!(status(&db, "a"), expected, "{policy} {reversible}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_times_out_can_still_be_answered() {
+        let db = db();
+        let f = with(json!({"no_answer":"timeout","wait_minutes":"5"}));
+        db.decision_tool("a", "ask_user", question(true), &f, 0)
+            .unwrap();
+        db.expire_decisions(299_999).unwrap();
+        assert_eq!(status(&db, "a"), "open");
+        db.expire_decisions(300_000).unwrap();
+        assert_eq!(status(&db, "a"), "assumed");
+        let first = db.unsent_decisions().unwrap().remove(0);
+        assert!(first.body.contains("In its own process"));
+        db.reply_decision(1, &answer(&["inside"], ""), 1).unwrap();
+        // The late answer replaces the message, and sending the old one must not drop it.
+        db.decision_sent(&first).unwrap();
+        let late = db.unsent_decisions().unwrap().remove(0);
+        assert!(late.body.contains("chose: Inside Dingo") && late.body.contains("Change course"));
+        assert_ne!(late.inbox_id, first.inbox_id);
+        db.decision_sent(&late).unwrap();
+        assert!(db.unsent_decisions().unwrap().is_empty());
+        assert!(db.reply_decision(1, &answer(&["worker"], ""), 2).is_err());
+    }
+
+    #[test]
+    fn agreeing_with_what_the_agent_did_does_not_wake_it() {
+        let db = db();
+        let f = Features::default();
+        db.decision_tool("a", "ask_user", question(true), &f, 0)
+            .unwrap();
+        db.decision_tool(
+            "a",
+            "note_assumption",
+            json!({"decided":"Reports use A4"}),
+            &f,
+            0,
+        )
+        .unwrap();
+        db.reply_decision(1, &answer(&["worker"], ""), 1).unwrap();
+        db.reply_decision(2, &DecisionReply::Accept, 1).unwrap();
+        assert!(db.unsent_decisions().unwrap().is_empty());
+        assert!(db.waiting_decisions().unwrap().is_empty());
+        let read = db
+            .decision_tool("h", "read_decisions", json!({}), &f, 2)
+            .unwrap();
+        assert!(read.contains("Where should files be converted? → In its own process"));
+        assert!(read.contains("Agreed: Reports use A4"));
+    }
+
+    #[test]
+    fn a_correction_and_notes_on_the_diagram_reach_the_agent() {
+        let db = db();
+        let f = Features::default();
+        db.decision_tool(
+            "a",
+            "note_assumption",
+            json!({"decided":"Reports use A4"}),
+            &f,
+            0,
+        )
+        .unwrap();
+        assert!(db.reply_decision(1, &answer(&[], " "), 1).is_err());
+        db.reply_decision(1, &answer(&[], "Use Letter"), 1).unwrap();
+        assert!(db.unsent_decisions().unwrap()[0]
+            .body
+            .contains("instead: Use Letter"));
+        db.decision_tool("a", "ask_user", question(false), &f, 0)
+            .unwrap();
+        let mut reply = answer(&["inside"], "");
+        if let DecisionReply::Answer { parts, .. } = &mut reply {
+            parts.insert("d".into(), "keep it small".into());
+        }
+        db.reply_decision(2, &reply, 1).unwrap();
+        let sent = db.unsent_decisions().unwrap();
+        assert!(sent[1].body.contains("About \"Dingo\": keep it small"));
+        assert!(!sent[1].body.contains("Change course"));
+    }
+
+    #[test]
+    fn only_alpha_can_try_two_ways() {
+        let db = db();
+        let f = Features::default();
+        for run in ["a", "h"] {
+            db.decision_tool(run, "ask_user", question(false), &f, 0)
+                .unwrap();
+        }
+        let both = answer(&["worker", "inside"], "");
+        db.reply_decision(1, &both, 1).unwrap();
+        assert!(db.unsent_decisions().unwrap()[0]
+            .body
+            .contains("spawn_subagent"));
+        assert!(db.reply_decision(2, &both, 1).is_err());
+        assert_eq!(status(&db, "h"), "open");
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_drawn_or_compared_is_refused() {
+        let db = db();
+        let f = Features::default();
+        let broken = [
+            ("/recommended", json!("nope")),
+            ("/options/1/id", json!("worker")),
+            ("/options/1/outcomes", json!({"Size":"small"})),
+            ("/options/0/parts", json!({"ghost":"x"})),
+            ("/diagram/links/0/to", json!("ghost")),
+            ("/title", json!("")),
+        ];
+        for (at, value) in broken {
+            let mut q = question(true);
+            *q.pointer_mut(at).unwrap() = value;
+            assert!(
+                db.decision_tool("a", "ask_user", q, &f, 0).is_err(),
+                "{at} was accepted"
+            );
+        }
+        assert!(db.waiting_decisions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switched_off_parts_do_nothing() {
+        let db = db();
+        let mut f = Features::default();
+        for id in [QUESTIONS, ASSUMPTIONS] {
+            let change = json!({"id":id,"enabled":false});
+            f.change(&serde_json::from_value(change).unwrap()).unwrap();
+        }
+        assert!(db
+            .decision_tool("a", "ask_user", question(true), &f, 0)
+            .is_err());
+        db.decision_tool("a", "note_assumption", json!({"decided":"x"}), &f, 0)
+            .unwrap();
+        assert!(db.waiting_decisions().unwrap().is_empty());
+        assert!(db.decision_hint("a", &f).is_none());
+    }
+}

@@ -551,6 +551,19 @@ fn handle_connection(
             let (status, body) = api_approve(data_dir, &req_id, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("GET", Route::Decisions) => {
+            let (status, body) = api_decisions(data_dir, &request.query);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::Decision(id)) => {
+            let (status, body) = api_reply_decision(data_dir, id, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("GET" | "POST", Route::Features) => {
+            let change = (request.method == "POST").then_some(request.body.as_str());
+            let (status, body) = api_features(data_dir, &request.query, change);
+            respond_json(&mut stream, status, &body);
+        }
         ("POST", Route::Attachments(run_id)) => {
             let (status, body) = api_run_attachment(data_dir, &run_id, &request.body_bytes);
             respond_json(&mut stream, status, &body);
@@ -1217,6 +1230,9 @@ enum Route {
     Endpoints,
     Bots,
     Board,
+    Decisions,
+    Decision(i64),
+    Features,
     Rooms,
     Routines,
     SkillsDelete,
@@ -1272,6 +1288,11 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/routines", |_| Some(Route::Routines)),
     ("/api/rooms", |_| Some(Route::Rooms)),
     ("/api/board", |_| Some(Route::Board)),
+    ("/api/decisions", |_| Some(Route::Decisions)),
+    ("/api/decisions/:id", |p| {
+        p[0].parse().ok().map(Route::Decision)
+    }),
+    ("/api/features", |_| Some(Route::Features)),
     ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
     ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
     ("/api/skills/candidates", |_| Some(Route::SkillsCandidates)),
@@ -1796,6 +1817,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
         "expired_approvals": expired_approvals,
+        "waiting_decisions": read_decisions(data_dir, "").unwrap_or_default(),
     })
     .to_string()
 }
@@ -4603,6 +4625,79 @@ fn api_approve(data_dir: &Path, request_id: &str, body: &str) -> (u16, String) {
                 .to_string(),
         ),
         Err(err) => (500, json_error(&err)),
+    }
+}
+
+/// Decisions of one session (`run_id`), the settled ones of a project (`project_root`), or
+/// everything that waits for the user.
+fn read_decisions(data_dir: &Path, query: &str) -> Result<Vec<serde_json::Value>, String> {
+    let store = crate::open_store(data_dir)?;
+    let mut rows = match (
+        query_param(query, "run_id"),
+        query_param(query, "project_root"),
+    ) {
+        (Some(run), _) => store.run_decisions(&resolve_run(data_dir, &run)?.id),
+        (None, Some(root)) => store.settled_decisions(Path::new(&root)),
+        (None, None) => store.waiting_decisions(),
+    }
+    .map_err(|e| e.to_string())?;
+    for row in &mut rows {
+        let id = row["run_id"].as_str().unwrap_or_default().to_owned();
+        if let Ok(Some(run)) = store.get_run(&id) {
+            row["owner"] = serde_json::json!({
+                "name": run.display_name(), "project_root": run.project_root,
+                "role": run.role_name, "can_try_both": run.bot_id.as_deref() == Some("alpha")
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn api_decisions(data_dir: &Path, query: &str) -> (u16, String) {
+    match read_decisions(data_dir, query) {
+        Ok(rows) => (200, serde_json::json!({ "decisions": rows }).to_string()),
+        Err(err) => (400, json_error(&err)),
+    }
+}
+
+fn api_reply_decision(data_dir: &Path, id: i64, body: &str) -> (u16, String) {
+    let reply = match serde_json::from_str(body) {
+        Ok(reply) => reply,
+        Err(err) => return (400, json_error(&err.to_string())),
+    };
+    match daemon_call(
+        data_dir,
+        ClientRequest::ReplyDecision { id, reply },
+        Duration::from_secs(5),
+    ) {
+        Ok(_) => (200, serde_json::json!({ "ok": true }).to_string()),
+        Err(err) => (400, json_error(&err)),
+    }
+}
+
+fn api_features(data_dir: &Path, query: &str, change: Option<&str>) -> (u16, String) {
+    use dingo_core::features::{Change, Features};
+    let project = query_param(query, "project_root")
+        .filter(|s| !s.trim().is_empty())
+        .map(|root| dingo_core::store::canonical_project_key(Path::new(&root)));
+    let run = || -> Result<String, String> {
+        let mut features = Features::load(data_dir).map_err(|e| {
+            format!(
+                "{} cannot be read: {e}",
+                data_dir.join("features.json").display()
+            )
+        })?;
+        if let Some(body) = change {
+            let mut change: Change = serde_json::from_str(body).map_err(|e| e.to_string())?;
+            change.project = project.clone();
+            features.change(&change)?;
+            features.save(data_dir).map_err(|e| e.to_string())?;
+        }
+        Ok(features.describe(project.as_deref()).to_string())
+    };
+    match run() {
+        Ok(body) => (200, body),
+        Err(err) => (400, json_error(&err)),
     }
 }
 
