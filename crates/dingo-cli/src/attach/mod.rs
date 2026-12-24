@@ -121,7 +121,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
         .ok()
         .flatten()
         .map(|cfg| cfg.defaults.worker)
-        .unwrap_or(CliKind::OpenCode);
+        .unwrap_or_else(dingo_core::config::default_worker);
 
     // Install the terminal-restoring panic hook before raw mode is enabled.
     let _panic_hook = PanicHookGuard::install();

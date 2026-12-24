@@ -495,3 +495,36 @@ mod daemon_smoke {
         assert!(!sock.exists(), "socket must be removed after shutdown");
     }
 }
+
+/// The default was a fixed `opencode`, so a first session failed on a computer without it.
+#[cfg(unix)]
+#[test]
+fn a_fresh_project_uses_a_tool_that_is_installed() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::short("dw");
+    let fake_home = TempDir::new("dingo-default-home");
+    let project = TempDir::new("dingo-default-project");
+    let bin = TempDir::new("dingo-default-bin");
+    init_git_repo(&project.0);
+    let codex = bin.0.join("codex");
+    fs::write(&codex, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.0.display());
+
+    let init = dingo_command(&home.0, &fake_home.0)
+        .arg("init")
+        .env("PATH", &path)
+        .current_dir(&project.0)
+        .output()
+        .unwrap();
+    assert_success(&init, "dingo init");
+    let doctor = dingo_command(&home.0, &fake_home.0)
+        .arg("doctor")
+        .env("PATH", &path)
+        .env_remove("NVM_DIR")
+        .current_dir(&project.0)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&doctor.stdout);
+    assert!(report.contains("backend=codex"), "{report}");
+}
