@@ -28,10 +28,10 @@ pictures that may be out of date. Open every one it names and compare it with th
 the diff. "Up to date" is a result to report, not to assume.
 
 - **README.md**: features, install steps, supported tools, limits. Try the commands you touch.
-- **Pictures** in `assets/readme/` and `website/img/`: when the look changed, take them again with
-  demo data, light and dark as they are now. Never with the user's own projects, names or paths.
-  The tour GIF and the social preview (repository Settings → General, set by hand) show the same
-  screens.
+- **Pictures** in `assets/readme/`: when the look changed, run `python3 scripts/readme_pictures.py`
+  and look at every result. It uses demo data only and also makes the tour GIF. `website/img/` and
+  the social preview (repository Settings → General, set by hand) show the same screens and have no
+  script yet. Never use the user's own projects, names or paths.
 - **Website text** in `website/index.html`, and the install box when an installer changed.
 - **About box** on GitHub: description, topics, link. `gh repo edit`.
 
