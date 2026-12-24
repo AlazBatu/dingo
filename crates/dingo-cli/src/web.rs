@@ -66,7 +66,7 @@ use dingo_core::transport::LocalListener;
 use dingo_core::transport::LocalStream;
 use dingo_core::workflows::{self, WorkflowSpec};
 use dingo_core::workspace::{
-    branch_file_stats, diff_worktree_branch, resolve_diff_base, DiffBase, DiffBaseError,
+    self, branch_file_stats, diff_worktree_branch, resolve_diff_base, DiffBase, DiffBaseError,
     WorkspaceError,
 };
 
@@ -4286,6 +4286,16 @@ fn api_delete_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
             200,
             serde_json::json!({ "ok": true, "run_id": run.id }).to_string(),
         ),
+        Err(err) if err.contains(workspace::FORCE_HINT) => {
+            // The page names what would be lost and offers to delete it too.
+            let folder = run.worktree_path.unwrap_or_default();
+            let branch = run.branch_name.unwrap_or_default();
+            let work = workspace::unsaved_work(&run.project_root, &folder, &branch);
+            (
+                409,
+                serde_json::json!({ "error": err, "unsaved": work, "folder": folder }).to_string(),
+            )
+        }
         Err(err) => (500, json_error(&err)),
     }
 }

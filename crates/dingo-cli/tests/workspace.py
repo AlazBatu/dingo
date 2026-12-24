@@ -2033,9 +2033,31 @@ def check_delete_session(page):
     refresh(page)
     expect(row).to_have_count(0)
     assert len(waiting) == 1
-    waiting[0].fulfill(status=500, json={"error": "the worktree has uncommitted changes"})
+    waiting[0].fulfill(status=500, json={"error": "the session is still active"})
     expect(row).to_be_visible()
-    expect(get("body")).to_contain_text("was not deleted: the worktree has uncommitted changes")
+    expect(get("body")).to_contain_text("was not deleted: the session is still active")
+
+    # Work that exists only in the session is named before it is deleted too.
+    row.click()
+    get('#run-actions button[aria-label="More actions"]').click()
+    get("#run-actions .menu-item", has_text="Delete session").click()
+    modal.get_by_role("button", name="Confirm Delete").click()
+    expect(row).to_have_count(0)
+    assert waiting[1].request.post_data_json == {"force": False}
+    folder = "/Users/pat/.local/share/dingo/worktrees/4c28b7ee"
+    waiting[1].fulfill(
+        status=409,
+        json={"error": "pass --force", "unsaved": {"files": ["site/"], "commits": 2}, "folder": folder},
+    )
+    expect(row).to_be_visible()
+    for text in ("site/", "Unmerged commits", folder):
+        expect(modal).to_contain_text(text)
+    expect(get("body")).not_to_contain_text("--force")
+    modal.get_by_role("button", name="Delete session and work").click()
+    expect(row).to_have_count(0)
+    assert waiting[2].request.post_data_json == {"force": True}
+    waiting[2].fulfill(status=500, json={"error": "the disk is full"})
+    expect(row).to_be_visible()
     page.unroute("**/api/runs/zephyr/delete")
     row.click()
 

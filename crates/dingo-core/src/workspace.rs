@@ -960,6 +960,37 @@ pub fn branch_has_unmerged_commits(repo_root: &Path, branch_name: &str, base_bra
     }
 }
 
+/// Ends the refusal of [`cleanup_unshared_worktree_checked`] to delete work that is only there.
+pub const FORCE_HINT: &str = "pass --force to delete anyway";
+
+/// What is lost with a worktree and its branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct UnsavedWork {
+    /// Changed and new files, as Git names them. A new folder is one entry.
+    pub files: Vec<String>,
+    /// Commits that the base branch does not have.
+    pub commits: u64,
+}
+
+pub fn unsaved_work(project_root: &Path, worktree_path: &Path, branch_name: &str) -> UnsavedWork {
+    let status = ["-c", "core.quotepath=off", "status", "--porcelain"];
+    // Not `run_git`: a line can start with a space that counts.
+    let files = run_git_raw(worktree_path, &status)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .map(str::to_owned)
+        .collect();
+    let commits = detect_git_repo(project_root)
+        .and_then(|repo| {
+            let range = format!("{}..{branch_name}", repo.base_branch);
+            run_git(&repo.repo_root, &["rev-list", "--count", &range]).ok()
+        })
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0);
+    UnsavedWork { files, commits }
+}
+
 /// Saves a backup ref under `refs/dingo/trash/<branch>-<ts>` before a branch is deleted.
 pub fn backup_branch_to_trash(repo_root: &Path, branch_name: &str) -> Option<String> {
     let ref_name = format!("refs/heads/{branch_name}");
@@ -1016,13 +1047,13 @@ pub fn cleanup_unshared_worktree_checked(
     if !force {
         if worktree_has_uncommitted_changes(wt_path) {
             return Err(format!(
-                "worktree '{}' has uncommitted changes; pass --force to delete anyway",
+                "worktree '{}' has uncommitted changes; {FORCE_HINT}",
                 wt_path.display()
             ));
         }
         if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
             return Err(format!(
-                "branch '{branch}' has unmerged commits relative to '{}'; merge it first or pass --force to delete anyway",
+                "branch '{branch}' has unmerged commits relative to '{}'; merge it first or {FORCE_HINT}",
                 repo_info.base_branch
             ));
         }
@@ -1897,7 +1928,17 @@ mod tests {
             false,
             false,
         );
-        assert!(blocked.is_err(), "unmerged branch must require force");
+        assert!(blocked.unwrap_err().ends_with(FORCE_HINT));
+        fs::write(wt.worktree_path.join("README.md"), "changed\n").unwrap();
+        fs::create_dir(wt.worktree_path.join("çizim")).unwrap();
+        fs::write(wt.worktree_path.join("çizim/a.txt"), "new\n").unwrap();
+        assert_eq!(
+            unsaved_work(&repo_dir.0, &wt.worktree_path, &wt.branch_name),
+            UnsavedWork {
+                files: vec!["README.md".to_owned(), "çizim/".to_owned()],
+                commits: 1,
+            }
+        );
         assert!(wt.worktree_path.exists());
 
         let forced = cleanup_unshared_worktree_checked(
