@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Take the README pictures and the tour GIF again from the current interface.
+"""Take the pictures of the README, the tour GIF and the website again from the current interface.
 
     python3 scripts/readme_pictures.py
 
 Opens the real `index.html` with made-up data: every request is answered here, so no
 session, project, name or path of yours can end up in a picture. Writes to
-`assets/readme/`. Needs Python Playwright with Chromium, and ffmpeg for the GIF.
+`assets/readme/` and `website/img/`. Needs Python Playwright with Chromium, Pillow, and
+ffmpeg for the GIF.
 """
 
+import os
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import sync_playwright
+
+# The routines of the stand-in are in local time and the browser below shows UTC.
+os.environ["TZ"] = "UTC"
+if hasattr(time, "tzset"):
+    time.tzset()
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "assets/readme"
+SITE = ROOT / "website/img"
 sys.path.insert(0, str(ROOT / "crates/dingo-cli/tests"))
 import workspace as ui  # noqa: E402  (the browser test's stand-in for the server)
 
@@ -224,9 +234,74 @@ VOICE = dict(
 )
 
 
+# ---- Notes, files and routines ----------------------------------------------
+
+
+def note(number, title, body, writer, name, minutes, pinned=False):
+    then = NOW - minutes * 60_000
+    return dict(
+        id=number, project_root=PROJECT, run_id=writer, kind="decision", title=title, body=body,
+        tags=[], files=[], pinned=pinned, created_at_ms=then, updated_at_ms=then,
+        source_run=dict(id=writer, name=name, role="hunter", status="completed", prompt_preview=""))
+
+
+NOTES = [
+    note(1, "Keep idempotency keys in SQLite", "One UNIQUE index on (endpoint_id, idempotency_key). "
+         "No Redis: the app has to run without extra services.",
+         "run-scout-1", "Idempotency Race Audit", 9, pinned=True),
+    note(2, "Retry webhooks with full jitter", "Start at 250 ms, cap at 30 s, stop after 6 attempts. "
+         "Fixed delays caused a retry storm in staging.", "run-hunter-1", "Retry Backoff Engine", 22),
+    note(3, "Run the replay test after a crash fix", "cargo test replay takes 4 seconds and catches "
+         "duplicate deliveries that the unit tests miss.", "run-watchdog-1", "Integration Test Gate", 180),
+    note(4, "Never log the signing secret", "Webhook headers go through redact() before they reach "
+         "the log.", "run-audit-2", "Rate-Limit Guard", 1500),
+]
+
+SHEET_FILE = f"{PROJECT}/reports/retry-timing.xlsx"
+FILES = []  # filled after the first picture, which has no room for them
+REPORT = [dict(path=SHEET_FILE, shown="reports/retry-timing.xlsx", made=True, modified_ms=NOW,
+              size=9120, kind="sheet")]
+
+
+def sheet():
+    def head(text):
+        return dict(t=text, b=True, bg="#c9e4de")
+
+    def number(text, color=None):
+        return dict(t=text, n=True, **({"bg": color} if color else {}))
+
+    good, slow = "#cdeac0", "#ffd6a5"
+    rows = [[head(t) for t in ("Endpoint", "Attempts", "Median wait", "Longest wait", "Delivered")]]
+    for name, tries, median, longest, share, color in [
+        ("orders.created", "1,204", "0.4 s", "3.9 s", "100%", good),
+        ("orders.refunded", "311", "0.5 s", "7.2 s", "100%", good),
+        ("payouts.settled", "894", "1.1 s", "28.6 s", "98.2%", slow),
+        ("disputes.opened", "57", "0.4 s", "2.1 s", "100%", good),
+        ("customers.updated", "2,480", "0.3 s", "4.4 s", "99.9%", good),
+    ]:
+        rows.append([dict(t=name), number(tries), number(median), number(longest), number(share, color)])
+    return dict(path=SHEET_FILE, version="v1", kind="sheet", parts=["By endpoint", "By hour"], part=0,
+                height=len(rows), width=5, shown_width=5, merged=[], rows=rows, **{"from": 0})
+
+
+ROUTINES = ui.routine_data()
+for item in ROUTINES["routines"]:
+    item["project"] = item["project"] and PROJECT
+for item in ROUTINES["runs"]:
+    item["error"] = item["error"] and "Verification failed"
+
+
 def respond(route):
     url = route.request.url
     path = url.split("?")[0]
+    if path.endswith("/api/memory"):
+        return route.fulfill(json=dict(project_root=PROJECT, headline_limit=12, memories=NOTES))
+    if path.endswith("/api/routines"):
+        return route.fulfill(json=ROUTINES)
+    if path.endswith("/run-alpha-1/files"):
+        return route.fulfill(json=dict(files=FILES, more=0))
+    if path.endswith("/run-alpha-1/file"):
+        return route.fulfill(json=sheet())
     if path.endswith("/api/meetings"):
         return route.fulfill(json=meeting_state)
     if path.endswith("/api/voice-packs"):
@@ -257,8 +332,21 @@ def respond(route):
 # ---- Pictures ---------------------------------------------------------------
 
 
+def site(name, shot, box=None, size=(1920, 1186)):
+    """Save a picture of the README, or the part of it in `box` (in screen points), for the site."""
+    picture = Image.open(OUT / f"{shot}.png").convert("RGB")
+    if box:
+        picture = picture.crop([2 * edge for edge in box])
+    height = round(picture.height * size[0] / picture.width)
+    if abs(height - size[1]) > 2:
+        sys.exit(f"{name}: {size[0]} x {height}, but the page expects {size[0]} x {size[1]}")
+    picture.resize(size, Image.LANCZOS).save(SITE / f"{name}.webp", quality=88, method=6)
+    print(f"  website/img/{name}.webp")
+
+
 def take_pictures(browser):
     ui.runs[:] = RUNS
+    ui.machine_load.update(cpu=34, ram=52, runs=[])
     for bot in ui.bots_state:
         bot["profile"]["instructions"] = BOT_LINES[bot["bot_id"]]
 
@@ -273,11 +361,11 @@ def take_pictures(browser):
     page.goto(ui.PRIVATE_LINK)
     page.wait_for_selector(".run-title")
 
-    def shoot(name):
+    def shoot(name, whole_chat=True):
         page.mouse.move(SCREEN["width"] - 2, SCREEN["height"] // 2)
         page.wait_for_timeout(1500)
         hidden = page.locator("#chat-scroll").evaluate("p => p.scrollHeight - p.clientHeight")
-        if hidden > 0:
+        if whole_chat and hidden > 0:
             sys.exit(f"{name}: the chat is {hidden}px too long for one screen, shorten its text")
         page.screenshot(path=OUT / f"{name}.png")
         print(f"  {name}.png")
@@ -290,6 +378,14 @@ def take_pictures(browser):
     shoot("01-chat")
     page.click("#tab-map")
     shoot("02-pack-graph")
+    page.click("#tab-chat")
+    FILES.extend(REPORT)
+    page.click("#toggle-right-btn")
+    page.click("#panel-tab-files")
+    page.locator("#files-view").get_by_text("retry-timing.xlsx").first.click()
+    shoot("08-files", whole_chat=False)
+    page.click("#close-right-btn")
+    FILES.clear()
     page.click("#sb-mode-bots")
     page.locator("#sidebar, body").first.get_by_text("Hunter", exact=True).first.click()
     shoot("03-bots")
@@ -304,10 +400,32 @@ def take_pictures(browser):
     page.get_by_text("Meetings", exact=True).first.click()
     shoot("05-meetings-live")
     meeting_state["active"] = None
+    page.click("#tab-memory")
+    shoot("memory")
+    # The site is read on phones too, where a whole window would be too small to read.
+    page.set_viewport_size(dict(width=500, height=596))
+    shoot("memory-m")
+    page.set_viewport_size(SCREEN)
+    page.clock.set_fixed_time(ui.ROUTINE_NOW)
+    page.click("#tab-routines")
+    shoot("07-routines")
+    page.clock.set_fixed_time(NOW / 1000 + 4)
     ui.open_settings(page)
     page.locator(".settings-nav-btn", has_text="Voice").first.click()
     shoot("voice-packs")
     page.close()
+    site("map", "02-pack-graph")
+    site("map-m", "02-pack-graph", (574, 133, 1069, 690), (1000, 1125))
+    site("meetings", "05-meetings-live")
+    site("meetings-m", "05-meetings-live", (572, 128, 1332, 657), (1000, 696))
+    site("memory", "memory")
+    site("memory-m", "memory-m", size=(1000, 1191))
+    site("rooms", "04-rooms", (276, 14, 1352, 790), (1200, 866))
+    site("summary", "06-meeting-chat", (415, 78, 1205, 648), (1200, 866))
+    site("routines", "07-routines", (276, 14, 1352, 790), (1200, 866))
+    site("files", "08-files", (276, 14, 1352, 790), (1200, 866))
+    for name in ("memory", "memory-m"):  # only the site shows them
+        (OUT / f"{name}.png").unlink()
     if errors:
         sys.exit(f"The interface reported errors: {errors}")
 

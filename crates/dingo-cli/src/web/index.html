@@ -1207,7 +1207,7 @@
     .status-strip button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: var(--ctl-sm); padding: 0 8px; border: 0; border-radius: var(--r1); background: none; }
     .status-strip button .glyph { width: 14px; height: 14px; }
     @media (hover: hover) { .status-strip button:hover { background: var(--hover); color: var(--text); } }
-    #usage-summary { gap: 16px; font-variant-numeric: tabular-nums; }
+    #usage-summary { flex: none; gap: 16px; font-variant-numeric: tabular-nums; }
     #usage-summary > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
     #usage-summary .low, .quota-line.low .left { color: var(--amber); }
     .gauge { width: 14px; height: 14px; flex: none; rotate: -90deg; }
@@ -1686,7 +1686,7 @@
       .dock { padding: 0 10px 10px; }
       #usage-summary > .spent { display: none; }
     }
-    @container (max-width: 520px) { #tab-map, #tab-timeline, #tab-board { display: none; } #usage-summary { gap: 10px; } }
+    @container (max-width: 520px) { #tab-map, #tab-timeline, #tab-board, #usage-summary > .limit:not(.low) { display: none; } #usage-summary { gap: 10px; } }
     @container (max-width: 360px) { .top { gap: 3px; padding: 0 6px; } .tabs [role="tab"] { padding: 0 6px; } .top-actions { gap: 2px; } .top-actions .btn-secondary, .top-actions .btn-primary { padding: 0 8px; } }
     @container composer (max-width: 480px) {
       .pick-text.wide, .bar-sep, .pick > .glyph:first-child, #pick-pack > .glyph { display: none; }
@@ -3735,7 +3735,7 @@
       if (q) {
         var tight = q.windows.slice().sort(function (a, b) { return windowLeft(a) - windowLeft(b); })[0];
         var left = windowLeft(tight);
-        parts.push(el('span', left <= 15 ? 'low' : '', limitName(q.provider) + ' ' + (WINDOW_NAMES[tight.label] || tight.label) + ' ' + left + '% left'));
+        parts.push(el('span', left <= 15 ? 'limit low' : 'limit', limitName(q.provider) + ' ' + (WINDOW_NAMES[tight.label] || tight.label) + ' ' + left + '% left'));
       }
       if (!parts.length) parts.push(el('span', '', 'Usage'));
       var sig = parts.map(function (p) { return p.className + p.textContent; }).join('|');

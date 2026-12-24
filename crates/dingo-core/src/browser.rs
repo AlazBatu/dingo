@@ -645,6 +645,7 @@ fn save_screenshot(
 fn new_folder() -> Result<PathBuf, String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let folder = std::env::temp_dir().join(format!("{FOLDER_PREFIX}{}", &id[..12]));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

@@ -31,7 +31,7 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
 
 - **Parallel worktrees with real gates.** Every coding task runs in its own git worktree with per-turn checkpoints. Your project's test and lint commands must exit `0` before a branch enters review or merge.
 - **One workspace, many backends.** Auto-detects installed agent CLIs (`claude`, `codex`, `opencode`, `agy`) on first launch and mixes them with direct API / local models (`anthropic`, `openai`, `openrouter`, `deepseek`, `ollama`, `vllm`, `lm studio`, `groq`, `gemini`) behind a single event stream and role-routing table.
-- **Rooms, Board & Routines.** Chat 1-on-1 with dedicated bots, pull multiple bots into shared **Rooms** with `@mention` routing, track project notes on a shared **Board**, and automate recurring work with **Routines**.
+- **Rooms, Board & Routines.** Chat 1-on-1 with dedicated bots, pull multiple bots into shared **Rooms** with `@mention` routing, track project notes on a shared **Board**, and let **Routines** do recurring or one-time work on schedule.
 - **Optional on-device Voice & Meetings.** Dictate into chats or Rooms and transcribe dual-channel meetings (Mic + System audio) completely offline across **75 languages** — zero per-minute cloud voice API fees, and nothing downloads unless you opt in.
 - **Local-first and private.** State lives in `~/.local/share/dingo/state.db`. The web server binds strictly to `127.0.0.1`, enforces `Host`/`Origin` + per-session editor tokens, renders dynamic text without `innerHTML`, and supports OS sandboxing (macOS Seatbelt / Linux Landlock).
 
@@ -74,6 +74,18 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
       <strong>6. Meeting Note &rarr; Summary Chat</strong><br />
       <sub>One-click summarize into a clean isolated bot chat — or attach any saved meeting note into any session with <code>@</code>.</sub><br /><br />
       <img src="assets/readme/06-meeting-chat.png" alt="Meeting Note Summary Chat" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>7. Routines on a Calendar</strong><br />
+      <sub>Run a bot every night, on weekdays or once at a set time, and see what finished, failed or was missed this week.</sub><br /><br />
+      <img src="assets/readme/07-routines.png" alt="Routines on a Calendar" />
+    </td>
+    <td width="50%" valign="top">
+      <strong>8. Files Next to the Chat</strong><br />
+      <sub>Open the Word, Excel, PDF and image files a session made, mark a place and say what should change.</sub><br /><br />
+      <img src="assets/readme/08-files.png" alt="An Excel file open next to the chat" />
     </td>
   </tr>
 </table>
@@ -171,9 +183,13 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Parallel Runs & Isolation** | Git worktree per task, per-turn rewind checkpoints, branch diff inspector, exit-`0` verification gate, manual merge queue, and `dingo pr create`. |
 | **Pack & Bot Profiles** | Dedicated bot personas (`Alpha`, `Hunter`, `Scout`, `Forge`, or custom profiles) with versioned instructions, scoped memory (global, project, bot, bot-project), and per-role fallback routing. |
 | **Rooms** | Multi-bot group chat with `@bot` / `@everyone` routing and natural voice addressing. |
-| **Board & Routines** | Shared project scratchpad and scheduled background jobs (`dingo schedule run-due`). |
+| **Board & Routines** | Shared project scratchpad, and routines on a week calendar that repeat or run once (`dingo schedule run-due`). |
+| **Questions & Assumptions** | An agent can ask you to choose and shows what each choice changes. It also lists what it decided without asking, so you can correct it. Answer in the app or in the terminal. |
+| **Files** | Preview of Word, Excel, CSV, PDF, Markdown, notebooks and images next to the chat, with notes on a cell or a paragraph that go back to the agent. |
+| **Browser testing (macOS)** | Agents open the page they build in Chrome, Chromium or Edge with an empty profile, click through it and take pictures. Off until you turn it on in Settings. It reaches only the project's own page and the local ports you allow. |
+| **Themes** | Light and dark, built-in palettes, and the color themes of your VS Code. |
 | **Composer Power Tools** | `@` autocomplete for project files and saved meeting notes, `/model`, `/caffeinate` (macOS keep-awake), `/rewind`, `/fork`, `/compact`, `/goal`, and `⌘K` instant search. |
-| **Multiple Frontends** | Native **Tauri Desktop app**, embedded **Web UI**, native **`ratatui` TUI**, and scriptable **CLI** (`--json`) all backed by the same local daemon. |
+| **Multiple Frontends** | Native **Tauri Desktop app**, embedded **Web UI**, native **`ratatui` TUI** with sessions, approvals, questions and diffs, and scriptable **CLI** (`--json`) all backed by the same local daemon. |
 
 ### What an undo changes
 
@@ -259,7 +275,7 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
 </div>
 
 - **75 local speech languages (macOS and Windows desktop app):** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
-- **Dual-channel Meeting Assistant (macOS and Windows desktop app):** Captures your microphone and remote call audio in parallel (`AVAudioEngine` and `ScreenCaptureKit` on macOS, WASAPI on Windows). When the call plays on open speakers, lines that the microphone picked up twice are dropped; macOS also cancels the echo of the built-in speakers. On Windows the call has to play on the default output device.
+- **Dual-channel Meeting Assistant (macOS and Windows desktop app):** Captures your microphone and remote call audio in parallel (`AVAudioEngine` and Core Audio on macOS 14.4 or later, `ScreenCaptureKit` before that, WASAPI on Windows). When the call plays on open speakers, lines that the microphone picked up twice are dropped; macOS also cancels the echo of the built-in speakers. On Windows the call has to play on the default output device.
 - **Speaker identification & Custom words:** Optional on-device speaker labeling (`Speaker 1`, `Speaker 2`, clickable rename across the note — 25 MB Apache-2.0 WeSpeaker model) plus custom vocabulary biasing for product names, acronyms, and teammates.
 - **One-click Summarize:** Pick any bot and launch a clean, isolated chat session pre-loaded with the meeting transcript — or attach any meeting note in any chat via `@`.
 - **Optional Read Aloud:** Local Supertonic 3 TTS for reading assistant replies aloud without cloud voice APIs. It runs in its own Python environment; Dingo downloads [uv](https://docs.astral.sh/uv/) to create it when the computer has none.
