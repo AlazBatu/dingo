@@ -54,16 +54,13 @@ impl TextInput {
         self.insert_str(ch.encode_utf8(&mut buf));
     }
 
-    /// Inserts `s` at the cursor. Line breaks become spaces because the input is one field.
+    /// Inserts `s` at the cursor. Line breaks stay; a tab becomes spaces, which a terminal can
+    /// place.
     pub(crate) fn insert_str(&mut self, s: &str) {
-        let cleaned = if s.contains(['\r', '\n']) {
-            std::borrow::Cow::Owned(s.replace(['\r', '\n'], " "))
-        } else {
-            std::borrow::Cow::Borrowed(s)
-        };
-        if cleaned.is_empty() {
-            return;
-        }
+        let cleaned = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', "    ");
         self.text.insert_str(self.cursor, &cleaned);
         self.cursor += cleaned.len();
     }
@@ -277,9 +274,18 @@ impl VisualLine {
     }
 }
 
+#[cfg(test)]
 /// Number of visual lines `text` occupies when wrapped to `width` columns.
 pub(crate) fn wrapped_line_count(text: &str, width: usize) -> usize {
     wrap_lines(text, width).len()
+}
+
+/// `text` cut into the rows it takes when wrapped to `width` columns.
+pub(crate) fn visual_lines(text: &str, width: usize) -> Vec<String> {
+    wrap_lines(text, width)
+        .iter()
+        .map(|line| text[line.start()..line.end()].to_owned())
+        .collect()
 }
 
 /// Wrapped `(row, column)` for a byte `cursor` inside `text`.

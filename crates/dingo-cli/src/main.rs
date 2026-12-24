@@ -8,7 +8,6 @@ mod isolated_home;
 mod pr_cmd;
 mod schedule_cmd;
 mod session_tools;
-mod tui;
 mod web;
 
 use std::collections::HashSet;
@@ -299,7 +298,7 @@ enum Commands {
         /// Skip the reviewer step after verification.
         #[arg(long)]
         no_review: bool,
-        /// Disable the interactive TUI and print plain structured output.
+        /// Has no effect any more: the output is always plain.
         #[arg(long)]
         no_tui: bool,
         /// Automatically merge into the target branch after verification and review pass.
@@ -1947,20 +1946,9 @@ fn handle_run(
         approval_handler: None,
     };
 
-    let use_tui = !no_tui && !json_output && io::stdout().is_terminal();
-    // Best-effort recovery for stale direct runs regardless of the TUI/plain path.
-    let _ = open_store(data_dir)?;
-
-    let record = if use_tui {
-        tui::run_with_tui(
-            data_dir.to_path_buf(),
-            options,
-            worker_model.clone(),
-            reviewer_model.clone(),
-            worker_effort,
-            reviewer_effort,
-        )?
-    } else {
+    // Accepted for scripts that were written when this command had its own window.
+    let _ = no_tui;
+    let record = {
         let store = open_store(data_dir)?;
         let worker_adapter =
             adapter_for_with_model_effort(active_worker, worker_model.as_deref(), worker_effort);

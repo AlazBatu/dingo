@@ -1,5 +1,73 @@
 use super::*;
 
+/// What stands after the last `@` of `input`, while the person still types that word.
+pub(crate) fn file_query(input: &str) -> Option<&str> {
+    let start = input.rfind(char::is_whitespace).map_or(0, |idx| {
+        idx + input[idx..].chars().next().map_or(1, char::len_utf8)
+    });
+    input[start..].strip_prefix('@')
+}
+
+/// Files that git knows or would add, so nothing it ignores. Empty outside a repository.
+pub(crate) fn list_project_files(root: &Path) -> Vec<String> {
+    const MOST: usize = 50_000;
+    let output = std::process::Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(root)
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .take(MOST)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
+/// The files that fit `query`, best first: the name starts with it, the name has it, the
+/// folder has it.
+pub(crate) fn suggest_files(input: &str, query: &str, files: &[String]) -> Vec<SlashSuggestion> {
+    let wanted = query.to_lowercase();
+    let before = &input[..input.len() - query.len()];
+    let mut found: Vec<(usize, usize, &String)> = files
+        .iter()
+        .filter_map(|path| {
+            let lower = path.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            let rank = if name.starts_with(&wanted) {
+                0
+            } else if name.contains(&wanted) {
+                1
+            } else if lower.contains(&wanted) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, path.len(), path))
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .take(30)
+        .map(|(_, _, path)| SlashSuggestion {
+            label: truncate_start(path, 44),
+            insert_text: format!("{before}{path} "),
+            description: String::new(),
+        })
+        .collect()
+}
+
 fn clean_rel_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {

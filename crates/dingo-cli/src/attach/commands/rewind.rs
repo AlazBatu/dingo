@@ -42,13 +42,6 @@ pub(crate) fn checkpoint_lines(items: &[CheckpointRecord], now_ms: i64) -> Vec<S
     lines
 }
 
-/// Warning shown while the user is asked to confirm a rewind.
-pub(crate) fn confirm_text(session_label: &str, steps: usize) -> String {
-    format!(
-        " Rewind {session_label} to checkpoint {steps}? Puts back the files changed while those turns ran, your own edits in that time included, and starts a fresh provider session. If one of them was changed since, nothing happens. Press 'y' to confirm, any other key to cancel"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,13 +90,5 @@ mod tests {
         let lines = checkpoint_lines(&[], 0);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("No checkpoints"));
-    }
-
-    #[test]
-    fn confirm_text_says_what_is_put_back() {
-        let text = confirm_text("abc123", 2);
-        assert!(text.contains("checkpoint 2"));
-        assert!(text.contains("your own edits in that time included"));
-        assert!(text.contains("'y'"));
     }
 }
