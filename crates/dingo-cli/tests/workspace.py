@@ -3138,7 +3138,11 @@ def check_first_run_with_little(page):
         expect(get("body")).not_to_contain_text("Keep Mac awake")
         page.fill("#main-input", "/caffeinate")
         page.press("#main-input", "Enter")
-        expect(get("#pane-chat")).to_contain_text("Dingo can keep only a Mac awake.")
+        expect(page.get_by_text("Dingo can keep only a Mac awake.")).to_be_visible()
+        page.fill("#main-input", "/key anthropic sk-ant-nowhere")
+        page.press("#main-input", "Enter")
+        expect(page.get_by_text("Key not saved")).to_be_visible()
+        assert last_post("/api/keys")[1]["api_key"] == "sk-ant-wizard"
         page.fill("#main-input", "/quota")
         page.press("#main-input", "Enter")
         expect(get("#settings-quota-host")).to_contain_text("What this computer used")
