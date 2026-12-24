@@ -458,9 +458,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![startup_status, retry_start])
         .on_permission_request(|_, kind| match kind {
             // The window shows only Dingo's own page, which asks for the microphone when you
-            // press the dictation button. Windows still applies its own privacy setting. The
-            // question of the web view can stay unseen and leaves the button waiting.
-            PermissionKind::Microphone if cfg!(windows) => PermissionResponse::Allow,
+            // press the dictation button. macOS and Windows still apply their own privacy
+            // setting. The web view would ask a second time, on macOS after every start, and on
+            // Windows its question can stay unseen and leave the button waiting.
+            PermissionKind::Microphone => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
         })
         .setup(move |app| {

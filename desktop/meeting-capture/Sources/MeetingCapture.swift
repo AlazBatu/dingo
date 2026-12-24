@@ -29,7 +29,7 @@ private func writePCM(_ buffer: AVAudioPCMBuffer) -> Bool {
     }
 }
 
-private func convertAndWrite(buffer: AVAudioPCMBuffer, converter: inout AVAudioConverter?, onBrokenPipe: () -> Void) {
+func convertAndWrite(buffer: AVAudioPCMBuffer, converter: inout AVAudioConverter?, onBrokenPipe: () -> Void) {
     if let sound = toMono(buffer, format: outFormat, converter: &converter), !writePCM(sound) {
         onBrokenPipe()
     }
@@ -257,7 +257,13 @@ struct MeetingCapture {
             case "mic":
                 try await runMic(stop: stop)
             case "system":
-                try await runSystem(stop: stop)
+                // Before macOS 14.4 the sound of other apps comes only with the right to record
+                // the screen, which the user has to switch on in System Settings.
+                if #available(macOS 14.4, *) {
+                    try await runSystemTap(stop: stop)
+                } else {
+                    try await runSystem(stop: stop)
+                }
             default:
                 exit(4)
             }
