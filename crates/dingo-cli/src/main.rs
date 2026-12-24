@@ -1482,12 +1482,18 @@ pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     let stderr = fs::create_dir_all(data_dir)
         .and_then(|()| fs::File::create(&log))
         .map_or_else(|_| Stdio::null(), Stdio::from);
-    let mut child = dingo_for(data_dir)?
+    let mut command = dingo_for(data_dir)?;
+    command
         .arg("serve")
         .env_remove(web::KEY_STDIN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr)
+        .stderr(stderr);
+    // Closing a terminal window ends its foreground process group. The daemon runs the
+    // agents, so it must not be in that group.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("failed to start dingo daemon: {e}"))?;
     wait_for_daemon(&mut child, &log, DAEMON_START_LIMIT, || {
