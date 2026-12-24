@@ -159,18 +159,23 @@ staged="$(mktemp "$dest_dir/.dingo.new.XXXXXX")"
 trap 'rm -rf "$tmpdir" "$staged"' EXIT HUP INT TERM
 cp "$binary" "$staged"
 chmod 755 "$staged"
+
+# Start it before it replaces a version that works. The system says itself why it cannot.
+if ! version="$("$staged" --version 2>"$tmpdir/start-error")"; then
+  cat "$tmpdir/start-error" >&2
+  if grep -q 'GLIBC_' "$tmpdir/start-error"; then
+    fail "this Linux system is older than the ones Dingo is built for (glibc 2.35, as in Ubuntu 22.04 or Debian 12); nothing was installed"
+  fi
+  fail "the downloaded dingo does not start on this computer; nothing was installed"
+fi
 mv -f "$staged" "$dest"
 
 printf 'Installed %s\n' "$dest"
-if "$dest" --version >/dev/null 2>&1; then
-  printf 'Dingo %s is ready.\n' "$("$dest" --version)"
-  case ":$PATH:" in
-    *":$dest_dir:"*) ;;
-    *)
-      printf '\nYour shell does not look in %s yet. Run this line, and add it to ~/.zshrc or ~/.bashrc:\n' "$dest_dir"
-      printf '  export PATH="%s:$PATH"\n' "$dest_dir"
-      ;;
-  esac
-else
-  printf 'Warning: %s --version failed. Check the archive and your platform.\n' "$dest" >&2
-fi
+printf 'Dingo %s is ready.\n' "$version"
+case ":$PATH:" in
+  *":$dest_dir:"*) ;;
+  *)
+    printf '\nYour shell does not look in %s yet. Run this line, and add it to ~/.zshrc or ~/.bashrc:\n' "$dest_dir"
+    printf '  export PATH="%s:$PATH"\n' "$dest_dir"
+    ;;
+esac

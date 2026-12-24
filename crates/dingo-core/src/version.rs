@@ -348,11 +348,8 @@ fn repo_from_remote(remote: &str) -> Option<String> {
 }
 
 fn fetch_endpoint(endpoint: &str) -> Result<(String, Option<String>), String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(3))
-        .timeout_write(Duration::from_secs(2))
-        .build();
+    let (connect, read) = (Duration::from_secs(2), Duration::from_secs(3));
+    let agent = crate::http::agent_builder(endpoint, connect, read).build();
     let response = agent
         .get(endpoint)
         .set("User-Agent", concat!("dingo/", env!("CARGO_PKG_VERSION")))

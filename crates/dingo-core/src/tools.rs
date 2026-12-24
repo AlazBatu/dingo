@@ -3298,8 +3298,9 @@ fn tool_web_fetch(input: &Value) -> Result<String, String> {
         return Err("web_fetch only allows http:// or https:// URLs".to_owned());
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
+    let limit = Duration::from_secs(15);
+    let agent = crate::http::agent_builder(url, limit, limit)
+        .timeout(limit)
         .build();
     let resp = agent
         .get(url)

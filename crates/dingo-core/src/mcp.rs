@@ -1004,17 +1004,17 @@ impl HttpTransport {
             })?
             .to_owned();
         Ok(Self {
+            agent: build_http_agent(&url, timeout),
             url,
             headers: cfg.headers.clone(),
             session_id: None,
-            agent: build_http_agent(timeout),
             agent_timeout: timeout,
         })
     }
 
     fn agent_for_timeout(&mut self, timeout: Duration) -> &ureq::Agent {
         if self.agent_timeout != timeout {
-            self.agent = build_http_agent(timeout);
+            self.agent = build_http_agent(&self.url, timeout);
             self.agent_timeout = timeout;
         }
         &self.agent
@@ -1256,11 +1256,8 @@ impl HttpTransport {
     }
 }
 
-fn build_http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(timeout)
-        .build()
+fn build_http_agent(url: &str, timeout: Duration) -> ureq::Agent {
+    crate::http::agent_builder(url, Duration::from_secs(10), timeout).build()
 }
 
 fn is_ureq_timeout(transport: &ureq::Transport) -> bool {

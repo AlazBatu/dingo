@@ -4,8 +4,6 @@ use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,8 +20,11 @@ use crate::antigravity_client::{
     resolve_base_url, select_default_model, DEFAULT_HTTP_CONNECT_SECS, DEFAULT_HTTP_READ_SECS,
 };
 use crate::config::EffortLevel;
-#[cfg(target_os = "macos")]
-use crate::process::{run_command_capture, RunCommandOptions};
+use crate::key_store::read_keychain;
+pub use crate::key_store::{
+    delete_provider_api_key, key_store_name, read_provider_api_key, write_provider_api_key,
+    API_KEY_KEYCHAIN_SERVICE,
+};
 use crate::tools::{anthropic_tool_schemas, execute_tool, gemini_tool_schemas};
 
 const CLAUDE_OAUTH_BETA: &str = "claude-code-20250219,oauth-2025-04-20,context-1m-2025-08-07,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,effort-2025-11-24,extended-cache-ttl-2025-04-11";
@@ -34,6 +35,7 @@ const CLAUDE_BILLING_SYSTEM_BLOCK: &str =
 const CLAUDE_METADATA_USER_ID: &str = "{\"session_source\":\"sdk-cli\"}";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_REFRESH_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+const GOOGLE_REFRESH_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 /// Extra model round-trips allowed past the tool-call budget so the model can read the
 /// "budget reached" error and write a final summary instead of being cut off mid-task.
@@ -76,7 +78,7 @@ pub enum ProviderError {
     #[error("cannot parse stored credentials: {0}")]
     CredentialParse(String),
 
-    #[error("keychain access failed: {0}")]
+    #[error("key store access failed: {0}")]
     Keychain(String),
 
     #[error("I/O error: {0}")]
@@ -107,144 +109,6 @@ fn now_ms() -> i64 {
             .as_millis(),
     )
     .unwrap_or(i64::MAX)
-}
-
-/// Keychain service name used to store user-supplied provider API keys.
-pub const API_KEY_KEYCHAIN_SERVICE: &str = "dingo-api-key";
-
-fn read_keychain(service: &str, account: Option<&str>) -> Result<String, ProviderError> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (service, account);
-        Err(ProviderError::Keychain(
-            "OS keychain lookup is only supported on macOS; set the API key via environment variable or config file"
-                .to_owned(),
-        ))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("security");
-        cmd.args(["find-generic-password", "-s", service, "-w"]);
-        if let Some(account) = account {
-            cmd.args(["-a", account]);
-        }
-        let opts = RunCommandOptions {
-            wall_timeout: Some(Duration::from_secs(10)),
-            ..RunCommandOptions::default()
-        };
-        let output = run_command_capture(cmd, &opts, None)?;
-        if output.timed_out {
-            return Err(ProviderError::Keychain(
-                "security keychain lookup timed out".to_owned(),
-            ));
-        }
-        if !output.success() {
-            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
-        }
-        Ok(output.stdout.trim().to_owned())
-    }
-}
-
-/// Reads a provider API key stored in macOS Keychain under [`API_KEY_KEYCHAIN_SERVICE`].
-pub fn read_provider_api_key(provider: &str) -> Option<String> {
-    let account = provider.trim().to_ascii_lowercase();
-    if account.is_empty() {
-        return None;
-    }
-    read_keychain(API_KEY_KEYCHAIN_SERVICE, Some(&account))
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-/// Stores or updates a provider API key in macOS Keychain under [`API_KEY_KEYCHAIN_SERVICE`].
-pub fn write_provider_api_key(provider: &str, api_key: &str) -> Result<(), ProviderError> {
-    let account = provider.trim().to_ascii_lowercase();
-    let secret = api_key.trim();
-    if account.is_empty() || secret.is_empty() {
-        return Err(ProviderError::Keychain(
-            "provider and api key must not be empty".to_owned(),
-        ));
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (account, secret);
-        Err(ProviderError::Keychain(
-            "OS keychain is only supported on macOS; use an environment variable instead"
-                .to_owned(),
-        ))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("security");
-        cmd.args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            API_KEY_KEYCHAIN_SERVICE,
-            "-a",
-            &account,
-            "-w",
-            secret,
-        ]);
-        let opts = RunCommandOptions {
-            wall_timeout: Some(Duration::from_secs(10)),
-            ..RunCommandOptions::default()
-        };
-        let output = run_command_capture(cmd, &opts, None)?;
-        if output.timed_out {
-            return Err(ProviderError::Keychain(
-                "security keychain write timed out".to_owned(),
-            ));
-        }
-        if !output.success() {
-            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
-        }
-        Ok(())
-    }
-}
-
-/// Removes a stored provider API key from macOS Keychain.
-pub fn delete_provider_api_key(provider: &str) -> Result<(), ProviderError> {
-    let account = provider.trim().to_ascii_lowercase();
-    if account.is_empty() {
-        return Err(ProviderError::Keychain(
-            "provider must not be empty".to_owned(),
-        ));
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = account;
-        Err(ProviderError::Keychain(
-            "OS keychain is only supported on macOS; use an environment variable instead"
-                .to_owned(),
-        ))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("security");
-        cmd.args([
-            "delete-generic-password",
-            "-s",
-            API_KEY_KEYCHAIN_SERVICE,
-            "-a",
-            &account,
-        ]);
-        let opts = RunCommandOptions {
-            wall_timeout: Some(Duration::from_secs(10)),
-            ..RunCommandOptions::default()
-        };
-        let output = run_command_capture(cmd, &opts, None)?;
-        if output.timed_out {
-            return Err(ProviderError::Keychain(
-                "security keychain delete timed out".to_owned(),
-            ));
-        }
-        if !output.success() {
-            return Err(ProviderError::Keychain(output.stderr.trim().to_owned()));
-        }
-        Ok(())
-    }
 }
 
 fn read_claude_credentials() -> Result<StoredTokens, ProviderError> {
@@ -282,7 +146,7 @@ static CLAUDE_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ANTIGRAVITY_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Atomically writes a secret token file with `0600` file permissions and `0700` parent dir.
-fn write_secret_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_secret_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -345,7 +209,7 @@ fn refresh_claude_tokens(tokens: &StoredTokens) -> Result<StoredTokens, Provider
         "grant_type=refresh_token&refresh_token={}&client_id={}",
         tokens.refresh_token, CLAUDE_OAUTH_CLIENT_ID
     );
-    let agent = http_agent(DEFAULT_HTTP_CONNECT_SECS, 30);
+    let agent = http_agent(CLAUDE_REFRESH_URL, DEFAULT_HTTP_CONNECT_SECS, 30);
     let response = agent
         .post(CLAUDE_REFRESH_URL)
         .set("content-type", "application/x-www-form-urlencoded")
@@ -444,15 +308,18 @@ pub fn resolve_claude_tokens() -> Result<StoredTokens, ProviderError> {
     Ok(tokens)
 }
 
-/// Lists the models this account can use, with the API key or subscription token that is
-/// already configured.
-pub(crate) fn fetch_claude_models() -> Result<Value, AdapterError> {
-    let api_key = env::var("ANTHROPIC_API_KEY")
+fn anthropic_api_key() -> Option<String> {
+    env::var("ANTHROPIC_API_KEY")
         .ok()
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
-        .or_else(|| read_provider_api_key("anthropic"));
-    let auth = match api_key {
+        .or_else(|| read_provider_api_key("anthropic"))
+}
+
+/// Lists the models this account can use, with the API key or subscription token that is
+/// already configured.
+pub(crate) fn fetch_claude_models() -> Result<Value, AdapterError> {
+    let auth = match anthropic_api_key() {
         Some(key) => vec![("x-api-key", key)],
         None => {
             let tokens = resolve_claude_tokens()
@@ -470,7 +337,7 @@ fn fetch_claude_models_from(
     base_url: &str,
     auth: &[(&str, String)],
 ) -> Result<Value, AdapterError> {
-    let mut request = http_agent(3, 5)
+    let mut request = http_agent(base_url, 3, 5)
         .get(&format!("{base_url}/v1/models?limit=1000"))
         .set("anthropic-version", CLAUDE_API_VERSION);
     for (name, value) in auth {
@@ -641,14 +508,14 @@ fn refresh_antigravity_tokens(
         ANTIGRAVITY_OAUTH_CLIENTS.to_vec()
     };
 
-    let agent = http_agent(DEFAULT_HTTP_CONNECT_SECS, 30);
+    let agent = http_agent(GOOGLE_REFRESH_URL, DEFAULT_HTTP_CONNECT_SECS, 30);
     for (client_id, client_secret) in candidates {
         let body = format!(
             "grant_type=refresh_token&refresh_token={}&client_id={}&client_secret={}",
             tokens.refresh_token, client_id, client_secret
         );
         let response = match agent
-            .post("https://oauth2.googleapis.com/token")
+            .post(GOOGLE_REFRESH_URL)
             .set("content-type", "application/x-www-form-urlencoded")
             .send_string(&body)
         {
@@ -1146,18 +1013,14 @@ impl ClaudeOauthAdapter {
             body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
         }
 
-        let agent = http_agent(self.http_connect_secs, self.http_read_secs);
+        let agent = http_agent(&base_url, self.http_connect_secs, self.http_read_secs);
         let response = if self.api_key_mode {
-            let api_key = env::var("ANTHROPIC_API_KEY")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| AdapterError::ProcessFailed {
-                    binary: "anthropic".to_owned(),
-                    exit_code: None,
-                    stderr: "missing API key: set environment variable ANTHROPIC_API_KEY"
-                        .to_owned(),
-                })?;
+            let api_key = anthropic_api_key().ok_or_else(|| AdapterError::ProcessFailed {
+                binary: "anthropic".to_owned(),
+                exit_code: None,
+                stderr: "missing API key: set ANTHROPIC_API_KEY or run /key anthropic <api-key>"
+                    .to_owned(),
+            })?;
             let url = format!("{base_url}/v1/messages");
             agent
                 .post(&url)
@@ -1689,7 +1552,7 @@ impl CliAdapter for AntigravityAdapter {
 
         let token = self.token()?;
         let base_url = self.base_url();
-        let agent = http_agent(self.http_connect_secs, self.http_read_secs);
+        let agent = http_agent(&base_url, self.http_connect_secs, self.http_read_secs);
         let project_id = self.resolve_project_id(&agent, &base_url, &token);
         let model = self.discover_model(&agent, &base_url, &token, project_id.as_deref())?;
 

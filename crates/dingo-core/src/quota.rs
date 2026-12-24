@@ -253,7 +253,7 @@ fn fetch_opencode_go_windows() -> Result<Vec<QuotaWindow>, String> {
     let Some(key) = user_home_dir().as_deref().and_then(opencode_go_key) else {
         return Ok(Vec::new());
     };
-    let payload: Value = quota_http_agent()
+    let payload: Value = quota_http_agent(OPENCODE_GO_USAGE_URL)
         .get(OPENCODE_GO_USAGE_URL)
         .set("authorization", &format!("Bearer {key}"))
         .set("accept", "application/json")
@@ -297,8 +297,8 @@ pub fn parse_opencode_stats_output(raw: &str) -> Option<String> {
     }
 }
 
-fn quota_http_agent() -> ureq::Agent {
-    antigravity_client::http_agent(5, 6)
+fn quota_http_agent(url: &str) -> ureq::Agent {
+    antigravity_client::http_agent(url, 5, 6)
 }
 
 fn cli_discovery_options() -> RunCommandOptions {
@@ -351,8 +351,8 @@ fn fetch_antigravity_status(
         }
     };
 
-    let agent = quota_http_agent();
     let base_url = antigravity_client::resolve_base_url(None);
+    let agent = quota_http_agent(&base_url);
     let project_id = antigravity_client::discover_project_id(&agent, &base_url, &token);
 
     match antigravity_client::fetch_available_models(
@@ -458,7 +458,7 @@ fn fetch_claude_status(
         };
     };
 
-    let agent = quota_http_agent();
+    let agent = quota_http_agent(CLAUDE_USAGE_URL);
     match agent
         .get(CLAUDE_USAGE_URL)
         .set("authorization", &format!("Bearer {access_token}"))
