@@ -40,6 +40,19 @@ function Get-VerifiedFile([string] $Uri, [string] $Path, [string] $Sha256) {
     Write-Host "Verified SHA-256 $actual"
 }
 
+# Starts a program and returns what it prints. The builds are not signed yet, and some companies
+# let Windows block such programs. That is for their IT department to decide, not for this script.
+function Invoke-NewProgram([string] $Path, [string] $Argument, [string] $Consequence) {
+    try {
+        $output = & $Path $Argument
+        if ($LASTEXITCODE -eq 0) { return $output }
+        $why = "it exited with code $LASTEXITCODE"
+    } catch {
+        $why = $_.Exception.Message
+    }
+    throw "dingo-install: Windows did not run the new program ($why). $Consequence If your company manages this computer, its security software may have blocked it: ask your IT department to allow Dingo $Version."
+}
+
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("dingo-install-{0}" -f [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
@@ -142,6 +155,29 @@ try {
     $dest = Join-Path $destDir 'dingo.exe'
     $staged = Join-Path $destDir (".dingo.new.{0}.exe" -f [System.Guid]::NewGuid().ToString('N'))
     Copy-Item -LiteralPath $binary.FullName -Destination $staged -Force
+    # The program that works stays until the new one has shown that it runs here.
+    try {
+        $ver = Invoke-NewProgram $staged '--version' 'Nothing was changed.'
+
+        # The app before the command line tool: if its installer fails, both stay as they were.
+        if ($installApp) {
+            Write-Host 'Installing the desktop app...'
+            try {
+                $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+            } catch {
+                throw "dingo-install: Windows did not run the installer of the desktop app ($($_.Exception.Message)). Nothing was changed. If your company manages this computer, ask your IT department to allow Dingo $Version."
+            }
+            $app = Join-Path $appDir 'dingo-desktop.exe'
+            if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $app)) {
+                throw "dingo-install: the desktop app was not installed (exit code $($process.ExitCode)). Download it from $BaseUrl/tag/v$Version"
+            }
+            Write-Host "Installed the desktop app: $app"
+        }
+    } catch {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        throw
+    }
+
     # A running dingo.exe cannot be overwritten, but it can be renamed. The next install
     # deletes what is left of it.
     Get-ChildItem -Path $destDir -Filter '.dingo.old.*.exe' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -172,23 +208,10 @@ try {
         Write-Host "Added $destDir to your User PATH (restart open terminals to pick it up)."
     }
 
-    $ver = & $dest --version
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "$dest --version exited with code $LASTEXITCODE"
-    }
-
+    Write-Host ''
     if ($installApp) {
-        Write-Host 'Installing the desktop app...'
-        $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-        $app = Join-Path $appDir 'dingo-desktop.exe'
-        if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $app)) {
-            throw "dingo-install: the desktop app was not installed (exit code $($process.ExitCode)). Download it from $BaseUrl/tag/v$Version"
-        }
-        Write-Host "Installed the desktop app: $app"
-        Write-Host ''
         Write-Host "$ver is ready. Open Dingo from the Start menu, or run 'dingo' in a project folder."
     } else {
-        Write-Host ''
         Write-Host "$ver is ready. This is the command line tool. Run 'dingo web' in a project folder to open it in the browser."
         Write-Host "Desktop app: $BaseUrl"
     }
