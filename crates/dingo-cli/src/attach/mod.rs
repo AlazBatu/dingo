@@ -32,6 +32,7 @@ mod approvals;
 mod changes;
 mod clipboard;
 mod commands;
+mod decisions;
 mod filerefs;
 mod input;
 mod keys;
@@ -55,6 +56,7 @@ pub(crate) use self::approvals::*;
 pub(crate) use self::changes::*;
 pub(crate) use self::clipboard::*;
 pub(crate) use self::commands::*;
+pub(crate) use self::decisions::*;
 pub(crate) use self::filerefs::*;
 pub(crate) use self::input::*;
 pub(crate) use self::keys::*;
@@ -188,6 +190,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
         state.receive_pages();
         if last_refresh.elapsed() >= Duration::from_secs(2) {
             state.refresh_live_page();
+            state.load_questions();
             last_refresh = Instant::now();
         }
 
@@ -273,6 +276,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                 Event::Paste(text) => {
                     state.dirty = true;
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let on_chat = state.screen == Screen::Chat && state.question.is_none();
                     let one_line = || text.replace('\n', " ");
                     if state.login.is_some() {
                         login_paste(&mut state, &one_line());
@@ -286,6 +290,8 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                         .and_then(|page| page.form.as_mut())
                     {
                         form.fields[form.at].input.insert_str(&text);
+                    } else if let Some(note) = state.note_input().filter(|_| on_chat) {
+                        note.insert_str(&text);
                     } else if state.question.is_none() {
                         state.history_idx = None;
                         state.input_buf.insert_str(&text);
