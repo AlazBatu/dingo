@@ -17,7 +17,7 @@ Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel
 
 <br />
 
-<img src="assets/readme/dingo-tour.gif" alt="Screen recording of Dingo: a request is typed, Alpha hands it to four agents, the map shows them working, an Excel file is opened and marked, then the routines calendar and a live meeting" width="960" />
+<img src="assets/readme/dingo-tour.webp" alt="Screen recording of Dingo in six scenes: a request is typed, Alpha hands it to four agents, the map shows them working, an Excel file is opened and marked, then the routines calendar and a live meeting" width="960" />
 
 <sub><i>One request, four agents in parallel, the file they made, the routines of the week and a live meeting. Recorded with demo data; the waiting is shortened.</i></sub>
 
