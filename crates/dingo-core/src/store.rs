@@ -23,7 +23,7 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 22;
+const CURRENT_SCHEMA_VERSION: i32 = 23;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -4196,6 +4196,12 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_writer (dingo_version TEXT NOT NULL)")?;
         set_user_version(&tx, 22)?;
     }
+    if version < 23 {
+        if !table_columns(&tx, "routines")?.contains("at") {
+            tx.execute("ALTER TABLE routines ADD COLUMN at INTEGER", [])?;
+        }
+        set_user_version(&tx, 23)?;
+    }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
     tx.execute(
@@ -4738,7 +4744,10 @@ pub(crate) mod tests {
             let result=db.alpha_routine(id,serde_json::json!({"name":"review","bot":"hunter","prompt":"look","cron":"0 9 * * *"}));
             assert_eq!(result.is_ok(), id == "a");
         }
-        assert_eq!(db.routines().unwrap()["routines"][0]["author"], "alpha");
+        assert_eq!(db.routines(None).unwrap()["routines"][0]["author"], "alpha");
+        db.alpha_routine("a", serde_json::json!({"name":"once","bot":"hunter","prompt":"look","at":"2999-01-31T09:00"}))
+            .unwrap();
+        assert!(db.routines(None).unwrap()["routines"][0]["at"].is_i64());
     }
 
     pub(crate) fn sample_run(id: &str, created_at_ms: i64) -> RunRecord {
