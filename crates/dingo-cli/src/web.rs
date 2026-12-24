@@ -61,7 +61,7 @@ use dingo_core::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
     resolve_skill_groups, save_project_skill_preferences, skill_scope, SkillPreferences,
 };
-use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus};
+use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus, SqliteStore};
 #[cfg(test)]
 use dingo_core::transport::LocalListener;
 use dingo_core::transport::LocalStream;
@@ -550,6 +550,69 @@ fn handle_connection(
         }
         ("POST", Route::Approve(req_id)) => {
             let (status, body) = api_approve(data_dir, &req_id, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("GET", Route::RunFiles(id)) => {
+            let listed = session_files_store(data_dir, &id)
+                .and_then(|(store, run)| crate::preview::list(&store, &run));
+            respond_result(&mut stream, listed);
+        }
+        ("GET" | "POST", Route::RunFile(id)) => {
+            let edit = (request.method == "POST").then_some(request.body.as_str());
+            respond_result(
+                &mut stream,
+                api_run_file(data_dir, &id, &request.query, edit),
+            );
+        }
+        ("GET", Route::RunFileRaw(id)) => {
+            let bytes = run_file(data_dir, &id, &request.query).and_then(|(run, path)| {
+                if query_param(&request.query, "before").is_some() {
+                    crate::preview::before(&run, &path)
+                } else {
+                    crate::preview::media(&path)
+                }
+            });
+            match bytes {
+                Ok((content_type, bytes)) => {
+                    respond_bytes(&mut stream, 200, "OK", content_type, &bytes)
+                }
+                Err(err) => respond_json(&mut stream, 400, &json_error(&err)),
+            }
+        }
+        ("POST", Route::RunFileReveal(id)) => {
+            let shown = run_file(data_dir, &id, &request.query)
+                .and_then(|(_, path)| meetings::show_file(&path));
+            respond_result(
+                &mut stream,
+                shown.map(|()| serde_json::json!({ "ok": true })),
+            );
+        }
+        ("GET" | "POST", Route::Themes) => {
+            let home = dingo_core::config::user_home_dir().unwrap_or_default();
+            let found = if request.method == "POST" {
+                crate::vscode_themes::from_text(&request.body)
+            } else if let Some(label) = query_param(&request.query, "label") {
+                crate::vscode_themes::read(&home, &label)
+            } else {
+                Ok(crate::vscode_themes::list(&home))
+            };
+            respond_result(&mut stream, found);
+        }
+        ("GET", Route::Load) => respond_result(&mut stream, crate::load::read()),
+        ("GET", Route::SkillsUsage) => {
+            respond_result(&mut stream, api_skills_usage(data_dir, &request.query));
+        }
+        ("GET", Route::Decisions) => {
+            let (status, body) = api_decisions(data_dir, &request.query);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::Decision(id)) => {
+            let (status, body) = api_reply_decision(data_dir, id, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("GET" | "POST", Route::Features) => {
+            let change = (request.method == "POST").then_some(request.body.as_str());
+            let (status, body) = api_features(data_dir, &request.query, change);
             respond_json(&mut stream, status, &body);
         }
         ("POST", Route::Attachments(run_id)) => {
@@ -1083,11 +1146,13 @@ fn read_request_body(
     Ok(())
 }
 
-/// Attachment routes accept raw image bodies up to 10 MiB; everything else is JSON-sized.
+/// Attachment and file routes accept bodies up to 10 MiB; everything else is JSON-sized.
 /// The routes that need no key take no body, so nobody can make the server wait for one.
 fn body_limit_for(route: &Route) -> usize {
     match route {
-        Route::Attachments(_) | Route::DraftAttachment => MAX_ATTACHMENT_BODY_BYTES,
+        Route::Attachments(_) | Route::DraftAttachment | Route::RunFile(_) => {
+            MAX_ATTACHMENT_BODY_BYTES
+        }
         public if is_public(public) => 0,
         _ => MAX_BODY_BYTES,
     }
@@ -1234,10 +1299,20 @@ enum Route {
     Endpoints,
     Bots,
     Board,
+    Decisions,
+    Decision(i64),
+    RunFiles(String),
+    RunFile(String),
+    RunFileRaw(String),
+    RunFileReveal(String),
+    Features,
+    Load,
+    Themes,
     Rooms,
     Routines,
     SkillsDelete,
     SkillsRecommend,
+    SkillsUsage,
     SkillsCandidates,
     SkillsCandidatesApprove,
     SkillsCandidatesReject,
@@ -1289,8 +1364,16 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/routines", |_| Some(Route::Routines)),
     ("/api/rooms", |_| Some(Route::Rooms)),
     ("/api/board", |_| Some(Route::Board)),
+    ("/api/decisions", |_| Some(Route::Decisions)),
+    ("/api/decisions/:id", |p| {
+        p[0].parse().ok().map(Route::Decision)
+    }),
+    ("/api/features", |_| Some(Route::Features)),
+    ("/api/themes", |_| Some(Route::Themes)),
+    ("/api/load", |_| Some(Route::Load)),
     ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
     ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
+    ("/api/skills/usage", |_| Some(Route::SkillsUsage)),
     ("/api/skills/candidates", |_| Some(Route::SkillsCandidates)),
     ("/api/skills/candidates/approve", |_| {
         Some(Route::SkillsCandidatesApprove)
@@ -1421,6 +1504,18 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     }),
     ("/api/runs/:id/delete", |p| {
         Some(Route::Delete(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/files", |p| {
+        Some(Route::RunFiles(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/file", |p| {
+        Some(Route::RunFile(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/file/raw", |p| {
+        Some(Route::RunFileRaw(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/file/reveal", |p| {
+        Some(Route::RunFileReveal(p[0].to_owned()))
     }),
     ("/api/runs/:id/inbox", |p| {
         Some(Route::Inbox(p[0].to_owned()))
@@ -1817,6 +1912,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
         "expired_approvals": expired_approvals,
+        "waiting_decisions": read_decisions(data_dir, "").unwrap_or_default(),
     })
     .to_string()
 }
@@ -4627,6 +4723,176 @@ fn api_approve(data_dir: &Path, request_id: &str, body: &str) -> (u16, String) {
     }
 }
 
+fn respond_result(stream: &mut TcpStream, result: Result<serde_json::Value, String>) {
+    match result {
+        Ok(body) => respond_json(stream, 200, &body.to_string()),
+        Err(err) => respond_json(stream, 400, &json_error(&err)),
+    }
+}
+
+fn session_files_store(data_dir: &Path, id: &str) -> Result<(SqliteStore, RunRecord), String> {
+    use dingo_core::{features, store::canonical_project_key};
+    let run = resolve_run(data_dir, id)?;
+    let on = features::Features::load(data_dir)
+        .map_err(|e| e.to_string())?
+        .enabled(
+            features::FILES,
+            Some(&canonical_project_key(&run.project_root)),
+        );
+    if !on {
+        return Err("File preview is off. Turn it on in Settings, Features.".into());
+    }
+    Ok((crate::open_store(data_dir)?, run))
+}
+
+/// The file `path` names in the query, if the session may show it.
+fn run_file(data_dir: &Path, id: &str, query: &str) -> Result<(RunRecord, PathBuf), String> {
+    let (store, run) = session_files_store(data_dir, id)?;
+    let named = query_param(query, "path").ok_or("missing path")?;
+    let path = crate::preview::open_path(&store, &run, &named)?;
+    Ok((run, path))
+}
+
+fn api_run_file(
+    data_dir: &Path,
+    id: &str,
+    query: &str,
+    edit: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let (run, path) = run_file(data_dir, id, query)?;
+    let editable = crate::preview::may_edit(&run, &path);
+    if let Some(body) = edit {
+        if !editable {
+            return Err(
+                "This file is outside the session's folder. Ask the agent to change it.".into(),
+            );
+        }
+        let edit: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        let (Some(text), Some(seen)) = (edit["text"].as_str(), edit["version"].as_str()) else {
+            return Err("missing text or version".into());
+        };
+        let version = crate::preview::save(&path, text, seen)?;
+        return Ok(serde_json::json!({ "ok": true, "version": version }));
+    }
+    let count = |name| {
+        query_param(query, name)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let mut shown = crate::preview::show(&path, count("part"), count("from"))?;
+    if !editable {
+        shown["editable"] = serde_json::json!(false);
+    }
+    shown["path"] = serde_json::json!(path);
+    Ok(shown)
+}
+
+/// What the last `days` days used, and what each skill costs: `listed` tokens in every
+/// session that offers it, `loaded` tokens when an agent reads it.
+fn api_skills_usage(data_dir: &Path, query: &str) -> Result<serde_json::Value, String> {
+    use dingo_core::{skill_usage, skills};
+    let days = query_param(query, "days")
+        .and_then(|d| d.parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 365);
+    let since = dingo_core::store::now_ms() - days * 86_400_000;
+    let project = query_param(query, "project_root").filter(|p| !p.trim().is_empty());
+    let usage = skill_usage::read(&crate::open_store(data_dir)?, since, project.as_deref())
+        .map_err(|e| e.to_string())?;
+    let root = project.map_or_else(current_cwd, PathBuf::from);
+    let costs: serde_json::Map<String, serde_json::Value> = discover_skills(&root)
+        .into_iter()
+        .map(|skill| {
+            let size = std::fs::metadata(&skill.path).map(|m| m.len()).unwrap_or(0);
+            let line = skills::format_skills_catalog(std::slice::from_ref(&skill), 1);
+            (
+                skill.name.to_ascii_lowercase(),
+                serde_json::json!({ "listed": line.chars().count() / 4, "loaded": size / 4 }),
+            )
+        })
+        .collect();
+    let mut servers: Vec<String> = discover_mcp_servers(&root)
+        .into_iter()
+        .filter(|(_, cfg)| !cfg.disabled)
+        .map(|(name, _)| name)
+        .collect();
+    servers.sort();
+    Ok(serde_json::json!({ "days": days, "usage": usage, "costs": costs, "servers": servers }))
+}
+
+/// Decisions of one session (`run_id`), the settled ones of a project (`project_root`), or
+/// everything that waits for the user.
+fn read_decisions(data_dir: &Path, query: &str) -> Result<Vec<serde_json::Value>, String> {
+    let store = crate::open_store(data_dir)?;
+    let mut rows = match (
+        query_param(query, "run_id"),
+        query_param(query, "project_root"),
+    ) {
+        (Some(run), _) => store.run_decisions(&resolve_run(data_dir, &run)?.id),
+        (None, Some(root)) => store.settled_decisions(Path::new(&root)),
+        (None, None) => store.waiting_decisions(),
+    }
+    .map_err(|e| e.to_string())?;
+    for row in &mut rows {
+        let id = row["run_id"].as_str().unwrap_or_default().to_owned();
+        if let Ok(Some(run)) = store.get_run(&id) {
+            row["owner"] = serde_json::json!({
+                "name": run.display_name(), "project_root": run.project_root,
+                "role": run.role_name, "can_try_both": run.bot_id.as_deref() == Some("alpha")
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn api_decisions(data_dir: &Path, query: &str) -> (u16, String) {
+    match read_decisions(data_dir, query) {
+        Ok(rows) => (200, serde_json::json!({ "decisions": rows }).to_string()),
+        Err(err) => (400, json_error(&err)),
+    }
+}
+
+fn api_reply_decision(data_dir: &Path, id: i64, body: &str) -> (u16, String) {
+    let reply = match serde_json::from_str(body) {
+        Ok(reply) => reply,
+        Err(err) => return (400, json_error(&err.to_string())),
+    };
+    match daemon_call(
+        data_dir,
+        ClientRequest::ReplyDecision { id, reply },
+        Duration::from_secs(5),
+    ) {
+        Ok(_) => (200, serde_json::json!({ "ok": true }).to_string()),
+        Err(err) => (400, json_error(&err)),
+    }
+}
+
+fn api_features(data_dir: &Path, query: &str, change: Option<&str>) -> (u16, String) {
+    use dingo_core::features::{Change, Features};
+    let project = query_param(query, "project_root")
+        .filter(|s| !s.trim().is_empty())
+        .map(|root| dingo_core::store::canonical_project_key(Path::new(&root)));
+    let run = || -> Result<String, String> {
+        let mut features = Features::load(data_dir).map_err(|e| {
+            format!(
+                "{} cannot be read: {e}",
+                data_dir.join("features.json").display()
+            )
+        })?;
+        if let Some(body) = change {
+            let mut change: Change = serde_json::from_str(body).map_err(|e| e.to_string())?;
+            change.project = project.clone();
+            features.change(&change)?;
+            features.save(data_dir).map_err(|e| e.to_string())?;
+        }
+        Ok(features.describe(project.as_deref()).to_string())
+    };
+    match run() {
+        Ok(body) => (200, body),
+        Err(err) => (400, json_error(&err)),
+    }
+}
+
 fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
@@ -7070,6 +7336,70 @@ mod tests {
     }
 
     #[test]
+    fn a_session_shows_its_own_files_and_no_others() {
+        let dir = temp_data_dir("run-files");
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        for name in ["notes.md", ".git/config.md", "../private.md", "../named.md"] {
+            std::fs::write(project.join(name), "text").unwrap();
+        }
+        let store = crate::open_store(&dir).unwrap();
+        let mut run = make_run();
+        run.id = "run-1".into();
+        run.worktree_path = None;
+        run.project_root = project.clone();
+        store.insert_run(&run).unwrap();
+        let named = dir.join("named.md");
+        let input = serde_json::json!({ "file_path": named });
+        let call = dingo_core::adapter::AgentEvent::ToolCall {
+            name: "Read".into(),
+            input,
+        };
+        store.append_event("run-1", 1, "alpha", &call).unwrap();
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let origin = format!("http://{host}");
+        let get = |path: &str| raw_request(addr, &host, &format!("/api/runs/run-1/{path}"));
+
+        let listed = json_body(&get("files"));
+        assert_eq!(
+            listed["files"].as_array().map(Vec::len),
+            Some(1),
+            "{listed}"
+        );
+        // A file elsewhere that the session named can be read, never written.
+        let outside = format!("file?path={}", named.display());
+        assert_eq!(json_body(&get(&outside))["editable"], false);
+        let edit =
+            serde_json::json!({"text": "x", "version": json_body(&get(&outside))["version"]});
+        let url = format!("/api/runs/run-1/{outside}");
+        let reply = raw_post(addr, &host, Some(&origin), &url, &edit.to_string());
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        let private = dir.join("private.md");
+        for refused in ["../private.md", ".git/config.md", private.to_str().unwrap()] {
+            let reply = get(&format!("file?path={refused}"));
+            assert!(reply.starts_with("HTTP/1.1 400"), "{refused}: {reply}");
+        }
+
+        let opened = json_body(&get("file?path=notes.md"));
+        assert_eq!(opened["text"], "text");
+        let edit = serde_json::json!({"text": "better", "version": opened["version"]}).to_string();
+        let url = "/api/runs/run-1/file?path=notes.md";
+        assert!(raw_post(addr, &host, Some(&origin), url, &edit).starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            std::fs::read_to_string(project.join("notes.md")).unwrap(),
+            "better"
+        );
+        // The same edit again was made on a text that is gone.
+        assert!(raw_post(addr, &host, Some(&origin), url, &edit).starts_with("HTTP/1.1 400"));
+
+        let off = r#"{"id":"files","enabled":false}"#;
+        raw_post(addr, &host, Some(&origin), "/api/features", off);
+        assert!(get("files").starts_with("HTTP/1.1 400"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn api_inbox_and_steer_roundtrip_over_tcp() {
         let dir = temp_data_dir("inbox-steer");
         let addr = start_server(&dir);
@@ -7339,7 +7669,13 @@ mod tests {
             let path = pattern
                 .split('/')
                 .map(|segment| match segment {
-                    ":id" if pattern.starts_with("/api/memory/") => "1",
+                    ":id"
+                        if ["/api/memory/", "/api/decisions/"]
+                            .iter()
+                            .any(|p| pattern.starts_with(p)) =>
+                    {
+                        "1"
+                    }
                     ":id" => "run12345",
                     param if param.starts_with(':') => "sample",
                     fixed => fixed,

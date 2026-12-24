@@ -38,6 +38,7 @@ Elevation is a token, declared once per element: `--control` for buttons, `--sha
 - `--text` for what matters, `--text-2` for body, `--muted` for support, `--faint` for captions. All four reach 4.5:1 on desk, sheet and card in both themes.
 - `--accent` fills the one main action. `--accent-text` is teal as text: links and work in progress. `--focus` is the keyboard ring. A button is lit from above, so its label has to reach 4.5:1 on the lighter top edge too, also under the pointer.
 - `--amber` means something waits for the person: an approval, a branch ready to merge, a limit that runs low. It is a state, never a button.
+- A palette from Settings replaces the token values, never the tokens. It names eleven colors and `tonesOf()` works out the rest, moving a text color until it reaches 4.5:1. Never use a palette's color directly.
 - Red means failure or destruction, green means success. Never decoration. Green leans to yellow so that it does not read as teal.
 - Color never carries meaning alone. Pair it with a word or a drawn icon.
 - An error is a calm card with a red icon and normal text. It is not a red wall.
@@ -73,6 +74,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | A minor action in a row | `.quiet-btn`, or an action that appears on hover and on focus | Three buttons on every row |
 | An icon action | `iconButton(cls, name)` with an `aria-label` | `×`, `▾` or an emoji typed as text |
 | One of a few options | `.segmented` or `.tabs` | An underline, or loose chips |
+| A choice that changes what gets built | `.choice` cards with what each one leads to, and a `.diagram` when places or links change | A bare list of labels |
 | On or off | `.switch`, applied at once | A checkbox with a Save button |
 | Text or a choice | A plain `input`, `select` or `textarea` in a `.field` | A new field style for one page |
 | A short list of choices | `.menu-pop` or `.pop` | A window |
