@@ -1,5 +1,14 @@
 # Dingo Agent Instructions
 
+## Desktop Only, No Phones
+
+Dingo is a desktop app for macOS, Windows and Linux. **The smallest window is 900 × 600** (`minWidth` and `minHeight` in `desktop/tauri.conf.json`).
+
+- Do not design, build, test, screenshot or review anything narrower than 900. No 320, 375, 390 or 768, no phone or tablet view, no touch layout.
+- Look at a screen at two widths: 1360 and 900.
+- Do not report a problem that shows only below 900. Old styles for narrow windows may stay where they are; do not extend them.
+- The website in `website/` is the exception: people do open it on a phone.
+
 ## Installing a Local Release Build (macOS Apple Silicon)
 
 Never overwrite `~/.cargo/bin/dingo` in place with `cp target/release/dingo ~/.cargo/bin/dingo`.
@@ -28,6 +37,6 @@ Follow `.claude/skills/release/SKILL.md` for every release: it lists what has to
 
 - **Scout** starts from the person, not the markup: what they came to do, what they would not understand, what could be removed. If the feature behind a screen makes no sense, say so and propose a better one.
 - **Hunter** builds only from the existing tokens and parts. A new color, size, control height or component means changing `DESIGN.md` first.
-- **Watchdog** opens the real screen with real data, in both themes and at 1360, 768 and 320 wide, and goes through "Before you call a screen done". Reading the diff is not a design review. Reject work that passes the tests but fails the checklist.
+- **Watchdog** opens the real screen with real data, in both themes and at 1360 and 900 wide, and goes through "Before you call a screen done". Reading the diff is not a design review. Reject work that passes the tests but fails the checklist.
 
 `cargo test -p dingo-cli --test design_contract` rejects literal colors, off-scale sizes, extra control heights, typed icons and unreadable contrast.

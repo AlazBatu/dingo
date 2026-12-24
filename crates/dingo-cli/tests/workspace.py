@@ -15,6 +15,10 @@ PRIVATE_LINK = f"http://localhost/#bot-editor={ACCESS_KEY}"
 RAW_ALPHA = re.compile(r"orchestrator|orkestrat", re.IGNORECASE)
 
 
+# `minWidth` and `minHeight` of the desktop app. Nothing narrower is supported, see AGENTS.md.
+SMALLEST_WINDOW = {"width": 900, "height": 600}
+
+
 def test_public_role_names():
     root = Path(__file__).resolve().parents[3]
     files = [
@@ -1362,7 +1366,7 @@ def check_workflow(page):
     expect(page.locator("#wf-preflight")).to_contain_text("2/2 seats runnable")
     assert len(preflight_calls) > revert_preflights
     expect(page.locator(".wf-step")).to_have_count(2)
-    page.set_viewport_size({"width": 320, "height": 775})
+    page.set_viewport_size(SMALLEST_WINDOW)
     assert page.locator("#modal-box").evaluate("box => box.scrollWidth <= box.clientWidth")
     page.get_by_label("Workflow description").fill("Keep this draft")
     # Simulate a different editor saving the same revision first.
@@ -2228,12 +2232,12 @@ def check_skill_candidate_card(page):
     expect(card).to_contain_text("Keep queued messages idempotent across daemon restarts.")
     expect(card).to_contain_text("85")
 
-    # Visible and contained on a mobile viewport too.
-    page.set_viewport_size({"width": 390, "height": 844})
+    # Visible and contained in the smallest window too.
+    page.set_viewport_size(SMALLEST_WINDOW)
     expect(card).to_be_visible()
     box = card.bounding_box()
-    assert box and box["x"] >= 0 and box["x"] + box["width"] <= 390.5, box
-    assert box["y"] + box["height"] <= 844.5, box
+    assert box and box["x"] >= 0 and box["x"] + box["width"] <= 900.5, box
+    assert box["y"] + box["height"] <= 600.5, box
     page.set_viewport_size({"width": 1440, "height": 900})
 
     # "Review" opens a focus-trapped modal with the full draft and both actions.
@@ -2361,8 +2365,7 @@ def check_modal_dirty_guard(page):
 
 def check_merge_queue_scroll(page):
     get = page.locator
-    page.set_viewport_size({"width": 390, "height": 560})
-    expect(get("#sidebar")).to_be_hidden()
+    page.set_viewport_size(SMALLEST_WINDOW)
     open_settings(page)
     expect(get("#settings-page")).to_be_visible()
     page.click("#merge-queue-btn")
@@ -3311,7 +3314,7 @@ def check_desktop_welcome_and_composer(page):
     expect(add).to_be_focused()
 
     # Desktop window sizes and both themes keep the start flow inside the viewport.
-    for width, height in ((1440, 900), (1024, 768), (800, 600)):
+    for width, height in ((1440, 900), (1024, 768), (900, 600)):
         page.set_viewport_size({"width": width, "height": height})
         expect(get("#welcome-view")).to_be_visible()
         expect(get("#welcome-project-btn")).to_be_visible()
@@ -4142,7 +4145,7 @@ def test_workspace():
         open_settings(page)
         page.click("#theme-btn")
         page.keyboard.press("Escape")
-        for width in (1024, 768, 390, 320):
+        for width in (1024, 900):
             page.set_viewport_size({"width": width, "height": 775})
             page.reload()
             expect(get(".run-title")).to_have_text("Zephyr")
