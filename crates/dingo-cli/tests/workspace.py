@@ -2016,6 +2016,30 @@ def check_danger_modal(page):
     expect(get('[data-run-id="zephyr"]')).to_be_visible()
 
 
+def check_delete_session(page):
+    get = page.locator
+    row = get('[data-run-id="zephyr"]')
+    modal = get("#danger-confirm-modal")
+    row.click()
+    # The session leaves at once, before the server answers and while it still lists it. When
+    # the server refuses, it comes back and says why.
+    waiting = []
+    page.route("**/api/runs/zephyr/delete", lambda route: waiting.append(route))
+    get('#run-actions button[aria-label="More actions"]').click()
+    get("#run-actions .menu-item", has_text="Delete session").click()
+    modal.get_by_role("button", name="Confirm Delete").click()
+    expect(modal).to_be_hidden()
+    expect(row).to_have_count(0)
+    refresh(page)
+    expect(row).to_have_count(0)
+    assert len(waiting) == 1
+    waiting[0].fulfill(status=500, json={"error": "the worktree has uncommitted changes"})
+    expect(row).to_be_visible()
+    expect(get("body")).to_contain_text("was not deleted: the worktree has uncommitted changes")
+    page.unroute("**/api/runs/zephyr/delete")
+    row.click()
+
+
 def check_error_states(page):
     get = page.locator
     # Memory: a 500 must render an explicit error card, not "no memories".
@@ -3823,6 +3847,7 @@ def test_workspace():
         expect(get("#floating-todo")).to_contain_text("1/3")
         check_chat_restore(page)
         check_session_switch_race(page)
+        check_delete_session(page)
         get("#backlog-rail .rail-item").nth(0).click()
         expect(get("#main-input")).to_have_value("Apply backlog item: Cost Dashboard")
         get("#backlog-rail .rail-item").nth(1).click()

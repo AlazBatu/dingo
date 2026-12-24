@@ -4307,10 +4307,14 @@ fn handle_gc(
     let worktrees_removed = apply_worktree_sweep(&store, &sweep);
     let drafts_removed = attach::remove_files(&stale_drafts);
     let mut deleted = 0usize;
+    let mut left = Vec::new();
     for r in candidates {
-        store.delete_run(&r.id).map_err(|e| e.to_string())?;
+        left.extend(store.delete_run_rows(&r.id).map_err(|e| e.to_string())?);
         let _ = attach::remove_run_attachments(data_dir, &r.id);
         deleted += 1;
+    }
+    if deleted > 0 {
+        store.clean_up_deleted_runs(&left);
     }
     println!(
         "Deleted {deleted} run(s), removed {worktrees_removed} worktree(s) and {drafts_removed} draft image(s)."
