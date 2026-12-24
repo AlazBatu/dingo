@@ -2937,6 +2937,8 @@ def check_settings_and_mcp(page):
     expect(get("#meetings-reader")).to_contain_text("Ship the voice catalog.")
     expect(get("#meeting-lang-select option")).to_have_count(2)
     expect(get("#meeting-folder-pick")).to_be_visible()
+    on_mac = page.evaluate("/Mac/.test(navigator.platform)")
+    expect(get("#meeting-folder-reveal")).to_have_text("Finder" if on_mac else "Explorer")
     get("#meeting-summarize-btn").click()
     expect(get("#welcome-project-name")).to_have_text("dingo-meetings")
     expect(get("#timeline [data-seq]")).to_have_count(0)
