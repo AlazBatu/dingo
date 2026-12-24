@@ -327,6 +327,7 @@ pub(crate) struct AttachState {
     /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
     pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
+    pub(crate) questions: Questions,
     pub(crate) permission_mode: PermissionMode,
     /// Chat prompt field; the cursor can sit anywhere, not just at the end.
     pub(crate) input_buf: TextInput,
@@ -447,6 +448,7 @@ impl AttachState {
             unconfirmed: None,
             login: None,
             pending_approvals: ApprovalQueue::new(),
+            questions: Questions::default(),
             permission_mode: PermissionMode::default(),
             input_buf: TextInput::new(),
             session_drafts: HashMap::new(),
@@ -700,7 +702,7 @@ impl AttachState {
 
     /// How a run stands, in words for its row in a list.
     pub(crate) fn run_note(&self, run: &RunRecord) -> (String, Ink) {
-        if self.pending_approvals.iter().any(|a| a.run_id == run.id) {
+        if self.waits_for_answer(&run.id) {
             return ("waits for your answer".to_owned(), Ink::Wait);
         }
         if self.active_run_ids.contains(&run.id) {
@@ -1620,6 +1622,7 @@ impl AttachState {
             }
         }
 
+        self.questions.stale = true;
         self.approval_changed();
         self.transcript_version = self.transcript_version.wrapping_add(1);
         self.enforce_buffers();
@@ -1630,10 +1633,10 @@ impl AttachState {
     }
 
     /// Starts over when another request is on screen, whatever took the last one away: an
-    /// answer here or elsewhere, a stopped session, a new connection. Enter then does nothing
-    /// for a moment, so that it cannot answer a request nobody has read.
+    /// answer here or elsewhere, a stopped session, another session, a new connection. Enter
+    /// then does nothing for a moment, so that it cannot answer a request nobody has read.
     pub(crate) fn approval_changed(&mut self) {
-        let front = self.pending_approvals.front().map(|r| r.request_id.clone());
+        let front = self.front_key();
         if front != self.approval_shown {
             self.approval_shown = front;
             self.approval_pick = 0;

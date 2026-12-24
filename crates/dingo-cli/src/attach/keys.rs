@@ -190,6 +190,8 @@ fn handle_ctrl_c(state: &mut AttachState, writer: &mut LocalStream) -> bool {
     } else if state.question.take().is_some() {
     } else if state.screen != Screen::Chat {
         state.open_screen(Screen::Chat);
+    } else if state.questions.noting.is_some() {
+        state.close_note();
     } else if !state.input_buf.is_empty() {
         let draft = state.input_buf.take();
         state.record_prompt_history(&draft);
@@ -484,6 +486,8 @@ fn scroll_page(state: &mut AttachState, up: bool) {
 
 fn handle_chat_key(key: KeyEvent, state: &mut AttachState, writer: &mut LocalStream) -> bool {
     let width = state.last_input_width as usize;
+    // Another session shows another question. Nobody has read that one yet.
+    state.approval_changed();
     let suggestions = state.open_suggestions();
     let has_list = !suggestions.is_empty();
     let newline = key.code == KeyCode::Enter
@@ -492,8 +496,20 @@ fn handle_chat_key(key: KeyEvent, state: &mut AttachState, writer: &mut LocalStr
             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL)
         || key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL);
     if newline {
+        if let Some(note) = state.note_input() {
+            note.insert_char('\n');
+            return false;
+        }
         state.history_idx = None;
         state.input_buf.insert_char('\n');
+        return false;
+    }
+    if state.questions.noting.is_some() {
+        match key.code {
+            KeyCode::PageUp => scroll_page(state, true),
+            KeyCode::PageDown => scroll_page(state, false),
+            _ => handle_note_key(key, state),
+        }
         return false;
     }
     // An approval takes only these keys, and only while the message box is empty.
@@ -528,6 +544,9 @@ fn handle_chat_key(key: KeyEvent, state: &mut AttachState, writer: &mut LocalStr
             }
             _ => {}
         }
+    }
+    if state.input_buf.is_empty() && handle_decision_key(key, state) {
+        return false;
     }
     match key.code {
         KeyCode::BackTab => state.plan_first = !state.plan_first,
