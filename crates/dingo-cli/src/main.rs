@@ -6,6 +6,7 @@ mod eval_cmd;
 #[path = "../../dingo-core/tests/common/isolated_home.rs"]
 mod isolated_home;
 mod pr_cmd;
+mod preview;
 mod schedule_cmd;
 mod session_tools;
 mod tui;
@@ -260,6 +261,16 @@ struct Cli {
 enum Commands {
     #[command(hide = true)]
     SessionTools { socket: PathBuf, turn: String },
+    /// Reads one document for the file preview and prints it as JSON.
+    #[command(hide = true)]
+    PreviewWorker {
+        format: String,
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        part: usize,
+        #[arg(long, default_value_t = 0)]
+        from: usize,
+    },
     /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
     #[command(hide = true)]
     DelegateTools { parent: String },
@@ -1178,6 +1189,15 @@ fn run_cli() -> Result<ExitCode, String> {
         None => handle_attach(&cwd, &data_dir, true),
         Some(Commands::SessionTools { socket, turn }) => {
             session_tools::serve(&socket, &turn)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::PreviewWorker {
+            format,
+            path,
+            part,
+            from,
+        }) => {
+            println!("{}", preview::run_worker(&format, &path, part, from)?);
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::DelegateTools { parent }) => {

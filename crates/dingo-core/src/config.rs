@@ -1888,7 +1888,7 @@ pub fn validate_role_name(role_name: &str) -> Result<String, ConfigError> {
     Ok(trimmed.to_owned())
 }
 
-pub(crate) fn user_home_dir() -> Option<PathBuf> {
+pub fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         home_dir_from_parts(

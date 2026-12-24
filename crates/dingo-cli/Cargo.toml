@@ -11,6 +11,11 @@ name = "dingo"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+calamine = "0.40"
+hayro = "0.10"
+mermaid-rs-renderer = { version = "0.3", default-features = false }
+office_oxide = "0.1.17"
 uuid.workspace = true
 clap.workspace = true
 crossterm.workspace = true

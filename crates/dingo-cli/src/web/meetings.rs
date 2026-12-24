@@ -1051,6 +1051,20 @@ fn reveal_command(path: &Path, is_file: bool) -> Command {
     }
 }
 
+/// Opens the folder of `path` with the file selected.
+pub(super) fn show_file(path: &Path) -> Result<(), String> {
+    if !SUPPORTED {
+        return Err("Showing the folder is supported on macOS and Windows".into());
+    }
+    reveal_command(&plain_path(path.to_owned()), true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn reveal(data_dir: &Path, body: &str) -> (u16, String) {
     if !SUPPORTED {
         return (
