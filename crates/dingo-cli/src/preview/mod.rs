@@ -16,13 +16,15 @@ use dingo_core::process::{run_command_capture, RunCommandOptions};
 use dingo_core::store::{RunRecord, SqliteStore, StoredEvent};
 use serde_json::{json, Value};
 
-pub use worker::run as run_worker;
+pub use worker::{limit_memory, run as run_worker};
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_WORKER_OUTPUT: usize = 48 * 1024 * 1024;
 const WORKER_TIME: Duration = Duration::from_secs(20);
+/// Megabytes a document may take while it is read.
+pub const WORKER_MEMORY_MB: u64 = 1024;
 const MAX_LISTED_FILES: usize = 200;
 
 /// How a file is shown, told by its extension.
@@ -376,6 +378,9 @@ fn convert(format: &str, path: &Path, part: usize, from: usize) -> Result<Value,
     }
     if out.stdout_truncated {
         return Err("This file has too much content to show.".into());
+    }
+    if out.exit_code == Some(worker::OUT_OF_MEMORY) {
+        return Err("This file needs too much memory to show.".into());
     }
     if !out.success() {
         return Err(

@@ -539,3 +539,22 @@ fn a_fresh_project_uses_a_tool_that_is_installed_and_logged_in() {
     let report = String::from_utf8_lossy(&doctor.stdout);
     assert!(report.contains("backend=codex"), "{report}");
 }
+
+#[test]
+fn a_document_that_needs_too_much_memory_ends_its_reader_only() {
+    let dir = TempDir::new("dingo-preview-memory");
+    let file = dir.0.join("large.csv");
+    fs::write(&file, "a,b,c,d,e,f,g,h\n".repeat(1_500_000)).unwrap();
+    let read = |limit: &str| {
+        dingo_command(&dir.0, &dir.0)
+            .args(["preview-worker", "--memory-mb", limit, "csv"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    let stopped = read("60");
+    assert_eq!(stopped.status.code(), Some(77), "{stopped:?}");
+    assert!(stopped.stdout.is_empty());
+    fs::write(&file, "a,b\n1,2\n").unwrap();
+    assert_success(&read("1024"), "small file");
+}

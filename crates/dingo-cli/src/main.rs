@@ -277,6 +277,8 @@ enum Commands {
         part: usize,
         #[arg(long, default_value_t = 0)]
         from: usize,
+        #[arg(long, default_value_t = preview::WORKER_MEMORY_MB)]
+        memory_mb: u64,
     },
     /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
     #[command(hide = true)]
@@ -1207,7 +1209,9 @@ fn run_cli() -> Result<ExitCode, String> {
             path,
             part,
             from,
+            memory_mb,
         }) => {
+            preview::limit_memory(memory_mb * 1024 * 1024);
             println!("{}", preview::run_worker(&format, &path, part, from)?);
             Ok(ExitCode::SUCCESS)
         }
