@@ -159,6 +159,20 @@ def review() -> None:
         print(f"  {folder}: from {taken[1]}, {verdict}")
 
 
+    print("\nFinished work that this release does not contain. Merge it or know why not:")
+    left = 0
+    since = run("git", "log", "-1", "--format=%ct", tag)
+    refs = run("git", "for-each-ref", "--format=%(refname:short) %(committerdate:unix) %(committerdate:short)", "refs/heads", "refs/remotes/origin")
+    for name, when, day in (line.split() for line in refs.splitlines()):
+        missing = run("git", "log", "--no-merges", "--format=%s", f"HEAD..{name}").splitlines()
+        # Older branches were left behind on purpose or went in another way.
+        if missing and int(when) > int(since) - 7 * 24 * 3600:
+            left += 1
+            print(f"  {name} ({day}): {missing[0]}{f' and {len(missing) - 1} more' if len(missing) > 1 else ''}")
+    if not left:
+        print("  none")
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:

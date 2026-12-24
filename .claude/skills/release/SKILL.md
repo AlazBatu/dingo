@@ -20,6 +20,8 @@ To only check the current state, run `python3 scripts/release.py live` and repor
 2. Choose the number: a fix is `0.1.2` → `0.1.3`, new features `0.1.x` → `0.2.0`. A security fix
    does not wait for other work.
 3. `python3 scripts/release.py bump X.Y.Z`
+4. `python3 scripts/release.py review` ends with branches that hold work this release lacks. Other
+   sessions leave fixes there without telling anyone. Ask the user about each one you do not take.
 
 ## 2. What users read
 
