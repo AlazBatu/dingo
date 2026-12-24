@@ -3609,3 +3609,282 @@ fn permissions_change_only_after_a_choice() {
         }]
     );
 }
+
+// ---------------------------------------------------------------- questions of agents
+
+fn question_row(id: i64, run_id: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "run_id": run_id, "kind": "question", "status": status, "due_ms": null,
+        "owner": {"name": "Atlas"},
+        "body": {
+            "title": "Where should drafts live?",
+            "detail": "They have to survive a restart.",
+            "options": [
+                {"id": "file", "label": "In one file", "summary": "Simple to read.",
+                 "outcomes": {"If the file is damaged": "All drafts are lost"},
+                 "parts": {"disk": "one write"}},
+                {"id": "db", "label": "In the database", "summary": "Next to the sessions.",
+                 "outcomes": {"If the file is damaged": "Only the last draft is lost"}},
+            ],
+            "recommended": "db",
+            "reversible": true,
+            "diagram": {"parts": [{"id": "disk", "label": "Draft file"}, {"id": "x", "label": "X"}]}
+        }
+    })
+}
+
+fn load(state: &mut AttachState, rows: Vec<serde_json::Value>) {
+    state.questions_loaded(Ok(serde_json::json!({ "decisions": rows })));
+}
+
+fn two_sessions() -> (AttachState, LocalStream, BufReader<LocalStream>) {
+    window(vec![
+        run_with("r1", "Open one", RunStatus::Completed),
+        run_with("r2", "Drafts", RunStatus::Completed),
+    ])
+}
+
+fn reply(state: &AttachState) -> serde_json::Value {
+    match state.front() {
+        Some(Front::Question(question)) => state.decision_reply(question),
+        _ => panic!("no question on screen"),
+    }
+}
+
+#[test]
+fn a_question_of_any_session_shows_what_each_option_changes() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    load(&mut state, vec![question_row(1, "r2", "open")]);
+    let shown = screen(&mut state, 100, 40);
+    for wanted in [
+        "has a question for you in “Drafts”",
+        "Where should drafts live?",
+        "They have to survive a restart.",
+        "  In one file",
+        "› In the database   recommended",
+        "Simple to read.",
+        "If the file is damaged: Only the last draft is lost",
+        "waits until you answer.",
+    ] {
+        assert!(shown.contains(wanted), "{wanted}: {shown}");
+    }
+    press(&mut state, &mut writer, KeyCode::Up);
+    let shown = screen(&mut state, 100, 40);
+    for wanted in [
+        "› In one file",
+        "damaged: All drafts are lost   recommended: Only the last draft is lost",
+        "Draft file: one write   recommended: not used",
+    ] {
+        assert!(shown.contains(wanted), "{wanted}: {shown}");
+    }
+    let (note, _) = state.run_note(state.run("r2").unwrap());
+    assert_eq!(note, "waits for your answer");
+    state.open_screen(Screen::Agents);
+    assert!(screen(&mut state, 100, 40).contains("An agent waits for your answer"));
+}
+
+#[test]
+fn without_an_answer_the_card_says_what_happens() {
+    let (mut state, _writer, _reader) = two_sessions();
+    let mut row = question_row(1, "r1", "open");
+    row["due_ms"] = (dingo_core::store::now_ms() + 10 * 60_000 + 5_000).into();
+    load(&mut state, vec![row.clone()]);
+    assert!(screen(&mut state, 100, 40).contains("goes on with “In the database” in 10 min."));
+
+    row["due_ms"] = serde_json::Value::Null;
+    row["body"]["reversible"] = false.into();
+    load(&mut state, vec![row.clone()]);
+    assert!(screen(&mut state, 100, 40).contains("This cannot be taken back"));
+
+    row["status"] = "assumed".into();
+    load(&mut state, vec![row]);
+    let shown = screen(&mut state, 100, 40);
+    assert!(shown.contains("went on with “In the database”. You can still change it."));
+    assert!(shown.contains("Keep it"), "{shown}");
+    assert_eq!(reply(&state), serde_json::json!({"action": "accept"}));
+}
+
+#[test]
+fn a_question_is_not_answered_by_accident() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    load(&mut state, vec![question_row(1, "r1", "open")]);
+    screen(&mut state, 100, 40);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(!state.answer_on_its_way(), "it just appeared");
+
+    open_guard(&mut state);
+    type_text(&mut state, &mut writer, "hello");
+    press(&mut state, &mut writer, KeyCode::Up);
+    assert_eq!(reply(&state)["options"][0], "db");
+    ctrl(&mut state, &mut writer, 'c');
+
+    // A list, a page or another question in between starts the moment again.
+    state.open_screen(Screen::Sessions);
+    screen(&mut state, 100, 40);
+    state.open_screen(Screen::Chat);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(!state.answer_on_its_way());
+
+    open_guard(&mut state);
+    load(&mut state, vec![question_row(2, "r1", "open")]);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(!state.answer_on_its_way(), "another question");
+
+    open_guard(&mut state);
+    load(&mut state, vec![question_row(2, "r1", "assumed")]);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(!state.answer_on_its_way(), "Enter means something else now");
+
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(state.answer_on_its_way());
+}
+
+#[test]
+fn a_long_question_is_read_to_its_end_first() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    let mut row = question_row(1, "r1", "open");
+    row["body"]["detail"] = "word ".repeat(110).into();
+    load(&mut state, vec![row]);
+    assert!(screen(&mut state, 80, 24).contains("Enter read on"));
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(!state.answer_on_its_way(), "turning a page answers nothing");
+    let mut pages = 0;
+    while state.approval_rest > 0 {
+        open_guard(&mut state);
+        press(&mut state, &mut writer, KeyCode::Enter);
+        screen(&mut state, 80, 24);
+        pages += 1;
+        assert!(pages < 10);
+    }
+    assert!(screen(&mut state, 80, 24).contains("waits until you answer."));
+    // Choosing brings the option back on screen, and the first one also the question.
+    press(&mut state, &mut writer, KeyCode::Up);
+    assert!(screen(&mut state, 80, 24).contains("Where should drafts live?"));
+    press(&mut state, &mut writer, KeyCode::Down);
+    assert!(screen(&mut state, 80, 24).contains("› In the database"));
+}
+
+#[test]
+fn a_note_goes_with_the_answer_and_never_into_the_conversation() {
+    let (mut state, mut writer, mut reader) = two_sessions();
+    load(&mut state, vec![question_row(1, "r1", "assumed")]);
+    screen(&mut state, 100, 40);
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Up);
+    press(&mut state, &mut writer, KeyCode::Right);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    type_text(&mut state, &mut writer, "keep it small");
+    assert!(state.input_buf.is_empty());
+    assert!(screen(&mut state, 100, 40).contains("Enter sends the answer with your note"));
+    let wanted = serde_json::json!(
+        {"action": "answer", "options": ["file"], "note": "keep it small"});
+    assert_eq!(reply(&state), wanted);
+
+    press(&mut state, &mut writer, KeyCode::Esc);
+    let shown = screen(&mut state, 100, 40);
+    assert!(shown.contains("Your note: keep it small") && shown.contains("Edit note"));
+    assert_eq!(reply(&state), wanted);
+
+    // The desktop app answers while the note is open.
+    press(&mut state, &mut writer, KeyCode::Right);
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    load(&mut state, vec![]);
+    type_text(&mut state, &mut writer, "!");
+    assert!(screen(&mut state, 100, 40).contains("Your note was not sent."));
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(state.front().is_none() && state.input_buf.is_empty());
+    assert_eq!(state.prompt_history.last().unwrap(), "keep it small!");
+    assert!(actions(&mut reader).is_empty());
+}
+
+#[test]
+fn an_answer_that_did_not_arrive_keeps_the_question() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    let rows = vec![question_row(1, "r1", "open")];
+    load(&mut state, rows.clone());
+    screen(&mut state, 100, 40);
+    press(&mut state, &mut writer, KeyCode::Up);
+    state.question_answered(1, Err("no daemon".to_owned()));
+    assert!(state.banner.clone().unwrap().contains("no daemon"));
+    assert_eq!(reply(&state)["options"][0], "file", "the choice stays");
+
+    state.question_answered(1, Ok(()));
+    assert_eq!(state.banner.as_deref(), Some("Answer sent"));
+    // A list that was read before the answer.
+    load(&mut state, rows);
+    assert!(state.front().is_none());
+}
+
+#[test]
+fn an_answer_to_a_stopped_session_says_when_it_arrives() {
+    let (mut state, _writer, _reader) = window(vec![run_with("r1", "One", RunStatus::Cancelled)]);
+    load(&mut state, vec![question_row(1, "r1", "open")]);
+    state.question_answered(1, Ok(()));
+    assert!(state
+        .banner
+        .clone()
+        .unwrap()
+        .contains("with your next message"));
+}
+
+#[test]
+fn a_question_can_wait_until_its_session_is_open() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    load(
+        &mut state,
+        vec![
+            question_row(1, "r2", "open"),
+            question_row(2, "r2", "assumed"),
+        ],
+    );
+    assert!(screen(&mut state, 100, 40).contains("Esc later"));
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert!(
+        state.front().is_none(),
+        "the assumed one stays in its session"
+    );
+    let r2 = state.runs.iter().position(|run| run.id == "r2").unwrap();
+    select_run_idx(&mut state, r2, &mut writer);
+    let shown = screen(&mut state, 100, 40);
+    assert!(
+        shown.contains("1 of 2") && !shown.contains("Esc later"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn an_approval_comes_before_a_question() {
+    let (mut state, mut writer, _reader) = two_sessions();
+    load(&mut state, vec![question_row(1, "r1", "open")]);
+    ask_for(&mut state, &mut writer, "a1", "r1", r#"{"command":"ls"}"#);
+    assert!(matches!(state.front(), Some(Front::Approval(_))));
+}
+
+/// The way through the web interface and back, with no daemon that could take the answer.
+#[test]
+fn a_failed_answer_is_reported_and_the_question_stays() {
+    let dir = std::env::temp_dir().join(format!("dingo-question-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("folder");
+    let (mut state, mut writer, _reader) = two_sessions();
+    load(&mut state, vec![question_row(1, "r1", "open")]);
+    state.data_dir = Some(dir.clone());
+    screen(&mut state, 100, 40);
+    open_guard(&mut state);
+    press(&mut state, &mut writer, KeyCode::Enter);
+    assert!(state.answer_on_its_way());
+    assert!(screen(&mut state, 100, 40).contains("Sending the answer"));
+    for _ in 0..800 {
+        state.receive_pages();
+        if !state.answer_on_its_way() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let banner = state.banner.clone().expect("a report");
+    assert!(banner.contains("was not sent"), "{banner}");
+    assert!(state.front().is_some());
+}

@@ -154,7 +154,15 @@ fn finish_steps(entries: &mut [ChatEntry]) {
 
 pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: &AgentEvent) {
     match event {
-        AgentEvent::Started { .. } => {}
+        AgentEvent::Started { .. } => {
+            // An answer to a question starts a turn with no message in between. What the agent
+            // says then is a new paragraph.
+            if let Some(ChatEntry::AgentText { text, .. }) = entries.last_mut() {
+                if !text.ends_with("\n\n") {
+                    text.push_str("\n\n");
+                }
+            }
+        }
         AgentEvent::TextDelta { text } => {
             if role == "user" {
                 let trimmed = text.trim();
@@ -1055,6 +1063,30 @@ mod tests {
         let mut entries = Vec::new();
         push_agent_event(&mut entries, "system", &event);
         entries
+    }
+
+    #[test]
+    fn a_turn_without_a_message_starts_a_paragraph() {
+        let mut entries = Vec::new();
+        for text in ["One.", "Two."] {
+            let started = AgentEvent::Started {
+                cli: CliKind::Claude,
+                model: None,
+                session_id: None,
+            };
+            push_agent_event(&mut entries, "alpha", &started);
+            let said = AgentEvent::TextDelta {
+                text: text.to_owned(),
+            };
+            push_agent_event(&mut entries, "alpha", &said);
+            let done = AgentEvent::Completed {
+                summary: Some(text.to_owned()),
+            };
+            push_agent_event(&mut entries, "alpha", &done);
+        }
+        let text = "One.\n\nTwo.".to_owned();
+        let role = "alpha".to_owned();
+        assert_eq!(entries, [ChatEntry::AgentText { role, text }]);
     }
 
     #[test]

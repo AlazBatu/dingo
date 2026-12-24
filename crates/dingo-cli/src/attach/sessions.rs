@@ -68,6 +68,7 @@ pub(crate) fn session_items(state: &AttachState) -> Vec<SessionItem> {
         .pending_approvals
         .iter()
         .map(|request| request.run_id.as_str())
+        .chain(state.open_questions())
         .collect();
     let query = state.session_query.as_str();
     let mut items: Vec<SessionItem> = roots
