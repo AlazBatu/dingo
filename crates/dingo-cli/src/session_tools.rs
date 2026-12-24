@@ -40,12 +40,19 @@ fn call(socket: &Path, turn: &str, params: &Value) -> Result<String, String> {
     Err("Dingo daemon disconnected".into())
 }
 
-pub fn serve(socket: &Path, turn: &str) -> Result<(), String> {
-    let schemas = if turn.starts_with("board-") {
+pub fn serve(socket: &Path, turn: &str, browser: bool) -> Result<(), String> {
+    let mut schemas = if turn.starts_with("browser-") {
+        json!([])
+    } else if turn.starts_with("board-") {
         Value::Array(dingo_core::store::board::schemas("inputSchema"))
     } else {
         dingo_core::session_tools::schemas()
     };
+    if browser {
+        if let Some(tools) = schemas.as_array_mut() {
+            tools.push(dingo_core::browser::schema("inputSchema"));
+        }
+    }
     serve_stdio(schemas, |params| call(socket, turn, params))
 }
 
