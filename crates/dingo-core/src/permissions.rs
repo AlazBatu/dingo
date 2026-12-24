@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_PREVIEW_BYTES: usize = 240;
+/// Longest tool input an approval shows. The person decides on what is on screen, so only an
+/// input nobody would read to the end is cut.
+const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_SHELL_PARSE_DEPTH: usize = 8;
 
 /// Interactive/autonomous permission mode governing tool execution.
@@ -1005,7 +1008,7 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
 
 /// Returns a bounded UTF-8 JSON preview of `input` for display in approval prompts.
 pub fn preview_tool_input(input: &Value) -> String {
-    clip_utf8(&input.to_string(), MAX_PREVIEW_BYTES)
+    clip_utf8(&input.to_string(), MAX_INPUT_BYTES)
 }
 
 fn clip_utf8(input: &str, max_bytes: usize) -> String {
@@ -3104,6 +3107,16 @@ pub fn actor_tool_denial(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_approval_carries_the_whole_input() {
+        let text = "let a = 1;\n".repeat(200);
+        let input = serde_json::json!({ "path": "a.rs", "content": text });
+        let shown: Value = serde_json::from_str(&preview_tool_input(&input)).expect("whole JSON");
+        assert_eq!(shown, input);
+        let huge = serde_json::json!({ "content": "x".repeat(MAX_INPUT_BYTES) });
+        assert!(preview_tool_input(&huge).len() <= MAX_INPUT_BYTES + 3);
+    }
 
     #[test]
     fn mode_parses_and_toml_preserves_safe_defaults() {
