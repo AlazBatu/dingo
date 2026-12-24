@@ -6,6 +6,7 @@ Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop sh
 
 - **License:** **GPL-3.0-or-later** (see `desktop/tinyasr-helper/LICENSE`)
 - **Upstream library:** [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (pinned commit `27a9038d667b49350b529dfcadb45c210f98be75`, source vendored under `desktop/tinyasr-helper/vendor/tinyasr/` without model binaries)
+- **Changes by Dingo (December 2026):** `src/session.rs` limits how much sound one open sentence keeps, so that music, several speakers at once and long silence do not fill the memory.
 - **Models:** [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) (`tr-az.tzf`, `en-es-it-pt.tzf`, `silero_vad.onnx`, `tinylid.bin`) — downloaded separately to the user's local application data directory (`~/Library/Application Support/Dingo/Models/tinyasr/` on macOS).
 - **Isolation:** `dictation-tinyasr` is built as a standalone executable outside the root Cargo workspace and invoked solely via stdin/stdout IPC. Dingo core crates do not link against `tinyasr`.
 - **Source availability:** If you distribute binaries that include `dictation-tinyasr`, you must comply with GPL-3.0-or-later for that helper binary (include its license text and corresponding source offer/access). The macOS and Windows desktop packages carry the license as `licenses/dictation-tinyasr-GPL-3.0.txt`; the source is in this repository.

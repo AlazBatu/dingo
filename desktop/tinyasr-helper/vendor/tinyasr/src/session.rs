@@ -37,6 +37,11 @@ const REFRESH: i64 = 5120;
 const SURE: f64 = 1.5;
 /// Re-decoded length that forces a cut at the longest pause.
 pub(crate) const CAP: i64 = 20 * SR;
+/// Re-decoded length that forces a cut anywhere. Time and memory of a re-decode grow faster than its length, and
+/// there may be no pause to cut at: music, several people at once, a sentence end that never gets confirmed.
+const LIMIT: i64 = CAP + 5 * SR;
+/// The same when the re-decode wrote no word at all: that is not speech it will understand later.
+const LIMIT_WORDLESS: i64 = 10 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
@@ -464,12 +469,14 @@ impl<'m> Session<'m> {
         // audio shows to go on; the open text is on screen either way)
         if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
             let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+            if heard && self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+                let cut = at(j);
+                self.freeze(j + 1, cut, SR);
                 return;
             }
-            let cut = at(j);
-            self.freeze(j + 1, cut, SR);
-            return;
+            if self.dec_len <= CAP {
+                return;
+            }
         }
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
         if self.dec_len > CAP && ws.len() > 1 {
@@ -477,6 +484,24 @@ impl<'m> Session<'m> {
                 let cut = at(j);
                 self.freeze(j + 1, cut, CTX);
             }
+        }
+        let limit = if self.open.is_empty() { LIMIT_WORDLESS } else { LIMIT };
+        // open0: the cut above may have been enough
+        if self.dec_len > limit && self.pos - self.open0 > limit {
+            self.let_go();
+        }
+    }
+
+    /// Everything but the last `CTX` of audio is final, whether it gave words or not.
+    fn let_go(&mut self) {
+        let cut = self.pos - CTX;
+        let n = self.open.iter().take_while(|w| w.te * SR as f64 <= cut as f64).count();
+        if n > 0 {
+            self.freeze(n, cut, SR);
+        } else {
+            self.open0 = cut;
+            self.ctx_len = 0;
+            self.trim();
         }
     }
 
@@ -620,6 +645,10 @@ impl<'m> Session<'m> {
             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
         {
             self.redecode(false);
+        }
+        // nobody speaks: without this the audio of the whole silence stays in memory
+        if !self.spoke && self.quiet >= 75 && self.pos - self.open0 > CAP {
+            self.let_go();
         }
         self.display();
     }

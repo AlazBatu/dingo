@@ -746,8 +746,14 @@ fn add_warning(warning: &mut Option<String>, text: &str) {
 pub(super) fn status(data_dir: &Path, query: &str) -> String {
     let search_q = query_param(query, "q");
     let cfg = load_config(data_dir);
-    let capture_ok = helper_ok("meeting-capture");
-    let asr_ok = helper_ok("dictation-tinyasr");
+    // Each check starts a program, and the page asks every second during a meeting. Then both
+    // run already, and a slow computer needs its time for them.
+    let recording = {
+        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        guard.active.is_some()
+    };
+    let capture_ok = recording || helper_ok("meeting-capture");
+    let asr_ok = recording || helper_ok("dictation-tinyasr");
     let mut missing = Vec::new();
     if !capture_ok {
         missing.push("meeting-capture");
