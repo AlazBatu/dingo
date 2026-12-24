@@ -6008,11 +6008,19 @@
         row.appendChild(stateNode(run));
       }
       row.title = [runName(run), packRoleLabel(run.role), modelLabel((run.routing || {}).worker || run.worker, (run.routing || {}).model), statusLabel(run.status), taskSummary(run)].filter(Boolean).join('\n');
-      row.addEventListener('click', function () { selectRun(run.id); });
+      /* The first click opens the session, the next one hides or shows its agents. The second
+         half of a double click does nothing, or a session would open without them. */
+      function choose(again) {
+        if (state.selectedId !== run.id || state.page !== 'session' || !childCount) { selectRun(run.id); return; }
+        if (again) return;
+        state.expandedParents[run.id] = !expanded;
+        renderSidebar();
+      }
+      row.addEventListener('click', function (e) { choose(e.detail > 1); });
       row.addEventListener('keydown', function (e) {
         if (e.target !== row || (e.key !== 'Enter' && e.key !== ' ')) return;
         e.preventDefault();
-        selectRun(run.id);
+        choose(e.repeat);
       });
       return row;
     }
