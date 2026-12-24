@@ -1,23 +1,178 @@
-//! Prototype: shows the browser an agent uses, live, and stops it.
+//! The browser that agents test pages with: installs it, turns it on, shows it live, stops it.
 //!
 //! `agent-browser` offers a WebSocket on a loopback port. It refuses the page of another port, so
 //! this relays it. Only the picture and the address go to the page. Nothing goes the other way:
 //! the stream would also accept clicks and keys.
 
+use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use dingo_core::browser::{self, Live};
 use serde_json::{json, Value};
 
+use super::voice_packs::download_verified;
 use super::{json_error, resolve_run, respond_json};
 
 /// Longest wait for news. Then an empty line goes out, which fails once the page is gone.
 const HEARTBEAT: Duration = Duration::from_secs(3);
 /// A frame is a JPEG of at most the viewport. This only stops a broken stream.
 const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
+
+/// A download of the release, as GitHub lists it.
+struct Build {
+    arch: &'static str,
+    file: &'static str,
+    size: u64,
+    sha256: &'static str,
+}
+
+/// Only systems it was tested on. `THIRD_PARTY_NOTICES.md` names the program.
+const MAC_BUILDS: [Build; 2] = [
+    Build {
+        arch: "aarch64",
+        file: "agent-browser-darwin-arm64",
+        size: 22_435_504,
+        sha256: "2d066f18d715ef7e89eb5bd4026cd2a266e9532c9e1dcd07fe018bdf87183fc7",
+    },
+    Build {
+        arch: "x86_64",
+        file: "agent-browser-darwin-x64",
+        size: 24_859_704,
+        sha256: "8bedfd15ffc822f171ea835272d2afb0524489ecbf1204ea4d52d8c8dcf17e7b",
+    },
+];
+
+fn build() -> Option<&'static Build> {
+    MAC_BUILDS
+        .iter()
+        .find(|build| cfg!(target_os = "macos") && build.arch == std::env::consts::ARCH)
+}
+
+#[derive(Default)]
+struct Install {
+    is_running: bool,
+    error: Option<String>,
+}
+
+fn install_state() -> MutexGuard<'static, Install> {
+    static STATE: OnceLock<Mutex<Install>> = OnceLock::new();
+    STATE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the switch in Settings shows.
+pub(super) fn settings(data_dir: &Path) -> String {
+    let install = install_state();
+    let state = match build() {
+        None => "unsupported",
+        Some(_) if install.is_running => "installing",
+        Some(_) if !browser::program_path(data_dir).is_file() => "missing",
+        Some(_) => "ready",
+    };
+    json!({
+        "state": state,
+        "enabled": browser::is_enabled(data_dir),
+        "has_browser": browser::find_browser().is_some(),
+        "version": browser::VERSION,
+        "size": build().map(|build| build.size),
+        // Not `error`: the page takes that for a failed request.
+        "failure": install.error,
+    })
+    .to_string()
+}
+
+/// Turns the browser on or off, or installs or deletes its program.
+pub(super) fn change_settings(data_dir: &Path, body: &str) -> (u16, String) {
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let is_installed = browser::program_path(data_dir).is_file();
+    let result = match body["action"].as_str() {
+        Some("install") => return start_install(data_dir),
+        Some("enable") if !is_installed => Err("The browser program is not installed.".to_owned()),
+        Some("enable") => browser::set_enabled(data_dir, true),
+        Some("disable") => browser::set_enabled(data_dir, false),
+        Some("delete") => browser::set_enabled(data_dir, false).and_then(|()| delete(data_dir)),
+        _ => return (400, json_error("unknown action")),
+    };
+    match result {
+        Ok(()) => (200, settings(data_dir)),
+        Err(err) => (500, json_error(&err)),
+    }
+}
+
+fn start_install(data_dir: &Path) -> (u16, String) {
+    let Some(build) = build() else {
+        return (501, json_error("Not available on this computer yet."));
+    };
+    let mut install = install_state();
+    if install.is_running {
+        return (409, json_error("The download is already running."));
+    }
+    *install = Install {
+        is_running: true,
+        error: None,
+    };
+    drop(install);
+    let owned = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        let result =
+            install_program(&owned, build).and_then(|()| browser::set_enabled(&owned, true));
+        *install_state() = Install {
+            is_running: false,
+            error: result.err(),
+        };
+    });
+    (202, settings(data_dir))
+}
+
+fn install_program(data_dir: &Path, build: &Build) -> Result<(), String> {
+    let url = format!(
+        "https://github.com/vercel-labs/agent-browser/releases/download/v{}/{}",
+        browser::VERSION,
+        build.file
+    );
+    let program = browser::program_path(data_dir);
+    let staged = program.with_extension("new");
+    let failed = |e: std::io::Error| format!("Cannot install the browser program: {e}");
+    if let Some(folder) = program.parent() {
+        fs::create_dir_all(folder).map_err(failed)?;
+    }
+    download_verified(&url, &staged, build.size, build.sha256)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(failed)?;
+    }
+    fs::rename(&staged, &program).map_err(failed)?;
+    delete_other_versions(&program);
+    Ok(())
+}
+
+fn delete_other_versions(program: &Path) {
+    let Some(folder) = program.parent() else {
+        return;
+    };
+    let others = folder.parent().into_iter().flat_map(fs::read_dir);
+    for entry in others.flatten().flatten() {
+        let name = entry.file_name();
+        if entry.path() != folder && name.to_string_lossy().starts_with("agent-browser-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn delete(data_dir: &Path) -> Result<(), String> {
+    match browser::program_path(data_dir).parent() {
+        Some(folder) if folder.is_dir() => fs::remove_dir_all(folder)
+            .map_err(|e| format!("Cannot delete the browser program: {e}")),
+        _ => Ok(()),
+    }
+}
 
 pub(super) fn stop(data_dir: &Path, run_id: &str) -> (u16, String) {
     match resolve_run(data_dir, run_id) {
@@ -159,6 +314,33 @@ fn page_line(message: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_turns_on_only_with_the_program_and_deleting_turns_it_off() {
+        let dir = std::env::temp_dir().join(format!("dingo-browser-api-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let change = |action: &str| change_settings(&dir, &json!({ "action": action }).to_string());
+        assert_eq!(change("enable").0, 500);
+        assert_eq!(change("unknown").0, 400);
+        assert_eq!(change_settings(&dir, "not json").0, 400);
+        assert!(!browser::is_enabled(&dir));
+
+        let program = browser::program_path(&dir);
+        let old = dir.join("tools/agent-browser-0.1.0");
+        let other = dir.join("tools/uv-1");
+        for folder in [program.parent().unwrap(), old.as_path(), other.as_path()] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(&program, "program").unwrap();
+        assert_eq!(change("enable").0, 200);
+        assert!(browser::is_enabled(&dir));
+        delete_other_versions(&program);
+        assert!(program.is_file() && other.is_dir() && !old.exists());
+
+        assert_eq!(change("delete").0, 200);
+        assert!(!browser::is_enabled(&dir) && !program.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn frames_of_every_length_are_read_and_only_picture_and_address_pass() {
