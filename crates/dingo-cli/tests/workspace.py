@@ -2913,7 +2913,8 @@ def check_settings_and_mcp(page):
     expect(get("#meetings-reader")).to_contain_text("Recording works on macOS only")
     expect(get("#meetings-reader")).not_to_contain_text("Speech language required")
     expect(get("#meetings-reader").get_by_role("button", name="Open Voice settings")).to_have_count(0)
-    expect(get("#meeting-toggle-btn")).to_be_disabled()
+    for control in ("meeting-toggle-btn", "meeting-title-input", "meeting-lang-select", "meeting-folder-pick", "meeting-folder-reveal"):
+        expect(get(f"#{control}")).to_be_hidden()
     page.unroute("**/api/meetings", without_recorder)
     get("#tab-chat").dispatch_event("click")
 
@@ -3415,6 +3416,19 @@ def check_dictation_draft(page, port):
     expect(box).to_have_value("Draft Hello Alpha")
     assert len(recordings) == 1 and 3200 <= len(recordings[0]) <= 960000
     assert page.evaluate("window.testTrack.readyState") == "ended"
+
+    # A permission question that nobody answers must not lock the button.
+    page.evaluate("""() => {
+        window.answered = navigator.mediaDevices.getUserMedia;
+        navigator.mediaDevices.getUserMedia = () => new Promise(() => {});
+    }""")
+    mic.click()
+    expect(page.locator("#dictate-status")).to_have_text("Waiting…")
+    expect(mic).to_be_enabled()
+    mic.click()
+    expect(page.locator("#dictate-status")).to_be_hidden()
+    expect(mic).to_have_attribute("aria-label", "Dictate message")
+    page.evaluate("navigator.mediaDevices.getUserMedia = window.answered")
 
     # Dictation also works inside Rooms composer without auto-sending.
     room = {

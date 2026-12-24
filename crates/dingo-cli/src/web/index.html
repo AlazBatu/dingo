@@ -18505,6 +18505,8 @@
 
     function stopDictation(job) {
       if (job !== dictation || job.stopping) return;
+      // Still waiting for the permission or the device: the button cancels.
+      if (!job.node) { cancelDictation(); return; }
       job.stopping = true;
       if (job.target && job.target.btn) job.target.btn.disabled = true;
       clearInterval(job.timer);
@@ -18578,8 +18580,7 @@
       }
       var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController() };
       dictation = job;
-      target.btn.disabled = true;
-      micState(target, false, 'Waiting for microphone', 'Waiting…');
+      micState(target, false, 'Cancel, waiting for microphone', 'Waiting…');
       try {
         job.ctx = new AudioContext();
         var ready = job.ctx.resume();
@@ -18597,7 +18598,6 @@
         job.stream.getAudioTracks()[0].onended = function () { stopDictation(job); };
         job.ctx.createMediaStreamSource(job.stream).connect(job.node);
         job.node.connect(job.ctx.destination);
-        target.btn.disabled = false;
         micState(target, true, 'Stop dictation', '0:00');
         var start = Date.now();
         job.timer = setInterval(function () {
@@ -19308,6 +19308,11 @@
         toggleEl.textContent = active ? ('Stop · ' + formatDurationClock(active.elapsed_secs)) : 'Start recording';
         toggleEl.disabled = !active && !(data && data.available);
       }
+      // Without a recorder for this system, its controls would only be dead buttons.
+      var noRecorder = !!data && data.blocked_by === 'platform';
+      [titleEl, toggleEl, document.getElementById('meeting-folder-pick'),
+        document.getElementById('meeting-folder-reveal')].forEach(function (node) { if (node) node.hidden = noRecorder; });
+      if (langEl && noRecorder) langEl.hidden = true;
       if (wordsBtn) {
         var cw = (data && data.custom_words_count) || 0;
         wordsBtn.textContent = cw ? ('Custom words (' + cw + ')') : 'Custom words';
@@ -19811,7 +19816,9 @@
         }
       } else {
         inner.appendChild(el('p', 'meetings-empty',
-          'Start a local recording above, or pick a meeting on the left to read, rename speakers, or summarize in a dedicated chat.'));
+          data.blocked_by === 'platform'
+            ? 'Pick a meeting on the left to read it, rename speakers, or summarize it in a dedicated chat.'
+            : 'Start a local recording above, or pick a meeting on the left to read, rename speakers, or summarize in a dedicated chat.'));
       }
 
       readerEl.appendChild(inner);
