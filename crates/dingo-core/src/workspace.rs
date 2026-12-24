@@ -142,8 +142,93 @@ pub enum WorkspaceError {
     RewindRefused(String),
 }
 
+/// Why a folder has no Git commit that a worktree could start from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoRepo {
+    GitMissing,
+    /// `/usr/bin/git` is there, but only to ask for Apple's command line developer tools.
+    AppleToolsMissing,
+    NotARepo,
+    NoCommit,
+    /// Git refused the folder for another reason, in its own words.
+    Refused(String),
+}
+
+impl NoRepo {
+    /// What is missing, and what to do about it.
+    pub fn explain(&self) -> String {
+        match self {
+            Self::GitMissing => "Git is not installed. Install Git".to_owned(),
+            Self::AppleToolsMissing => "Git is part of Apple's command line developer tools, \
+                 which are not installed. Run `xcode-select --install`"
+                .to_owned(),
+            Self::NotARepo => {
+                "this folder is not a Git repository. Run `git init` and make a commit".to_owned()
+            }
+            Self::NoCommit => {
+                "this Git repository has no commit yet. Make a first commit".to_owned()
+            }
+            Self::Refused(why) => format!("Git cannot use this folder: {why}. Fix this"),
+        }
+    }
+}
+
+/// Whether `git` would only open Apple's dialog that offers to install the developer tools.
+/// Any call opens it, so nothing may call git to find out.
+#[cfg(target_os = "macos")]
+pub fn git_is_apple_stub() -> bool {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    // The tools can be installed while Dingo runs, and are hardly ever removed.
+    static STUB_SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut seen = STUB_SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    match *seen {
+        Some((_, false)) => return false,
+        Some((at, true)) if at.elapsed() < Duration::from_secs(30) => return true,
+        _ => {}
+    }
+    let first = std::env::var_os("PATH").and_then(|path| {
+        let mut found = std::env::split_paths(&path).map(|dir| dir.join("git"));
+        found.find(|git| git.is_file())
+    });
+    let stub = first.is_some_and(|git| git == Path::new("/usr/bin/git")) && !has_apple_git();
+    *seen = Some((Instant::now(), stub));
+    stub
+}
+
+/// `xcode-select -p` prints the folder of the tools, and fails without a dialog.
+#[cfg(target_os = "macos")]
+fn has_apple_git() -> bool {
+    let options = RunCommandOptions {
+        wall_timeout: Some(Duration::from_secs(5)),
+        ..RunCommandOptions::default()
+    };
+    let mut cmd = Command::new("/usr/bin/xcode-select");
+    cmd.arg("-p");
+    match run_command_capture(cmd, &options, None) {
+        Ok(out) if out.success() => Path::new(out.stdout.trim()).join("usr/bin/git").is_file(),
+        Ok(out) => out.timed_out,
+        // Without an answer, git is used as before.
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn git_is_apple_stub() -> bool {
+    false
+}
+
+/// A `git` command, or an error when git would only open Apple's install dialog.
+pub(crate) fn git_command() -> std::io::Result<Command> {
+    if git_is_apple_stub() {
+        let missing = "git needs Apple's command line developer tools";
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing));
+    }
+    Ok(Command::new("git"))
+}
+
 pub(crate) fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
-    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    let output = git_command()?.args(args).current_dir(dir).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -164,20 +249,57 @@ pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorkspaceErro
 
 /// Detects whether `dir` belongs to a git repository with at least one commit (`HEAD`).
 pub fn detect_git_repo(dir: &Path) -> Option<GitRepoInfo> {
-    let repo_root = run_git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
-    let base_commit = run_git(dir, &["rev-parse", "--verify", "HEAD"]).ok()?;
-    let branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    find_git_repo(dir).ok()
+}
+
+/// The git repository of `dir`, or why Dingo cannot make a worktree of it.
+pub fn find_git_repo(dir: &Path) -> Result<GitRepoInfo, NoRepo> {
+    if !dir.is_dir() {
+        return Err(NoRepo::Refused("the folder does not exist".to_owned()));
+    }
+    let repo_root = find_repo_root(dir)?;
+    let base_commit =
+        run_git(dir, &["rev-parse", "--verify", "HEAD"]).map_err(|_| NoRepo::NoCommit)?;
+    let branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(|err| NoRepo::Refused(err.to_string()))?;
     let base_branch = if branch == "HEAD" {
         base_commit.clone()
     } else {
         branch
     };
 
-    Some(GitRepoInfo {
-        repo_root: PathBuf::from(repo_root),
+    Ok(GitRepoInfo {
+        repo_root,
         base_branch,
         base_commit,
     })
+}
+
+fn find_repo_root(dir: &Path) -> Result<PathBuf, NoRepo> {
+    if git_is_apple_stub() {
+        return Err(NoRepo::AppleToolsMissing);
+    }
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        // Git translates its messages.
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => NoRepo::GitMissing,
+            _ => NoRepo::Refused(err.to_string()),
+        })?;
+    if output.status.success() {
+        let root = String::from_utf8_lossy(&output.stdout);
+        return Ok(PathBuf::from(root.trim()));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("not a git repository") {
+        return Err(NoRepo::NotARepo);
+    }
+    let why = stderr.lines().next().unwrap_or_default();
+    let why = why.trim_start_matches("fatal: ").trim_end_matches('.');
+    Err(NoRepo::Refused(crate::trust::printable(why)))
 }
 
 /// Creates an isolated git worktree `<data_dir>/worktrees/<short_id>` on branch `dingo/<short_id>`.
@@ -1366,6 +1488,36 @@ mod tests {
 
         assert!(repo_dir.0.join("feature.txt").exists());
         assert!(!handle.worktree_path.exists());
+    }
+
+    #[test]
+    fn says_why_a_folder_has_no_repository() {
+        let folder = TempDirGuard::new("dingo-no-repo");
+        assert_eq!(find_git_repo(&folder.0), Err(NoRepo::NotARepo));
+        run_git(&folder.0, &["init"]).expect("git init");
+        assert_eq!(find_git_repo(&folder.0), Err(NoRepo::NoCommit));
+        fs::write(folder.0.join(".git/config"), "[core\n").expect("break config");
+        let Err(NoRepo::Refused(why)) = find_git_repo(&folder.0) else {
+            panic!("a broken repository is not a missing one");
+        };
+        assert!(why.contains("config"), "{why}");
+        let gone = folder.0.join("gone");
+        assert!(matches!(find_git_repo(&gone), Err(NoRepo::Refused(_))));
+    }
+
+    /// A Mac without the developer tools: `/usr/bin/git` is the first `git`, and the folder
+    /// that `xcode-select` prints holds none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn never_calls_the_git_that_only_opens_a_dialog() {
+        let name = "workspace::tests::never_calls_the_git_that_only_opens_a_dialog";
+        let Some(home) = crate::test_home::enter(name) else {
+            return;
+        };
+        std::env::set_var("DEVELOPER_DIR", &home);
+        assert!(git_is_apple_stub());
+        assert_eq!(find_git_repo(&home), Err(NoRepo::AppleToolsMissing));
+        assert!(run_git(&home, &["--version"]).is_err());
     }
 
     #[test]

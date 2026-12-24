@@ -1249,15 +1249,24 @@ pub const WORKER_PREFERENCE: [CliKind; 4] = [
     CliKind::Agy,
 ];
 
-/// The CLI that a session uses when nobody chose one: the first of [`WORKER_PREFERENCE`] with a
-/// login, else the first that is installed. Without any, the first one: its error names a tool
-/// to install.
+/// The providers that Dingo can use with nothing but an API key, best first.
+const API_KEY_WORKERS: [CliKind; 5] = [
+    CliKind::Anthropic,
+    CliKind::OpenAi,
+    CliKind::OpenRouter,
+    CliKind::DeepSeek,
+    CliKind::Refuseless,
+];
+
+/// What a session uses when nobody chose: the first of [`WORKER_PREFERENCE`] with a login, else
+/// the first that is installed. An API key costs money per request, so it counts only when no
+/// CLI is installed at all. Without a key too, the first CLI: its error names a tool to install.
 pub fn default_worker() -> CliKind {
     use std::time::{Duration, Instant};
     static CHOSEN: Mutex<Option<(Instant, Vec<CliKind>, CliKind)>> = Mutex::new(None);
     let installed = installed_workers();
     if installed.len() < 2 {
-        return choose_worker(&installed, |_| true);
+        return choose_worker(&installed, |_| true, keyed_worker);
     }
     // Asking a CLI for its login starts it, so the answer is kept for a minute.
     let mut chosen = CHOSEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -1266,18 +1275,41 @@ pub fn default_worker() -> CliKind {
             return *worker;
         }
     }
-    let worker = choose_worker(&installed, is_logged_in);
+    let worker = choose_worker(&installed, is_logged_in, || None);
     *chosen = Some((Instant::now(), installed, worker));
     worker
 }
 
-fn choose_worker(installed: &[CliKind], logged_in: impl Fn(CliKind) -> bool) -> CliKind {
+fn choose_worker(
+    installed: &[CliKind],
+    logged_in: impl Fn(CliKind) -> bool,
+    with_key: impl FnOnce() -> Option<CliKind>,
+) -> CliKind {
     installed
         .iter()
         .copied()
         .find(|kind| logged_in(*kind))
         .or(installed.first().copied())
+        .or_else(with_key)
         .unwrap_or(WORKER_PREFERENCE[0])
+}
+
+/// The first provider with an API key. Reading a stored key can start a program, so the answer
+/// is kept for a few seconds.
+fn keyed_worker() -> Option<CliKind> {
+    use std::time::Instant;
+    static FOUND: Mutex<Option<(Instant, Option<CliKind>)>> = Mutex::new(None);
+    let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, worker)) = found.as_ref() {
+        if at.elapsed().as_secs() < 10 {
+            return *worker;
+        }
+    }
+    let worker = API_KEY_WORKERS
+        .into_iter()
+        .find(|kind| crate::workflows::probe_provider_availability(*kind).available);
+    *found = Some((Instant::now(), worker));
+    worker
 }
 
 #[cfg(not(test))]
@@ -1291,17 +1323,6 @@ fn is_logged_in(kind: CliKind) -> bool {
         // Dingo does not hand a stored OpenAI key to `codex`, so only its own login counts.
         CliKind::Codex => {
             user_home_dir().is_some_and(|home| home.join(".codex").join("auth.json").is_file())
-        }
-        // Its token can be read on macOS only. Elsewhere, listing models needs the login.
-        CliKind::Agy if !cfg!(target_os = "macos") => {
-            let mut cmd = crate::cli_shims::probe_command("agy");
-            cmd.arg("models");
-            let options = crate::process::RunCommandOptions {
-                wall_timeout: Some(std::time::Duration::from_secs(6)),
-                ..crate::process::RunCommandOptions::default()
-            };
-            crate::process::run_command_capture(cmd, &options, None)
-                .is_ok_and(|out| out.success() && !out.stdout.trim().is_empty())
         }
         kind => crate::workflows::probe_provider_availability(kind).available,
     }
@@ -2977,11 +2998,17 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 
     #[test]
     fn the_default_worker_is_installed_and_logged_in() {
-        use CliKind::{Agy, Claude, Codex, OpenCode};
-        assert_eq!(choose_worker(&[Claude, Codex], |_| true), Claude);
-        assert_eq!(choose_worker(&[Claude, Codex], |kind| kind == Codex), Codex);
-        assert_eq!(choose_worker(&[OpenCode, Agy], |_| false), OpenCode);
-        assert_eq!(choose_worker(&[], |_| true), Claude);
+        use CliKind::{Agy, Claude, Codex, OpenAi, OpenCode};
+        let choose = |installed: &[CliKind], logged_in: &[CliKind], key: Option<CliKind>| {
+            choose_worker(installed, |kind| logged_in.contains(&kind), || key)
+        };
+        assert_eq!(choose(&[Claude, Codex], &[Claude, Codex], None), Claude);
+        assert_eq!(choose(&[Claude, Codex], &[Codex], None), Codex);
+        assert_eq!(choose(&[OpenCode, Agy], &[], None), OpenCode);
+        assert_eq!(choose(&[], &[], None), Claude);
+        // A key costs money, so it never replaces a CLI, not even one without a login.
+        assert_eq!(choose(&[], &[], Some(OpenAi)), OpenAi);
+        assert_eq!(choose(&[Agy], &[], Some(OpenAi)), Agy);
 
         let chosen = ProjectConfig::from_toml_str("[defaults]\nworker = \"agy\"\n").unwrap();
         assert_eq!(chosen.defaults.worker(), Agy);

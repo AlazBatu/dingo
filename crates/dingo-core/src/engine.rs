@@ -39,10 +39,10 @@ use crate::store::{now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::tools::{enter_run_context, ToolRunContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
-    commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch,
+    commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo,
     merge_worktree_branch, reconstruct_worktree_handle,
     run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
-    MergePolicy, VerificationResult, WorkspaceError, WorktreeHandle,
+    MergePolicy, NoRepo, VerificationResult, WorkspaceError, WorktreeHandle,
 };
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
@@ -445,6 +445,9 @@ pub enum EngineError {
     #[error("workspace error: {0}")]
     Workspace(#[from] WorkspaceError),
 
+    #[error("this run asked for a worktree of its own, which needs Git: {}, or start the run without one", .0.explain())]
+    NoWorktree(NoRepo),
+
     #[error("invalid run status transition from {from:?} to {to:?}")]
     InvalidTransition { from: RunStatus, to: RunStatus },
 
@@ -842,6 +845,25 @@ impl<'a> RunContext<'a> {
         for text in unsaid_warnings(self.store, self.run_id, notices) {
             self.emit_system_notice(text);
         }
+    }
+
+    /// Tells the user, once per run, that a run which normally works on a copy does not.
+    fn warn_about_missing_worktree(&mut self, reason: &NoRepo, has_reviewer: bool) {
+        let lead = "no separate copy for this run: ";
+        let start = format!("{WARNING_PREFIX}{lead}");
+        let mut said = warnings_of(self.store, self.run_id).into_iter();
+        if said.any(|text| text.starts_with(&start)) {
+            return;
+        }
+        let review = if has_reviewer {
+            "the reviewer sees no diff"
+        } else {
+            "nothing reviews the changes"
+        };
+        self.emit_system_notice(warning(&format!(
+            "{lead}{} to get one. Dingo works directly on the files in this folder, {review}, and undo cannot restore files.",
+            reason.explain()
+        )));
     }
 
     /// Passes on what a CLI told the user outside its answer. The text may differ on every
@@ -2773,17 +2795,33 @@ fn resolve_session_worktree(
         }
     }
 
-    if let Some(repo) = detect_git_repo(&options.project_root) {
-        let handle = create_and_record_worktree(store, &repo, &options.data_dir, run_id)?;
-        let created = (handle.worktree_path.clone(), handle.branch_name.clone());
-        return Ok((Some(handle), true, Some(created)));
+    match find_git_repo(&options.project_root) {
+        Ok(repo) => {
+            let handle = create_and_record_worktree(store, &repo, &options.data_dir, run_id)?;
+            let created = (handle.worktree_path.clone(), handle.branch_name.clone());
+            Ok((Some(handle), true, Some(created)))
+        }
+        Err(reason) if options.isolated_worktree => Err(EngineError::NoWorktree(reason)),
+        Err(_) => Ok((None, false, None)),
     }
-    Ok((None, false, None))
+}
+
+/// Why a run works on the project's own files although its role normally gets a worktree.
+fn missing_worktree(
+    project_root: &Path,
+    worktree: Option<&WorktreeHandle>,
+    is_direct_mode: bool,
+) -> Option<NoRepo> {
+    if is_direct_mode || worktree.is_some() {
+        return None;
+    }
+    find_git_repo(project_root).err()
 }
 
 /// Returns `git status --porcelain` output for `dir`, or `None` if `dir` is not a git repo.
 fn git_status_porcelain(dir: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = crate::workspace::git_command()
+        .ok()?
         .args(["status", "--porcelain"])
         .current_dir(dir)
         .output()
@@ -3091,11 +3129,18 @@ pub fn execute_queued_run_with_routing(
         on_progress(RunProgress::WorktreeCreated { path, branch });
     }
 
-    let initial_project_porcelain = if !is_direct_mode && worktree_handle.is_none() {
-        git_status_porcelain(&options.project_root)
-    } else {
-        None
-    };
+    let no_repo = missing_worktree(
+        &options.project_root,
+        worktree_handle.as_ref(),
+        is_direct_mode,
+    );
+    // Without a repository to make a worktree from, the project's own files are the right ones.
+    let initial_project_porcelain =
+        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() {
+            git_status_porcelain(&options.project_root)
+        } else {
+            None
+        };
 
     let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
     let merge_policy = merge_policy_after(options.merge_policy, &options.verify);
@@ -3148,6 +3193,9 @@ pub fn execute_queued_run_with_routing(
         on_progress,
     };
 
+    if let Some(reason) = &no_repo {
+        ctx.warn_about_missing_worktree(reason, reviewer_adapter.is_some());
+    }
     ctx.warn_about_skipped_files(&options.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
@@ -3727,11 +3775,13 @@ pub fn continue_run(
         format!("{notice_text}\n\n{user_follow_up}")
     };
 
-    let initial_project_porcelain = if !is_direct_mode && worktree_handle.is_none() {
-        git_status_porcelain(&run.project_root)
-    } else {
-        None
-    };
+    let no_repo = missing_worktree(&run.project_root, worktree_handle.as_ref(), is_direct_mode);
+    let initial_project_porcelain =
+        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() {
+            git_status_porcelain(&run.project_root)
+        } else {
+            None
+        };
 
     on_progress(RunProgress::RunStarted {
         run_id: run.id.clone(),
@@ -3790,6 +3840,9 @@ pub fn continue_run(
         on_progress,
     };
 
+    if let Some(reason) = &no_repo {
+        ctx.warn_about_missing_worktree(reason, reviewer_adapter.is_some());
+    }
     ctx.warn_about_skipped_files(&run.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
@@ -4925,10 +4978,12 @@ mod tests {
         assert_eq!(*seen, vec![None, Some("sess-worker-1".to_owned())]);
 
         let events = store.list_events(&first.id).expect("list events");
-        assert_eq!(events.len(), 7);
-        assert_eq!(events[3].role, "user");
+        // The first one says that this folder has no repository, and is not repeated.
+        assert_eq!(events.len(), 8);
+        assert!(events[0].is_warning() && !events[1..].iter().any(StoredEvent::is_warning));
+        assert_eq!(events[4].role, "user");
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
