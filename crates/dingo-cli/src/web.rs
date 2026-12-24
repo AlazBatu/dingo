@@ -147,10 +147,24 @@ pub fn claim_port(port: u16) -> Result<TcpListener, String> {
 pub fn run_web(data_dir: &Path, listener: TcpListener) -> Result<(), String> {
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let access = WebAccess::for_command(local)?;
-    if crate::open_store(data_dir).is_ok_and(|db| db.has_enabled_routines().unwrap_or(false)) {
-        if let Err(e) = ensure_daemon(data_dir) {
-            eprintln!("Routine scheduler unavailable: {e}");
-        }
+    // Not before the page is served: a daemon can need half a minute on a slow computer, and the
+    // desktop app gives up earlier.
+    {
+        let data_dir = data_dir.to_path_buf();
+        let _ = thread::Builder::new()
+            .name("dingo-daemon-start".into())
+            .spawn(move || {
+                if is_daemon_running(&data_dir) {
+                    let _ = crate::ensure_current_daemon(&data_dir);
+                }
+                let has_routines = crate::open_store(&data_dir)
+                    .is_ok_and(|db| db.has_enabled_routines().unwrap_or(false));
+                if has_routines {
+                    if let Err(e) = ensure_daemon(&data_dir) {
+                        eprintln!("Routine scheduler unavailable: {e}");
+                    }
+                }
+            });
     }
     // Pre-warm the CLI/provider discovery cache on startup so the first UI load
     // immediately lists every installed CLI without a "Checking connections…" delay.
@@ -3541,11 +3555,11 @@ fn api_endpoints(data_dir: &Path, body: Option<&str>) -> (u16, String) {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
         {
-            if dingo_core::providers::write_provider_api_key(&profile.account(), key).is_err() {
+            if let Err(e) = dingo_core::providers::write_provider_api_key(&profile.account(), key) {
                 return (
                     400,
                     json_error(&format!(
-                        "Profile saved. Set {} in your environment.",
+                        "Profile saved, but not its key: {e}. Set {} in your environment instead.",
                         profile.env_name()
                     )),
                 );

@@ -1178,6 +1178,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
         }
     }
     let _ = store.recover_stale_runs();
+    crate::adapter::remove_old_instruction_files();
     crate::rewind::settle_interrupted_undos(&store);
 
     let listener = LocalListener::bind(&sock_path)?;
@@ -5003,6 +5004,22 @@ fn make_approval_handler(
         let req_id = req.request_id.clone();
         let (tx, rx) = mpsc::channel::<bool>();
         let scope = ApprovalScope::load(&data_dir, &req.run_id);
+        // Before anyone can see the request: a quick answer finds no record otherwise, and the
+        // request stays pending for good.
+        if let Some(store) = store.as_ref() {
+            let record = RuntimeRequestRecord {
+                id: req_id.clone(),
+                run_id: req.run_id.clone(),
+                kind: "approval".to_owned(),
+                tool_name: Some(req.tool_name.clone()),
+                summary: req.summary.clone(),
+                response_capability: ResponseCapability::Live,
+                status: RuntimeRequestStatus::Pending,
+                created_at_ms: now_ms(),
+                resolved_at_ms: None,
+            };
+            let _ = store.insert_runtime_request(&record);
+        }
         if let Ok(mut b) = broker.lock() {
             if !b.permits_approval(&scope, &req) {
                 resolve_persisted_request(store.as_ref(), &req_id, RuntimeRequestStatus::Denied);
@@ -5019,22 +5036,8 @@ fn make_approval_handler(
                 request: req.clone(),
             });
         } else {
+            resolve_persisted_request(store.as_ref(), &req_id, RuntimeRequestStatus::Denied);
             return false;
-        }
-
-        if let Some(store) = store.as_ref() {
-            let record = RuntimeRequestRecord {
-                id: req_id.clone(),
-                run_id: req.run_id.clone(),
-                kind: "approval".to_owned(),
-                tool_name: Some(req.tool_name.clone()),
-                summary: req.summary.clone(),
-                response_capability: ResponseCapability::Live,
-                status: RuntimeRequestStatus::Pending,
-                created_at_ms: now_ms(),
-                resolved_at_ms: None,
-            };
-            let _ = store.insert_runtime_request(&record);
         }
 
         maybe_dispatch_notification(
@@ -6092,6 +6095,9 @@ mod tests {
             !worker.is_finished(),
             "handler must keep waiting without a decision"
         );
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let recorded = store.list_runtime_requests(Some("run-1"), true).unwrap();
+        assert_eq!(recorded.len(), 1, "recorded before a client sees it");
 
         // A client attaching afterwards still receives the unanswered prompt.
         let (tx, rx) = mpsc::sync_channel::<String>(8);
@@ -6112,7 +6118,6 @@ mod tests {
             "approval must be delivered to the waiting run"
         );
         assert!(broker.lock().unwrap().pending_approvals.is_empty());
-        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
         let persisted = store
             .list_runtime_requests(Some("run-1"), true)
             .expect("list persisted requests");

@@ -1341,9 +1341,6 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Web { port }) => {
             let listener = web::claim_port(port)?;
             spawn_background_update_check(&data_dir);
-            if is_daemon_running(&data_dir) {
-                let _ = ensure_current_daemon(&data_dir);
-            }
             web::run_web(&data_dir, listener)?;
             Ok(ExitCode::SUCCESS)
         }

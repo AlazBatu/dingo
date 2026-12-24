@@ -245,6 +245,9 @@ pub struct WorkflowExecutionPolicy {
     pub step_models: HashMap<String, Option<String>>,
     /// Steps skipped before execution, mapped to their reason.
     pub skip_steps: HashMap<String, String>,
+    /// There is no repository to make worktrees from, so all steps share one folder. Steps that
+    /// write then run one after another.
+    pub one_folder: bool,
 }
 
 impl WorkflowExecutionPolicy {
@@ -1915,7 +1918,19 @@ where
     H: Fn(WorkflowStepEvent) + Sync,
 {
     validate_workflow(spec)?;
-    let waves = topological_waves(&spec.steps)?;
+    let mut waves = topological_waves(&spec.steps)?;
+    if policy.one_folder {
+        waves = waves
+            .into_iter()
+            .flat_map(|wave| {
+                let writes = |step: &&WorkflowStep| !crate::engine::is_direct_role(&step.role);
+                if wave.iter().filter(|step| writes(step)).count() == 0 {
+                    return vec![wave];
+                }
+                wave.into_iter().map(|step| vec![step]).collect()
+            })
+            .collect();
+    }
 
     let mut dep_outputs_map: HashMap<String, String> = HashMap::new();
     let mut dep_run_ids: HashMap<String, String> = HashMap::new();
@@ -2333,7 +2348,8 @@ pub fn execute_workflow_direct_cancellable(
     let role_overrides = load_persisted_role_overrides(data_dir);
     let preflight =
         preflight_with_profiles(&config, project_root, &spec, &role_overrides, data_dir)?;
-    let execution_policy = preflight.configured_policy(&config);
+    let mut execution_policy = preflight.configured_policy(&config);
+    execution_policy.one_folder = crate::workspace::find_git_repo(project_root).is_err();
     let permission_policy = load_permission_policy(project_root, data_dir);
 
     let wf_run_id = uuid::Uuid::new_v4().to_string();
@@ -4111,6 +4127,44 @@ mod tests {
         assert!(policy.skip_steps.contains_key("c"));
         assert!(!policy.skip_steps.contains_key("b"));
         assert_eq!(policy.step_workers.get("b"), Some(&CliKind::OpenCode));
+    }
+
+    #[test]
+    fn writing_steps_take_turns_in_a_folder_without_git() {
+        let spec: WorkflowSpec = toml::from_str(
+            "name = \"pair\"\ndescription = \"two writers\"\n[[steps]]\nid = \"a\"\nrole = \"hunter\"\nprompt_template = \"x\"\n\
+             [[steps]]\nid = \"b\"\nrole = \"hunter\"\nprompt_template = \"x\"\n",
+        )
+        .expect("workflow");
+        for one_folder in [true, false] {
+            let policy = WorkflowExecutionPolicy {
+                one_folder,
+                ..WorkflowExecutionPolicy::default()
+            };
+            use std::sync::atomic::AtomicUsize;
+            let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let isolated = Mutex::new(Vec::new());
+            let result = execute_workflow_with_policy(
+                &spec,
+                "task",
+                None,
+                None,
+                &policy,
+                &|step, prompt, parent| {
+                    most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(80));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    isolated.lock().unwrap().push(step.isolated);
+                    Ok(dummy_record(step, prompt, parent, "done".to_owned()))
+                },
+                &|_| {},
+            )
+            .expect("result");
+            assert!(result.succeeded);
+            let most = most.into_inner();
+            assert_eq!(most, if one_folder { 1 } else { 2 });
+            assert_eq!(*isolated.lock().unwrap(), [!one_folder; 2]);
+        }
     }
 
     #[test]
