@@ -861,7 +861,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
 
 /// `fs::canonicalize` answers `\\?\C:\Users` on Windows. Explorer does not open that, and it
 /// is not what a person would call the folder.
-fn plain_path(path: PathBuf) -> PathBuf {
+pub(crate) fn plain_path(path: PathBuf) -> PathBuf {
     let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) else {
         return path;
     };
@@ -1049,6 +1049,20 @@ fn reveal_command(path: &Path, is_file: bool) -> Command {
         command.arg(path);
         command
     }
+}
+
+/// Opens the folder of `path` with the file selected.
+pub(super) fn show_file(path: &Path) -> Result<(), String> {
+    if !SUPPORTED {
+        return Err("Showing the folder is supported on macOS and Windows".into());
+    }
+    reveal_command(&plain_path(path.to_owned()), true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 pub(super) fn reveal(data_dir: &Path, body: &str) -> (u16, String) {

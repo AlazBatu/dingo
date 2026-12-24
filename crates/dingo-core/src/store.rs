@@ -17,13 +17,14 @@ use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
 pub mod board;
+pub mod decisions;
 pub mod endpoints;
 pub mod identity;
 pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 23;
+const CURRENT_SCHEMA_VERSION: i32 = 24;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -1733,6 +1734,47 @@ impl SqliteStore {
     }
 
     /// Lists all events for a run in sequence order.
+    pub(crate) fn count_sessions_since(
+        &self,
+        since_ms: i64,
+        project: Option<&str>,
+    ) -> Result<u64, StoreError> {
+        let count = self.lock_conn()?.query_row(
+            "SELECT COUNT(*) FROM runs WHERE updated_at_ms>=?1 AND (?2 IS NULL OR project_root=?2)",
+            params![since_ms, project],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Hands `each` the recorded tool calls that can have loaded a skill or asked an MCP
+    /// server. SQLite picks them, since most calls are neither.
+    pub(crate) fn each_skill_or_server_call(
+        &self,
+        since_ms: i64,
+        project: Option<&str>,
+        mut each: impl FnMut(&str, i64, &serde_json::Value),
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"SELECT e.run_id, e.created_at_ms, e.payload_json FROM events e
+               WHERE e.run_id IN (SELECT id FROM runs
+                     WHERE updated_at_ms>=?1 AND (?2 IS NULL OR project_root=?2))
+                 AND e.event_type='tool_call' AND e.created_at_ms>=?1
+                 AND (e.payload_json LIKE '%/SKILL.md%' OR e.payload_json LIKE '%"name":"%skill"%'
+                      OR e.payload_json LIKE '%"name":"mcp\_%' ESCAPE '\'
+                      OR e.payload_json LIKE '%"name":"call\_mcp\_tool"%' ESCAPE '\')"#,
+        )?;
+        let mut rows = stmt.query(params![since_ms, project])?;
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(2)?;
+            if let Ok(call) = serde_json::from_str(&payload) {
+                each(&row.get::<_, String>(0)?, row.get(1)?, &call);
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_events(&self, run_id: &str) -> Result<Vec<StoredEvent>, StoreError> {
         let conn = self.lock_conn()?;
         list_events_conn(&conn, run_id)
@@ -3177,7 +3219,8 @@ fn list_memories_conn(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn canonical_project_key(project_root: &Path) -> String {
+/// The one spelling of a project folder that the store and per-project settings use.
+pub fn canonical_project_key(project_root: &Path) -> String {
     fs::canonicalize(project_root)
         .unwrap_or_else(|_| project_root.to_path_buf())
         .to_string_lossy()
@@ -4196,11 +4239,13 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_writer (dingo_version TEXT NOT NULL)")?;
         set_user_version(&tx, 22)?;
     }
-    if version < 23 {
+    // Two unreleased builds called themselves 23, each with one of these.
+    if version < 24 {
         if !table_columns(&tx, "routines")?.contains("at") {
             tx.execute("ALTER TABLE routines ADD COLUMN at INTEGER", [])?;
         }
-        set_user_version(&tx, 23)?;
+        tx.execute_batch(decisions::SCHEMA)?;
+        set_user_version(&tx, 24)?;
     }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
@@ -5933,6 +5978,31 @@ pub(crate) mod tests {
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("db-wal"));
         let _ = fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn a_database_of_either_build_23_gets_what_the_other_had() {
+        for missing in [
+            "ALTER TABLE routines DROP COLUMN at",
+            "DROP TABLE decisions",
+        ] {
+            let path = env::temp_dir().join(format!("dingo-schema-23-{}.db", Uuid::new_v4()));
+            drop(SqliteStore::open(&path).unwrap());
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(missing).unwrap();
+                set_user_version(&conn, 23).unwrap();
+            }
+            let store = SqliteStore::open(&path).unwrap();
+            let conn = store.lock_conn().unwrap();
+            assert!(table_columns(&conn, "routines").unwrap().contains("at"));
+            assert!(table_columns(&conn, "decisions")
+                .unwrap()
+                .contains("run_id"));
+            drop(conn);
+            drop(store);
+            let _ = fs::remove_file(&path);
+        }
     }
 
     #[test]

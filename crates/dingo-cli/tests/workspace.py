@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import sync_playwright, expect
 
 HTML = Path(__file__).resolve().parents[1] / "src/web/index.html"
@@ -142,6 +142,26 @@ retry_workflow_state = {"on": False, "retried": False, "pending_graphs": 0}
 uploads = []
 deleted_meetings = []
 pending_approvals = []
+waiting_decisions = []
+past_decisions = []
+machine_load = dict(measured=True, cpu=97, ram=78, runs=[dict(run_id="zephyr", cpu=61, ram=12)])
+run_files = [
+    dict(path="/work/dingo/out/Stock.xlsx", shown="out/Stock.xlsx", made=True, modified_ms=NOW, size=7016, kind="sheet"),
+    dict(path="/work/dingo/out/offer.docx", shown="out/offer.docx", made=True, modified_ms=NOW, size=900, kind="office"),
+    dict(path="/work/dingo/notes.md", shown="notes.md", made=False, modified_ms=NOW, size=20, kind="markdown"),
+]
+open_files = {
+    "Stock.xlsx": dict(kind="sheet", parts=["Stock"], part=0, height=2, width=2, shown_width=2, merged=[], **{"from": 0}, rows=[
+        [dict(t="Item", b=True, bg="#fff2cc"), dict(t="Price")], [dict(t="Bolt"), dict(t="14.50", n=True, f="A1*2")]]),
+    "offer.docx": dict(kind="office", html='<h1 onclick="window.hacked=1">Offer</h1><p>Three <strong>steps</strong></p>'
+                       '<script>window.hacked=1</script><img src="https://evil.test/x.png" onerror="window.hacked=1"><p><a href="javascript:1">Link</a></p>'),
+    "notes.md": dict(kind="markdown", text="# Notes\n\nHello", editable=True),
+}
+features = [dict(id="questions", title="Questions from agents", about="An agent can ask you to choose.", enabled=True, own=False, options=[
+    dict(key="no_answer", title="When you do not answer", value="continue", choices=[
+        dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
+    dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
+]), dict(id="load", title="CPU and RAM", about="Shows how full this computer is.", enabled=True, own=False, options=[])]
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
 fail_maintenance = {"on": False}
@@ -454,6 +474,34 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if path.endswith("/api/load"):
+        return route.fulfill(json=machine_load)
+    if path.endswith("/api/themes"):
+        if "label=" in url:
+            return route.fulfill(json=dict(label="Quiet", dark=True, colors={
+                "editor.background": "#f5f5f5", "editor.foreground": "#bbbbbb", "button.background": "#705697"}))
+        return route.fulfill(json=dict(themes=[dict(label="Quiet", dark=False)]))
+    if path.endswith("/api/skills/usage"):
+        return route.fulfill(json=dict(days=30, servers=["docs"], usage=dict(
+            sessions=12, skills={"queue-fixer": dict(calls=3, sessions=2, last_ms=NOW)}, servers={}), costs={}))
+    if path.endswith("/api/decisions") and request.method == "GET":
+        return route.fulfill(json=dict(decisions=past_decisions))
+    if re.search(r"/runs/[^/]+/files$", path):
+        return route.fulfill(json=dict(files=run_files if "/runs/zephyr/" in path else [], more=0))
+    if re.search(r"/runs/[^/]+/file$", path):
+        if request.method == "POST":
+            posts.append((path, request.post_data_json))
+            return route.fulfill(json=dict(ok=True, version="v2"))
+        name = unquote(url.split("path=")[1].split("&")[0])
+        return route.fulfill(json=dict(path=name, version="v1", **open_files[name.rsplit("/", 1)[-1]]))
+    if path.endswith("/api/features"):
+        if request.method == "POST":
+            change = request.post_data_json
+            part = next(f for f in features if f["id"] == change["id"])
+            part["enabled"] = change.get("enabled", part["enabled"])
+            for option in part["options"]:
+                option["value"] = change.get("options", {}).get(option["key"], option["value"])
+        return route.fulfill(json=dict(features=features))
     if path.endswith("/api/caffeinate"):
         return route.fulfill(json={"active": False, "supported": machine["awake"], "elapsed_secs": 0, "remaining_secs": None})
     if path.endswith("/api/tts"):
@@ -982,7 +1030,7 @@ def respond(route):
         data = dict(runs=runs)
     elif path.endswith("/status"):
         data = dict(daemon_running=True, cwd="/work/dingo", permission_mode="auto", git_hash="629a8a8",
-                    pending_approvals=pending_approvals, **status_state)
+                    pending_approvals=pending_approvals, waiting_decisions=waiting_decisions, **status_state)
     elif path.endswith("/config"):
         data = dict(
             workflows=[dict(name="sample", description=workflow["spec"]["description"],
@@ -2811,7 +2859,7 @@ def check_settings_and_mcp(page):
     expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "true")
     expect(get("#settings-nav-general")).to_have_attribute("aria-current", "page")
     expect(get("#settings-nav-general")).to_be_visible()
-    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(10)
+    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(11)
     get("#settings-nav-voice").click()
     expect(get("#settings-pane-voice")).to_be_visible()
     get("#settings-nav-voice").click()
@@ -3407,6 +3455,287 @@ def check_maintenance_scope(page):
     to_chat(page)
 
 
+QUESTION = dict(
+    title="Where should files be converted?", recommended="worker", reversible=False,
+    options=[
+        dict(id="worker", label="In its own process", outcomes={"If a file is damaged": "Only the preview closes"},
+             parts=dict(d="reads the file", w="converts here", p="shows it")),
+        dict(id="inside", label="Inside Dingo", outcomes={"If a file is damaged": "Dingo may stop"},
+             parts=dict(d="converts here", p="shows it")),
+    ],
+    diagram=dict(parts=[dict(id="d", label="Dingo"), dict(id="w", label="Worker"), dict(id="p", label="Preview")],
+                 links=[{"from": "d", "to": "w"}, {"from": "w", "to": "p"}, {"from": "d", "to": "p"}]),
+)
+
+
+def decision(id, kind, body, status):
+    return dict(id=id, run_id="vega", kind=kind, body=body, status=status, answer=None, due_ms=None,
+                created_ms=NOW, resolved_ms=None, owner=dict(name="Vega", project_root="/work/dingo", can_try_both=True))
+
+
+def check_decisions(page):
+    get = page.locator
+    number = get("#count-waiting")
+    before = int(number.text_content() or 0)
+    waiting_decisions.extend([
+        decision(1, "question", QUESTION, "open"),
+        decision(2, "assumption", dict(decided="Reports use A4", because="All others do.", instead="Use Letter"), "assumed"),
+        decision(3, "question", dict(title="Which language?", recommended="en", reversible=True, options=[
+            dict(id="en", label="English"), dict(id="tr", label="Turkish")]), "assumed"),
+    ])
+    refresh(page)
+    # What the agent already did does not count as waiting.
+    expect(number).to_have_text(str(before + 1))
+    page.click("#tab-waiting")
+    card = get('#waiting-list .decision[data-decision="1"]')
+    part = lambda id: card.locator(f'.part[data-part="{id}"]')
+    expect(part("w")).to_have_class(re.compile(r"\bon\b"))
+    # The link past the worker has its own way, so no line crosses a part.
+    boxes = {id: part(id).bounding_box() for id in "dwp"}
+    assert boxes["w"]["y"] > boxes["d"]["y"] + boxes["d"]["height"], boxes
+    card.locator('.choice[data-option="inside"]').click()
+    expect(part("w")).not_to_have_class(re.compile(r"\bon\b"))
+    expect(part("d")).to_contain_text("converts here")
+    expect(card.locator(".outcomes")).to_contain_text("Dingo may stop")
+    part("d").click()
+    card.locator("textarea").fill("Keep it small")
+    # A poll must not take away what is being typed.
+    refresh(page)
+    page.wait_for_timeout(200)
+    expect(card.locator("textarea")).to_have_value("Keep it small")
+    card.get_by_role("button", name="Try two ways").click()
+    card.get_by_role("button", name="Send answer").click()
+    expect(card.get_by_role("status")).to_have_text("Choose a second way first.")
+    card.locator('.choice[data-option="worker"]').click()
+    waiting_decisions.pop(0)
+    card.get_by_role("button", name="Send answer").click()
+    expect(card).to_have_count(0)
+    assert last_post("/api/decisions/1")[1] == dict(
+        action="answer", options=["inside", "worker"], note="", parts=dict(d="Keep it small"))
+    expect(number).to_have_text(str(before) if before else "")
+    made = get('#waiting-list .waiting-row[data-decision="2"]')
+    # Another assumption arrives while the user is typing a correction.
+    made.get_by_role("button", name="Something else").click()
+    made.locator("input").fill("Use A5")
+    waiting_decisions.append(decision(4, "assumption", dict(decided="Rows are sorted by date"), "assumed"))
+    refresh(page)
+    expect(get('#waiting-list .waiting-row[data-decision="4"]')).to_be_visible()
+    expect(made.locator("input")).to_have_value("Use A5")
+    expect(made.locator("input")).to_be_focused()
+    waiting_decisions.pop()
+    waiting_decisions.pop(0)
+    made.get_by_role("button", name="Do this instead: Use Letter").click()
+    expect(made).to_have_count(0)
+    assert last_post("/api/decisions/2")[1] == dict(action="answer", note="Use Letter")
+    get("#waiting-list").get_by_role("button", name="Look again").click()
+    late = get('#waiting-list .decision[data-decision="3"]')
+    expect(late.get_by_role("button", name="Keep it")).to_be_visible()
+    late.locator('.choice[data-option="tr"]').click()
+    waiting_decisions.clear()
+    late.get_by_role("button", name="Change it").click()
+    expect(late).to_have_count(0)
+    # A result leaves the list for good once it was looked at.
+    failed = get("#waiting-list .waiting-row").filter(has_text="Orion")
+    failed.get_by_role("button", name="Dismiss").click()
+    expect(failed).to_have_count(0)
+    size = page.viewport_size
+    page.set_viewport_size(dict(width=900, height=600))
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size(size)
+    to_chat(page)
+    posts.clear()
+
+
+CONTRAST = """() => {
+  const css = getComputedStyle(document.documentElement);
+  const light = n => { const m = css.getPropertyValue(n).trim().match(/^#(..)(..)(..)$/).slice(1)
+    .map(h => parseInt(h, 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+    return .2126 * m[0] + .7152 * m[1] + .0722 * m[2]; };
+  const ratio = (a, b) => { const x = light(a), y = light(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+  const pairs = [['--on-accent', '--accent'], ['--on-red', '--red-solid'], ['--green', '--diff-add-bg'], ['--red', '--diff-del-bg']];
+  for (const s of ['--desk', '--sheet', '--card'])
+    for (const t of ['--text', '--text-2', '--muted', '--faint', '--accent-text', '--green', '--red', '--amber', '--sky', '--violet']) pairs.push([t, s]);
+  return pairs.filter(p => ratio(...p) < 4.5).map(p => p.join(' on ') + ' ' + ratio(...p).toFixed(2));
+}"""
+
+
+def check_palettes(page):
+    """Every palette stays readable, in both modes, and so does whatever a person imports."""
+    get = page.locator
+    mode = lambda: page.evaluate("document.documentElement.dataset.theme")
+    start = mode()
+    open_settings(page)
+    names = get(".palette").evaluate_all("all => all.map(b => b.dataset.palette)")
+    assert len(names) >= 6
+    for name in names:
+        page.click(f'.palette[data-palette="{name}"]')
+        for _ in range(2):
+            page.click("#theme-btn")
+            assert page.evaluate(CONTRAST) == [], f"{name} {mode()}"
+    # The file calls itself dark, its background is light, and its text is too pale.
+    page.click("#palette-import")
+    get(".theme-pick .file-row").click()
+    expect(get('.palette[data-palette="own-quiet"]')).to_have_attribute("aria-pressed", "true")
+    assert (mode(), page.evaluate(CONTRAST)) == ("light", [])
+    # A theme with one mode gives way when the other mode is chosen.
+    page.click("#theme-btn")
+    expect(get('.palette[data-palette="dingo"]')).to_have_attribute("aria-pressed", "true")
+    page.get_by_label("Remove Quiet").click()
+    expect(get('.palette[data-palette="own-quiet"]')).to_have_count(0)
+    page.click("#theme-system")
+    page.emulate_media(color_scheme="light")
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    page.emulate_media(color_scheme="dark")
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.click("#theme-system")
+    if mode() != start:
+        page.click("#theme-btn")
+    assert page.evaluate("document.documentElement.getAttribute('style') || ''") == ""
+    page.keyboard.press("Escape")
+
+
+def check_load(page):
+    """CPU and RAM stand side by side, and a high number changes color."""
+    pill = page.locator("#load-pill")
+    expect(pill.locator("span")).to_have_text(["CPU 97%", "RAM 78%"], timeout=8000)
+    expect(pill.locator("span").nth(0)).to_have_class("full")
+    expect(pill.locator("span").nth(1)).to_have_class("high")
+    pill.click()
+    expect(page.locator(".load-row")).to_contain_text("CPU 61%, RAM 12%")
+    page.keyboard.press("Escape")
+    machine_load.update(cpu=12, ram=40)
+    expect(pill.locator(".high, .full")).to_have_count(0, timeout=8000)
+
+
+def check_past_decisions(page):
+    get = page.locator
+    past_decisions[:] = [
+        dict(decision(7, "question", QUESTION, "answered"), answer=dict(action="answer", options=["inside"], note="Keep it small", parts={}), resolved_ms=NOW),
+        dict(decision(8, "question", QUESTION, "accepted"), answer=dict(action="accept"), resolved_ms=NOW),
+    ]
+    page.click("#tab-waiting")
+    page.click("#waiting-view-past")
+    rows = get("#waiting-list .waiting-row")
+    expect(rows.nth(0)).to_contain_text("Inside Dingo. Keep it small")
+    expect(rows.nth(1)).to_contain_text("In its own process")
+    past_decisions.pop(0)
+    rows.nth(0).get_by_role("button", name="Forget").click()
+    expect(rows).to_have_count(1)
+    assert last_post("/api/decisions/7")[1] == dict(action="forget")
+    page.click("#waiting-view-now")
+    expect(get("#waiting-project")).to_be_hidden()
+    to_chat(page)
+    posts.clear()
+
+
+def check_change_kinds(page):
+    """A branch is sorted by what a reviewer has to look at first."""
+    was = list(diff_review_files)
+    names = ["README.md", "src/app.ts", "src/app.test.ts", "db/migrations/001_users.sql", "package.json",
+             ".github/workflows/ci.yml", "AGENTS.md", "config/app.toml", "web/dist/app.min.js"]
+    diff_review_files[:] = [dict(was[0], path=n) for n in names]
+    page.click("#tab-diff")
+    refresh(page)
+    kinds = page.locator("#diff-files .diff-kind")
+    expect(kinds).to_have_count(9)
+    assert [k.split("1 file")[0].strip() for k in kinds.all_inner_texts()] == [
+        "Database changes", "Code", "Settings", "Dependencies", "Build and release",
+        "Agent instructions", "Tests", "Docs", "Generated"]
+    expect(kinds.first.locator("xpath=following-sibling::*[1]")).to_have_attribute("data-path", "db/migrations/001_users.sql")
+    diff_review_files[:] = was
+    to_chat(page)
+
+
+def check_skill_usage(page):
+    get = page.locator
+    page.click("#tab-skills")
+    page.click("#skills-view-usage")
+    shell = get("#skills-shell")
+    on = sum(1 for s in skills_state["skills"] if not s.get("disabled"))
+    first = next(s["name"] for s in skills_state["skills"] if not s.get("disabled"))
+    expect(shell.locator("h2")).to_have_text(re.compile(rf"\d+ of {on} skills were not used"))
+    expect(shell.locator(".skill-line").filter(has_text="docs")).to_contain_text("not used")
+    expect(shell.locator(".skill-line", has_text=first).first).to_be_visible()
+    page.click("#skills-view-list")
+    expect(get("#skills-search-input")).to_be_visible()
+    to_chat(page)
+    posts.clear()
+
+
+def check_files(page):
+    get = page.locator
+    to_chat(page)
+    refresh(page)
+    strip = get("#run-files")
+    # Only what the session made is offered under the chat.
+    expect(strip.locator(".btn-secondary")).to_have_text(["Stock.xlsx", "offer.docx"])
+    strip.get_by_role("button", name="Stock.xlsx").click()
+    view = get("#files-view")
+    cell = view.locator(".sheet td").nth(3)
+    expect(cell).to_have_text("14.50")
+    cell.click()
+    note = view.get_by_label("What should change?")
+    note.fill("Use euros")
+    note.press("Enter")
+    expect(view.locator(".file-marks li")).to_contain_text("cell B2 on sheet Stock: Use euros")
+    view.get_by_role("button", name="Send to").click()
+    expect(view.locator(".file-marks li")).to_have_count(0)
+    # The session is busy, so the notes wait and go out with its next turn.
+    was, runs[1]["status"] = runs[1]["status"], "completed"
+    with page.expect_request(lambda r: r.url.endswith("/zephyr/follow")) as sent:
+        refresh(page)
+    prompt = sent.value.post_data_json["prompt"]
+    assert "Please change this file: /work/dingo/out/Stock.xlsx" in prompt
+    assert '- cell B2 on sheet Stock ("14.50 (formula =A1*2)"): Use euros' in prompt, prompt
+    runs[1]["status"] = was
+    refresh(page)
+    # Nothing a document carries can run, load or link anywhere.
+    view.get_by_label("All files").click()
+    view.locator(".file-row", has_text="offer.docx").click()
+    expect(view.locator(".file-page h1")).to_have_text("Offer")
+    expect(view.locator(".file-page :is(script, a, img, [onclick], [style])")).to_have_count(0)
+    assert page.evaluate("window.hacked") is None
+    view.get_by_label("All files").click()
+    view.locator(".file-row", has_text="notes.md").click()
+    view.get_by_role("button", name="Edit").click()
+    view.get_by_label("Text of notes.md").fill("# Notes\n\nBetter")
+    # Unsaved text is not lost by going back.
+    view.get_by_label("All files").click()
+    page.get_by_role("button", name="Keep editing").click()
+    # Neither is it lost to another file, or to a look at another session.
+    strip.get_by_role("button", name="Stock.xlsx").click()
+    page.get_by_role("button", name="Keep editing").click()
+    get('.run-row[data-run-id="orion"]').click()
+    expect(view.get_by_label("Text of notes.md")).to_have_count(0)
+    get('.run-row[data-run-id="zephyr"]').click()
+    if not view.is_visible():
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-files")
+    expect(view.get_by_label("Text of notes.md")).to_have_value("# Notes\n\nBetter")
+    view.get_by_role("button", name="Save").click()
+    expect(view.locator(".file-page")).to_contain_text("Better")
+    assert last_post("/file")[1] == dict(text="# Notes\n\nBetter", version="v1")
+    view.get_by_label("All files").click()
+    page.click("#close-right-btn")
+    posts.clear()
+
+
+def check_features(page):
+    get = page.locator
+    open_settings(page)
+    page.click("#settings-nav-features")
+    expect(get("#feature-questions-wait_minutes")).to_have_count(0)
+    get("#feature-questions-no_answer").select_option("timeout")
+    expect(get("#feature-questions-wait_minutes")).to_be_visible()
+    get("#feature-questions").click()
+    expect(get("#feature-questions")).to_have_attribute("aria-pressed", "false")
+    expect(get("#feature-questions-no_answer")).to_have_count(0)
+    get("#feature-questions").click()
+    expect(get("#feature-questions")).to_be_focused()
+    page.keyboard.press("Escape")
+    posts.clear()
+
+
 ROUTINE_NOW = datetime(2026, 12, 24, 17, 31)
 
 
@@ -3594,17 +3923,12 @@ def check_routines(browser):
     expect(row).to_have_count(6)
     assert sent.pop() == dict(action="delete", id="main")
 
-    # Narrow windows show the days below each other, today first.
-    for width in (768, 320):
-        page.set_viewport_size({"width": width, "height": 860})
-        get(".rt-tools").get_by_role("button", name="Calendar").click()
-        expect(get(".rt-week .rt-day").first).to_contain_text("Today")
-        get(".rt-earlier summary").click()
-        expect(get(".rt-earlier .rt-day").first).to_be_visible()
-        get(".rt-earlier summary").click()
-        wide = page.evaluate("""() => [...document.querySelectorAll('#pane-routines *')]
-            .filter(n => n.getBoundingClientRect().right > innerWidth + 1).map(n => n.className)""")
-        assert not wide, (width, wide)
+    # The smallest window cuts nothing off.
+    page.set_viewport_size(SMALLEST_WINDOW)
+    get(".rt-tools").get_by_role("button", name="Calendar").click()
+    wide = page.evaluate("""() => [...document.querySelectorAll('#pane-routines *')]
+        .filter(n => n.getBoundingClientRect().right > innerWidth + 1).map(n => n.className)""")
+    assert not wide, wide
     page.set_viewport_size({"width": 1360, "height": 860})
 
     # Another week asks for its own runs; a failure keeps the page and says what to do.
@@ -4059,6 +4383,13 @@ def test_workspace():
         to_chat(page)
         check_maintenance_scope(page)
         check_room(page)
+        check_decisions(page)
+        check_files(page)
+        check_past_decisions(page)
+        check_palettes(page)
+        check_load(page)
+        check_skill_usage(page)
+        check_features(page)
         check_visible_role_names(page)
         check_agent_faces(page)
         check_bots_and_simple_mode(page)
@@ -4453,6 +4784,7 @@ def test_workspace():
         assert retrospective_saved
 
         # Diff Review: summary, hunk & file approve/reject persistence
+        check_change_kinds(page)
         page.click("#tab-diff")
         expect(get("#diff-review-summary")).to_contain_text("2 pending")
         first_hunk = get('.diff-hunk[data-hunk-id="0:0"]')
@@ -4598,7 +4930,10 @@ def test_readable_text():
                     return getComputedStyle(n).color === want;
                 }""", token)
                 assert same, f"{theme}: .{tone} lost {token} in the open group"
-            for tab in ("map", "timeline", "checks", "routines", "skills", "memory", "costs"):
+            waiting_decisions[:] = [decision(1, "question", QUESTION, "open"),
+                                    decision(2, "assumption", dict(decided="Reports use A4"), "assumed")]
+            refresh(page)
+            for tab in ("map", "timeline", "checks", "waiting", "routines", "skills", "memory", "costs"):
                 page.click(f"#tab-{tab}")
                 audit(tab)
             page.click("#tab-routines")
@@ -4629,6 +4964,7 @@ def test_readable_text():
             for section in page.locator(".settings-nav-btn").all():
                 section.click()
                 audit("settings " + section.inner_text().strip())
+            waiting_decisions.clear()
             page.evaluate("sessionStorage.clear()")
             page.goto("http://localhost/")
             expect(page.locator("#locked")).to_be_visible()

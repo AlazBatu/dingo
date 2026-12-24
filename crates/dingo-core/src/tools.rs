@@ -552,6 +552,9 @@ fn is_pure_read_only_tool(name: &str) -> bool {
             | "read_subagent"
             | "wait_subagent"
             | "read_board"
+            | "ask_user"
+            | "note_assumption"
+            | "read_decisions"
             | "list_bots"
             | "list_runs"
             | "read_run_logs"
@@ -846,6 +849,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "read_subagent" => tool_read_subagent(input),
             "wait_subagent" => tool_wait_subagent(input),
             name if crate::store::board::TOOLS.contains(&name) => tool_board(name, input),
+            name if crate::store::decisions::TOOLS.contains(&name) => tool_decision(name, input),
             "list_bots" => tool_list_bots(),
             "create_routine" => tool_create_routine(input),
             "save_bot" => tool_save_bot(input),
@@ -2490,6 +2494,21 @@ fn tool_board(name: &str, input: &Value) -> Result<String, String> {
     store
         .board_tool(&ctx.run_id, bot, name, input.clone())
         .map(|v| v.to_string())
+        .map_err(|e| e.to_string())
+}
+
+fn tool_decision(name: &str, input: &Value) -> Result<String, String> {
+    let ctx = current_run_context().ok_or("missing run context")?;
+    let features = crate::features::Features::load(&ctx.data_dir).map_err(|e| e.to_string())?;
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    store
+        .decision_tool(
+            &ctx.run_id,
+            name,
+            input.clone(),
+            &features,
+            crate::store::now_ms(),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -4360,7 +4379,7 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                 "required": ["run_id"],
             }
         }),
-    ].into_iter().chain(crate::store::board::schemas("input_schema")).chain([crate::store::routines::schema("input_schema")]).chain(browser_schema()).collect()
+    ].into_iter().chain(crate::store::board::schemas("input_schema")).chain(crate::store::decisions::schemas("input_schema")).chain([crate::store::routines::schema("input_schema")]).chain(browser_schema()).collect()
 }
 
 /// The browser tool, when this run may use it.
@@ -4696,7 +4715,7 @@ pub fn gemini_tool_schemas() -> Vec<Value> {
             }),
             &["run_id"],
         ),
-    ].into_iter().chain(crate::store::board::schemas("parameters")).chain([crate::store::routines::schema("parameters")]).collect()
+    ].into_iter().chain(crate::store::board::schemas("parameters")).chain(crate::store::decisions::schemas("parameters")).chain([crate::store::routines::schema("parameters")]).collect()
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ pub fn serve(socket: &Path, turn: &str, browser: bool) -> Result<(), String> {
     let mut schemas = if turn.starts_with("browser-") {
         json!([])
     } else if turn.starts_with("board-") {
-        Value::Array(dingo_core::store::board::schemas("inputSchema"))
+        Value::Array(dingo_core::session_tools::chat_schemas())
     } else {
         dingo_core::session_tools::schemas()
     };

@@ -27,3 +27,16 @@ Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop sh
 
 - **License:** Apache-2.0 ([vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser))
 - **Integration:** Not part of Dingo's download. When the user turns on browser testing, Dingo downloads the release binary (pinned version, verified by SHA-256) into its data folder and runs it as a separate program.
+## File preview (`dingo preview-worker`)
+
+Linked into the `dingo` binary and run in a process of its own. They read local files and make no network requests.
+
+- [calamine](https://github.com/tafia/calamine) (MIT): Excel and OpenDocument sheets
+- [office_oxide](https://github.com/yfedoseev/office_oxide) (MIT OR Apache-2.0): Word and PowerPoint
+- [hayro](https://github.com/LaurenzV/hayro) (Apache-2.0 OR MIT): PDF pages
+- [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer) (MIT): Mermaid diagrams
+
+## Colors and computer load
+
+- Palettes based on [Catppuccin](https://github.com/catppuccin/catppuccin), [Ayu](https://github.com/ayu-theme/ayu-colors), [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme), [Gruvbox](https://github.com/morhetz/gruvbox) and [Rosé Pine](https://github.com/rose-pine/rose-pine-theme) (all MIT). Dingo changes a color that would be hard to read.
+- [sysinfo](https://github.com/GuillaumeGomez/sysinfo) (MIT): processor and memory use

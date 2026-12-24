@@ -5,10 +5,13 @@ mod eval_cmd;
 #[cfg(test)]
 #[path = "../../dingo-core/tests/common/isolated_home.rs"]
 mod isolated_home;
+mod load;
 mod pr_cmd;
+mod preview;
 mod schedule_cmd;
 mod session_tools;
 mod tui;
+mod vscode_themes;
 mod web;
 
 use std::collections::HashSet;
@@ -265,6 +268,16 @@ enum Commands {
         /// Also offer the browser tool.
         #[arg(long)]
         browser: bool,
+    },
+    /// Reads one document for the file preview and prints it as JSON.
+    #[command(hide = true)]
+    PreviewWorker {
+        format: String,
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        part: usize,
+        #[arg(long, default_value_t = 0)]
+        from: usize,
     },
     /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
     #[command(hide = true)]
@@ -1188,6 +1201,15 @@ fn run_cli() -> Result<ExitCode, String> {
             browser,
         }) => {
             session_tools::serve(&socket, &turn, browser)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::PreviewWorker {
+            format,
+            path,
+            part,
+            from,
+        }) => {
+            println!("{}", preview::run_worker(&format, &path, part, from)?);
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::DelegateTools { parent }) => {
