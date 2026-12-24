@@ -25,6 +25,7 @@ echo '{"id":1,"result":{}}'
 IFS= read -r msg; check "$msg" '"method":"initialized"'
 IFS= read -r msg; check "$msg" '"approvalPolicy":"on-request"'
 check "$msg" '"sandbox":"workspace-write"'
+check "$msg" '"developerInstructions":"test rules"'
 case "$msg" in
   *thread/resume*) check "$msg" '"threadId":"session-1"' ;;
   *) check "$msg" '"method":"thread/start"' ;;
@@ -34,6 +35,7 @@ IFS= read -r msg; check "$msg" '"method":"turn/start"'
 check "$msg" '"threadId":"session-1"'
 check "$msg" '"model":"test-model"'
 check "$msg" 'test prompt'
+case "$msg" in *"test rules"*) echo "instructions sent twice" >&2; exit 2 ;; esac
 echo '{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}'
 ask() {
     printf '%s\n' "$1"
@@ -97,7 +99,7 @@ fn run_mock_in(
         &AdapterRequest {
             working_dir: root.clone(),
             prompt: "test prompt".into(),
-            role_instructions: None,
+            role_instructions: Some("test rules".to_owned()),
         },
         resume,
         &mut |ev| events.push(ev),
