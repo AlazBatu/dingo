@@ -1484,7 +1484,7 @@
     .simple-profile-pane { display: none; flex-direction: column; gap: 16px; height: 100%; padding: 24px 20px; overflow-y: auto; }
     .simple-prof-hero { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
     .simple-prof-hero h3 { margin: 0; font-size: var(--t5); font-weight: 600; } .simple-prof-hero > span:last-child, .simple-prof-box { color: var(--muted); }
-    body[data-ui-mode="simple"] :is(.sb-mode-wrap, #run-list, #tab-board, #session-tabs, #backlog-rail, #floating-todo, #pick-pack, #branch-btn, #run-workflow-btn), body[data-ui-mode="simple"] .bar-sep:has(+ #pick-pack) { display: none !important; }
+    body[data-ui-mode="simple"] :is(.sb-mode-wrap, #run-list, #session-tabs, #backlog-rail, #floating-todo, #pick-pack, #branch-btn, #run-workflow-btn), body[data-ui-mode="simple"] .bar-sep:has(+ #pick-pack) { display: none !important; }
     body[data-ui-mode="simple"] #bot-list-wrap { display: flex !important; margin-top: 16px; }
     body[data-ui-mode="simple"] #right-pane > :not(#simple-profile-pane) { display: none !important; }
     body[data-ui-mode="simple"] #simple-profile-pane { display: flex; }
@@ -1505,7 +1505,7 @@
       .dock { padding: 0 10px 10px; }
       #usage-summary > .spent { display: none; }
     }
-    @container (max-width: 520px) { #tab-map, #tab-timeline { display: none; } #usage-summary { gap: 10px; } }
+    @container (max-width: 520px) { #tab-map, #tab-timeline, #tab-board { display: none; } #usage-summary { gap: 10px; } }
     @container (max-width: 360px) { .top { gap: 3px; padding: 0 6px; } .tabs [role="tab"] { padding: 0 6px; } .top-actions { gap: 2px; } .top-actions .btn-secondary, .top-actions .btn-primary { padding: 0 8px; } }
     @container composer (max-width: 480px) {
       .pick-text.wide, .bar-sep, .pick > .glyph:first-child, #pick-pack > .glyph { display: none; }
@@ -1566,7 +1566,6 @@
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
           <button id="routines-btn" class="nav-row" type="button" aria-haspopup="dialog"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
-          <button id="tab-board" class="nav-row" data-tab="board" aria-controls="pane-board" type="button"><i data-icon="board"></i><span>Board</span></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
           <button id="tab-memory" class="nav-row" data-tab="memory" aria-controls="pane-memory" type="button"><i data-icon="memory"></i><span>Memory</span><small id="count-memory"></small></button>
           <button id="tab-costs" class="nav-row" data-tab="costs" aria-controls="pane-costs" type="button"><i data-icon="costs"></i><span>Costs</span><small id="count-costs"></small></button>
@@ -1652,6 +1651,7 @@
             <button role="tab" id="tab-timeline" data-tab="timeline" aria-selected="false" aria-controls="pane-map" tabindex="-1" type="button">Timeline</button>
             <button role="tab" id="tab-diff" data-tab="diff" aria-selected="false" aria-controls="pane-diff" tabindex="-1" type="button">Diff <span class="seg-count" id="count-diff"></span></button>
             <button role="tab" id="tab-checks" data-tab="checks" aria-selected="false" aria-controls="pane-checks" tabindex="-1" type="button">Checks <span class="seg-count" id="count-checks"></span></button>
+            <button role="tab" id="tab-board" data-tab="board" aria-selected="false" aria-controls="pane-board" tabindex="-1" type="button">Board</button>
             <span class="ink" aria-hidden="true"></span>
           </div>
           <div id="run-actions" class="top-actions"></div>
@@ -2282,7 +2282,6 @@
     /* Small local icon set. No web fonts or network requests. */
     var glyphs = {
       routine: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3.2 2',
-      board: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM7.5 9h9M7.5 13h5.5',
       left: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM9.5 4v16',
       right: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM14.5 4v16',
       chat: 'M7 4h10a3.5 3.5 0 0 1 3.5 3.5V13a3.500 3.500 0 0 1-3.500 3.500h-5L7.500 20.500v-4H7A3.500 3.500 0 0 1 3.500 13V7.500A3.500 3.500 0 0 1 7 4Z',
@@ -5441,8 +5440,8 @@
         document.getElementById('checks-stack').textContent = runId ? 'Loading checks…' : '';
         ['diff-stats','count-diff','count-checks'].forEach(function(id) { document.getElementById(id).textContent = ''; });
       }
-      if (changed && state.activeTab === 'board') resetBoard(runId);
       state.selectedId = runId;
+      if (changed && state.activeTab === 'board') loadBoard();
       if (changed && state.activeTab === 'checks') loadMaintenance();
       try {
         if (runId) sessionStorage.setItem('dingo.session', runId);
@@ -5517,7 +5516,7 @@
       if (botEmptyEl) botEmptyEl.hidden = !showBotEmpty;
       if (showBotEmpty) renderBotChatEmpty();
       document.getElementById('timeline').hidden = !cur;
-      if (!cur && ['map', 'timeline', 'diff', 'checks'].indexOf(state.activeTab) >= 0) setActiveTab('chat');
+      if (!cur && SESSION_TABS.indexOf(state.activeTab) > 0) setActiveTab('chat');
       if (cur && state.page !== 'session') setActiveTab('chat');
       document.getElementById('session-tabs').hidden = !cur || state.page !== 'session';
 
@@ -15175,8 +15174,8 @@
         .finally(function () { boardNode('submit').disabled = false; });
     };
 
-    var SESSION_TABS = ['chat', 'map', 'timeline', 'diff', 'checks'];
-    var PAGE_TITLES = { meetings: 'Meetings', board: 'Board', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
+    var SESSION_TABS = ['chat', 'map', 'timeline', 'diff', 'checks', 'board'];
+    var PAGE_TITLES = { meetings: 'Meetings', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
     var PAGE_TABS = Object.keys(PAGE_TITLES);
     function setActiveTab(tab) {
       if (dictation && tab !== 'chat') cancelDictation();
@@ -15230,7 +15229,7 @@
       if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); }
       if (tab === 'costs') loadCostsOrPerf();
     }
-    SESSION_TABS.concat(['meetings', 'board', 'skills', 'memory', 'costs']).forEach(function (t) {
+    SESSION_TABS.concat(['meetings', 'skills', 'memory', 'costs']).forEach(function (t) {
       document.getElementById('tab-' + t).addEventListener('click', function () { setActiveTab(t); });
     });
 
@@ -18310,7 +18309,6 @@
           var cmds = [
             { title: 'Pack and models', sub: 'Provider, model and effort for every role', run: function () { openSettingsPage('pack'); } },
             { title: 'Routines', sub: 'Work that starts on its own', run: function () { document.getElementById('routines-btn').click(); } },
-            { title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } },
             { title: 'Settings', sub: 'Everything else', run: function () { openSettingsPage('general'); } },
             { title: 'New session', sub: 'Start a fresh blank chat session', run: function () { beginSession(); } },
             { title: 'Memory', sub: 'What your agents know about this project', run: function () { setActiveTab('memory'); } },
@@ -18327,6 +18325,7 @@
             { title: 'Keyboard Shortcuts', sub: 'Show all keyboard shortcuts', run: function () { openShortcutsModal(); } }
           ];
           if (state.selectedId) {
+            cmds.push({ title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } });
             cmds.push({ title: 'Find in chat', sub: 'Search messages in current session', run: function () { findMessage(); } });
           }
           cmds.forEach(function (c) {
