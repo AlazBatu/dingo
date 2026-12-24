@@ -88,7 +88,8 @@ fn preset_for(kind: CliKind) -> ProviderPreset {
             base_url: "http://127.0.0.1:11434/v1",
             base_url_env: "OLLAMA_HOST",
             api_key_env: None,
-            default_model: "qwen2.5-coder:14b",
+            // Which models exist depends on the computer, see `installed_ollama_models`.
+            default_model: "",
             supports_reasoning_effort: false,
         },
         CliKind::Refuseless => ProviderPreset {
@@ -106,6 +107,41 @@ fn preset_for(kind: CliKind) -> ProviderPreset {
             supports_reasoning_effort: true,
         },
     }
+}
+
+/// Model that Dingo names when it asks the user to install one.
+pub const OLLAMA_PULL_COMMAND: &str = "ollama pull qwen2.5-coder";
+
+/// Models installed in the Ollama server at `base_url`, newest first. `None` when no server answers.
+fn ollama_models_at(base_url: &str) -> Option<Vec<String>> {
+    let root = base_url.strip_suffix("/v1").unwrap_or(base_url);
+    let list: Value = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_millis(200))
+        .timeout_read(std::time::Duration::from_secs(2))
+        .build()
+        .get(&format!("{root}/api/tags"))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    let models = list["models"].as_array()?;
+    Some(
+        models
+            .iter()
+            .filter_map(|model| {
+                let name = model["name"].as_str().filter(|name| !name.is_empty())?;
+                let family = model["details"]["family"].as_str().unwrap_or("");
+                // An embedding model cannot answer a message.
+                (!name.contains("embed") && !family.contains("bert")).then(|| name.to_owned())
+            })
+            .collect(),
+    )
+}
+
+/// Models installed in the local Ollama server. `None` when it does not run.
+pub fn installed_ollama_models() -> Option<Vec<String>> {
+    ollama_models_at(&OpenAiCompatAdapter::for_kind(CliKind::Ollama, None).resolve_base_url())
 }
 
 /// Native tool-calling adapter for OpenAI-compatible Chat Completions endpoints.
@@ -188,6 +224,23 @@ impl OpenAiCompatAdapter {
             }
         }
         preset.base_url.to_owned()
+    }
+
+    /// The first installed Ollama model, for a run that names none.
+    fn first_ollama_model(&self) -> Result<String, AdapterError> {
+        let models = ollama_models_at(&self.resolve_base_url()).ok_or_else(|| {
+            AdapterError::Transient(
+                "ollama does not answer; start it with `ollama serve`".to_owned(),
+            )
+        })?;
+        models
+            .into_iter()
+            .next()
+            .ok_or_else(|| AdapterError::ProcessFailed {
+                binary: self.kind.binary_name().to_owned(),
+                exit_code: None,
+                stderr: format!("no model is installed; run `{OLLAMA_PULL_COMMAND}`"),
+            })
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, AdapterError> {
@@ -301,7 +354,7 @@ fn map_http_error(kind: CliKind, err: ureq::Error) -> AdapterError {
                 message: if body.is_empty() {
                     format!("{}: HTTP 429 rate limited", kind.binary_name())
                 } else {
-                    body
+                    format!("{}: {body}", kind.binary_name())
                 },
             }
         }
@@ -347,6 +400,11 @@ impl CliAdapter for OpenAiCompatAdapter {
         request: &AdapterRequest,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
+        if self.kind == CliKind::Ollama && self.model.is_empty() {
+            let mut chosen = self.clone();
+            chosen.model = self.first_ollama_model()?;
+            return chosen.run(request, on_event);
+        }
         let cancel_flag = crate::tools::current_run_context().and_then(|ctx| ctx.cancel_flag);
         on_event(AgentEvent::Started {
             cli: self.kind,
@@ -696,6 +754,49 @@ mod tests {
             matches!(err, AdapterError::RateLimited { .. }),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn ollama_without_a_model_uses_the_first_one_that_is_installed() {
+        let tags = json!({ "models": [
+            { "name": "nomic-embed-text:latest", "details": { "family": "nomic-bert" } },
+            { "name": "gemma4:12b", "details": { "family": "gemma4" } },
+            { "name": "llama3.3:latest", "details": { "family": "llama" } },
+        ] })
+        .to_string();
+        let answer = json!({ "choices": [{ "message": { "content": "Yes." } }] }).to_string();
+        let request = AdapterRequest {
+            prompt: "hi".to_owned(),
+            working_dir: std::env::temp_dir(),
+            role_instructions: None,
+        };
+        let (base_url, server) = spawn_mock_openai_server(vec![(200, tags), (200, answer)]);
+        let mut events = Vec::new();
+        OpenAiCompatAdapter::with_test_setup(CliKind::Ollama, base_url, None, String::new())
+            .run(&request, &mut |e| events.push(e))
+            .expect("adapter run");
+        let received = server.join().expect("server thread");
+        assert!(received.starts_with("GET /api/tags "), "{received}");
+        assert!(received.contains(r#""model":"gemma4:12b""#), "{received}");
+        assert!(
+            matches!(&events[0], AgentEvent::Started { model: Some(m), .. } if m == "gemma4:12b")
+        );
+
+        let (base_url, server) =
+            spawn_mock_openai_server(vec![(200, r#"{"models":[]}"#.to_owned())]);
+        let err =
+            OpenAiCompatAdapter::with_test_setup(CliKind::Ollama, base_url, None, String::new())
+                .run(&request, &mut |_| {})
+                .expect_err("no model");
+        server.join().expect("server thread");
+        assert!(err.to_string().contains("no model is installed"), "{err}");
+
+        // A port that nothing listens on.
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert_eq!(ollama_models_at(&format!("http://{free}/v1")), None);
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 use std::env;
 
+use crate::adapter::CliKind;
+use crate::capabilities::all_cli_kinds;
+
 /// Safe environment variable names/prefixes forwarded to agent `bash` tool subprocesses.
 const ALLOWED_ENV_EXACT: &[&str] = &[
     "PATH",
@@ -162,54 +165,129 @@ pub enum ProviderErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderErrorHint {
     pub kind: ProviderErrorKind,
-    pub hint: &'static str,
+    pub hint: String,
+}
+
+/// Every place where `needle` stands in `text` as a word of its own, with the text on each side.
+fn word_matches<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    text.match_indices(needle)
+        .map(move |(at, _)| (&text[..at], &text[at + needle.len()..]))
+        .filter(|(before, after)| {
+            !before
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                && !after.chars().next().is_some_and(char::is_alphanumeric)
+        })
+}
+
+/// `true` when `needle` stands in `text` as whole words. Both must have the same case.
+pub(crate) fn contains_words(text: &str, needle: &str) -> bool {
+    word_matches(text, needle).next().is_some()
+}
+
+/// `true` when `text` names the HTTP status `code`. A code that is part of a longer number or
+/// of an id, such as `0.429`, `1,401` or `req-401-a`, is not a status.
+fn names_status(text: &str, code: &str) -> bool {
+    let joins = |near: Option<char>, next: Option<char>| match near {
+        Some('-' | '_') => next.is_some_and(char::is_alphanumeric),
+        Some('.' | ',') => next.is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    word_matches(text, code).any(|(before, after)| {
+        let mut left = before.chars().rev();
+        let mut right = after.chars();
+        !joins(left.next(), left.next()) && !joins(right.next(), right.next())
+    })
+}
+
+/// The backend an adapter error is about. An adapter names itself before it quotes the
+/// provider, so only the first words count and a model name further on does not.
+fn failed_backend(raw: &str) -> Option<CliKind> {
+    raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|word| !word.is_empty())
+        .take(6)
+        .find_map(|word| {
+            all_cli_kinds()
+                .into_iter()
+                .find(|kind| kind.binary_name() == word)
+        })
+}
+
+/// How to sign in to `backend` again. Both the terminal UI and the web UI have `/login`.
+fn sign_in_hint(backend: Option<CliKind>) -> String {
+    let Some(kind) = backend else {
+        return "Sign in to this provider again with `/login`, check `dingo doctor`, or switch backend with `/model`.".to_owned();
+    };
+    let name = kind.binary_name();
+    let fix = match kind {
+        CliKind::Claude | CliKind::ClaudeOauth => "run `claude auth login`",
+        CliKind::Codex => "run `codex login`",
+        CliKind::OpenCode => "run `opencode auth login`",
+        CliKind::Agy | CliKind::Antigravity => "run `agy login`",
+        CliKind::Anthropic => "set `ANTHROPIC_API_KEY`",
+        CliKind::OpenAi => "set `OPENAI_API_KEY`",
+        CliKind::OpenRouter => "set `OPENROUTER_API_KEY`",
+        CliKind::DeepSeek => "set `DEEPSEEK_API_KEY`",
+        CliKind::Refuseless => "set `REFUSELESS_API_KEY`",
+        CliKind::Ollama => "check who may use the server at `OLLAMA_HOST`",
+    };
+    format!("{name} needs a working login: {fix} or open `/login`, check `dingo doctor`, or switch backend with `/model`.")
 }
 
 /// Classifies a provider/CLI error message into an actionable category when recognized.
 pub fn classify_provider_error(raw: &str) -> Option<ProviderErrorHint> {
     let lower = raw.to_ascii_lowercase();
+    let backend = failed_backend(&lower);
+    let name = backend.map_or("The provider", CliKind::binary_name);
     if lower.contains("oauth session expired")
         || lower.contains("failed to authenticate")
         || lower.contains("invalid_grant")
         || lower.contains("unauthorized")
-        || lower.contains("401")
         || lower.contains("credentials missing")
+        || lower.contains("missing api key")
+        || names_status(&lower, "401")
     {
         return Some(ProviderErrorHint {
             kind: ProviderErrorKind::AuthExpired,
-            hint: "Re-authenticate (`claude` or `agy login`), check `dingo doctor`, or switch backend with `/model`.",
+            hint: sign_in_hint(backend),
         });
     }
-    if lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("quota")
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
         || lower.contains("too many requests")
         || lower.contains("resource_exhausted")
+        || contains_words(&lower, "quota")
+        || names_status(&lower, "429")
     {
         return Some(ProviderErrorHint {
             kind: ProviderErrorKind::QuotaExceeded,
-            hint: "Quota/rate limit hit; check `/quota`, wait for reset, or switch backend with `/model`.",
+            hint: format!("{name} reached a usage or rate limit; check `/quota`, wait for the reset, or switch backend with `/model`."),
         });
     }
     if lower.contains("model not found")
         || lower.contains("unknown model")
         || lower.contains("unsupported model")
-        || (lower.contains("404") && lower.contains("model"))
+        || (names_status(&lower, "404") && lower.contains("model"))
     {
         return Some(ProviderErrorHint {
             kind: ProviderErrorKind::ModelNotFound,
-            hint: "Model unavailable; list valid models with `dingo models` or pick one with `/model`.",
+            hint:
+                "Model unavailable; list valid models with `dingo models` or pick one with `/model`."
+                    .to_owned(),
         });
     }
     if lower.contains("connection refused")
-        || lower.contains("dns")
         || lower.contains("timed out")
         || lower.contains("network")
         || lower.contains("broken pipe")
+        || contains_words(&lower, "dns")
     {
         return Some(ProviderErrorHint {
             kind: ProviderErrorKind::Network,
-            hint: "Transient network/timeout issue; retry with `/retry` or check connectivity.",
+            hint: format!(
+                "{name} could not be reached in time; check the connection, then send the message again."
+            ),
         });
     }
     None
@@ -219,7 +297,7 @@ pub fn classify_provider_error(raw: &str) -> Option<ProviderErrorHint> {
 pub fn format_safe_provider_error(raw: &str) -> String {
     let clean = redact_secrets(raw);
     if let Some(classified) = classify_provider_error(&clean) {
-        if !clean.contains(classified.hint) {
+        if !clean.contains(&classified.hint) {
             return format!("{clean} — hint: {}", classified.hint);
         }
     }
@@ -448,6 +526,97 @@ mod tests {
                 .kind,
             ProviderErrorKind::Network
         );
+    }
+
+    #[test]
+    fn login_hint_names_the_backend_that_failed_and_its_own_command() {
+        for (raw, name, fix) in [
+            (
+                "adapter error: 'codex' exited with status Some(1): 401 Unauthorized",
+                "codex",
+                "`codex login`",
+            ),
+            (
+                "'opencode' exited with status Some(1): anthropic: invalid_grant",
+                "opencode",
+                "`opencode auth login`",
+            ),
+            (
+                "'claude-oauth' exited with status None: credentials missing",
+                "claude-oauth",
+                "`claude auth login`",
+            ),
+            (
+                "'openai' exited with status Some(401): HTTP 401: no access",
+                "openai",
+                "`OPENAI_API_KEY`",
+            ),
+        ] {
+            let hint = classify_provider_error(raw).expect(raw).hint;
+            assert!(hint.starts_with(&format!("{name} ")), "{hint}");
+            assert!(hint.contains(fix), "{hint}");
+            assert!(!hint.contains("agy"), "{hint}");
+        }
+        // Without a name there is nobody to blame.
+        let hint = classify_provider_error("Failed to authenticate: OAuth session expired")
+            .unwrap()
+            .hint;
+        assert!(
+            !hint.contains("claude") && hint.contains("`/login`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn a_status_code_inside_a_number_or_an_id_is_not_an_error_kind() {
+        for raw in [
+            "request req_011CZ4014290 failed",
+            "wrote 14290 bytes",
+            "took 0.429 s",
+            "read 1,401 lines",
+            "session 7f-401-ab ended",
+            "job_429 ended",
+            "a quotation mark is missing",
+        ] {
+            assert_eq!(classify_provider_error(raw), None, "{raw}");
+        }
+        for raw in [
+            "HTTP 401: denied",
+            "API Error: 401 {}",
+            "status=401",
+            "got 401.",
+        ] {
+            let kind = classify_provider_error(raw).expect(raw).kind;
+            assert_eq!(kind, ProviderErrorKind::AuthExpired, "{raw}");
+        }
+        for raw in [
+            "status 429",
+            "(429)",
+            "insufficient_quota",
+            "rate limited: x",
+            "rate_limit_error",
+        ] {
+            let kind = classify_provider_error(raw).expect(raw).kind;
+            assert_eq!(kind, ProviderErrorKind::QuotaExceeded, "{raw}");
+        }
+    }
+
+    #[test]
+    fn hints_name_only_commands_that_both_interfaces_have() {
+        for raw in [
+            "HTTP 401",
+            "HTTP 429",
+            "model not found",
+            "connection refused",
+        ] {
+            let hint = classify_provider_error(raw).expect(raw).hint;
+            for command in hint.split('`').filter(|part| part.starts_with('/')) {
+                assert!(
+                    ["/login", "/model", "/quota"].contains(&command),
+                    "{command} in {hint}"
+                );
+            }
+        }
     }
 
     #[test]
