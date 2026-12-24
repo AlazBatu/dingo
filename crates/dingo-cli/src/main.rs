@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use dingo_core::adapter::{
@@ -1475,22 +1475,61 @@ pub(crate) fn dingo_at(program: PathBuf, data_dir: &Path) -> Command {
     command
 }
 
+/// How long the first start may take. It creates the database, and on Windows the virus scanner
+/// reads the new program before it runs.
+const DAEMON_START_LIMIT: Duration = Duration::from_secs(30);
+
 pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
-    dingo_for(data_dir)?
+    // A file, since the daemon outlives this process and a pipe would break with it.
+    let log = data_dir.join("daemon.start.log");
+    let stderr = fs::create_dir_all(data_dir)
+        .and_then(|()| fs::File::create(&log))
+        .map_or_else(|_| Stdio::null(), Stdio::from);
+    let mut child = dingo_for(data_dir)?
         .arg("serve")
         .env_remove(web::KEY_STDIN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .map_err(|e| format!("failed to start dingo daemon: {e}"))?;
-    for _ in 0..40 {
-        if is_daemon_running(data_dir) {
+    wait_for_daemon(&mut child, &log, DAEMON_START_LIMIT, || {
+        is_daemon_running(data_dir)
+    })
+}
+
+/// Waits until `is_up`, or until `child` ends, whose last words are then in `log`.
+fn wait_for_daemon(
+    child: &mut std::process::Child,
+    log: &Path,
+    limit: Duration,
+    is_up: impl Fn() -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        // Asked before `is_up`: a daemon that ends because another one is running is no error.
+        let ended = child.try_wait().ok().flatten();
+        if is_up() {
             return Ok(());
+        }
+        if let Some(status) = ended {
+            let said = fs::read(log).unwrap_or_default();
+            let said = String::from_utf8_lossy(&said);
+            let said = said.trim().trim_start_matches("error: ");
+            return Err(if said.is_empty() {
+                format!("the Dingo daemon ended while it was starting ({status}). Run `dingo serve` to see why.")
+            } else {
+                format!("the Dingo daemon ended while it was starting: {said}")
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for the Dingo daemon: no answer within {} seconds. Try again in a moment, or run `dingo serve` to see what it does.",
+                limit.as_secs()
+            ));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err("timed out waiting for Dingo daemon socket".to_owned())
 }
 
 #[cfg(unix)]
@@ -6525,6 +6564,37 @@ fn handle_perm(cwd: &Path, data_dir: &Path, action: PermAction) -> Result<ExitCo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_daemon_that_ends_early_is_reported_with_its_own_words() {
+        let log = env::temp_dir().join(format!("dingo-start-{}.log", uuid::Uuid::new_v4()));
+        let start = |command: &str| {
+            dingo_core::process::shell_command(command)
+                .stderr(fs::File::create(&log).expect("log"))
+                .spawn()
+                .expect("spawn")
+        };
+        let limit = Duration::from_secs(60);
+        let began = Instant::now();
+        let mut failing = start("echo error: the disk is full 1>&2");
+        let err = wait_for_daemon(&mut failing, &log, limit, || false).unwrap_err();
+        assert_eq!(
+            err,
+            "the Dingo daemon ended while it was starting: the disk is full"
+        );
+        assert!(began.elapsed() < limit, "waited for a process that is gone");
+
+        let mut silent = start("exit 3");
+        let err = wait_for_daemon(&mut silent, &log, limit, || false).unwrap_err();
+        assert!(err.contains("3") && err.contains("`dingo serve`"), "{err}");
+
+        // Another daemon was faster, so this one ended.
+        let mut late = start("exit 1");
+        late.wait().expect("ended");
+        assert_eq!(wait_for_daemon(&mut late, &log, limit, || true), Ok(()));
+
+        let _ = fs::remove_file(&log);
+    }
 
     #[test]
     fn classify_daemon_reply_detects_current_stale_and_legacy() {
