@@ -47,7 +47,29 @@ fn main() {
 
     // Linux is left out: its web view does not record from the microphone.
     if target.ends_with("-apple-darwin") || target.contains("-windows-") {
-        bundle_tinyasr_helper(desktop_dir, &binaries_dir, target);
+        for relative in ["Cargo.toml", "Cargo.lock", "src", "vendor"] {
+            println!("cargo:rerun-if-changed=tinyasr-helper/{relative}");
+        }
+        bundle_rust_helper(
+            desktop_dir,
+            &binaries_dir,
+            target,
+            "tinyasr-helper",
+            "dictation-tinyasr",
+        );
+    }
+
+    if target.contains("-windows-") {
+        for relative in ["Cargo.toml", "Cargo.lock", "src"] {
+            println!("cargo:rerun-if-changed=meeting-capture-win/{relative}");
+        }
+        bundle_rust_helper(
+            desktop_dir,
+            &binaries_dir,
+            target,
+            "meeting-capture-win",
+            "meeting-capture",
+        );
     }
 
     if target.ends_with("-apple-darwin") {
@@ -113,21 +135,24 @@ fn main() {
     tauri_build::build()
 }
 
-fn bundle_tinyasr_helper(desktop_dir: &Path, binaries_dir: &Path, target: &str) {
-    println!("cargo:rerun-if-changed=tinyasr-helper/Cargo.toml");
-    println!("cargo:rerun-if-changed=tinyasr-helper/Cargo.lock");
-    println!("cargo:rerun-if-changed=tinyasr-helper/src");
-    println!("cargo:rerun-if-changed=tinyasr-helper/vendor");
+/// Builds the crate in `folder`, which has its own workspace, and stages its program as a sidecar.
+fn bundle_rust_helper(
+    desktop_dir: &Path,
+    binaries_dir: &Path,
+    target: &str,
+    folder: &str,
+    name: &str,
+) {
     let suffix = if target.contains("-windows-") {
         ".exe"
     } else {
         ""
     };
-    let destination = binaries_dir.join(format!("dictation-tinyasr-{target}{suffix}"));
+    let destination = binaries_dir.join(format!("{name}-{target}{suffix}"));
     if env::var("PROFILE").as_deref() == Ok("debug") {
-        // Never package a placeholder as a working transcription helper.
+        // Never package a placeholder as a working helper.
         if !destination.exists() {
-            std::fs::write(destination, []).expect("dictation-tinyasr placeholder");
+            std::fs::write(destination, []).expect("helper placeholder");
         }
         return;
     }
@@ -135,21 +160,16 @@ fn bundle_tinyasr_helper(desktop_dir: &Path, binaries_dir: &Path, target: &str) 
         .current_dir(desktop_dir)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET")
-        .args([
-            "build",
-            "--manifest-path",
-            "tinyasr-helper/Cargo.toml",
-            "--release",
-            "--locked",
-            "--target",
-            target,
-        ])
+        .args(["build", "--manifest-path"])
+        .arg(format!("{folder}/Cargo.toml"))
+        .args(["--release", "--locked", "--target", target])
         .status()
-        .expect("Cargo is required to build TinyASR dictation helper");
-    assert!(status.success(), "Failed to build TinyASR dictation helper");
+        .unwrap_or_else(|error| panic!("Cargo is required to build {name}: {error}"));
+    assert!(status.success(), "Failed to build {name}");
     let binary = desktop_dir
-        .join("tinyasr-helper/target")
+        .join(folder)
+        .join("target")
         .join(target)
-        .join(format!("release/dictation-tinyasr{suffix}"));
-    std::fs::copy(binary, destination).expect("bundle dictation-tinyasr");
+        .join(format!("release/{name}{suffix}"));
+    std::fs::copy(binary, destination).unwrap_or_else(|error| panic!("bundle {name}: {error}"));
 }

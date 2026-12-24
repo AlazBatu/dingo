@@ -22,8 +22,12 @@ pub(super) fn bundled() -> bool {
     HELPERS.iter().any(|(_, bin)| helper_path(bin).is_some())
 }
 
-fn helper_command(file_name: &str) -> Option<Command> {
-    let mut command = Command::new(helper_path(file_name)?);
+pub(super) fn helper_command(file_name: &str) -> Option<Command> {
+    helper_path(file_name).map(command_with_models)
+}
+
+fn command_with_models(helper: PathBuf) -> Command {
+    let mut command = Command::new(helper);
     // The helper looks under HOME by itself, which Windows does not set.
     if std::env::var_os("DINGO_TINYASR_DIR").is_none() {
         if let Some(root) = super::voice_packs::models_root() {
@@ -31,7 +35,7 @@ fn helper_command(file_name: &str) -> Option<Command> {
         }
     }
     command.stderr(Stdio::null());
-    Some(command)
+    command
 }
 
 fn check_helper(file_name: &str) -> bool {
@@ -114,6 +118,18 @@ fn rejects_invalid_pcm_before_launch() {
     for size in [0, 3198, 3201, 960002] {
         assert_eq!(transcribe(&vec![0; size]).0, 400);
     }
+}
+
+/// Without this the helper finds no language on Windows, neither for dictation nor for meetings.
+#[test]
+fn tells_the_helper_where_the_languages_are() {
+    let command = command_with_models(PathBuf::from("dictation-tinyasr"));
+    let folder = command
+        .get_envs()
+        .find(|(name, _)| *name == "DINGO_TINYASR_DIR")
+        .and_then(|(_, value)| value.map(PathBuf::from))
+        .or_else(|| std::env::var_os("DINGO_TINYASR_DIR").map(PathBuf::from));
+    assert!(folder.is_some_and(|path| path.ends_with("tinyasr")));
 }
 
 #[test]

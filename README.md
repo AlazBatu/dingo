@@ -66,7 +66,7 @@ Most coding agent tools are single-threaded terminals. **Dingo** is a single loc
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>5. Live Meeting Assistant (macOS)</strong><br />
+      <strong>5. Live Meeting Assistant (macOS and Windows)</strong><br />
       <sub>Dual-channel Mic + System capture across 75 offline languages with live level meters, speaker labels, custom words, and bookmarks.</sub><br /><br />
       <img src="assets/readme/05-meetings-live.png" alt="Live Meeting Assistant" />
     </td>
@@ -259,7 +259,7 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
 </div>
 
 - **75 local speech languages (macOS and Windows desktop app):** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
-- **Dual-channel Meeting Assistant (macOS):** Captures your microphone (`AVAudioEngine`) and remote call audio (`ScreenCaptureKit`) in parallel, with automatic built-in speaker echo cancellation and open-speaker echo deduplication.
+- **Dual-channel Meeting Assistant (macOS and Windows desktop app):** Captures your microphone and remote call audio in parallel (`AVAudioEngine` and `ScreenCaptureKit` on macOS, WASAPI on Windows). When the call plays on open speakers, lines that the microphone picked up twice are dropped; macOS also cancels the echo of the built-in speakers. On Windows the call has to play on the default output device.
 - **Speaker identification & Custom words:** Optional on-device speaker labeling (`Speaker 1`, `Speaker 2`, clickable rename across the note — 25 MB Apache-2.0 WeSpeaker model) plus custom vocabulary biasing for product names, acronyms, and teammates.
 - **One-click Summarize:** Pick any bot and launch a clean, isolated chat session pre-loaded with the meeting transcript — or attach any meeting note in any chat via `@`.
 - **Optional Read Aloud:** Local Supertonic 3 TTS for reading assistant replies aloud without cloud voice APIs. It runs in its own Python environment; Dingo downloads [uv](https://docs.astral.sh/uv/) to create it when the computer has none.

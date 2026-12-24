@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = Path(__file__).resolve().parent
@@ -21,6 +22,7 @@ if str(CI_DIR) not in sys.path:
 
 import check_web_ui  # noqa: E402
 import package_artifacts as pa  # noqa: E402
+import probe_meeting_capture as recorder  # noqa: E402
 import smoke  # noqa: E402
 
 try:
@@ -216,6 +218,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("scripts/ci/package_artifacts.py archive-cli", joined)
         self.assertIn("scripts/ci/smoke.py", joined)
         self.assertIn("--package-root", joined)
+
+    def test_windows_app_ships_and_checks_its_helpers(self):
+        config = json.loads((ROOT / "desktop/tauri.windows.conf.json").read_text(encoding="utf-8"))
+        shipped = config["bundle"]["externalBin"]
+        package = self.package["jobs"]["package"]
+        cached = " ".join(str(step.get("with", {}).get("workspaces", "")) for step in job_steps(package))
+        for binary, folder in (("dictation-tinyasr", "tinyasr-helper"), ("meeting-capture", "meeting-capture-win")):
+            self.assertIn(f"binaries/{binary}", shipped)
+            self.assertIn(f"desktop/{folder} -> desktop/{folder}/target", cached)
+        probe = "scripts/ci/probe_meeting_capture.py"
+        self.assertIn(probe, " ".join(job_runs(package)))
+        self.assertIn(probe, " ".join(job_runs(self.ci["jobs"]["desktop"])))
 
     def test_package_uploads_checksums_and_signing_summary(self):
         joined = " ".join(walk_strings(self.package))
@@ -562,6 +576,32 @@ class SmokeHelperTests(unittest.TestCase):
                 (sidecar.parent / "DingoHost").write_bytes(b"host")
                 found = smoke.find_sidecars(root)
                 self.assertEqual(found, [sidecar])
+
+    def test_package_without_a_working_meeting_recorder_fails(self):
+        with tempfile.TemporaryDirectory() as raw, mock.patch.object(smoke.sys, "platform", "darwin"):
+            sidecar = Path(raw).resolve() / smoke.binary_name()
+            helper = sidecar.with_name("meeting-capture" + (".exe" if smoke.os.name == "nt" else ""))
+            with self.assertRaisesRegex(smoke.SmokeFailure, "not packaged"):
+                smoke.check_meeting_recorder(sidecar)
+            helper.write_bytes(b"")
+            helper.chmod(0o755)
+            # An empty file is the placeholder of a debug build.
+            with self.assertRaises(smoke.SmokeFailure):
+                smoke.check_meeting_recorder(sidecar)
+
+    def test_meeting_recorder_probe_accepts_no_device_but_not_a_wrong_recording(self):
+        second = recorder.BYTES_PER_SECOND
+        none, good = (recorder.NO_DEVICE, 0), (0, recorder.SECONDS * second)
+        self.assertEqual(recorder.problems(5, 4, {"mic": none, "system": none}), [])
+        self.assertEqual(recorder.problems(0, 4, {"mic": (6, 0), "system": good}), [])
+        for check, bad, recordings in (
+            (0, 0, {"mic": good}),
+            (1, 4, {"mic": none}),
+            (5, 4, {"mic": good}),
+            (0, 4, {"mic": (0, second // 2)}),
+            (0, 4, {"mic": (3, 0)}),
+        ):
+            self.assertTrue(recorder.problems(check, bad, recordings), (check, bad, recordings))
 
     def test_parse_suites_and_missing_binary(self):
         self.assertEqual(smoke.parse_suites("all"), smoke.ALL_SUITES)
