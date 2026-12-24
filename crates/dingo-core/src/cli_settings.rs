@@ -371,13 +371,24 @@ pub(crate) fn codex_project_dirs(working_dir: &Path) -> BTreeSet<String> {
 }
 
 /// A Windows path as users write it, without the `\\?\` that `fs::canonicalize` puts in front.
-fn without_verbatim_prefix(path: &str) -> String {
+/// A path with neither a drive letter nor a share, as on a volume without one, needs it.
+pub(crate) fn without_verbatim_prefix(path: &str) -> String {
     match path.strip_prefix(r"\\?\") {
         Some(rest) => match rest.strip_prefix(r"UNC\") {
             Some(share) => format!(r"\\{share}"),
-            None => rest.to_owned(),
+            None if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+            None => path.to_owned(),
         },
         None => path.to_owned(),
+    }
+}
+
+/// [`without_verbatim_prefix`] for a path that is stored and later given to other programs:
+/// `cmd.exe` and some versions of Git refuse the `\\?\` form.
+pub(crate) fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) if text.starts_with(r"\\?\") => without_verbatim_prefix(text).into(),
+        _ => path,
     }
 }
 
@@ -1134,6 +1145,8 @@ mod tests {
             r"\\host\repo"
         );
         assert_eq!(without_verbatim_prefix("/repo"), "/repo");
+        let volume = r"\\?\Volume{0a1b}\repo";
+        assert_eq!(without_verbatim_prefix(volume), volume);
     }
 
     #[cfg(unix)]

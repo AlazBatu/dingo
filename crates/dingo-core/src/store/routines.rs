@@ -1,5 +1,6 @@
 //! User and Alpha routines. The project schedules.toml interface retains its UTC semantics.
 use super::*;
+use crate::cli_settings::{plain_path, without_verbatim_prefix};
 use crate::schedule::{self, CronSpec};
 use serde_json::{json, Value};
 
@@ -146,7 +147,7 @@ impl SqliteStore {
         if let Some(root) = &project {
             bot.check_project(root)?
         }
-        let project = project.as_deref().map(canonical_project_key);
+        let project = project.map(|p| plain_path(p).to_string_lossy().into_owned());
         let conn = self.lock_conn()?;
         if occurrence(&conn, &parsed, now, None)?.is_none() {
             return Err(err("Schedule has no matching date"));
@@ -233,7 +234,7 @@ impl SqliteStore {
                 None
             };
             let events=history.query_map([&id],|h|Ok(json!({"due":h.get::<_,i64>(0)?,"started":h.get::<_,i64>(1)?,"run_id":h.get::<_,Option<String>>(2)?,"error":h.get::<_,Option<String>>(3)?.or(h.get(5)?),"status":h.get::<_,Option<String>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
-            list.push(json!({"id":id,"name":r.get::<_,String>(1)?,"bot":r.get::<_,String>(2)?,"project":r.get::<_,Option<String>>(3)?,"cron":cron,"prompt":r.get::<_,String>(5)?,"author":r.get::<_,String>(6)?,"enabled":enabled,"queued":r.get::<_,bool>(8)?,"next":next,"history":events}));
+            list.push(json!({"id":id,"name":r.get::<_,String>(1)?,"bot":r.get::<_,String>(2)?,"project":r.get::<_,Option<String>>(3)?.map(|p| without_verbatim_prefix(&p)),"cron":cron,"prompt":r.get::<_,String>(5)?,"author":r.get::<_,String>(6)?,"enabled":enabled,"queued":r.get::<_,bool>(8)?,"next":next,"history":events}));
         }
         Ok(json!({"routines":list}))
     }
@@ -249,7 +250,9 @@ impl SqliteStore {
                 Ok(Job {
                     id: r.get(0)?,
                     bot: r.get(1)?,
-                    project: r.get::<_, Option<String>>(2)?.map(PathBuf::from),
+                    project: r
+                        .get::<_, Option<String>>(2)?
+                        .map(|path| plain_path(PathBuf::from(path))),
                     prompt: r.get(3)?,
                     revision: r.get(4)?,
                     checked: r.get(5)?,
@@ -341,6 +344,30 @@ mod tests {
         );
         db.routine_action(Action::Delete { id }).unwrap();
         assert_eq!(db.routines().unwrap()["routines"], json!([]));
+    }
+    #[test]
+    fn a_project_saved_in_the_form_of_canonicalize_is_given_as_users_write_it() {
+        let db = SqliteStore::open_in_memory().unwrap();
+        let start = 1_800_000_000;
+        let spec = Spec {
+            name: "Example".into(),
+            bot: "hunter".into(),
+            cron: "* * * * *".into(),
+            prompt: "Report".into(),
+        };
+        db.save_routine(None, None, spec, "user", start).unwrap();
+        db.lock_conn()
+            .unwrap()
+            .execute(r"UPDATE routines SET project='\\?\C:\work'", [])
+            .unwrap();
+        assert_eq!(db.routines().unwrap()["routines"][0]["project"], r"C:\work");
+        let mut project = None;
+        db.dispatch_routines(start + 4000, |job| {
+            project.clone_from(&job.project);
+            Ok("run".into())
+        })
+        .unwrap();
+        assert_eq!(project, Some(PathBuf::from(r"C:\work")));
     }
     #[test]
     fn daily_trigger_matches_system_local_minute() {
