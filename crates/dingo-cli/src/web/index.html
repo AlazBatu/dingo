@@ -477,7 +477,6 @@
     .usage-head { padding: 0 10px; } .usage-head h2 { margin: 0; font-size: var(--t6); font-weight: 600; } .usage-head p { max-width: 62ch; margin: 6px 0 0; color: var(--muted); text-wrap: pretty; }
     .usage-title { margin: 0 0 6px; padding: 0 10px; font-size: var(--t4); font-weight: 600; }
     .usage-side { display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; text-align: right; }
-    @media (max-width: 720px) { .usage-side { flex-direction: column; align-items: flex-end; gap: 0; } }
     .skill-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 52px; padding: 6px 10px; border-top: 1px solid var(--line); }
     .skill-line:last-child { border-bottom: 1px solid var(--line); }
     .skill-line-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; line-height: 1.35; }
@@ -870,7 +869,7 @@
     .conn-pill { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 8px; border: 0; border-radius: var(--r1); background: none; color: var(--muted); font-size: var(--t2); }
     @media (hover: hover) { .conn-pill:hover { background: var(--hover); color: var(--text); } }
     .conn-dot { width: 7px; height: 7px; border-radius: var(--rf); background: var(--green); }
-    #load-pill { font-variant-numeric: tabular-nums; white-space: nowrap; } #load-pill .glyph { width: 14px; height: 14px; } #load-pill.tight { color: var(--amber); }
+    #load-pill { gap: 8px; padding: 0 6px; font-size: var(--t1); font-variant-numeric: tabular-nums; white-space: nowrap; } #load-pill .high { color: var(--amber); } #load-pill .full { color: var(--red); }
     .load-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; } .load-row > span { flex: 1; min-width: 0; } .load-row :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .load-row strong { font-weight: 500; } .load-row small { color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
     .conn-pill.idle .conn-dot { background: var(--faint); }
     .conn-pill.offline { color: var(--red); }
@@ -1632,7 +1631,6 @@
     }
     @media (max-width: 980px) {
       .right-pane.wide { width: calc(100vw - 2 * var(--gutter)); }
-      .run-files, .run-proof { padding-left: 0; }
       .right-pane { position: absolute; top: var(--gutter); right: var(--gutter); bottom: var(--gutter); z-index: 15; width: min(94vw, 440px); box-shadow: var(--shadow-pop); }
       #resizer-right { display: none; }
     }
@@ -1651,7 +1649,6 @@
       .settings-nav h3 { display: none; } .settings-nav-btn, .settings-back { width: auto; }
       .settings-pane { padding: 24px 16px 48px; }
       .settings-row { flex-wrap: wrap; gap: 8px 16px; }
-      .waiting-row { flex-direction: column; } .waiting-acts { justify-content: flex-start; } .decision { padding: 14px; }
     }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
   </style>
@@ -1724,7 +1721,7 @@
         </div>
         <footer class="side-foot">
           <button id="settings-btn" class="nav-row" type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-backdrop"><i data-icon="settings"></i><span>Settings</span></button>
-          <button id="load-pill" class="conn-pill" type="button" aria-haspopup="dialog" aria-expanded="false" hidden></button>
+          <button id="load-pill" class="conn-pill" type="button" aria-haspopup="dialog" aria-expanded="false" title="CPU and RAM" hidden></button>
           <button id="reload-build-btn" class="reload-build-btn" type="button" title="Restart web server with the newly installed dingo binary" hidden>Reload</button>
           <button id="conn-pill" class="conn-pill" type="button" aria-haspopup="dialog" aria-expanded="false"><span class="conn-dot" aria-hidden="true"></span><span id="conn-label" role="status">Connecting</span></button>
           <span id="conn-hash" hidden></span>
@@ -4305,7 +4302,8 @@
       return apiPost('/api/decisions/' + d.id, reply).then(function () {
         delete decisionDrafts[d.id];
         state.decisions = state.decisions.filter(function (x) { return x.id !== d.id; });
-        toast(done, 'success');
+        var run = getRun(d.run_id), stopped = run && (run.status === 'failed' || run.status === 'cancelled');
+        toast(stopped && reply.action === 'answer' ? 'Saved. This session has stopped and gets it with your next message.' : done, 'success');
         renderWaiting();
         renderRunDecisions();
         renderSidebar();
@@ -4535,13 +4533,16 @@
       if (a.instead) acts.append(plainButton('btn-secondary', 'Do this instead: ' + a.instead, function () {
         replyDecision(d, { action: 'answer', note: a.instead }, 'Correction sent', row);
       }));
-      acts.append(plainButton('quiet-btn', a.instead ? 'Something else' : 'Change', function () {
+      function correct(focus) {
         if (row.querySelector('form')) return row.querySelector('input').focus();
         var form = el('form'), input = el('input');
         input.required = true;
         input.maxLength = 2000;
         input.placeholder = 'What should be different?';
         input.setAttribute('aria-label', 'What should be different?');
+        input.id = 'assumption-' + where + d.id;
+        input.value = decisionDrafts[d.id] || '';
+        input.addEventListener('input', function () { decisionDrafts[d.id] = input.value; });
         var send = el('button', 'btn-secondary', 'Send');
         send.type = 'submit';
         form.append(input, send);
@@ -4550,8 +4551,10 @@
           if (input.value.trim()) replyDecision(d, { action: 'answer', note: input.value.trim() }, 'Correction sent', row);
         });
         text.append(form);
-        input.focus();
-      }));
+        if (focus) input.focus();
+      }
+      acts.append(plainButton('quiet-btn', a.instead ? 'Something else' : 'Change', function () { decisionDrafts[d.id] = decisionDrafts[d.id] || ''; correct(true); }));
+      if (d.id in decisionDrafts) correct(false);
       acts.append(plainButton('quiet-btn', 'Fine', function () { replyDecision(d, { action: 'accept' }, 'Kept', row); }));
       if (where === 'page' && a.instead) { text.append(acts); acts.style.justifyContent = 'flex-start'; acts.style.marginTop = '10px'; row.append(text); }
       else row.append(text, acts);
@@ -4567,7 +4570,10 @@
     function redraw(host, sig, build) {
       if (host.__sig === sig) return false;
       host.__sig = sig;
+      var at = document.activeElement, id = host.contains(at) && at.id, caret = id && 'selectionStart' in at ? at.selectionStart : null;
       host.replaceChildren.apply(host, build());
+      var same = id && document.getElementById(id);
+      if (same) { same.focus(); if (caret !== null) same.setSelectionRange(caret, caret); }
       return true;
     }
 
@@ -4651,7 +4657,6 @@
       }
       localStorage.setItem('dingo.lastLook', String(now));
     }
-    noteLook();
     setInterval(noteLook, 60000);
     document.addEventListener('visibilitychange', noteLook);
     function finishedWhileAway() {
@@ -4748,22 +4753,30 @@
        A note on a cell, paragraph or area goes to the agent, which makes the change.
        ------------------------------------------------------------------- */
     var FILES_EVERY_MS = 5000;
-    var openFile = null;
+    var openFile = null, heldFiles = {};
     var filesState = { runId: null, key: '', at: 0, files: [], more: 0, error: '', loaded: false };
     var fileSerial = 0;
 
     function loadFiles(force) {
       var run = getRun(state.selectedId);
-      if (!run) { filesState = { runId: null, key: '', at: 0, files: [], more: 0, error: '', loaded: false }; drawFiles(); return; }
-      if (filesState.runId !== run.id) {
-        openFile = null;
-        filesState = { runId: run.id, key: '', at: 0, files: [], more: 0, error: '', loaded: false };
+      var id = run ? run.id : null;
+      if (filesState.runId !== id) {
+        /* An open file waits with its session, and so do unsaved edits and notes. */
+        if (openFile) heldFiles[openFile.runId] = openFile;
+        openFile = heldFiles[id] || null;
+        delete heldFiles[id];
+        document.getElementById('files-view').__sig = null;
+        filesState = { runId: id, key: '', at: 0, files: [], more: 0, error: '', loaded: false, busy: false };
+        /* A player let go of its sound when it left the page. */
+        if (openFile && openFile.data && !openFile.editor) paintFile(openFile);
         drawFiles();
       }
-      var key = run.updated_at_ms + ':' + run.status, now = Date.now();
-      if (!force && (filesState.key === key || (ACTIVE_STATUSES[run.status] && now - filesState.at < FILES_EVERY_MS))) return;
+      if (!run) return;
+      var key = run.updated_at_ms + ':' + run.status, now = Date.now(), mine = filesState;
+      if (mine.busy || !force && (filesState.key === key || (ACTIVE_STATUSES[run.status] && now - filesState.at < FILES_EVERY_MS))) return;
       filesState.key = key;
       filesState.at = now;
+      mine.busy = true;
       apiGet('/api/runs/' + encodeURIComponent(run.id) + '/files').then(function (data) {
         if (filesState.runId !== run.id) return;
         filesState.files = data.files || [];
@@ -4778,7 +4791,7 @@
         filesState.files = [];
         filesState.loaded = true;
         drawFiles();
-      });
+      }).finally(function () { mine.busy = false; });
     }
 
     function fileUrl(path, tail, query) {
@@ -4884,7 +4897,7 @@
           b.title = f.shown;
           return b;
         });
-        if (which.length > shown.length) out.push(plainButton('quiet-btn', (which.length - shown.length) + ' more', function () { openFile = null; openPanel('files'); }));
+        if (which.length > shown.length) out.push(plainButton('quiet-btn', (which.length - shown.length) + ' more', function () { leaveFile(listFiles); }));
         return out;
       });
       if (changed && shown.length && state.followLive && state.activeTab === 'chat') jumpToLatest();
@@ -4926,6 +4939,10 @@
     }
 
     function showFile(path, part) {
+      if (openFile && openFile.path === path && openFile.editor) return openPanel('files');
+      leaveFile(function () { putFile(path, part); });
+    }
+    function putFile(path, part) {
       var keep = openFile && openFile.path === path && openFile.runId === filesState.runId ? openFile.marks : [];
       var file = { path: path, runId: filesState.runId, part: part || 0, marks: keep, target: null, node: el('div', 'files-view') };
       openFile = file;
@@ -4941,6 +4958,11 @@
         file.body.replaceChildren(el('p', '', e.message));
       });
     }
+    function listFiles() {
+      openFile = null;
+      document.getElementById('files-view').__sig = null;
+      openPanel('files');
+    }
     function readFile(file, from) {
       var serial = ++fileSerial;
       return apiGet(fileUrl(file.path, '', '&part=' + file.part + '&from=' + from)).then(function (data) {
@@ -4954,7 +4976,7 @@
       var back = iconButton('icon-btn', 'back');
       back.setAttribute('aria-label', 'All files');
       back.title = 'All files';
-      back.addEventListener('click', function () { leaveFile(function () { openFile = null; document.getElementById('files-view').__sig = null; drawFiles(); }); });
+      back.addEventListener('click', function () { leaveFile(listFiles); });
       var name = el('span');
       name.append(el('strong', '', folderName(file.path)), el('small', '', known ? known.shown : file.path));
       name.title = file.path;
@@ -5072,6 +5094,8 @@
       node.controls = true;
       apiFetch(fileUrl(file.path, '/raw')).then(function (r) { return r.blob(); }).then(function (blob) {
         node.src = URL.createObjectURL(blob);
+        /* Up to 256 MB, so it goes as soon as the player does. */
+        var gone = setInterval(function () { if (!node.isConnected) { clearInterval(gone); URL.revokeObjectURL(node.src); } }, 5000);
       }).catch(function (e) { toast(e.message, 'error'); });
       return node;
     }
@@ -5384,60 +5408,48 @@
       return svg;
     }
 
-    /* The computer's load. Asks only while it is switched on and Dingo is in view. */
-    var LOAD_EVERY_MS = 10000, LOAD_OPEN_MS = 2500;
-    var loadState = { data: null, tight: 0, timer: null, paint: null };
-    function gigabytes(bytes) { return bytes < 1073741824 ? Math.round(bytes / 1048576) + ' MB' : (bytes / 1073741824).toFixed(1) + ' GB'; }
+    /* CPU and RAM. Asks only while it is switched on and Dingo is in view. */
+    var LOAD_EVERY_MS = 5000, LOAD_HIGH = 75, LOAD_FULL = 90;
+    var loadState = { data: null, timer: null, paint: null };
     function pollLoad() {
       clearTimeout(loadState.timer);
       var pill = document.getElementById('load-pill');
       if (featureChoices && featureValue('load', '') === false) { pill.hidden = true; return; }
-      loadState.timer = setTimeout(pollLoad, loadState.paint ? LOAD_OPEN_MS : LOAD_EVERY_MS);
+      loadState.timer = setTimeout(pollLoad, LOAD_EVERY_MS);
       if (document.hidden || !featureChoices) return;
       apiGet('/api/load').then(function (d) {
+        if (!d.measured) return;
         loadState.data = d;
-        /* One full second of work is normal. Tight means it stays that way. */
-        loadState.tight = d.busy ? loadState.tight + 1 : 0;
-        drawLoad();
+        pill.hidden = false;
+        pill.replaceChildren.apply(pill, loadNumbers(d));
         if (loadState.paint) loadState.paint();
       }).catch(function () { pill.hidden = true; });
     }
-    function drawLoad() {
-      var d = loadState.data, pill = document.getElementById('load-pill');
-      if (!d) return;
-      var tight = d.low_memory || loadState.tight > 1;
-      pill.hidden = !d.measured || !(tight || featureValue('load', 'shows', 'busy') === 'always');
-      var strip = document.getElementById('usage-summary'), foot = document.getElementById('reload-build-btn');
-      var next = featureValue('load', 'place', 'sidebar') === 'status' ? strip : foot;
-      if (pill.nextElementSibling !== next) next.before(pill);
-      pill.classList.toggle('tight', tight);
-      pill.replaceChildren(icon('quota'), d.low_memory ? 'Low memory' : tight ? 'Busy' : d.cpu + '%');
-      pill.title = 'Processor ' + d.cpu + '%, memory ' + gigabytes(d.memory) + ' of ' + gigabytes(d.memory_total);
-      pill.setAttribute('aria-label', 'Computer load. ' + pill.title);
+    function loadNumbers(d) {
+      return [['CPU', d.cpu], ['RAM', d.ram]].map(function (n) {
+        return el('span', n[1] >= LOAD_FULL ? 'full' : n[1] >= LOAD_HIGH ? 'high' : '', n[0] + ' ' + n[1] + '%');
+      });
     }
     document.getElementById('load-pill').addEventListener('click', function (e) {
-      openPopover(e.currentTarget, { width: 340, label: 'Computer load' }, function (box) {
+      openPopover(e.currentTarget, { width: 320, label: 'CPU and RAM by session' }, function (box) {
         var list = el('div', 'pop-list'), last = '';
         box.append(list);
         function paint() {
-          if (!box.isConnected && last) { loadState.paint = null; return; }
-          var d = loadState.data, sig = JSON.stringify(d);
+          if (last && !box.isConnected) { loadState.paint = null; return; }
+          var runs = loadState.data.runs, sig = JSON.stringify(runs);
           if (sig === last) return;
           last = sig;
-          var rows = [el('p', 'pop-note', 'Processor ' + d.cpu + '%, memory ' + gigabytes(d.memory) + ' of ' + gigabytes(d.memory_total))];
-          d.runs.forEach(function (r) {
+          var rows = runs.map(function (r) {
             var run = getRun(r.run_id), row = el('div', 'load-row'), text = el('span');
-            text.append(el('strong', '', run ? sessionTitle(run) : 'A session'), el('small', '', r.cpu + '% processor, ' + gigabytes(r.memory)));
+            text.append(el('strong', '', run ? sessionTitle(run) : 'A session'), el('small', '', 'CPU ' + r.cpu + '%, RAM ' + r.ram + '%'));
             row.append(text);
             if (run && ACTIVE_STATUSES[run.status]) row.append(plainButton('quiet-btn', 'Stop', function () { closePopover(true); doCancel(run.id); }));
-            rows.push(row);
+            return row;
           });
-          if (!d.runs.length) rows.push(el('p', 'pop-note', 'No session is using it now. Something else on this computer is.'));
-          list.replaceChildren.apply(list, rows);
+          list.replaceChildren.apply(list, rows.length ? rows : [el('p', 'pop-note', 'No session is running now.')]);
         }
         paint();
         loadState.paint = paint;
-        pollLoad();
       });
     });
     document.addEventListener('visibilitychange', function () { if (!document.hidden) pollLoad(); });
@@ -5457,7 +5469,10 @@
       if (rememberFeatures.root === root) return;
       rememberFeatures.root = root;
       apiGet('/api/features' + (root ? '?project_root=' + encodeURIComponent(root) : '')).then(function (d) {
+        if (rememberFeatures.root !== root) return;
+        var first = !featureChoices;
         featureChoices = d.features || [];
+        if (first) noteLook();
         applyFeatures();
       }).catch(function () { rememberFeatures.root = null; });
     }
@@ -6892,6 +6907,7 @@
       renderMap();
       renderPanel();
       renderComposerQuotes();
+      if (!cur) { loadFiles(false); renderRunDecisions(); }
       if (cur) {
         if (changed) {
           renderChat();
@@ -16245,6 +16261,10 @@
           selectRun(state.runs.length ? state.runs[0].id : null);
           return;
         }
+        var shownRun = getRun(state.selectedId), wasActive = state.shownActive;
+        state.shownActive = shownRun && ACTIVE_STATUSES[shownRun.status] ? shownRun.id : null;
+        /* A turn just ended, so its checks and changes are new. */
+        if (wasActive && wasActive === state.selectedId && !state.shownActive) { loadDetails(); loadDiff(); }
         if (nextSignature !== previousSignature) {
           renderSidebar();
           renderRunHeader();

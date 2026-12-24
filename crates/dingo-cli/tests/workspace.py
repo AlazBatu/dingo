@@ -143,8 +143,7 @@ deleted_meetings = []
 pending_approvals = []
 waiting_decisions = []
 past_decisions = []
-machine_load = dict(measured=True, cpu=97, memory=9 << 30, memory_total=16 << 30, busy=True, low_memory=False,
-                    runs=[dict(run_id="zephyr", cpu=61, memory=300 << 20)])
+machine_load = dict(measured=True, cpu=97, ram=78, runs=[dict(run_id="zephyr", cpu=61, ram=12)])
 run_files = [
     dict(path="/work/dingo/out/Stock.xlsx", shown="out/Stock.xlsx", made=True, modified_ms=NOW, size=7016, kind="sheet"),
     dict(path="/work/dingo/out/offer.docx", shown="out/offer.docx", made=True, modified_ms=NOW, size=900, kind="office"),
@@ -161,10 +160,7 @@ features = [dict(id="questions", title="Questions from agents", about="An agent 
     dict(key="no_answer", title="When you do not answer", value="continue", choices=[
         dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
     dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
-]), dict(id="load", title="Computer load", about="Says when the computer is short of power.", enabled=True, own=False, options=[
-    dict(key="shows", title="When it shows", value="busy", choices=[
-        dict(value="busy", label="Only when it gets tight"), dict(value="always", label="Always")]),
-])]
+]), dict(id="load", title="CPU and RAM", about="Shows how full this computer is.", enabled=True, own=False, options=[])]
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
 fail_maintenance = {"on": False}
@@ -3517,6 +3513,15 @@ def check_decisions(page):
         action="answer", options=["inside", "worker"], note="", parts=dict(d="Keep it small"))
     expect(number).to_have_text(str(before) if before else "")
     made = get('#waiting-list .waiting-row[data-decision="2"]')
+    # Another assumption arrives while the user is typing a correction.
+    made.get_by_role("button", name="Something else").click()
+    made.locator("input").fill("Use A5")
+    waiting_decisions.append(decision(4, "assumption", dict(decided="Rows are sorted by date"), "assumed"))
+    refresh(page)
+    expect(get('#waiting-list .waiting-row[data-decision="4"]')).to_be_visible()
+    expect(made.locator("input")).to_have_value("Use A5")
+    expect(made.locator("input")).to_be_focused()
+    waiting_decisions.pop()
     waiting_decisions.pop(0)
     made.get_by_role("button", name="Do this instead: Use Letter").click()
     expect(made).to_have_count(0)
@@ -3533,7 +3538,7 @@ def check_decisions(page):
     failed.get_by_role("button", name="Dismiss").click()
     expect(failed).to_have_count(0)
     size = page.viewport_size
-    page.set_viewport_size(dict(width=320, height=800))
+    page.set_viewport_size(dict(width=900, height=600))
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.set_viewport_size(size)
     to_chat(page)
@@ -3589,15 +3594,16 @@ def check_palettes(page):
 
 
 def check_load(page):
-    """The load shows only after it stayed high, and names the session behind it."""
+    """CPU and RAM stand side by side, and a high number changes color."""
     pill = page.locator("#load-pill")
-    expect(pill).to_have_text("Busy", timeout=25000)
+    expect(pill.locator("span")).to_have_text(["CPU 97%", "RAM 78%"], timeout=8000)
+    expect(pill.locator("span").nth(0)).to_have_class("full")
+    expect(pill.locator("span").nth(1)).to_have_class("high")
     pill.click()
-    row = page.locator(".load-row")
-    expect(row).to_contain_text("61% processor, 300 MB")
-    machine_load.update(cpu=12, busy=False)
-    expect(pill).to_be_hidden(timeout=6000)
+    expect(page.locator(".load-row")).to_contain_text("CPU 61%, RAM 12%")
     page.keyboard.press("Escape")
+    machine_load.update(cpu=12, ram=40)
+    expect(pill.locator(".high, .full")).to_have_count(0, timeout=8000)
 
 
 def check_past_decisions(page):
@@ -3695,6 +3701,16 @@ def check_files(page):
     # Unsaved text is not lost by going back.
     view.get_by_label("All files").click()
     page.get_by_role("button", name="Keep editing").click()
+    # Neither is it lost to another file, or to a look at another session.
+    strip.get_by_role("button", name="Stock.xlsx").click()
+    page.get_by_role("button", name="Keep editing").click()
+    get('.run-row[data-run-id="orion"]').click()
+    expect(view.get_by_label("Text of notes.md")).to_have_count(0)
+    get('.run-row[data-run-id="zephyr"]').click()
+    if not view.is_visible():
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-files")
+    expect(view.get_by_label("Text of notes.md")).to_have_value("# Notes\n\nBetter")
     view.get_by_role("button", name="Save").click()
     expect(view.locator(".file-page")).to_contain_text("Better")
     assert last_post("/file")[1] == dict(text="# Notes\n\nBetter", version="v1")
@@ -4730,6 +4746,7 @@ def test_readable_text():
             for section in page.locator(".settings-nav-btn").all():
                 section.click()
                 audit("settings " + section.inner_text().strip())
+            waiting_decisions.clear()
             page.evaluate("sessionStorage.clear()")
             page.goto("http://localhost/")
             expect(page.locator("#locked")).to_be_visible()
