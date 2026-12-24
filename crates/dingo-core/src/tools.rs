@@ -2185,7 +2185,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     let active_reviewer = if no_review {
         None
     } else {
-        config.defaults.reviewer
+        Some(config.defaults.reviewer())
     };
     let mut permission_policy = load_role_permission_policy(&project_root, &data_dir, &role_name);
     // A bot or the live switch may have raised the parent's mode above what the files say.

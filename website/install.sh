@@ -164,6 +164,13 @@ mv -f "$staged" "$dest"
 printf 'Installed %s\n' "$dest"
 if "$dest" --version >/dev/null 2>&1; then
   printf 'Dingo %s is ready.\n' "$("$dest" --version)"
+  case ":$PATH:" in
+    *":$dest_dir:"*) ;;
+    *)
+      printf '\nYour shell does not look in %s yet. Run this line, and add it to ~/.zshrc or ~/.bashrc:\n' "$dest_dir"
+      printf '  export PATH="%s:$PATH"\n' "$dest_dir"
+      ;;
+  esac
 else
   printf 'Warning: %s --version failed. Check the archive and your platform.\n' "$dest" >&2
 fi

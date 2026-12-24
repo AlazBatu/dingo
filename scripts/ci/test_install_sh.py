@@ -115,6 +115,13 @@ class InstallShTests(unittest.TestCase):
         self.publish("1.2.3")
         self.assert_installed(self.install(DINGO_VERSION="1.2.3"), "1.2.3")
 
+    def test_it_says_when_the_shell_will_not_find_dingo(self):
+        self.publish("1.2.3")
+        folder = str(self.dest.parent)
+        self.assertIn(f'export PATH="{folder}:$PATH"', self.install(DINGO_VERSION="1.2.3").stdout)
+        known = self.install(DINGO_VERSION="1.2.3", PATH=f"{os.environ['PATH']}:{folder}")
+        self.assertNotIn("export PATH", known.stdout)
+
     def test_tampered_archive_is_refused(self):
         self.publish("1.2.3").write_bytes(archive_bytes("evil"))
         self.assert_refused(self.install(DINGO_VERSION="1.2.3"), "checksum mismatch")

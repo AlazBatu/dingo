@@ -3093,6 +3093,11 @@ def check_desktop_welcome_and_composer(page):
     # The project is picked by name; a folder path that is new works too.
     expect(get("#welcome-project-name")).to_have_text("infra")
     page.click("#welcome-project-btn")
+    page.fill("#welcome-project", r"C:\Users\Ayşe Nur\shop")
+    page.press("#welcome-project", "Enter")
+    expect(get("#welcome-project-name")).to_have_text("shop")
+    expect(get("#welcome-project")).to_have_count(0)
+    page.click("#welcome-project-btn")
     expect(get("#welcome-project")).to_be_focused()
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")

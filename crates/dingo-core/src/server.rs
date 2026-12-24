@@ -2635,7 +2635,7 @@ fn prepare_start_run_options(
     } else if crate::workspace::detect_git_repo(&project_root).is_none() {
         None
     } else {
-        config.defaults.reviewer.map(|_| rev_role_worker)
+        Some(rev_role_worker)
     };
     let merge_policy = if auto_merge {
         MergePolicy::AutoMerge

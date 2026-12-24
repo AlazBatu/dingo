@@ -3742,6 +3742,18 @@ fn parse_effort_field(body: &serde_json::Value) -> Result<Option<EffortLevel>, (
     Ok(effort)
 }
 
+/// A folder that the user typed, with `~` for their home.
+fn expand_home(path: &str) -> PathBuf {
+    let path = path.trim();
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let home = crate::home_dir().unwrap_or_default();
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
 fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
@@ -3766,7 +3778,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .get("project_root")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
+        .map(expand_home)
         .unwrap_or_else(|| {
             if trigger.as_deref() == Some("bot_chat") {
                 PathBuf::new()
@@ -3774,6 +3786,10 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
                 current_cwd()
             }
         });
+    if !project_root.as_os_str().is_empty() && !project_root.is_dir() {
+        let message = format!("Folder not found: {}", project_root.display());
+        return (400, json_error(&message));
+    }
     let worker = val
         .get("worker")
         .and_then(|v| v.as_str())
@@ -6405,6 +6421,20 @@ mod tests {
             serde_json::from_str(&api_config(&data, &query)).expect("config json");
         assert_eq!(body["role_routing"]["learner"]["worker"], "codex");
         assert_eq!(body["role_routing"]["learner"]["model"], "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn a_typed_folder_is_expanded_and_has_to_exist() {
+        let home = crate::home_dir().expect("home");
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home(" ~/code/app "), home.join("code/app"));
+        assert_eq!(expand_home("~other/app"), PathBuf::from("~other/app"));
+
+        let data = temp_data_dir("missing-folder");
+        let body = r#"{"prompt":"hi","project_root":"/no/such/folder"}"#;
+        let (status, answer) = api_start_run(&data, body);
+        assert_eq!(status, 400);
+        assert!(answer.contains("Folder not found"), "{answer}");
     }
 
     #[test]

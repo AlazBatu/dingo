@@ -1163,19 +1163,22 @@ impl ProjectConfig {
     /// Checks the canonical Pack role ID first, then falls back to its legacy config alias.
     pub fn resolve_role(&self, role_name: &str) -> (CliKind, Option<String>) {
         let canonical = crate::role_id_for_name(role_name);
-        let fallback_worker = if canonical == "watchdog" {
-            self.defaults.reviewer.unwrap_or(self.defaults.worker)
-        } else {
-            self.defaults.worker
+        // Only when it is needed: the default may ask the installed CLIs for their login.
+        let fallback_worker = || {
+            if canonical == "watchdog" {
+                self.defaults.reviewer()
+            } else {
+                self.defaults.worker()
+            }
         };
 
         let Some(cfg) = self.roles.get(&canonical).or_else(|| {
             crate::legacy_role_alias(&canonical).and_then(|alias| self.roles.get(alias))
         }) else {
-            return (fallback_worker, None);
+            return (fallback_worker(), None);
         };
 
-        let worker = cfg.worker.unwrap_or(fallback_worker);
+        let worker = cfg.worker.unwrap_or_else(fallback_worker);
         let model = cfg
             .model
             .as_deref()
@@ -1246,24 +1249,67 @@ pub const WORKER_PREFERENCE: [CliKind; 4] = [
     CliKind::Agy,
 ];
 
-/// The first CLI of [`WORKER_PREFERENCE`] on this computer. Without any, the first one: its
-/// error names a tool to install.
+/// The CLI that a session uses when nobody chose one: the first of [`WORKER_PREFERENCE`] with a
+/// login, else the first that is installed. Without any, the first one: its error names a tool
+/// to install.
 pub fn default_worker() -> CliKind {
-    first_installed(&installed_workers())
+    use std::time::{Duration, Instant};
+    static CHOSEN: Mutex<Option<(Instant, Vec<CliKind>, CliKind)>> = Mutex::new(None);
+    let installed = installed_workers();
+    if installed.len() < 2 {
+        return choose_worker(&installed, |_| true);
+    }
+    // Asking a CLI for its login starts it, so the answer is kept for a minute.
+    let mut chosen = CHOSEN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, among, worker)) = chosen.as_ref() {
+        if *among == installed && at.elapsed() < Duration::from_secs(60) {
+            return *worker;
+        }
+    }
+    let worker = choose_worker(&installed, is_logged_in);
+    *chosen = Some((Instant::now(), installed, worker));
+    worker
 }
 
-/// Claude when it is installed, else the worker, so that a review does not need a second tool.
-fn default_reviewer() -> CliKind {
-    let installed = installed_workers();
-    if installed.contains(&CliKind::Claude) {
-        CliKind::Claude
-    } else {
-        first_installed(&installed)
+fn choose_worker(installed: &[CliKind], logged_in: impl Fn(CliKind) -> bool) -> CliKind {
+    installed
+        .iter()
+        .copied()
+        .find(|kind| logged_in(*kind))
+        .or(installed.first().copied())
+        .unwrap_or(WORKER_PREFERENCE[0])
+}
+
+#[cfg(not(test))]
+fn is_logged_in(kind: CliKind) -> bool {
+    match kind {
+        // `opencode` starts without a login too, with fewer models.
+        CliKind::OpenCode => user_home_dir()
+            .and_then(|home| fs::read(home.join(".local/share/opencode/auth.json")).ok())
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .is_some_and(|auth| auth.as_object().is_some_and(|entries| !entries.is_empty())),
+        // Dingo does not hand a stored OpenAI key to `codex`, so only its own login counts.
+        CliKind::Codex => {
+            user_home_dir().is_some_and(|home| home.join(".codex").join("auth.json").is_file())
+        }
+        // Its token can be read on macOS only. Elsewhere, listing models needs the login.
+        CliKind::Agy if !cfg!(target_os = "macos") => {
+            let mut cmd = crate::cli_shims::probe_command("agy");
+            cmd.arg("models");
+            let options = crate::process::RunCommandOptions {
+                wall_timeout: Some(std::time::Duration::from_secs(6)),
+                ..crate::process::RunCommandOptions::default()
+            };
+            crate::process::run_command_capture(cmd, &options, None)
+                .is_ok_and(|out| out.success() && !out.stdout.trim().is_empty())
+        }
+        kind => crate::workflows::probe_provider_availability(kind).available,
     }
 }
 
-fn first_installed(installed: &[CliKind]) -> CliKind {
-    installed.first().copied().unwrap_or(WORKER_PREFERENCE[0])
+#[cfg(test)]
+fn is_logged_in(_: CliKind) -> bool {
+    true
 }
 
 /// The installed CLIs in order of preference. Settings are read often, so the answer is kept for
@@ -1296,7 +1342,9 @@ fn installed_workers() -> Vec<CliKind> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
-    pub worker: CliKind,
+    /// `None` when nobody chose one. Read it through [`DefaultsConfig::worker`].
+    pub worker: Option<CliKind>,
+    /// `None` when nobody chose one. Read it through [`DefaultsConfig::reviewer`].
     pub reviewer: Option<CliKind>,
     pub max_retries: u32,
     #[serde(default = "default_max_tool_calls")]
@@ -1338,8 +1386,8 @@ pub struct DefaultsConfig {
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
-            worker: default_worker(),
-            reviewer: Some(default_reviewer()),
+            worker: None,
+            reviewer: None,
             max_retries: 2,
             max_tool_calls: default_max_tool_calls(),
             context_window_tokens: default_context_window_tokens(),
@@ -1360,6 +1408,14 @@ impl Default for DefaultsConfig {
 }
 
 impl DefaultsConfig {
+    pub fn worker(&self) -> CliKind {
+        self.worker.unwrap_or_else(default_worker)
+    }
+
+    pub fn reviewer(&self) -> CliKind {
+        self.reviewer.unwrap_or_else(default_worker)
+    }
+
     /// Applies these sandbox settings to commands started from the current thread, until the
     /// returned guard is dropped.
     pub(crate) fn enter_sandbox(&self, data_dir: &Path) -> crate::sandbox::SandboxGuard {
@@ -1756,23 +1812,27 @@ impl ProjectConfig {
         Ok(Some(Self::from_toml_str(&raw)?))
     }
 
-    /// Returns the default `.dingo/config.toml` template generated by `dingo init`.
-    pub fn default_toml() -> String {
-        r#"# Dingo project configuration
+    /// The `.dingo/config.toml` that `dingo init` writes. It names a check only when it fits the
+    /// project: a check that cannot pass there fails every run.
+    pub fn default_toml(project_dir: &Path) -> String {
+        let commands = if project_dir.join("Cargo.toml").is_file() {
+            "commands = [\n  \"cargo test --workspace\",\n]\n"
+        } else {
+            "# Commands that must pass before a change counts as done, for example:\n\
+             # commands = [\"npm test\"]\n"
+        };
+        let settings = r#"# Dingo project configuration
 
 [defaults]
-# Dingo uses the first of claude, codex, opencode and agy that is installed.
+# Dingo uses the first of claude, codex, opencode and agy that has a login.
 # Uncomment these to choose one for everyone who works on this project.
 # worker = "claude"
 # reviewer = "claude"
 max_retries = 2
 
 [verify]
-commands = [
-  "cargo test --workspace",
-]
-"#
-        .to_owned()
+"#;
+        format!("{settings}{commands}")
     }
 }
 
@@ -1787,7 +1847,7 @@ pub fn init_project(project_dir: &Path, force: bool) -> Result<PathBuf, ConfigEr
     }
 
     fs::create_dir_all(&roles_dir)?;
-    fs::write(&config_path, ProjectConfig::default_toml())?;
+    fs::write(&config_path, ProjectConfig::default_toml(project_dir))?;
     fs::write(roles_dir.join("hunter.md"), DEFAULT_HUNTER_ROLE)?;
     fs::write(roles_dir.join("watchdog.md"), DEFAULT_WATCHDOG_ROLE)?;
 
@@ -2847,7 +2907,7 @@ mod tests {
         .expect("write role");
 
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = CliKind::OpenCode;
+        cfg.defaults.worker = Some(CliKind::OpenCode);
 
         // Role file wins over defaults when config.toml has no [roles.<name>] entry.
         assert_eq!(
@@ -2887,7 +2947,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 "#;
 
         let config = ProjectConfig::from_toml_str(raw).expect("parse project config");
-        assert_eq!(config.defaults.worker, CliKind::Claude);
+        assert_eq!(config.defaults.worker(), CliKind::Claude);
         assert_eq!(config.defaults.reviewer, Some(CliKind::OpenCode));
         assert_eq!(config.defaults.max_retries, 3);
         assert_eq!(
@@ -2902,8 +2962,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     #[test]
     fn parses_empty_toml_with_defaults() {
         let config = ProjectConfig::from_toml_str("").expect("parse empty config");
-        assert_eq!(config.defaults.worker, CliKind::OpenCode);
-        assert_eq!(config.defaults.reviewer, Some(CliKind::Claude));
+        assert_eq!(config.defaults.worker(), CliKind::OpenCode);
+        assert_eq!(config.defaults.reviewer, None);
         assert_eq!(config.defaults.max_retries, 2);
         assert_eq!(config.defaults.max_tool_calls, 80);
         assert_eq!(config.default_workflow_name(), "egm");
@@ -2916,22 +2976,28 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     }
 
     #[test]
-    fn the_default_worker_is_one_that_is_installed() {
-        assert_eq!(
-            first_installed(&[CliKind::Codex, CliKind::Agy]),
-            CliKind::Codex
-        );
-        assert_eq!(first_installed(&[]), CliKind::Claude);
-        assert_eq!(DefaultsConfig::default().worker, installed_workers()[0]);
-        assert_eq!(DefaultsConfig::default().reviewer, Some(CliKind::Claude));
+    fn the_default_worker_is_installed_and_logged_in() {
+        use CliKind::{Agy, Claude, Codex, OpenCode};
+        assert_eq!(choose_worker(&[Claude, Codex], |_| true), Claude);
+        assert_eq!(choose_worker(&[Claude, Codex], |kind| kind == Codex), Codex);
+        assert_eq!(choose_worker(&[OpenCode, Agy], |_| false), OpenCode);
+        assert_eq!(choose_worker(&[], |_| true), Claude);
+
+        let chosen = ProjectConfig::from_toml_str("[defaults]\nworker = \"agy\"\n").unwrap();
+        assert_eq!(chosen.defaults.worker(), Agy);
+        assert_eq!(DefaultsConfig::default().worker, None);
     }
 
     #[test]
     fn parses_default_toml_template() {
-        let template = ProjectConfig::default_toml();
+        let project = TempDirGuard::new("dingo-cfg-template");
+        let other = ProjectConfig::from_toml_str(&ProjectConfig::default_toml(&project.0));
+        assert!(other.expect("parse").verify.commands.is_empty(), "no Rust");
+        fs::write(project.0.join("Cargo.toml"), "[package]\n").unwrap();
+        let template = ProjectConfig::default_toml(&project.0);
         let config = ProjectConfig::from_toml_str(&template).expect("parse default template");
-        assert_eq!(config.defaults.worker, CliKind::OpenCode);
-        assert_eq!(config.defaults.reviewer, Some(CliKind::Claude));
+        assert_eq!(config.defaults.worker(), CliKind::OpenCode);
+        assert_eq!(config.defaults.reviewer, None);
         assert_eq!(config.verify.commands, vec!["cargo test --workspace"]);
     }
 
@@ -3017,7 +3083,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let loaded = ProjectConfig::load_from_dir(&temp.0)
             .expect("load config")
             .expect("config should exist");
-        assert_eq!(loaded.defaults.worker, CliKind::OpenCode);
+        assert_eq!(loaded.defaults.worker(), CliKind::OpenCode);
 
         let err = init_project(&temp.0, false).expect_err("refuse overwrite");
         assert!(matches!(err, ConfigError::AlreadyInitialized(_)));
@@ -3027,7 +3093,10 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let reloaded = ProjectConfig::load_from_dir(&temp.0)
             .expect("reload config")
             .expect("config exists after force");
-        assert_eq!(reloaded.verify.commands, vec!["cargo test --workspace"]);
+        assert_eq!(reloaded.defaults.max_retries, 2);
+        assert!(!fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("# modified"));
     }
 
     /// Writes `.dingo/config.toml` with `body` under `root`.
@@ -3064,7 +3133,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 
         let defaults = load();
         assert_eq!(
-            defaults.worker,
+            defaults.worker(),
             CliKind::Claude,
             "other repo keys still apply"
         );

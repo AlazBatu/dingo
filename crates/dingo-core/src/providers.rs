@@ -685,7 +685,7 @@ fn refresh_antigravity_tokens(
     }
 
     Err(ProviderError::CredentialParse(
-        "antigravity token refresh failed for all known clients; run `agy auth login`".to_owned(),
+        "antigravity token refresh failed for all known clients; run `agy login`".to_owned(),
     ))
 }
 
@@ -740,7 +740,7 @@ pub fn resolve_antigravity_token() -> Result<String, ProviderError> {
         pick_antigravity_tokens(cached, keychain).ok_or(ProviderError::ClaudeCredentialsMissing)?;
     if tokens.access_token.is_empty() {
         return Err(ProviderError::CredentialParse(
-            "no access_token found; run `agy auth login`".to_owned(),
+            "no access_token found; run `agy login`".to_owned(),
         ));
     }
 
