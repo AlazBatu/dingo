@@ -72,7 +72,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop
+          workspaces: |
+            desktop
+            desktop/meeting-capture-win
       - name: Check desktop formatting
         run: cargo fmt --manifest-path desktop/Cargo.toml -- --check
       - name: Run desktop clippy
@@ -81,6 +83,19 @@ jobs:
         run: cargo check --manifest-path desktop/Cargo.toml --locked
       - name: Test desktop helpers
         run: cargo test --manifest-path desktop/Cargo.toml --locked
+      # Its sound functions run everywhere, the recorder itself on Windows only.
+      - name: Check the meeting recorder for Windows
+        shell: bash
+        run: |
+          cargo fmt --manifest-path desktop/meeting-capture-win/Cargo.toml -- --check
+          cargo clippy --manifest-path desktop/meeting-capture-win/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path desktop/meeting-capture-win/Cargo.toml --locked
+      - name: Probe the meeting recorder (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --manifest-path desktop/meeting-capture-win/Cargo.toml --locked
+          python scripts/ci/probe_meeting_capture.py desktop/meeting-capture-win/target/debug/meeting-capture.exe
 
   web-ux:
     name: Web UX regression
