@@ -10,7 +10,7 @@
 //! An agent never waits inside the tool call. What it has to hear is kept in `message` until
 //! the daemon has put it in the run's inbox, so a restart loses neither question nor answer.
 use super::*;
-use crate::features::{Features, ASSUMPTIONS, QUESTIONS};
+use crate::features::{Features, ASSUMPTIONS, FILES, QUESTIONS};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -330,6 +330,9 @@ impl SqliteStore {
         }
         if on(ASSUMPTIONS) {
             out.push_str("\nWhen you decide something the user might have wanted differently, record it with note_assumption.");
+        }
+        if on(FILES) && features.option(FILES, "in_chat", Some(&project)) != "none" {
+            out.push_str("\nThe files you make appear as buttons under your answer. Do not tell the user how to open them.");
         }
         let known: i64 = self
             .lock_conn()
@@ -754,6 +757,15 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_knows_that_the_user_opens_files_with_a_click() {
+        let db = db();
+        let hint = |f: &Features| db.decision_hint("a", f).unwrap_or_default();
+        assert!(hint(&Features::default()).contains("how to open them"));
+        let hidden = json!({"everywhere": {"files": {"options": {"in_chat": "none"}}}});
+        assert!(!hint(&serde_json::from_value(hidden).unwrap()).contains("how to open them"));
+    }
+
+    #[test]
     fn agreeing_with_what_the_agent_did_does_not_wake_it() {
         let db = db();
         let f = Features::default();
@@ -865,7 +877,7 @@ mod tests {
     fn switched_off_parts_do_nothing() {
         let db = db();
         let mut f = Features::default();
-        for id in [QUESTIONS, ASSUMPTIONS] {
+        for id in [QUESTIONS, ASSUMPTIONS, FILES] {
             let change = json!({"id":id,"enabled":false});
             f.change(&serde_json::from_value(change).unwrap()).unwrap();
         }

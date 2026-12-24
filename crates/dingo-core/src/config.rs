@@ -599,7 +599,7 @@ pub fn resolve_opencode_variant_with_home(
                     None
                 } else {
                     Some(format!(
-                        "OpenCode model '{trimmed}' does not support variant '{requested}' (supported: {}); using '{chosen}' for effort '{level}'",
+                        "{trimmed} has no {level} effort, so {chosen} is used. It offers {}.",
                         supported.join(", ")
                     ))
                 };
