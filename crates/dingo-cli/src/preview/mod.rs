@@ -8,6 +8,7 @@ mod worker;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use dingo_core::adapter::AgentEvent;
@@ -95,6 +96,9 @@ fn roots(run: &RunRecord) -> Vec<PathBuf> {
 /// Finds the file `named` by an agent, which may be relative to either folder.
 fn locate(named: &str, roots: &[PathBuf]) -> Option<PathBuf> {
     let named = named.strip_prefix("file://").unwrap_or(named);
+    // `file:///C:/a.txt` names a drive, not a folder called `C:`.
+    let drive = |s: &&str| s.as_bytes().get(1) == Some(&b':');
+    let named = named.strip_prefix('/').filter(drive).unwrap_or(named);
     let path = Path::new(named);
     let found = if path.is_absolute() {
         path.canonicalize().ok()
@@ -119,14 +123,34 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| w.len() < 400 && Kind::of(Path::new(w)).is_some())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Mentions {
     written: BTreeSet<String>,
     seen: BTreeSet<String>,
 }
 
-fn mentions(events: &[StoredEvent]) -> Mentions {
-    let mut out = Mentions::default();
+/// What the events of `run` name. Events are only ever added, so each one is read once.
+fn mentions_of(store: &SqliteStore, run: &RunRecord) -> Result<Mentions, String> {
+    type Key = (String, PathBuf, i64);
+    static READ: Mutex<BTreeMap<Key, (i64, Mentions)>> = Mutex::new(BTreeMap::new());
+    const KEPT: usize = 64;
+    let key = (run.id.clone(), run.project_root.clone(), run.created_at_ms);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if read.len() >= KEPT && !read.contains_key(&key) {
+        read.clear();
+    }
+    let (last, known) = read.entry(key).or_insert((-1, Mentions::default()));
+    let events = store
+        .list_events_after(&run.id, *last)
+        .map_err(|e| e.to_string())?;
+    if let Some(event) = events.last() {
+        *last = event.seq;
+        collect_mentions(&events, known);
+    }
+    Ok(known.clone())
+}
+
+fn collect_mentions(events: &[StoredEvent], out: &mut Mentions) {
     for stored in events {
         match &stored.event {
             AgentEvent::ToolCall { name, input } => {
@@ -160,7 +184,6 @@ fn mentions(events: &[StoredEvent]) -> Mentions {
             _ => {}
         }
     }
-    out
 }
 
 /// Files that differ from the branch the session started on, or are new.
@@ -200,9 +223,8 @@ fn session_files(store: &SqliteStore, run: &RunRecord) -> Result<BTreeMap<PathBu
     family.extend(store.list_children(&run.id).map_err(|e| e.to_string())?);
     let mut files: BTreeMap<PathBuf, bool> = BTreeMap::new();
     for run in &family {
-        let events = store.list_events(&run.id).map_err(|e| e.to_string())?;
         let roots = roots(run);
-        let mentions = mentions(&events);
+        let mentions = mentions_of(store, run)?;
         for name in &mentions.written {
             if let Some(path) = locate(name, &roots) {
                 files.insert(path, true);
@@ -269,15 +291,22 @@ pub fn list(store: &SqliteStore, run: &RunRecord) -> Result<Value, String> {
     Ok(json!({"files": rows, "more": more}))
 }
 
+fn in_git(path: &Path) -> bool {
+    path.components()
+        .any(|c| c == Component::Normal(".git".as_ref()))
+}
+
+/// The user edits only where the session works. A file elsewhere may be read, because the
+/// session named it, but an agent's words must not open the rest of the disk for writing.
+pub fn may_edit(run: &RunRecord, path: &Path) -> bool {
+    roots(run).first().is_some_and(|r| path.starts_with(r)) && !in_git(path)
+}
+
 /// Only files inside the session's folders, or that the session itself names, can be opened.
 pub fn open_path(store: &SqliteStore, run: &RunRecord, named: &str) -> Result<PathBuf, String> {
     let roots = roots(run);
     let path = locate(named, &roots).ok_or("This file is no longer there.")?;
-    let hidden = |root: &PathBuf| {
-        path.strip_prefix(root)
-            .is_ok_and(|rest| rest.components().next() == Some(Component::Normal(".git".as_ref())))
-    };
-    if roots.iter().any(hidden) {
+    if in_git(&path) {
         return Err("Git's own files cannot be shown.".into());
     }
     if roots.iter().any(|r| path.starts_with(r)) || session_files(store, run)?.contains_key(&path) {
@@ -439,7 +468,8 @@ mod tests {
         };
         let text =
             |role: &str, text: &str| event(role, AgentEvent::TextDelta { text: text.into() });
-        let found = mentions(&[
+        let mut found = Mentions::default();
+        let events = [
             call("Write", json!({"file_path":"out/report.md"})),
             call("apply_patch", json!({"changes":{"src/a.rs":{}}})),
             call("Read", json!({"file_path":"data.csv"})),
@@ -452,7 +482,8 @@ mod tests {
                 "Done: see `Yeni teklif.docx`, and out/chart.png.",
             ),
             text("system", "secret.txt"),
-        ]);
+        ];
+        collect_mentions(&events, &mut found);
         let written: Vec<_> = found.written.iter().map(String::as_str).collect();
         assert_eq!(written, ["out/report.md", "src/a.rs"]);
         for name in [

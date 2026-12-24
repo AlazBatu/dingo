@@ -1758,8 +1758,9 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"SELECT e.run_id, e.created_at_ms, e.payload_json FROM events e
-               WHERE e.event_type='tool_call' AND e.created_at_ms>=?1
-                 AND (?2 IS NULL OR e.run_id IN (SELECT id FROM runs WHERE project_root=?2))
+               WHERE e.run_id IN (SELECT id FROM runs
+                     WHERE updated_at_ms>=?1 AND (?2 IS NULL OR project_root=?2))
+                 AND e.event_type='tool_call' AND e.created_at_ms>=?1
                  AND (e.payload_json LIKE '%/SKILL.md%' OR e.payload_json LIKE '%"name":"%skill"%'
                       OR e.payload_json LIKE '%"name":"mcp\_%' ESCAPE '\'
                       OR e.payload_json LIKE '%"name":"call\_mcp\_tool"%' ESCAPE '\')"#,

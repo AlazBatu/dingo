@@ -1274,6 +1274,7 @@ fn spawn_idle_learning(
 /// any due job directly through the daemon broker. Returns the number of dispatched jobs.
 fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
     send_decisions(data_dir, broker);
+    wake_waiting_runs(data_dir, broker);
     let dispatched = SqliteStore::open(&data_dir.join("state.db"))
         .and_then(|db| {
             db.dispatch_routines(now_secs, |job| {
@@ -2827,9 +2828,23 @@ fn wake_or_warn(data_dir: &Path, broker: &Arc<Mutex<Broker>>, run_id: &str) {
     }
 }
 
+/// Wakes runs whose notice found every slot taken. The first attempt already told the user
+/// about any other problem, so a repeated one only goes to the log.
+fn wake_waiting_runs(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
+    let runs = crate::inbox::list_wake_on_restart_runs(data_dir).unwrap_or_default();
+    for run_id in runs {
+        if let Err(err) = wake_run_with_pending_notices(data_dir, broker, &run_id) {
+            eprintln!("dingo: failed to wake run {run_id} with pending notices: {err}");
+        }
+    }
+}
+
 /// Puts settled decisions in the inbox of the run that asked, and wakes it. A message stays
 /// in the store until its inbox has it, so the next tick repeats whatever failed here.
 fn send_decisions(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
+    // The tick and an answer can arrive together, and both would send the same message.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let sent = SqliteStore::open(&data_dir.join("state.db"))
         .map_err(|e| e.to_string())
         .and_then(|store| {

@@ -467,10 +467,11 @@ impl SqliteStore {
         Ok(rows.iter().map(Row::json).collect())
     }
 
-    /// Everything still in the user's hands, in every project: questions first, oldest first.
+    /// Everything still in the user's hands, in every project: open questions first, the oldest
+    /// on top. What an agent already went ahead with follows, newest first.
     pub fn waiting_decisions(&self) -> Result<Vec<Value>, StoreError> {
         let rows = self.decision_rows(
-            "status IN ('open','assumed') AND ?1='' ORDER BY status='assumed', kind='assumption', id LIMIT 200",
+            "status IN ('open','assumed') AND ?1='' ORDER BY status='assumed', kind='assumption', CASE status WHEN 'open' THEN id ELSE -id END LIMIT 200",
             "",
         )?;
         Ok(rows.iter().map(Row::json).collect())

@@ -111,20 +111,9 @@ pub const FEATURES: &[FeatureDef] = &[
     },
     FeatureDef {
         id: LOAD,
-        title: "Computer load",
-        about: "Says when the computer is short of power or memory, and which session uses it.",
-        options: &[
-            OptionDef {
-                key: "shows",
-                title: "When it shows",
-                choices: &[("busy", "Only when it gets tight"), ("always", "Always")],
-            },
-            OptionDef {
-                key: "place",
-                title: "Where it shows",
-                choices: &[("sidebar", "In the sidebar"), ("status", "Under the chat")],
-            },
-        ],
+        title: "CPU and RAM",
+        about: "Shows how full this computer is. The number changes color when it gets high.",
+        options: &[],
     },
 ];
 

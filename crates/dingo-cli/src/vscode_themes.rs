@@ -28,7 +28,7 @@ fn installed(home: &Path) -> Vec<Theme> {
         .flatten();
     for folder in folders {
         let folder = folder.path();
-        let Some(Value::Object(package)) = read_json(&folder.join("package.json")) else {
+        let Some(package) = read_json(&folder.join("package.json")) else {
             continue;
         };
         for theme in package["contributes"]["themes"]
@@ -202,6 +202,10 @@ mod tests {
             "themes/base.json",
             r##"{"colors":{"editor.background":"#111111","foreground":"#eee","x":"// \"no\""}}"##,
         );
+        // An extension pack contributes nothing.
+        let pack = home.join(".cursor/extensions/me.pack-1.0.0");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("package.json"), r#"{"name":"pack"}"#).unwrap();
         std::fs::write(home.join("secret.json"), r#"{"colors":{}}"#).unwrap();
 
         let listed = list(&home);

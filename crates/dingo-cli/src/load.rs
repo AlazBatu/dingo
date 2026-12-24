@@ -5,10 +5,6 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{json, Value};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-/// Above this the computer itself feels slow.
-const BUSY_CPU: f32 = 90.0;
-const LOW_MEMORY_SHARE: f64 = 0.08;
-
 #[derive(Debug, Default, PartialEq)]
 struct Share {
     cpu: f32,
@@ -85,18 +81,17 @@ pub fn read() -> Result<Value, String> {
             (*pid, process)
         })
         .collect();
-    let mut runs: Vec<Value> = by_run(&processes)
-        .into_iter()
-        .map(|(run, s)| json!({"run_id": run, "cpu": s.cpu.round(), "memory": s.memory}))
+    let total = system.total_memory().max(1);
+    let share = |bytes: u64| (bytes as f64 / total as f64 * 100.0).round();
+    let mut runs: Vec<(&str, Share)> = by_run(&processes).into_iter().collect();
+    runs.sort_by_key(|(_, s)| std::cmp::Reverse(s.memory));
+    let runs: Vec<Value> = runs
+        .iter()
+        .map(|(run, s)| json!({"run_id": run, "cpu": s.cpu.round(), "ram": share(s.memory)}))
         .collect();
-    runs.sort_by_key(|r| std::cmp::Reverse(r["memory"].as_u64()));
-    let (cpu, total) = (system.global_cpu_usage(), system.total_memory());
-    let free = system.available_memory();
-    let low_memory = total > 0 && (free as f64) < total as f64 * LOW_MEMORY_SHARE;
     Ok(json!({
-        "measured": measured, "cpu": cpu.round(), "memory": total.saturating_sub(free),
-        "memory_total": total, "busy": measured && cpu >= BUSY_CPU, "low_memory": low_memory,
-        "runs": runs,
+        "measured": measured, "cpu": system.global_cpu_usage().round(),
+        "ram": share(total.saturating_sub(system.available_memory())), "runs": runs,
     }))
 }
 

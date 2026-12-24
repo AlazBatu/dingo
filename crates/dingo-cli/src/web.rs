@@ -564,9 +564,9 @@ fn handle_connection(
             );
         }
         ("GET", Route::RunFileRaw(id)) => {
-            let bytes = run_file(data_dir, &id, &request.query).and_then(|path| {
+            let bytes = run_file(data_dir, &id, &request.query).and_then(|(run, path)| {
                 if query_param(&request.query, "before").is_some() {
-                    crate::preview::before(&resolve_run(data_dir, &id)?, &path)
+                    crate::preview::before(&run, &path)
                 } else {
                     crate::preview::media(&path)
                 }
@@ -579,8 +579,8 @@ fn handle_connection(
             }
         }
         ("POST", Route::RunFileReveal(id)) => {
-            let shown =
-                run_file(data_dir, &id, &request.query).and_then(|path| meetings::show_file(&path));
+            let shown = run_file(data_dir, &id, &request.query)
+                .and_then(|(_, path)| meetings::show_file(&path));
             respond_result(
                 &mut stream,
                 shown.map(|()| serde_json::json!({ "ok": true })),
@@ -4725,10 +4725,11 @@ fn session_files_store(data_dir: &Path, id: &str) -> Result<(SqliteStore, RunRec
 }
 
 /// The file `path` names in the query, if the session may show it.
-fn run_file(data_dir: &Path, id: &str, query: &str) -> Result<PathBuf, String> {
+fn run_file(data_dir: &Path, id: &str, query: &str) -> Result<(RunRecord, PathBuf), String> {
     let (store, run) = session_files_store(data_dir, id)?;
     let named = query_param(query, "path").ok_or("missing path")?;
-    crate::preview::open_path(&store, &run, &named)
+    let path = crate::preview::open_path(&store, &run, &named)?;
+    Ok((run, path))
 }
 
 fn api_run_file(
@@ -4737,8 +4738,14 @@ fn api_run_file(
     query: &str,
     edit: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let path = run_file(data_dir, id, query)?;
+    let (run, path) = run_file(data_dir, id, query)?;
+    let editable = crate::preview::may_edit(&run, &path);
     if let Some(body) = edit {
+        if !editable {
+            return Err(
+                "This file is outside the session's folder. Ask the agent to change it.".into(),
+            );
+        }
         let edit: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
         let (Some(text), Some(seen)) = (edit["text"].as_str(), edit["version"].as_str()) else {
             return Err("missing text or version".into());
@@ -4752,6 +4759,9 @@ fn api_run_file(
             .unwrap_or(0)
     };
     let mut shown = crate::preview::show(&path, count("part"), count("from"))?;
+    if !editable {
+        shown["editable"] = serde_json::json!(false);
+    }
     shown["path"] = serde_json::json!(path);
     Ok(shown)
 }
@@ -7336,7 +7346,14 @@ mod tests {
             Some(1),
             "{listed}"
         );
-        assert!(get(&format!("file?path={}", named.display())).starts_with("HTTP/1.1 200"));
+        // A file elsewhere that the session named can be read, never written.
+        let outside = format!("file?path={}", named.display());
+        assert_eq!(json_body(&get(&outside))["editable"], false);
+        let edit =
+            serde_json::json!({"text": "x", "version": json_body(&get(&outside))["version"]});
+        let url = format!("/api/runs/run-1/{outside}");
+        let reply = raw_post(addr, &host, Some(&origin), &url, &edit.to_string());
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
         let private = dir.join("private.md");
         for refused in ["../private.md", ".git/config.md", private.to_str().unwrap()] {
             let reply = get(&format!("file?path={refused}"));
@@ -7631,7 +7648,13 @@ mod tests {
             let path = pattern
                 .split('/')
                 .map(|segment| match segment {
-                    ":id" if pattern.starts_with("/api/memory/") => "1",
+                    ":id"
+                        if ["/api/memory/", "/api/decisions/"]
+                            .iter()
+                            .any(|p| pattern.starts_with(p)) =>
+                    {
+                        "1"
+                    }
                     ":id" => "run12345",
                     param if param.starts_with(':') => "sample",
                     fixed => fixed,
