@@ -99,6 +99,7 @@ pub(crate) struct RenderCache {
     pub(crate) show_steps: bool,
     pub(crate) colors: theme::Colors,
     pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) wrapped: HashSet<usize>,
 }
 
 /// FIFO queue of approval requests waiting for a decision in the TUI.
@@ -239,8 +240,14 @@ pub(crate) struct AttachState {
     /// Set by `Start`/`Spawn`/`RunGoal` when the daemon write fails so the caller can put the
     /// typed prompt back into the composer instead of losing it.
     pub(crate) prompt_send_failed: bool,
-    /// `Ctrl+S` select mode: mouse capture is off so the terminal can select text.
-    pub(crate) select_mode: bool,
+    /// Text marked with the mouse.
+    pub(crate) selection: Option<Selection>,
+    /// Where the last frame drew text that can be selected.
+    pub(crate) text_area: Option<TextArea>,
+    /// The rows of the last frame.
+    pub(crate) last_screen: Vec<String>,
+    /// When and where the button last went down.
+    pub(crate) last_press: Option<(Instant, (u16, u16))>,
     pub(crate) quota_snapshot: Option<QuotaSnapshot>,
     pub(crate) quota_display_pending: bool,
     pub(crate) all_runs: Vec<RunRecord>,
@@ -370,7 +377,10 @@ impl AttachState {
             new_session_draft: false,
             pending_follow_id: None,
             prompt_send_failed: false,
-            select_mode: false,
+            selection: None,
+            text_area: None,
+            last_screen: Vec::new(),
+            last_press: None,
             quota_snapshot: None,
             quota_display_pending: false,
             all_runs: Vec::new(),
@@ -596,7 +606,7 @@ impl AttachState {
         let lane = self
             .run(id)
             .map_or(Ink::Accent, |run| theme::role_ink(&run.role_name));
-        let lines = render_trail(&TrailInput {
+        let trail = render_trail(&TrailInput {
             entries: self.buffers.get(id).map(Vec::as_slice).unwrap_or(&[]),
             agents: &|agent| self.agent_lines(agent),
             lane,
@@ -609,7 +619,8 @@ impl AttachState {
             width,
             show_steps,
             colors,
-            lines,
+            lines: trail.lines,
+            wrapped: trail.wrapped,
         });
     }
 
@@ -694,6 +705,7 @@ impl AttachState {
     /// Opens another screen with its list at the top.
     pub(crate) fn open_screen(&mut self, screen: Screen) {
         self.screen = screen;
+        self.selection = None;
         self.list_sel = 0;
         self.list_top = 0;
         self.dirty = true;
@@ -871,19 +883,6 @@ impl AttachState {
         match model {
             Some(model) => format!("{worker}/{model}"),
             None => worker.to_string(),
-        }
-    }
-
-    /// Gives the mouse to the terminal, so that it can select and copy text, or takes it back.
-    pub(crate) fn toggle_select_mode(&mut self) {
-        self.select_mode = !self.select_mode;
-        let result = if self.select_mode {
-            crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)
-        } else {
-            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
-        };
-        if let Err(err) = result {
-            self.banner = Some(format!("The terminal kept the mouse: {err}"));
         }
     }
 

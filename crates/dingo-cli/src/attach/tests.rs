@@ -3275,6 +3275,20 @@ fn reading_further_up_is_not_disturbed_by_new_text() {
     assert!(screen(&mut state, 80, 24).contains("Line 80"));
 }
 
+fn mouse(state: &mut AttachState, writer: &mut LocalStream, kind: MouseEventKind, x: u16, y: u16) {
+    let event = MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(state, event, writer);
+}
+
+const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
 #[test]
 fn a_click_opens_the_row_under_the_pointer() {
     let (mut state, mut writer, _reader) = window(vec![
@@ -3283,18 +3297,64 @@ fn a_click_opens_the_row_under_the_pointer() {
     ]);
     press(&mut state, &mut writer, KeyCode::Tab);
     let shown = screen(&mut state, 80, 24);
+    let row = shown.lines().position(|line| line.contains("Second"));
+    let row = row.unwrap() as u16;
+    mouse(&mut state, &mut writer, DOWN, 20, row);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r1"));
+    mouse(&mut state, &mut writer, UP, 20, row);
+    assert_eq!(state.selected_run_id().as_deref(), Some("r2"));
+}
+
+#[test]
+fn dragging_selects_the_words_without_the_lane_and_follows_the_scroll() {
+    let (mut state, mut writer, _reader) =
+        window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
+    let text = "The worker took a job off the queue before it sent it. ".repeat(3);
+    let entries = state.buffers.entry("r1".to_owned()).or_default();
+    entries.push(ChatEntry::AgentText {
+        role: "alpha".to_owned(),
+        text: format!("{}\n\nLast words", text.trim()),
+    });
+    entries.extend((0..60).map(|n| info(format!("Row {n}"))));
+    state.transcript_version += 1;
+    state.auto_scroll = false;
+    let shown = screen(&mut state, 60, 24);
+    let row_of = |shown: &str, what: &str| {
+        shown.lines().position(|line| line.contains(what)).unwrap() as u16
+    };
+    let (from, to) = (row_of(&shown, "The worker"), row_of(&shown, "Last words"));
+    // The drag starts on the lane, left of the text.
+    mouse(&mut state, &mut writer, DOWN, 1, from);
+    mouse(&mut state, &mut writer, DRAG, 59, to);
+    let selected = state.release_text().expect("a selection");
+    assert_eq!(selected, format!("{}\n\nLast words", text.trim()));
+
+    // The marked words stay marked while the text moves.
+    let marked = state.selection.expect("still marked");
+    state.scroll_chat_by(3);
+    screen(&mut state, 60, 24);
+    assert_eq!(state.selection, Some(marked));
+    press(&mut state, &mut writer, KeyCode::Char('x'));
+    assert_eq!(state.selection, None);
+}
+
+#[test]
+fn a_change_is_copied_without_its_line_numbers() {
+    let mut run = run_with("r1", "Fix it", RunStatus::Completed);
+    run.branch_name = Some("dingo/fix".to_owned());
+    let (mut state, mut writer, _reader) = window(vec![run]);
+    let diff = "diff --git a/a.py b/a.py\n@@ -1 +1,2 @@\n-old\n+def new():\n+    return 1\n";
+    state.diffs.insert("r1".to_owned(), diff.to_owned());
+    state.open_screen(Screen::Changes);
+    let shown = screen(&mut state, 120, 30);
     let row = shown
         .lines()
-        .position(|line| line.contains("Second"))
-        .unwrap();
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 20,
-        row: row as u16,
-        modifiers: KeyModifiers::NONE,
-    };
-    handle_mouse_event(&mut state, click, &mut writer);
-    assert_eq!(state.selected_run_id().as_deref(), Some("r2"));
+        .position(|line| line.contains("def new"))
+        .unwrap() as u16;
+    mouse(&mut state, &mut writer, DOWN, 45, row);
+    mouse(&mut state, &mut writer, DRAG, 110, row + 1);
+    let selected = state.release_text();
+    assert_eq!(selected.as_deref(), Some("def new():\n    return 1"));
 }
 
 #[test]
