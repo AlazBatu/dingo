@@ -139,7 +139,15 @@ pub(crate) struct Call {
     body: Option<Value>,
 }
 
-fn post(path: impl Into<String>, body: Value) -> Call {
+pub(crate) fn get(path: impl Into<String>) -> Call {
+    Call {
+        method: "GET",
+        path: path.into(),
+        body: None,
+    }
+}
+
+pub(crate) fn post(path: impl Into<String>, body: Value) -> Call {
     Call {
         method: "POST",
         path: path.into(),
@@ -234,6 +242,9 @@ pub(crate) enum Loaded {
     Text(String, Result<String, String>),
     /// A change was made, or not.
     Done(PageKind, Result<(), String>),
+    Questions(Result<Value, String>),
+    /// A question of an agent was answered, or not.
+    Answered(i64, Result<(), String>),
 }
 
 pub(crate) struct Page {
@@ -315,7 +326,7 @@ impl AttachState {
     }
 
     /// Runs `work` on its own thread, because a page may have to wait for a network answer.
-    fn in_background(
+    pub(crate) fn in_background(
         &self,
         work: impl FnOnce(&dyn Fn(Call) -> Result<Value, String>) -> Loaded + Send + 'static,
     ) {
@@ -339,6 +350,11 @@ impl AttachState {
     }
 
     pub(crate) fn apply_loaded(&mut self, loaded: Loaded) {
+        let loaded = match loaded {
+            Loaded::Questions(answer) => return self.questions_loaded(answer),
+            Loaded::Answered(id, result) => return self.question_answered(id, result),
+            other => other,
+        };
         self.dirty = true;
         let Some(page) = self.page.as_mut() else {
             return;
@@ -493,7 +509,7 @@ fn schedule_words(cron: &str) -> String {
 }
 
 /// `in 5 h`, for a time in seconds.
-fn until(at: i64) -> String {
+pub(crate) fn until(at: i64) -> String {
     let minutes = (at - dingo_core::store::now_ms() / 1000).max(0) / 60;
     match minutes {
         0 => "in a moment".to_owned(),

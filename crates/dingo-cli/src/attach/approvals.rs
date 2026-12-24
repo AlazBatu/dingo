@@ -8,14 +8,7 @@ pub(crate) const APPROVAL_ANSWERS: &[&str] = &["Allow once", "Deny"];
 
 /// Who wants what, for the heading.
 pub(crate) fn approval_title(state: &AttachState, request: &ApprovalRequest) -> String {
-    let run = state.run(&request.run_id);
-    let here = state.selected_run_id().as_deref() == Some(request.run_id.as_str())
-        && !state.new_session_draft;
-    let who = match run {
-        Some(run) if here && run.parent_run_id.is_none() => role_label(&run.role_name),
-        Some(run) => run.display_name(),
-        None => "An agent".to_owned(),
-    };
+    let (who, place) = asker(state, &request.run_id, "An agent");
     let what = match step_kind(&request.tool_name) {
         StepKind::Run => "wants to run a command",
         StepKind::Change => "wants to change a file",
@@ -23,15 +16,26 @@ pub(crate) fn approval_title(state: &AttachState, request: &ApprovalRequest) -> 
         StepKind::Ask => "wants to start another agent",
         _ => "asks for your permission",
     };
-    let place = match run {
-        Some(run) if !here => {
-            let parent = run.parent_run_id.as_deref().and_then(|id| state.run(id));
-            let root = parent.unwrap_or(run);
-            format!(" in “{}”", truncate(&state.run_title(root), 30))
-        }
-        _ => String::new(),
-    };
     format!("{who} {what}{place}")
+}
+
+/// The name of the agent behind `run_id`, and its session if that is not the open one.
+pub(crate) fn asker(state: &AttachState, run_id: &str, unknown: &str) -> (String, String) {
+    let Some(run) = state.run(run_id) else {
+        return (unknown.to_owned(), String::new());
+    };
+    let here = state.selected_run_id().as_deref() == Some(run_id) && !state.new_session_draft;
+    if here && run.parent_run_id.is_none() {
+        return (role_label(&run.role_name), String::new());
+    }
+    let place = if here {
+        String::new()
+    } else {
+        let parent = run.parent_run_id.as_deref().and_then(|id| state.run(id));
+        let title = state.run_title(parent.unwrap_or(run));
+        format!(" in “{}”", truncate(&title, 30))
+    };
+    (run.display_name(), place)
 }
 
 /// The request itself, line by line.

@@ -96,7 +96,11 @@ pub(crate) fn footer(buf: &mut Buffer, state: &AttachState, left: Spans, hints: 
         _ if state.reconnecting => vec![text("Dingo does not answer. Trying again.", Ink::Wait)],
         Some(news) => vec![text(news.clone(), Ink::Text)],
         // The conversation shows the approval itself.
-        None if state.screen != Screen::Chat && !state.pending_approvals.is_empty() => {
+        None if state.screen != Screen::Chat
+            && state.front().is_some_and(
+                |front| !matches!(front, Front::Question(question) if question.assumed),
+            ) =>
+        {
             vec![text("An agent waits for your answer", Ink::Wait)]
         }
         None => left,
@@ -139,6 +143,7 @@ fn cut_spans(spans: Spans, width: usize) -> Spans {
 
 pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     state.last_rows.clear();
+    state.approval_changed();
     let area = frame.area();
     // Any row can be selected. A screen with longer text says where that text is.
     state.text_area = Some(TextArea {
@@ -171,17 +176,27 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
 
     let input_width = area.width.saturating_sub(INPUT_X + 1).max(1);
     state.last_input_width = input_width;
-    let input = state.input_buf.as_str().to_owned();
+    let noting = state.questions.noting.is_some();
+    let box_text = state.note_input().cloned();
+    let box_text = box_text.unwrap_or_else(|| state.input_buf.clone());
+    let input = box_text.as_str().to_owned();
     let input_rows = visual_lines(&input, input_width as usize);
     let shown_rows = input_rows
         .len()
         .clamp(1, (area.height as usize / 3).clamp(1, 10));
 
-    let asking = asked(state, area.width, area.height);
+    let waiting = queue_rows(state, selected.as_deref(), area.width);
+    let used = shown_rows - 1 + waiting.len();
+    let asking = asked(state, area.width, area.height.saturating_sub(used as u16));
+    state.questions.follow = false;
+    // The start screen has no room for a question.
+    let empty = empty && asking.is_none();
+    if let Some(asked) = &asking {
+        state.approval_scroll = asked.from;
+    }
     (state.approval_rest, state.approval_page) = asking
         .as_ref()
         .map_or((0, 0), |asked| (asked.rest, asked.page));
-    let waiting = queue_rows(state, selected.as_deref(), area.width);
     let footer_rows = 2;
     let mut input_y = area.height - footer_rows - shown_rows as u16;
     let lane = if asking.is_some() {
@@ -240,8 +255,7 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     }
 
     // The message box is the end of the trail.
-    let (row, col) =
-        wrapped_cursor_position(&input, state.input_buf.cursor(), input_width as usize);
+    let (row, col) = wrapped_cursor_position(&input, box_text.cursor(), input_width as usize);
     let scroll = scroll_for_cursor(row, shown_rows, input_rows.len());
     let buf = frame.buffer_mut();
     put(
@@ -251,7 +265,11 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
         &[text("╰──", lane), Span::raw(" "), strong("›", lane)],
     );
     if input.is_empty() {
-        let hint = placeholder(state, selected.as_deref());
+        let hint = if noting {
+            "Write a note for the agent".to_owned()
+        } else {
+            placeholder(state, selected.as_deref())
+        };
         put(buf, INPUT_X, input_y, &[text(hint, Ink::Mute)]);
     }
     for (idx, line) in input_rows.iter().skip(scroll).take(shown_rows).enumerate() {
@@ -529,7 +547,7 @@ fn placeholder(state: &AttachState, selected: Option<&str>) -> String {
             None => "What should the pack do?".to_owned(),
         };
     };
-    if !state.pending_approvals.is_empty() {
+    if state.front().is_some() {
         return "Write a message, or answer above".to_owned();
     }
     if state.active_run_ids.contains(&run.id) {
@@ -637,6 +655,8 @@ fn draw_suggestions(buf: &mut Buffer, state: &mut AttachState, input_y: u16) {
 struct Asked {
     ink: Ink,
     rows: Vec<Line<'static>>,
+    /// First line of the request on screen.
+    from: usize,
     /// Lines of the request below what fits.
     rest: usize,
     /// Lines that fit at once.
@@ -645,19 +665,54 @@ struct Asked {
 
 fn asked(state: &AttachState, width: u16, height: u16) -> Option<Asked> {
     let room = (width as usize).saturating_sub(12).min(100);
+    let simple = |body: Vec<(String, Ink)>| -> Vec<(usize, Spans)> {
+        body.into_iter()
+            .enumerate()
+            .map(|(idx, (line, ink))| {
+                let span = if idx == 0 {
+                    strong(line, ink)
+                } else {
+                    text(line, ink)
+                };
+                (0, vec![span])
+            })
+            .collect()
+    };
+    let mut hint = "← →  Enter";
+    let mut place = (1, 1);
+    let mut focus = None;
     let (ink, title, body, answers, pick) = if let Some(question) = &state.question {
         let (ink, title, body) = question_text(state, question);
         let body = body.lines().map(|line| (line.to_owned(), Ink::Text));
         let pick = state.question_pick;
-        (ink, title, body.collect(), question.answers(), pick)
+        (ink, title, simple(body.collect()), question.answers(), pick)
     } else {
-        let request = state.pending_approvals.front()?;
-        let (title, body) = (approval_title(state, request), approval_lines(request));
+        let card = match state.front()? {
+            Front::Approval(request) => {
+                place = (
+                    state.pending_approvals.position(),
+                    state.pending_approvals.total(),
+                );
+                QuestionCard {
+                    title: approval_title(state, request),
+                    rows: simple(approval_lines(request)),
+                    focus: 0,
+                    answers: APPROVAL_ANSWERS,
+                    hint,
+                    waiting: place.1,
+                }
+            }
+            Front::Question(question) => question_card(state, question),
+            Front::Settled => settled_card(),
+        };
+        hint = card.hint;
+        place.1 = card.waiting;
+        focus = state.questions.follow.then_some(card.focus);
         (
             Ink::Wait,
-            title,
-            body,
-            APPROVAL_ANSWERS,
+            card.title,
+            card.rows,
+            card.answers,
             state.approval_pick,
         )
     };
@@ -671,52 +726,58 @@ fn asked(state: &AttachState, width: u16, height: u16) -> Option<Asked> {
     let mut rows = vec![Line::from(lane("┆"))];
     let mut head = lane("◆");
     head.push(Span::raw(" ".repeat(7)));
-    head.push(strong(title, ink));
-    let total = state.pending_approvals.total();
-    if state.question.is_none() && total > 1 {
-        let position = state.pending_approvals.position();
-        head.push(text(format!("   {position} of {total}"), Ink::Mute));
-    }
-    rows.push(Line::from(cut_spans(head, width as usize - 1)));
+    let count = if place.1 > 1 {
+        format!("   {} of {}", place.0, place.1)
+    } else {
+        String::new()
+    };
+    let title_room = (width as usize).saturating_sub(10 + count.len());
+    head.push(strong(truncate(&title, title_room), ink));
+    head.push(text(count, Ink::Mute));
+    rows.push(Line::from(head));
     rows.push(Line::from(lane("┆")));
-    let lines: Vec<Line<'static>> = body
-        .into_iter()
-        .enumerate()
-        .flat_map(|(idx, (line, ink))| {
-            let span = if idx == 0 {
-                strong(line, ink)
-            } else {
-                text(line, ink)
-            };
-            wrap_line(Line::from(span), room)
-        })
-        .collect();
+    let mut focus_line = None;
+    let mut lines: Vec<Spans> = Vec::new();
+    for (idx, (indent, spans)) in body.into_iter().enumerate() {
+        if focus == Some(idx) {
+            focus_line = Some(lines.len());
+        }
+        for line in wrap_line(Line::from(spans), room - indent) {
+            let mut spans = vec![Span::raw(" ".repeat(indent))];
+            spans.extend(line.spans);
+            lines.push(spans);
+        }
+    }
     // The title, the message box and the rows around the request need the rest of the window.
     let page = (height as usize).saturating_sub(12).clamp(3, 30);
-    let from = if state.question.is_some() {
-        0
-    } else {
-        state.approval_scroll.min(lines.len().saturating_sub(page))
-    };
+    let mut from = state.approval_scroll;
+    if state.question.is_some() {
+        from = 0;
+    } else if let Some(line) = focus_line {
+        from = line;
+    }
+    let from = from.min(lines.len().saturating_sub(page));
     let rest = lines.len().saturating_sub(from + page);
     let count = lines.len();
-    rows.extend(
-        lines
-            .into_iter()
-            .skip(from)
-            .take(page)
-            .map(|line| row(line.spans)),
-    );
+    rows.extend(lines.into_iter().skip(from).take(page).map(row));
     if count > page {
         let place = format!(
             "Lines {} to {} of {count}",
             from + 1,
             (from + page).min(count)
         );
+        // On a question the arrows choose an option, and Enter reads on.
+        let approval = matches!(state.front(), Some(Front::Approval(_)));
+        let key = match (approval, rest) {
+            (true, _) => "   ↑ ↓",
+            (false, 0) => "",
+            _ => "   Enter",
+        };
+        let what = if key.is_empty() { "" } else { " read on" };
         rows.push(row(vec![
             text(place, Ink::Wait),
-            text("   ↑ ↓", Ink::Soft),
-            text(" read on", Ink::Mute),
+            text(key, Ink::Soft),
+            text(what, Ink::Mute),
         ]));
     }
     rows.push(Line::from(lane("┆")));
@@ -733,7 +794,7 @@ fn asked(state: &AttachState, width: u16, height: u16) -> Option<Asked> {
         spans.push(Span::raw("  "));
     }
     spans.push(if live {
-        text(" ← →  Enter", Ink::Mute)
+        text(format!(" {hint}"), Ink::Mute)
     } else {
         text(" Send or clear your message, then answer", Ink::Mute)
     });
@@ -742,6 +803,7 @@ fn asked(state: &AttachState, width: u16, height: u16) -> Option<Asked> {
     Some(Asked {
         ink,
         rows,
+        from,
         rest,
         page,
     })
@@ -953,12 +1015,11 @@ fn session_row(
     now: i64,
 ) {
     let run = &state.runs[item.run_idx];
-    let asking = item.agents.iter().chain([&item.run_idx]).any(|&idx| {
-        state
-            .pending_approvals
-            .iter()
-            .any(|a| a.run_id == state.runs[idx].id)
-    });
+    let asking = item
+        .agents
+        .iter()
+        .chain([&item.run_idx])
+        .any(|&idx| state.waits_for_answer(&state.runs[idx].id));
     let working = item
         .agents
         .iter()
