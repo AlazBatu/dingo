@@ -510,6 +510,25 @@ pub fn format_prioritized_skills_prompt(
     out
 }
 
+/// The skills switched off for `project_root`, by every name a CLI may know them by: the one in
+/// the settings, the skill's own and its folder's.
+pub(crate) fn switched_off_skills(data_dir: Option<&Path>, project_root: &Path) -> Vec<String> {
+    let off = load_project_skill_preferences(data_dir, project_root).disabled;
+    if off.is_empty() {
+        return off;
+    }
+    let is_off = |name: &str| off.iter().any(|o| o.eq_ignore_ascii_case(name));
+    let mut names: std::collections::BTreeSet<String> = off.iter().cloned().collect();
+    for skill in discover_skills(project_root) {
+        if is_off(&skill.name) {
+            let folder = skill.path.parent().and_then(Path::file_name);
+            names.extend(folder.map(|name| name.to_string_lossy().into_owned()));
+            names.insert(skill.name);
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// Lightweight metadata for a discovered skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSummary {
@@ -617,23 +636,11 @@ pub fn format_skills_catalog(skills: &[SkillSummary], max_items: usize) -> Strin
             let _ = writeln!(out, "- {}: {desc} (path: {path})", skill.name);
         }
     }
-    // The rest by name only. A path is `<folder>/<name>/SKILL.md`, so naming the folder once
-    // is enough for an agent that has no `load_skill`.
-    let mut rest: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
-    for skill in &skills[shown..] {
-        let mut above = skill.path.ancestors().skip(1);
-        if let (Some(dir), Some(folder)) = (above.next(), above.next()) {
-            if let Some(name) = dir.file_name().and_then(|name| name.to_str()) {
-                rest.entry(folder).or_default().push(name);
-            }
-        }
-    }
-    for (folder, names) in rest {
+    if skills.len() > max_items {
         let _ = writeln!(
             out,
-            "- More in {}/<name>/SKILL.md: {}",
-            folder.display(),
-            names.join(", ")
+            "- ... ({} more skills available via load_skill)",
+            skills.len() - max_items
         );
     }
     out
@@ -819,6 +826,19 @@ mod tests {
         let loaded = load_project_skill_preferences(Some(&data.0), &proj.0);
         assert_eq!(loaded, prefs);
 
+        let renamed = proj.0.join(".dingo/skills/alpha-folder");
+        fs::create_dir_all(&renamed).expect("mkdir alpha-folder");
+        fs::write(
+            renamed.join("SKILL.md"),
+            "---\nname: Alpha\ndescription: d\n---\nbody",
+        )
+        .expect("write alpha");
+        assert_eq!(
+            switched_off_skills(Some(&data.0), &proj.0),
+            ["Alpha", "alpha", "alpha-folder"]
+        );
+        assert!(switched_off_skills(Some(&proj.0), &proj.0).is_empty());
+
         let block = format_prioritized_skills_prompt(&skills, &loaded, &proj.0, &proj.0);
         assert!(block.contains("Priority skills for this project"));
         let p_pos = block.find("- poteto-mode:").expect("poteto-mode");
@@ -844,8 +864,7 @@ mod tests {
         let first = format!("relevant):\n- own (path: {})\n", own.display());
         assert!(block.contains(&first), "the project's skills lead: {block}");
         assert!(block.contains("- global-11 "), "{block}");
-        let rest = "- More in /global/<name>/SKILL.md: 12, 13, 14, 15, 16, 17, 18, 19\n";
-        assert!(block.contains(rest), "{block}");
+        assert!(block.contains("(8 more skills"), "{block}");
 
         fs::create_dir(proj.0.join(".git")).expect("create .git");
         let web = proj.0.join("apps/web");
@@ -900,13 +919,6 @@ mod tests {
         let catalog = format_skills_catalog(&skills, 40);
         assert!(catalog.contains("- debug: User debug"));
         assert!(catalog.contains("- tdd: Project TDD override"));
-
-        let short = format_skills_catalog(&skills, 1);
-        let folder = project.0.join(".dingo/skills");
-        assert!(short.contains("- debug: User debug"), "{short}");
-        assert!(!short.contains("Project TDD override"), "{short}");
-        let more = format!("- More in {}/<name>/SKILL.md: tdd\n", folder.display());
-        assert!(short.ends_with(&more), "{short}");
     }
 
     #[test]
