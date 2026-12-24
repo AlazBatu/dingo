@@ -46,6 +46,7 @@ h1{font-size:clamp(38px,4.9vw,62px);line-height:1.04;margin-bottom:14px}
 .hero p{margin:0 auto 22px;max-width:52ch;font-size:clamp(16px,1.3vw,18px);line-height:1.5;color:#3a2415}
 .ctas{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
 .btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:var(--r2);font-weight:500;font-size:15px;text-decoration:none;white-space:nowrap;background:var(--fill);box-shadow:var(--control);color:var(--text)}
+.btn[hidden]{display:none}
 .btn,.cmd button{transition:scale .15s ease-out,background-color .12s ease-out,filter .12s ease-out}
 .btn:active,.cmd button:active{scale:.96}
 .btn.p{font-weight:600;background:linear-gradient(color-mix(in oklab,var(--accent) 88%,white),var(--accent));box-shadow:inset 0 1px 0 rgb(255 255 255/.35),0 1px 2px rgb(0 0 0/.3);color:var(--on-accent)}
@@ -74,6 +75,9 @@ code{font:.92em var(--mono)}
 .get h2{font-size:clamp(32px,4vw,50px);line-height:1.05;margin-bottom:12px}
 .get p{margin:0 0 22px;color:var(--muted)}
 .get .ctas{justify-content:flex-start}
+.files{display:flex;flex-wrap:wrap;gap:0 20px;list-style:none;margin:12px 0 0;padding:0;font-size:14px;color:var(--text-2)}
+.files a{display:inline-flex;align-items:center;min-height:36px;text-decoration-color:var(--muted);text-underline-offset:3px}
+.files a:hover{color:var(--text)}
 .note{font-size:14px!important;margin:18px 0 0!important}
 .cmd{border-radius:var(--r3);background:var(--card);box-shadow:var(--shadow-card);overflow:hidden}
 .cmd+.cmd{margin-top:12px}
@@ -112,7 +116,7 @@ footer a{text-decoration:none}footer a:hover{color:var(--text)}
     <div class="in">
       <h1>The local workspace for coding agents</h1>
       <p>Dingo runs Claude Code, Codex, OpenCode, Antigravity and API models side by side, from one desktop app on your machine.</p>
-      <div class="ctas"><a class="btn p" href="#install">Download the beta</a><a class="btn" href="https://github.com/AlazBatu/dingo">View on GitHub</a></div>
+      <div class="ctas"><a class="btn p dl" href="#install">Download the beta</a><a class="btn" href="https://github.com/AlazBatu/dingo">View on GitHub</a></div>
       <p class="meta">Open source, for macOS, Linux and Windows</p>
     </div>
   </section>
@@ -140,7 +144,7 @@ footer a{text-decoration:none}footer a:hover{color:var(--text)}
 
   <section class="ch r t" data-c="4">
     <div class="card"><h2>Works with the agents you have</h2><p>On first launch Dingo finds Claude Code, Codex, OpenCode and Antigravity. It also connects to Anthropic, OpenAI, OpenRouter, DeepSeek, Gemini, Groq, Ollama, vLLM and LM Studio.</p>
-      <div class="ctas"><a class="btn p" href="#install">Download the beta</a></div></div>
+      <div class="ctas"><a class="btn p dl" href="#install">Download the beta</a></div></div>
   </section>
 </div>
 
@@ -165,7 +169,13 @@ footer a{text-decoration:none}footer a:hover{color:var(--text)}
   <div>
     <h2>Install Dingo</h2>
     <p>The desktop app includes the command line tool. There are builds for macOS on Apple silicon, Windows x64 and Linux x64.</p>
-    <div class="ctas"><a class="btn p" href="https://github.com/AlazBatu/dingo/releases/latest">Download Dingo</a><a class="btn" href="https://github.com/AlazBatu/dingo#install">Install guide</a></div>
+    <div class="ctas"><a class="btn p dl" href="https://github.com/AlazBatu/dingo/releases/latest">Download Dingo</a><a class="btn" href="https://github.com/AlazBatu/dingo#install">Install guide</a></div>
+    <ul class="files" aria-label="Downloads for each system">
+      <li><a data-os="macOS" data-file="dingo-desktop-{v}-macos-arm64-unsigned.dmg" href="https://github.com/AlazBatu/dingo/releases/latest">macOS, Apple silicon</a></li>
+      <li><a data-os="Windows" data-file="dingo-desktop-{v}-windows-x64-unsigned.exe" href="https://github.com/AlazBatu/dingo/releases/latest">Windows</a></li>
+      <li><a data-os="Linux" data-file="dingo-desktop-{v}-linux-x64-unsigned.AppImage" href="https://github.com/AlazBatu/dingo/releases/latest">Linux AppImage</a></li>
+      <li><a data-file="dingo-desktop-{v}-linux-x64-unsigned.deb" href="https://github.com/AlazBatu/dingo/releases/latest">Linux .deb</a></li>
+    </ul>
     <p class="note">The beta builds are not signed yet, so macOS and Windows ask you to confirm the first launch.</p>
   </div>
   <div>
@@ -177,6 +187,22 @@ footer a{text-decoration:none}footer a:hover{color:var(--text)}
 
 <script>
 {
+  /* Without this script every download link opens the newest release on GitHub. */
+  const VERSION='0.1.3';
+  const files=[...document.querySelectorAll('[data-file]')],install=document.getElementById('install');
+  for(const a of files)a.href=`https://github.com/AlazBatu/dingo/releases/download/v${VERSION}/${a.dataset.file.replace('{v}',VERSION)}`;
+  const ua=navigator.userAgent;
+  const os=/Android|Mobile/.test(ua)||navigator.maxTouchPoints>1&&/Macintosh/.test(ua)?'':
+    /Macintosh/.test(ua)?'macOS':/Windows/.test(ua)?'Windows':/Linux x86_64/.test(ua)?'Linux':'';
+  const file=files.find(a=>a.dataset.os===os);
+  for(const b of document.querySelectorAll('.dl')){
+    if(file){
+      b.href=file.href;b.textContent='Download for '+os;
+      /* the install section says what to do with the file */
+      if(!install.contains(b))b.addEventListener('click',()=>install.scrollIntoView());
+    }else if(install.contains(b))b.hidden=true;
+  }
+
   for(const b of document.querySelectorAll('.cmd button'))b.addEventListener('click',async()=>{
     const pre=b.closest('.cmd').querySelector('pre');
     try{await navigator.clipboard.writeText(pre.textContent);b.textContent='Copied'}catch(e){getSelection().selectAllChildren(pre);b.textContent='Selected'}

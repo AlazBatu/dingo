@@ -7,7 +7,7 @@ and JavaScript; the desert scene uses three.js, which is served from `vendor/`.
 
 | Path | Purpose |
 |---|---|
-| `index.html` | The page: styles, copy, the three.js scene and the copy buttons. |
+| `index.html` | The page: styles, copy, the three.js scene, the download and the copy buttons. |
 | `mark.svg` | Tab icon. Same drawing as `desktop/icons/dingo-small.svg`. |
 | `img/` | App screenshots with demo data. `-m` files are crops for phones. |
 | `vendor/three.js` | The parts of three.js 0.186.1 the scene uses, as one minified module. |
@@ -122,6 +122,10 @@ sh -n website/install.sh
 python3 scripts/ci/test_install_sh.py
 python3 -m http.server 8080 --directory website
 ```
+
+The download buttons pick the file for the visitor's system from the links under
+them and download it from GitHub. `scripts/release.py bump` sets the version they
+use, so publish the site after each release.
 
 The page has no external requests. Verify all local assets return `200`, check
 390px and 1280px widths for horizontal overflow, and check every in-page link

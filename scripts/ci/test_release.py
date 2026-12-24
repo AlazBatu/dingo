@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import sys
 import tempfile
@@ -52,6 +53,11 @@ class ReleaseTests(unittest.TestCase):
         self.edit("README.md", "dingo/releases/latest)", "dingo/releases/tag/v0.1.2)")
         with self.assertRaisesRegex(release.ReleaseError, "README.md"):
             release.check(self.root)
+
+    def test_the_page_offers_files_that_a_release_has(self):
+        page = (ROOT / "website/index.html").read_text(encoding="utf-8")
+        offered = set(re.findall(r'data-file="([^"]+)"', page))
+        self.assertEqual(offered, {n for n in release.ASSETS if n.startswith("dingo-desktop-")})
 
     def test_bump_refuses_something_else_than_a_version(self):
         with self.assertRaises(release.ReleaseError):
