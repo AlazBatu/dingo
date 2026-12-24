@@ -27,13 +27,22 @@ if ($arch -eq 'arm64' -and -not $env:DINGO_ZIP_URL) {
     $arch = 'x64'
 }
 
+# .NET instead of Get-FileHash and Expand-Archive: Windows PowerShell does not find those when it
+# was started from PowerShell 7, which hands it the folder of its own modules.
+function Get-Sha256([string] $Path) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try { return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+    finally { $stream.Dispose(); $sha256.Dispose() }
+}
+
 function Get-VerifiedFile([string] $Uri, [string] $Path, [string] $Sha256) {
     Write-Host "Downloading $Uri"
     # Windows PowerShell 5.1 draws a progress bar that makes large downloads very slow.
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
     if (-not $Sha256) { return }
-    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $actual = Get-Sha256 $Path
     if ($actual -ne $Sha256) {
         throw "dingo-install: checksum mismatch for $Uri (expected $Sha256, got $actual); nothing was installed"
     }
@@ -141,7 +150,8 @@ try {
     }
 
     $unpackDir = Join-Path $tmpDir 'unpack'
-    Expand-Archive -LiteralPath $archive -DestinationPath $unpackDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $unpackDir)
 
     $binary = Get-ChildItem -Path $unpackDir -Filter 'dingo.exe' -Recurse -File | Select-Object -First 1
     if (-not $binary) {

@@ -30,28 +30,8 @@ private func writePCM(_ buffer: AVAudioPCMBuffer) -> Bool {
 }
 
 private func convertAndWrite(buffer: AVAudioPCMBuffer, converter: inout AVAudioConverter?, onBrokenPipe: () -> Void) {
-    if converter == nil || converter?.inputFormat != buffer.format {
-        converter = AVAudioConverter(from: buffer.format, to: outFormat)
-    }
-    guard let conv = converter else { return }
-    let ratio = targetRate / buffer.format.sampleRate
-    let capacity = max(1, AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64)
-    guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
-    var consumed = false
-    var error: NSError?
-    let status = conv.convert(to: outBuf, error: &error) { _, outStatus in
-        if consumed {
-            outStatus.pointee = .noDataNow
-            return nil
-        }
-        consumed = true
-        outStatus.pointee = .haveData
-        return buffer
-    }
-    if error == nil && (status == .haveData || status == .inputRanDry) {
-        if !writePCM(outBuf) {
-            onBrokenPipe()
-        }
+    if let sound = toMono(buffer, format: outFormat, converter: &converter), !writePCM(sound) {
+        onBrokenPipe()
     }
 }
 
