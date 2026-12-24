@@ -274,7 +274,8 @@ fn steps_summary(steps: &[ChatEntry]) -> Option<Line<'static>> {
     let calls: Vec<&Step> = steps
         .iter()
         .filter_map(|entry| match entry {
-            ChatEntry::Tool(step) => Some(step),
+            // A call that still runs, or waits for an answer, has not been done yet.
+            ChatEntry::Tool(step) if step.state != StepState::Running => Some(step),
             _ => None,
         })
         .collect();
@@ -582,6 +583,7 @@ mod tests {
             "Bash",
             serde_json::json!({"command": "pytest -q"}),
         );
+        assert!(rows(&entries, &[], false).is_empty(), "nothing is done yet");
         result(&mut entries, "toolu_1", "ok", false);
         result(&mut entries, "toolu_2", "ok", false);
         result(&mut entries, "toolu_3", "1 failed, 13 passed", true);
