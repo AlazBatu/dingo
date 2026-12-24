@@ -80,8 +80,10 @@ fn chat_tool(name: &str) -> Option<&'static str> {
 
 pub fn schemas() -> Value {
     let mut schemas = json!([
-        {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately. Use read_subagent to check progress.",
+        {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately.",
          "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]}},"required":["prompt"],"additionalProperties":false}},
+        {"name":"wait_subagent","description":"Wait until a child subagent finishes and return its result. Costs nothing while it waits, unlike calling read_subagent again and again. On timed_out call it again.",
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"Child ID from spawn_subagent."},"timeout_secs":{"type":"integer","description":"Default 300, at most 600."}},"required":["run_id"],"additionalProperties":false}},
         {"name":"read_subagent","description":"List the current Dingo session's child subagents and their results.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"list_bots","description":"List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active revision versions.",
@@ -159,6 +161,13 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
                 "spawn_subagent",
                 json!({"prompt":prompt,"role":role,"wait":false}),
             ))
+        }
+        "wait_subagent"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "run_id" | "timeout_secs")) =>
+        {
+            Ok(("wait_subagent", args.clone()))
         }
         "read_subagent" if fields.is_empty() => Ok(("read_subagent", json!({}))),
         "list_bots" if fields.is_empty() => Ok(("list_bots", json!({}))),
