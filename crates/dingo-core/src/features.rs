@@ -22,6 +22,8 @@ pub struct FeatureDef {
     pub id: &'static str,
     pub title: &'static str,
     pub about: &'static str,
+    /// Whether it can be off. If not, Settings shows only its option.
+    pub switch: bool,
     pub options: &'static [OptionDef],
 }
 
@@ -37,17 +39,20 @@ pub const COMPACT: &str = "compact";
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
         id: COMPACT,
-        title: "Shorten long sessions",
-        about: "Before your next message, Dingo replaces a long history with a summary, so each step uses fewer tokens. Details can get lost. When off, it waits until the model is nearly full.",
+        title: "Shorten a long session",
+        about: "Dingo replaces the history with a summary before your next message. Sooner uses fewer tokens, later keeps more details.",
+        switch: false,
         options: &[OptionDef {
-            key: "tokens",
-            title: "When the history reaches",
+            key: "percent",
+            title: "When the model is this full",
             choices: &[
-                ("200000", "200,000 tokens"),
-                ("100000", "100,000 tokens"),
-                ("150000", "150,000 tokens"),
-                ("300000", "300,000 tokens"),
-                ("500000", "500,000 tokens"),
+                // No later choice: OpenCode shortens a session itself at 85%.
+                ("model", "80% (800k of 1M)"),
+                ("60", "60% (600k of 1M)"),
+                ("50", "50% (500k of 1M)"),
+                ("40", "40% (400k of 1M)"),
+                ("30", "30% (300k of 1M)"),
+                ("20", "20% (200k of 1M)"),
             ],
         }],
     },
@@ -55,6 +60,7 @@ pub const FEATURES: &[FeatureDef] = &[
         id: QUESTIONS,
         title: "Questions from agents",
         about: "An agent can ask you to choose, and shows what each choice changes.",
+        switch: true,
         options: &[
             OptionDef {
                 key: "no_answer",
@@ -81,12 +87,14 @@ pub const FEATURES: &[FeatureDef] = &[
         id: ASSUMPTIONS,
         title: "Assumptions",
         about: "Agents list what they decided without asking, so you can correct it.",
+        switch: true,
         options: &[],
     },
     FeatureDef {
         id: FILES,
         title: "File preview",
         about: "Opens what a session made or used, such as Word, Excel, PDF and images.",
+        switch: true,
         options: &[OptionDef {
             key: "in_chat",
             title: "Files listed under the chat",
@@ -101,12 +109,14 @@ pub const FEATURES: &[FeatureDef] = &[
         id: DIFF_GROUPS,
         title: "Changes by kind",
         about: "Sorts a diff into code, tests, database changes, dependencies and more.",
+        switch: true,
         options: &[],
     },
     FeatureDef {
         id: PROOF,
         title: "Proof of the result",
         about: "One line under a finished session: checks that passed, pictures and changed files.",
+        switch: true,
         options: &[OptionDef {
             key: "shows",
             title: "How much it shows",
@@ -120,6 +130,7 @@ pub const FEATURES: &[FeatureDef] = &[
         id: AWAY,
         title: "While you were away",
         about: "Lists on the Needs you page what finished since you last looked.",
+        switch: true,
         options: &[OptionDef {
             key: "after",
             title: "Counts as away after",
@@ -130,6 +141,7 @@ pub const FEATURES: &[FeatureDef] = &[
         id: LOAD,
         title: "CPU and RAM",
         about: "Shows how full this computer is. The number changes color when it gets high.",
+        switch: true,
         options: &[],
     },
 ];
@@ -201,17 +213,18 @@ impl Features {
             .unwrap_or_else(|| option.choices[0].0.to_owned())
     }
 
-    /// How many tokens of history a session may carry into its next turn. `None` leaves it to
-    /// the share of the model's window that `auto_compact_threshold_pct` names.
-    pub fn compact_at(&self, project: Option<&str>) -> Option<u64> {
-        self.enabled(COMPACT, project)
-            .then(|| self.option(COMPACT, "tokens", project).parse().ok())
-            .flatten()
+    /// How full the model may get before a session is shortened, in percent. `None` leaves it
+    /// to `auto_compact_threshold_pct`.
+    pub fn compact_percent(&self, project: Option<&str>) -> Option<u8> {
+        self.option(COMPACT, "percent", project).parse().ok()
     }
 
     /// Applies one change from Settings. `reset` drops what the project chose for itself.
     pub fn change(&mut self, change: &Change) -> Result<(), String> {
         let feature = def(&change.id)?;
+        if change.enabled == Some(false) && !feature.switch {
+            return Err(format!("{} cannot be off", feature.title));
+        }
         for (key, value) in &change.options {
             let known = feature
                 .options
@@ -267,7 +280,7 @@ impl Features {
                 let own = project
                     .and_then(|p| self.projects.get(p))
                     .is_some_and(|c| c.contains_key(f.id));
-                json!({"id": f.id, "title": f.title, "about": f.about, "options": options,
+                json!({"id": f.id, "title": f.title, "about": f.about, "switch": f.switch, "options": options,
                        "enabled": self.enabled(f.id, project), "own": own})
             })
             .collect();
@@ -319,20 +332,23 @@ mod tests {
     }
 
     #[test]
-    fn a_long_history_has_a_limit_until_it_is_switched_off() {
+    fn a_session_is_shortened_at_the_chosen_share_of_the_model() {
         let mut f = Features::default();
-        assert_eq!(f.compact_at(None), Some(200_000));
-        for (value, _) in def(COMPACT).unwrap().options[0].choices {
-            f.change(&change(json!({"id":"compact","options":{"tokens":value}})))
-                .unwrap();
-            assert_eq!(f.compact_at(None), value.parse().ok());
-        }
+        assert_eq!(f.compact_percent(None), None);
+        f.change(&change(json!({"id":"compact","options":{"percent":"50"}})))
+            .unwrap();
         f.change(&change(
-            json!({"id":"compact","project":"/a","enabled":false}),
+            json!({"id":"compact","project":"/a","options":{"percent":"model"}}),
         ))
         .unwrap();
-        assert_eq!(f.compact_at(Some("/a")), None);
-        assert_eq!(f.compact_at(Some("/b")), Some(500_000));
+        assert_eq!(f.compact_percent(Some("/a")), None);
+        assert_eq!(f.compact_percent(Some("/b")), Some(50));
+        assert!(f
+            .change(&change(json!({"id":"compact","enabled":false})))
+            .is_err());
+        // Every choice but the first is a number.
+        let choices = def(COMPACT).unwrap().options[0].choices;
+        assert!(choices[1..].iter().all(|(v, _)| v.parse::<u8>().is_ok()));
     }
 
     #[test]

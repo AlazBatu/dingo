@@ -2344,6 +2344,15 @@ fn shutdown_if_idle_response(broker: &Arc<Mutex<Broker>>) -> (ServerMessage, boo
 }
 
 /// Clamps and stores a runtime auto-compaction threshold override, then broadcasts it.
+/// The percentage from Settings, or the one of the configuration while nothing is chosen there.
+fn compact_percent(data_dir: &Path, project_root: &Path, configured: u8) -> u8 {
+    let project = crate::store::canonical_project_key(project_root);
+    crate::features::Features::load(data_dir)
+        .ok()
+        .and_then(|features| features.compact_percent(Some(&project)))
+        .unwrap_or(configured)
+}
+
 fn apply_compact_threshold(broker: &Arc<Mutex<Broker>>, threshold_pct: u8) -> u8 {
     let clamped = crate::config::clamp_auto_compact_threshold_pct(threshold_pct);
     if let Ok(mut b) = broker.lock() {
@@ -4100,8 +4109,13 @@ fn spawn_follow_run(
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
         context_window_tokens: config.defaults.context_window_tokens,
-        auto_compact_threshold_pct: compact_override
-            .unwrap_or(config.defaults.auto_compact_threshold_pct),
+        auto_compact_threshold_pct: compact_override.unwrap_or_else(|| {
+            compact_percent(
+                data_dir,
+                &run.project_root,
+                config.defaults.auto_compact_threshold_pct,
+            )
+        }),
         verify: config.verify,
         role_instructions: load_run_role_instructions(&run.project_root, &run.role_name),
         reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
@@ -6816,6 +6830,22 @@ mod tests {
             ServerMessage::Error { message } => assert!(message.contains("busy")),
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn settings_choose_how_full_a_model_gets_before_a_session_is_shortened() {
+        let dir = std::env::temp_dir().join(format!("dg-compact-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let at = |configured| compact_percent(&dir, &dir, configured);
+        assert_eq!(at(80), 80);
+        let chosen = r#"{"everywhere":{"compact":{"options":{"percent":"50"}}}}"#;
+        fs::write(dir.join("features.json"), chosen).unwrap();
+        assert_eq!((at(80), at(30)), (50, 50));
+        // What the first trial build stored here means nothing any more.
+        let old = r#"{"everywhere":{"compact":{"options":{"tokens":"150000"}}}}"#;
+        fs::write(dir.join("features.json"), old).unwrap();
+        assert_eq!(at(80), 80);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
