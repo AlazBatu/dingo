@@ -5,6 +5,7 @@
 //!               └────► assumed           nobody answered, the agent took its own advice
 //! assumption  assumed ─► answered        the user corrected it
 //!               └────► accepted          the user agreed
+//! answered, accepted ──► gone            the user no longer stands by it
 //! ```
 //! An agent never waits inside the tool call. What it has to hear is kept in `message` until
 //! the daemon has put it in the run's inbox, so a restart loses neither question nor answer.
@@ -111,6 +112,8 @@ pub enum DecisionReply {
         parts: BTreeMap<String, String>,
     },
     Accept,
+    /// Takes a settled decision out of the history, so no agent goes by it any more.
+    Forget,
 }
 
 /// A message the daemon still has to hand to a run.
@@ -298,7 +301,9 @@ impl Row {
                     said.extend((!note.is_empty()).then_some(note.as_str()));
                     said.join(" · ")
                 }
-                _ => String::new(),
+                // The agent had gone the recommended way, and the user left it at that.
+                Ok(_) => q.label(&q.recommended).unwrap_or_default().to_owned(),
+                Err(_) => String::new(),
             },
             _ => String::new(),
         };
@@ -492,6 +497,18 @@ impl SqliteStore {
             .pop()
             .ok_or_else(|| invalid("This decision no longer exists"))?;
         let (status, message) = match reply {
+            DecisionReply::Forget => {
+                // An answer still on its way to an agent has to arrive first.
+                let changed = self.lock_conn()?.execute(
+                    "DELETE FROM decisions WHERE id=? AND message IS NULL AND status IN ('answered','accepted')",
+                    [id],
+                )?;
+                return if changed == 1 {
+                    Ok(())
+                } else {
+                    Err(invalid("This decision is still in use"))
+                };
+            }
             DecisionReply::Accept if found.status == "assumed" => ("accepted", None),
             DecisionReply::Accept => return Err(invalid("Choose an option first")),
             DecisionReply::Answer {
@@ -758,6 +775,20 @@ mod tests {
             .unwrap();
         assert!(read.contains("Where should files be converted? → In its own process"));
         assert!(read.contains("Agreed: Reports use A4"));
+        db.decision_tool("a", "ask_user", question(true), &f, 2)
+            .unwrap();
+        db.reply_decision(1, &DecisionReply::Forget, 3).unwrap();
+        db.reply_decision(3, &DecisionReply::Accept, 3).unwrap();
+        let read = db
+            .decision_tool("h", "read_decisions", json!({}), &f, 3)
+            .unwrap();
+        assert!(read.contains("converted? → In its own process"), "{read}");
+        db.reply_decision(2, &DecisionReply::Forget, 3).unwrap();
+        assert!(db.reply_decision(2, &DecisionReply::Forget, 3).is_err());
+        let read = db
+            .decision_tool("h", "read_decisions", json!({}), &f, 4)
+            .unwrap();
+        assert!(!read.contains("A4"));
     }
 
     #[test]

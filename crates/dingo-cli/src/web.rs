@@ -564,7 +564,14 @@ fn handle_connection(
             );
         }
         ("GET", Route::RunFileRaw(id)) => {
-            match run_file(data_dir, &id, &request.query).and_then(|p| crate::preview::media(&p)) {
+            let bytes = run_file(data_dir, &id, &request.query).and_then(|path| {
+                if query_param(&request.query, "before").is_some() {
+                    crate::preview::before(&resolve_run(data_dir, &id)?, &path)
+                } else {
+                    crate::preview::media(&path)
+                }
+            });
+            match bytes {
                 Ok((content_type, bytes)) => {
                     respond_bytes(&mut stream, 200, "OK", content_type, &bytes)
                 }
@@ -578,6 +585,9 @@ fn handle_connection(
                 &mut stream,
                 shown.map(|()| serde_json::json!({ "ok": true })),
             );
+        }
+        ("GET", Route::SkillsUsage) => {
+            respond_result(&mut stream, api_skills_usage(data_dir, &request.query));
         }
         ("GET", Route::Decisions) => {
             let (status, body) = api_decisions(data_dir, &request.query);
@@ -1271,6 +1281,7 @@ enum Route {
     Routines,
     SkillsDelete,
     SkillsRecommend,
+    SkillsUsage,
     SkillsCandidates,
     SkillsCandidatesApprove,
     SkillsCandidatesReject,
@@ -1329,6 +1340,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/features", |_| Some(Route::Features)),
     ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
     ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
+    ("/api/skills/usage", |_| Some(Route::SkillsUsage)),
     ("/api/skills/candidates", |_| Some(Route::SkillsCandidates)),
     ("/api/skills/candidates/approve", |_| {
         Some(Route::SkillsCandidatesApprove)
@@ -4726,6 +4738,39 @@ fn api_run_file(
     let mut shown = crate::preview::show(&path, count("part"), count("from"))?;
     shown["path"] = serde_json::json!(path);
     Ok(shown)
+}
+
+/// What the last `days` days used, and what each skill costs: `listed` tokens in every
+/// session that offers it, `loaded` tokens when an agent reads it.
+fn api_skills_usage(data_dir: &Path, query: &str) -> Result<serde_json::Value, String> {
+    use dingo_core::{skill_usage, skills};
+    let days = query_param(query, "days")
+        .and_then(|d| d.parse::<i64>().ok())
+        .unwrap_or(30)
+        .clamp(1, 365);
+    let since = dingo_core::store::now_ms() - days * 86_400_000;
+    let project = query_param(query, "project_root").filter(|p| !p.trim().is_empty());
+    let usage = skill_usage::read(&crate::open_store(data_dir)?, since, project.as_deref())
+        .map_err(|e| e.to_string())?;
+    let root = project.map_or_else(current_cwd, PathBuf::from);
+    let costs: serde_json::Map<String, serde_json::Value> = discover_skills(&root)
+        .into_iter()
+        .map(|skill| {
+            let size = std::fs::metadata(&skill.path).map(|m| m.len()).unwrap_or(0);
+            let line = skills::format_skills_catalog(std::slice::from_ref(&skill), 1);
+            (
+                skill.name.to_ascii_lowercase(),
+                serde_json::json!({ "listed": line.chars().count() / 4, "loaded": size / 4 }),
+            )
+        })
+        .collect();
+    let mut servers: Vec<String> = discover_mcp_servers(&root)
+        .into_iter()
+        .filter(|(_, cfg)| !cfg.disabled)
+        .map(|(name, _)| name)
+        .collect();
+    servers.sort();
+    Ok(serde_json::json!({ "days": days, "usage": usage, "costs": costs, "servers": servers }))
 }
 
 /// Decisions of one session (`run_id`), the settled ones of a project (`project_root`), or

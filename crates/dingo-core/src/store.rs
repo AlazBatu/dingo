@@ -1734,6 +1734,46 @@ impl SqliteStore {
     }
 
     /// Lists all events for a run in sequence order.
+    pub(crate) fn count_sessions_since(
+        &self,
+        since_ms: i64,
+        project: Option<&str>,
+    ) -> Result<u64, StoreError> {
+        let count = self.lock_conn()?.query_row(
+            "SELECT COUNT(*) FROM runs WHERE updated_at_ms>=?1 AND (?2 IS NULL OR project_root=?2)",
+            params![since_ms, project],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Hands `each` the recorded tool calls that can have loaded a skill or asked an MCP
+    /// server. SQLite picks them, since most calls are neither.
+    pub(crate) fn each_skill_or_server_call(
+        &self,
+        since_ms: i64,
+        project: Option<&str>,
+        mut each: impl FnMut(&str, i64, &serde_json::Value),
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            r#"SELECT e.run_id, e.created_at_ms, e.payload_json FROM events e
+               WHERE e.event_type='tool_call' AND e.created_at_ms>=?1
+                 AND (?2 IS NULL OR e.run_id IN (SELECT id FROM runs WHERE project_root=?2))
+                 AND (e.payload_json LIKE '%/SKILL.md%' OR e.payload_json LIKE '%"name":"%skill"%'
+                      OR e.payload_json LIKE '%"name":"mcp\_%' ESCAPE '\'
+                      OR e.payload_json LIKE '%"name":"call\_mcp\_tool"%' ESCAPE '\')"#,
+        )?;
+        let mut rows = stmt.query(params![since_ms, project])?;
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(2)?;
+            if let Ok(call) = serde_json::from_str(&payload) {
+                each(&row.get::<_, String>(0)?, row.get(1)?, &call);
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_events(&self, run_id: &str) -> Result<Vec<StoredEvent>, StoreError> {
         let conn = self.lock_conn()?;
         list_events_conn(&conn, run_id)

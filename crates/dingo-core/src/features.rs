@@ -28,6 +28,9 @@ pub struct FeatureDef {
 pub const QUESTIONS: &str = "questions";
 pub const ASSUMPTIONS: &str = "assumptions";
 pub const FILES: &str = "files";
+pub const DIFF_GROUPS: &str = "diff_groups";
+pub const PROOF: &str = "proof";
+pub const AWAY: &str = "away";
 
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
@@ -74,6 +77,35 @@ pub const FEATURES: &[FeatureDef] = &[
                 ("all", "What it made and used"),
                 ("none", "None"),
             ],
+        }],
+    },
+    FeatureDef {
+        id: DIFF_GROUPS,
+        title: "Changes by kind",
+        about: "Sorts a diff into code, tests, database changes, dependencies and more.",
+        options: &[],
+    },
+    FeatureDef {
+        id: PROOF,
+        title: "Proof of the result",
+        about: "One line under a finished session: checks that passed, pictures and changed files.",
+        options: &[OptionDef {
+            key: "shows",
+            title: "How much it shows",
+            choices: &[
+                ("line", "One line, opens when pressed"),
+                ("open", "Everything at once"),
+            ],
+        }],
+    },
+    FeatureDef {
+        id: AWAY,
+        title: "While you were away",
+        about: "Lists on the Needs you page what finished since you last looked.",
+        options: &[OptionDef {
+            key: "after",
+            title: "Counts as away after",
+            choices: &[("60", "1 hour"), ("15", "15 minutes"), ("480", "8 hours")],
         }],
     },
 ];
