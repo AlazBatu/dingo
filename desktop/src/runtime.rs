@@ -230,36 +230,127 @@ fn path_key(path: &Path) -> String {
     }
 }
 
+/// The `bin` folders of the Node versions in `versions`, newest first.
+fn node_versions(versions: &Path, bin: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(versions) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let numbers = name.trim_start_matches('v').split('.');
+            let version = numbers.map(str::parse).collect::<Result<_, _>>();
+            // A folder that is not a version comes last.
+            (version.unwrap_or_default(), entry.path().join(bin))
+        })
+        .filter(|(_, bin)| bin.is_dir())
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, bin)| bin).collect()
+}
+
 fn node_bin_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    let nvm_versions = home.join(".nvm").join("versions").join("node");
-    if let Ok(entries) = fs::read_dir(nvm_versions) {
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().join("bin"))
-            .filter(|bin| bin.is_dir())
-            .collect();
-        versions.sort();
-        dirs.extend(versions);
+    let mut dirs = node_versions(&home.join(".nvm/versions/node"), "bin");
+    for root in [
+        ".local/share/fnm",
+        "Library/Application Support/fnm",
+        ".fnm",
+    ] {
+        let versions = home.join(root).join("node-versions");
+        dirs.extend(node_versions(&versions, "installation/bin"));
     }
-
-    let fnm_versions = home
-        .join(".local")
-        .join("share")
-        .join("fnm")
-        .join("node-versions");
-    if let Ok(entries) = fs::read_dir(fnm_versions) {
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path().join("installation").join("bin"))
-            .filter(|bin| bin.is_dir())
-            .collect();
-        versions.sort();
-        dirs.extend(versions);
-    }
-
     dirs
+}
+
+/// How long the start waits for the login shell. A slower one is left out.
+#[cfg(unix)]
+const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The `PATH` that the user's terminal has. The Dock and most Linux desktops start apps with
+/// the system folders only, and tools such as mise, asdf or nvm add theirs in the files of the
+/// shell. Reads it once; `None` when the shell gives no answer in time.
+pub fn login_shell_path() -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        static PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let shell = env::var_os("SHELL").map(PathBuf::from);
+            let shell = shell.filter(|shell| shell.is_absolute() && is_executable_file(shell));
+            let system = if cfg!(target_os = "macos") {
+                "/bin/zsh"
+            } else {
+                "/bin/bash"
+            };
+            read_login_path(&shell.unwrap_or_else(|| system.into()), LOGIN_SHELL_TIMEOUT)
+        })
+        .clone()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn read_login_path(shell: &Path, timeout: Duration) -> Option<OsString> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::CommandExt;
+
+    // The files of the shell may print something too. `env` prints PATH the same way whatever
+    // the shell is, and only an interactive shell reads .zshrc or .bashrc.
+    const MARK: &str = "__dingo_environment__";
+    let mut command = Command::new(shell);
+    command
+        .args(["-l", "-i", "-c"])
+        .arg(format!("echo {MARK}; /usr/bin/env; echo {MARK}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe. Without a terminal of its own, an interactive
+    // shell cannot take over or wait for the one that started the app.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // On its own thread: what the shell leaves running can keep the pipe open.
+    thread::spawn(move || {
+        let mut lines = BufReader::new(stdout).split(b'\n').map_while(Result::ok);
+        if lines.any(|line| line.ends_with(MARK.as_bytes())) {
+            let environment = lines.take_while(|line| line != MARK.as_bytes());
+            let mut paths =
+                environment.filter_map(|line| Some(line.strip_prefix(b"PATH=")?.to_vec()));
+            let _ = sender.send(paths.next());
+        }
+    });
+    let path = receiver.recv_timeout(timeout).ok().flatten();
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: the child is not reaped yet, so its process group is still its own.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    path.filter(|path| !path.is_empty()).map(OsString::from_vec)
+}
+
+/// The folders of `current` and of the login shell. The order of the shell counts when it has
+/// all of `current`. An app started in a terminal can have more, such as a Python environment.
+fn with_login_path(current: Option<&OsStr>, login: Option<&OsStr>) -> Vec<PathBuf> {
+    let split = |path: Option<&OsStr>| -> Vec<PathBuf> {
+        path.map_or_else(Vec::new, |path| env::split_paths(path).collect())
+    };
+    let (current, login) = (split(current), split(login));
+    if current.iter().all(|dir| login.contains(dir)) {
+        login
+    } else {
+        current.into_iter().chain(login).collect()
+    }
 }
 
 /// Locations that GUI-launched apps should still search even when launched by
@@ -325,6 +416,16 @@ fn extra_path_candidates(home: Option<&Path>, exe_dir: Option<&Path>) -> Vec<Pat
         candidates.push(home.join(".volta").join("bin"));
         candidates.push(home.join(".bun").join("bin"));
         candidates.push(home.join("bin"));
+        #[cfg(unix)]
+        for dir in [
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".nix-profile/bin",
+        ] {
+            candidates.push(home.join(dir));
+        }
         #[cfg(windows)]
         candidates.push(home.join("scoop").join("shims"));
         candidates.extend(node_bin_dirs(home));
@@ -335,6 +436,7 @@ fn extra_path_candidates(home: Option<&Path>, exe_dir: Option<&Path>) -> Vec<Pat
 
 pub fn augmented_path(
     current: Option<&OsStr>,
+    login: Option<&OsStr>,
     home: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> OsString {
@@ -353,10 +455,8 @@ pub fn augmented_path(
         paths.push(path);
     };
 
-    if let Some(current) = current {
-        for path in env::split_paths(current) {
-            push(path);
-        }
+    for path in with_login_path(current, login) {
+        push(path);
     }
     for candidate in extra_path_candidates(home, exe_dir) {
         push(candidate);
@@ -389,10 +489,11 @@ pub struct ChildEnvironment {
 
 pub fn prepare_child_environment(
     current_path: Option<&OsStr>,
+    login_path: Option<&OsStr>,
     home: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> ChildEnvironment {
-    let path = augmented_path(current_path, home, exe_dir);
+    let path = augmented_path(current_path, login_path, home, exe_dir);
     let git = find_in_path("git", Some(path.as_os_str()));
     let working_dir = preferred_working_dir(home, exe_dir);
     ChildEnvironment {
@@ -1077,7 +1178,8 @@ mod tests {
         let exe_dir = temp_dir("exe");
         let current = env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
 
-        let augmented = augmented_path(Some(current.as_os_str()), Some(&home), Some(&exe_dir));
+        let augmented =
+            augmented_path(Some(current.as_os_str()), None, Some(&home), Some(&exe_dir));
         let entries: Vec<PathBuf> = env::split_paths(&augmented).collect();
 
         assert_eq!(entries[0], PathBuf::from("/usr/bin"));
@@ -1099,6 +1201,79 @@ mod tests {
     }
 
     #[test]
+    fn node_versions_sort_as_numbers_newest_first() {
+        let home = temp_dir("node");
+        for version in ["v9.11.2", "v22.1.0", "v22.10.0", "v18.20.4", "system"] {
+            fs::create_dir_all(home.join(".nvm/versions/node").join(version).join("bin")).unwrap();
+        }
+        let fnm = home.join(".local/share/fnm/node-versions/v8.0.0/installation/bin");
+        fs::create_dir_all(&fnm).unwrap();
+        let dirs = node_bin_dirs(&home);
+        assert_eq!(dirs.last(), Some(&fnm));
+        let nvm = dirs[..5]
+            .iter()
+            .map(|dir| dir.parent().unwrap().file_name().unwrap());
+        let nvm: Vec<_> = nvm.map(|name| name.to_str().unwrap()).collect();
+        assert_eq!(
+            nvm,
+            ["v22.10.0", "v22.1.0", "v18.20.4", "v9.11.2", "system"]
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_path_comes_from_the_shell_and_never_holds_up_the_start() {
+        let dir = temp_dir("shell");
+        let shell = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let long = Duration::from_secs(10);
+        // Like a shell whose files greet the user, change PATH and leave something running.
+        let good = shell(
+            "good",
+            "echo PATH=/greeting; PATH=/mise/shims:$PATH; sleep 30 & eval \"$4\"",
+        );
+        let started = Instant::now();
+        let path = read_login_path(&good, long).expect("a PATH");
+        assert!(
+            path.to_str().unwrap().starts_with("/mise/shims:"),
+            "{path:?}"
+        );
+        assert!(started.elapsed() < long);
+
+        assert_eq!(read_login_path(&shell("broken", "exit 1"), long), None);
+        assert_eq!(read_login_path(&dir.join("missing"), long), None);
+        let started = Instant::now();
+        let slow = shell("slow", "sleep 30");
+        assert_eq!(read_login_path(&slow, Duration::from_millis(200)), None);
+        assert!(started.elapsed() < long);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_decides_the_order_unless_a_terminal_added_folders() {
+        let paths = |current: &str, login: &str| -> Vec<String> {
+            let dirs = with_login_path(Some(OsStr::new(current)), Some(OsStr::new(login)));
+            dirs.iter().map(|dir| dir.display().to_string()).collect()
+        };
+        assert_eq!(
+            paths("/usr/bin:/bin", "/mise:/usr/bin:/bin"),
+            ["/mise", "/usr/bin", "/bin"]
+        );
+        assert_eq!(paths("/venv:/bin", "/mise:/bin")[..2], ["/venv", "/bin"]);
+        assert_eq!(
+            with_login_path(Some(OsStr::new("/bin")), None),
+            [PathBuf::from("/bin")]
+        );
+    }
+
+    #[test]
     fn child_environment_finds_git_and_prefers_home_working_dir() {
         let home = temp_dir("home-git");
         let exe_dir = temp_dir("exe-git");
@@ -1106,8 +1281,12 @@ mod tests {
         write_executable(&bin_dir.join(executable_name("git")));
         let path_env = env::join_paths([&bin_dir]).unwrap();
 
-        let child_env =
-            prepare_child_environment(Some(path_env.as_os_str()), Some(&home), Some(&exe_dir));
+        let child_env = prepare_child_environment(
+            Some(path_env.as_os_str()),
+            None,
+            Some(&home),
+            Some(&exe_dir),
+        );
         assert_eq!(child_env.working_dir.as_deref(), Some(home.as_path()));
         assert_eq!(child_env.git, Some(bin_dir.join(executable_name("git"))));
         let _ = fs::remove_dir_all(home);

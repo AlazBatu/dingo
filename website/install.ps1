@@ -18,6 +18,14 @@ $arch = switch -Regex ($rawArch) {
     'AMD64|x86_64' { 'x64' }
     default { throw "dingo-install: unsupported Windows architecture: $rawArch (x64 and arm64 only)" }
 }
+# There is no ARM build. Windows 11 on ARM runs x64 programs, Windows 10 on ARM does not.
+if ($arch -eq 'arm64' -and -not $env:DINGO_ZIP_URL) {
+    if ([Environment]::OSVersion.Version.Build -lt 22000) {
+        throw 'dingo-install: Dingo has no build for ARM, and only Windows 11 can run the x64 build on ARM'
+    }
+    Write-Host 'This is a computer with an ARM processor. Dingo has no ARM build, so this installs the x64 build, which Windows 11 runs through emulation.'
+    $arch = 'x64'
+}
 
 function Get-VerifiedFile([string] $Uri, [string] $Path, [string] $Sha256) {
     Write-Host "Downloading $Uri"
