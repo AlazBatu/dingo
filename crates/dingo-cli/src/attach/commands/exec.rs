@@ -191,8 +191,18 @@ pub(crate) fn execute_input_action(
             }
         }
         InputAction::NewDraft => state.open_new_session_draft(),
-        InputAction::ToggleDiff => trigger_diff_toggle(state, writer),
-        InputAction::ToggleCommits => trigger_commits_toggle(state, writer),
+        InputAction::ToggleDiff => open_changes(state, writer),
+        InputAction::ToggleCommits => {
+            if let Some(run_id) = state.selected_run_id() {
+                state.send_or_warn(
+                    writer,
+                    &ClientRequest::GetCommits {
+                        run_id,
+                        limit: Some(25),
+                    },
+                );
+            }
+        }
         InputAction::SetEffort { effort, role } => {
             if state.send_or_warn(
                 writer,
@@ -433,10 +443,6 @@ pub(crate) fn execute_input_action(
                 state.banner = Some("Processing merge queue...".to_owned());
             }
         }
-        InputAction::CycleFilter => {
-            state.role_filter = state.role_filter.next();
-            state.auto_scroll = true;
-        }
         InputAction::Quit => return true,
         InputAction::Notice(msg) => {
             state.banner = Some(msg);
@@ -456,6 +462,11 @@ pub(crate) fn execute_input_action(
             role_name,
             no_review,
         } => {
+            let role_name = if std::mem::take(&mut state.plan_first) {
+                "scout".to_owned()
+            } else {
+                role_name
+            };
             let effective_worker = if state
                 .role_models
                 .contains_key(&role_name.to_ascii_lowercase())
@@ -476,7 +487,7 @@ pub(crate) fn execute_input_action(
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
-                    bot_id: None,
+                    bot_id: state.draft_bot.as_ref().map(|(id, _)| id.clone()),
                     trigger: None,
                     project_root,
                     prompt: expanded_prompt,
@@ -485,25 +496,23 @@ pub(crate) fn execute_input_action(
                     no_review,
                     auto_merge: false,
                     parent_run_id,
-                    role_name: Some(role_name.clone()),
+                    // A bot brings its own role.
+                    role_name: state.draft_bot.is_none().then(|| role_name.clone()),
                     isolated_worktree: false,
                     model: None,
                     effort: None,
                     soul: None,
                 },
             ) {
+                state.awaiting_start = true;
+                state.draft_bot = None;
                 state.new_session_draft = false;
                 state.draft_entries.clear();
-                if attached.is_empty() {
-                    let display = dingo_core::role_display_name(&role_name);
-                    state.banner = Some(format!("Started {display} ({shown_worker})"));
+                state.banner = Some(if attached.is_empty() {
+                    format!("Starting with {shown_worker}")
                 } else {
-                    let display = dingo_core::role_display_name(&role_name);
-                    state.banner = Some(format!(
-                        "Started {display} ({shown_worker}) · attached {}",
-                        attached.join(", ")
-                    ));
-                }
+                    format!("Starting with {shown_worker} and {}", attached.join(", "))
+                });
             } else {
                 state.prompt_send_failed = true;
             }
@@ -643,76 +652,26 @@ pub(crate) fn execute_input_action(
                 ));
             }
         }
-        InputAction::ToggleSubagentPane => state.toggle_subagent_pane(),
-        InputAction::ToggleSidebar => state.toggle_sidebar(),
-        InputAction::ToggleAllProjects => state.toggle_all_projects(writer),
-        InputAction::ShowHelp => {
-            let help_lines = [
-            "Slash commands:",
-            "  /goal [--verify \"<cmd>\" | --allow-no-verify] [--max-iter N] <objective>  Autonomous verification loop",
-            "  /todos | /quota [refresh]                          Checklist & provider quotas",
-            "  /theme [name] | /color [name]                        Switch TUI accent theme (saved)",
-            "  /tasks | /context | /usage [session|project|today]   Subagents+todos, context budget, local usage",
-            "  /memory [query] | /remember <note> | /handoff        Persistent memory & handoff",
-            "  /docs check | /docs resolve                          Verify wiki links, gate & taxonomy",
-            "  /new <prompt> | /plan <prompt> | /spawn [--role r]   Start or delegate runs",
-            "  /hunt [target] | /sniff | /track <symbol|error>       Read-only bug/smell/call-tree scans",
-            "  /pack <task> | /advise [backend] <question>            Parallel pack & read-only second opinion",
-            "  /workflow [name] <task> | /workflows | /roles        Multi-step DAG pipelines & roles",
-            "  /fork | /search <q> | /compact | /rewind [n]         Session history & context tools (/rewind lists checkpoints)",
-            "  /compact-threshold <10-95>% | /compact <N>%           Set auto-compact threshold",
-            "  /copy | /copy all                                    Copy latest response / full chat",
-            "  /paste                                               Attach clipboard image (PNG/JPEG) to prompt",
-            "  /rename <name> | /diff | /merge [squash] | /delete | /cancel   Worktree & run controls",
-            "  /alpha <cli> | /model <role> <cli> [model]                    Switch backend/model routing",
-            "  /login | /auth | /providers                                    Connections: adapter status, sign in, API keys",
-            "  /key <provider> <api-key> | /key <provider> clear             Keys: anthropic, openai, openrouter, deepseek, refuseless",
-            "  /skills | /skill <name> | /learn [focus] | /learn explore      Inspect, extract, or explore skills (learn_skill)",
-            "  /reload                                                       Reload project config, roles, skills, and MCP servers",
-            "  /quit                                                        Exit",
-            "  /mcp | /mcp enable|disable|test|remove <name> | /mcp add <name> <cmd> [args...]  Manage MCP servers",
-            "Shortcuts: Tab (switch pane)  Ctrl+G (map)  Ctrl+O (sidebar)  Ctrl+D (diff)  Ctrl+V (paste image)  Ctrl+C (cancel)  Ctrl+S (select)  Ctrl+Q (quit)  PgUp/PgDn (scroll)  End (empty input: live · with text: line end)  ↑/↓ (history)",
-            "Mouse: wheel (scroll pane under cursor: Sessions selection ↑/↓ 3 rows, chat/subagent transcript; wheel up pauses live, reaching the bottom resumes)  click (Sessions row: select, project header: fold, message box: focus)  Ctrl+S (select mode turns mouse capture off for native text selection)",
-            "Input editing: ←/→ (char)  Home/End or Ctrl+A/E (line start/end)  Alt+←/→ (word)  Delete (forward)  Ctrl+W (delete word)  Ctrl+U (delete to start)  ↑/↓ (wrapped lines, else history)",
-            "Sessions pane: ↑/↓ or j/k (select)  →/l (open subagents, then step in)  ←/h (close, then jump to parent)  Space (open/close)  p (project group)  P (expand all groups)  O (expand next group)  mouse wheel/click (select), click a group header (fold)",
-            "               / (search fields + event text; ←/→/Home/End/Alt+←/→/Delete/Ctrl+W/Ctrl+U edit, Enter keeps the filter, Esc clears)  a (all projects/cwd)  d (diff)  m (merge)  x (delete)  g (subagent map)  [ (sidebar)  i/Enter (chat)",
-            "Subagent pane: map: ↑/↓ (node)  Enter (open chat) | chat: type + Enter (message that subagent)  ←/→/Home/End/Alt+←/→/Delete/Ctrl+W/Ctrl+U (edit)  End (empty input: live · with text: line end)  Esc (clear text, then back to map)  ↑/↓/PgUp/PgDn (scroll, or wrapped lines while editing)",
-        ];
-            state.banner = Some(
-                "Help printed to chat (/goal, /todos, /new, /spawn, /workflow, /merge)".to_owned(),
-            );
-            if let Some(run_id) = state.selected_run_id() {
-                let entries = state.buffers.entry(run_id).or_default();
-                for line in help_lines {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: line.to_owned(),
-                    });
-                }
-                state.auto_scroll = true;
-            }
+        InputAction::ToggleAllProjects => {
+            state.toggle_all_projects(writer);
+            state.open_screen(Screen::Sessions);
         }
-        InputAction::ListTodos => {
+        InputAction::OpenPage(kind) => state.open_page(kind),
+        InputAction::ShowHelp => state.open_screen(Screen::Help),
+        InputAction::ShowAgents => {
             if let Some(run_id) = state.selected_run_id() {
-                if state.send_or_warn(writer, &ClientRequest::GetTodos { run_id }) {
-                    state.banner = Some("Loading session checklist...".to_owned());
-                }
-            } else {
-                state.banner = Some("Select a session to view /todos".to_owned());
+                state.send_or_warn(writer, &ClientRequest::GetTodos { run_id });
             }
+            state.open_screen(Screen::Agents);
         }
         InputAction::ListThemes => {
-            state.banner = Some(format!(
-                "Theme: {} (use /theme <name> to switch)",
-                super::super::theme::current().name()
-            ));
             if let Some(run_id) = state.selected_run_id() {
                 let entries = state.buffers.entry(run_id).or_default();
                 entries.push(ChatEntry::Status {
                     tag: StatusTag::Info,
                     text: "Themes:".to_owned(),
                 });
-                for line in super::super::theme::theme_lines() {
+                for line in theme::theme_lines() {
                     entries.push(ChatEntry::Status {
                         tag: StatusTag::Info,
                         text: line,
@@ -722,14 +681,13 @@ pub(crate) fn execute_input_action(
             }
         }
         InputAction::SetTheme(theme) => {
-            super::super::theme::set_current(theme);
+            theme::set_current(theme);
             if let Some(ref data_dir) = state.data_dir {
-                super::super::theme::save_theme(data_dir, theme);
+                theme::save_theme(data_dir, theme);
             }
             state.dirty = true;
-            state.banner = Some(format!("Theme set to {}", theme.name()));
+            state.banner = Some(format!("Colors: {}", theme.name()));
         }
-        InputAction::ShowTasks => show_tasks(state, writer),
         InputAction::ShowContext => show_context(state),
         InputAction::ShowUsage { scope } => {
             let run_id = state.selected_run_id();
@@ -767,9 +725,7 @@ pub(crate) fn execute_input_action(
                     model: None,
                 },
             ) {
-                state.subagent_pane_override = Some(true);
-                state.subagent_view = SubagentViewMode::Graph;
-                state.banner = Some("Autonomous goal loop started...".to_owned());
+                state.banner = Some("Working until the check passes".to_owned());
             } else {
                 state.prompt_send_failed = true;
             }
@@ -891,42 +847,6 @@ pub(crate) fn execute_input_action(
                 state.quota_display_pending = false;
             }
         }
-        InputAction::ListWorkflows => {
-            let workflows = discover_workflows(&state.project_root);
-            let default_wf = ProjectConfig::load_from_dir(&state.project_root)
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .default_workflow_name()
-                .to_owned();
-            let names: Vec<String> = workflows.iter().map(|w| w.name.clone()).collect();
-            state.banner = Some(format!(
-                "Workflows (default={default_wf}): {}",
-                names.join(", ")
-            ));
-            if let Some(run_id) = state.selected_run_id() {
-                let entries = state.buffers.entry(run_id).or_default();
-                for wf in workflows {
-                    let star = if wf.name.eq_ignore_ascii_case(&default_wf) {
-                        " (default)"
-                    } else {
-                        ""
-                    };
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!(
-                            "{}{} [{}]: {} — {}",
-                            wf.name,
-                            star,
-                            wf.source,
-                            wf.steps.join(" -> "),
-                            wf.description
-                        ),
-                    });
-                }
-                state.auto_scroll = true;
-            }
-        }
         InputAction::RunWorkflow {
             workflow_name,
             task,
@@ -945,8 +865,6 @@ pub(crate) fn execute_input_action(
                     parent_run_id,
                 },
             ) {
-                state.subagent_pane_override = Some(true);
-                state.subagent_view = SubagentViewMode::Graph;
                 state.banner = Some(format!("Running workflow '{label}'..."));
             }
         }
@@ -1108,6 +1026,7 @@ pub(crate) fn execute_input_action(
                         soul: None,
                     },
                 ) {
+                    state.awaiting_start = true;
                     state.new_session_draft = false;
                     state.draft_entries.clear();
                     state.banner =
@@ -1118,33 +1037,6 @@ pub(crate) fn execute_input_action(
                 state.banner = Some(format!("Skill '{name}' not found"));
             }
         },
-        InputAction::ListSkills => {
-            let skills = discover_skills(&state.project_root);
-            state.skills = skills.clone();
-            if skills.is_empty() {
-                state.banner = Some("No skills found".to_owned());
-            } else {
-                state.banner = Some(format!(
-                    "Skills ({}) — use $name or /skill <name> <prompt>",
-                    skills.len()
-                ));
-                let mut entries = Vec::with_capacity(skills.len() + 1);
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Info,
-                    text: format!(
-                        "Discovered {} skill(s) (type $name or /skill <name> <prompt>):",
-                        skills.len()
-                    ),
-                });
-                for skill in skills {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!("  ${} — {}", skill.name, skill.description),
-                    });
-                }
-                push_system_entries(state, entries);
-            }
-        }
         InputAction::Cancel { run_id } => {
             if state.send_or_warn(
                 writer,
@@ -1199,12 +1091,10 @@ pub(crate) fn execute_input_action(
         }
         InputAction::Rewind { run_id, steps } => {
             if state.active_run_ids.contains(&run_id) {
-                state.banner = Some(format!(
-                    "Run {} is active; cancel it (Ctrl+C or /cancel) before rewinding",
-                    short_id(&run_id)
-                ));
+                state.banner = Some("The agent still works. Stop it first with Esc.".to_owned());
             } else {
-                state.confirm_rewind = Some((run_id, steps));
+                state.question = Some(Question::Rewind { run_id, steps });
+                state.question_pick = 0;
             }
         }
         InputAction::Compare { workers, prompt } => {
@@ -1428,82 +1318,73 @@ pub(crate) fn execute_input_action(
                 ),
             }
         }
-        InputAction::Follow {
-            run_id,
-            prompt,
-            draft,
-        } => {
-            let is_direct = state
-                .runs
-                .iter()
-                .find(|r| r.id == run_id)
-                .or_else(|| state.selected_run())
-                .is_some_and(|r| {
-                    matches!(
-                        dingo_core::role_id_for_name(&r.role_name).as_str(),
-                        "alpha" | "scout"
-                    )
-                });
-            let (expanded_prompt, attached) =
-                expand_prompt_references(&state.project_root, &prompt);
-            // Reuse the same message_id when retrying a restored failed draft so daemon-side
-            // `follow_receipts` deduplicates retries after a broken pipe or timeout.
-            let message_id = match &state.pending_follow_id {
-                Some((prev_run, prev_prompt, prev_id))
-                    if prev_run == &run_id && prev_prompt == &prompt =>
-                {
-                    prev_id.clone()
-                }
-                _ => next_tui_message_id(),
-            };
-            // One connection path for sends: a broken socket flips the UI into reconnect mode
-            // instead of leaving an undelivered message looking like it reached the daemon.
-            let delivered = state.send_or_warn(
-                writer,
-                &ClientRequest::FollowOnce {
-                    run_id: run_id.clone(),
-                    message_id: message_id.clone(),
-                    prompt: expanded_prompt,
-                    no_review: is_direct,
-                },
-            );
-            let entries = state.buffers.entry(run_id.clone()).or_default();
-            if delivered {
-                state.pending_follow_id = None;
-                entries.push(ChatEntry::User(prompt.clone()));
-                if !attached.is_empty() {
-                    entries.push(ChatEntry::Status {
-                        tag: StatusTag::Info,
-                        text: format!("attached {}", attached.join(", ")),
-                    });
-                }
-                state.banner = Some(format!("Sent follow-up to {}", short_id(&run_id)));
-            } else {
-                state.pending_follow_id = Some((run_id.clone(), prompt.clone(), message_id));
-                // Keep the draft so the user can retry; a retry sends exactly one follow-up.
-                match draft {
-                    FollowDraft::Chat => {
-                        if state.input_buf.is_empty() {
-                            state.input_buf.set_text(prompt.clone());
-                        }
-                    }
-                    FollowDraft::Subagent => {
-                        if state.subagent_input.is_empty() {
-                            state.subagent_input.set_text(prompt.clone());
-                        }
-                    }
-                }
-                let preview = truncate(&prompt, 100);
-                entries.push(ChatEntry::Status {
-                    tag: StatusTag::Error,
-                    text: format!("Message not delivered · draft restored: {preview}"),
-                });
-            }
-            state.auto_scroll = true;
-        }
+        InputAction::Follow { run_id, prompt } => follow(state, run_id, prompt, writer),
     }
     state.transcript_version = state.transcript_version.wrapping_add(1);
     state.enforce_buffers();
     state.dirty = true;
     false
+}
+
+/// Sends a message to a session. While its agent works the message waits, because the daemon
+/// takes one turn at a time.
+fn follow(state: &mut AttachState, run_id: String, prompt: String, writer: &mut LocalStream) {
+    let plan = std::mem::take(&mut state.plan_first);
+    let message = if plan {
+        format!("{PLAN_DIRECTIVE}{prompt}")
+    } else {
+        prompt.clone()
+    };
+    if state.active_run_ids.contains(&run_id) {
+        state.queue_message(&run_id, message);
+    } else if !send_follow(state, &run_id, &message, writer) && state.input_buf.is_empty() {
+        // The person just wrote it in this box, so it goes back there.
+        state.input_buf.set_text(prompt);
+        state.plan_first = plan;
+    }
+}
+
+/// Sends `prompt` to an idle session. Returns `false` when it did not leave this window; the
+/// caller still has the text then.
+pub(crate) fn send_follow(
+    state: &mut AttachState,
+    run_id: &str,
+    prompt: &str,
+    writer: &mut LocalStream,
+) -> bool {
+    let no_review = strip_directives(prompt).1
+        || state.run(run_id).is_some_and(|run| {
+            matches!(
+                dingo_core::role_id_for_name(&run.role_name).as_str(),
+                "alpha" | "scout"
+            )
+        });
+    let (expanded, attached) = expand_prompt_references(&state.project_root, prompt);
+    // The same id for a second try, so that the daemon never takes one message twice.
+    let message_id = match state.pending_follow_id.take() {
+        Some((run, text, id)) if run == run_id && text == prompt => id,
+        _ => next_tui_message_id(),
+    };
+    let sent = state.send_or_warn(
+        writer,
+        &ClientRequest::FollowOnce {
+            run_id: run_id.to_owned(),
+            message_id: message_id.clone(),
+            prompt: expanded,
+            no_review,
+        },
+    );
+    if !sent {
+        state.pending_follow_id = Some((run_id.to_owned(), prompt.to_owned(), message_id));
+        return false;
+    }
+    state.unconfirmed = Some((run_id.to_owned(), prompt.to_owned()));
+    let entries = state.buffers.entry(run_id.to_owned()).or_default();
+    entries.push(ChatEntry::User(prompt.to_owned()));
+    if !attached.is_empty() {
+        entries.push(info(format!("Attached {}", attached.join(", "))));
+    }
+    state.transcript_version = state.transcript_version.wrapping_add(1);
+    state.auto_scroll = true;
+    true
 }

@@ -10,7 +10,6 @@ mod pr_cmd;
 mod preview;
 mod schedule_cmd;
 mod session_tools;
-mod tui;
 mod vscode_themes;
 mod web;
 
@@ -318,7 +317,7 @@ enum Commands {
         /// Skip the reviewer step after verification.
         #[arg(long)]
         no_review: bool,
-        /// Disable the interactive TUI and print plain structured output.
+        /// Has no effect any more: the output is always plain.
         #[arg(long)]
         no_tui: bool,
         /// Automatically merge into the target branch after verification and review pass.
@@ -1514,12 +1513,18 @@ pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     let stderr = fs::create_dir_all(data_dir)
         .and_then(|()| fs::File::create(&log))
         .map_or_else(|_| Stdio::null(), Stdio::from);
-    let mut child = dingo_for(data_dir)?
+    let mut command = dingo_for(data_dir)?;
+    command
         .arg("serve")
         .env_remove(web::KEY_STDIN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr)
+        .stderr(stderr);
+    // Closing a terminal window ends its foreground process group. The daemon runs the
+    // agents, so it must not be in that group.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("failed to start dingo daemon: {e}"))?;
     wait_for_daemon(&mut child, &log, DAEMON_START_LIMIT, || {
@@ -1973,20 +1978,9 @@ fn handle_run(
         approval_handler: None,
     };
 
-    let use_tui = !no_tui && !json_output && io::stdout().is_terminal();
-    // Best-effort recovery for stale direct runs regardless of the TUI/plain path.
-    let _ = open_store(data_dir)?;
-
-    let record = if use_tui {
-        tui::run_with_tui(
-            data_dir.to_path_buf(),
-            options,
-            worker_model.clone(),
-            reviewer_model.clone(),
-            worker_effort,
-            reviewer_effort,
-        )?
-    } else {
+    // Accepted for scripts that were written when this command had its own window.
+    let _ = no_tui;
+    let record = {
         let store = open_store(data_dir)?;
         let worker_adapter =
             adapter_for_with_model_effort(active_worker, worker_model.as_deref(), worker_effort);

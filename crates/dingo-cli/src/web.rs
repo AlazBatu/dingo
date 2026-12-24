@@ -346,6 +346,60 @@ fn serve_with_stop(
     }
 }
 
+/// Asks the web interface something from inside this process, so that the terminal shows the same
+/// data and follows the same rules without a second implementation.
+///
+/// The port is open only until this one request has arrived, and it needs a key nobody else has.
+pub(crate) fn local_request(
+    data_dir: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let failed = |err: std::io::Error| format!("Dingo cannot ask itself: {err}");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(failed)?;
+    let addr = listener.local_addr().map_err(failed)?;
+    let mut client = TcpStream::connect(addr).map_err(failed)?;
+    let own = client.local_addr().map_err(failed)?;
+    let stream = loop {
+        let (stream, peer) = listener.accept().map_err(failed)?;
+        if peer == own {
+            break stream;
+        }
+    };
+    drop(listener);
+    let access = WebAccess::new(WebHost::Terminal);
+    let dir = data_dir.to_path_buf();
+    thread::spawn(move || {
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        handle_connection(stream, &dir, addr.port(), access, &AtomicBool::new(false));
+    });
+    let body = body.map(ToString::to_string).unwrap_or_default();
+    write!(
+        client,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nX-Dingo-Editor: {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        access.key.header(),
+        body.len()
+    )
+    .map_err(failed)?;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).map_err(failed)?;
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or("Dingo gave no answer")?;
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let ok = head
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|status| status.starts_with('2'));
+    match value.get("error").and_then(serde_json::Value::as_str) {
+        Some(error) => Err(error.to_owned()),
+        None if ok => Ok(value),
+        None => Err("Dingo could not do that".to_owned()),
+    }
+}
+
 /// Answers one connection on its own thread, or refuses it when too many are open.
 fn start_handler(
     mut stream: TcpStream,
@@ -7883,6 +7937,18 @@ mod tests {
         assert!(notes.contains("Use 3-col layout"), "resp: {notes}");
         assert!(!notes.contains("Finished run"), "resp: {notes}");
         assert!(notes.contains("\"headline_limit\":12"), "resp: {notes}");
+    }
+
+    #[test]
+    fn the_terminal_gets_the_same_answers_as_the_browser() {
+        let dir = temp_data_dir("local-request");
+        seed_run(&dir);
+        let runs = local_request(&dir, "GET", "/api/runs", None).unwrap();
+        let id = runs["runs"][0]["id"].as_str().unwrap_or_default();
+        assert!(id.starts_with("run12345"), "{runs}");
+        let bad = serde_json::json!({ "title": "" });
+        assert!(local_request(&dir, "POST", "/api/memory", Some(&bad)).is_err());
+        assert!(local_request(&dir, "GET", "/api/nothing", None).is_err());
     }
 
     #[test]

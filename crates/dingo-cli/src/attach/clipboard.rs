@@ -58,6 +58,11 @@ fn pipe_into(command: &mut Command, text: &str) -> Result<(), String> {
 /// Returns the backend that handled the copy (`"pbcopy"`, `"clip"`,
 /// `"wl-copy"`, `"xclip"`, `"xsel"`, or `"OSC 52"`).
 pub(crate) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    // Over SSH the tools below would fill the clipboard of the far computer. The terminal
+    // knows the one in front of the person.
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return copy_with_terminal(text);
+    }
     #[cfg(target_os = "macos")]
     {
         if pipe_into(&mut Command::new("pbcopy"), text).is_ok() {
@@ -88,6 +93,11 @@ pub(crate) fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
         }
     }
 
+    copy_with_terminal(text)
+}
+
+/// Asks the terminal itself to take `text`, which also works on a far computer.
+fn copy_with_terminal(text: &str) -> Result<&'static str, String> {
     let sequence = osc52_sequence(text);
     let mut stdout = std::io::stdout();
     stdout

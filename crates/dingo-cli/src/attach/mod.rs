@@ -18,49 +18,60 @@ use dingo_core::goals::{format_goal_iteration_summary, GoalIterationOutcome};
 use dingo_core::mcp::discover_mcp_servers;
 use dingo_core::permissions::{load_permission_policy, ApprovalRequest, PermissionMode};
 use dingo_core::quota::{format_header_quota_badge, format_quota_lines, QuotaSnapshot};
-use dingo_core::server::{compute_cache_hit_pct, socket_path, ClientRequest, ServerMessage};
+use dingo_core::server::{socket_path, ClientRequest, ServerMessage};
 use dingo_core::skills::{discover_skills, load_skill};
 use dingo_core::store::{MemoryKind, RunRecord, StoredEvent, TodoStatus};
-use dingo_core::workflows::{discover_workflows, load_workflow};
+use dingo_core::workflows::load_workflow;
 use dingo_core::workspace::VerificationResult;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Widget};
 
-use crate::tui::{PanicHookGuard, TerminalGuard};
-
-mod art;
+mod approvals;
+mod changes;
 mod clipboard;
 mod commands;
 mod filerefs;
 mod input;
 mod keys;
 mod login;
+mod logo;
 mod mouse;
+mod pages;
 mod paste_image;
 mod protocol;
+mod selection;
+mod sessions;
 mod state;
+mod terminal;
 mod text;
 mod theme;
+mod trail;
 mod transcript;
-mod tree;
 mod view;
 
-pub(crate) use self::art::*;
+pub(crate) use self::approvals::*;
+pub(crate) use self::changes::*;
 pub(crate) use self::clipboard::*;
 pub(crate) use self::commands::*;
 pub(crate) use self::filerefs::*;
 pub(crate) use self::input::*;
 pub(crate) use self::keys::*;
 pub(crate) use self::login::*;
+pub(crate) use self::logo::*;
 pub(crate) use self::mouse::*;
+pub(crate) use self::pages::*;
 pub(crate) use self::paste_image::*;
 pub(crate) use self::protocol::*;
+pub(crate) use self::selection::*;
+pub(crate) use self::sessions::*;
 pub(crate) use self::state::*;
+use self::terminal::{PanicHookGuard, TerminalGuard};
 pub(crate) use self::text::*;
+pub(crate) use self::theme::Ink;
+pub(crate) use self::trail::*;
 pub(crate) use self::transcript::*;
-pub(crate) use self::tree::*;
 pub(crate) use self::view::*;
 
 /// Exponential backoff schedule for daemon reconnects.
@@ -103,7 +114,7 @@ fn spawn_reader(stream: LocalStream, tx: mpsc::Sender<ReaderMsg>) {
     });
 }
 
-/// Connects to the running Dingo daemon and launches the interactive multi-subagent TUI.
+/// Connects to the running Dingo daemon and opens the TUI.
 pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let sock = socket_path(data_dir);
     let stream = LocalStream::connect(&sock)
@@ -129,7 +140,12 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let mut state = AttachState::new(project_root.to_path_buf(), default_worker)
         .with_data_dir(data_dir.to_path_buf());
 
-    if !state.send_or_warn(&mut writer, &ClientRequest::Snapshot { limit: Some(200) }) {
+    if !state.send_or_warn(
+        &mut writer,
+        &ClientRequest::Snapshot {
+            limit: Some(SESSION_LIMIT),
+        },
+    ) {
         return Err(state
             .status_msg
             .take()
@@ -140,7 +156,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let mut reconnect_attempt: u32 = 0;
     let mut next_reconnect_at: Option<Instant> = None;
     let mut last_spinner = Instant::now();
-    let mut last_mascot = Instant::now();
+    let mut last_refresh = Instant::now();
 
     loop {
         while let Ok(msg) = rx.try_recv() {
@@ -152,7 +168,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                     if !state.reconnecting {
                         state.connected = false;
                         state.reconnecting = true;
-                        state.banner = Some(format!("Disconnected: {reason}"));
+                        state.status_msg = Some(reason);
                         state.dirty = true;
                         reconnect_attempt = 0;
                         next_reconnect_at = Some(Instant::now());
@@ -169,14 +185,10 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
             state.dirty = true;
             last_spinner = Instant::now();
         }
-        if last_mascot.elapsed() >= Duration::from_millis(700) {
-            state.mascot_frame = state.mascot_frame.wrapping_add(1);
-            if state.is_subagent_pane_visible(state.last_terminal_width)
-                && matches!(state.subagent_view, SubagentViewMode::Graph)
-            {
-                state.dirty = true;
-            }
-            last_mascot = Instant::now();
+        state.receive_pages();
+        if last_refresh.elapsed() >= Duration::from_secs(2) {
+            state.refresh_live_page();
+            last_refresh = Instant::now();
         }
 
         if state.reconnecting {
@@ -194,15 +206,17 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                                 state.connected = true;
                                 state.reconnecting = false;
                                 state.status_msg = None;
-                                state.banner = Some("Reconnected to daemon".to_owned());
                                 state.dirty = true;
                                 reconnect_attempt = 0;
                                 next_reconnect_at = None;
                                 state.loaded_runs.clear();
                                 state.pending_approvals.clear();
+                                state.approval_changed();
                                 state.send_or_warn(
                                     &mut writer,
-                                    &ClientRequest::Snapshot { limit: Some(200) },
+                                    &ClientRequest::Snapshot {
+                                        limit: Some(SESSION_LIMIT),
+                                    },
                                 );
                                 if let Some(run_id) = state.selected_run_id() {
                                     state.loaded_runs.insert(run_id.clone());
@@ -213,7 +227,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                                 }
                             }
                             Err(err) => {
-                                state.banner = Some(format!("Reconnect failed: {err}"));
+                                state.status_msg = Some(err.to_string());
                                 state.dirty = true;
                                 reconnect_attempt = reconnect_attempt.saturating_add(1);
                                 next_reconnect_at =
@@ -224,10 +238,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                     Err(err) => {
                         reconnect_attempt = reconnect_attempt.saturating_add(1);
                         let delay = reconnect_backoff(reconnect_attempt);
-                        state.banner = Some(format!(
-                            "Reconnecting to daemon (attempt {reconnect_attempt}) in {}ms: {err}",
-                            delay.as_millis()
-                        ));
+                        state.status_msg = Some(err.to_string());
                         state.dirty = true;
                         next_reconnect_at = Some(Instant::now() + delay);
                     }
@@ -261,34 +272,27 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
                 }
                 Event::Paste(text) => {
                     state.dirty = true;
-                    let cleaned = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let one_line = || text.replace('\n', " ");
                     if state.login.is_some() {
-                        login_paste(&mut state, &cleaned);
-                    } else if state.pending_approvals.is_empty()
-                        && state.confirm_merge.is_none()
-                        && state.confirm_delete.is_none()
-                        && state.confirm_rewind.is_none()
+                        login_paste(&mut state, &one_line());
+                    } else if state.screen == Screen::Sessions {
+                        state.session_query.insert_str(&one_line());
+                        search_changed(&mut state);
+                    } else if let Some(form) = state
+                        .page
+                        .as_mut()
+                        .filter(|_| state.screen == Screen::Page)
+                        .and_then(|page| page.form.as_mut())
                     {
-                        match state.focus {
-                            FocusPane::Sessions if state.session_search_editing => {
-                                state.session_query.insert_str(&cleaned);
-                                keys::snap_selection_to_filter(&mut state, &mut writer);
-                            }
-                            FocusPane::Subagent
-                                if matches!(state.subagent_view, SubagentViewMode::Chat(_)) =>
-                            {
-                                state.subagent_input.insert_str(&cleaned);
-                            }
-                            _ => {
-                                state.history_idx = None;
-                                state.slash_selected_idx = 0;
-                                state.slash_dismissed = false;
-                                state.input_buf.insert_str(&cleaned);
-                                if state.focus == FocusPane::Sessions {
-                                    state.focus = FocusPane::Chat;
-                                    state.banner = None;
-                                }
-                            }
+                        form.fields[form.at].input.insert_str(&text);
+                    } else if state.question.is_none() {
+                        state.history_idx = None;
+                        state.input_buf.insert_str(&text);
+                        // A pasted path that starts with "/" is no command.
+                        state.slash_dismissed = true;
+                        if state.screen != Screen::Chat {
+                            state.open_screen(Screen::Chat);
                         }
                     }
                 }
@@ -304,6 +308,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
         }
     }
 
+    state.persist_drafts();
     drop(guard);
     Ok(())
 }

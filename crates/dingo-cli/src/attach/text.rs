@@ -22,6 +22,12 @@ pub(crate) fn tilde_path(path: &str, home: Option<&str>) -> String {
     }
 }
 
+/// `path` as a person writes it, with `~` for the home folder.
+pub(crate) fn project_label(root: &std::path::Path) -> String {
+    let home = crate::home_dir().and_then(|p| p.to_str().map(str::to_owned));
+    tilde_path(&root.display().to_string(), home.as_deref())
+}
+
 /// Shortens `input` to `max_width` columns keeping its *end* (`…/dingo/crates`), which is the
 /// informative part of a path. Graphemes are kept whole.
 pub(crate) fn truncate_start(input: &str, max_width: usize) -> String {
@@ -56,7 +62,7 @@ pub(crate) fn truncate(input: &str, max_width: usize) -> String {
         return single;
     }
 
-    let ellipsis = "...";
+    let ellipsis = "…";
     let ellipsis_width = UnicodeWidthStr::width(ellipsis);
 
     if max_width < ellipsis_width {

@@ -6,7 +6,7 @@
 
 **A local-first multi-agent workspace for coding, rooms, routines, and private on-device meetings.**
 
-Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel git worktrees — controlled from a native Desktop app, a loopback Web UI, a Rust TUI, or the CLI.
+Run Claude Code, Codex, OpenCode, Antigravity, and direct API models in parallel git worktrees — controlled from a native Desktop app, a loopback Web UI, the terminal, or the CLI.
 
 [![Beta Release](https://img.shields.io/github/v/release/AlazBatu/dingo?include_prereleases&style=flat-square&color=f59e0b&label=beta)](https://github.com/AlazBatu/dingo/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/AlazBatu/dingo/ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=ci)](https://github.com/AlazBatu/dingo/actions/workflows/ci.yml)
@@ -113,7 +113,7 @@ Then start Dingo in any git repository:
 ```bash
 dingo init       # create .dingo/config.toml
 dingo web        # start the local Web UI and print its private link
-dingo            # launch the native ratatui TUI
+dingo            # open Dingo in the terminal, F1 shows every key
 dingo doctor     # inspect installed CLIs, credentials, daemon, Git, and SQLite
 ```
 

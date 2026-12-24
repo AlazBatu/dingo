@@ -36,6 +36,11 @@ impl AccessKey {
         uuid::Uuid::parse_str(text.trim()).ok().map(Self)
     }
 
+    /// The key as a request header carries it.
+    pub(super) fn header(self) -> String {
+        self.0.to_string()
+    }
+
     fn from_stdin() -> Result<Self, String> {
         let mut line = String::new();
         std::io::stdin()
