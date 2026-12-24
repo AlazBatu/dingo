@@ -345,7 +345,7 @@ fn the_key_is_never_written_to_a_redirected_log() {
 }
 
 #[test]
-fn another_process_can_never_take_the_port_while_reload_is_slow() {
+fn a_daemon_that_hangs_neither_slows_reload_nor_gives_the_port_away() {
     let scratch = Scratch::new();
     let server = scratch.web_with_key("1");
     let port = server.listening_port();
@@ -387,8 +387,8 @@ fn another_process_can_never_take_the_port_while_reload_is_slow() {
     }
     let longest = answers.iter().map(|(waited, _)| *waited).max().unwrap();
     assert!(
-        longest > Duration::from_secs(1),
-        "the restart was not slow, so this test proved nothing: {longest:?}"
+        longest < Duration::from_secs(1),
+        "the page waited for the daemon: {longest:?}"
     );
 }
 

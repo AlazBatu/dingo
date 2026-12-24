@@ -1410,7 +1410,7 @@ impl CliAdapter for AgyAdapter {
         // agy reads a prompt from stdin only as a stream of messages, which older versions do not
         // know and in which it refuses slash commands. So only a prompt that is too long goes there.
         let mut input = None;
-        if prompt.len() > MAX_ARGUMENT_BYTES {
+        if prompt.len() > MAX_AGY_ARGUMENT_BYTES {
             cmd.args(["--input-format", "stream-json"]);
             let message = serde_json::json!({"event": "user", "message": {"content": prompt}});
             input = Some(format!("{message}\n"));
@@ -2047,12 +2047,45 @@ fn plain_notice(stderr: &str) -> Option<String> {
 /// one argument.
 const MAX_ARGUMENT_BYTES: usize = if cfg!(windows) { 12_000 } else { 120_000 };
 
+/// The same for `agy`, whose older versions take a long prompt only as an argument. macOS holds
+/// 1 MiB for all arguments and the environment together.
+const MAX_AGY_ARGUMENT_BYTES: usize = if cfg!(target_os = "macos") {
+    700_000
+} else {
+    MAX_ARGUMENT_BYTES
+};
+
+const INSTRUCTION_FILE_PREFIX: &str = "dingo-instructions-";
+
+/// Deletes instruction files that a killed Dingo could not delete itself. A day is longer than
+/// any turn.
+pub fn remove_old_instruction_files() {
+    remove_instruction_files(&std::env::temp_dir(), Duration::from_secs(24 * 60 * 60));
+}
+
+fn remove_instruction_files(dir: &std::path::Path, older_than: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(INSTRUCTION_FILE_PREFIX) && name.ends_with(".md"));
+        let age = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if ours && age.is_some_and(|age| age >= older_than) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Instructions for a CLI that reads them from a file. The file is deleted after the turn.
 struct InstructionFile(PathBuf);
 
 impl InstructionFile {
     fn write(text: &str) -> std::io::Result<Self> {
-        let name = format!("dingo-instructions-{}.md", uuid::Uuid::new_v4());
+        let name = format!("{INSTRUCTION_FILE_PREFIX}{}.md", uuid::Uuid::new_v4());
         let path = std::env::temp_dir().join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -2830,6 +2863,21 @@ pub fn parse_opencode_line(line: &str) -> Vec<AgentEvent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_old_instruction_files_are_cleaned_up() {
+        let dir = std::env::temp_dir().join(format!("dingo-clean-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["dingo-instructions-1.md", "notes.md"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        remove_instruction_files(&dir, Duration::from_secs(60));
+        assert!(dir.join("dingo-instructions-1.md").exists(), "still in use");
+        remove_instruction_files(&dir, Duration::ZERO);
+        assert!(!dir.join("dingo-instructions-1.md").exists());
+        assert!(dir.join("notes.md").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn schema_compat_rules() {
         use super::is_compatible_schema as c;

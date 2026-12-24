@@ -112,12 +112,22 @@ fn preset_for(kind: CliKind) -> ProviderPreset {
 /// Model that Dingo names when it asks the user to install one.
 pub const OLLAMA_PULL_COMMAND: &str = "ollama pull qwen2.5-coder";
 
+/// What a run uses that names no model. Dingo always used the first name before it asked the
+/// server, so bots and routines that count on it keep it. Otherwise the newest one.
+fn pick_ollama_model(models: Vec<String>) -> Option<String> {
+    const BEFORE: &str = "qwen2.5-coder:14b";
+    match models.iter().any(|name| name == BEFORE) {
+        true => Some(BEFORE.to_owned()),
+        false => models.into_iter().next(),
+    }
+}
+
 /// Models installed in the Ollama server at `base_url`, newest first. `None` when no server answers.
-fn ollama_models_at(base_url: &str) -> Option<Vec<String>> {
+fn ollama_models_at(base_url: &str, connect: std::time::Duration) -> Option<Vec<String>> {
     let root = base_url.strip_suffix("/v1").unwrap_or(base_url);
     let list: Value = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(std::time::Duration::from_millis(200))
+        .timeout_connect(connect)
         .timeout_read(std::time::Duration::from_secs(2))
         .build()
         .get(&format!("{root}/api/tags"))
@@ -141,7 +151,11 @@ fn ollama_models_at(base_url: &str) -> Option<Vec<String>> {
 
 /// Models installed in the local Ollama server. `None` when it does not run.
 pub fn installed_ollama_models() -> Option<Vec<String>> {
-    ollama_models_at(&OpenAiCompatAdapter::for_kind(CliKind::Ollama, None).resolve_base_url())
+    // Short, because a screen waits for the answer.
+    ollama_models_at(
+        &OpenAiCompatAdapter::for_kind(CliKind::Ollama, None).resolve_base_url(),
+        std::time::Duration::from_millis(200),
+    )
 }
 
 /// Native tool-calling adapter for OpenAI-compatible Chat Completions endpoints.
@@ -228,19 +242,17 @@ impl OpenAiCompatAdapter {
 
     /// The first installed Ollama model, for a run that names none.
     fn first_ollama_model(&self) -> Result<String, AdapterError> {
-        let models = ollama_models_at(&self.resolve_base_url()).ok_or_else(|| {
+        let connect = std::time::Duration::from_secs(self.http_connect_secs);
+        let models = ollama_models_at(&self.resolve_base_url(), connect).ok_or_else(|| {
             AdapterError::Transient(
                 "ollama does not answer; start it with `ollama serve`".to_owned(),
             )
         })?;
-        models
-            .into_iter()
-            .next()
-            .ok_or_else(|| AdapterError::ProcessFailed {
-                binary: self.kind.binary_name().to_owned(),
-                exit_code: None,
-                stderr: format!("no model is installed; run `{OLLAMA_PULL_COMMAND}`"),
-            })
+        pick_ollama_model(models).ok_or_else(|| AdapterError::ProcessFailed {
+            binary: self.kind.binary_name().to_owned(),
+            exit_code: None,
+            stderr: format!("no model is installed; run `{OLLAMA_PULL_COMMAND}`"),
+        })
     }
 
     fn resolve_api_key(&self) -> Result<Option<String>, AdapterError> {
@@ -622,6 +634,18 @@ mod tests {
     }
 
     #[test]
+    fn the_model_that_was_always_used_stays_the_default() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let picked = pick_ollama_model(names(&["llama4", "qwen2.5-coder:14b"]));
+        assert_eq!(picked.as_deref(), Some("qwen2.5-coder:14b"));
+        assert_eq!(
+            pick_ollama_model(names(&["llama4", "phi5"])).as_deref(),
+            Some("llama4")
+        );
+        assert_eq!(pick_ollama_model(Vec::new()), None);
+    }
+
+    #[test]
     fn local_profile_sends_only_the_configured_model_without_default_credentials() {
         let dir = std::env::temp_dir().join(format!("dingo-profile-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -796,7 +820,8 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        assert_eq!(ollama_models_at(&format!("http://{free}/v1")), None);
+        let short = std::time::Duration::from_millis(200);
+        assert_eq!(ollama_models_at(&format!("http://{free}/v1"), short), None);
     }
 
     #[test]

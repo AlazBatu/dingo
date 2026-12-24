@@ -715,7 +715,7 @@ fn is_read_only_role(role: &str) -> bool {
 }
 
 /// Roles that run in direct mode: no worktree, no review gate, single attempt.
-fn is_direct_role(role: &str) -> bool {
+pub(crate) fn is_direct_role(role: &str) -> bool {
     matches!(
         crate::role_id_for_name(role).as_str(),
         "alpha" | "scout" | "adviser"
