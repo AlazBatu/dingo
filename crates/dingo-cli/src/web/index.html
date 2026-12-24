@@ -14808,7 +14808,7 @@
       roomEl('text').placeholder = roomNotes ? 'Add a shared note…' : 'Type a name or @mention a bot…';
       roomEl('text').maxLength = roomNotes ? 2000 : 4000;
       var roomMicBtn = document.getElementById('room-dictate-btn');
-      roomEl('help').textContent = roomNotes ? 'Notes never start a turn.' : running ? 'A new message resets the 10-turn budget.' : 'Default · @' + (r.members.alpha ? 'alpha' : Object.keys(r.members)[0]) + (roomMicBtn && !roomMicBtn.hidden ? ' · Say a name or "herkes"' : '');
+      roomEl('help').textContent = roomNotes ? 'Notes never start a turn.' : running ? 'A new message resets the 10-turn budget.' : 'Default · @' + (r.members.alpha ? 'alpha' : Object.keys(r.members)[0]) + (roomMicBtn && !roomMicBtn.hidden ? ' · Say a name or "everyone"' : '');
       log.replaceChildren();
       var entries = roomNotes ? r.notes : r.messages;
       if (!entries.length) log.append(el('article','',roomNotes ? 'Shared notes and agreed decisions appear here.' : 'Start a discussion. Choose a bot above or use @everyone for the whole room.'));
