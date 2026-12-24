@@ -42,6 +42,9 @@ jobs:
         run: cargo build --locked -p dingo-cli
       - name: Native smoke tests (CLI, daemon, sidecar, clean install)
         run: python scripts/ci/smoke.py --binary target/debug/dingo --suite all
+      - name: Test the Windows installer
+        if: runner.os == 'Windows'
+        run: python scripts/ci/test_install_ps1.py
 
   desktop:
     name: Desktop (${{ matrix.os }})
