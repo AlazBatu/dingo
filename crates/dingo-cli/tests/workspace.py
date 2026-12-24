@@ -3373,18 +3373,27 @@ def check_desktop_welcome_and_composer(page):
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("dingo")
     # The window of the system chooses a folder too, and the list keeps it for the next time.
+    # Dingo opens that window on macOS and Windows only.
+    window = page.evaluate("/^(Mac|Win)/.test(navigator.platform)")
     chosen = {"path": None}
     page.route("**/api/projects/pick", lambda route: route.fulfill(json=chosen))
-    for path, name in ((None, "dingo"), ("/Users/pat/Desktop/shop front", "shop front")):
+    shop = "/Users/pat/Desktop/shop front"
+    for path, name in ((None, "dingo"), (shop, "shop front")):
         chosen["path"] = path
         page.click("#welcome-project-btn")
-        with page.expect_response("**/api/projects/pick") as asked:
-            page.click("#welcome-project-pick")
-        assert asked.value.request.post_data_json == {"current": "/work/dingo"}
+        if window:
+            with page.expect_response("**/api/projects/pick") as asked:
+                page.click("#welcome-project-pick")
+            assert asked.value.request.post_data_json == {"current": "/work/dingo"}
+        else:
+            expect(get("#welcome-project-pick")).to_have_count(0)
+            if path:
+                page.fill("#welcome-project", path)
+                page.press("#welcome-project", "Enter")
         expect(get("#welcome-project-name")).to_have_text(name)
         page.keyboard.press("Escape")
     page.click("#welcome-project-btn")
-    folder = get(".pop:not(.bye) .opt", has_text="/Users/pat/Desktop/shop front")
+    folder = get(".pop:not(.bye) .opt", has_text=shop)
     expect(folder).to_have_count(1)
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
@@ -3399,14 +3408,19 @@ def check_desktop_welcome_and_composer(page):
     page.fill("#main-input", "Look around")
     before = len([p for p in posts if p[0].endswith("/api/runs")])
     chosen["path"] = None
-    with page.expect_response("**/api/projects/pick"):
+    if window:
+        with page.expect_response("**/api/projects/pick"):
+            page.press("#main-input", "Enter")
+    else:
         page.press("#main-input", "Enter")
+        page.fill("#welcome-project", shop)
+        page.press("#welcome-project", "Enter")
     expect(get("#main-input")).to_have_value("Look around")
     assert len([p for p in posts if p[0].endswith("/api/runs")]) == before
-    chosen["path"] = "/Users/pat/Desktop/shop front"
+    chosen["path"] = shop
     with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
         page.press("#main-input", "Enter")
-    assert started.value.post_data_json["project_root"] == chosen["path"]
+    assert started.value.post_data_json["project_root"] == shop
     # Somebody who wants the home folder can still choose it.
     page.evaluate("localStorage.removeItem('dingo.folders')")
     page.click("#welcome-project-btn")
@@ -3759,6 +3773,10 @@ def check_files(page):
     view = get("#files-view")
     cell = view.locator(".sheet td").nth(3)
     expect(cell).to_have_text("14.50")
+    # The chat is narrow next to an open file; the usage must not run into CPU and RAM.
+    room = page.evaluate("""() => document.getElementById('load-pill').getBoundingClientRect().left
+      - Math.max(...[...document.querySelectorAll('#usage-summary > span')].map(n => n.getBoundingClientRect().right))""")
+    assert room >= 0, room
     # A color without text is shown as it is; a sheet can be a drawing.
     expect(view.locator(".sheet td").nth(1)).to_have_css("background-color", "rgb(219, 39, 119)")
     cell.click()

@@ -31,9 +31,8 @@ the diff. "Up to date" is a result to report, not to assume.
 
 - **README.md**: features, install steps, supported tools, limits. Try the commands you touch.
 - **Pictures** in `assets/readme/`: when the look changed, run `python3 scripts/readme_pictures.py`
-  and look at every result. It uses demo data only and also makes the tour GIF. `website/img/` and
-  the social preview (repository Settings → General, set by hand) show the same screens and have no
-  script yet. Never use the user's own projects, names or paths.
+  and look at every result. It uses demo data only and also makes the tour GIF and `website/img/`.
+  The social preview (repository Settings → General) is set by hand. Never use the user's own projects, names or paths.
 - **Website text** in `website/index.html`, and the install box when an installer changed.
 - **About box** on GitHub: description, topics, link. `gh repo edit`.
 
