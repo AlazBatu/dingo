@@ -495,7 +495,7 @@ checksum = "7eed2c4702fa172d1ce21078faa7c5203e69f5394d48cc436d25928394a867a2"
 
 [[package]]
 name = "dingo-cli"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64",
  "calamine",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "dingo-core"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "globset",
  "ignore",
