@@ -1,66 +1,42 @@
-//! Live TUI accent themes for `/theme` and `/color`, persisted in `ui-state.json`.
+//! The colors of the TUI, and what it keeps in `ui-state.json`.
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 use super::InputAction;
 
 /// Key under which the chosen theme is stored in `ui-state.json`. The remaining keys of that
 /// file map project roots to the last selected run id, so this one cannot collide with a path.
 const THEME_KEY: &str = "__theme";
-/// Key holding the project roots whose Sessions group is collapsed. Not a path, so it cannot
-/// collide with the last-selected-run entries.
-const COLLAPSED_PROJECTS_KEY: &str = "collapsed_projects";
 
+/// Which colors to use. `Auto` follows the background the terminal reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Theme {
-    Amber,
-    Terracotta,
-    Emerald,
-    Cyan,
-    Mono,
+    Auto,
+    Dark,
+    Light,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Theme; 5] = [
-        Theme::Amber,
-        Theme::Terracotta,
-        Theme::Emerald,
-        Theme::Cyan,
-        Theme::Mono,
-    ];
+    pub(crate) const ALL: [Theme; 3] = [Theme::Auto, Theme::Dark, Theme::Light];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Self::Amber => "amber",
-            Self::Terracotta => "terracotta",
-            Self::Emerald => "emerald",
-            Self::Cyan => "cyan",
-            Self::Mono => "mono",
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
         }
     }
 
     pub(crate) const fn description(self) -> &'static str {
         match self {
-            Self::Amber => "warm amber accent (default)",
-            Self::Terracotta => "earthy terracotta accent",
-            Self::Emerald => "green accent",
-            Self::Cyan => "cool cyan accent",
-            Self::Mono => "high-contrast white, no hue",
-        }
-    }
-
-    pub(crate) const fn color(self) -> Color {
-        match self {
-            Self::Amber => Color::Rgb(217, 130, 0),
-            Self::Terracotta => Color::Rgb(204, 107, 73),
-            Self::Emerald => Color::Rgb(46, 184, 114),
-            Self::Cyan => Color::Rgb(0, 188, 212),
-            Self::Mono => Color::White,
+            Self::Auto => "follows the terminal",
+            Self::Dark => "for a dark background",
+            Self::Light => "for a light background",
         }
     }
 
@@ -68,38 +44,192 @@ impl Theme {
         let wanted = raw.trim().to_ascii_lowercase();
         Self::ALL.into_iter().find(|t| t.name() == wanted)
     }
-
-    const fn index(self) -> u8 {
-        match self {
-            Self::Amber => 0,
-            Self::Terracotta => 1,
-            Self::Emerald => 2,
-            Self::Cyan => 3,
-            Self::Mono => 4,
-        }
-    }
-
-    fn from_index(i: u8) -> Theme {
-        Self::ALL
-            .into_iter()
-            .find(|t| t.index() == i)
-            .unwrap_or(Theme::Amber)
-    }
 }
 
-static ACTIVE: AtomicU8 = AtomicU8::new(0);
+/// What the terminal can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Colors {
+    /// The terminal's own 16 colors, for a terminal that has no others. Its theme decides how
+    /// they look, so teal can turn out purple.
+    Terminal,
+    Dark,
+    Light,
+    /// The background is not known: medium colors that can be read on a dark and on a light one.
+    Any,
+    /// The same with the 256 fixed colors.
+    Any256,
+    /// `NO_COLOR` is set: only bold, dim and reversed text.
+    None,
+}
+
+static THEME: AtomicU8 = AtomicU8::new(Theme::Auto as u8);
+static BACKGROUND: AtomicU8 = AtomicU8::new(Colors::Any as u8);
 
 pub(crate) fn current() -> Theme {
-    Theme::from_index(ACTIVE.load(Ordering::Relaxed))
+    let stored = THEME.load(Ordering::Relaxed);
+    Theme::ALL
+        .into_iter()
+        .find(|t| *t as u8 == stored)
+        .unwrap_or(Theme::Auto)
 }
 
 pub(crate) fn set_current(theme: Theme) {
-    ACTIVE.store(theme.index(), Ordering::Relaxed);
+    THEME.store(theme as u8, Ordering::Relaxed);
 }
 
-/// Accent color of the active theme (selection, focus, headings, portrait).
-pub(crate) fn accent() -> Color {
-    current().color()
+/// Remembers what the terminal said about its background.
+pub(crate) fn set_background(dark: Option<bool>) {
+    let colors = match dark {
+        Some(true) => Colors::Dark,
+        Some(false) => Colors::Light,
+        None => Colors::Any,
+    };
+    BACKGROUND.store(colors as u8, Ordering::Relaxed);
+}
+
+pub(crate) fn colors() -> Colors {
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    choose_colors(
+        !env("NO_COLOR").is_empty(),
+        match env("COLORTERM").as_str() {
+            "truecolor" | "24bit" => Colors::Any,
+            _ if env("TERM").contains("256color") => Colors::Any256,
+            _ => Colors::Terminal,
+        },
+        current(),
+        BACKGROUND.load(Ordering::Relaxed),
+    )
+}
+
+/// `able` is the best the terminal can show without knowing its background.
+fn choose_colors(no_color: bool, able: Colors, theme: Theme, background: u8) -> Colors {
+    match theme {
+        _ if no_color => Colors::None,
+        _ if able != Colors::Any => able,
+        Theme::Dark => Colors::Dark,
+        Theme::Light => Colors::Light,
+        Theme::Auto if background == Colors::Dark as u8 => Colors::Dark,
+        Theme::Auto if background == Colors::Light as u8 => Colors::Light,
+        Theme::Auto => Colors::Any,
+    }
+}
+
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+/// One role a piece of text can have. Every style in the TUI comes from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ink {
+    /// What matters.
+    Text,
+    /// Body text next to it.
+    Soft,
+    /// Support: hints, counts, times.
+    Mute,
+    /// Rules and tree lines that carry no color of their own.
+    Line,
+    /// The logo's teal: Alpha, the message box, the current choice.
+    Accent,
+    /// Something waits for the person.
+    Wait,
+    Good,
+    Bad,
+    Code,
+    Hunter,
+    Scout,
+    Watchdog,
+    /// Any other agent.
+    Helper,
+}
+
+/// The nearest of the 216 fixed colors.
+fn nearest_256(hex: u32) -> Color {
+    let step = |value: u32| match value & 0xff {
+        0..=47 => 0u32,
+        48..=114 => 1,
+        value => (value - 35) / 40,
+    };
+    Color::Indexed((16 + 36 * step(hex >> 16) + 6 * step(hex >> 8) + step(hex)) as u8)
+}
+
+/// A color for dark, for light and for unknown backgrounds, and the terminal's own.
+type Shades = (u32, u32, u32, Color);
+
+const fn shades(ink: Ink) -> Option<Shades> {
+    Some(match ink {
+        Ink::Accent => (0x45c6b2, 0x0c7a6c, 0x1f9484, Color::Cyan),
+        Ink::Wait => (0xf0bd62, 0x8a5a00, 0xb0750f, Color::Yellow),
+        Ink::Good => (0x93cf70, 0x3f7212, 0x5a9132, Color::Green),
+        Ink::Bad => (0xf2807c, 0xb52d2d, 0xd9534f, Color::Red),
+        Ink::Code => (0xd9b98c, 0x8a5a1c, 0xa87a3c, Color::Cyan),
+        Ink::Hunter => (0xe39a5b, 0xb05f1a, 0xc8712c, Color::LightRed),
+        Ink::Scout => (0x7fb2ee, 0x23609f, 0x4a86c8, Color::Blue),
+        Ink::Watchdog => (0xb596ea, 0x7146b8, 0x9270d0, Color::Magenta),
+        Ink::Helper => (0xe58fb8, 0xa33a6e, 0xc75c91, Color::LightMagenta),
+        Ink::Text | Ink::Soft | Ink::Mute | Ink::Line => return None,
+    })
+}
+
+pub(crate) fn ink(ink: Ink) -> Style {
+    let plain = Style::default();
+    let colors = colors();
+    if let Some((dark, light, any, terminal)) = shades(ink) {
+        return match colors {
+            Colors::Dark => plain.fg(rgb(dark)),
+            Colors::Light => plain.fg(rgb(light)),
+            Colors::Any => plain.fg(rgb(any)),
+            Colors::Any256 => plain.fg(nearest_256(any)),
+            Colors::Terminal => plain.fg(terminal),
+            Colors::None => plain,
+        };
+    }
+    // Plain text keeps the terminal's own color unless its background is known.
+    let (dark, light, other) = match ink {
+        Ink::Soft => (0xb9b4ae, 0x4d4843, plain),
+        Ink::Mute => (0x918b84, 0x6b655e, plain.add_modifier(Modifier::DIM)),
+        Ink::Line => (0x57524d, 0xb9b2aa, plain.add_modifier(Modifier::DIM)),
+        _ => (0xebe8e4, 0x211e1b, plain),
+    };
+    match colors {
+        Colors::Dark => plain.fg(rgb(dark)),
+        Colors::Light => plain.fg(rgb(light)),
+        _ => other,
+    }
+}
+
+pub(crate) fn bold(which: Ink) -> Style {
+    ink(which).add_modifier(Modifier::BOLD)
+}
+
+/// The row under the cursor in a list.
+pub(crate) fn row() -> Style {
+    // One color for the whole row, because its own colors would turn into patches.
+    let plain = Style::default().remove_modifier(Modifier::DIM);
+    match colors() {
+        Colors::Dark => Style::default().bg(rgb(0x33302d)),
+        Colors::Light => Style::default().bg(rgb(0xe9e4de)),
+        Colors::Any => plain.fg(rgb(0xffffff)).bg(rgb(0x1f7a6e)),
+        Colors::Any256 => plain.fg(Color::Indexed(231)).bg(Color::Indexed(23)),
+        Colors::Terminal | Colors::None => plain.fg(Color::Reset).add_modifier(Modifier::REVERSED),
+    }
+}
+
+/// The chosen answer of a question, filled with the color of the question.
+pub(crate) fn chosen(which: Ink) -> Style {
+    bold(which).add_modifier(Modifier::REVERSED)
+}
+
+/// The lane color of an agent.
+pub(crate) fn role_ink(role: &str) -> Ink {
+    match dingo_core::role_id_for_name(role).as_str() {
+        "alpha" | "orchestrator" => Ink::Accent,
+        "hunter" => Ink::Hunter,
+        "scout" => Ink::Scout,
+        "watchdog" => Ink::Watchdog,
+        _ => Ink::Helper,
+    }
 }
 
 fn ui_state_file(data_dir: &Path) -> PathBuf {
@@ -153,41 +283,6 @@ pub(crate) fn save_theme(data_dir: &Path, theme: Theme) {
     );
 }
 
-/// Project roots whose Sessions group is collapsed, read from `ui-state.json`.
-///
-/// Non-string, empty and relative entries are dropped; a corrupt file yields an empty set so
-/// the list simply opens fully expanded.
-pub(crate) fn load_collapsed_projects(data_dir: &Path) -> HashSet<PathBuf> {
-    let map = read_ui_state(data_dir);
-    let Some(items) = map.get(COLLAPSED_PROJECTS_KEY).and_then(|v| v.as_array()) else {
-        return HashSet::new();
-    };
-    items
-        .iter()
-        .filter_map(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .collect()
-}
-
-/// Persists the collapsed Sessions groups, sorted for a stable file.
-pub(crate) fn save_collapsed_projects(data_dir: &Path, roots: &HashSet<PathBuf>) {
-    let mut items: Vec<String> = roots
-        .iter()
-        .filter(|p| p.is_absolute())
-        .map(|p| p.display().to_string())
-        .collect();
-    items.sort();
-    let value = serde_json::Value::Array(
-        items
-            .into_iter()
-            .map(serde_json::Value::String)
-            .collect::<Vec<_>>(),
-    );
-    update_ui_state(data_dir, COLLAPSED_PROJECTS_KEY, value);
-}
-
 /// Parses `/theme [name]` and its `/color` alias; returns `None` for other input.
 pub(crate) fn parse_theme_command(trimmed: &str) -> Option<InputAction> {
     let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
@@ -229,129 +324,92 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_names_case_insensitively() {
-        assert_eq!(Theme::parse("Emerald"), Some(Theme::Emerald));
-        assert_eq!(Theme::parse(" mono "), Some(Theme::Mono));
-        assert_eq!(Theme::parse("purple"), None);
-    }
-
-    #[test]
-    fn index_round_trips_for_every_theme() {
-        for t in Theme::ALL {
-            assert_eq!(Theme::from_index(t.index()), t);
+    fn colors_follow_the_terminal_and_the_choice() {
+        let (dark, unknown) = (Colors::Dark as u8, Colors::Any as u8);
+        let choose = choose_colors;
+        assert_eq!(choose(true, Colors::Any, Theme::Dark, dark), Colors::None);
+        for able in [Colors::Terminal, Colors::Any256] {
+            assert_eq!(choose(false, able, Theme::Dark, dark), able);
         }
+        assert_eq!(choose(false, Colors::Any, Theme::Auto, dark), Colors::Dark);
+        assert_eq!(
+            choose(false, Colors::Any, Theme::Auto, unknown),
+            Colors::Any
+        );
+        assert_eq!(
+            choose(false, Colors::Any, Theme::Light, dark),
+            Colors::Light
+        );
     }
 
     #[test]
-    fn persists_theme_without_clobbering_run_selection() {
+    fn colors_for_an_unknown_background_can_be_read_on_both() {
+        let light = |hex: u32| {
+            let part = |shift: u32| {
+                let value = f64::from(hex >> shift & 0xff) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let contrast = |a: u32, b: u32| {
+            let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for ink in [
+            Ink::Accent,
+            Ink::Wait,
+            Ink::Good,
+            Ink::Bad,
+            Ink::Code,
+            Ink::Hunter,
+            Ink::Scout,
+            Ink::Watchdog,
+            Ink::Helper,
+        ] {
+            let (_, _, any, _) = shades(ink).unwrap();
+            for background in [0xffffff, 0x1e1e1e, 0x000000] {
+                let found = contrast(any, background);
+                assert!(found > 3.5, "{ink:?} on {background:06x}: {found:.2}");
+            }
+        }
+        assert_eq!(nearest_256(0x1f9484), Color::Indexed(30));
+    }
+
+    #[test]
+    fn saving_the_theme_keeps_the_selected_run() {
         let dir = std::env::temp_dir().join(format!("dingo-theme-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("ui-state.json"), r#"{"/proj":"run-1"}"#).unwrap();
-
-        assert_eq!(load_theme(&dir), None);
-        save_theme(&dir, Theme::Terracotta);
-        assert_eq!(load_theme(&dir), Some(Theme::Terracotta));
-
-        let raw = fs::read_to_string(dir.join("ui-state.json")).unwrap();
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(map.get("/proj").and_then(|v| v.as_str()), Some("run-1"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn collapsed_projects_round_trip_without_clobbering_other_keys() {
-        let dir = std::env::temp_dir().join(format!("dingo-collapsed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("ui-state.json"),
-            r#"{"/proj":"run-1","__theme":"emerald"}"#,
+            r#"{"/proj":"run-1","__theme":"amber"}"#,
         )
         .unwrap();
 
-        assert!(load_collapsed_projects(&dir).is_empty());
-        let alpha = std::env::temp_dir().join("dingo-alpha");
-        let beta = std::env::temp_dir().join("dingo-beta");
-        let mut expected_sorted = vec![
-            alpha.to_string_lossy().into_owned(),
-            beta.to_string_lossy().into_owned(),
-        ];
-        expected_sorted.sort();
-        let roots = HashSet::from([beta.clone(), alpha.clone(), PathBuf::from("relative/path")]);
-        save_collapsed_projects(&dir, &roots);
-
-        assert_eq!(
-            load_collapsed_projects(&dir),
-            HashSet::from([alpha.clone(), beta.clone()]),
-            "only absolute project roots survive"
-        );
-        let raw = fs::read_to_string(dir.join("ui-state.json")).unwrap();
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(map.get("/proj").and_then(|v| v.as_str()), Some("run-1"));
-        assert_eq!(map.get(THEME_KEY).and_then(|v| v.as_str()), Some("emerald"));
-        assert_eq!(
-            map.get(COLLAPSED_PROJECTS_KEY)
-                .and_then(|v| v.as_array())
-                .map(|items| items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()),
-            Some(expected_sorted)
-        );
-
-        // Saving again keeps the other keys and can clear the collapse set.
-        save_collapsed_projects(&dir, &HashSet::new());
-        assert!(load_collapsed_projects(&dir).is_empty());
-        assert_eq!(load_theme(&dir), Some(Theme::Emerald));
-        let raw = fs::read_to_string(dir.join("ui-state.json")).unwrap();
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(map.get("/proj").and_then(|v| v.as_str()), Some("run-1"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn corrupt_ui_state_loads_empty_collapsed_projects() {
-        let dir = std::env::temp_dir().join(format!("dingo-collapsed-bad-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("ui-state.json"), "{not json").unwrap();
-
-        assert!(load_collapsed_projects(&dir).is_empty());
+        // A name from an older version falls back to the default.
         assert_eq!(load_theme(&dir), None);
-        // Writing over a corrupt file starts from an empty map instead of failing.
-        let alpha = std::env::temp_dir().join("dingo-alpha");
-        save_collapsed_projects(&dir, &HashSet::from([alpha.clone()]));
-        assert_eq!(load_collapsed_projects(&dir), HashSet::from([alpha]));
+        save_theme(&dir, Theme::Light);
+        assert_eq!(load_theme(&dir), Some(Theme::Light));
+        let map = read_ui_state(&dir);
+        assert_eq!(map.get("/proj").and_then(|v| v.as_str()), Some("run-1"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parses_theme_and_color_commands() {
         assert_eq!(parse_theme_command("/theme"), Some(InputAction::ListThemes));
-        assert_eq!(parse_theme_command("/color"), Some(InputAction::ListThemes));
         assert_eq!(
-            parse_theme_command("/theme Emerald"),
-            Some(InputAction::SetTheme(Theme::Emerald))
-        );
-        assert_eq!(
-            parse_theme_command("/color mono"),
-            Some(InputAction::SetTheme(Theme::Mono))
+            parse_theme_command("/color Dark"),
+            Some(InputAction::SetTheme(Theme::Dark))
         );
         assert!(matches!(
             parse_theme_command("/theme purple"),
             Some(InputAction::Notice(_))
         ));
         assert_eq!(parse_theme_command("/themes"), None);
-        assert_eq!(parse_theme_command("/todos"), None);
-    }
-
-    #[test]
-    fn lists_every_theme_and_marks_active() {
-        set_current(Theme::Amber);
-        let lines = theme_lines();
-        assert_eq!(lines.len(), Theme::ALL.len());
-        assert!(lines[0].contains('●'));
-        assert!(lines[1].contains('○'));
     }
 }

@@ -1,12 +1,5 @@
 use super::super::*;
 
-/// Which composer a failed follow-up should be restored into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FollowDraft {
-    Chat,
-    Subagent,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
     Ignore,
@@ -50,7 +43,6 @@ pub enum InputAction {
     MergeQueue {
         squash: bool,
     },
-    CycleFilter,
     Quit,
     Start {
         project_root: PathBuf,
@@ -78,11 +70,9 @@ pub enum InputAction {
         run_id: String,
         name: String,
     },
-    ToggleSubagentPane,
-    ToggleSidebar,
     ShowHelp,
-    ListTodos,
-    ShowTasks,
+    OpenPage(PageKind),
+    ShowAgents,
     ListThemes,
     SetTheme(super::super::theme::Theme),
     ShowContext,
@@ -95,7 +85,6 @@ pub enum InputAction {
         allow_no_verify: bool,
         max_iterations: Option<u32>,
     },
-    ListWorkflows,
     RunWorkflow {
         workflow_name: Option<String>,
         task: String,
@@ -129,7 +118,6 @@ pub enum InputAction {
         name: String,
         prompt: String,
     },
-    ListSkills,
     Cancel {
         run_id: String,
     },
@@ -177,8 +165,6 @@ pub enum InputAction {
     Follow {
         run_id: String,
         prompt: String,
-        /// Composer to restore the text into when the daemon write fails.
-        draft: FollowDraft,
     },
     ListMemory {
         query: Option<String>,
@@ -214,8 +200,12 @@ pub fn parse_input_action(
         return action;
     }
 
+    if let Some(page) = PageKind::from_command(trimmed) {
+        return InputAction::OpenPage(page);
+    }
+
     match trimmed {
-        "/diff" => return InputAction::ToggleDiff,
+        "/changes" | "/diff" => return InputAction::ToggleDiff,
         "/commits" => return InputAction::ToggleCommits,
         "/effort" => {
             return InputAction::Notice(
@@ -268,20 +258,14 @@ pub fn parse_input_action(
         "/delete" => return InputAction::ConfirmDelete,
         "/merge-queue" => return InputAction::MergeQueue { squash: false },
         "/merge-queue squash" => return InputAction::MergeQueue { squash: true },
-        "/filter" => return InputAction::CycleFilter,
-        "/skills" => return InputAction::ListSkills,
         "/roles" => return InputAction::ListRoles,
-        "/workflows" => return InputAction::ListWorkflows,
         "/mcp" => return InputAction::ListMcp,
         _ if trimmed.starts_with("/mcp ") => {
             return parse_mcp_command(trimmed);
         }
-        "/map" => return InputAction::ToggleSubagentPane,
-        "/sidebar" => return InputAction::ToggleSidebar,
+        "/agents" | "/todos" | "/map" => return InputAction::ShowAgents,
         "/all" => return InputAction::ToggleAllProjects,
-        "/help" => return InputAction::ShowHelp,
-        "/todos" => return InputAction::ListTodos,
-        "/memory" => return InputAction::ListMemory { query: None },
+        "/keys" | "/help" => return InputAction::ShowHelp,
         "/handoff" => return InputAction::Handoff,
         "/quota" => return InputAction::ShowQuota { refresh: false },
         "/quota refresh" => return InputAction::ShowQuota { refresh: true },
@@ -321,7 +305,7 @@ pub fn parse_input_action(
         "/copy" => return InputAction::Copy { all: false },
         "/copy all" => return InputAction::Copy { all: true },
         "/paste" => return InputAction::PasteImage,
-        "/login" | "/auth" | "/providers" => return InputAction::OpenLoginModal,
+        "/connections" | "/login" | "/auth" | "/providers" => return InputAction::OpenLoginModal,
         "/key" => return InputAction::ShowApiKeys,
         _ => {}
     }
@@ -628,14 +612,14 @@ pub fn parse_input_action(
         };
     }
 
-    if trimmed == "/mode" {
-        return InputAction::Notice("usage: /mode <auto|ask|read-only>".to_owned());
+    if trimmed == "/permissions" || trimmed == "/mode" {
+        return InputAction::Notice("Write auto, ask or read-only after /permissions".to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("/mode ") {
+    if let Some(rest) = trimmed
+        .strip_prefix("/permissions ")
+        .or_else(|| trimmed.strip_prefix("/mode "))
+    {
         let arg = rest.trim();
-        if arg.is_empty() {
-            return InputAction::Notice("usage: /mode <auto|ask|read-only>".to_owned());
-        }
         return match arg.parse::<PermissionMode>() {
             Ok(mode) => InputAction::SetPermissionMode(mode),
             Err(err) => InputAction::Notice(err),
@@ -821,7 +805,6 @@ pub fn parse_input_action(
             Some(run_id) => InputAction::Follow {
                 run_id: run_id.to_owned(),
                 prompt: learn_prompt(None, false),
-                draft: FollowDraft::Chat,
             },
             None => InputAction::Notice("select a session to /learn".to_owned()),
         };
@@ -840,7 +823,6 @@ pub fn parse_input_action(
             Some(run_id) => InputAction::Follow {
                 run_id: run_id.to_owned(),
                 prompt: learn_prompt(focus.as_deref(), explore),
-                draft: FollowDraft::Chat,
             },
             None => InputAction::Notice("select a session to /learn".to_owned()),
         };
@@ -929,7 +911,6 @@ pub fn parse_input_action(
         Some(run_id) => InputAction::Follow {
             run_id: run_id.to_owned(),
             prompt: trimmed.to_owned(),
-            draft: FollowDraft::Chat,
         },
         None => InputAction::Start {
             project_root: project_root.to_path_buf(),
