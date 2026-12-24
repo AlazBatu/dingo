@@ -5593,6 +5593,7 @@
         toggle.setAttribute('aria-pressed', String(f.enabled));
         var main = row(f.title, f.about, toggle);
         if (project && f.own) main.lastChild.prepend(plainButton('quiet-btn', 'Use the general setting', function () { change({ id: f.id, reset: true }); }));
+        if (f.switch === false) toggle.remove();
         if (!f.enabled) return;
         f.options.forEach(function (o) {
           if (o.key === 'wait_minutes' && !f.options.some(function (x) { return x.value === 'timeout'; })) return;

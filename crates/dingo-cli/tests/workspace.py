@@ -161,7 +161,10 @@ features = [dict(id="questions", title="Questions from agents", about="An agent 
     dict(key="no_answer", title="When you do not answer", value="continue", choices=[
         dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
     dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
-]), dict(id="load", title="CPU and RAM", about="Shows how full this computer is.", enabled=True, own=False, options=[])]
+]), dict(id="load", title="CPU and RAM", about="Shows how full this computer is.", enabled=True, own=False, options=[]),
+    dict(id="compact", title="Shorten a long session", about="Sooner uses fewer tokens.", switch=False, enabled=True, own=False, options=[
+        dict(key="percent", title="When the model is this full", value="model", choices=[
+            dict(value="model", label="80% (800k of 1M)"), dict(value="50", label="50% (500k of 1M)")])])]
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
 fail_maintenance = {"on": False}
@@ -3745,6 +3748,10 @@ def check_features(page):
     open_settings(page)
     page.click("#settings-nav-features")
     expect(get("#feature-questions-wait_minutes")).to_have_count(0)
+    # This one is always on, so it has a choice and no switch.
+    expect(get("#feature-compact")).to_have_count(0)
+    get("#feature-compact-percent").select_option("50")
+    expect(get("#feature-compact-percent")).to_have_value("50")
     get("#feature-questions-no_answer").select_option("timeout")
     expect(get("#feature-questions-wait_minutes")).to_be_visible()
     get("#feature-questions").click()

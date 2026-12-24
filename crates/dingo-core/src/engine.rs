@@ -3695,13 +3695,7 @@ pub fn continue_run(
         options.context_window_tokens,
         options.auto_compact_threshold_pct,
     );
-    let project = crate::store::canonical_project_key(&run.project_root);
-    let limit = crate::features::Features::load(&options.data_dir)
-        .ok()
-        .and_then(|features| features.compact_at(Some(&project)));
-    if should_auto_compact(used_tokens, effective_window, effective_threshold)
-        || limit.is_some_and(|limit| used_tokens >= limit)
-    {
+    if should_auto_compact(used_tokens, effective_window, effective_threshold) {
         let mut compact_seq = store.next_event_seq(&run.id)?;
         let compact_start = AgentEvent::Completed {
             summary: Some(format!(
@@ -5968,13 +5962,12 @@ mod tests {
         assert!(role_pos < base_pos && base_pos < ctx_pos);
     }
 
-    /// Continues a session whose last turn used 170,000 tokens.
-    fn continue_after_a_heavy_turn(window: u64, features: serde_json::Value) -> (bool, RunRecord) {
+    #[test]
+    fn auto_compact_triggers_at_threshold_and_uses_summarizer_adapter() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let data_dir = TempDirGuard::new("dingo-ac-data");
         let work_dir = TempDirGuard::new("dingo-ac-work");
 
-        fs::write(data_dir.0.join("features.json"), features.to_string()).unwrap();
         let adapter = ScriptedAdapter::new(
             CliKind::Claude,
             vec![
@@ -6045,7 +6038,7 @@ mod tests {
                 reviewer: None,
                 max_retries: 0,
                 max_tool_calls: 80,
-                context_window_tokens: window,
+                context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
@@ -6064,13 +6057,6 @@ mod tests {
         )
         .expect("continue with auto compact");
 
-        (saw_system_notice, second)
-    }
-
-    #[test]
-    fn auto_compact_triggers_at_threshold_and_uses_summarizer_adapter() {
-        let (saw_system_notice, second) =
-            continue_after_a_heavy_turn(200_000, serde_json::json!({}));
         assert!(saw_system_notice);
         let compacted = second
             .compacted_context
@@ -6084,22 +6070,6 @@ mod tests {
             compacted.ends_with("LLM concise summary of auth module."),
             "{compacted}"
         );
-    }
-
-    #[test]
-    fn a_model_with_a_large_window_is_compacted_at_the_chosen_limit() {
-        for (choice, compacts) in [
-            (serde_json::json!({"options": {"tokens": "150000"}}), true),
-            (serde_json::json!({"options": {"tokens": "200000"}}), false),
-            (
-                serde_json::json!({"enabled": false, "options": {"tokens": "150000"}}),
-                false,
-            ),
-        ] {
-            let features = serde_json::json!({"everywhere": {"compact": choice}});
-            let (_, run) = continue_after_a_heavy_turn(1_000_000, features);
-            assert_eq!(run.compacted_context.is_some(), compacts, "{choice}");
-        }
     }
 
     #[test]
