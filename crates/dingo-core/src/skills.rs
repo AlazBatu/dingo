@@ -510,6 +510,25 @@ pub fn format_prioritized_skills_prompt(
     out
 }
 
+/// The skills switched off for `project_root`, by every name a CLI may know them by: the one in
+/// the settings, the skill's own and its folder's.
+pub(crate) fn switched_off_skills(data_dir: Option<&Path>, project_root: &Path) -> Vec<String> {
+    let off = load_project_skill_preferences(data_dir, project_root).disabled;
+    if off.is_empty() {
+        return off;
+    }
+    let is_off = |name: &str| off.iter().any(|o| o.eq_ignore_ascii_case(name));
+    let mut names: std::collections::BTreeSet<String> = off.iter().cloned().collect();
+    for skill in discover_skills(project_root) {
+        if is_off(&skill.name) {
+            let folder = skill.path.parent().and_then(Path::file_name);
+            names.extend(folder.map(|name| name.to_string_lossy().into_owned()));
+            names.insert(skill.name);
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// Lightweight metadata for a discovered skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSummary {
@@ -806,6 +825,19 @@ mod tests {
         save_project_skill_preferences(&data.0, &proj.0, &prefs).expect("save prefs");
         let loaded = load_project_skill_preferences(Some(&data.0), &proj.0);
         assert_eq!(loaded, prefs);
+
+        let renamed = proj.0.join(".dingo/skills/alpha-folder");
+        fs::create_dir_all(&renamed).expect("mkdir alpha-folder");
+        fs::write(
+            renamed.join("SKILL.md"),
+            "---\nname: Alpha\ndescription: d\n---\nbody",
+        )
+        .expect("write alpha");
+        assert_eq!(
+            switched_off_skills(Some(&data.0), &proj.0),
+            ["Alpha", "alpha", "alpha-folder"]
+        );
+        assert!(switched_off_skills(Some(&proj.0), &proj.0).is_empty());
 
         let block = format_prioritized_skills_prompt(&skills, &loaded, &proj.0, &proj.0);
         assert!(block.contains("Priority skills for this project"));
