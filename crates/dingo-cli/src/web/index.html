@@ -1144,6 +1144,11 @@
     .right-pane .composer { flex: none; padding: 0 12px 12px; }
     .right-pane .composer-input { min-height: 44px; padding: 12px 14px 6px; font-size: var(--t3); }
     #overview { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 16px 24px; }
+    #browser-setting-control { align-items: center; }
+    .browser-view { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 24px; }
+    .browser-bar { display: flex; align-items: center; gap: 12px; min-height: 56px; }
+    .browser-bar code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: var(--t2) var(--font-mono); }
+    .browser-picture { display: block; width: 100%; height: auto; border-radius: var(--r2); box-shadow: var(--shadow-card); }
     .inspector h3 { margin: 16px 0 6px; font-size: var(--t2); font-weight: 500; color: var(--faint); }
     .inspector h3 .count { margin-left: 6px; }
     .inspector p { margin: 0; color: var(--muted); font-size: var(--t2); text-wrap: pretty; }
@@ -1471,7 +1476,7 @@
     .simple-profile-pane { display: none; flex-direction: column; gap: 16px; height: 100%; padding: 24px 20px; overflow-y: auto; }
     .simple-prof-hero { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
     .simple-prof-hero h3 { margin: 0; font-size: var(--t5); font-weight: 600; } .simple-prof-hero > span:last-child, .simple-prof-box { color: var(--muted); }
-    body[data-ui-mode="simple"] :is(.sb-mode-wrap, #run-list, #tab-board, #session-tabs, #backlog-rail, #floating-todo, #pick-pack, #branch-btn, #run-workflow-btn), body[data-ui-mode="simple"] .bar-sep:has(+ #pick-pack) { display: none !important; }
+    body[data-ui-mode="simple"] :is(.sb-mode-wrap, #run-list, #session-tabs, #backlog-rail, #floating-todo, #pick-pack, #branch-btn, #run-workflow-btn), body[data-ui-mode="simple"] .bar-sep:has(+ #pick-pack) { display: none !important; }
     body[data-ui-mode="simple"] #bot-list-wrap { display: flex !important; margin-top: 16px; }
     body[data-ui-mode="simple"] #right-pane > :not(#simple-profile-pane) { display: none !important; }
     body[data-ui-mode="simple"] #simple-profile-pane { display: flex; }
@@ -1558,7 +1563,7 @@
       .dock { padding: 0 10px 10px; }
       #usage-summary > .spent { display: none; }
     }
-    @container (max-width: 520px) { #tab-map, #tab-timeline { display: none; } #usage-summary { gap: 10px; } }
+    @container (max-width: 520px) { #tab-map, #tab-timeline, #tab-board { display: none; } #usage-summary { gap: 10px; } }
     @container (max-width: 360px) { .top { gap: 3px; padding: 0 6px; } .tabs [role="tab"] { padding: 0 6px; } .top-actions { gap: 2px; } .top-actions .btn-secondary, .top-actions .btn-primary { padding: 0 8px; } }
     @container composer (max-width: 480px) {
       .pick-text.wide, .bar-sep, .pick > .glyph:first-child, #pick-pack > .glyph { display: none; }
@@ -1619,7 +1624,6 @@
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
           <button id="tab-routines" class="nav-row" data-tab="routines" aria-controls="pane-routines" type="button"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
-          <button id="tab-board" class="nav-row" data-tab="board" aria-controls="pane-board" type="button"><i data-icon="board"></i><span>Board</span></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
           <button id="tab-memory" class="nav-row" data-tab="memory" aria-controls="pane-memory" type="button"><i data-icon="memory"></i><span>Memory</span><small id="count-memory"></small></button>
           <button id="tab-costs" class="nav-row" data-tab="costs" aria-controls="pane-costs" type="button"><i data-icon="costs"></i><span>Costs</span><small id="count-costs"></small></button>
@@ -1705,6 +1709,7 @@
             <button role="tab" id="tab-timeline" data-tab="timeline" aria-selected="false" aria-controls="pane-map" tabindex="-1" type="button">Timeline</button>
             <button role="tab" id="tab-diff" data-tab="diff" aria-selected="false" aria-controls="pane-diff" tabindex="-1" type="button">Diff <span class="seg-count" id="count-diff"></span></button>
             <button role="tab" id="tab-checks" data-tab="checks" aria-selected="false" aria-controls="pane-checks" tabindex="-1" type="button">Checks <span class="seg-count" id="count-checks"></span></button>
+            <button role="tab" id="tab-board" data-tab="board" aria-selected="false" aria-controls="pane-board" tabindex="-1" type="button">Board</button>
             <span class="ink" aria-hidden="true"></span>
           </div>
           <div id="run-actions" class="top-actions"></div>
@@ -2075,6 +2080,14 @@
             <div class="settings-card">
               <div class="settings-row">
                 <div class="settings-row-text">
+                  <span class="settings-row-title">Browser testing</span>
+                  <span class="settings-row-desc">Agents open the pages of your project in a separate browser, try them out and show you pictures. That browser has none of your logins and reaches only this computer.</span>
+                  <div id="browser-setting-note" class="settings-row-desc" role="status"></div>
+                </div>
+                <div id="browser-setting-control" class="settings-row-control"></div>
+              </div>
+              <div class="settings-row">
+                <div class="settings-row-text">
                   <span class="settings-row-title">Setup wizard</span>
                   <span class="settings-row-desc">Reopen the first-run Basic / Advanced setup assistant.</span>
                 </div>
@@ -2320,7 +2333,6 @@
     /* Small local icon set. No web fonts or network requests. */
     var glyphs = {
       routine: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3.2 2',
-      board: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM7.5 9h9M7.5 13h5.5',
       left: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM9.5 4v16',
       right: 'M6 4h12a2.5 2.5 0 0 1 2.5 2.5v11a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5v-11A2.5 2.5 0 0 1 6 4ZM14.5 4v16',
       chat: 'M7 4h10a3.5 3.5 0 0 1 3.5 3.5V13a3.500 3.500 0 0 1-3.500 3.500h-5L7.500 20.500v-4H7A3.500 3.500 0 0 1 3.500 13V7.500A3.500 3.500 0 0 1 7 4Z',
@@ -4086,6 +4098,8 @@
       if (!what) return { why: '', what: why };
       return { why: why === what ? '' : why, what: what };
     }
+    /* Dingo remembers the answer to these for the project. */
+    var LASTING_ASKS = { browser_server: 'start the dev server', browser_port: 'open a local port in its browser' };
     function renderApprovals() {
       var bar = document.getElementById('approvals-bar');
       /* Rebuilt only when a request or the name of its owner changes, so a
@@ -4112,7 +4126,8 @@
         var owner = req.owner || getRun(req.run_id);
         var run = getRun(req.run_id);
         var name = run ? agentName(run) : (owner && owner.name) || 'An agent';
-        txt.appendChild(el('strong', '', name + ' asks to use ' + (req.tool_name || req.action || 'a tool')));
+        var lasting = LASTING_ASKS[req.tool_name];
+        txt.appendChild(el('strong', '', name + ' asks to ' + (lasting || 'use ' + (req.tool_name || req.action || 'a tool'))));
         var where = [owner && packRoleLabel(owner.role), run && run.id !== state.selectedId ? sessionTitle(run) : '', owner && owner.project_root].filter(Boolean).join(', ');
         if (where) txt.append(document.createElement('br'), el('small', '', where));
         var ask = requestText(req);
@@ -4129,7 +4144,7 @@
             });
         }
         var acts = el('div', 'approval-actions');
-        var approveBtn = el('button', 'btn-primary', 'Allow once');
+        var approveBtn = el('button', 'btn-primary', lasting ? 'Allow for this project' : 'Allow once');
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', function () { answer(true); });
         var denyBtn = el('button', 'btn-secondary', 'Deny');
@@ -5208,12 +5223,14 @@
       document.getElementById('subagent-chat-wrap').hidden = state.panelTab !== 'agent';
       document.getElementById('browser-view').hidden = state.panelTab !== 'browser';
       document.getElementById('overview').hidden = state.panelTab !== 'details';
+      syncBrowser();
       if (!isPanelOpen('right')) return;
       moveInk(document.querySelector('.panel-tabs'));
       if (state.panelTab === 'agent') renderSubagentChatHeader(family);
     }
     function togglePanel() {
-      if (isPanelOpen('right')) { setPanel('right', false, true); return; }
+      if (isPanelOpen('right')) { setPanel('right', false, true); syncBrowser(); return; }
+      if (browserInUse()) { openPanel('browser'); return; }
       var family = state.selectedId ? getFamilyForRun(state.selectedId) : null;
       var others = family ? family.members.filter(function (m) { return m.run.id !== state.selectedId; }) : [];
       if (!others.length) { openPanel('details'); return; }
@@ -5227,7 +5244,74 @@
     document.querySelectorAll('.panel-tabs [data-panel]').forEach(function (b) {
       b.addEventListener('click', function () { openPanel(b.dataset.panel); });
     });
-    document.getElementById('close-right-btn').addEventListener('click', function () { setPanel('right', false, true); });
+    document.getElementById('close-right-btn').addEventListener('click', function () { setPanel('right', false, true); syncBrowser(); });
+
+    /* The agent's browser, live. The answer has one JSON object per line and stays
+       open while the browser does, so it is read only while somebody looks. */
+    var browserWatch = null;
+    function usedBrowser(events) {
+      return events.some(function (ev) { var inner = ev.event || {}; return inner.type === 'tool_call' && callKind(inner.name, inner.input) === 'browse'; });
+    }
+    function browserInUse() {
+      var run = getRun(state.selectedId);
+      return !!run && !!ACTIVE_STATUSES[run.status] && usedBrowser(state.events);
+    }
+    function browserNote(text) {
+      document.getElementById('browser-view').replaceChildren(el('p', 'wf-empty', text));
+    }
+    function syncBrowser() {
+      var tab = document.getElementById('panel-tab-browser');
+      tab.hidden = !usedBrowser(state.events);
+      if (tab.hidden && state.panelTab === 'browser') { state.panelTab = 'details'; renderPanel(); return; }
+      var want = panelShows('browser') && browserInUse() ? state.selectedId : null;
+      if (browserWatch && browserWatch.runId !== want) { browserWatch.abort.abort(); browserWatch = null; }
+      if (!panelShows('browser')) return;
+      if (!want) { browserNote('The browser is closed. Pictures the agent took are in the chat.'); return; }
+      if (!browserWatch) watchBrowser(want);
+    }
+    function watchBrowser(runId) {
+      var watch = { runId: runId, abort: new AbortController() };
+      browserWatch = watch;
+      var address = el('code', '', 'Opening the browser');
+      var picture = el('img', 'browser-picture');
+      picture.alt = 'The page the agent is testing';
+      picture.hidden = true;
+      var stop = el('button', 'btn-secondary', 'Stop browser');
+      stop.type = 'button';
+      stop.addEventListener('click', function () {
+        stop.disabled = true;
+        apiPost('/api/runs/' + encodeURIComponent(runId) + '/browser').catch(function (err) {
+          stop.disabled = false;
+          toast(err.message || 'Could not stop the browser', 'error');
+        });
+      });
+      var bar = el('div', 'browser-bar');
+      bar.append(address, stop);
+      document.getElementById('browser-view').replaceChildren(bar, picture);
+      function show(line) {
+        if (!line || browserWatch !== watch) return;
+        var news = JSON.parse(line);
+        if (news.url) { address.textContent = news.url; address.title = news.url; }
+        if (news.image) { picture.src = 'data:image/jpeg;base64,' + news.image; picture.hidden = false; }
+        if (news.state) watch.state = news.state;
+      }
+      apiFetch('/api/runs/' + encodeURIComponent(runId) + '/browser', { cache: 'no-store', signal: watch.abort.signal }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        var reader = r.body.getReader(), decoder = new TextDecoder(), rest = '';
+        return reader.read().then(function next(part) {
+          var lines = (rest + decoder.decode(part.value || new Uint8Array(), { stream: !part.done })).split('\n');
+          rest = part.done ? '' : lines.pop();
+          lines.forEach(show);
+          return part.done ? null : reader.read().then(next);
+        });
+      }).catch(function () { watch.state = watch.state || 'failed'; }).then(function () {
+        if (browserWatch !== watch) return;
+        if (watch.state === 'stopped') { browserNote('You stopped the browser. The agent carries on without it.'); return; }
+        browserNote(watch.state === 'failed' ? 'The live picture stopped. Trying again.' : 'The browser is closed for now.');
+        /* The agent may open it again before its turn is over. */
+        setTimeout(function () { if (browserWatch === watch) { browserWatch = null; syncBrowser(); } }, 2000);
+      });
+    }
 
     /* Daemon menu: build, refresh, shortcuts. */
     document.getElementById('conn-pill').addEventListener('click', function (e) {
@@ -5410,8 +5494,8 @@
         document.getElementById('checks-stack').textContent = runId ? 'Loading checks…' : '';
         ['diff-stats','count-diff','count-checks'].forEach(function(id) { document.getElementById(id).textContent = ''; });
       }
-      if (changed && state.activeTab === 'board') resetBoard(runId);
       state.selectedId = runId;
+      if (changed && state.activeTab === 'board') loadBoard();
       if (changed && state.activeTab === 'checks') loadMaintenance();
       try {
         if (runId) sessionStorage.setItem('dingo.session', runId);
@@ -5486,7 +5570,7 @@
       if (botEmptyEl) botEmptyEl.hidden = !showBotEmpty;
       if (showBotEmpty) renderBotChatEmpty();
       document.getElementById('timeline').hidden = !cur;
-      if (!cur && ['map', 'timeline', 'diff', 'checks'].indexOf(state.activeTab) >= 0) setActiveTab('chat');
+      if (!cur && SESSION_TABS.indexOf(state.activeTab) > 0) setActiveTab('chat');
       if (cur && state.page !== 'session') setActiveTab('chat');
       document.getElementById('session-tabs').hidden = !cur || state.page !== 'session';
 
@@ -5687,6 +5771,7 @@
       renderFilterNote();
       renderTimeline(document.getElementById('timeline'), state.events, state.evFilter, document.getElementById('chat-scroll'), state.followLive);
       syncDingoAvatarStates();
+      syncBrowser();
     }
 
     function renderFilterNote() {
@@ -6008,11 +6093,24 @@
         icon: t.isError ? 'close' : KIND_ICON[kind], busy: !t.done, err: t.isError,
         label: t.done ? KIND_DONE[kind] : KIND_NOW[kind],
         sub: target, mono: kind !== 'web' && kind !== 'other' && kind !== 'lookup', end: end
-      }, function (box) { fillStep(box, t); }, false);
+      }, function (box) { fillStep(box, t); }, !!stepPicture(t));
       row.dataset.tool = t.name;
       return row;
     }
+    function stepPicture(t) {
+      /* By file name: not every agent names the tool in its result. */
+      var shot = !t.isError && /^\[image:\s*([^\]\n]+[\\/]browser-[0-9a-f]+\.png)\]/.exec(t.output || '');
+      return shot && attachmentPreviewUrl(shot[1].trim());
+    }
     function fillStep(box, t) {
+      var shot = stepPicture(t);
+      if (shot) {
+        var picture = el('img', 'browser-picture');
+        picture.alt = 'Screenshot the agent took';
+        setApiImage(picture, shot);
+        box.append(picture);
+        return;
+      }
       var pair = t.toolKind === 'edit' ? editPair(t.raw) : null;
       if (pair) box.append(buildEditDiff(pair));
       else if (t.input) {
@@ -15644,8 +15742,8 @@
         .finally(function () { boardNode('submit').disabled = false; });
     };
 
-    var SESSION_TABS = ['chat', 'map', 'timeline', 'diff', 'checks'];
-    var PAGE_TITLES = { meetings: 'Meetings', board: 'Board', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
+    var SESSION_TABS = ['chat', 'map', 'timeline', 'diff', 'checks', 'board'];
+    var PAGE_TITLES = { meetings: 'Meetings', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
     var PAGE_TABS = Object.keys(PAGE_TITLES);
     function setActiveTab(tab) {
       if (dictation && tab !== 'chat') cancelDictation();
@@ -16742,7 +16840,8 @@
         if (on) pane.removeAttribute('hidden');
         else pane.setAttribute('hidden', '');
       });
-      if (section === 'pack') { document.getElementById('settings-pack-host').replaceChildren(buildPackTable(null)); loadProviders(false); }
+      if (section === 'general') loadBrowserSetting();
+      else if (section === 'pack') { document.getElementById('settings-pack-host').replaceChildren(buildPackTable(null)); loadProviders(false); }
       else if (section === 'providers') enterProvidersSection(opts);
       else if (section === 'quota') renderQuotaPane(!!opts.quotaForce);
       else if (section === 'mcp') { renderMcpPane(); loadMcpServers(); }
@@ -16754,6 +16853,58 @@
         renderAboutPane();
         if (!updateState.loaded && !updateState.loading) loadUpdateInfo(false);
       }
+    }
+
+    /* Browser testing: one download, then a switch. */
+    function loadBrowserSetting() {
+      apiGet('/api/browser').then(renderBrowserSetting).catch(function (e) {
+        document.getElementById('browser-setting-note').textContent = e.message || 'Could not load this setting.';
+      });
+    }
+    function changeBrowserSetting(action) {
+      document.querySelectorAll('#browser-setting-control button').forEach(function (b) { b.disabled = true; });
+      apiPost('/api/browser', { action: action }).then(renderBrowserSetting).catch(function (e) {
+        toast(e.message || 'Could not change this setting', 'error');
+        loadBrowserSetting();
+      });
+    }
+    function renderBrowserSetting(data) {
+      var note = document.getElementById('browser-setting-note');
+      var control = document.getElementById('browser-setting-control');
+      var hadFocus = control.contains(document.activeElement);
+      function button(cls, text, action) {
+        var b = el('button', cls, text);
+        b.type = 'button';
+        b.addEventListener('click', function () { changeBrowserSetting(action); });
+        return b;
+      }
+      control.replaceChildren();
+      note.title = '';
+      if (data.state === 'unsupported') { note.textContent = 'Not available on this computer yet. For now it works on macOS.'; return; }
+      if (!data.has_browser) { note.textContent = 'It needs Google Chrome, Chromium or Microsoft Edge, and Dingo found none of them.'; return; }
+      if (data.state === 'ready') {
+        note.textContent = data.enabled ? 'New turns can use it.' : '';
+        var toggle = button('switch', '', data.enabled ? 'disable' : 'enable');
+        toggle.setAttribute('aria-label', 'Browser testing');
+        toggle.setAttribute('aria-pressed', String(!!data.enabled));
+        if (!data.enabled) control.append(button('quiet-btn', 'Delete download', 'delete'));
+        control.append(toggle);
+        if (hadFocus) toggle.focus();
+        return;
+      }
+      var size = Math.round(data.size / 1e6) + ' MB';
+      if (data.state === 'installing') {
+        note.textContent = 'Downloading ' + size + '…';
+        control.append(el('span', 'spin'));
+        setTimeout(function () { if (control.offsetParent) loadBrowserSetting(); }, 1000);
+        return;
+      }
+      /* The part in brackets is for whoever looks into it. */
+      note.title = data.failure || '';
+      note.textContent = data.failure ? data.failure.replace(/ \([\s\S]*\)$/, '') : 'Dingo downloads agent-browser ' + data.version + ' (' + size + ') from github.com/vercel-labs and checks it.';
+      var install = button('btn-secondary', data.failure ? 'Try again' : 'Download and turn on', 'install');
+      control.append(install);
+      if (hadFocus) install.focus();
     }
 
     function initEndpoints() {
@@ -18780,7 +18931,6 @@
           var cmds = [
             { title: 'Pack and models', sub: 'Provider, model and effort for every role', run: function () { openSettingsPage('pack'); } },
             { title: 'Routines', sub: 'Work that starts on its own', run: function () { setActiveTab('routines'); } },
-            { title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } },
             { title: 'Settings', sub: 'Everything else', run: function () { openSettingsPage('general'); } },
             { title: 'New session', sub: 'Start a fresh blank chat session', run: function () { beginSession(); } },
             { title: 'Memory', sub: 'What your agents know about this project', run: function () { setActiveTab('memory'); } },
@@ -18797,6 +18947,7 @@
             { title: 'Keyboard Shortcuts', sub: 'Show all keyboard shortcuts', run: function () { openShortcutsModal(); } }
           ];
           if (state.selectedId) {
+            cmds.push({ title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } });
             cmds.push({ title: 'Find in chat', sub: 'Search messages in current session', run: function () { findMessage(); } });
           }
           cmds.forEach(function (c) {

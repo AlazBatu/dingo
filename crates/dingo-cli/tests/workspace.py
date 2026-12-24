@@ -4044,7 +4044,11 @@ def test_workspace():
         expect(get(".file-link")).to_have_count(2)
         page.click("#close-right-btn")
         expect(get("#right-pane")).to_be_hidden()
-        page.click("#tab-board")
+        # The board belongs to the open session, so it sits next to Chat and not in the sidebar.
+        expect(get("#sidebar #tab-board")).to_have_count(0)
+        page.click("#session-tabs #tab-board")
+        expect(get("#tab-board")).to_have_attribute("aria-selected", "true")
+        expect(get(".run-title")).to_be_visible()
         expect(get("#board-feed")).to_contain_text("<b>review</b>")
         expect(get("#board-feed b")).to_have_count(0)
         expect(get("#board-feed .accepted")).to_have_text("accepted")

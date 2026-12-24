@@ -1031,7 +1031,12 @@ fn run_step(command: &mut Command, failure: &str) -> Result<(), String> {
 }
 
 /// Downloads `url` to `dest` and keeps it only when its size and SHA-256 match.
-fn download_verified(url: &str, dest: &Path, size: u64, sha256: &str) -> Result<(), String> {
+pub(super) fn download_verified(
+    url: &str,
+    dest: &Path,
+    size: u64,
+    sha256: &str,
+) -> Result<(), String> {
     let _ = fs::remove_file(dest);
     // One byte over, so that a file that grew does not pass as the right size.
     let result = download(url, dest, size + 1)

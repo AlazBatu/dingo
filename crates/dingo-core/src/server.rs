@@ -1179,6 +1179,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     }
     let _ = store.recover_stale_runs();
     crate::adapter::remove_old_instruction_files();
+    crate::browser::end_all(data_dir);
     crate::rewind::settle_interrupted_undos(&store);
 
     let listener = LocalListener::bind(&sock_path)?;
