@@ -17,6 +17,7 @@ use runtime::{
     ResolvedBinary, WaitOutcome, DEFAULT_WEB_PORT, LOG_CAPACITY, POLL_INTERVAL, WAIT_TIMEOUT,
     WEB_PORT_SCAN_ATTEMPTS,
 };
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::Manager;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +452,13 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(shared)
         .invoke_handler(tauri::generate_handler![startup_status, retry_start])
+        .on_permission_request(|_, kind| match kind {
+            // The window shows only Dingo's own page, which asks for the microphone when you
+            // press the dictation button. Windows still applies its own privacy setting. The
+            // question of the web view can stay unseen and leaves the button waiting.
+            PermissionKind::Microphone if cfg!(windows) => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         .setup(move |app| {
             spawn_attempt(app.handle().clone(), Arc::clone(&setup_shared));
             Ok(())
