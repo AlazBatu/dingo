@@ -177,7 +177,7 @@ pub fn classify_provider_error(raw: &str) -> Option<ProviderErrorHint> {
     {
         return Some(ProviderErrorHint {
             kind: ProviderErrorKind::AuthExpired,
-            hint: "Re-authenticate (`claude` or `agy auth login`), check `dingo doctor`, or switch backend with `/model`.",
+            hint: "Re-authenticate (`claude` or `agy login`), check `dingo doctor`, or switch backend with `/model`.",
         });
     }
     if lower.contains("429")

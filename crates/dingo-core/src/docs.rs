@@ -828,7 +828,7 @@ mod tests {
         fs::create_dir_all(dir.0.join(".dingo")).expect("create .dingo");
         fs::write(
             dir.0.join(".dingo/config.toml"),
-            ProjectConfig::default_toml(),
+            ProjectConfig::default_toml(&dir.0),
         )
         .expect("write config");
 
@@ -863,7 +863,7 @@ mod tests {
             let dir = TempDirGuard::new("dingo-docs-name");
             fs::create_dir_all(dir.0.join(".dingo")).expect("create .dingo");
             let config = dir.0.join(".dingo/config.toml");
-            fs::write(&config, ProjectConfig::default_toml()).expect("write config");
+            fs::write(&config, ProjectConfig::default_toml(&dir.0)).expect("write config");
             init_project_docs(&dir.0, Some(name), false).expect("init docs");
             let cfg = ProjectConfig::load_from_dir(&dir.0).expect("reload config");
             assert_eq!(cfg.expect("config exists").docs.wiki_dir, name);
@@ -945,7 +945,7 @@ mod tests {
         fs::create_dir_all(dir.0.join(".dingo")).expect("create .dingo");
         fs::write(
             dir.0.join(".dingo/config.toml"),
-            ProjectConfig::default_toml(),
+            ProjectConfig::default_toml(&dir.0),
         )
         .expect("write config");
         let report = init_project_docs(&dir.0, None, false).expect("init docs");

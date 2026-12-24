@@ -2501,7 +2501,9 @@
     }
 
     function runName(r) { return r.name || r.id.slice(0, 8); }
-    function projectName(r) { return (r.project_root || '').split('/').filter(Boolean).pop() || 'Local'; }
+    /* The last part of a path, on Windows too. */
+    function folderName(path) { return String(path || '').split(/[\\/]/).filter(Boolean).pop() || ''; }
+    function projectName(r) { return folderName(r.project_root) || 'Local'; }
     function signal(status) {
       var dot = el('span', 'status-dot ' + status);
       dot.title = statusLabel(status);
@@ -4028,7 +4030,7 @@
       if (!status) return;
       updateWelcomeSetupCallout();
       var root = getProjectRoot();
-      document.getElementById('welcome-project-name').textContent = root.split('/').filter(Boolean).pop() || root;
+      document.getElementById('welcome-project-name').textContent = folderName(root) || root;
       document.getElementById('welcome-project-btn').title = root;
       status.textContent = offline ? 'The Dingo service did not answer.' : '';
       if (onboardingState.open && !onboardingState.projectTouched) {
@@ -5238,12 +5240,12 @@
           list.replaceChildren();
           roots.filter(function (p) { return p.toLowerCase().indexOf(words) >= 0; }).slice(0, 12).forEach(function (p) {
             var label = el('span', '');
-            label.append(document.createTextNode(p.split('/').filter(Boolean).pop() || p), el('span', 'hint', p));
+            label.append(document.createTextNode(folderName(p) || p), el('span', 'hint', p));
             var b = optionButton(label, '', p === getProjectRoot(), function () { choose(p); });
             delete b.dataset.first;
             list.append(b);
           });
-          if (/^[~/]/.test(typed) && roots.indexOf(typed) < 0) {
+          if (/^(?:[~/]|[A-Za-z]:[\\/]|\\\\)/.test(typed) && roots.indexOf(typed) < 0) {
             list.prepend(optionButton(el('span', 'cut', 'Use ' + typed), '', false, function () { choose(typed); }));
           }
           if (!list.childElementCount) list.append(el('p', 'pop-note', 'No project matches. Type a full folder path to use a new one.'));
@@ -16353,7 +16355,7 @@
           var all = el('input');
           all.type = 'checkbox';
           all.setAttribute('aria-label', 'Select every branch in this project');
-          var projectName = key.split('/').filter(Boolean).pop() || key || 'Project';
+          var projectName = folderName(key) || key || 'Project';
           groupHead.appendChild(all);
           groupHead.appendChild(el('strong', '', projectName));
           groupHead.appendChild(el('span', 'mq-group-path', key));

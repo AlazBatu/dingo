@@ -287,7 +287,7 @@ enum Commands {
     Run {
         /// Task prompt to execute (reads from piped stdin when omitted).
         prompt: Option<String>,
-        /// CLI backend (defaults to `.dingo/config.toml`, else the first installed of claude, codex, opencode, agy).
+        /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Model name override for the backend.
@@ -393,7 +393,7 @@ enum Commands {
         /// Parent run ID or unique prefix (defaults to $DINGO_RUN_ID).
         #[arg(long)]
         parent: Option<String>,
-        /// CLI backend (defaults to `.dingo/config.toml`, else the first installed of claude, codex, opencode, agy).
+        /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Model name override for the dispatched run.
@@ -1758,8 +1758,8 @@ fn handle_init(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let config_path = init_project(cwd, force).map_err(|e| e.to_string())?;
-    let worker_role = cwd.join(".dingo/roles/worker.md");
-    let reviewer_role = cwd.join(".dingo/roles/reviewer.md");
+    let worker_role = cwd.join(".dingo/roles/hunter.md");
+    let reviewer_role = cwd.join(".dingo/roles/watchdog.md");
     let docs_report = if with_docs {
         Some(init_project_docs(cwd, None, force)?)
     } else {
@@ -1846,7 +1846,7 @@ fn handle_run(
     let active_reviewer = if no_review {
         None
     } else {
-        reviewer.or(config.defaults.reviewer.map(|_| rev_worker))
+        reviewer.or(Some(rev_worker))
     };
     let merge_policy = if auto_merge {
         MergePolicy::AutoMerge
@@ -2553,11 +2553,7 @@ fn handle_compare(
     let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
     let policy = load_role_permission_policy(cwd, data_dir, "hunter");
     let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
-    let active_reviewer = if no_review {
-        None
-    } else {
-        config.defaults.reviewer.map(|_| rev_worker)
-    };
+    let active_reviewer = if no_review { None } else { Some(rev_worker) };
     let role_instructions = load_role_instructions(cwd, "hunter");
     let reviewer_instructions = load_role_instructions(cwd, "watchdog");
 
@@ -2974,7 +2970,7 @@ fn handle_dispatch_with_soul(
         ) {
         None
     } else {
-        config.defaults.reviewer.map(|_| rev_worker)
+        Some(rev_worker)
     };
     let role_instructions = apply_soul_to_instructions(
         load_run_role_instructions(cwd, &active_role),

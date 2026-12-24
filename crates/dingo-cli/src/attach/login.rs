@@ -100,7 +100,7 @@ const PROVIDERS: &[ProviderDef] = &[
     ProviderDef {
         id: "antigravity",
         label: "Antigravity (Gemini OAuth)",
-        mode: AuthMode::OAuth("agy auth login"),
+        mode: AuthMode::OAuth("agy login"),
         binary: Some("agy"),
     },
     ProviderDef {

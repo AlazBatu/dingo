@@ -499,16 +499,27 @@ mod daemon_smoke {
 /// The default was a fixed `opencode`, so a first session failed on a computer without it.
 #[cfg(unix)]
 #[test]
-fn a_fresh_project_uses_a_tool_that_is_installed() {
+fn a_fresh_project_uses_a_tool_that_is_installed_and_logged_in() {
     use std::os::unix::fs::PermissionsExt;
     let home = TempDir::short("dw");
     let fake_home = TempDir::new("dingo-default-home");
     let project = TempDir::new("dingo-default-project");
     let bin = TempDir::new("dingo-default-bin");
     init_git_repo(&project.0);
-    let codex = bin.0.join("codex");
-    fs::write(&codex, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+    // Claude comes first, but its login has run out.
+    for (name, script) in [
+        (
+            "claude",
+            "#!/bin/sh\necho '{\"loggedIn\": false}'\nexit 1\n",
+        ),
+        ("codex", "#!/bin/sh\nexit 1\n"),
+    ] {
+        let tool = bin.0.join(name);
+        fs::write(&tool, script).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::create_dir(fake_home.0.join(".codex")).unwrap();
+    fs::write(fake_home.0.join(".codex/auth.json"), "{}").unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.0.display());
 
     let init = dingo_command(&home.0, &fake_home.0)

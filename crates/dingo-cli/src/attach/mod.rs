@@ -120,7 +120,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let default_worker = ProjectConfig::load_from_dir(project_root)
         .ok()
         .flatten()
-        .map(|cfg| cfg.defaults.worker)
+        .map(|cfg| cfg.defaults.worker())
         .unwrap_or_else(dingo_core::config::default_worker);
 
     // Install the terminal-restoring panic hook before raw mode is enabled.

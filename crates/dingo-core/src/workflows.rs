@@ -478,10 +478,8 @@ pub fn resolve_council_step_worker_with_routing(
         }
     };
     push_unique(resolve_role_with_overrides(config, project_root, role_overrides, "scout").0);
-    push_unique(config.defaults.worker);
-    if let Some(reviewer) = config.defaults.reviewer {
-        push_unique(reviewer);
-    }
+    push_unique(config.defaults.worker());
+    push_unique(config.defaults.reviewer());
     let mut role_names: std::collections::BTreeSet<String> = config.roles.keys().cloned().collect();
     role_names.extend(role_overrides.keys().map(|k| k.to_ascii_lowercase()));
     for name in role_names {
@@ -643,7 +641,7 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
             Err(err) => ProviderAuthState::unavailable(
                 kind,
                 format!("Antigravity OAuth not logged in or expired: {err}"),
-                Some("run `agy auth login` or configure a fallback backend".to_owned()),
+                Some("run `agy login` or configure a fallback backend".to_owned()),
             ),
         },
         CliKind::Agy => {
@@ -651,7 +649,7 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
                 return ProviderAuthState::unavailable(
                     kind,
                     "agy CLI not installed",
-                    Some("install Antigravity CLI and run `agy auth login`".to_owned()),
+                    Some("install Antigravity CLI and run `agy login`".to_owned()),
                 );
             }
             match crate::providers::resolve_antigravity_token() {
@@ -659,7 +657,7 @@ pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
                 Err(err) => ProviderAuthState::unavailable(
                     kind,
                     format!("agy CLI is not logged in: {err}"),
-                    Some("run `agy auth login` or configure a fallback backend".to_owned()),
+                    Some("run `agy login` or configure a fallback backend".to_owned()),
                 ),
             }
         }
@@ -2235,13 +2233,11 @@ fn build_workflow_step_run_options(
     let reviewer_adapter = if skip_nested_review {
         None
     } else {
-        config.defaults.reviewer.map(|_| {
-            adapter_for_with_model_effort(
-                rev_worker,
-                rev_model.as_deref(),
-                config.resolve_effort("watchdog"),
-            )
-        })
+        Some(adapter_for_with_model_effort(
+            rev_worker,
+            rev_model.as_deref(),
+            config.resolve_effort("watchdog"),
+        ))
     };
 
     let options = RunOptions {
@@ -2255,7 +2251,7 @@ fn build_workflow_step_run_options(
         reviewer: if skip_nested_review {
             None
         } else {
-            config.defaults.reviewer.map(|_| rev_worker)
+            Some(rev_worker)
         },
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: step.isolated,
@@ -3808,7 +3804,7 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = CliKind::Codex;
+        cfg.defaults.worker = Some(CliKind::Codex);
         cfg.defaults.reviewer = Some(CliKind::Claude);
         cfg.defaults.fallback_workers = vec!["agy".to_owned()];
         cfg.roles.insert(
@@ -3843,7 +3839,7 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = CliKind::Claude;
+        cfg.defaults.worker = Some(CliKind::Claude);
         cfg.defaults.reviewer = Some(CliKind::Claude);
 
         let mut overrides = HashMap::new();
@@ -3974,7 +3970,7 @@ mod tests {
             }],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = CliKind::Claude;
+        cfg.defaults.worker = Some(CliKind::Claude);
         cfg.defaults.fallback_workers = vec!["opencode:fallback-model".to_owned()];
         let probe = |kind: CliKind| match kind {
             CliKind::Claude => ProviderAuthState::unavailable(
@@ -4046,7 +4042,7 @@ mod tests {
             ],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = CliKind::OpenCode;
+        cfg.defaults.worker = Some(CliKind::OpenCode);
         cfg.roles.insert(
             "claude_role".to_owned(),
             RoleModelConfig {

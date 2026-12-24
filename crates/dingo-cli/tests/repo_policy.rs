@@ -262,6 +262,7 @@ fn skipped_verification_has_its_own_exit_code() {
 #[test]
 fn verify_commands_written_by_init_need_no_separate_approval() {
     let sandbox = Sandbox::new();
+    sandbox.write("repo/Cargo.toml", "[workspace]\n");
     let init = sandbox.dingo(&["init"]);
     assert!(init.status.success(), "{}", stderr(&init));
     let result = sandbox.run(&[]);
@@ -276,6 +277,7 @@ fn docs_init_keeps_an_approval_and_never_creates_one() {
     };
 
     let sandbox = Sandbox::new();
+    sandbox.write("repo/Cargo.toml", "[workspace]\n");
     stdout(&sandbox.dingo(&["init"]));
     let docs = sandbox.dingo(&["docs", "init"]);
     stdout(&docs);
@@ -1251,8 +1253,10 @@ fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
     assert!(events[0].ends_with("run_command was denied"), "{events:?}");
 }
 
-/// How a stub CLI was started: its arguments, then what it would read of the repository.
-const LOG_START: &str = "echo \"start $(basename \"$0\") $*\" >> \"$STUB_LOG\"\n\
+/// How a stub CLI was started: its arguments, then what it would read of the repository. Dingo
+/// also asks for the login, in the home folder. That is no run and is not recorded.
+const LOG_START: &str = "if [ \"$1\" = auth ]; then echo '{\"loggedIn\": true}'; exit; fi\n\
+     echo \"start $(basename \"$0\") $*\" >> \"$STUB_LOG\"\n\
      echo \"env $OPENCODE_CONFIG_PROJECT_DISABLE$OPENCODE_DISABLE_PROJECT_CONFIG\" \
      \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" >> \"$STUB_LOG\"\n\
      echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n\

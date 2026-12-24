@@ -268,7 +268,7 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
 
 ## Supported Backends
 
-Nothing to configure for a first run: Dingo uses the first of `claude`, `codex`, `opencode` and `agy` that is installed. Choose another one in the message box, or for a project under `[defaults]` in `.dingo/config.toml`.
+Nothing to configure for a first run: Dingo uses the first of `claude`, `codex`, `opencode` and `agy` that is installed and logged in. Choose another one in the message box, or for a project under `[defaults]` in `.dingo/config.toml`.
 
 | Adapter | Type | Auth / Source |
 | --- | --- | --- |
