@@ -5,6 +5,7 @@ Every request is intercepted. No real sessions, messages or Git operations.
 
 import re
 import time
+from urllib.parse import unquote
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
@@ -141,6 +142,18 @@ uploads = []
 deleted_meetings = []
 pending_approvals = []
 waiting_decisions = []
+run_files = [
+    dict(path="/work/dingo/out/Stock.xlsx", shown="out/Stock.xlsx", made=True, modified_ms=NOW, size=7016, kind="sheet"),
+    dict(path="/work/dingo/out/offer.docx", shown="out/offer.docx", made=True, modified_ms=NOW, size=900, kind="office"),
+    dict(path="/work/dingo/notes.md", shown="notes.md", made=False, modified_ms=NOW, size=20, kind="markdown"),
+]
+open_files = {
+    "Stock.xlsx": dict(kind="sheet", parts=["Stock"], part=0, height=2, width=2, shown_width=2, merged=[], **{"from": 0}, rows=[
+        [dict(t="Item", b=True, bg="#fff2cc"), dict(t="Price")], [dict(t="Bolt"), dict(t="14.50", n=True, f="A1*2")]]),
+    "offer.docx": dict(kind="office", html='<h1 onclick="window.hacked=1">Offer</h1><p>Three <strong>steps</strong></p>'
+                       '<script>window.hacked=1</script><img src="https://evil.test/x.png" onerror="window.hacked=1"><p><a href="javascript:1">Link</a></p>'),
+    "notes.md": dict(kind="markdown", text="# Notes\n\nHello", editable=True),
+}
 features = [dict(id="questions", title="Questions from agents", about="An agent can ask you to choose.", enabled=True, own=False, options=[
     dict(key="no_answer", title="When you do not answer", value="continue", choices=[
         dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
@@ -458,6 +471,14 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if re.search(r"/runs/[^/]+/files$", path):
+        return route.fulfill(json=dict(files=run_files if "/runs/zephyr/" in path else [], more=0))
+    if re.search(r"/runs/[^/]+/file$", path):
+        if request.method == "POST":
+            posts.append((path, request.post_data_json))
+            return route.fulfill(json=dict(ok=True, version="v2"))
+        name = unquote(url.split("path=")[1].split("&")[0])
+        return route.fulfill(json=dict(path=name, version="v1", **open_files[name.rsplit("/", 1)[-1]]))
     if path.endswith("/api/features"):
         if request.method == "POST":
             change = request.post_data_json
@@ -3501,6 +3522,54 @@ def check_decisions(page):
     posts.clear()
 
 
+def check_files(page):
+    get = page.locator
+    to_chat(page)
+    refresh(page)
+    strip = get("#run-files")
+    # Only what the session made is offered under the chat.
+    expect(strip.locator(".btn-secondary")).to_have_text(["Stock.xlsx", "offer.docx"])
+    strip.get_by_role("button", name="Stock.xlsx").click()
+    view = get("#files-view")
+    cell = view.locator(".sheet td").nth(3)
+    expect(cell).to_have_text("14.50")
+    cell.click()
+    note = view.get_by_label("What should change?")
+    note.fill("Use euros")
+    note.press("Enter")
+    expect(view.locator(".file-marks li")).to_contain_text("cell B2 on sheet Stock: Use euros")
+    view.get_by_role("button", name="Send to").click()
+    expect(view.locator(".file-marks li")).to_have_count(0)
+    # The session is busy, so the notes wait and go out with its next turn.
+    was, runs[1]["status"] = runs[1]["status"], "completed"
+    with page.expect_request(lambda r: r.url.endswith("/zephyr/follow")) as sent:
+        refresh(page)
+    prompt = sent.value.post_data_json["prompt"]
+    assert "Please change this file: /work/dingo/out/Stock.xlsx" in prompt
+    assert '- cell B2 on sheet Stock ("14.50 (formula =A1*2)"): Use euros' in prompt, prompt
+    runs[1]["status"] = was
+    refresh(page)
+    # Nothing a document carries can run, load or link anywhere.
+    view.get_by_label("All files").click()
+    view.locator(".file-row", has_text="offer.docx").click()
+    expect(view.locator(".file-page h1")).to_have_text("Offer")
+    expect(view.locator(".file-page :is(script, a, img, [onclick], [style])")).to_have_count(0)
+    assert page.evaluate("window.hacked") is None
+    view.get_by_label("All files").click()
+    view.locator(".file-row", has_text="notes.md").click()
+    view.get_by_role("button", name="Edit").click()
+    view.get_by_label("Text of notes.md").fill("# Notes\n\nBetter")
+    # Unsaved text is not lost by going back.
+    view.get_by_label("All files").click()
+    page.get_by_role("button", name="Keep editing").click()
+    view.get_by_role("button", name="Save").click()
+    expect(view.locator(".file-page")).to_contain_text("Better")
+    assert last_post("/file")[1] == dict(text="# Notes\n\nBetter", version="v1")
+    view.get_by_label("All files").click()
+    page.click("#close-right-btn")
+    posts.clear()
+
+
 def check_features(page):
     get = page.locator
     open_settings(page)
@@ -3954,6 +4023,7 @@ def test_workspace():
         check_room(page)
         check_routines(page)
         check_decisions(page)
+        check_files(page)
         check_features(page)
         check_visible_role_names(page)
         check_agent_faces(page)

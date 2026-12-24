@@ -22,3 +22,12 @@ Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop sh
 - **Model weights license:** OpenRAIL-M (cached separately under `~/.cache/supertonic3/`, not committed to this repository)
 - **Integration:** Invoked on demand via an isolated local Python venv (`~/Library/Application Support/Dingo/tts-venv` or `DINGO_TTS_PYTHON`) over stdin/stdout without writing audio to disk.
 - **Python setup:** uses `uv` from the computer, or downloads [astral-sh/uv](https://github.com/astral-sh/uv) (Apache-2.0 / MIT, pinned version, verified by SHA-256) into Dingo's data folder.
+
+## File preview (`dingo preview-worker`)
+
+Linked into the `dingo` binary and run in a process of its own. They read local files and make no network requests.
+
+- [calamine](https://github.com/tafia/calamine) (MIT): Excel and OpenDocument sheets
+- [office_oxide](https://github.com/yfedoseev/office_oxide) (MIT OR Apache-2.0): Word and PowerPoint
+- [hayro](https://github.com/LaurenzV/hayro) (Apache-2.0 OR MIT): PDF pages
+- [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer) (MIT): Mermaid diagrams

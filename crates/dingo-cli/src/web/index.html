@@ -1081,6 +1081,50 @@
     .decision-note { margin-top: 14px; }
     .decision-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
     .decision-foot span { flex: 1; min-width: 0; color: var(--muted); font-size: var(--t2); }
+    /* Files a session made or used: links in the chat, and the open file in the side panel. */
+    .run-files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 760px; margin: 16px auto 0; padding-left: 52px; }
+    .run-files[hidden] { display: none; } .run-files > span { color: var(--faint); font-size: var(--t2); }
+    .run-files .btn-secondary { max-width: 260px; } .run-files .btn-secondary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-link { color: var(--accent-text); cursor: pointer; }
+    @media (hover: hover) { .file-link:hover { text-decoration: underline; text-underline-offset: 3px; } }
+    .right-pane.wide { width: min(max(var(--right-w), 48vw), 1040px); max-width: none; }
+    .files-view { display: flex; flex-direction: column; flex: 1; min-height: 0; } .files-view[hidden] { display: none; }
+    .files-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 24px; }
+    .files-list h3 { margin: 16px 8px 4px; color: var(--muted); font-size: var(--t2); font-weight: 500; }
+    .files-list p { margin: 24px 8px; color: var(--muted); text-wrap: pretty; }
+    .file-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--ctl-lg); padding: 6px 8px; border: 0; border-radius: var(--r1); background: none; color: var(--text); text-align: left; cursor: pointer; }
+    .file-row > span { flex: 1; min-width: 0; } .file-row strong, .file-row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-row strong { font-weight: 500; } .file-row small, .file-row time { color: var(--muted); font-size: var(--t2); }
+    @media (hover: hover) { .file-row:hover { background: var(--hover); } }
+    .file-head { display: flex; align-items: center; gap: 6px; flex: none; padding: 4px 12px 8px; }
+    .file-head > span { flex: 1; min-width: 0; } .file-head strong, .file-head small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-head strong { font-weight: 600; } .file-head small { color: var(--muted); font-size: var(--t2); }
+    .file-parts { display: flex; align-items: center; gap: 4px; flex: none; overflow-x: auto; padding: 0 12px 8px; }
+    .file-parts span { padding: 0 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .file-body { position: relative; flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
+    .file-body > .msg-body, .file-page { max-width: 760px; margin: 0 auto; padding: 20px 24px 40px; }
+    .file-body > p { margin: 24px; color: var(--muted); }
+    .file-body > textarea { width: 100%; height: 100%; padding: 16px 20px; border: 0; border-radius: 0; background: none; box-shadow: none; font: var(--t2)/1.6 var(--font-mono); resize: none; }
+    .file-body > pre { margin: 0; padding: 16px 20px; font: var(--t2)/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .file-body iframe { width: 100%; height: 100%; border: 0; background: #ffffff; }
+    .file-body :is(audio, video) { display: block; max-width: calc(100% - 48px); margin: 24px auto; }
+    .file-picture { position: relative; display: block; width: fit-content; max-width: calc(100% - 32px); margin: 16px auto; touch-action: none; cursor: crosshair; }
+    .file-picture > :is(img, svg) { display: block; max-width: 100%; height: auto; border-radius: var(--r0); background: #ffffff; box-shadow: var(--shadow-card); user-select: none; }
+    .mark-box { position: absolute; border-radius: var(--r0); box-shadow: 0 0 0 2px var(--accent); background: var(--accent-soft); pointer-events: none; }
+    .sheet { border-collapse: separate; border-spacing: 0; font-size: var(--t2); font-variant-numeric: tabular-nums; }
+    .sheet :is(td, th) { max-width: 320px; height: var(--ctl-sm); padding: 3px 8px; overflow: hidden; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); text-overflow: ellipsis; white-space: pre; }
+    .sheet th { position: sticky; z-index: 1; top: 0; background: var(--card); color: var(--muted); font-weight: 400; }
+    .sheet tbody th { top: auto; left: 0; text-align: right; } .sheet thead th:first-child { left: 0; z-index: 2; }
+    .sheet td { color: var(--text); cursor: pointer; } .sheet td.num { text-align: right; } .sheet td.strong { font-weight: 600; }
+    :is(.sheet td, .file-page [tabindex]):is(.marked, :focus-visible) { outline: none; box-shadow: inset 0 0 0 2px var(--accent-line); }
+    .file-page > [tabindex] { border-radius: var(--r0); cursor: pointer; }
+    @media (hover: hover) { :is(.sheet td, .file-page > [tabindex]):hover { background-color: var(--hover); } }
+    .file-page img { max-width: 100%; height: auto; } .file-page td p { margin: 0; } .file-page .large { font-size: var(--t6); font-weight: 600; letter-spacing: -.02em; line-height: 1.25; }
+    .file-marks { flex: none; max-height: 45%; overflow-y: auto; padding: 12px; border-top: 1px solid var(--line); background: var(--card); }
+    .file-marks form { display: flex; gap: 8px; } .file-marks input { flex: 1; min-width: 0; }
+    .file-marks ul { margin: 0 0 10px; padding: 0; list-style: none; } .file-marks li { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
+    .file-marks li span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .file-marks p { margin: 0 0 8px; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .file-marks .decision-foot { margin-top: 10px; }
     .features-scope { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; color: var(--muted); font-size: var(--t2); }
     .features-scope select { flex: 0 1 260px; min-width: 0; }
     .feature-option { padding-left: 20px; } .feature-option .settings-row-title { font-weight: 400; }
@@ -1556,6 +1600,8 @@
       .pick { padding: 0 5px; } #pick-effort { flex-shrink: 0; } .stop-btn .clock { display: none; }
     }
     @media (max-width: 980px) {
+      .right-pane.wide { width: calc(100vw - 2 * var(--gutter)); }
+      .run-files { padding-left: 0; }
       .right-pane { position: absolute; top: var(--gutter); right: var(--gutter); bottom: var(--gutter); z-index: 15; width: min(94vw, 440px); box-shadow: var(--shadow-pop); }
       #resizer-right { display: none; }
     }
@@ -1728,6 +1774,7 @@
               </div>
               <div id="bot-chat-empty" class="bot-chat-empty" hidden></div>
               <div id="timeline" class="timeline" hidden></div>
+              <section id="run-files" class="run-files" aria-label="Files from this session" hidden></section>
               <section id="run-decisions" class="run-decisions" aria-label="Decisions in this session" hidden></section>
             </div>
             <aside id="backlog-rail" class="chat-rail" aria-label="Project backlog" hidden></aside>
@@ -1950,6 +1997,7 @@
         <div class="tabs panel-tabs" role="tablist" aria-label="Side panel">
           <button role="tab" id="panel-tab-agent" data-panel="agent" aria-selected="true" aria-controls="subagent-chat-wrap" type="button">Agent</button>
           <button role="tab" id="panel-tab-browser" data-panel="browser" aria-selected="false" aria-controls="browser-view" type="button" hidden>Browser</button>
+          <button role="tab" id="panel-tab-files" data-panel="files" aria-selected="false" aria-controls="files-view" type="button">Files</button>
           <button role="tab" id="panel-tab-details" data-panel="details" aria-selected="false" aria-controls="overview" type="button">Details</button>
           <span class="ink" aria-hidden="true"></span>
           <button id="close-right-btn" class="icon-btn" type="button" aria-label="Close panel" title="Close panel (])"><i data-icon="close"></i></button>
@@ -1972,6 +2020,7 @@
           </div>
         </div>
         <section id="browser-view" class="browser-view" aria-label="Browser" hidden></section>
+        <section id="files-view" class="files-view" aria-label="Files" hidden></section>
         <section id="overview" aria-label="Session details" hidden>
           <section class="inspector" id="run-summary"></section>
           <section class="inspector" id="file-summary"></section>
@@ -4550,6 +4599,617 @@
       return row;
     }
 
+    /* -------------------------------------------------------------------
+       Files: what a session made or used, shown without leaving Dingo.
+       A note on a cell, paragraph or area goes to the agent, which makes the change.
+       ------------------------------------------------------------------- */
+    var FILES_EVERY_MS = 5000;
+    var openFile = null;
+    var filesState = { runId: null, key: '', at: 0, files: [], more: 0, error: '', loaded: false };
+    var fileSerial = 0;
+
+    function loadFiles(force) {
+      var run = getRun(state.selectedId);
+      if (!run) { filesState = { runId: null, key: '', at: 0, files: [], more: 0, error: '', loaded: false }; drawFiles(); return; }
+      if (filesState.runId !== run.id) {
+        openFile = null;
+        filesState = { runId: run.id, key: '', at: 0, files: [], more: 0, error: '', loaded: false };
+        drawFiles();
+      }
+      var key = run.updated_at_ms + ':' + run.status, now = Date.now();
+      if (!force && (filesState.key === key || (ACTIVE_STATUSES[run.status] && now - filesState.at < FILES_EVERY_MS))) return;
+      filesState.key = key;
+      filesState.at = now;
+      apiGet('/api/runs/' + encodeURIComponent(run.id) + '/files').then(function (data) {
+        if (filesState.runId !== run.id) return;
+        filesState.files = data.files || [];
+        filesState.more = data.more || 0;
+        filesState.error = '';
+        filesState.loaded = true;
+        drawFiles();
+        linkFiles();
+      }).catch(function (e) {
+        if (filesState.runId !== run.id) return;
+        filesState.error = e.message;
+        filesState.files = [];
+        filesState.loaded = true;
+        drawFiles();
+      });
+    }
+
+    function fileUrl(path, tail, query) {
+      return '/api/runs/' + encodeURIComponent(filesState.runId) + '/file' + (tail || '') + '?path=' + encodeURIComponent(path) + (query || '');
+    }
+    function fileSize(bytes) {
+      return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? Math.round(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB';
+    }
+
+    /* A file name in an answer opens that file. The longest match wins, so a plain name
+       never hides a full path; a name two files share stays text. */
+    function fileNamed(text) {
+      var name = String(text || '').trim().replace(/^file:\/\//, '').replace(/^\.\//, '').replace(/:\d+(?::\d+)?$/, '');
+      if (!name || name.length > 400) return null;
+      var hits = filesState.files.filter(function (f) { return f.path === name || f.shown === name; });
+      if (!hits.length) hits = filesState.files.filter(function (f) { return f.path.endsWith('/' + name) || f.path.endsWith('\\' + name); });
+      return hits.length === 1 ? hits[0] : null;
+    }
+    function linkFiles() {
+      if (!filesState.files.length) return;
+      document.querySelectorAll('#timeline .msg-body :not(pre) > code:not(.file-link), #timeline .file-ref:not(.file-link)').forEach(function (n) {
+        var file = fileNamed(n.title || n.textContent) || fileNamed(n.textContent);
+        if (!file) return;
+        n.classList.add('file-link');
+        n.setAttribute('role', 'link');
+        n.tabIndex = 0;
+        n.dataset.file = file.path;
+      });
+    }
+    function followFileLink(e) {
+      var link = e.target.closest && e.target.closest('.file-link');
+      if (!link || (e.type === 'keydown' && e.key !== 'Enter')) return;
+      e.preventDefault();
+      showFile(link.dataset.file);
+    }
+    document.getElementById('timeline').addEventListener('click', followFileLink);
+    document.getElementById('timeline').addEventListener('keydown', followFileLink);
+
+    function drawRunFiles() {
+      var host = document.getElementById('run-files');
+      var which = data(filesState), shown = which.slice(0, 5);
+      host.hidden = !shown.length;
+      var changed = redraw(host, JSON.stringify([filesState.runId, which.map(function (f) { return [f.path, f.made]; })]), function () {
+        var out = shown.map(function (f) {
+          var b = plainButton('btn-secondary', '', function () { showFile(f.path); });
+          b.append(icon('file'), el('span', '', folderName(f.path)));
+          b.title = f.shown;
+          return b;
+        });
+        if (which.length > shown.length) out.push(plainButton('quiet-btn', (which.length - shown.length) + ' more', function () { openFile = null; openPanel('files'); }));
+        return out;
+      });
+      if (changed && shown.length && state.followLive && state.activeTab === 'chat') jumpToLatest();
+      function data(from) {
+        var mode = featureValue('files', 'in_chat', 'made');
+        /* Source code has the diff. Here are the results a person opens. */
+        return mode === 'none' ? [] : from.files.filter(function (f) { return f.kind !== 'code' && (f.made || mode === 'all'); });
+      }
+    }
+
+    function drawFiles() {
+      drawRunFiles();
+      if (state.panelTab !== 'files') return;
+      var host = document.getElementById('files-view');
+      document.getElementById('right-pane').classList.toggle('wide', !!openFile);
+      if (openFile) { if (host.firstChild !== openFile.node) host.replaceChildren(openFile.node); return; }
+      redraw(host, JSON.stringify([filesState.runId, filesState.loaded, filesState.error, filesState.files]), function () {
+        var list = el('div', 'files-list');
+        [['Made or changed', true], ['Used', false]].forEach(function (group) {
+          var files = filesState.files.filter(function (f) { return f.made === group[1]; });
+          if (!files.length) return;
+          list.append(el('h3', '', group[0]));
+          files.forEach(function (f) {
+            var row = plainButton('file-row', '', function () { showFile(f.path); });
+            var name = el('span');
+            name.append(el('strong', '', folderName(f.path)), el('small', '', f.shown + ', ' + fileSize(f.size)));
+            row.append(icon('file'), name, el('time', '', relTime(f.modified_ms)));
+            row.title = f.path;
+            list.append(row);
+          });
+        });
+        if (filesState.more) list.append(el('p', '', filesState.more + ' more files are not listed.'));
+        if (filesState.error) list.replaceChildren(el('p', '', filesState.error), plainButton('btn-secondary', 'Try again', function () { loadFiles(true); }));
+        else if (!list.firstChild) list.append(el('p', '', !filesState.runId ? 'Open a session to see its files.' : filesState.loaded
+          ? 'No files yet. Documents, images and code this session makes or reads show up here.' : 'Looking for files…'));
+        return [list];
+      });
+    }
+
+    function showFile(path, part) {
+      var keep = openFile && openFile.path === path && openFile.runId === filesState.runId ? openFile.marks : [];
+      var file = { path: path, runId: filesState.runId, part: part || 0, marks: keep, target: null, node: el('div', 'files-view') };
+      openFile = file;
+      file.body = el('div', 'file-body');
+      file.body.append(el('p', '', 'Opening…'));
+      file.node.append(fileHead(file), file.body);
+      openPanel('files');
+      drawFiles();
+      readFile(file, 0).then(function (data) {
+        file.data = data;
+        paintFile(file);
+      }).catch(function (e) {
+        file.body.replaceChildren(el('p', '', e.message));
+      });
+    }
+    function readFile(file, from) {
+      var serial = ++fileSerial;
+      return apiGet(fileUrl(file.path, '', '&part=' + file.part + '&from=' + from)).then(function (data) {
+        if (serial !== fileSerial || openFile !== file) return new Promise(function () {});
+        return data;
+      });
+    }
+
+    function fileHead(file) {
+      var head = el('div', 'file-head'), known = filesState.files.find(function (f) { return f.path === file.path; });
+      var back = iconButton('icon-btn', 'back');
+      back.setAttribute('aria-label', 'All files');
+      back.title = 'All files';
+      back.addEventListener('click', function () { leaveFile(function () { openFile = null; document.getElementById('files-view').__sig = null; drawFiles(); }); });
+      var name = el('span');
+      name.append(el('strong', '', folderName(file.path)), el('small', '', known ? known.shown : file.path));
+      name.title = file.path;
+      file.edit = plainButton('quiet-btn', 'Edit', function () { editFile(file); });
+      file.edit.hidden = true;
+      head.append(back, name, file.edit, plainButton('quiet-btn', 'Show in folder', function () {
+        apiPost(fileUrl(file.path, '/reveal'), {}).catch(function (e) { toast(e.message, 'error'); });
+      }));
+      return head;
+    }
+    function leaveFile(go) {
+      var box = openFile && openFile.editor;
+      if (!box || box.value === openFile.data.text) return go();
+      openModal('Discard your changes?', function (body) {
+        body.append(el('p', '', 'Your edits to ' + folderName(openFile.path) + ' are not saved.'));
+        var foot = el('div', 'modal-foot');
+        foot.append(plainButton('btn-secondary', 'Keep editing', function () { closeModal(); }),
+          plainButton('btn-primary danger', 'Discard changes', function () { closeModal(); go(); }));
+        body.append(foot);
+      });
+    }
+
+    var FILE_PAINTERS = {
+      image: function (file) { return picture(file, blobSource(file)); },
+      audio: function (file) { return player(file, 'audio'); },
+      video: function (file) { return player(file, 'video'); },
+      pdf: function (file, data) {
+        var img = el('img');
+        img.src = 'data:image/png;base64,' + data.png;
+        img.alt = 'Page ' + (data.part + 1);
+        return picture(file, img, 'page ' + (data.part + 1));
+      },
+      mermaid: function (file, data) {
+        var img = el('img');
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.svg);
+        img.alt = 'Diagram';
+        return picture(file, img);
+      },
+      excalidraw: function (file, data) { return picture(file, sketch(JSON.parse(data.text))); },
+      sheet: sheetView,
+      csv: sheetView,
+      office: function (file, data) { return page(file, cleanDocument(data.html)); },
+      markdown: function (file, data) {
+        var box = el('div');
+        renderRichText(box, data.text);
+        return page(file, box);
+      },
+      notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text))); },
+      html: function (file, data) {
+        /* No scripts and no requests: the page can only draw itself. */
+        var frame = el('iframe');
+        frame.setAttribute('sandbox', '');
+        frame.title = folderName(file.path);
+        frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + data.text;
+        return frame;
+      },
+      code: function (file, data) {
+        var text = data.text;
+        if (/\.json$/i.test(file.path)) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) {} }
+        return el('pre', '', text);
+      }
+    };
+
+    function paintFile(file) {
+      var data = file.data, view;
+      file.editor = null;
+      try { view = FILE_PAINTERS[data.kind](file, data); }
+      catch (_) { view = data.text ? el('pre', '', data.text) : el('p', '', 'This file cannot be shown.'); }
+      file.body.replaceChildren(view);
+      file.body.scrollTop = 0;
+      file.edit.hidden = !data.editable;
+      file.edit.textContent = 'Edit';
+      if (file.parts) file.parts.remove();
+      file.parts = fileParts(file, data);
+      if (file.parts) file.body.before(file.parts);
+      drawMarks(file);
+    }
+
+    function fileParts(file, data) {
+      var named = Array.isArray(data.parts), count = named ? data.parts.length : data.parts;
+      if (!(count > 1)) return null;
+      var bar = el('div', 'file-parts');
+      function go(part) { file.part = part; readFile(file, 0).then(function (d) { file.data = d; paintFile(file); }).catch(function (e) { toast(e.message, 'error'); }); }
+      if (named) {
+        var tabs = el('div', 'segmented');
+        tabs.setAttribute('role', 'group');
+        tabs.setAttribute('aria-label', 'Sheets');
+        data.parts.forEach(function (name, at) {
+          var b = plainButton('seg-btn', name, function () { go(at); });
+          b.setAttribute('aria-pressed', String(at === data.part));
+          tabs.append(b);
+        });
+        bar.append(tabs);
+      } else {
+        [['back', 'Previous page', -1], ['next', 'Next page', 1]].forEach(function (step) {
+          var b = iconButton('icon-btn', step[0]);
+          b.setAttribute('aria-label', step[1]);
+          b.disabled = !(data.part + step[2] >= 0 && data.part + step[2] < count);
+          b.addEventListener('click', function () { go(data.part + step[2]); });
+          bar.append(b);
+        });
+        bar.insertBefore(el('span', '', 'Page ' + (data.part + 1) + ' of ' + count), bar.lastChild);
+      }
+      return bar;
+    }
+
+    function blobSource(file) {
+      var img = el('img');
+      img.alt = folderName(file.path);
+      setApiImage(img, fileUrl(file.path, '/raw', '&v=' + encodeURIComponent(file.data.version)));
+      return img;
+    }
+    function player(file, tag) {
+      var node = el(tag);
+      node.controls = true;
+      apiFetch(fileUrl(file.path, '/raw')).then(function (r) { return r.blob(); }).then(function (blob) {
+        node.src = URL.createObjectURL(blob);
+      }).catch(function (e) { toast(e.message, 'error'); });
+      return node;
+    }
+
+    /* ---------- What a note is about ---------- */
+    function pointAt(file, node, about, quote) {
+      file.body.querySelectorAll('.marked').forEach(function (n) { n.classList.remove('marked'); });
+      if (node) node.classList.add('marked');
+      file.target = { about: about, quote: quote ? String(quote).trim().slice(0, 160) : '' };
+      drawMarks(file, true);
+    }
+    /* Blocks of a document take a click or Enter. */
+    function markable(file, node, about, quote) {
+      node.tabIndex = 0;
+      node.addEventListener('click', function (e) {
+        if (e.target.closest('a, button') || String(window.getSelection())) return;
+        pointAt(file, node, about(), quote());
+      });
+      node.addEventListener('keydown', function (e) {
+        if (e.key !== 'Enter' || e.target !== node) return;
+        e.preventDefault();
+        pointAt(file, node, about(), quote());
+      });
+    }
+    function page(file, content) {
+      var box = el('div', 'file-page msg-body');
+      box.append.apply(box, Array.from(content.childNodes));
+      Array.from(box.children).forEach(function (n) {
+        if (!n.textContent.trim() && !n.querySelector('img') && n.tagName !== 'IMG') return;
+        markable(file, n, function () { return n.tagName === 'TABLE' || n.querySelector('table') ? 'the table' : /^H\d$/.test(n.tagName) ? 'the heading' : n.tagName === 'IMG' ? 'the picture' : 'the paragraph'; },
+          function () { return n.textContent; });
+      });
+      return box;
+    }
+    function picture(file, img, where) {
+      var box = el('div', 'file-picture'), from = null, frame = null;
+      box.append(img);
+      box.title = 'Drag over an area to add a note about it';
+      img.draggable = false;
+      function at(e) {
+        var r = box.getBoundingClientRect();
+        return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
+      }
+      function area(a, b) { return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])]; }
+      box.addEventListener('pointerdown', function (e) {
+        if (e.button) return;
+        from = at(e);
+        box.setPointerCapture(e.pointerId);
+        box.querySelectorAll('.mark-box').forEach(function (n) { n.remove(); });
+        frame = el('span', 'mark-box');
+        box.append(frame);
+      });
+      box.addEventListener('pointermove', function (e) {
+        if (!from) return;
+        ['left', 'top', 'width', 'height'].forEach(function (side, i) { frame.style[side] = area(from, at(e))[i] * 100 + '%'; });
+      });
+      box.addEventListener('pointerup', function (e) {
+        if (!from) return;
+        var a = area(from, at(e)), pct = function (n) { return Math.round(n * 100); };
+        from = null;
+        if (a[2] < .01 || a[3] < .01) { frame.remove(); return; }
+        pointAt(file, null, 'the area from ' + pct(a[0]) + '% to ' + pct(a[0] + a[2]) + '% across and ' + pct(a[1]) + '% to ' + pct(a[1] + a[3]) + '% down' + (where ? ' on ' + where : ''));
+      });
+      return box;
+    }
+
+    function drawMarks(file, focus) {
+      if (file.foot) file.foot.remove();
+      var foot = file.foot = el('div', 'file-marks'), run = getRun(file.runId);
+      if (file.marks.length) {
+        var list = el('ul');
+        file.marks.forEach(function (m, at) {
+          var li = el('li'), drop = iconButton('icon-btn', 'close');
+          drop.setAttribute('aria-label', 'Remove this note');
+          drop.addEventListener('click', function () { file.marks.splice(at, 1); drawMarks(file); });
+          li.append(el('span', '', m.about + ': ' + m.note), drop);
+          list.append(li);
+        });
+        foot.append(list);
+      }
+      var target = file.target || { about: 'the whole file', quote: '' };
+      foot.append(el('p', '', file.target ? 'About ' + target.about + (target.quote ? ': “' + target.quote + '”' : '')
+        : 'Choose a place in the file, or write about the whole file.'));
+      var form = el('form'), input = el('input'), add = el('button', 'btn-secondary', 'Add note');
+      input.placeholder = 'What should change?';
+      input.setAttribute('aria-label', 'What should change?');
+      input.maxLength = 1000;
+      input.value = file.draft || '';
+      input.addEventListener('input', function () { file.draft = input.value; });
+      add.type = 'submit';
+      form.append(input, add);
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (!input.value.trim()) return;
+        file.marks.push({ about: target.about, quote: target.quote, note: input.value.trim() });
+        file.target = null;
+        file.draft = '';
+        file.body.querySelectorAll('.marked').forEach(function (n) { n.classList.remove('marked'); });
+        drawMarks(file, true);
+      });
+      foot.append(form);
+      if (file.marks.length) {
+        var acts = el('div', 'decision-foot');
+        acts.append(plainButton('btn-primary', 'Send to ' + (run ? agentName(run) : 'the agent'), function () { sendMarks(file); }),
+          el('span', '', 'The agent makes the changes and keeps the rest as it is.'));
+        foot.append(acts);
+      }
+      file.node.append(foot);
+      if (focus) input.focus();
+    }
+    function sendMarks(file) {
+      var lines = file.marks.map(function (m) { return '- ' + m.about + (m.quote ? ' ("' + m.quote.replace(/\s+/g, ' ') + '")' : '') + ': ' + m.note; });
+      enqueueMessage(file.runId, 'Please change this file: ' + file.path + '\n' + lines.join('\n') + '\nKeep everything else in the file as it is, then check the result.');
+      file.marks = [];
+      flushQueues();
+      renderQueue();
+      drawMarks(file);
+      toast(runIsBusy(file.runId) ? 'Sent after the current step' : 'Sent', 'success');
+    }
+
+    /* ---------- Edit text by hand ---------- */
+    function editFile(file) {
+      if (file.editor) {
+        if (file.editor.value === file.data.text) return paintFile(file);
+        file.edit.disabled = true;
+        var text = file.editor.value;
+        return apiPost(fileUrl(file.path), { text: text, version: file.data.version }).then(function (saved) {
+          file.data.text = text;
+          file.data.version = saved.version;
+          toast('Saved', 'success');
+          paintFile(file);
+        }).catch(function (e) { toast(e.message, 'error'); }).finally(function () { file.edit.disabled = false; });
+      }
+      var box = file.editor = el('textarea');
+      box.value = file.data.text;
+      box.spellcheck = false;
+      box.setAttribute('aria-label', 'Text of ' + folderName(file.path));
+      box.addEventListener('input', function () { file.edit.textContent = box.value === file.data.text ? 'Done' : 'Save'; });
+      file.edit.textContent = 'Done';
+      if (file.foot) file.foot.remove();
+      file.body.replaceChildren(box);
+      box.focus();
+    }
+
+    /* ---------- Sheets ---------- */
+    function columnName(at) {
+      for (var name = ''; at >= 0; at = Math.floor(at / 26) - 1) name = String.fromCharCode(65 + at % 26) + name;
+      return name;
+    }
+    function sheetView(file, data) {
+      var box = el('div'), table = el('table', 'sheet'), head = el('tr'), body = el('tbody'), thead = el('thead');
+      var sheet = Array.isArray(data.parts) ? data.parts[data.part] : '';
+      head.append(el('th'));
+      for (var c = 0; c < data.shown_width; c++) head.append(el('th', '', columnName(c)));
+      thead.append(head);
+      table.append(thead, body);
+      function add(part) {
+        var spans = {}, covered = {};
+        (part.merged || []).forEach(function (m) {
+          spans[m[0] + ':' + m[1]] = m;
+          for (var r = m[0]; r <= m[2] && r < part.from + part.rows.length; r++) for (var k = m[1]; k <= m[3]; k++) if (r !== m[0] || k !== m[1]) covered[r + ':' + k] = true;
+        });
+        part.rows.forEach(function (cells, i) {
+          var at = part.from + i, row = el('tr');
+          row.append(el('th', '', at + 1));
+          cells.forEach(function (cell, k) {
+            if (covered[at + ':' + k]) return;
+            var td = el('td', cell ? (cell.n ? 'num ' : '') + (cell.b ? 'strong' : '') : '', cell ? cell.t : '');
+            var span = spans[at + ':' + k];
+            if (span) { td.rowSpan = span[2] - span[0] + 1; td.colSpan = span[3] - span[1] + 1; }
+            /* The fill becomes a tint, so the text stays readable in both themes. */
+            if (cell && cell.bg) td.style.backgroundColor = 'color-mix(in srgb, ' + cell.bg + ' 28%, var(--sheet))';
+            if (cell) td.title = cell.f ? cell.t + '\n=' + cell.f : cell.t;
+            markable(file, td, function () { return 'cell ' + columnName(k) + (at + 1) + (sheet ? ' on sheet ' + sheet : ''); },
+              function () { return cell ? cell.t + (cell.f ? ' (formula =' + cell.f + ')' : '') : 'empty'; });
+            td.tabIndex = -1;
+            row.append(td);
+          });
+          body.append(row);
+        });
+      }
+      add(data);
+      /* One stop for Tab; the arrow keys move from cell to cell. */
+      var first = body.querySelector('td');
+      if (first) first.tabIndex = 0;
+      table.addEventListener('keydown', function (e) {
+        var step = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key], td = e.target.closest('td');
+        if (!step || !td) return;
+        var row = body.rows[td.parentNode.sectionRowIndex + step[0]], next = row && row.cells[td.cellIndex + step[1]];
+        if (!next || next.tagName !== 'TD') return;
+        e.preventDefault();
+        td.tabIndex = -1;
+        next.tabIndex = 0;
+        next.focus();
+      });
+      box.append(table);
+      var loaded = data.from + data.rows.length;
+      if (loaded < data.height) {
+        var more = plainButton('quiet-btn', '', function () {
+          more.disabled = true;
+          readFile(file, loaded).then(function (next) {
+            add(next);
+            loaded = next.from + next.rows.length;
+            label();
+          }).catch(function (e) { toast(e.message, 'error'); }).finally(function () { more.disabled = false; });
+        });
+        var label = function () { more.hidden = loaded >= data.height; more.textContent = 'Show more rows (' + loaded.toLocaleString() + ' of ' + data.height.toLocaleString() + ')'; };
+        label();
+        box.append(more);
+      }
+      if (!data.rows.length) return el('p', '', 'This sheet is empty.');
+      if (data.width > data.shown_width) box.append(el('p', 'file-more', (data.width - data.shown_width) + ' more columns are not shown.'));
+      return box;
+    }
+
+    /* ---------- Documents ---------- */
+    var DOCUMENT_TAGS = 'P H1 H2 H3 H4 H5 H6 UL OL LI TABLE THEAD TBODY TR TD TH STRONG B EM I U S SUB SUP BR HR SPAN DIV SECTION BLOCKQUOTE PRE CODE A IMG FIGURE FIGCAPTION'.split(' ');
+    /* Copies only known elements, one by one. Nothing from the file is ever parsed into the
+       page itself, and no attribute passes that could run, load or restyle anything. */
+    function cleanDocument(html) {
+      var out = el('div');
+      (function copy(from, to) {
+        from.childNodes.forEach(function (n) {
+          if (n.nodeType === 3) { to.append(n.nodeValue); return; }
+          if (n.nodeType !== 1 || /^(SCRIPT|STYLE|TEMPLATE|IFRAME|OBJECT|SVG|MATH)$/i.test(n.tagName)) return;
+          if (!DOCUMENT_TAGS.includes(n.tagName)) return copy(n, to);
+          var node = el(n.tagName === 'A' ? 'span' : n.tagName.toLowerCase());
+          if (n.tagName === 'IMG') {
+            var src = n.getAttribute('src') || '';
+            if (!/^data:image\/(png|jpeg|gif|bmp|webp);base64,/.test(src)) return;
+            node.src = src;
+            node.alt = n.getAttribute('alt') || '';
+          }
+          ['colspan', 'rowspan', 'start'].forEach(function (a) { if (/^\d{1,3}$/.test(n.getAttribute(a) || '')) node.setAttribute(a, n.getAttribute(a)); });
+          /* Word often marks a title by size alone. */
+          if (parseFloat(n.style.fontSize) >= 18 && /pt$/.test(n.style.fontSize)) node.className = 'large';
+          copy(n, node);
+          to.append(node);
+        });
+      })(new DOMParser().parseFromString(String(html || ''), 'text/html').body, out);
+      return out;
+    }
+    function notebook(book) {
+      var out = el('div');
+      var text = function (v) { return Array.isArray(v) ? v.join('') : String(v || ''); };
+      (book.cells || []).forEach(function (cell) {
+        var box = el('div');
+        if (cell.cell_type === 'markdown') renderRichText(box, text(cell.source));
+        else box.append(el('pre', '', text(cell.source)));
+        (cell.outputs || []).forEach(function (o) {
+          var data = o.data || {};
+          if (data['image/png']) {
+            var img = el('img');
+            img.src = 'data:image/png;base64,' + text(data['image/png']).replace(/\s/g, '');
+            img.alt = 'Output';
+            box.append(img);
+          } else box.append(el('pre', '', text(o.text || data['text/plain'] || (o.ename ? o.ename + ': ' + o.evalue : ''))));
+        });
+        out.append(box);
+      });
+      return out;
+    }
+
+    /* Draws the shapes of an Excalidraw file. It does not imitate the hand-drawn look. */
+    function sketch(board) {
+      var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+      var shapes = (board.elements || []).filter(function (e) { return !e.isDeleted; });
+      var box = [Infinity, Infinity, -Infinity, -Infinity];
+      function add(tag, attrs, e) {
+        var n = document.createElementNS(ns, tag);
+        Object.keys(attrs).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+        if (e.angle) n.setAttribute('transform', 'rotate(' + e.angle * 180 / Math.PI + ' ' + (e.x + e.width / 2) + ' ' + (e.y + e.height / 2) + ')');
+        svg.append(n);
+        return n;
+      }
+      shapes.forEach(function (e) {
+        var points = (e.points || [[0, 0], [e.width, e.height]]).map(function (p) { return [e.x + p[0], e.y + p[1]]; });
+        (e.points ? points : [[e.x, e.y], [e.x + e.width, e.y + e.height]]).forEach(function (p) {
+          box = [Math.min(box[0], p[0]), Math.min(box[1], p[1]), Math.max(box[2], p[0]), Math.max(box[3], p[1])];
+        });
+        var paint = { stroke: e.strokeColor, 'stroke-width': e.strokeWidth || 1, opacity: (e.opacity === undefined ? 100 : e.opacity) / 100,
+          fill: e.backgroundColor && e.backgroundColor !== 'transparent' ? e.backgroundColor : 'none' };
+        if (e.strokeStyle && e.strokeStyle !== 'solid') paint['stroke-dasharray'] = e.strokeStyle === 'dotted' ? '2 4' : '8 6';
+        if (e.type === 'rectangle' || e.type === 'frame') add('rect', Object.assign({ x: e.x, y: e.y, width: e.width, height: e.height, rx: e.roundness ? 12 : 0 }, paint), e);
+        else if (e.type === 'ellipse') add('ellipse', Object.assign({ cx: e.x + e.width / 2, cy: e.y + e.height / 2, rx: e.width / 2, ry: e.height / 2 }, paint), e);
+        else if (e.type === 'diamond') add('polygon', Object.assign({ points: [[e.x + e.width / 2, e.y], [e.x + e.width, e.y + e.height / 2], [e.x + e.width / 2, e.y + e.height], [e.x, e.y + e.height / 2]].join(' ') }, paint), e);
+        else if (/^(line|arrow|freedraw)$/.test(e.type)) {
+          add('polyline', Object.assign({ points: points.join(' ') }, paint, e.type === 'arrow' ? { fill: 'none' } : {}), e);
+          if (e.type === 'arrow' && e.endArrowhead !== null && points.length > 1) {
+            var tip = points[points.length - 1], back = points[points.length - 2], turn = Math.atan2(tip[1] - back[1], tip[0] - back[0]);
+            add('polyline', Object.assign({}, paint, { fill: 'none', points: [[tip[0] - 12 * Math.cos(turn - .5), tip[1] - 12 * Math.sin(turn - .5)], tip, [tip[0] - 12 * Math.cos(turn + .5), tip[1] - 12 * Math.sin(turn + .5)]].join(' ') }), e);
+          }
+        } else if (e.type === 'text') {
+          var size = e.fontSize || 20, middle = e.textAlign === 'center' ? 'middle' : e.textAlign === 'right' ? 'end' : 'start';
+          var x = e.x + (middle === 'middle' ? e.width / 2 : middle === 'end' ? e.width : 0);
+          String(e.text || '').split('\n').forEach(function (line, i) {
+            add('text', { x: x, y: e.y + size * (1 + i * 1.25), 'font-size': size, 'text-anchor': middle, fill: e.strokeColor, 'font-family': e.fontFamily === 3 ? 'monospace' : 'sans-serif' }, e).textContent = line;
+          });
+        } else if (e.type === 'image' && board.files && board.files[e.fileId] && /^data:image\//.test(board.files[e.fileId].dataURL)) {
+          add('image', { x: e.x, y: e.y, width: e.width, height: e.height, href: board.files[e.fileId].dataURL }, e);
+        }
+      });
+      if (!shapes.length) throw new Error('empty');
+      var pad = 24, w = box[2] - box[0] + pad * 2, h = box[3] - box[1] + pad * 2;
+      svg.setAttribute('viewBox', [box[0] - pad, box[1] - pad, w, h].join(' '));
+      svg.setAttribute('width', w);
+      svg.setAttribute('height', h);
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', 'Drawing');
+      return svg;
+    }
+
+    /* What Settings says about a part, once it is known. */
+    var featureChoices = null;
+    function featureValue(id, key, fallback) {
+      var f = featureChoices && featureChoices.find(function (x) { return x.id === id; });
+      if (!f) return fallback;
+      if (!key) return f.enabled;
+      if (!f.enabled) return 'none';
+      var o = f.options.find(function (x) { return x.key === key; });
+      return o ? o.value : fallback;
+    }
+    function rememberFeatures() {
+      var run = getRun(state.selectedId), root = run ? run.project_root : '';
+      if (rememberFeatures.root === root) return;
+      rememberFeatures.root = root;
+      apiGet('/api/features' + (root ? '?project_root=' + encodeURIComponent(root) : '')).then(function (d) {
+        featureChoices = d.features || [];
+        applyFeatures();
+      }).catch(function () { rememberFeatures.root = null; });
+    }
+    function applyFeatures() {
+      var tab = document.getElementById('panel-tab-files');
+      tab.hidden = featureValue('files', '', true) === false;
+      if (tab.hidden && state.panelTab === 'files') openPanel('details');
+      document.getElementById('run-files').__sig = null;
+      drawFiles();
+    }
+
     /* Settings draws itself from what the server declares. */
     function loadFeatures() {
       var scope = document.getElementById('features-scope'), list = document.getElementById('features-list');
@@ -4571,7 +5231,7 @@
       var list = document.getElementById('features-list'), project = document.getElementById('features-scope').value;
       var focused = document.activeElement && document.activeElement.id;
       function change(what) {
-        featuresRequest(what).then(drawFeatures).catch(function (e) { toast(e.message, 'error'); loadFeatures(); });
+        featuresRequest(what).then(function (d) { drawFeatures(d); rememberFeatures.root = null; rememberFeatures(); }).catch(function (e) { toast(e.message, 'error'); loadFeatures(); });
       }
       function row(title, about, control, cls) {
         var r = el('div', 'settings-row' + (cls || '')), text = el('div', 'settings-row-text'), side = el('div', 'settings-row-control');
@@ -5661,6 +6321,7 @@
       if (!isPanelOpen('right')) setPanel('right', true, true);
       renderPanel();
       if (name === 'details') loadDiff();
+      if (name === 'files') { drawFiles(); loadFiles(true); }
       if (name === 'agent') loadSubagentEvents(true);
     }
     function openAgent(runId) {
@@ -5676,6 +6337,8 @@
       document.getElementById('subagent-chat-wrap').hidden = state.panelTab !== 'agent';
       document.getElementById('browser-view').hidden = state.panelTab !== 'browser';
       document.getElementById('overview').hidden = state.panelTab !== 'details';
+      document.getElementById('files-view').hidden = state.panelTab !== 'files';
+      document.getElementById('right-pane').classList.toggle('wide', state.panelTab === 'files' && !!openFile);
       if (!isPanelOpen('right')) return;
       moveInk(document.querySelector('.panel-tabs'));
       if (state.panelTab === 'agent') renderSubagentChatHeader(family);
@@ -6155,6 +6818,9 @@
       renderRunDecisions();
       renderFilterNote();
       renderTimeline(document.getElementById('timeline'), state.events, state.evFilter, document.getElementById('chat-scroll'), state.followLive);
+      rememberFeatures();
+      loadFiles(false);
+      linkFiles();
       syncDingoAvatarStates();
     }
 

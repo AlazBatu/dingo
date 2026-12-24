@@ -27,6 +27,7 @@ pub struct FeatureDef {
 
 pub const QUESTIONS: &str = "questions";
 pub const ASSUMPTIONS: &str = "assumptions";
+pub const FILES: &str = "files";
 
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
@@ -60,6 +61,20 @@ pub const FEATURES: &[FeatureDef] = &[
         title: "Assumptions",
         about: "Agents list what they decided without asking, so you can correct it.",
         options: &[],
+    },
+    FeatureDef {
+        id: FILES,
+        title: "File preview",
+        about: "Opens what a session made or used, such as Word, Excel, PDF and images.",
+        options: &[OptionDef {
+            key: "in_chat",
+            title: "Files listed under the chat",
+            choices: &[
+                ("made", "Only what it made"),
+                ("all", "What it made and used"),
+                ("none", "None"),
+            ],
+        }],
     },
 ];
 
