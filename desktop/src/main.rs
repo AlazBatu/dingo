@@ -41,6 +41,8 @@ struct Inner {
     path_env: Option<OsString>,
     port: Option<u16>,
     web_url: Option<String>,
+    /// What the start page opens, with the access key. Not for the diagnostics.
+    interface_url: Option<String>,
 }
 
 impl Default for Inner {
@@ -59,6 +61,7 @@ impl Default for Inner {
             path_env: None,
             port: None,
             web_url: None,
+            interface_url: None,
         }
     }
 }
@@ -140,6 +143,7 @@ fn status_json(shared: &Shared) -> String {
     serde_json::json!({
         "state": state,
         "stage": inner.stage,
+        "url": inner.interface_url,
         "message": inner.message,
         "hint": inner.hint,
         "diagnostics": diagnostics_lines(&inner),
@@ -189,6 +193,7 @@ fn spawn_attempt(app: tauri::AppHandle, shared: Shared) {
         inner.path_env = None;
         inner.port = None;
         inner.web_url = None;
+        inner.interface_url = None;
         inner.log = Arc::clone(&log);
         (inner.generation, inner.child.take())
     };
@@ -246,13 +251,7 @@ fn launch(
         if !attempt_is_current(shared, generation) {
             return Ok(());
         }
-        navigate_to(app, &url)?;
-        update_attempt(shared, generation, |inner| {
-            inner.phase = Phase::Ready;
-            inner.stage = "ready".to_owned();
-            inner.message.clear();
-            inner.hint.clear();
-        });
+        hand_over(shared, generation, url);
         return Ok(());
     }
 
@@ -308,13 +307,7 @@ fn launch(
                 return Ok(());
             }
             let url = format!("{}#bot-editor={key}", web_url(port));
-            navigate_to(app, &url)?;
-            update_attempt(shared, generation, |inner| {
-                inner.phase = Phase::Ready;
-                inner.stage = "ready".to_owned();
-                inner.message.clear();
-                inner.hint.clear();
-            });
+            hand_over(shared, generation, url);
             Ok(())
         }
         WaitOutcome::Aborted => {
@@ -415,22 +408,16 @@ fn attempt_is_current(shared: &Shared, generation: u64) -> bool {
     inner.generation == generation && inner.phase == Phase::Starting
 }
 
-fn navigate_to(app: &tauri::AppHandle, url: &str) -> Result<(), Failure> {
-    let parsed = tauri::Url::parse(url).map_err(|error| {
-        Failure::new(
-            format!("Could not parse the URL to open: {error}"),
-            "Check the URL and retry.",
-        )
-    })?;
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| Failure::new("Main Dingo window not found.", "Quit and reopen the app."))?;
-    window.navigate(parsed).map_err(|error| {
-        Failure::new(
-            format!("Could not open the Dingo interface: {error}"),
-            "Quit and reopen the app. If the problem persists, share the technical details.",
-        )
-    })
+/// The start page opens `url` as soon as it sees it, see `desktop/dist/index.html`. It replaces
+/// itself, so that the back button of a mouse does not return to a page with nothing to wait for.
+fn hand_over(shared: &Shared, generation: u64, url: String) {
+    update_attempt(shared, generation, |inner| {
+        inner.phase = Phase::Ready;
+        inner.stage = "ready".to_owned();
+        inner.message.clear();
+        inner.hint.clear();
+        inner.interface_url = Some(url);
+    });
 }
 
 #[tauri::command]
@@ -605,6 +592,20 @@ mod tests {
         assert_eq!(outcome, WaitOutcome::Ready, "{output}");
         let first = output.lines().next().unwrap();
         assert_eq!(first, format!("key={key} argv=--port 7878 parent=desktop"));
+    }
+
+    #[test]
+    fn the_start_page_gets_the_private_link_and_the_diagnostics_do_not() {
+        let shared: Shared = Arc::new(Mutex::new(Inner::default()));
+        let link = "http://127.0.0.1:7878/#bot-editor=secret";
+        hand_over(&shared, 7, link.to_owned());
+        assert!(!status_json(&shared).contains("secret"), "an old attempt");
+
+        hand_over(&shared, 0, link.to_owned());
+        let status: serde_json::Value = serde_json::from_str(&status_json(&shared)).unwrap();
+        assert_eq!(status["state"], "ready");
+        assert_eq!(status["url"], link);
+        assert!(!status["diagnostics"].to_string().contains("secret"));
     }
 
     #[test]
