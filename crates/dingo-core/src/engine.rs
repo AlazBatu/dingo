@@ -1534,7 +1534,7 @@ fn run_execution_loop_inner(
                 if id == "alpha"
                     && matches!(ctx.actor.trigger.as_deref(), Some("user" | "bot_chat"))
                 {
-                    preamble.push_str("\nUse create_routine only for explicit user requests to schedule recurring work. Schedules use system local time.");
+                    preamble.push_str("\nUse create_routine only for explicit user requests to schedule work, recurring or once. Schedules use system local time.");
                 }
                 if let Ok(hint) = ctx.store.board_hint(ctx.run_id, id) {
                     preamble.push_str(&hint);

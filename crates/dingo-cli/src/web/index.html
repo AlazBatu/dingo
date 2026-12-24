@@ -753,11 +753,6 @@
     #room-mentions [role=option] { display: flex; align-items: center; gap: 9px; padding: 8px 10px; cursor: pointer; border-radius: var(--r1); overflow-wrap: anywhere; }
     #room-mentions [aria-selected=true] { background: var(--active); }
     #room-mentions small { margin-left: auto; color: var(--muted); }
-    #routines { width: min(620px, 94vw); }
-    #routines article { border-top: 1px solid var(--line); padding: 16px 0; overflow-wrap: anywhere; }
-    #routines :is(p, summary) { margin: 0; color: var(--muted); font-size: var(--t2); }
-    #routine-error { color: var(--red); }
-    #routine-list .room-line { margin-top: 7px; }
     #room-text { width: 100%; padding: 4px 2px; border: 0; outline: 0; background: none; box-shadow: none; color: inherit; font-size: var(--t4); resize: none; max-height: 28vh; }
     #room-help { margin-right: auto; }
     .bot-modal-preview { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px; border-radius: var(--r3); background: linear-gradient(var(--fill), var(--fill)), var(--card); }
@@ -1248,10 +1243,6 @@
     @starting-style { .modal-backdrop.open { opacity: 0; } }
     .modal { display: flex; flex-direction: column; gap: 20px; width: min(560px, 100%); max-height: 88vh; padding: clamp(16px, 4vw, 24px); overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r4); background: var(--card); box-shadow: var(--shadow-window); }
     .modal:focus-visible { outline: 0; }
-    dialog.modal { margin: auto; border: 0; color: inherit; } dialog.modal:not([open]) { display: none; } dialog.modal::backdrop { background: var(--scrim); }
-    .modal-head h2 { flex: 1; min-width: 0; margin: 0; font-size: var(--t5); font-weight: 600; letter-spacing: -.012em; }
-    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px 14px; }
-    .form-grid > label, .form-stack > label { display: flex; flex-direction: column; gap: 7px; min-width: 0; color: var(--text-2); font-size: var(--t2); font-weight: 500; }
     .form-stack { display: flex; flex-direction: column; gap: 16px; }
     .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; margin-right: -6px; }
     .modal-head h3 { flex: 1; min-width: 0; margin: 0; font-size: var(--t5); font-weight: 600; letter-spacing: -.012em; }
@@ -1492,6 +1483,72 @@
     body.rooms-open[data-page="session"] #center-pane > :not(#room-panel), body.rooms-open[data-page="session"] :is(#right-pane, #resizer-right) { display: none !important; }
     body.rooms-open:not([data-page="session"]) #room-panel { display: none; }
 
+    /* ---------- Routines ---------- */
+    #pane-routines { container: routines / inline-size; }
+    .rt-page { max-width: 1040px; margin: 0 auto; }
+    #routines-scroll { padding: 4px 20px 48px; }
+    .rt-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 16px; }
+    .rt-tools h2 { margin: 0; font-size: var(--t5); font-weight: 600; letter-spacing: -.012em; white-space: nowrap; }
+    .rt-nav { display: flex; align-items: center; gap: 2px; } .rt-nav .btn-secondary { margin-left: 2px; }
+    .rt-note { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 16px; padding: 12px 12px 12px 16px; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); color: var(--text-2); font-size: var(--t2); }
+    .rt-note p { flex: 1 1 200px; margin: 0; overflow-wrap: anywhere; } .rt-note strong { color: var(--text); font-weight: 600; } .rt-note > .glyph { color: var(--red); }
+    .modal .rt-note { margin: 0; background: var(--fill); box-shadow: none; }
+    .rt-foot { margin: 16px 0 0; color: var(--faint); font-size: var(--t2); }
+    .rt-state { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: var(--t1); white-space: nowrap; }
+    .rt-state .glyph { width: 12px; height: 12px; } .rt-state.ok .glyph { color: var(--green); } .rt-state.bad { color: var(--red); } .rt-state.wait { color: var(--amber); } .rt-state.live { color: var(--accent-text); }
+    .rt-often { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; } .rt-often:empty { display: none; }
+    .rt-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+    .rt-day { position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 420px; padding: 10px 6px 44px; }
+    .rt-day + .rt-day { border-left: 1px solid var(--line); }
+    .rt-day h3 { display: flex; align-items: baseline; gap: 6px; margin: 0; padding: 0 6px 6px; color: var(--muted); font-size: var(--t2); font-weight: 500; white-space: nowrap; }
+    .rt-day h3 b { color: var(--text); font-size: var(--t5); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .rt-day.today h3, .rt-day.today h3 b { color: var(--accent-text); }
+    .rt-add { position: absolute; left: 6px; right: 6px; bottom: 8px; justify-content: center; opacity: 0; }
+    .rt-day:hover .rt-add, .rt-add:focus-visible { opacity: 1; }
+    @media (hover: none) { .rt-add { opacity: 1; } }
+    .rt-none { display: none; padding: 4px 8px; color: var(--faint); font-size: var(--t2); }
+    .rt-now { display: flex; align-items: center; gap: 6px; padding: 2px 6px; color: var(--accent-text); font-size: var(--t1); font-variant-numeric: tabular-nums; }
+    .rt-now::after { content: ""; flex: 1; height: 1px; background: var(--accent-line); }
+    .rt-run { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--r1); background: none; color: var(--muted); text-align: left; transition: background-color .12s ease-out; }
+    .rt-when { display: flex; align-items: center; justify-content: space-between; gap: 2px 4px; flex-wrap: wrap; font-size: var(--t1); font-variant-numeric: tabular-nums; }
+    .rt-what { display: flex; align-items: flex-start; gap: 6px; min-width: 0; font-size: var(--t2); line-height: 1.35; } .rt-what > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+    .rt-run.next { background: var(--card); box-shadow: var(--shadow-card); color: var(--text); } .rt-run.next .rt-when { color: var(--text-2); }
+    .rt-often .rt-run { flex-flow: row wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 8px 12px; background: var(--fill); } .rt-often .rt-what { color: var(--text-2); } .rt-often .rt-when { gap: 12px; }
+    @media (hover: hover) { .rt-run:hover, .rt-often .rt-run:hover { background: var(--active); color: var(--text); } }
+    .rt-earlier > summary { padding: 10px 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--t2); }
+    .rt-list { max-width: 760px; margin: 0 auto; }
+    .rt-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) minmax(0, 190px) 38px var(--ctl-sm); align-items: center; gap: 4px 12px; padding: 14px 6px; border-top: 1px solid var(--line); cursor: pointer; }
+    .rt-row:last-child { border-bottom: 1px solid var(--line); }
+    @media (hover: hover) { .rt-row:hover { background: var(--hover); } }
+    .rt-row p { margin: 0; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; } .rt-row p .rt-state { display: flex; }
+    .rt-name { padding: 0; border: 0; background: none; font-size: var(--t4); font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+    .rt-row.off .dg-av { opacity: .55; } .rt-row.off .rt-name { color: var(--muted); }
+    .rt-who { display: flex; align-items: center; gap: 12px; } .rt-who strong { font-weight: 500; } .rt-who p { margin: 0; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .rt-prompt { max-height: 180px; margin: 0; overflow-y: auto; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .rt-past h4 { margin: 0 0 6px; color: var(--text-2); font-size: var(--t2); font-weight: 500; }
+    .rt-past > div { display: flex; align-items: center; gap: 10px; min-height: var(--ctl-lg); padding: 6px 0; border-top: 1px solid var(--line); color: var(--text-2); font-size: var(--t2); } .rt-past > div > span:first-child { flex: 1; }
+    .modal-foot .rt-more { width: var(--ctl); height: var(--ctl); min-width: 0; margin-right: auto; }
+    .rt-days { display: flex; flex-wrap: wrap; gap: 4px; } .rt-days .seg-btn { flex: 1; min-width: 36px; padding: 0; box-shadow: var(--ring); } .rt-days .seg-btn[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+    .rt-hint { margin: 0; color: var(--muted); font-size: var(--t2); }
+    .rt-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 520px; margin: 48px auto 0; text-align: center; }
+    .rt-empty h2 { margin: 8px 0 0; font-size: var(--t6); font-weight: 600; letter-spacing: -.02em; } .rt-empty p { margin: 0 0 12px; color: var(--muted); }
+    .rt-ideas { display: flex; flex-direction: column; width: 100%; margin-top: 20px; }
+    .rt-ideas button { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 12px 6px; border: 0; border-top: 1px solid var(--line); background: none; text-align: left; } .rt-ideas small { color: var(--muted); font-size: var(--t2); }
+    @media (hover: hover) { .rt-ideas button:hover { background: var(--hover); } }
+    .rt-loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 120px 0; color: var(--muted); }
+    @container routines (max-width: 800px) {
+      .rt-week { display: block; }
+      .rt-day { min-height: 0; padding: 12px 0; border-bottom: 1px solid var(--line); } .rt-day + .rt-day { border-left: 0; } .rt-day h3 { padding: 0 8px 2px; }
+      .rt-day .rt-add { display: none; } .rt-day.today .rt-add { display: inline-flex; position: static; align-self: flex-start; opacity: 1; }
+      .rt-none { display: block; }
+      .rt-day .rt-run { flex-direction: row-reverse; align-items: center; justify-content: space-between; gap: 10px; } .rt-day .rt-what { flex: 1; } .rt-day .rt-when { flex: none; flex-flow: row-reverse; gap: 10px; }
+    }
+    @container routines (max-width: 600px) {
+      #routines-scroll { padding: 4px 14px 40px; }
+      .rt-tools h2 { flex: 1; } .rt-tools .grow { flex: 0 0 100%; margin-top: -8px; } .rt-tools > .btn-primary { margin-left: auto; }
+      .rt-row { grid-template-columns: 32px minmax(0, 1fr) 38px var(--ctl-sm); gap: 4px 10px; } .rt-next { grid-column: 2; grid-row: 2; }
+    }
+
     /* ---------- Narrow windows ---------- */
     @container (max-width: 640px) {
       .crumb-project, .crumb-slash { display: none; }
@@ -1560,7 +1617,7 @@
             <button id="run-workflow-btn" class="icon-btn" type="button" title="Run workflow" aria-label="Run workflow"><i data-icon="flow"></i></button>
           </div>
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
-          <button id="routines-btn" class="nav-row" type="button" aria-haspopup="dialog"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
+          <button id="tab-routines" class="nav-row" data-tab="routines" aria-controls="pane-routines" type="button"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
           <button id="tab-board" class="nav-row" data-tab="board" aria-controls="pane-board" type="button"><i data-icon="board"></i><span>Board</span></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
@@ -1745,6 +1802,9 @@
             </div>
           </div>
 
+          <div id="pane-routines" class="view-pane" data-pane="routines" role="tabpanel" aria-labelledby="tab-routines" tabindex="0">
+            <div id="routines-scroll" class="pane-scroll"><div id="routines-page" class="rt-page"></div></div>
+          </div>
           <div id="pane-board" class="view-pane" data-pane="board" role="tabpanel" aria-labelledby="tab-board" tabindex="0">
             <section class="board-wrap">
               <h2 id="board-title">Project board</h2>
@@ -1924,24 +1984,6 @@
   </div>
 
   <!-- Modal Host -->
-  <dialog id="routines" class="modal" aria-labelledby="routine-title">
-    <div class="modal-head"><h2 id="routine-title">Routines</h2><button id="routine-refresh" class="icon-btn" type="button" aria-label="Refresh" title="Refresh"><i data-icon="refresh"></i></button><button id="routine-new" class="btn-primary" type="button"><i data-icon="plus"></i>New routine</button><button id="routine-close" class="icon-btn" type="button" aria-label="Close"><i data-icon="close"></i></button></div>
-    <p id="routine-zone"></p>
-    <div id="routine-error" role="alert"></div>
-    <div id="routine-list"></div>
-    <form id="routine-form" class="form-stack" hidden>
-      <label>Name<input id="routine-name" required maxlength="80" placeholder="Morning review"></label>
-      <div class="form-grid"><label>Bot<select id="routine-bot" required></select></label><label>Project<select id="routine-project"></select></label></div>
-      <div class="form-grid">
-        <label>Repeat<select id="routine-pattern"><option value="daily">Every day</option><option value="weekdays">Weekdays</option><option value="weekly">Weekly</option><option value="custom">Custom cron</option></select></label>
-        <label id="routine-day-wrap" hidden>Day<select id="routine-day"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
-        <label id="routine-time-wrap">Time<input type="time" id="routine-time" value="09:00"></label>
-      </div>
-      <label id="routine-cron-wrap" hidden>Cron · minute hour day month weekday<input id="routine-cron" maxlength="120" placeholder="0 9 * * 1-5"></label>
-      <label>Instructions<textarea id="routine-prompt" required rows="5" maxlength="6000"></textarea></label>
-      <div class="modal-foot"><button class="btn-secondary" type="button" id="routine-cancel">Cancel</button><button class="btn-primary" id="routine-save">Save routine</button></div>
-    </form>
-  </dialog>
   <div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div id="modal-box" class="modal" tabindex="-1"></div>
   </div>
@@ -4674,7 +4716,7 @@
     function walkOptions(host) {
       host.addEventListener('keydown', function (e) {
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-        var all = Array.prototype.slice.call(host.querySelectorAll('.opt'));
+        var all = Array.prototype.slice.call(host.querySelectorAll('.opt, .menu-item'));
         var at = all.indexOf(document.activeElement);
         e.preventDefault();
         var next = all[(at + (e.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length];
@@ -14609,6 +14651,7 @@
     function pollTick() {
       if (!document.hidden && state.sidebarView === 'rooms' && !roomCreating) refreshRooms();
       if (!document.hidden && state.activeTab === 'board') loadBoard();
+      if (!document.hidden && state.activeTab === 'routines') refreshRoutines();
       if (document.hidden) {
         // A developer often switches back to the editor while an agent runs.
         // Keep checking for an idle recipient without fetching whole transcripts.
@@ -14666,7 +14709,8 @@
           state.emptyInitialized = true;
           selectRun(null);
         }
-        if (!state.selectedId && !state.draftProject && !state.directBotDraftId && state.runs.length) {
+        /* Somebody on another page stays there when a routine starts the first session. */
+        if (state.page === 'session' && !state.selectedId && !state.draftProject && !state.directBotDraftId && state.runs.length) {
           var last;
           try { last = sessionStorage.getItem('dingo.session'); } catch (_) {}
           var root = state.runs.find(function (r) { return !r.parent_run_id && r.trigger !== 'bot_chat' && ACTIVE_STATUSES[r.status]; }) ||
@@ -14715,91 +14759,603 @@
     /* -------------------------------------------------------------------
        Event Wiring & Resizable 3-Column Splitters
        ------------------------------------------------------------------- */
-    var routineDialog = document.getElementById('routines'), editingRoutine, routineBusy = false;
-    function routineEl(id) { return document.getElementById('routine-' + id); }
-    function routineView(form) {
-      routineEl('error').textContent = '';
-      routineEl('form').hidden = !form;
-      routineEl('refresh').hidden = routineEl('new').hidden = routineEl('list').hidden = form;
+    /* -------------------------------------------------------------------
+       Routines: what starts on its own, when, and how it went.
+       ------------------------------------------------------------------- */
+    var DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    var LONG_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    var MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    var WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+    var WORKDAYS = [1, 2, 3, 4, 5];
+    /* More runs than this in a day get one line above the week instead of a card each. */
+    var ROUTINE_DAY_LIMIT = 4;
+    var ROUTINE_LATE_SECS = 300;
+    var ROUTINE_GAPS = [['*/15 * * * *', 'Every 15 minutes'], ['*/30 * * * *', 'Every 30 minutes'], ['0 * * * *', 'Every hour'], ['0 */3 * * *', 'Every 3 hours'], ['0 */6 * * *', 'Every 6 hours']];
+    var ROUTINE_IDEAS = [
+      { title: 'Review yesterday’s changes', name: 'Morning review', cron: '0 9 * * 1-5', bot: 'watchdog', prompt: 'Review everything that was merged since yesterday. Point out risks, not style.' },
+      { title: 'Run all tests at night', name: 'Nightly tests', cron: '0 2 * * *', bot: 'hunter', prompt: 'Run the full test suite. If something fails, find the change that broke it and write a short report.' },
+      { title: 'Check dependencies', name: 'Dependency check', cron: '30 7 * * 1', bot: 'scout', prompt: 'List outdated and vulnerable dependencies. Suggest which ones to update this week.' }
+    ];
+    var routinePage = { list: null, runs: [], view: 'calendar', week: mondayOf(new Date()), error: '', serial: 0, loadedAt: 0, slim: false, drawn: '', earlier: false };
+
+    function addDays(day, n) { return new Date(day.getFullYear(), day.getMonth(), day.getDate() + n); }
+    function mondayOf(day) { return addDays(day, -((day.getDay() + 6) % 7)); }
+    function sameDay(a, b) { return a.toDateString() === b.toDateString(); }
+    function unixDate(secs) { return new Date(secs * 1000); }
+    function twoDigits(n) { return String(n).padStart(2, '0'); }
+    function timeOfDay(day) { return twoDigits(day.getHours()) + ':' + twoDigits(day.getMinutes()); }
+    function dayText(day) {
+      var away = Math.round((addDays(day, 0) - addDays(new Date(), 0)) / 86400000);
+      if (away >= -1 && away <= 1) return ['yesterday', 'today', 'tomorrow'][away + 1];
+      var year = day.getFullYear() === new Date().getFullYear() ? '' : ' ' + day.getFullYear();
+      return DAY_NAMES[day.getDay()] + ' ' + day.getDate() + ' ' + MONTH_NAMES[day.getMonth()].slice(0, 3) + year;
     }
-    function routinePattern() {
-      var kind = routineEl('pattern').value;
-      routineEl('day-wrap').hidden = kind !== 'weekly';
-      routineEl('time-wrap').hidden = kind === 'custom';
-      routineEl('cron-wrap').hidden = kind !== 'custom';
-      routineEl('time').required = kind !== 'custom';
-      routineEl('cron').required = kind === 'custom';
+    function momentText(secs) { var day = unixDate(secs); return dayText(day) + ' at ' + timeOfDay(day); }
+    function capital(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
+
+    /* The five cron fields as a form a person can edit; null for any other schedule. */
+    function readCron(cron) {
+      if (ROUTINE_GAPS.some(function (g) { return g[0] === cron; })) return { kind: 'often', cron: cron };
+      var m = /^(\d{1,2}) (\d{1,2}) \* \* (\*|[0-7](?:[-,][0-7])*)$/.exec(cron || '');
+      if (!m) return null;
+      var days = new Set();
+      if (m[3] === '*') WEEK_ORDER.forEach(function (d) { days.add(d); });
+      else m[3].split(',').forEach(function (part) {
+        var ends = part.split('-').map(Number);
+        for (var d = ends[0]; d <= ends[ends.length - 1]; d++) days.add(d % 7);
+      });
+      var list = WEEK_ORDER.filter(function (d) { return days.has(d); });
+      if (!list.length) return null;
+      var kind = list.length === 7 ? 'daily' : String(list) === String(WORKDAYS) ? 'weekdays' : 'days';
+      return { kind: kind, days: list, time: twoDigits(m[2]) + ':' + twoDigits(m[1]) };
     }
-    function editRoutine(item) {
-      editingRoutine = item && item.id;
-      var bot = routineEl('bot'), project = routineEl('project');
-      bot.replaceChildren(); project.replaceChildren(new Option('No project',''));
-      activeBots().forEach(function (b) { bot.add(new Option(b.profile.name,b.bot_id)); });
-      var roots = new Set(state.runs.filter(function (r) { return !['bot_chat','routine_chat'].includes(r.trigger) && !r.parent_run_id; }).map(function (r) { return r.project_root; }));
-      if (item && item.project) roots.add(item.project);
-      roots.forEach(function (root) { if (root) project.add(new Option(root,root)); });
-      if (item) { bot.value = item.bot; project.value = item.project || ''; }
-      routineEl('name').value = item ? item.name : '';
-      routineEl('prompt').value = item ? item.prompt : '';
-      routineEl('cron').value = item ? item.cron : '';
-      var parsed = /^(\d+) (\d+) \* \* (\*|1-5|[0-6])$/.exec(item ? item.cron : '0 9 * * *');
-      routineEl('pattern').value = !parsed ? 'custom' : parsed[3] === '*' ? 'daily' : parsed[3] === '1-5' ? 'weekdays' : 'weekly';
-      routineEl('time').value = parsed ? parsed[2].padStart(2,'0') + ':' + parsed[1].padStart(2,'0') : '09:00';
-      routineEl('day').value = parsed && parsed[3].length === 1 && parsed[3] !== '*' ? parsed[3] : '1';
-      routinePattern(); routineView(true); routineEl('name').focus();
+    function scheduleText(item) {
+      if (item.at) return 'Once, ' + momentText(item.at);
+      var plan = readCron(item.cron);
+      if (!plan) return 'Custom schedule';
+      if (plan.kind === 'often') return ROUTINE_GAPS.find(function (g) { return g[0] === item.cron; })[1];
+      var days = plan.kind === 'daily' ? 'Every day' : plan.kind === 'weekdays' ? 'Weekdays'
+        : plan.days.length === 1 ? LONG_DAYS[plan.days[0]] + 's'
+        : plan.days.map(function (d) { return DAY_NAMES[d]; }).join(', ');
+      return days + ' at ' + plan.time;
     }
-    function routineRequest(payload) {
-      if (routineBusy) return;
-      routineBusy = true;
-      var call = payload ? apiPost('/api/routines',payload) : apiGet('/api/routines');
-      call.then(function (data) {
-        routineView(false);
-        var list = routineEl('list'); list.replaceChildren();
-        if (!data.routines.length) list.append(el('p','','No routines yet. Schedule a bot to start a new session.'));
-        data.routines.forEach(function (item) {
-          var row = el('article'), controls = el('div','room-line');
-          row.append(el('strong','',item.name),el('p','', '@' + item.bot + ' · ' + (item.project || 'No project') + ' · ' + item.cron + (item.author === 'alpha' ? ' · Created by Alpha' : '')));
-          row.append(el('p','', item.queued ? 'Queued for the next scheduler check' : item.enabled ? 'Next · ' + new Date(item.next*1000).toLocaleString() : 'Paused'));
-          function button(label,fn) { var b=el('button','btn-secondary',label); b.onclick=fn; controls.append(b); return b; }
-          button('Edit',function () { editRoutine(item); });
-          button(item.enabled ? 'Pause' : 'Resume',function () { routineRequest({action:'enable',id:item.id,enabled:!item.enabled}); });
-          button('Run now',function () { routineRequest({action:'run',id:item.id}); }).disabled = item.queued;
-          var del = button('Delete',function () {
-            if (del.textContent === 'Confirm delete') routineRequest({action:'delete',id:item.id});
-            else { del.textContent='Confirm delete'; del.onblur=function () { del.textContent='Delete'; }; }
-          });
-          row.append(controls);
-          var history=el('details'); history.append(el('summary','', 'Recent runs · ' + item.history.length));
-          item.history.forEach(function (event) {
-            var entry=el('div','room-line',new Date(event.started*1000).toLocaleString() + ' · ' + (event.error || event.status || 'Unavailable'));
-            if (event.run_id && event.status) {
-              var open=el('button','btn-secondary','Open session');
-              open.onclick=function () { routineDialog.close(); setSidebarView('projects'); setActiveTab('chat'); pollRuns().then(function () { selectRun(event.run_id); }); };
-              entry.append(open);
-            }
-            history.append(entry);
-          });
-          row.append(history); list.append(row);
+    function routineBot(id) {
+      return (state.bots || []).find(function (b) { return b.bot_id === id; }) || botForId(id);
+    }
+    function routineFace(item, size) { return buildDingoAvatar(routineBot(item.bot), size, { mood: 'idle', fixedState: true }); }
+    function routineFinished(item) { return !!item.at && !item.enabled && item.at * 1000 <= Date.now(); }
+
+    /* One run as words: `tone` picks the color and `why` explains what did not go as planned. */
+    function runOutcome(run) {
+      if (run.missed) return { tone: '', label: 'Missed', why: 'This run did not start. Dingo was closed, the computer was asleep, or the run before it was still working.' };
+      if (!run.run_id) {
+        if (run.error === 'Start unconfirmed' && Date.now() / 1000 - run.started < 120) return { tone: 'live', label: 'Starting' };
+        return { tone: 'bad', label: 'Did not start', raw: run.error, why:
+          run.error === 'Bot archived' ? 'This run did not start, because its bot is archived. Edit the routine and choose another bot.'
+          : run.error === 'Project unavailable' ? 'This run did not start, because the project folder was not found. Put the folder back, or edit the routine and choose another project.'
+          : 'Dingo could not start this run. Run it again, or check the bot and the project of the routine.' };
+      }
+      if (!run.status) return { tone: '', label: 'Session deleted' };
+      if (ACTIVE_STATUSES[run.status]) return { tone: 'live', label: 'Working' };
+      if (run.status === 'failed') return { tone: 'bad', label: 'Failed', raw: run.error, why: 'The agent stopped before it was done. Open the session to see how far it got.' };
+      if (run.status === 'cancelled') return { tone: '', label: 'Stopped' };
+      if (run.status === 'ready_for_merge') return { tone: 'wait', label: 'Ready to merge' };
+      if (run.started - run.due > ROUTINE_LATE_SECS) return { tone: 'ok', label: 'Late', why: 'This run started late, ' + momentText(run.started) + '. Dingo was closed, the computer was asleep, or the run before it was still working.' };
+      return { tone: 'ok', label: 'Done' };
+    }
+    function outcomeNode(run, quiet) {
+      var o = runOutcome(run), node = el('span', 'rt-state ' + o.tone);
+      if (o.tone === 'ok') node.append(icon('check'));
+      if (o.tone === 'bad') node.append(icon('info'));
+      if (o.tone === 'live') node.append(el('span', 'spin'));
+      /* In the week a plain success is only a check mark. */
+      node.append(quiet && o.label === 'Done' ? el('span', 'sr-only', 'Done') : o.label);
+      return node;
+    }
+    function openRoutineSession(id) {
+      closeModal();
+      setSidebarView('projects');
+      setActiveTab('chat');
+      pollRuns().then(function () { selectRun(id); });
+    }
+
+    function routineRange() {
+      var from = routinePage.week;
+      return '?from=' + from.getTime() / 1000 + '&to=' + addDays(from, 7).getTime() / 1000;
+    }
+    function takeRoutines(data) {
+      routinePage.list = data.routines;
+      routinePage.runs = data.runs || [];
+      routinePage.error = '';
+      var on = data.routines.filter(function (item) { return item.enabled; }).length;
+      document.getElementById('count-routines').textContent = on || '';
+      renderRoutines();
+    }
+    function loadRoutines() {
+      var serial = ++routinePage.serial;
+      routinePage.loadedAt = Date.now();
+      if (!routinePage.list) renderRoutines();
+      return apiGet('/api/routines' + routineRange()).then(function (data) {
+        if (serial === routinePage.serial) takeRoutines(data);
+      }).catch(function (e) {
+        if (serial !== routinePage.serial) return;
+        routinePage.error = e.message;
+        renderRoutines();
+      });
+    }
+    function refreshRoutines() {
+      var busy = (routinePage.list || []).some(function (item) { return item.queued; }) ||
+        routinePage.runs.some(function (run) { return runOutcome(run).tone === 'live'; });
+      if (Date.now() - routinePage.loadedAt > (busy ? 3000 : 15000)) loadRoutines();
+    }
+    function changeRoutine(payload, done) {
+      var serial = ++routinePage.serial;
+      return apiPost('/api/routines' + routineRange(), payload).then(function (data) {
+        if (serial === routinePage.serial) takeRoutines(data);
+        if (done) toast(done, 'success');
+        return data;
+      });
+    }
+    function reportError(e) { toast(e.message, 'error'); }
+    function runRoutine(item) { return changeRoutine({ action: 'run', id: item.id }, item.name + ' starts in a moment').catch(reportError); }
+    function switchRoutine(item) {
+      return changeRoutine({ action: 'enable', id: item.id, enabled: !item.enabled }, item.enabled ? item.name + ' is paused' : item.name + ' is on').catch(reportError);
+    }
+
+    function showWeek(week) { routinePage.week = week; loadRoutines(); renderRoutines(); }
+    function renderRoutines() {
+      if (state.activeTab !== 'routines') return;
+      var page = document.getElementById('routines-page'), now = new Date();
+      var sig = JSON.stringify([routinePage.list, routinePage.runs, routinePage.view, +routinePage.week, routinePage.error, routinePage.slim, now.toDateString(), timeOfDay(now), state.bots]);
+      if (sig === routinePage.drawn) return;
+      routinePage.drawn = sig;
+      var focus = page.contains(document.activeElement) && document.activeElement.dataset.key;
+      var parts = [];
+      if (routinePage.error) parts.push(routineProblem());
+      if (!routinePage.list) {
+        if (!routinePage.error) {
+          var wait = el('div', 'rt-loading');
+          wait.setAttribute('role', 'status');
+          wait.append(el('span', 'spin'), 'Loading routines');
+          parts.push(wait);
+        }
+      } else if (!routinePage.list.length) parts.push(noRoutines());
+      else {
+        parts.push(routineTools());
+        if (routinePage.view === 'calendar') parts.push.apply(parts, [routineAlert(), routineWeek()]);
+        else parts.push(routineRows());
+        parts.push(el('p', 'rt-foot', 'Times are in ' + Intl.DateTimeFormat().resolvedOptions().timeZone.split('/').pop().replace(/_/g, ' ') +
+          ' time. Routines run while this computer is awake. After a restart, open Dingo once. If runs were missed, only the latest one starts.'));
+      }
+      page.replaceChildren.apply(page, parts.filter(Boolean));
+      if (focus) {
+        var again = Array.prototype.find.call(page.querySelectorAll('[data-key]'), function (n) { return n.dataset.key === focus; });
+        if (again) again.focus({ preventScroll: true });
+      }
+    }
+    function routineButton(cls, text, run, key) {
+      var b = el('button', cls, text);
+      b.type = 'button';
+      if (key) b.dataset.key = key;
+      b.addEventListener('click', run);
+      return b;
+    }
+    function newRoutineButton() {
+      var b = routineButton('btn-primary', '', function () { openRoutineForm(null); }, 'new');
+      b.id = 'routine-new';
+      b.append(icon('plus'), 'New routine');
+      return b;
+    }
+    function routineProblem() {
+      var note = el('div', 'rt-note'), text = el('p');
+      note.setAttribute('role', 'alert');
+      text.append(el('strong', '', 'Routines could not be loaded. '), 'Nothing was lost. Try again, or open Dingo again if it does not help.');
+      var raw = el('details');
+      raw.append(el('summary', '', 'Diagnostics'), el('span', 'mono', routinePage.error));
+      text.append(raw);
+      note.append(icon('info'), text, routineButton('btn-secondary', 'Try again', function () { routinePage.error = ''; loadRoutines(); }, 'retry'));
+      return note;
+    }
+    function noRoutines() {
+      var box = el('div', 'rt-empty'), ideas = el('div', 'rt-ideas');
+      box.append(buildDingoAvatar(botForId('alpha'), 56, { mood: 'idle', fixedState: true }), el('h2', '', 'No routines yet'),
+        el('p', '', 'A routine starts a session on its own, once or on a schedule. You find the results here and in your session list.'), newRoutineButton());
+      ROUTINE_IDEAS.forEach(function (idea) {
+        var b = routineButton('', '', function () { openRoutineForm(null, idea); }, idea.name);
+        b.append(el('span', '', idea.title), el('small', '', scheduleText(idea)));
+        ideas.appendChild(b);
+      });
+      box.appendChild(ideas);
+      return box;
+    }
+    function routineTools() {
+      var bar = el('div', 'rt-tools'), week = routinePage.week, end = addDays(week, 6), count = routinePage.list.length;
+      if (routinePage.view === 'calendar') {
+        var oneMonth = week.getMonth() === end.getMonth();
+        var nav = el('div', 'rt-nav');
+        [['back', 'Previous week', -7], ['next', 'Next week', 7]].forEach(function (n) {
+          var b = iconButton('icon-btn', n[0]);
+          b.title = n[1];
+          b.dataset.key = n[0];
+          b.setAttribute('aria-label', n[1]);
+          b.addEventListener('click', function () { showWeek(addDays(routinePage.week, n[2])); });
+          nav.appendChild(b);
         });
-      }).catch(function (e) { routineEl('error').textContent=e.message; }).finally(function () { routineBusy=false; });
+        nav.appendChild(routineButton('btn-secondary', 'Today', function () { showWeek(mondayOf(new Date())); }, 'today'));
+        bar.append(el('h2', '', week.getDate() + (oneMonth ? '' : ' ' + MONTH_NAMES[week.getMonth()].slice(0, 3) + ' ') + '–' + (oneMonth ? '' : ' ') + end.getDate() + ' ' +
+          (oneMonth ? MONTH_NAMES[end.getMonth()] : MONTH_NAMES[end.getMonth()].slice(0, 3))), nav);
+      } else bar.append(el('h2', '', count + (count === 1 ? ' routine' : ' routines')));
+      var views = el('div', 'segmented');
+      views.setAttribute('role', 'group');
+      views.setAttribute('aria-label', 'View');
+      [['calendar', 'Calendar'], ['list', 'List']].forEach(function (v) {
+        var b = routineButton('seg-btn', v[1], function () { routinePage.view = v[0]; renderRoutines(); }, v[0]);
+        b.setAttribute('aria-pressed', String(routinePage.view === v[0]));
+        views.appendChild(b);
+      });
+      bar.append(el('span', 'grow'), views, newRoutineButton());
+      return bar;
     }
-    document.getElementById('routines-btn').onclick = function () {
-      routineEl('zone').textContent = Intl.DateTimeFormat().resolvedOptions().timeZone + ' · System time. Only the latest missed run starts when the daemon returns.';
-      routineDialog.showModal(); routineView(false); loadBots(); routineRequest();
-    };
-    routineEl('refresh').onclick = function () { routineRequest(); };
-    routineEl('close').onclick = function () { routineDialog.close(); };
-    routineEl('new').onclick = function () { if (!routineBusy) editRoutine(null); };
-    routineEl('cancel').onclick = function () { routineView(false); };
-    routineEl('pattern').onchange = routinePattern;
-    routineEl('form').onsubmit = function (e) {
-      e.preventDefault();
-      var parts=routineEl('time').value.split(':'), pattern=routineEl('pattern').value;
-      var days = pattern === 'weekly' ? routineEl('day').value : pattern === 'weekdays' ? '1-5' : '*';
-      var cron = pattern === 'custom' ? routineEl('cron').value : Number(parts[1]) + ' ' + Number(parts[0]) + ' * * ' + days;
-      routineRequest({action:'save',id:editingRoutine,project:routineEl('project').value || null,
-        spec:{bot:routineEl('bot').value,name:routineEl('name').value,cron:cron,prompt:routineEl('prompt').value}});
-    };
+    /* The newest failure that nothing has put right yet. A week later it is no longer news. */
+    function routineAlert() {
+      var bad = routinePage.list.filter(function (item) {
+        var last = item.history[0];
+        return last && runOutcome(last).tone === 'bad' && Date.now() / 1000 - last.due < 7 * 86400;
+      }).sort(function (a, b) { return b.history[0].due - a.history[0].due; });
+      if (!bad.length) return null;
+      var item = bad[0], run = item.history[0], note = el('div', 'rt-note'), text = el('p');
+      text.append(el('strong', '', item.name + (run.run_id ? ' failed ' : ' did not start ') + momentText(run.due) + '.'));
+      if (bad.length > 1) text.append(' ' + (bad.length - 1) + (bad.length === 2 ? ' more routine needs' : ' more routines need') + ' a look. See the list.');
+      note.append(icon('info'), text, routineButton('btn-secondary', 'See what happened', function () { openRoutine(item, run); }, 'alert'));
+      return note;
+    }
+
+    /* Everything the week shows, one entry per run or planned time. */
+    function weekEntries(item) {
+      var from = routinePage.week / 1000, to = addDays(routinePage.week, 7) / 1000;
+      function inWeek(due) { return due >= from && due < to; }
+      return routinePage.runs.filter(function (run) { return run.routine === item.id && inWeek(run.due); }).map(function (run) { return { item: item, due: run.due, run: run }; })
+        .concat(item.planned.filter(inWeek).map(function (due) { return { item: item, due: due }; }))
+        .concat(item.skipped.filter(inWeek).map(function (due) { return { item: item, due: due, skipped: true }; }));
+    }
+    function routineWeek() {
+      var box = el('div'), often = el('div', 'rt-often'), week = el('div', 'rt-week'), entries = [];
+      routinePage.list.forEach(function (item) {
+        var mine = weekEntries(item), perDay = {};
+        mine.forEach(function (e) { var d = unixDate(e.due).getDay(); perDay[d] = (perDay[d] || 0) + 1; });
+        var crowded = Object.keys(perDay).some(function (d) { return perDay[d] > ROUTINE_DAY_LIMIT; });
+        if (item.often || crowded) often.appendChild(oftenLine(item, mine));
+        else entries = entries.concat(mine);
+      });
+      entries.sort(function (a, b) { return a.due - b.due || a.item.name.localeCompare(b.item.name); });
+      var today = addDays(new Date(), 0), thisWeek = sameDay(routinePage.week, mondayOf(today));
+      var earlier = el('details', 'rt-earlier');
+      earlier.open = routinePage.earlier;
+      earlier.addEventListener('toggle', function () { routinePage.earlier = earlier.open; });
+      earlier.appendChild(el('summary', '', 'Earlier this week'));
+      for (var i = 0; i < 7; i++) {
+        var day = addDays(routinePage.week, i);
+        (routinePage.slim && thisWeek && day < today ? earlier : week).appendChild(routineDay(day, today, entries));
+      }
+      box.append(often);
+      if (earlier.children.length > 1) box.append(earlier);
+      box.append(week);
+      return box;
+    }
+    function oftenLine(item, entries) {
+      var line = routineButton('rt-run', '', function () { openRoutine(item); }, 'often' + item.id);
+      var what = el('span', 'rt-what'), when = el('span', 'rt-when');
+      var failed = entries.filter(function (e) { return e.run && runOutcome(e.run).tone === 'bad'; }).length;
+      what.append(routineFace(item, 18), el('span', '', item.name));
+      if (failed) {
+        var bad = el('span', 'rt-state bad');
+        bad.append(icon('info'), failed + ' failed this week');
+        if (!sameDay(routinePage.week, mondayOf(new Date()))) bad.lastChild.textContent = failed + ' failed';
+        when.append(bad);
+      }
+      when.append(el('span', '', scheduleText(item) + (item.enabled ? '' : ' · Paused')));
+      line.append(what, when);
+      return line;
+    }
+    function routineDay(day, today, entries) {
+      var isToday = sameDay(day, today), box = el('section', 'rt-day' + (isToday ? ' today' : '')), head = el('h3');
+      var mine = entries.filter(function (e) { return sameDay(unixDate(e.due), day); }), nowShown = !isToday;
+      head.append(el('b', '', day.getDate()), DAY_NAMES[day.getDay()] + (isToday ? ' · Today' : ''));
+      box.appendChild(head);
+      function nowLine() { nowShown = true; return el('div', 'rt-now', timeOfDay(new Date())); }
+      mine.forEach(function (e) {
+        if (!nowShown && e.due * 1000 > Date.now()) box.appendChild(nowLine());
+        box.appendChild(routineCard(e));
+      });
+      if (!mine.length) box.appendChild(el('div', 'rt-none', 'Nothing planned'));
+      else if (!nowShown) box.appendChild(nowLine());
+      if (day >= today) {
+        var add = routineButton('quiet-btn rt-add', '', function () { openRoutineForm(null, { day: day }); }, 'add' + day.getDay());
+        add.setAttribute('aria-label', 'Add a routine ' + (isToday ? 'today' : 'on ' + LONG_DAYS[day.getDay()]));
+        add.append(icon('plus'), 'Add');
+        box.appendChild(add);
+      }
+      return box;
+    }
+    function routineCard(e) {
+      var ahead = !e.run && !e.skipped;
+      var card = routineButton('rt-run' + (ahead ? ' next' : ''), '', function () { openRoutine(e.item, e.run); }, e.item.id + e.due);
+      var when = el('span', 'rt-when'), what = el('span', 'rt-what');
+      when.appendChild(el('span', '', timeOfDay(unixDate(e.due))));
+      if (e.run) when.appendChild(outcomeNode(e.run, true));
+      else if (e.skipped) when.appendChild(el('span', 'rt-state', 'Skipped'));
+      else if (e.due * 1000 < Date.now()) when.appendChild(el('span', 'rt-state', 'Waiting'));
+      what.append(routineFace(e.item, 18), el('span', '', e.item.name));
+      card.append(when, what);
+      return card;
+    }
+
+    function nextText(item) {
+      if (item.queued) return 'Starts in a moment';
+      if (routineFinished(item)) return item.history.length ? 'Finished' : 'Did not run';
+      if (!item.enabled) return 'Paused';
+      if (item.at) return 'Planned';
+      return item.next ? 'Next: ' + momentText(item.next) : 'No date left';
+    }
+    function routineRows() {
+      var box = el('div', 'rt-list');
+      function rank(item) { return item.enabled ? 0 : routineFinished(item) ? 2 : 1; }
+      routinePage.list.slice().sort(function (a, b) { return rank(a) - rank(b) || a.name.localeCompare(b.name); }).forEach(function (item) {
+        var row = el('div', 'rt-row' + (item.enabled ? '' : ' off')), text = el('div'), next = el('p', 'rt-next', nextText(item)), last = item.history[0];
+        text.append(routineButton('rt-name', item.name, function (e) { e.stopPropagation(); openRoutine(item); }, 'name' + item.id),
+          el('p', '', routineBot(item.bot).profile.name + ' · ' + (folderName(item.project) || 'No project') + ' · ' + scheduleText(item)));
+        if (last && runOutcome(last).tone === 'bad') {
+          var bad = outcomeNode(last);
+          bad.lastChild.textContent = last.run_id ? 'Last run failed' : 'Last run did not start';
+          next.appendChild(bad);
+        }
+        var toggle = el('span');
+        if (!routineFinished(item)) {
+          toggle = routineButton('switch', '', function (e) { e.stopPropagation(); switchRoutine(item); }, 'switch' + item.id);
+          toggle.setAttribute('aria-pressed', String(item.enabled));
+          toggle.setAttribute('aria-label', 'Run ' + item.name + ' on its own');
+        }
+        row.append(routineFace(item, 32), text, next, toggle, routineMenuButton('icon-btn', item));
+        row.addEventListener('click', function () { openRoutine(item); });
+        box.appendChild(row);
+      });
+      return box;
+    }
+    function routineMenuButton(cls, item) {
+      var more = iconButton(cls, 'more');
+      more.dataset.key = 'more' + item.id;
+      more.setAttribute('aria-label', 'More actions for ' + item.name);
+      more.setAttribute('aria-haspopup', 'menu');
+      more.addEventListener('click', function (e) {
+        e.stopPropagation();
+        openPopover(more, { label: item.name, width: 200 }, function (pop) {
+          pop.setAttribute('role', 'menu');
+          function add(label, run, danger) {
+            var b = routineButton('menu-item' + (danger ? ' danger' : ''), label, function () { closePopover(false); run(); });
+            b.setAttribute('role', 'menuitem');
+            pop.appendChild(b);
+          }
+          if (!item.queued) add('Run now', function () { closeModal(); runRoutine(item); });
+          add('Edit', function () { openRoutineForm(item); });
+          if (!routineFinished(item)) add(item.enabled ? 'Pause' : 'Turn on', function () { closeModal(); switchRoutine(item); });
+          pop.appendChild(el('div', 'menu-sep'));
+          add('Delete routine', function () { confirmDeleteRoutine(item); }, true);
+          walkOptions(pop);
+        });
+      });
+      return more;
+    }
+
+    /* The window of one routine. `run` is the run it was opened from. */
+    function openRoutine(item, run) {
+      openModal(item.name, function (box) {
+        var who = el('div', 'rt-who'), words = el('div');
+        words.append(el('strong', '', routineBot(item.bot).profile.name), el('p', '', (folderName(item.project) || 'No project') + ' · ' + scheduleText(item) + (item.author === 'alpha' ? ' · Created by Alpha' : '')));
+        who.append(routineFace(item, 40), words);
+        box.appendChild(who);
+        var outcome = run && runOutcome(run);
+        if (outcome && outcome.why) {
+          var note = el('div', 'rt-note'), text = el('p', '', outcome.why);
+          if (outcome.raw) {
+            var raw = el('details');
+            raw.append(el('summary', '', 'Diagnostics'), el('span', 'mono', outcome.raw));
+            text.appendChild(raw);
+          }
+          if (outcome.tone === 'bad') note.appendChild(icon('info'));
+          note.appendChild(text);
+          if (run.run_id) note.appendChild(routineButton('btn-secondary', 'Open session', function () { openRoutineSession(run.run_id); }));
+          box.appendChild(note);
+        }
+        box.appendChild(el('p', 'rt-prompt', item.prompt));
+        var past = el('div', 'rt-past');
+        past.appendChild(el('h4', '', 'Next and recent runs'));
+        function line(due, status, action) {
+          var row = el('div');
+          row.append(el('span', '', capital(momentText(due))), status);
+          if (action) row.appendChild(action);
+          past.appendChild(row);
+        }
+        function skip(on) {
+          return routineButton('quiet-btn', on ? 'Skip this run' : 'Run it after all', function () {
+            changeRoutine({ action: 'skip', id: item.id, skip: on }).then(function (data) {
+              openRoutine(data.routines.find(function (r) { return r.id === item.id; }), run);
+            }).catch(reportError);
+          });
+        }
+        if (item.enabled && item.next) {
+          item.skipped.forEach(function (due) { line(due, el('span', 'rt-state', 'Skipped'), skip(false)); });
+          line(item.next, el('span', 'rt-state', 'Planned'), !item.at && !item.skipped.length && skip(true));
+        }
+        item.history.slice(0, 5).forEach(function (h) {
+          line(h.due, outcomeNode(h), h.run_id && h.status && routineButton('quiet-btn', 'Open session', function () { openRoutineSession(h.run_id); }));
+        });
+        if (past.children.length > 1) box.appendChild(past);
+        var foot = el('div', 'modal-foot');
+        var go = routineButton('btn-primary', item.queued ? 'Starting' : item.history.length && routineFinished(item) || outcome && outcome.tone === 'bad' ? 'Run again' : 'Run now', function () { closeModal(); runRoutine(item); });
+        go.id = 'routine-run';
+        go.disabled = item.queued;
+        foot.append(routineMenuButton('icon-btn rt-more', item), routineButton('btn-secondary', 'Edit', function () { openRoutineForm(item); }), go);
+        box.appendChild(foot);
+      });
+      document.getElementById('routine-run').focus();
+    }
+    function confirmDeleteRoutine(item) {
+      openModal('Delete “' + item.name + '”?', function (box) {
+        box.appendChild(el('div', '', 'It will not run again, and its runs leave the calendar. The sessions it started stay in your session list. This cannot be undone.'));
+        var foot = el('div', 'modal-foot');
+        var del = routineButton('btn-primary danger', 'Delete routine', function () {
+          del.disabled = true;
+          changeRoutine({ action: 'delete', id: item.id }, 'Routine deleted').then(function () { closeModal(); }, function (e) { del.disabled = false; reportError(e); });
+        });
+        foot.append(routineButton('btn-secondary', 'Keep it', function () { closeModal(); }), del);
+        box.appendChild(foot);
+      });
+    }
+
+    /* The first free full hour of a day, 09:00 when that is still ahead. */
+    function firstTime(day) {
+      var nine = addDays(day, 0), now = new Date();
+      nine.setHours(9);
+      if (nine > now) return nine;
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours() + 1);
+    }
+    function dateValue(day) { return day.getFullYear() + '-' + twoDigits(day.getMonth() + 1) + '-' + twoDigits(day.getDate()); }
+    /* `start` holds the first values of a new routine: an idea, or the day it was added on. */
+    function openRoutineForm(item, start) {
+      var from = item || start || {};
+      var plan = from.at ? { kind: 'once' } : from.day ? { kind: 'once' } : from.cron ? readCron(from.cron) || { kind: 'custom' } : { kind: 'daily' };
+      var first = from.at && from.at * 1000 > Date.now() ? unixDate(from.at) : firstTime(from.day || new Date());
+      var days = new Set(plan.kind === 'days' ? plan.days : [first.getDay()]);
+      openModal(item ? 'Edit routine' : 'New routine', function (box) {
+        function field(host, label, control, id) {
+          var f = el('div', 'field');
+          control.id = 'routine-' + id;
+          f.append(el('label', '', label), control);
+          host.appendChild(f);
+          return f;
+        }
+        function choice(options, value) {
+          var select = el('select');
+          options.forEach(function (o) { select.add(new Option(o[1], o[0])); });
+          select.value = value;
+          return select;
+        }
+        function input(type, value) { var n = el('input'); n.type = type; n.value = value || ''; return n; }
+        var form = el('form', 'form-stack'), who = el('div', 'field-row'), when = el('div', 'field-row');
+        var name = input('text', from.name), prompt = el('textarea');
+        name.required = prompt.required = true;
+        name.maxLength = 80;
+        name.placeholder = 'Morning review';
+        prompt.maxLength = 6000;
+        prompt.rows = 4;
+        prompt.value = from.prompt || '';
+        prompt.placeholder = 'What should happen on each run?';
+        field(form, 'Name', name, 'name');
+        field(form, 'Instructions', prompt, 'prompt');
+        var bots = activeBots().map(function (b) { return [b.bot_id, b.profile.name]; });
+        if (item && !bots.some(function (b) { return b[0] === item.bot; })) bots.unshift(['', 'Choose a bot']);
+        var bot = choice(bots, from.bot || bots[0][0]);
+        bot.required = true;
+        if (bot.selectedIndex < 0) bot.selectedIndex = 0;
+        var roots = new Set(state.runs.filter(function (r) { return !/_chat$/.test(r.trigger || '') && !r.parent_run_id && r.project_root; }).map(function (r) { return r.project_root; }));
+        if (from.project) roots.add(from.project);
+        var project = choice([['', 'No project']].concat(Array.from(roots).map(function (root) { return [root, folderName(root) + ' · ' + shortPath(root)]; })), from.project || '');
+        field(who, 'Bot', bot, 'bot');
+        field(who, 'Project', project, 'project');
+        var repeat = choice([['once', 'Once'], ['daily', 'Every day'], ['weekdays', 'Weekdays'], ['days', 'Chosen days'], ['often', 'Several times a day'], ['custom', 'Custom schedule']], plan.kind);
+        var date = input('date', dateValue(first)), time = input('time', plan.time || (plan.kind === 'once' ? timeOfDay(first) : '09:00'));
+        var gap = choice(ROUTINE_GAPS, plan.kind === 'often' ? plan.cron : '0 * * * *'), cron = input('text', plan.kind === 'custom' ? from.cron : '');
+        date.min = dateValue(new Date());
+        cron.maxLength = 120;
+        cron.placeholder = '0 9 * * 1-5';
+        cron.classList.add('mono');
+        field(when, 'Repeat', repeat, 'pattern');
+        var fields = {
+          date: field(when, 'Date', date, 'date'), time: field(when, 'Time', time, 'time'),
+          gap: field(when, 'How often', gap, 'gap'), cron: field(when, 'Minute, hour, day, month, weekday', cron, 'cron')
+        };
+        var pick = el('div', 'rt-days');
+        pick.setAttribute('role', 'group');
+        pick.setAttribute('aria-label', 'Days');
+        WEEK_ORDER.forEach(function (d) {
+          var b = routineButton('seg-btn', DAY_NAMES[d], function () {
+            if (!days.delete(d)) days.add(d);
+            else if (!days.size) days.add(d);
+            state.modalDirty = true;
+            update();
+          });
+          b.dataset.day = d;
+          pick.appendChild(b);
+        });
+        var hint = el('p', 'rt-hint');
+        hint.id = 'routine-hint';
+        hint.setAttribute('role', 'status');
+        form.append(who, when, pick, hint);
+        function chosenDays() { return repeat.value === 'daily' ? WEEK_ORDER : repeat.value === 'weekdays' ? WORKDAYS : WEEK_ORDER.filter(function (d) { return days.has(d); }); }
+        function preview() {
+          var kind = repeat.value, clock = time.value.split(':').map(Number);
+          if (kind === 'often') return 'Each run is a new session.';
+          if (kind === 'custom') return 'For example, 0 9 * * 1-5 means weekdays at 09:00.';
+          if (!time.value) return 'Choose a time.';
+          if (kind === 'once') {
+            var at = new Date(date.value + 'T' + time.value);
+            if (isNaN(at)) return 'Choose a date.';
+            if (at <= new Date()) return 'Choose a time in the future.';
+            return 'Runs once, ' + momentText(at / 1000) + '. If the computer is asleep then, it starts as soon as it wakes.';
+          }
+          var found = [], wanted = chosenDays();
+          for (var i = 0; found.length < 3; i++) {
+            var day = addDays(new Date(), i);
+            day.setHours(clock[0], clock[1]);
+            if (day > new Date() && wanted.includes(day.getDay())) found.push(momentText(day / 1000));
+          }
+          return 'Next: ' + found.join(', ');
+        }
+        function update() {
+          var kind = repeat.value, shown = { once: ['date', 'time'], often: ['gap'], custom: ['cron'] }[kind] || ['time'];
+          Object.keys(fields).forEach(function (key) {
+            fields[key].hidden = !shown.includes(key);
+            fields[key].querySelector('input, select').required = shown.includes(key);
+          });
+          pick.hidden = kind !== 'days';
+          Array.prototype.forEach.call(pick.children, function (b) { b.setAttribute('aria-pressed', String(days.has(Number(b.dataset.day)))); });
+          hint.textContent = preview();
+        }
+        repeat.addEventListener('change', function () {
+          if (repeat.value !== 'once' || new Date(date.value + 'T' + time.value) > new Date()) return;
+          first = firstTime(new Date());
+          date.value = dateValue(first);
+          time.value = timeOfDay(first);
+          update();
+        });
+        form.addEventListener('input', update);
+        update();
+        var foot = el('div', 'modal-foot'), save = el('button', 'btn-primary', item ? 'Save changes' : 'Create routine');
+        save.id = 'routine-save';
+        foot.append(routineButton('btn-secondary', 'Cancel', function () { closeModal(); }), save);
+        form.appendChild(foot);
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var kind = repeat.value, clock = time.value.split(':').map(Number), thisModal = modalToken;
+          var spec = { name: name.value, bot: bot.value, prompt: prompt.value };
+          if (kind === 'once') spec.at = date.value + 'T' + time.value;
+          else if (kind === 'often') spec.cron = gap.value;
+          else if (kind === 'custom') spec.cron = cron.value;
+          else spec.cron = clock[1] + ' ' + clock[0] + ' * * ' + (kind === 'daily' ? '*' : kind === 'weekdays' ? '1-5' : chosenDays().join(','));
+          save.disabled = true;
+          changeRoutine({ action: 'save', id: item ? item.id : null, project: project.value || null, spec: spec }, item ? 'Routine saved' : 'Routine created')
+            .then(function () { closeModal(thisModal); }, function (e) { save.disabled = false; reportError(e); });
+        });
+        box.appendChild(form);
+      });
+      document.getElementById('routine-name').focus();
+    }
+    new ResizeObserver(function (seen) {
+      var width = seen[0].contentRect.width;
+      if (!width || routinePage.slim === width <= 800) return;
+      routinePage.slim = width <= 800;
+      renderRoutines();
+    }).observe(document.getElementById('pane-routines'));
 
     var roomId = '', currentRoom, roomCreating = false, roomNotes = false, roomReply = null;
     var roomSeq = 0, roomBusy = false, roomFetching = false, roomDrafts = new Map();
@@ -15105,7 +15661,7 @@
         btn.tabIndex = t === tab ? 0 : -1;
       });
       PAGE_TABS.forEach(function (t) {
-        var row = document.getElementById(t === 'routines' ? 'routines-btn' : 'tab-' + t);
+        var row = document.getElementById('tab-' + t);
         if (t === tab) row.setAttribute('aria-current', 'page');
         else row.removeAttribute('aria-current');
       });
@@ -15134,6 +15690,7 @@
         if (tab === 'map') requestAnimationFrame(fitMapToView);
         if (state.selectedId) loadWorkflowGraph(state.selectedId);
       }
+      if (tab === 'routines') loadRoutines();
       if (tab === 'meetings') loadMeetings();
       if (tab === 'board') loadBoard();
       if (tab === 'diff') loadDiff();
@@ -15143,7 +15700,7 @@
       if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); }
       if (tab === 'costs') loadCostsOrPerf();
     }
-    SESSION_TABS.concat(['meetings', 'board', 'skills', 'memory', 'costs']).forEach(function (t) {
+    SESSION_TABS.concat(PAGE_TABS).forEach(function (t) {
       document.getElementById('tab-' + t).addEventListener('click', function () { setActiveTab(t); });
     });
 
@@ -18222,7 +18779,7 @@
           var items = [];
           var cmds = [
             { title: 'Pack and models', sub: 'Provider, model and effort for every role', run: function () { openSettingsPage('pack'); } },
-            { title: 'Routines', sub: 'Work that starts on its own', run: function () { document.getElementById('routines-btn').click(); } },
+            { title: 'Routines', sub: 'Work that starts on its own', run: function () { setActiveTab('routines'); } },
             { title: 'Board', sub: 'Notes and requests for this project', run: function () { setActiveTab('board'); } },
             { title: 'Settings', sub: 'Everything else', run: function () { openSettingsPage('general'); } },
             { title: 'New session', sub: 'Start a fresh blank chat session', run: function () { beginSession(); } },

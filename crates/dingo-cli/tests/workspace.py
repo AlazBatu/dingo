@@ -5,7 +5,9 @@ Every request is intercepted. No real sessions, messages or Git operations.
 
 import re
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright, expect
 
 HTML = Path(__file__).resolve().parents[1] / "src/web/index.html"
@@ -3405,27 +3407,239 @@ def check_maintenance_scope(page):
     to_chat(page)
 
 
-def check_routines(page):
+ROUTINE_NOW = datetime(2026, 12, 24, 17, 31)
+
+
+def week_time(day, clock):
+    """Unix time of a day in the week of ROUTINE_NOW, 0 is Monday."""
+    hour, minute = map(int, clock.split(":"))
+    return int((ROUTINE_NOW.replace(hour=hour, minute=minute, second=0) + timedelta(days=day - 3)).timestamp())
+
+
+def routine_data():
+    """A week with every kind of run, as `GET /api/routines?from=&to=` answers."""
+    def routine(key, name, bot, cron, planned=(), **more):
+        return dict(dict(id=key, name=name, bot=bot, project="/work/dingo", cron=cron, at=None, prompt="Look at " + name + ".",
+                         author="user", enabled=True, queued=False, next=planned[0] if planned else None,
+                         often=False, planned=list(planned), skipped=[], history=[]), **more)
+
+    def run(key, due, late=0, **more):
+        return dict(dict(routine=key, due=due, started=due + late, run_id="vega", error=None, status="completed", missed=False), **more)
+
+    runs = [run("review", week_time(d, "09:00")) for d in range(4)] + [
+        run("tests", week_time(0, "02:00")),
+        run("tests", week_time(1, "02:00"), run_id=None, status=None, error="Missed", missed=True),
+        run("tests", week_time(2, "02:00"), late=22320),
+        run("tests", week_time(3, "02:00"), status="failed", run_id="orion", error="agent <b>exited</b> with code 1"),
+        run("triage", week_time(3, "17:30"), status="running"),
+        run("notes", week_time(2, "15:00"), status="ready_for_merge"),
+        run("main", week_time(1, "10:30"), run_id=None, status=None, error="Project unavailable"),
+    ]
+    routines = [
+        routine("review", "Morning review", "watchdog", "0 9 * * 1-5", [week_time(4, "09:00")]),
+        routine("tests", "Nightly tests", "hunter", "0 2 * * *", [week_time(d, "02:00") for d in (4, 5, 6)]),
+        routine("triage", "Sort new issues", "scout", "30 17 * * 1,4", project=None, next=week_time(7, "17:30")),
+        routine("demo", "Prepare the demo", "alpha", "0 18 24 12 *", [week_time(3, "18:00")], at=week_time(3, "18:00")),
+        routine("notes", "Release notes draft", "alpha", "0 15 23 12 *", at=week_time(2, "15:00"), enabled=False),
+        routine("main", "Watch main", "watchdog", "*/30 * * * *", often=True, next=week_time(3, "18:00")),
+        routine("cost", "Weekly cost report", "alpha", "0 10 1 * *", enabled=False),
+    ]
+    for item in routines:
+        item["history"] = [r for r in reversed(runs) if r["routine"] == item["id"] and not r["missed"]]
+    return dict(routines=routines, runs=runs)
+
+
+def check_routines(browser):
+    data, sent, broken = routine_data(), [], []
+
+    def item(key):
+        return next(r for r in data["routines"] if r["id"] == key)
+
     def respond_routines(route):
-        req=route.request
-        assert req.headers.get("x-dingo-editor")
-        if req.method=="GET":
-            return route.fulfill(json=dict(routines=[]))
-        data=req.post_data_json
-        assert data["action"]=="save" and data["spec"]["cron"]=="15 8 * * 1-5"
-        return route.fulfill(json=dict(routines=[dict(**data["spec"],id="one",enabled=True,next=NOW//1000,history=[])]))
-    page.route("**/api/routines",respond_routines)
-    page.click("#routines-btn")
-    expect(page.locator("#routine-list")).to_contain_text("No routines")
-    page.click("#routine-new")
-    page.fill("#routine-name","Review")
-    page.select_option("#routine-pattern","weekdays")
-    page.fill("#routine-time","08:15")
-    page.fill("#routine-prompt","Check updates")
+        req = route.request
+        assert req.headers.get("x-dingo-editor") == ACCESS_KEY
+        query = parse_qs(urlparse(req.url).query)
+        assert int(query["to"][0]) - int(query["from"][0]) in range(6 * 86400, 8 * 86400)
+        if broken:
+            return route.fulfill(status=400, json=dict(error="database is locked"))
+        if req.method == "POST":
+            body = req.post_data_json
+            sent.append(body)
+            if body["action"] == "skip":
+                one = item(body["id"])
+                if body["skip"]:
+                    one["skipped"] = [one["planned"].pop(0)]
+                else:
+                    one["planned"].insert(0, one["skipped"].pop())
+                one["next"] = one["planned"][0]
+            if body["action"] == "enable":
+                item(body["id"])["enabled"] = body["enabled"]
+            if body["action"] == "delete":
+                data["routines"].remove(item(body["id"]))
+        return route.fulfill(json=data)
+
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
+    page.set_default_timeout(4000)
+    page.clock.set_fixed_time(ROUTINE_NOW)
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", respond)
+    page.route("**/api/routines*", respond_routines)
+    page.goto(PRIVATE_LINK)
+    get = page.locator
+    expect(get(".run-title")).to_have_text("Zephyr")
+    page.click("#tab-routines")
+    expect(get("#page-title")).to_have_text("Routines")
+    expect(get(".rt-tools h2")).to_have_text("21–27 December")
+    expect(get("#count-routines")).to_have_text("5")
+
+    # The week: past runs with their result, planned runs, and one line for a frequent routine.
+    day = get(".rt-day")
+    expect(day).to_have_count(7)
+    expect(day.nth(1)).to_contain_text("Missed")
+    expect(day.nth(2)).to_contain_text("Late")
+    expect(day.nth(2)).to_contain_text("Ready to merge")
+    expect(day.nth(3)).to_contain_text("Failed")
+    expect(day.nth(3)).to_contain_text("Working")
+    expect(day.nth(3).locator(".rt-now")).to_have_text("17:31")
+    expect(day.nth(3).locator(".rt-run.next")).to_contain_text("Prepare the demo")
+    expect(day.nth(4).locator(".rt-run.next")).to_have_count(2)
+    expect(get(".rt-week")).not_to_contain_text("Watch main")
+    expect(get(".rt-often")).to_contain_text("Every 30 minutes")
+    expect(get(".rt-often")).to_contain_text("1 failed this week")
+    expect(get(".rt-note")).to_contain_text("Nightly tests failed today at 02:00.")
+
+    # A failure explains itself in words and leads to its session.
+    get(".rt-note").get_by_role("button", name="See what happened").click()
+    box = get("#modal-box")
+    expect(box).to_contain_text("The agent stopped before it was done.")
+    expect(box.locator("details b")).to_have_count(0)
+    # The next run can be left out, and taken back.
+    box.get_by_role("button", name="Skip this run").click()
+    expect(day.nth(4)).to_contain_text("Skipped")
+    box.get_by_role("button", name="Run it after all").click()
+    expect(box.get_by_role("button", name="Skip this run")).to_be_visible()
+    assert [s["skip"] for s in sent] == [True, False]
+    box.get_by_role("button", name="Run again").click()
+    assert sent.pop() == dict(action="run", id="tests")
+
+    # A day in the calendar starts a routine for that one day.
+    page.keyboard.press("Escape")
+    day.nth(5).hover()
+    day.nth(5).get_by_role("button", name="Add a routine on Saturday").click()
+    expect(get("#routine-pattern")).to_have_value("once")
+    expect(get("#routine-hint")).to_contain_text("Runs once, Sat 26 Dec at 09:00")
+    page.fill("#routine-name", "Weekend digest")
+    page.fill("#routine-prompt", "Collect the news")
+    page.fill("#routine-time", "10:15")
     page.click("#routine-save")
-    expect(page.locator("#routine-list")).to_contain_text("Review")
-    page.click("#routine-close")
-    page.unroute("**/api/routines",respond_routines)
+    expect(box).to_be_hidden()
+    spec = sent.pop()["spec"]
+    assert spec == dict(name="Weekend digest", bot=spec["bot"], prompt="Collect the news", at="2026-12-26T10:15"), spec
+    # Today and an hour that has passed: the form says so.
+    page.click("#routine-new")
+    page.select_option("#routine-pattern", "once")
+    expect(get("#routine-hint")).to_contain_text("Runs once, today at 18:00")
+    page.fill("#routine-time", "08:00")
+    expect(get("#routine-hint")).to_have_text("Choose a time in the future.")
+    # Each way to repeat becomes one schedule.
+    page.fill("#routine-name", "Review")
+    page.fill("#routine-prompt", "Check updates")
+    page.select_option("#routine-pattern", "weekdays")
+    page.fill("#routine-time", "08:15")
+    expect(get("#routine-hint")).to_have_text("Next: tomorrow at 08:15, Mon 28 Dec at 08:15, Tue 29 Dec at 08:15")
+    page.click("#routine-save")
+    expect(box).to_be_hidden()
+    assert sent.pop()["spec"]["cron"] == "15 8 * * 1-5"
+    page.click("#routine-new")
+    page.fill("#routine-name", "Review")
+    page.fill("#routine-prompt", "Check updates")
+    page.select_option("#routine-pattern", "days")
+    get(".rt-days").get_by_role("button", name="Sun").click()
+    get(".rt-days").get_by_role("button", name="Tue").click()
+    page.click("#routine-save")
+    expect(box).to_be_hidden()
+    chosen = sent.pop()["spec"]["cron"].split(" ")[4].split(",")
+    assert {"0", "2"} <= set(chosen), chosen
+    page.click("#routine-new")
+    page.fill("#routine-name", "Watch")
+    page.fill("#routine-prompt", "Check the build")
+    page.select_option("#routine-pattern", "often")
+    page.select_option("#routine-gap", "*/15 * * * *")
+    page.click("#routine-save")
+    expect(box).to_be_hidden()
+    assert sent.pop()["spec"]["cron"] == "*/15 * * * *"
+
+    # The list: what is on comes first, and a finished one has no switch.
+    get(".rt-tools").get_by_role("button", name="List").click()
+    row = get(".rt-row")
+    expect(row).to_have_count(7)
+    expect(row.last).to_contain_text("Finished")
+    expect(row.last.locator(".switch")).to_have_count(0)
+    expect(get(".rt-list")).to_contain_text("Once, today at 18:00")
+    tests = row.filter(has_text="Nightly tests")
+    expect(tests).to_contain_text("Last run failed")
+    tests.locator(".switch").click()
+    expect(tests).to_contain_text("Paused")
+    assert sent.pop() == dict(action="enable", id="tests", enabled=False)
+    # An own schedule stays as it was written.
+    row.filter(has_text="Weekly cost report").get_by_role("button", name="More actions").click()
+    get(".pop").get_by_role("menuitem", name="Edit").click()
+    expect(get("#routine-cron")).to_have_value("0 10 1 * *")
+    page.keyboard.press("Escape")
+    row.filter(has_text="Watch main").get_by_role("button", name="More actions").click()
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("Enter")
+    expect(box).to_contain_text("Delete “Watch main”?")
+    box.get_by_role("button", name="Delete routine").click()
+    expect(row).to_have_count(6)
+    assert sent.pop() == dict(action="delete", id="main")
+
+    # Narrow windows show the days below each other, today first.
+    for width in (768, 320):
+        page.set_viewport_size({"width": width, "height": 860})
+        get(".rt-tools").get_by_role("button", name="Calendar").click()
+        expect(get(".rt-week .rt-day").first).to_contain_text("Today")
+        get(".rt-earlier summary").click()
+        expect(get(".rt-earlier .rt-day").first).to_be_visible()
+        get(".rt-earlier summary").click()
+        wide = page.evaluate("""() => [...document.querySelectorAll('#pane-routines *')]
+            .filter(n => n.getBoundingClientRect().right > innerWidth + 1).map(n => n.className)""")
+        assert not wide, (width, wide)
+    page.set_viewport_size({"width": 1360, "height": 860})
+
+    # Another week asks for its own runs; a failure keeps the page and says what to do.
+    get(".rt-tools").get_by_role("button", name="Next week").click()
+    expect(get(".rt-tools h2")).to_have_text("28 Dec – 3 Jan")
+    expect(get(".rt-run.next")).to_have_count(0)
+    broken.append(True)
+    get(".rt-tools").get_by_role("button", name="Today").click()
+    expect(get(".rt-note").first).to_contain_text("Routines could not be loaded.")
+    broken.clear()
+    get(".rt-note").get_by_role("button", name="Try again").click()
+    expect(get("#routines-page")).not_to_contain_text("could not be loaded")
+
+    data["routines"], data["runs"] = [], []
+    page.reload()
+    page.click("#tab-routines")
+    expect(get(".rt-empty")).to_contain_text("No routines yet")
+    get(".rt-ideas button").first.click()
+    expect(get("#routine-name")).to_have_value("Morning review")
+    expect(get("#routine-pattern")).to_have_value("weekdays")
+
+    # The first session of all, started by a routine, does not take the page away.
+    saved = runs[:]
+    runs.clear()
+    try:
+        page.evaluate("sessionStorage.removeItem('dingo.session')")
+        page.reload()
+        expect(get("#welcome-view")).to_be_visible()
+        page.click("#tab-routines")
+        runs.extend(saved)
+        expect(get("#run-list")).to_contain_text("Zephyr", timeout=8000)
+        expect(get("#page-title")).to_have_text("Routines")
+    finally:
+        runs[:] = saved
+    page.close()
 
 
 def check_room(page):
@@ -3814,6 +4028,7 @@ def test_workspace():
         browser = playwright.chromium.launch()
         check_access_key(browser)
         check_dictation(browser)
+        check_routines(browser)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(4000)
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -3840,7 +4055,6 @@ def test_workspace():
         to_chat(page)
         check_maintenance_scope(page)
         check_room(page)
-        check_routines(page)
         check_visible_role_names(page)
         check_agent_faces(page)
         check_bots_and_simple_mode(page)
@@ -4357,7 +4571,9 @@ def test_readable_text():
             page = browser.new_page(viewport={"width": 1360, "height": 860})
             page.set_default_timeout(5000)
             page.add_init_script(f"localStorage.setItem('dingo.theme', '{theme}')")
+            page.clock.set_fixed_time(ROUTINE_NOW)
             page.route("**/*", respond)
+            page.route("**/api/routines*", lambda route: route.fulfill(json=routine_data()))
             page.goto(PRIVATE_LINK)
             expect(page.locator(".run-title")).to_have_text("Zephyr")
 
@@ -4378,9 +4594,13 @@ def test_readable_text():
                     return getComputedStyle(n).color === want;
                 }""", token)
                 assert same, f"{theme}: .{tone} lost {token} in the open group"
-            for tab in ("map", "timeline", "checks", "skills", "memory", "costs"):
+            for tab in ("map", "timeline", "checks", "routines", "skills", "memory", "costs"):
                 page.click(f"#tab-{tab}")
                 audit(tab)
+            page.click("#tab-routines")
+            page.locator(".rt-note button").click()
+            audit("routine window")
+            page.keyboard.press("Escape")
             page.click("#tab-memory")
             page.click("#memory-add-open-btn")
             audit("window")

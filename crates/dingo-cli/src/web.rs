@@ -723,7 +723,9 @@ fn handle_connection(
                     ensure_daemon(data_dir)?;
                     db.routine_action(action).map_err(|e| e.to_string())?;
                 }
-                db.routines().map_err(|e| e.to_string())
+                let time = |name| query_param(&request.query, name).and_then(|v| v.parse().ok());
+                db.routines(time("from").zip(time("to")))
+                    .map_err(|e| e.to_string())
             })();
             match result {
                 Ok(v) => respond_json(&mut stream, 200, &v.to_string()),
