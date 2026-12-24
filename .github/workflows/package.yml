@@ -88,6 +88,7 @@ jobs:
             . -> target
             desktop -> desktop/target
             desktop/tinyasr-helper -> desktop/tinyasr-helper/target
+            desktop/meeting-capture-win -> desktop/meeting-capture-win/target
       - name: Install Tauri CLI
         run: python scripts/ci/install_tauri_cli.py
       - name: Prepare build metadata
@@ -220,6 +221,10 @@ jobs:
           --binary target/release/dingo
           --suite sidecar
           --package-root desktop/target/release
+
+      - name: Probe the packaged meeting recorder (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/ci/probe_meeting_capture.py desktop/target/release/meeting-capture.exe
 
       # As on a new computer: no Git, uv or Python on PATH. Needs the network (about 500 MB).
       - name: Install voice packs with the packaged app (macOS)

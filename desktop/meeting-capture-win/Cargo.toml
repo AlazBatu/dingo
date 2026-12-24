@@ -1,0 +1,19 @@
+[package]
+name = "meeting-capture"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Windows recorder for Dingo meetings: microphone and computer sound as raw PCM on stdout."
+
+# Its own workspace, like tinyasr-helper: only the Windows app ships it, and the command line
+# version of Dingo does not need its dependencies.
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
