@@ -2073,6 +2073,41 @@ def check_danger_modal(page):
     expect(get('[data-run-id="zephyr"]')).to_be_visible()
 
 
+def check_sent_message(page):
+    """A message to an idle session is in the chat at once and never looks queued."""
+    get = page.locator
+    recorded = [dict(seq=0, role="alpha", created_at_ms=NOW, event=dict(type="text_delta", text="Ready."))]
+    held = []
+    page.route("**/api/runs/vega/events*", lambda route: route.fulfill(json=dict(events=recorded, truncated=False)))
+    page.route("**/api/runs/vega/follow", lambda route: held.append(route))
+    page.click('[data-run-id="vega"]')
+    expect(get("#timeline")).to_contain_text("Ready.")
+    bubble = get("#timeline .msg-user", has_text="Start the next step")
+    for accepted in (False, True):
+        expect(bubble).to_have_count(0)
+        page.fill("#main-input", "Start the next step")
+        page.press("#main-input", "Enter")
+        expect(bubble).to_have_count(1)
+        expect(get("#composer-queue")).to_be_hidden()
+        route = held.pop()
+        if accepted:
+            recorded.append(dict(seq=1, role="user", created_at_ms=NOW, event=dict(type="text_delta", text="Start the next step")))
+            route.fulfill(json=dict(ok=True))
+            page.wait_for_timeout(900)
+            expect(bubble).to_have_count(1)
+            expect(get("#composer-queue")).to_be_hidden()
+        else:
+            # What did not arrive waits below the chat, where it can be sent again.
+            route.fulfill(status=500, json=dict(error="no answer"))
+            expect(get("#composer-queue")).to_contain_text("Delivery unverified")
+            get("#composer-queue").get_by_text("Remove").click()
+    page.unroute("**/api/runs/vega/events*")
+    page.unroute("**/api/runs/vega/follow")
+    vega = next(r for r in runs if r["id"] == "vega")
+    vega["status"] = "completed"
+    page.click('[data-run-id="zephyr"]')
+
+
 def check_delete_session(page):
     get = page.locator
     row = get('[data-run-id="zephyr"]')
@@ -3352,6 +3387,30 @@ def check_desktop_welcome_and_composer(page):
     page.click("#welcome-project-btn")
     expect(folder).to_be_visible()
     page.keyboard.press("Escape")
+    # The home folder is no project: the first message asks for a folder and waits for it.
+    page.evaluate("localStorage.removeItem('dingo.folders')")
+    status_state.update(cwd_is_home=True)
+    refresh(page)
+    expect(get("#welcome-project-name")).to_have_text("Choose a project folder")
+    page.fill("#main-input", "Look around")
+    before = len([p for p in posts if p[0].endswith("/api/runs")])
+    chosen["path"] = None
+    with page.expect_response("**/api/projects/pick"):
+        page.press("#main-input", "Enter")
+    expect(get("#main-input")).to_have_value("Look around")
+    assert len([p for p in posts if p[0].endswith("/api/runs")]) == before
+    chosen["path"] = "/Users/pat/Desktop/shop front"
+    with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
+        page.press("#main-input", "Enter")
+    assert started.value.post_data_json["project_root"] == chosen["path"]
+    # Somebody who wants the home folder can still choose it.
+    page.evaluate("localStorage.removeItem('dingo.folders')")
+    page.click("#welcome-project-btn")
+    page.fill("#welcome-project", "/work/dingo")
+    page.press("#welcome-project", "Enter")
+    expect(get("#welcome-project-name")).to_have_text("dingo")
+    status_state.pop("cwd_is_home")
+    refresh(page)
     page.unroute("**/api/projects/pick")
     # Model and effort chosen before the first message travel with it.
     page.click("#pick-model")
@@ -4465,6 +4524,7 @@ def test_workspace():
         expect(get("#floating-todo")).to_contain_text("1/3")
         check_chat_restore(page)
         check_session_switch_race(page)
+        check_sent_message(page)
         check_delete_session(page)
         get("#backlog-rail .rail-item").nth(0).click()
         expect(get("#main-input")).to_have_value("Apply backlog item: Cost Dashboard")

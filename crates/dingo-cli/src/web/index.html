@@ -3294,7 +3294,24 @@
       try { localStorage.setItem('dingo.folders', JSON.stringify([path].concat(folders).slice(0, 8))); } catch (_) {}
     }
     function startFolder(info) {
+      state.home = info.cwd_is_home ? info.cwd : '';
       return info.cwd_is_home && storedList('dingo.folders')[0] || info.cwd;
+    }
+
+    /* The home folder is where the desktop app starts, not a project somebody chose. An agent
+       that searches it opens every private folder, and macOS asks about each one. */
+    function needsFolder() {
+      var root = getProjectRoot();
+      return !!state.home && root === state.home && storedList('dingo.folders').indexOf(root) < 0;
+    }
+    function pickFolder() {
+      return apiPost('/api/projects/pick', { current: getProjectRoot() }).then(function (r) { return r.path || ''; });
+    }
+    function useFolder(path) {
+      state.draftProject = path;
+      rememberFolder(path);
+      renderWelcomeStatus();
+      renderStatusStrip();
     }
 
     function getProjectRoot() {
@@ -3460,7 +3477,8 @@
 
     function renderQueue() {
       var sub = document.getElementById('sub-queue');
-      var items = queueFor(state.mapSelectedId, false);
+      function waits(item) { return item.status !== 'sending'; }
+      var items = queueFor(state.mapSelectedId, false).filter(waits);
       var subKey = JSON.stringify([state.mapSelectedId,items,interrupting.has(state.mapSelectedId)]);
       if (sub.queueKey !== subKey) {
         sub.queueKey = subKey;
@@ -3485,7 +3503,7 @@
       }
       var host = document.getElementById('composer-queue');
       if (!host) return;
-      var q = queueFor(queueDestination(), false);
+      var q = queueFor(queueDestination(), false).filter(waits);
       var queueKey = JSON.stringify([queueDestination(), state.queueOpen, q, interrupting.has(queueDestination())]);
       if (host.queueKey === queueKey) return;
       host.queueKey = queueKey;
@@ -3823,20 +3841,41 @@
       });
     });
 
+    /* A message on its way shows in the open chat at once, as an event of its own. The event
+       that Dingo records for it takes its place. */
+    var outgoing = {};
+    function withOutgoing(run, events) {
+      var sent = run && outgoing[run.id];
+      if (!sent) return events;
+      var last = events.length ? events[events.length - 1].seq : -1;
+      if (sent.after === undefined) sent.after = last;
+      var recorded = events.some(function (ev) { return ev.role === 'user' && ev.seq > sent.after; });
+      var over = sent.accepted !== undefined && lastAppliedPoll > sent.accepted && !ACTIVE_STATUSES[run.status];
+      if (recorded || over || Date.now() - sent.at > 30000) { delete outgoing[run.id]; return events; }
+      return events.concat({ seq: last + 0.5, role: 'user', created_at_ms: sent.at, event: { type: 'text_delta', text: sent.text } });
+    }
+    function drawChatOf(dest) {
+      if (dest === state.selectedId) renderChat();
+      else if (dest === state.mapSelectedId) loadSubagentEvents(false);
+    }
+
     var optimisticBusy = {};
     function sendQueuedItem(dest, item) {
       if (item.status !== 'queued') return;
       var before = getRun(dest);
       var previousUpdate = before && before.updated_at_ms;
       item.status = 'sending';
+      if (dest === state.selectedId || dest === state.mapSelectedId) outgoing[dest] = { text: item.text, at: Date.now() };
       persistQueue();
       renderQueue();
+      drawChatOf(dest);
       apiPost('/api/runs/' + encodeURIComponent(dest) + '/follow', {
         message_id: item.id,
         prompt: item.text,
         no_review: !!item.no_review
       }).then(function () {
         removeQueueItem(dest, item.id);
+        if (outgoing[dest]) outgoing[dest].accepted = pollSerial;
         var current = getRun(dest);
         optimisticBusy[dest] = { minPollSerial: pollSerial + 1, previousUpdate: previousUpdate };
         if (current && current.updated_at_ms === previousUpdate) current.status = 'running';
@@ -3846,8 +3885,10 @@
       }).catch(function (e) {
         /* Leave it in the list with an explicit state; Retry verifies first. */
         item.status = 'unverified';
+        delete outgoing[dest];
         persistQueue();
         renderQueue();
+        drawChatOf(dest);
         if (/already active|in state '(?:queued|running|verifying|reviewing)'/.test(e.message)) {
           item.status = 'queued';
           persistQueue();
@@ -4273,11 +4314,12 @@
       if (!status) return;
       updateWelcomeSetupCallout();
       var root = getProjectRoot();
-      document.getElementById('welcome-project-name').textContent = folderName(root) || root;
+      document.getElementById('welcome-project-name').textContent = needsFolder() ? 'Choose a project folder' : folderName(root) || root;
       document.getElementById('welcome-project-btn').title = root;
       status.textContent = offline ? 'The Dingo service did not answer.' : '';
       if (onboardingState.open && !onboardingState.projectTouched) {
         var onboardingProject = document.getElementById('onboarding-project');
+        if (needsFolder()) root = '';
         if (onboardingProject && document.activeElement !== onboardingProject) onboardingProject.value = root;
         onboardingState.project = root;
       }
@@ -6804,14 +6846,13 @@
         input.autocomplete = 'off';
         input.spellcheck = false;
         find.append(icon('folder'), input);
-        if (IS_MAC || IS_WINDOWS) {
+        if (CAN_PICK_FOLDER) {
           var pick = el('button', 'quiet-btn', 'Choose folder…');
           pick.type = 'button';
           pick.id = 'welcome-project-pick';
           pick.addEventListener('click', function () {
             pick.disabled = true;
-            apiPost('/api/projects/pick', { current: getProjectRoot() })
-              .then(function (r) { if (r.path) choose(r.path); })
+            pickFolder().then(function (path) { if (path) choose(path); })
               .catch(function (err) { toast(err.message, 'error'); })
               .finally(function () { pick.disabled = false; });
           });
@@ -6824,11 +6865,8 @@
           if (p && p !== '.' && roots.indexOf(p) < 0) roots.push(p);
         });
         function choose(path) {
-          state.draftProject = path;
-          rememberFolder(path);
           closePopover(true);
-          renderWelcomeStatus();
-          renderStatusStrip();
+          useFolder(path);
         }
         function paint() {
           var typed = input.value.trim();
@@ -6837,7 +6875,7 @@
           roots.filter(function (p) { return p.toLowerCase().indexOf(words) >= 0; }).slice(0, 12).forEach(function (p) {
             var label = el('span', '');
             label.append(document.createTextNode(folderName(p) || p), el('span', 'hint', p));
-            var b = optionButton(label, '', p === getProjectRoot(), function () { choose(p); });
+            var b = optionButton(label, '', p === getProjectRoot() && !needsFolder(), function () { choose(p); });
             delete b.dataset.first;
             list.append(b);
           });
@@ -6862,6 +6900,7 @@
       state.draftProject = projectRoot !== undefined
         ? (String(projectRoot || '').trim() || state.cwd || '.')
         : getProjectRoot();
+      if (projectRoot && state.draftProject === state.home) rememberFolder(state.home);
       if (state.sidebarView === 'rooms') setSidebarView('projects');
       selectRun(null);
       setActiveTab('chat');
@@ -9027,6 +9066,7 @@
       var main = container.id === 'timeline';
       var cur = getRun(main ? state.selectedId : state.mapSelectedId);
       var childRuns = cur ? state.runs.filter(function (r) { return r.parent_run_id === cur.id; }) : [];
+      events = withOutgoing(cur, events);
       var sig = transcriptSignature(container, events, filter, cur, childRuns);
       if (container.__sig === sig) {
         if (scrollEl && autoFollow) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -14024,6 +14064,13 @@
       if (dictation) { toast('Finish dictation or press Esc to cancel'); return; }
       var inp = document.getElementById('main-input');
       var destination = state.selectedId;
+      if (!destination && inp.value.trim() && inp.value.trim()[0] !== '/' && !state.directBotDraftId && !state.meetingDraft && needsFolder()) {
+        /* The text stays where it is until there is a folder to work in. */
+        if (!CAN_PICK_FOLDER) { document.getElementById('welcome-project-btn').click(); return; }
+        pickFolder().then(function (path) { if (path) { useFolder(path); sendMainMessage(); } })
+          .catch(function (err) { toast(err.message, 'error'); });
+        return;
+      }
       var attKey = attachmentOwnerKey(destination);
       var attached = (pendingAttachments.get(attKey) || []).slice();
       var rawText = inp.value.trim();
@@ -14399,6 +14446,7 @@
     // The markup and the calls name keys as on a Mac.
     var IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || '');
     var IS_WINDOWS = /^Win/.test(navigator.platform || '');
+    var CAN_PICK_FOLDER = IS_MAC || IS_WINDOWS;
     function keyLabel(keys) {
       return IS_MAC ? keys : keys.replace('⌘', 'Ctrl ').replace('⇧', 'Shift');
     }
@@ -19684,7 +19732,7 @@
       onboardingState.open = true;
       onboardingState.mode = mode || 'basic';
       onboardingState.banners = {};
-      onboardingState.project = getProjectRoot();
+      onboardingState.project = needsFolder() ? '' : getProjectRoot();
       onboardingState.projectTouched = false;
       onboardingState.agent = state.draftRoute ? state.draftRoute.worker : '';
       onboardingState.agentTouched = !!onboardingState.agent;
@@ -19740,7 +19788,7 @@
       projectInput.autocomplete = 'off';
       projectInput.spellcheck = false;
       projectInput.placeholder = '/path/to/project';
-      projectInput.value = onboardingState.project || getProjectRoot();
+      projectInput.value = onboardingState.project || (needsFolder() ? '' : getProjectRoot());
       projectInput.addEventListener('input', function () {
         onboardingState.projectTouched = true;
         onboardingState.project = projectInput.value;
