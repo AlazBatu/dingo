@@ -116,6 +116,11 @@ fn cut_spans(spans: Spans, width: usize) -> Spans {
 pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     state.last_rows.clear();
     let area = frame.area();
+    // Any row can be selected. A screen with longer text says where that text is.
+    state.text_area = Some(TextArea {
+        bottom: area.height,
+        ..TextArea::default()
+    });
     if area.width < 40 || area.height < 12 {
         let note = "Dingo needs a window of at least 40 by 12.";
         put(frame.buffer_mut(), 0, 0, &[text(note, Ink::Text)]);
@@ -129,6 +134,7 @@ pub(crate) fn draw_attach_ui(frame: &mut ratatui::Frame<'_>, state: &mut AttachS
         Screen::Help => draw_help(frame, state),
         Screen::Page => draw_page(frame, state),
     }
+    state.finish_frame(frame.buffer_mut());
     draw_login_modal(frame, state);
 }
 
@@ -160,15 +166,21 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     let mark = if dashed { "┆" } else { "│" };
 
     if empty {
-        let logo = logo_lines();
-        let height = logo.len() as u16 + 3 + shown_rows as u16;
+        // A low window has room for the name, but not for its drawing.
+        let logo = if area.height >= 18 {
+            logo_lines()
+        } else {
+            vec![Line::from(strong("Dingo", Ink::Text))]
+        };
+        // The drawing, a gap, the folder, the news, two rows of lane, the message box.
+        let height = logo.len() as u16 + 5 + shown_rows as u16;
         let top = area.height.saturating_sub(footer_rows + height) / 2;
         draw_start(frame.buffer_mut(), state, top, &logo);
-        let below = top + logo.len() as u16;
-        for y in below + 1..below + 3 {
+        let below = top + logo.len() as u16 + 3;
+        for y in below..below + 2 {
             put(frame.buffer_mut(), LANE_X, y, &[text(mark, lane)]);
         }
-        input_y = below + 3;
+        input_y = below + 2;
     } else {
         draw_title(frame.buffer_mut(), state, selected.as_deref());
     }
@@ -229,9 +241,7 @@ fn draw_chat(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
     let working = selected
         .as_deref()
         .is_some_and(|id| state.active_run_ids.contains(id));
-    let hints: &[(&str, &str)] = if state.select_mode {
-        &[("Esc", "gives the mouse back")]
-    } else if working {
+    let hints: &[(&str, &str)] = if working {
         &[
             ("Ctrl+D", "changes"),
             ("Esc", "stop"),
@@ -260,22 +270,11 @@ fn draw_start(buf: &mut Buffer, state: &AttachState, top: u16, logo: &[Line<'sta
     for (idx, line) in logo.iter().enumerate() {
         put(buf, LANE_X, top + idx as u16, &line.spans);
     }
-    let x = LANE_X + LOGO_WIDTH + 3;
+    let y = top + logo.len() as u16 + 1;
+    let room = buf.area.width.saturating_sub(LANE_X + 1) as usize;
     // The end of a path says more than its start.
-    let room = buf.area.width.saturating_sub(x + 1) as usize;
-    let y = top + (logo.len() as u16 / 2).saturating_sub(2);
-    if theme::colors() != theme::Colors::None {
-        put(buf, x, y, &[strong("Dingo", Ink::Text)]);
-    }
-    put(
-        buf,
-        x,
-        y + 1,
-        &[text(
-            truncate_start(&project_label(&state.project_root), room),
-            Ink::Mute,
-        )],
-    );
+    let path = truncate_start(&project_label(&state.project_root), room);
+    put(buf, LANE_X, y, &[text(path, Ink::Mute)]);
     let items = session_items(state);
     let count = |group| items.iter().filter(|item| item.group == group).count();
     let (waiting, working) = (count(Group::Waiting), count(Group::Working));
@@ -287,7 +286,7 @@ fn draw_start(buf: &mut Buffer, state: &AttachState, top: u16, logo: &[Line<'sta
         (n, _) => Some(text(format!("{n} sessions wait for you"), Ink::Wait)),
     };
     if let Some(news) = news {
-        put(buf, x, y + 2, &[news]);
+        put(buf, LANE_X, y + 1, &[news]);
     }
 }
 
@@ -352,7 +351,8 @@ fn draw_trail(
                 lane: Ink::Accent,
                 width,
                 show_steps: false,
-            });
+            })
+            .lines;
             &draft
         }
     };
@@ -385,6 +385,15 @@ fn draw_trail(
         let x = buf.area.width.saturating_sub(width_of(&hint) + 1);
         put(buf, x, bottom - 1, &hint);
     }
+    let entries = selected
+        .and_then(|id| state.buffers.get(id))
+        .unwrap_or(&state.draft_entries);
+    state.text_area = Some(TextArea {
+        top: TOP,
+        bottom,
+        left: text_column(entries) as u16,
+        first: scroll,
+    });
     state.scroll = scroll;
     state.last_max_scroll = max_scroll;
     if scroll >= max_scroll {
@@ -1068,6 +1077,12 @@ fn draw_changes(frame: &mut ratatui::Frame<'_>, state: &mut AttachState) {
             put(buf, x, TOP, &head);
             max_scroll = file.lines.len().saturating_sub(height);
             state.change_scroll = state.change_scroll.min(max_scroll);
+            state.text_area = Some(TextArea {
+                top: TOP + 2,
+                bottom: end.saturating_sub(1),
+                left: x + 9,
+                first: state.change_scroll,
+            });
             for (idx, line) in file
                 .lines
                 .iter()
@@ -1227,7 +1242,7 @@ pub(crate) const KEYS: [(&str, &[(&str, &str)]); 3] = [
             ("Ctrl+T", "Agents and the plan"),
             ("Ctrl+P", "Pages: routines, bots, notes, settings"),
             ("Ctrl+O", "Show or hide the steps"),
-            ("Ctrl+S", "Select text with the mouse"),
+            ("Mouse", "Select text. It is copied at once."),
             ("F1", "This page"),
             ("Ctrl+C twice", "Close. Sessions keep working."),
         ],

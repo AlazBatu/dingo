@@ -63,8 +63,16 @@ pub(crate) fn strip_directives(raw: &str) -> (String, bool) {
     }
 }
 
+/// The finished rows of a conversation.
+pub(crate) struct RenderedTrail {
+    pub(crate) lines: Vec<Line<'static>>,
+    /// Rows that go on where the one above was too long for the window.
+    pub(crate) wrapped: HashSet<usize>,
+}
+
 struct Trail {
     rows: Vec<Line<'static>>,
+    wrapped: HashSet<usize>,
     lane: Ink,
     /// Column where the text starts.
     text: usize,
@@ -107,7 +115,10 @@ impl Trail {
     fn block(&mut self, mark: Span<'static>, name: Span<'static>, lines: Vec<Line<'static>>) {
         let mut first = Some((mark, name));
         for line in lines {
-            for row in wrap_line(line, self.room()) {
+            for (idx, row) in wrap_line(line, self.room()).into_iter().enumerate() {
+                if idx > 0 {
+                    self.wrapped.insert(self.rows.len());
+                }
                 let (mark, name) = first
                     .take()
                     .unwrap_or_else(|| (self.lane_mark(), Span::raw("")));
@@ -138,9 +149,10 @@ pub(crate) fn text_column(entries: &[ChatEntry]) -> usize {
     LANE + 2 + name_width + 1
 }
 
-pub(crate) fn render_trail(input: &TrailInput<'_>) -> Vec<Line<'static>> {
+pub(crate) fn render_trail(input: &TrailInput<'_>) -> RenderedTrail {
     let mut trail = Trail {
         rows: Vec::new(),
+        wrapped: HashSet::new(),
         lane: input.lane,
         text: text_column(input.entries),
         width: input.width,
@@ -262,7 +274,10 @@ pub(crate) fn render_trail(input: &TrailInput<'_>) -> Vec<Line<'static>> {
             }
         }
     }
-    trail.rows
+    RenderedTrail {
+        lines: trail.rows,
+        wrapped: trail.wrapped,
+    }
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -486,6 +501,7 @@ mod tests {
             width: 60,
             show_steps,
         })
+        .lines
         .iter()
         .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect()
@@ -646,7 +662,8 @@ mod tests {
                 lane: Ink::Accent,
                 width,
                 show_steps: true,
-            });
+            })
+            .lines;
             for line in &lines {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(

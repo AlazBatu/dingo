@@ -210,6 +210,7 @@ pub(crate) fn handle_key_event(
         return false;
     }
     state.dirty = true;
+    state.selection = None;
     // The draft belongs to the open session, before any key can change which one that is.
     state.bind_draft_key();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -270,10 +271,6 @@ pub(crate) fn handle_key_event(
             state.show_steps = !state.show_steps;
             return false;
         }
-        's' => {
-            state.toggle_select_mode();
-            return false;
-        }
         'r' => {
             trigger_refresh(state, writer);
             return false;
@@ -287,10 +284,6 @@ pub(crate) fn handle_key_event(
             Screen::Help
         };
         state.open_screen(next);
-        return false;
-    }
-    if state.select_mode && key.code == KeyCode::Esc {
-        state.toggle_select_mode();
         return false;
     }
     match state.screen {
@@ -447,6 +440,7 @@ pub(crate) fn select_run_idx(state: &mut AttachState, run_idx: usize, writer: &m
         return;
     }
     state.bind_draft_key();
+    state.selection = None;
     state.selected_idx = run_idx;
     state.new_session_draft = false;
     state.sync_draft_key();
