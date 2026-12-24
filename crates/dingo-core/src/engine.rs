@@ -1599,10 +1599,11 @@ fn run_execution_loop_inner(
         }
 
         if let Some(err_msg) = worker_res.error {
-            let terminal = if ctx.is_cancelled() || err_msg == "cancelled by user" {
-                RunStatus::Cancelled
+            let (terminal, err_msg) = if ctx.is_cancelled() || err_msg == "cancelled by user" {
+                (RunStatus::Cancelled, err_msg)
             } else {
-                RunStatus::Failed
+                let explained = crate::security::format_safe_provider_error(&err_msg);
+                (RunStatus::Failed, explained)
             };
             status = ctx.transition(
                 status,

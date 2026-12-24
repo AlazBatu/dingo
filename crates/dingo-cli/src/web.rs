@@ -1963,14 +1963,11 @@ fn read_codex_configured_model() -> Option<String> {
     None
 }
 
-/// Where Dingo can keep an API key on this computer, in the words of the user. `None` means
-/// that a key has to come from an environment variable.
-pub(crate) const fn key_store() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        Some("macOS Keychain")
-    } else {
-        None
-    }
+/// Where Dingo keeps an API key on this computer, in the words of the user. `None` would mean
+/// that a key has to come from an environment variable; every system has a store now.
+pub(crate) fn key_store() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    Some(NAME.get_or_init(dingo_core::providers::key_store_name))
 }
 
 fn env_or_keychain(env_var: &str, provider: &str) -> bool {
@@ -3242,11 +3239,12 @@ fn api_list_files(query: &str) -> String {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(200)
         .clamp(1, 500);
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&project_root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .output();
+    let out = dingo_core::workspace::git_command().and_then(|mut git| {
+        git.arg("-C")
+            .arg(&project_root)
+            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .output()
+    });
     let files: Vec<String> = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -9423,12 +9421,12 @@ mod tests {
     }
 
     #[test]
-    fn config_names_the_key_store_only_where_a_key_can_be_saved() {
+    fn config_names_the_key_store_of_this_computer() {
         let dir = temp_data_dir("key-store");
         let addr = start_server(&dir);
         let host = format!("127.0.0.1:{}", addr.port());
         let body = json_body(&raw_request(addr, &host, "/api/config"));
-        let expected = cfg!(target_os = "macos").then_some("macOS Keychain");
+        let expected = dingo_core::providers::key_store_name();
         assert_eq!(body["key_store"], serde_json::json!(expected));
     }
 

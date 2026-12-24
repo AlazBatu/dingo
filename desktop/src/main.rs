@@ -17,8 +17,8 @@ use runtime::{
     Failure, LogBuffer, ResolvedBinary, WaitOutcome, DEFAULT_WEB_PORT, LOG_CAPACITY, POLL_INTERVAL,
     WAIT_TIMEOUT, WEB_PORT_SCAN_ATTEMPTS,
 };
-use tauri::webview::{PermissionKind, PermissionResponse};
-use tauri::Manager;
+use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse};
+use tauri::{Manager, WebviewWindowBuilder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -464,6 +464,15 @@ fn main() {
             _ => PermissionResponse::Default,
         })
         .setup(move |app| {
+            // Built here, not from the configuration, to say what a link to a web page does.
+            // Without a handler nothing happens on macOS.
+            let config = &app.config().app.windows[0];
+            WebviewWindowBuilder::from_config(app.handle(), config)?
+                .on_new_window(|url, _| {
+                    runtime::open_in_browser(url.as_str());
+                    NewWindowResponse::Deny
+                })
+                .build()?;
             spawn_attempt(app.handle().clone(), Arc::clone(&setup_shared));
             Ok(())
         })

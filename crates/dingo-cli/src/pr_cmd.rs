@@ -109,10 +109,8 @@ fn pr_create(data_dir: &Path, run_id: &str, draft: bool) -> Result<ExitCode, Str
         .unwrap_or_else(|| run.prompt.clone());
 
     let push_args = build_git_push_args(branch);
-    let push = Command::new("git")
-        .args(&push_args)
-        .current_dir(&run.project_root)
-        .status()
+    let push = dingo_core::workspace::git_command()
+        .and_then(|mut git| git.args(&push_args).current_dir(&run.project_root).status())
         .map_err(|e| format!("failed to run git: {e}"))?;
     if !push.success() {
         return Err(format!(
