@@ -5071,8 +5071,19 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
         .as_ref()
         .and_then(|login| login.index_of("anthropic"))
         .expect("anthropic row");
-    state.login.as_mut().expect("open").selected = idx;
+    let login = state.login.as_mut().expect("open");
+    login.selected = idx;
 
+    login.key_store = None;
+    press(&mut state, &mut writer, KeyCode::Enter);
+    let login = state.login.as_mut().expect("open");
+    assert!(
+        login.key_input.is_none() && login.status.contains("ANTHROPIC_API_KEY"),
+        "without a key store the variable is the only way: {}",
+        login.status
+    );
+
+    login.key_store = Some("macOS Keychain");
     press(&mut state, &mut writer, KeyCode::Enter);
     assert!(
         state

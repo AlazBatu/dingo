@@ -142,6 +142,8 @@ events_truncated = {"on": False}
 login_calls, verify_calls = [], []
 update_calls = []
 onboarding_state = dict(complete=True, mode="basic")
+# What differs between a Mac and other computers.
+machine = dict(key_store="macOS Keychain", awake=True, terminal=True)
 update_state = dict(
     current="v0.1.0-dev", channel="dev", latest=None, update_available=False,
     url=None, checked_at=0, error=None,
@@ -446,7 +448,7 @@ def respond(route):
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
     if path.endswith("/api/caffeinate"):
-        return route.fulfill(json={"active": False, "supported": True, "elapsed_secs": 0, "remaining_secs": None})
+        return route.fulfill(json={"active": False, "supported": machine["awake"], "elapsed_secs": 0, "remaining_secs": None})
     if path.endswith("/api/tts"):
         return route.fulfill(json={"available": False, "voices": ["F1", "M1"]})
     if path.endswith("/api/voice-packs"):
@@ -679,7 +681,7 @@ def respond(route):
                 keys_state[prov].update(status="Keychain", configured=True)
                 for item in providers_state:
                     if item["id"] == prov:
-                        item.update(available=True, live=True, status="Connected · Keychain",
+                        item.update(available=True, live=True, status="API key set",
                                     auth_source="keychain")
                 data = dict(ok=True, provider=prov, saved=True)
         if path.endswith("/api/providers/verify"):
@@ -693,8 +695,9 @@ def respond(route):
             prov = (payload or {}).get("provider")
             login_calls.append(prov)
             command = next((item["login_command"] for item in providers_state if item["id"] == prov), "")
-            data = dict(ok=True, launched=True, command=command,
-                        message=f"Terminal opened for {prov}. Finish the sign-in, then check again.")
+            data = dict(ok=True, launched=machine["terminal"], command=command,
+                        message=f"Terminal opened for {prov}. Finish the sign-in, then check again."
+                        if machine["terminal"] else "Run this command in a terminal, then choose Check again.")
         if "/diff-review" in path:
             fp = (payload or {}).get("file_path")
             hid = (payload or {}).get("hunk_id")
@@ -976,7 +979,8 @@ def respond(route):
             workflows=[dict(name="sample", description=workflow["spec"]["description"],
                             dependencies=[dict(id=s["id"], role=s["role"], needs=s["depends_on"])
                                           for s in workflow["spec"]["steps"]])],
-            workers=["codex", "claude", "opencode", "ollama"],
+            workers=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
+            key_store=machine["key_store"],
             role_routing=dict(
                 alpha=dict(worker="codex", model="gpt-6.3-astra"),
                 hunter=dict(worker="codex", model=None),
@@ -989,7 +993,7 @@ def respond(route):
                      triggers=["derinlemesine", "deep dive"], effort="high", risk="balanced",
                      source="built-in", instructions="Investigate thoroughly before editing."),
                 dict(name="sprinter", label="Sprinter", tagline="Fast minimal diff",
-                     triggers=["hemen yap", "fast"], effort="low", risk="conservative",
+                     triggers=["hemen yap", "just a quick fix"], effort="low", risk="conservative",
                      source="built-in", instructions="Keep the diff minimal."),
             ],
         )
@@ -1227,7 +1231,7 @@ def check_auth_modal(page):
     expect(key_input).to_have_attribute("type", "password")
     key_input.fill("sk-ant-test")
     card.get_by_role("button", name="Save key").click()
-    expect(card).to_contain_text("Connected · Keychain")
+    expect(card).to_contain_text("Connected · macOS Keychain")
     expect(key_input).to_have_value("")
     assert last_post("/api/keys")[1] == {"provider": "anthropic", "api_key": "sk-ant-test"}
     card.get_by_role("button", name="Remove").click()
@@ -1248,7 +1252,8 @@ def check_auth_modal(page):
     # Local providers offer the serve command instead of a broken sign-in.
     ollama = get('[data-auth-provider="ollama"]')
     ollama.locator(".auth-toggle").click()
-    expect(ollama.get_by_role("button", name="Copy serve command")).to_be_visible()
+    expect(ollama.locator(".auth-cmd")).to_have_text("ollama serve")
+    expect(ollama.get_by_role("button", name="Copy the command")).to_be_visible()
     expect(ollama.get_by_role("button", name="Sign in")).to_have_count(0)
     expect(get("#auth-badge")).to_have_text("4")
     page.keyboard.press("Escape")
@@ -2743,7 +2748,7 @@ def check_settings_and_mcp(page):
     expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "true")
     expect(get("#settings-nav-general")).to_have_attribute("aria-current", "page")
     expect(get("#settings-nav-general")).to_be_visible()
-    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(11)
+    expect(get("#settings-backdrop .settings-nav-btn")).to_have_count(10)
     get("#settings-nav-voice").click()
     expect(get("#settings-pane-voice")).to_be_visible()
     get("#settings-nav-voice").click()
@@ -2793,14 +2798,10 @@ def check_settings_and_mcp(page):
     assert saved["effort"] == "high" and saved["effort_role"] == "scout" and "run_id" not in saved, saved
 
     # Left menu switches sections and maintains selected/current state.
-    get("#settings-nav-notifications").click()
-    expect(get("#settings-pane-notifications")).to_be_visible()
-    expect(get("#settings-nav-notifications")).to_have_attribute("aria-selected", "true")
-    expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "false")
-    expect(get("#settings-pane-notifications .settings-check")).to_have_count(3)
-
     get("#settings-nav-maintenance").click()
     expect(get("#settings-pane-maintenance")).to_be_visible()
+    expect(get("#settings-nav-maintenance")).to_have_attribute("aria-selected", "true")
+    expect(get("#settings-nav-general")).to_have_attribute("aria-selected", "false")
     expect(get("#settings-maintenance-card")).to_contain_text("Cargo tests")
 
     # MCP panel: list, test, toggle, add, remove, empty, error.
@@ -3009,28 +3010,19 @@ def check_onboarding_wizard(page):
     expect(get("#onboarding-project")).to_have_value("/work/dingo")
     expect(get("#onboarding-agent option[value='codex']")).to_have_count(1)
     expect(get('#onboarding-dialog .onboarding-scenario-btn')).to_have_count(3)
-    # Missing prerequisite is visible: Gemini needs setup, so connections open.
-    expect(get("#onboarding-connections")).to_be_visible()
-    assert page.eval_on_selector("#onboarding-connections", "el => el.open") is True
-    expect(get("#onboarding-connections-status")).to_contain_text("2 of 3 ready")
-    expect(get("#onboarding-connections-status")).to_contain_text("Gemini needs setup")
-    for adapter in ("claude", "codex", "gemini"):
-        expect(get(f'[data-onboarding-adapter="{adapter}"]')).to_be_visible()
-    expect(get('[data-onboarding-adapter="gemini"]')).to_have_class(re.compile(r"needs-setup"))
-
-    # Advanced provider controls stay reachable inside the disclosure:
-    # API key flow for Claude, login + verify for Gemini.
-    get('[data-onboarding-key-toggle="claude"]').click()
-    get('[data-onboarding-key-input="claude"]').fill("sk-ant-wizard")
-    get('[data-onboarding-key-save="claude"]').click()
-    expect(get('[data-onboarding-adapter="claude"] .auth-banner')).to_contain_text("API key saved")
-    assert last_post("/api/keys")[1] == {"provider": "anthropic", "api_key": "sk-ant-wizard"}
+    # One ready provider is enough, so provider setup starts closed.
+    status = get("#onboarding-connections-status")
+    assert page.eval_on_selector("#onboarding-connections", "el => el.open") is False
+    expect(status).to_have_text("3 providers ready. One is enough.")
+    get("#onboarding-connections summary").click()
+    for adapter in ("claude", "codex", "opencode"):
+        expect(get(f'[data-onboarding-adapter="{adapter}"] .auth-pill')).to_have_text("Ready")
     get('[data-onboarding-login="gemini"]').click()
     expect(get('[data-onboarding-adapter="gemini"] .auth-banner')).to_contain_text("Terminal opened for antigravity")
     assert last_post("/api/providers/login")[1] == {"provider": "antigravity"}
     get('[data-onboarding-verify="gemini"]').click()
     expect(get('[data-onboarding-adapter="gemini"]')).to_contain_text("Connected · OAuth")
-    expect(get("#onboarding-connections-status")).to_contain_text("3 of 3 ready")
+    expect(status).to_contain_text("4 providers ready")
     assert "antigravity" in verify_calls
 
     # Wizard cannot be dismissed with Escape; choosing project/agent plus a
@@ -3063,7 +3055,7 @@ def check_onboarding_wizard(page):
     expect(get("#settings-page")).to_be_hidden()
     assert last_post("/api/onboarding")[1] == {"complete": False, "mode": "basic"}
     assert page.eval_on_selector("#onboarding-connections", "el => el.open") is False
-    expect(get("#onboarding-connections-status")).to_contain_text("3 of 3 ready")
+    expect(get("#onboarding-connections-status")).to_contain_text("4 providers ready")
     expect(get('[data-onboarding-adapter="gemini"]')).to_be_hidden()
     get("#onboarding-connections summary").click()
     expect(get('[data-onboarding-adapter="gemini"]')).to_be_visible()
@@ -3080,6 +3072,98 @@ def check_onboarding_wizard(page):
     expect(get("#settings-page")).to_be_hidden()
     assert last_post("/api/onboarding")[1] == {"complete": True, "mode": "advanced"}
     onboarding_state.update(complete=True, mode="basic")
+
+
+def check_first_run_with_little(page):
+    """First run with no tool, with one tool, and on a computer that is not a Mac."""
+    get = page.locator
+    saved = [dict(p) for p in providers_state]
+
+    def wizard(**ready):
+        for p in providers_state:
+            on = ready.get(p["id"], False)
+            p.update(available=on, cli_installed=on if p["auth_kind"] != "api_key" else None,
+                     status="Logged in" if on else "API key missing" if p["auth_kind"] == "api_key" else "Not installed",
+                     auth_source="cli" if on else "none",
+                     install_url=None if p["auth_kind"] == "api_key" else f"https://example.test/{p['id']}/install")
+        onboarding_state.update(complete=False, mode="basic")
+        page.reload()
+        expect(get("#onboarding-backdrop")).to_be_visible()
+
+    status = get("#onboarding-connections-status")
+    claude = get('[data-onboarding-adapter="claude"]')
+
+    # OpenCode alone is enough, and it is the agent that starts.
+    wizard(opencode=True)
+    expect(status).to_have_text("1 provider ready. One is enough.")
+    expect(get("#onboarding-agent")).to_have_value("opencode")
+    assert page.eval_on_selector("#onboarding-connections", "el => el.open") is False
+
+    # Nothing installed: a sign-in would need the tool, so the way to get it is shown.
+    wizard()
+    expect(status).to_have_text("Connect one to start")
+    expect(get("#onboarding-agent")).to_have_value("")
+    expect(get("[data-onboarding-login]")).to_have_count(0)
+    expect(claude.locator(".auth-install a")).to_have_attribute("href", "https://example.test/claude/install")
+    expect(claude.get_by_role("button", name="Copy the address")).to_be_visible()
+
+    # A key makes Claude ready, and Dingo picks it.
+    get('[data-onboarding-key-toggle="claude"]').click()
+    key = get('[data-onboarding-key-input="claude"]')
+    expect(key).to_be_focused()
+    key.fill("sk-ant-wizard")
+    get('[data-onboarding-key-save="claude"]').click()
+    expect(claude.locator(".auth-banner")).to_contain_text("API key saved")
+    assert last_post("/api/keys")[1] == {"provider": "anthropic", "api_key": "sk-ant-wizard"}
+    expect(claude.locator(".auth-pill")).to_have_text("Ready")
+    expect(status).to_have_text("1 provider ready. One is enough.")
+    expect(get("#onboarding-agent")).to_have_value("anthropic")
+
+    # No key store, no terminal to open, no way to stay awake: say so and offer what works.
+    machine.update(key_store=None, awake=False, terminal=False)
+    try:
+        wizard()
+        get('[data-onboarding-key-toggle="claude"]').click()
+        expect(claude).to_contain_text("Set ANTHROPIC_API_KEY in your environment")
+        expect(claude.locator("input")).to_have_count(0)
+        next(p for p in providers_state if p["id"] == "claude").update(cli_installed=True, status="Installed, not signed in")
+        get("#onboarding-refresh-btn").click()
+        get('[data-onboarding-login="claude"]').click()
+        expect(claude.locator(".auth-banner .auth-cmd")).to_have_text("claude login")
+        expect(claude.get_by_role("button", name="Copy the command")).to_be_visible()
+        expect(get("#toast-host")).not_to_contain_text("Sign-in")
+        get("#onboarding-skip-btn").click()
+
+        page.fill("#main-input", "/caf")
+        expect(get("body")).not_to_contain_text("Keep Mac awake")
+        page.fill("#main-input", "/caffeinate")
+        page.press("#main-input", "Enter")
+        expect(get("#pane-chat")).to_contain_text("Dingo can keep only a Mac awake.")
+        page.fill("#main-input", "/quota")
+        page.press("#main-input", "Enter")
+        expect(get("#settings-quota-host")).to_contain_text("What this computer used")
+        page.click("#auth-btn")
+        page.click("#endpoint-profiles summary")
+        expect(get("#endpoint-url")).to_be_visible()
+        expect(get("#endpoint-key-field")).to_be_hidden()
+        anthropic = get('[data-auth-provider="anthropic"]')
+        anthropic.get_by_role("button", name="Set up").click()
+        expect(anthropic).to_contain_text("Set ANTHROPIC_API_KEY in your environment")
+        expect(anthropic.locator("input")).to_have_count(0)
+        expect(get("#settings-page")).not_to_contain_text("Keychain")
+        page.keyboard.press("Escape")
+    finally:
+        machine.update(key_store="macOS Keychain", awake=True, terminal=True)
+        providers_state[:] = saved
+        keys_state["anthropic"].update(status="Not set", configured=False)
+        onboarding_state.update(complete=True, mode="basic")
+
+    # A persona follows a request for its style, not a word that contains the trigger.
+    page.reload()
+    for text, shown in (("run the deep dives", False), ("Just a quick fixture", False), ("Just a quick fix.", True)):
+        page.fill("#main-input", text)
+        expect(get("#composer-soul-bar .soul-pill")).to_have_count(1 if shown else 0)
+    page.fill("#main-input", "")
 
 
 def check_desktop_welcome_and_composer(page):
@@ -3177,7 +3261,7 @@ def check_desktop_welcome_and_composer(page):
     expect(callout).to_contain_text("No agent is connected yet")
     get("#welcome-setup-btn").click()
     expect(get("#onboarding-backdrop")).to_be_visible()
-    expect(get("#onboarding-connections-status")).to_contain_text("0 of 3 ready")
+    expect(get("#onboarding-connections-status")).to_have_text("Connect one to start")
     get("#onboarding-skip-btn").click()
     expect(get("#onboarding-backdrop")).to_be_hidden()
     providers_state[:] = saved_providers
@@ -4131,6 +4215,7 @@ def test_workspace():
         check_update_banner(page)
         check_onboarding_wizard(page)
         check_desktop_welcome_and_composer(page)
+        check_first_run_with_little(page)
         check_thinking_and_titles(page)
         assert not errors, errors
         browser.close()

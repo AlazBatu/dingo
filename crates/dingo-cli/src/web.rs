@@ -1902,6 +1902,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         "souls": souls,
         "permission_modes": ["auto", "ask", "read-only"],
         "effort_levels": ["low", "medium", "high", "xhigh"],
+        "key_store": key_store(),
     })
     .to_string()
 }
@@ -1960,6 +1961,16 @@ fn read_codex_configured_model() -> Option<String> {
         }
     }
     None
+}
+
+/// Where Dingo can keep an API key on this computer, in the words of the user. `None` means
+/// that a key has to come from an environment variable.
+pub(crate) const fn key_store() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("macOS Keychain")
+    } else {
+        None
+    }
 }
 
 fn env_or_keychain(env_var: &str, provider: &str) -> bool {
@@ -2027,7 +2038,6 @@ fn known_models_for(provider: &str) -> Vec<String> {
             "minimax-m3.1-flash",
             "ergo-1.0",
         ],
-        "ollama" => &["qwen2.5-coder:14b", "qwen2.5-coder:32b", "llama3.3"],
         _ => &[],
     };
     slice.iter().map(|s| (*s).to_owned()).collect()
@@ -2068,7 +2078,7 @@ fn provider_login_command(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Binary that performs the login flow for CLI/OAuth providers.
+/// Binary that performs the login flow, reported via `cli_installed`.
 fn provider_login_binary(provider: &str) -> Option<&'static str> {
     match provider {
         "claude" | "claude-oauth" => Some("claude"),
@@ -2079,14 +2089,28 @@ fn provider_login_binary(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// CLI binary whose installation state is reported via `cli_installed`.
-fn provider_cli_binary(provider: &str) -> Option<&'static str> {
+/// Official page that says how to install the program behind `provider`.
+fn provider_install_url(provider: &str) -> Option<&'static str> {
     match provider {
-        "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "agy" => Some("agy"),
+        "claude" | "claude-oauth" => Some("https://code.claude.com/docs/en/setup"),
+        "codex" => Some("https://developers.openai.com/codex/cli"),
+        "opencode" => Some("https://opencode.ai/docs/"),
+        "agy" | "antigravity" => Some("https://antigravity.google/docs/install/?tab=cli"),
+        "ollama" => Some("https://ollama.com/download"),
         _ => None,
+    }
+}
+
+/// What the catalog says about Ollama: ready only when a model is installed.
+fn ollama_state(models: Option<Vec<String>>) -> (bool, String, Vec<String>) {
+    match models {
+        None => (false, "Not running".to_owned(), Vec::new()),
+        Some(models) if models.is_empty() => (
+            false,
+            "Running, but no model is installed".to_owned(),
+            models,
+        ),
+        Some(models) => (true, "Local server running".to_owned(), models),
     }
 }
 
@@ -2129,11 +2153,8 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
             .is_some_and(|v| !v.trim().is_empty());
     let codex_cfg_model = read_codex_configured_model();
 
-    let ollama_up = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], 11434)),
-        Duration::from_millis(120),
-    )
-    .is_ok();
+    let ollama_models = dingo_core::openai_compat::installed_ollama_models();
+    let ollama_empty = ollama_models.as_ref().is_some_and(Vec::is_empty);
 
     let live_name = |provider_key: &str, model: &str| -> Option<String> {
         let status = quota.as_ref()?.provider(provider_key)?;
@@ -2177,9 +2198,9 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 let st = if ok {
                     "Logged in · CLI ready"
                 } else if cli {
-                    "CLI found · not logged in"
+                    "Installed, not signed in"
                 } else {
-                    "CLI not installed"
+                    "Not installed"
                 };
                 let src = if has_claude_creds {
                     "cli"
@@ -2213,8 +2234,8 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 let st = match (ok, codex_cfg_model.as_deref()) {
                     (true, Some(m)) => format!("Logged in · {m}"),
                     (true, None) => "Logged in · CLI ready".to_owned(),
-                    (false, _) if cli => "CLI found · not logged in".to_owned(),
-                    _ => "CLI not installed".to_owned(),
+                    (false, _) if cli => "Installed, not signed in".to_owned(),
+                    _ => "Not installed".to_owned(),
                 };
                 let src = if has_codex_auth_file {
                     "cli"
@@ -2229,9 +2250,9 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 let st = if ok {
                     format!("Live · {} models", opencode_live.len())
                 } else if cli {
-                    "CLI found · no models".to_owned()
+                    "Installed, no models yet".to_owned()
                 } else {
-                    "CLI not installed".to_owned()
+                    "Not installed".to_owned()
                 };
                 let ms = if ok {
                     opencode_live.clone()
@@ -2249,9 +2270,9 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 } else if ok {
                     "Logged in · CLI ready".to_owned()
                 } else if cli {
-                    "CLI found · not logged in".to_owned()
+                    "Installed, not signed in".to_owned()
                 } else {
-                    "CLI not installed".to_owned()
+                    "Not installed".to_owned()
                 };
                 let ms = if live {
                     agy_live.clone()
@@ -2294,18 +2315,10 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                     api_key_auth_source(env_var, id),
                 )
             }
-            "ollama" => (
-                ollama_up,
-                if ollama_up {
-                    "Local server running"
-                } else {
-                    "Not running"
-                }
-                .to_owned(),
-                known_models_for("ollama"),
-                false,
-                if ollama_up { "local" } else { "none" },
-            ),
+            "ollama" => {
+                let (ok, st, ms) = ollama_state(ollama_models.clone());
+                (ok, st, ms, ok, if ok { "local" } else { "none" })
+            }
             _ => (false, "Unavailable".to_owned(), Vec::new(), false, "none"),
         };
         if *id == "openai" {
@@ -2342,11 +2355,17 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 Some((model.as_str(), info))
             })
             .collect();
-        let resolved_cli = provider_cli_binary(id).and_then(|bin| {
+        let resolved_cli = provider_login_binary(id).and_then(|bin| {
             let path = dingo_core::cli_shims::resolve_cli_binary(bin);
             (path != Path::new(bin)).then(|| path.display().to_string())
         });
-        let cli_installed = provider_cli_binary(id).map(|_| resolved_cli.is_some());
+        let cli_installed = provider_login_binary(id).map(|_| resolved_cli.is_some());
+        // A server that runs without a model needs the model, not a second server.
+        let login_command = if *id == "ollama" && ollama_empty {
+            Some(dingo_core::openai_compat::OLLAMA_PULL_COMMAND)
+        } else {
+            provider_login_command(id)
+        };
         entries.push(serde_json::json!({
             "id": id,
             "label": label,
@@ -2360,7 +2379,8 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
             "cli_installed": cli_installed,
             "cli_path": resolved_cli,
             "env_var": provider_env_var(id),
-            "login_command": provider_login_command(id),
+            "login_command": login_command,
+            "install_url": provider_install_url(id),
         }));
     }
 
@@ -2375,6 +2395,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
         "openai",
         "openrouter",
         "deepseek",
+        "refuseless",
         "ollama",
     ];
     let recommended_worker = RECOMMENDED_ORDER.iter().find_map(|candidate| {
@@ -2517,7 +2538,7 @@ fn api_provider_login(_data_dir: &Path, body: &str) -> (u16, String) {
                     "ok": true,
                     "launched": false,
                     "command": "ollama serve",
-                    "message": "Start Ollama locally with `ollama serve`, then click Check again.",
+                    "message": "Start the Ollama app or run this command, then choose Check again.",
                 })
                 .to_string(),
             );
@@ -2540,71 +2561,88 @@ fn api_provider_login(_data_dir: &Path, body: &str) -> (u16, String) {
         );
     };
     if !binary_on_path(bin) {
+        let install_url = provider_install_url(&provider);
         return (
             200,
             serde_json::json!({
                 "ok": false,
                 "launched": false,
-                "command": command,
+                "install_url": install_url,
                 "message": format!(
-                    "CLI '{bin}' is not installed on PATH. Install it first, then run `{command}`."
+                    "{bin} is not installed. Install it from its official page, then sign in."
                 ),
             })
             .to_string(),
         );
     }
-    let gui_allowed = cfg!(target_os = "macos") && std::env::var_os("DINGO_TEST_NO_GUI").is_none();
-    if !gui_allowed {
-        return (
-            200,
-            serde_json::json!({
-                "ok": true,
-                "launched": false,
-                "command": command,
-                "message": format!("Run `{command}` in your terminal, then click Check again."),
-            })
-            .to_string(),
-        );
+    let launched = open_login_terminal(bin, command);
+    let message = if launched {
+        "A terminal opened for the sign-in. Finish it there, then choose Check again."
+    } else {
+        "Run this command in a terminal, then choose Check again."
+    };
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "launched": launched,
+            "command": command,
+            "message": message,
+        })
+        .to_string(),
+    )
+}
+
+/// Opens a terminal window that runs `command`, a login command of [`provider_login_command`].
+/// Linux has no terminal that is always there, so the user gets the command instead.
+fn open_login_terminal(bin: &str, command: &str) -> bool {
+    if std::env::var_os("DINGO_TEST_NO_GUI").is_some() {
+        return false;
     }
-    let script = format!(
-        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
-        apple_script_literal(command)
-    );
-    let launched = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .stdin(Stdio::null())
+    let mut cmd;
+    if cfg!(target_os = "macos") {
+        cmd = Command::new("osascript");
+        cmd.arg("-e").arg(format!(
+            "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+            apple_script_literal(command)
+        ));
+    } else if cfg!(windows) {
+        cmd = Command::new("cmd");
+        cmd.args(windows_login_args(command));
+        // Dingo also finds a CLI in install folders that are not on PATH; the window has to too.
+        let program = dingo_core::cli_shims::resolve_cli_binary(bin);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = program
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(std::env::split_paths(&path));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            cmd.env("PATH", path);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Only the login gets a window, not the `cmd` that opens it.
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    } else {
+        return false;
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
-    if launched {
-        (
-            200,
-            serde_json::json!({
-                "ok": true,
-                "launched": true,
-                "command": command,
-                "message": format!(
-                    "Opened Terminal to run `{command}`. Finish the login there, then click Check again."
-                ),
-            })
-            .to_string(),
-        )
-    } else {
-        (
-            200,
-            serde_json::json!({
-                "ok": true,
-                "launched": false,
-                "command": command,
-                "message": format!(
-                    "Could not open Terminal automatically. Run `{command}` in your terminal, then click Check again."
-                ),
-            })
-            .to_string(),
-        )
-    }
+        .is_ok_and(|status| status.success())
+}
+
+/// `cmd` arguments that open a new window and keep it open after `command`, so that the user
+/// can read what the login said. `start` takes its first quoted argument as the title.
+fn windows_login_args(command: &str) -> Vec<&str> {
+    let mut args = vec!["/C", "start", "Dingo sign-in", "cmd", "/K"];
+    args.extend(command.split_whitespace());
+    args
 }
 
 fn run_json(run: &RunRecord) -> serde_json::Value {
@@ -3095,10 +3133,7 @@ fn api_caffeinate_status() -> String {
 
 fn api_caffeinate_set(body: &str) -> (u16, String) {
     if !cfg!(target_os = "macos") {
-        return (
-            501,
-            json_error("/caffeinate is currently supported on macOS"),
-        );
+        return (501, json_error("Dingo can keep only a Mac awake"));
     }
     let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
     let action = parsed["action"].as_str().unwrap_or("toggle");
@@ -9334,13 +9369,67 @@ mod tests {
         let claude_oauth = find("claude-oauth");
         assert_eq!(claude_oauth["auth_kind"], "oauth");
         assert_eq!(claude_oauth["login_command"], "claude auth login");
-        assert_eq!(claude_oauth["cli_installed"], serde_json::Value::Null);
+        // Its sign-in runs the same CLI, so a missing CLI has to show here too.
+        assert_eq!(claude_oauth["cli_installed"], claude["cli_installed"]);
+
+        for id in [
+            "claude",
+            "claude-oauth",
+            "codex",
+            "opencode",
+            "agy",
+            "ollama",
+        ] {
+            let url = find(id)["install_url"].as_str().map(str::to_owned);
+            assert!(url.is_some_and(|u| u.starts_with("https://")), "{id}");
+        }
+        assert_eq!(anthropic["install_url"], serde_json::Value::Null);
 
         let ollama = find("ollama");
         assert_eq!(ollama["auth_kind"], "local");
         assert_eq!(ollama["login_command"], "ollama serve");
         assert_eq!(ollama["env_var"], serde_json::Value::Null);
         assert_eq!(ollama["cli_installed"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn ollama_offers_only_installed_models() {
+        assert_eq!(
+            ollama_state(None),
+            (false, "Not running".to_owned(), vec![])
+        );
+        let (ready, status, _) = ollama_state(Some(vec![]));
+        assert!(!ready && status.contains("no model"), "{status}");
+        let models = vec!["gemma4:12b".to_owned()];
+        assert_eq!(ollama_state(Some(models.clone())).2, models);
+        assert!(known_models_for("ollama").is_empty());
+    }
+
+    #[test]
+    fn windows_login_opens_a_window_that_stays() {
+        assert_eq!(
+            windows_login_args("claude auth login"),
+            [
+                "/C",
+                "start",
+                "Dingo sign-in",
+                "cmd",
+                "/K",
+                "claude",
+                "auth",
+                "login"
+            ]
+        );
+    }
+
+    #[test]
+    fn config_names_the_key_store_only_where_a_key_can_be_saved() {
+        let dir = temp_data_dir("key-store");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        let body = json_body(&raw_request(addr, &host, "/api/config"));
+        let expected = cfg!(target_os = "macos").then_some("macOS Keychain");
+        assert_eq!(body["key_store"], serde_json::json!(expected));
     }
 
     #[test]
@@ -9469,9 +9558,16 @@ mod tests {
         assert!(cli.starts_with("HTTP/1.1 200"), "{cli}");
         let cli_body = json_body(&cli);
         assert_eq!(cli_body["launched"], false, "{cli_body}");
-        assert_eq!(cli_body["command"], "claude auth login");
         let message = cli_body["message"].as_str().expect("message");
-        assert!(message.contains("claude auth login"), "{message}");
+        if binary_on_path("claude") {
+            assert_eq!(cli_body["command"], "claude auth login");
+            assert!(message.contains("Run this command"), "{message}");
+        } else {
+            // A login command is no help without the program.
+            assert_eq!(cli_body["command"], serde_json::Value::Null);
+            assert!(message.contains("not installed"), "{message}");
+            assert!(cli_body["install_url"].is_string(), "{cli_body}");
+        }
 
         std::env::remove_var("DINGO_TEST_NO_GUI");
     }
