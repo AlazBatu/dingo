@@ -144,8 +144,14 @@ Platform config files are merged automatically by Tauri:
 
 Build each target triple separately (`cargo tauri build --target <triple>`).
 Universal macOS sidecars (`universal-apple-darwin`) are intentionally rejected
-by the helper with a clear error; build per architecture instead. Development
-bundles are unsigned.
+by the helper with a clear error; build per architecture instead.
+
+Development macOS bundles are signed ad hoc (`signingIdentity: "-"`), without a
+certificate. This binds the bundle ID to the app, so macOS privacy settings list
+one Dingo instead of two. Each new build is still a new app to macOS and can need
+its permissions again; only a Developer ID certificate avoids that.
+`APPLE_SIGNING_IDENTITY` replaces the ad hoc identity. Signing turns on the
+hardened runtime, which blocks the microphone without `Entitlements.plist`.
 
 ## Icons
 
@@ -172,7 +178,7 @@ cargo test --manifest-path desktop/meeting-capture-win/Cargo.toml
 
 ## Current limits
 
-- No code signing, notarization or auto-update yet.
+- No Developer ID signing, notarization or auto-update yet. macOS bundles are signed ad hoc.
 - The Linux packages are built and smoke-tested in CI, but nobody has used the
   app on a real Linux computer yet.
 - Speech recognition and recording of meetings ship with the macOS and Windows

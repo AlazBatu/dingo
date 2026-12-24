@@ -338,7 +338,7 @@
     .wf-status[hidden] { display: none; }
     .wf-status.error { color: var(--red); background: var(--red-soft); border-color: color-mix(in oklch, var(--red) 32%, transparent); }
     .wf-status.info { color: var(--muted); background: var(--hover); }
-    .wf-status-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .wf-status-text { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
     .wf-editor { display: flex; flex-direction: column; gap: 12px; }
     .wf-editor-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .wf-source-note { margin: 0; font-size: var(--t2); color: var(--muted); }
@@ -383,7 +383,7 @@
     .danger-detail-list { display: flex; flex-direction: column; gap: 4px; margin: 0; }
     .danger-detail-row { display: flex; gap: 8px; font-size: var(--t2); }
     .danger-detail-row dt { min-width: 118px; color: var(--muted); margin: 0; }
-    .danger-detail-row dd { margin: 0; word-break: break-all; }
+    .danger-detail-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
     .danger-warning { color: var(--red); font-weight: 600; font-size: var(--t2); }
     .tool-output-wrap { display: flex; flex-direction: column; gap: 6px; }
     .tool-output-toggle { align-self: flex-start; }
@@ -13344,7 +13344,10 @@
           editorStatus.replaceChildren();
         }
 
+        var shownStatus = null;
+
         function showStatus(kind, text, actions) {
+          shownStatus = [kind, text, actions];
           editorStatus.hidden = false;
           editorStatus.className = 'wf-status ' + kind;
           editorStatus.setAttribute('role', kind === 'error' ? 'alert' : 'status');
@@ -13364,9 +13367,24 @@
             label: 'Reload latest',
             testId: 'workflow-reload',
             onClick: function () {
-              if (window.confirm('Discard your unsaved edits and load the latest saved template?')) {
-                loadSelectedTemplate(true);
-              }
+              // Asked in place: another window would replace the editor and lose the edits.
+              var before = shownStatus;
+              showStatus('error', 'Loading the latest template discards your unsaved edits.', [
+                {
+                  label: 'Keep editing',
+                  testId: 'workflow-reload-cancel',
+                  onClick: function () {
+                    showStatus.apply(null, before);
+                    editorStatus.querySelector('button').focus();
+                  }
+                },
+                {
+                  label: 'Discard edits',
+                  testId: 'workflow-reload-confirm',
+                  onClick: function () { loadSelectedTemplate(true); }
+                }
+              ]);
+              editorStatus.querySelector('button').focus();
             }
           };
         }
@@ -18620,6 +18638,7 @@
         if (dictation === job) {
           cancelDictation();
           toast(error.name === 'NotAllowedError' ? 'Allow microphone access for Dingo in the system settings' :
+            error.name === 'NotFoundError' ? 'No microphone is connected. Connect one and try again.' :
             'Could not start microphone', 'error');
         }
       }
@@ -19029,6 +19048,19 @@
           filterRow.append(filterInp, countLabel, clearBtn);
           box.appendChild(filterRow);
 
+          // Asked in place: another window would drop words typed below.
+          var clearAsk = el('div', 'wf-status error');
+          clearAsk.id = 'cw-clear-ask';
+          clearAsk.setAttribute('role', 'alert');
+          clearAsk.hidden = true;
+          var clearAskText = el('span', 'wf-status-text');
+          var clearCancel = el('button', 'btn-secondary', 'Cancel');
+          clearCancel.type = 'button';
+          var clearConfirm = el('button', 'btn-primary danger', 'Remove all');
+          clearConfirm.type = 'button';
+          clearAsk.append(clearAskText, clearCancel, clearConfirm);
+          box.appendChild(clearAsk);
+
           var chipsHost = el('div', 'cw-chips');
           box.appendChild(chipsHost);
 
@@ -19054,6 +19086,7 @@
           box.appendChild(actions);
 
           function renderChips() {
+            clearAsk.hidden = true;
             countLabel.textContent = words.length + ' / 200';
             clearBtn.hidden = !words.length;
             chipsHost.replaceChildren();
@@ -19114,10 +19147,21 @@
             renderChips();
           });
           clearBtn.addEventListener('click', function () {
-            if (!window.confirm('Remove all ' + words.length + ' custom words?')) return;
+            clearAskText.textContent = words.length === 1
+              ? 'This removes your only custom word.'
+              : 'This removes all ' + words.length + ' custom words.';
+            clearAsk.hidden = false;
+            clearCancel.focus();
+          });
+          clearCancel.addEventListener('click', function () {
+            clearAsk.hidden = true;
+            clearBtn.focus();
+          });
+          clearConfirm.addEventListener('click', function () {
             saveCustomWordsList([]).then(function (saved) {
               words = saved;
               renderChips();
+              bulk.focus();
               toast('Custom words cleared');
             }).catch(function (e) { toast(e.message || 'Could not clear words', 'error'); });
           });
@@ -19556,21 +19600,30 @@
             del.setAttribute('aria-label', 'Delete ' + (f.title || f.name));
             del.addEventListener('click', function (e) {
               e.stopPropagation();
-              if (!window.confirm('Delete "' + (f.title || f.name) + '"? This removes the file from disk.')) return;
-              meetingsPost('delete', { name: f.name }).then(function (updated) {
-                meetingState.data = updated;
-                state.meetingFilesLoaded = false;
-                if (meetingState.selectedFile === f.name) {
-                  meetingState.selectedFile = null;
-                  meetingState.doc = null;
-                  if (updated.recent_files && updated.recent_files.length) {
-                    openMeetingFile(updated.recent_files[0].name);
-                    return;
-                  }
+              openDangerConfirm({
+                title: 'Delete meeting',
+                intro: 'This removes the transcript file from your disk. It cannot be undone.',
+                rows: [['Meeting', f.title || f.name], ['File', f.name]],
+                confirmLabel: 'Delete meeting',
+                returnFocus: del,
+                onConfirm: function (token) {
+                  meetingsPost('delete', { name: f.name }).then(function (updated) {
+                    closeModal(token);
+                    toast('Meeting deleted');
+                    meetingState.data = updated;
+                    state.meetingFilesLoaded = false;
+                    if (meetingState.selectedFile === f.name) {
+                      meetingState.selectedFile = null;
+                      meetingState.doc = null;
+                      if (updated.recent_files && updated.recent_files.length) {
+                        openMeetingFile(updated.recent_files[0].name);
+                        return;
+                      }
+                    }
+                    renderMeetingsView();
+                  }).catch(function (err) { toast(err.message || 'Could not delete meeting', 'error'); });
                 }
-                renderMeetingsView();
-                toast('Meeting deleted');
-              }).catch(function (err) { toast(err.message || 'Could not delete meeting', 'error'); });
+              });
             });
             wrap.appendChild(del);
           }
