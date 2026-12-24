@@ -870,7 +870,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             crate::browser::TOOL => ctx
                 .as_ref()
                 .ok_or_else(|| "no active run".to_owned())
-                .and_then(|ctx| crate::browser::call(ctx, input)),
+                .and_then(|ctx| crate::browser::call(ctx, working_dir, input)),
             other => Err(format!("unknown tool '{other}'")),
         };
         match result {

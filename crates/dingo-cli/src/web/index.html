@@ -4047,6 +4047,8 @@
       if (!what) return { why: '', what: why };
       return { why: why === what ? '' : why, what: what };
     }
+    /* Dingo remembers the answer to these for the project. */
+    var LASTING_ASKS = { browser_server: 'start the dev server', browser_port: 'open a local port in its browser' };
     function renderApprovals() {
       var bar = document.getElementById('approvals-bar');
       /* Rebuilt only when a request or the name of its owner changes, so a
@@ -4073,7 +4075,8 @@
         var owner = req.owner || getRun(req.run_id);
         var run = getRun(req.run_id);
         var name = run ? agentName(run) : (owner && owner.name) || 'An agent';
-        txt.appendChild(el('strong', '', name + ' asks to use ' + (req.tool_name || req.action || 'a tool')));
+        var lasting = LASTING_ASKS[req.tool_name];
+        txt.appendChild(el('strong', '', name + ' asks to ' + (lasting || 'use ' + (req.tool_name || req.action || 'a tool'))));
         var where = [owner && packRoleLabel(owner.role), run && run.id !== state.selectedId ? sessionTitle(run) : '', owner && owner.project_root].filter(Boolean).join(', ');
         if (where) txt.append(document.createElement('br'), el('small', '', where));
         var ask = requestText(req);
@@ -4090,7 +4093,7 @@
             });
         }
         var acts = el('div', 'approval-actions');
-        var approveBtn = el('button', 'btn-primary', 'Allow once');
+        var approveBtn = el('button', 'btn-primary', lasting ? 'Allow for this project' : 'Allow once');
         approveBtn.type = 'button';
         approveBtn.addEventListener('click', function () { answer(true); });
         var denyBtn = el('button', 'btn-secondary', 'Deny');
