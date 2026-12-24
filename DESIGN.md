@@ -87,7 +87,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 2. Content is centered: 720 for reading and settings, 760 for conversation, 1040 for card grids.
 3. The first thing under the bar answers the question the person came with.
 4. Every page has four designed states: full, empty, loading and failed. An empty page says what belongs there and offers the first step.
-5. It works at 320 wide. The sheet fills the screen, tools wrap, and nothing is cut off.
+5. It works from 900 wide, the smallest window of the app. Nothing is cut off there. Narrower is out of scope: Dingo has no phone or tablet view.
 
 ## Motion
 
@@ -113,7 +113,7 @@ Buttons press to `.96`. Name the properties that change. Under reduced motion, k
 
 - [ ] I can say its purpose in one sentence, and everything on it serves that.
 - [ ] Someone outside the project would understand every word.
-- [ ] I looked at it with **real data**, in dark and in light, at 1360, 768 and 320 wide.
+- [ ] I looked at it with **real data**, in dark and in light, at 1360 and 900 wide.
 - [ ] I saw it empty, loading and failed.
 - [ ] There is one filled button at most.
 - [ ] I reached and used everything with the keyboard, and could see where I was.
