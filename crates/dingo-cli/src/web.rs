@@ -586,6 +586,18 @@ fn handle_connection(
                 shown.map(|()| serde_json::json!({ "ok": true })),
             );
         }
+        ("GET" | "POST", Route::Themes) => {
+            let home = dingo_core::config::user_home_dir().unwrap_or_default();
+            let found = if request.method == "POST" {
+                crate::vscode_themes::from_text(&request.body)
+            } else if let Some(label) = query_param(&request.query, "label") {
+                crate::vscode_themes::read(&home, &label)
+            } else {
+                Ok(crate::vscode_themes::list(&home))
+            };
+            respond_result(&mut stream, found);
+        }
+        ("GET", Route::Load) => respond_result(&mut stream, crate::load::read()),
         ("GET", Route::SkillsUsage) => {
             respond_result(&mut stream, api_skills_usage(data_dir, &request.query));
         }
@@ -1277,6 +1289,8 @@ enum Route {
     RunFileRaw(String),
     RunFileReveal(String),
     Features,
+    Load,
+    Themes,
     Rooms,
     Routines,
     SkillsDelete,
@@ -1338,6 +1352,8 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
         p[0].parse().ok().map(Route::Decision)
     }),
     ("/api/features", |_| Some(Route::Features)),
+    ("/api/themes", |_| Some(Route::Themes)),
+    ("/api/load", |_| Some(Route::Load)),
     ("/api/skills/delete", |_| Some(Route::SkillsDelete)),
     ("/api/skills/recommend", |_| Some(Route::SkillsRecommend)),
     ("/api/skills/usage", |_| Some(Route::SkillsUsage)),

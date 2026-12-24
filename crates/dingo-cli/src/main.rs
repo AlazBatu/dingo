@@ -5,11 +5,13 @@ mod eval_cmd;
 #[cfg(test)]
 #[path = "../../dingo-core/tests/common/isolated_home.rs"]
 mod isolated_home;
+mod load;
 mod pr_cmd;
 mod preview;
 mod schedule_cmd;
 mod session_tools;
 mod tui;
+mod vscode_themes;
 mod web;
 
 use std::collections::HashSet;

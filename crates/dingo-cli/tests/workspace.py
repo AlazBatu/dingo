@@ -143,6 +143,8 @@ deleted_meetings = []
 pending_approvals = []
 waiting_decisions = []
 past_decisions = []
+machine_load = dict(measured=True, cpu=97, memory=9 << 30, memory_total=16 << 30, busy=True, low_memory=False,
+                    runs=[dict(run_id="zephyr", cpu=61, memory=300 << 20)])
 run_files = [
     dict(path="/work/dingo/out/Stock.xlsx", shown="out/Stock.xlsx", made=True, modified_ms=NOW, size=7016, kind="sheet"),
     dict(path="/work/dingo/out/offer.docx", shown="out/offer.docx", made=True, modified_ms=NOW, size=900, kind="office"),
@@ -159,6 +161,9 @@ features = [dict(id="questions", title="Questions from agents", about="An agent 
     dict(key="no_answer", title="When you do not answer", value="continue", choices=[
         dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
     dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
+]), dict(id="load", title="Computer load", about="Says when the computer is short of power.", enabled=True, own=False, options=[
+    dict(key="shows", title="When it shows", value="busy", choices=[
+        dict(value="busy", label="Only when it gets tight"), dict(value="always", label="Always")]),
 ])]
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
@@ -472,6 +477,13 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if path.endswith("/api/load"):
+        return route.fulfill(json=machine_load)
+    if path.endswith("/api/themes"):
+        if "label=" in url:
+            return route.fulfill(json=dict(label="Quiet", dark=True, colors={
+                "editor.background": "#f5f5f5", "editor.foreground": "#bbbbbb", "button.background": "#705697"}))
+        return route.fulfill(json=dict(themes=[dict(label="Quiet", dark=False)]))
     if path.endswith("/api/skills/usage"):
         return route.fulfill(json=dict(days=30, servers=["docs"], usage=dict(
             sessions=12, skills={"queue-fixer": dict(calls=3, sessions=2, last_ms=NOW)}, servers={}), costs={}))
@@ -3528,6 +3540,66 @@ def check_decisions(page):
     posts.clear()
 
 
+CONTRAST = """() => {
+  const css = getComputedStyle(document.documentElement);
+  const light = n => { const m = css.getPropertyValue(n).trim().match(/^#(..)(..)(..)$/).slice(1)
+    .map(h => parseInt(h, 16) / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+    return .2126 * m[0] + .7152 * m[1] + .0722 * m[2]; };
+  const ratio = (a, b) => { const x = light(a), y = light(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); };
+  const pairs = [['--on-accent', '--accent'], ['--on-red', '--red-solid'], ['--green', '--diff-add-bg'], ['--red', '--diff-del-bg']];
+  for (const s of ['--desk', '--sheet', '--card'])
+    for (const t of ['--text', '--text-2', '--muted', '--faint', '--accent-text', '--green', '--red', '--amber', '--sky', '--violet']) pairs.push([t, s]);
+  return pairs.filter(p => ratio(...p) < 4.5).map(p => p.join(' on ') + ' ' + ratio(...p).toFixed(2));
+}"""
+
+
+def check_palettes(page):
+    """Every palette stays readable, in both modes, and so does whatever a person imports."""
+    get = page.locator
+    mode = lambda: page.evaluate("document.documentElement.dataset.theme")
+    start = mode()
+    open_settings(page)
+    names = get(".palette").evaluate_all("all => all.map(b => b.dataset.palette)")
+    assert len(names) >= 6
+    for name in names:
+        page.click(f'.palette[data-palette="{name}"]')
+        for _ in range(2):
+            page.click("#theme-btn")
+            assert page.evaluate(CONTRAST) == [], f"{name} {mode()}"
+    # The file calls itself dark, its background is light, and its text is too pale.
+    page.click("#palette-import")
+    get(".theme-pick .file-row").click()
+    expect(get('.palette[data-palette="own-quiet"]')).to_have_attribute("aria-pressed", "true")
+    assert (mode(), page.evaluate(CONTRAST)) == ("light", [])
+    # A theme with one mode gives way when the other mode is chosen.
+    page.click("#theme-btn")
+    expect(get('.palette[data-palette="dingo"]')).to_have_attribute("aria-pressed", "true")
+    page.get_by_label("Remove Quiet").click()
+    expect(get('.palette[data-palette="own-quiet"]')).to_have_count(0)
+    page.click("#theme-system")
+    page.emulate_media(color_scheme="light")
+    expect(page.locator("html")).to_have_attribute("data-theme", "light")
+    page.emulate_media(color_scheme="dark")
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    page.click("#theme-system")
+    if mode() != start:
+        page.click("#theme-btn")
+    assert page.evaluate("document.documentElement.getAttribute('style') || ''") == ""
+    page.keyboard.press("Escape")
+
+
+def check_load(page):
+    """The load shows only after it stayed high, and names the session behind it."""
+    pill = page.locator("#load-pill")
+    expect(pill).to_have_text("Busy", timeout=25000)
+    pill.click()
+    row = page.locator(".load-row")
+    expect(row).to_contain_text("61% processor, 300 MB")
+    machine_load.update(cpu=12, busy=False)
+    expect(pill).to_be_hidden(timeout=6000)
+    page.keyboard.press("Escape")
+
+
 def check_past_decisions(page):
     get = page.locator
     past_decisions[:] = [
@@ -4086,6 +4158,8 @@ def test_workspace():
         check_decisions(page)
         check_files(page)
         check_past_decisions(page)
+        check_palettes(page)
+        check_load(page)
         check_skill_usage(page)
         check_features(page)
         check_visible_role_names(page)

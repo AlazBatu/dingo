@@ -31,3 +31,8 @@ Linked into the `dingo` binary and run in a process of its own. They read local 
 - [office_oxide](https://github.com/yfedoseev/office_oxide) (MIT OR Apache-2.0): Word and PowerPoint
 - [hayro](https://github.com/LaurenzV/hayro) (Apache-2.0 OR MIT): PDF pages
 - [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer) (MIT): Mermaid diagrams
+
+## Colors and computer load
+
+- Palettes based on [Catppuccin](https://github.com/catppuccin/catppuccin), [Ayu](https://github.com/ayu-theme/ayu-colors), [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme), [Gruvbox](https://github.com/morhetz/gruvbox) and [Rosé Pine](https://github.com/rose-pine/rose-pine-theme) (all MIT). Dingo changes a color that would be hard to read.
+- [sysinfo](https://github.com/GuillaumeGomez/sysinfo) (MIT): processor and memory use
