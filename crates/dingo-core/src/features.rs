@@ -32,8 +32,25 @@ pub const DIFF_GROUPS: &str = "diff_groups";
 pub const PROOF: &str = "proof";
 pub const AWAY: &str = "away";
 pub const LOAD: &str = "load";
+pub const COMPACT: &str = "compact";
 
 pub const FEATURES: &[FeatureDef] = &[
+    FeatureDef {
+        id: COMPACT,
+        title: "Shorten long sessions",
+        about: "Before your next message, Dingo replaces a long history with a summary, so each step uses fewer tokens. Details can get lost. When off, it waits until the model is nearly full.",
+        options: &[OptionDef {
+            key: "tokens",
+            title: "When the history reaches",
+            choices: &[
+                ("200000", "200,000 tokens"),
+                ("100000", "100,000 tokens"),
+                ("150000", "150,000 tokens"),
+                ("300000", "300,000 tokens"),
+                ("500000", "500,000 tokens"),
+            ],
+        }],
+    },
     FeatureDef {
         id: QUESTIONS,
         title: "Questions from agents",
@@ -184,6 +201,14 @@ impl Features {
             .unwrap_or_else(|| option.choices[0].0.to_owned())
     }
 
+    /// How many tokens of history a session may carry into its next turn. `None` leaves it to
+    /// the share of the model's window that `auto_compact_threshold_pct` names.
+    pub fn compact_at(&self, project: Option<&str>) -> Option<u64> {
+        self.enabled(COMPACT, project)
+            .then(|| self.option(COMPACT, "tokens", project).parse().ok())
+            .flatten()
+    }
+
     /// Applies one change from Settings. `reset` drops what the project chose for itself.
     pub fn change(&mut self, change: &Change) -> Result<(), String> {
         let feature = def(&change.id)?;
@@ -291,6 +316,23 @@ mod tests {
         ))
         .unwrap();
         assert!(f.enabled(QUESTIONS, Some("/a")));
+    }
+
+    #[test]
+    fn a_long_history_has_a_limit_until_it_is_switched_off() {
+        let mut f = Features::default();
+        assert_eq!(f.compact_at(None), Some(200_000));
+        for (value, _) in def(COMPACT).unwrap().options[0].choices {
+            f.change(&change(json!({"id":"compact","options":{"tokens":value}})))
+                .unwrap();
+            assert_eq!(f.compact_at(None), value.parse().ok());
+        }
+        f.change(&change(
+            json!({"id":"compact","project":"/a","enabled":false}),
+        ))
+        .unwrap();
+        assert_eq!(f.compact_at(Some("/a")), None);
+        assert_eq!(f.compact_at(Some("/b")), Some(500_000));
     }
 
     #[test]
