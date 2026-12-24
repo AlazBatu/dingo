@@ -360,6 +360,11 @@ pub enum ClientRequest {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// What the user said about a question or an assumption.
+    ReplyDecision {
+        id: i64,
+        reply: crate::store::decisions::DecisionReply,
+    },
     /// Enables or disables automatic reviewer runs in the daemon (`/reviewer off|on`).
     SetReviewerEnabled {
         enabled: bool,
@@ -1268,6 +1273,7 @@ fn spawn_idle_learning(
 /// Evaluates all known projects' `.dingo/schedules.toml` jobs at `now_secs` and dispatches
 /// any due job directly through the daemon broker. Returns the number of dispatched jobs.
 fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
+    send_decisions(data_dir, broker);
     let dispatched = SqliteStore::open(&data_dir.join("state.db"))
         .and_then(|db| {
             db.dispatch_routines(now_secs, |job| {
@@ -2166,6 +2172,20 @@ fn handle_client(
                 let msg = load_commits_message(data_dir, &run_id, limit.unwrap_or(20));
                 send_reply(&mut writer, req_id.as_deref(), &msg);
             }
+            ClientRequest::ReplyDecision { id, reply } => {
+                let saved = SqliteStore::open(&data_dir.join("state.db"))
+                    .and_then(|store| store.reply_decision(id, &reply, now_ms()));
+                let response = match saved {
+                    Ok(()) => {
+                        send_decisions(data_dir, broker);
+                        ServerMessage::Pong
+                    }
+                    Err(err) => ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                };
+                send_reply(&mut writer, req_id.as_deref(), &response);
+            }
             ClientRequest::SetReviewerEnabled { enabled } => {
                 if let Ok(mut b) = broker.lock() {
                     b.reviewer_disabled = !enabled;
@@ -2804,6 +2824,36 @@ fn wake_or_warn(data_dir: &Path, broker: &Arc<Mutex<Broker>>, run_id: &str) {
             run_id: run_id.to_owned(),
             progress,
         });
+    }
+}
+
+/// Puts settled decisions in the inbox of the run that asked, and wakes it. A message stays
+/// in the store until its inbox has it, so the next tick repeats whatever failed here.
+fn send_decisions(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
+    let sent = SqliteStore::open(&data_dir.join("state.db"))
+        .map_err(|e| e.to_string())
+        .and_then(|store| {
+            store
+                .expire_decisions(now_ms())
+                .map_err(|e| e.to_string())?;
+            for message in store.unsent_decisions().map_err(|e| e.to_string())? {
+                crate::inbox::enqueue_message(
+                    data_dir,
+                    &message.run_id,
+                    &message.inbox_id,
+                    crate::inbox::DeliveryLane::Steer,
+                    &message.body,
+                    true,
+                    now_ms(),
+                )
+                .map_err(|e| e.to_string())?;
+                store.decision_sent(&message).map_err(|e| e.to_string())?;
+                wake_or_warn(data_dir, broker, &message.run_id);
+            }
+            Ok(())
+        });
+    if let Err(err) = sent {
+        eprintln!("dingo: decisions could not be delivered: {err}");
     }
 }
 
@@ -6279,6 +6329,33 @@ mod tests {
         assert!(err.contains("--verify"));
         assert!(err.contains("--allow-no-verify"));
         assert!(!broker.lock().unwrap().is_busy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_reaches_the_inbox_of_the_run_that_asked_once() {
+        let dir = std::env::temp_dir().join(format!("dingo-answer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        store.insert_run(&sample_run("asker", &dir)).unwrap();
+        let question = serde_json::json!({"title":"Publish now?","recommended":"no","reversible":false,
+            "options":[{"id":"yes","label":"Publish"},{"id":"no","label":"Hold"}]});
+        let features = crate::features::Features::default();
+        store
+            .decision_tool("asker", "ask_user", question, &features, 1)
+            .unwrap();
+        let reply: crate::store::decisions::DecisionReply =
+            serde_json::from_str(r#"{"action":"answer","options":["yes"]}"#).unwrap();
+        store.reply_decision(1, &reply, 2).unwrap();
+        // The run is busy, so the answer waits in its inbox for the next step.
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        broker.lock().unwrap().active_runs.insert("asker".into());
+        send_decisions(&dir, &broker);
+        send_decisions(&dir, &broker);
+        let inbox = crate::inbox::load_inbox(&dir, "asker").unwrap();
+        assert_eq!(inbox.messages.len(), 1);
+        assert!(inbox.messages[0].body.contains("chose: Publish"));
+        assert!(inbox.messages[0].wake_on_restart);
         let _ = fs::remove_dir_all(&dir);
     }
 

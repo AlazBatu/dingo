@@ -1539,6 +1539,12 @@ fn run_execution_loop_inner(
                 if let Ok(hint) = ctx.store.board_hint(ctx.run_id, id) {
                     preamble.push_str(&hint);
                 }
+                if let Some(hint) = crate::features::Features::load(ctx.data_dir)
+                    .ok()
+                    .and_then(|f| ctx.store.decision_hint(ctx.run_id, &f))
+                {
+                    preamble.push_str(&hint);
+                }
                 if let Ok(other_runs) = ctx.store.recent_bot_runs(id, Some(ctx.run_id), 8) {
                     if let Some(awareness) =
                         crate::store::identity::format_bot_runs_awareness(&other_runs)

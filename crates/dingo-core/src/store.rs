@@ -17,13 +17,14 @@ use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
 pub mod board;
+pub mod decisions;
 pub mod endpoints;
 pub mod identity;
 pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 22;
+const CURRENT_SCHEMA_VERSION: i32 = 23;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -3177,7 +3178,8 @@ fn list_memories_conn(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn canonical_project_key(project_root: &Path) -> String {
+/// The one spelling of a project folder that the store and per-project settings use.
+pub fn canonical_project_key(project_root: &Path) -> String {
     fs::canonicalize(project_root)
         .unwrap_or_else(|_| project_root.to_path_buf())
         .to_string_lossy()
@@ -4195,6 +4197,10 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_writer (dingo_version TEXT NOT NULL)")?;
         set_user_version(&tx, 22)?;
+    }
+    if version < 23 {
+        tx.execute_batch(decisions::SCHEMA)?;
+        set_user_version(&tx, 23)?;
     }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;

@@ -56,6 +56,21 @@ fn register_scoped(ctx: &ToolRunContext, cwd: &Path, board_only: bool) -> Option
     Some(Registration(id))
 }
 
+/// Tools every bot gets: talking to other bots, and to the user.
+pub fn chat_schemas() -> Vec<Value> {
+    let mut out = crate::store::board::schemas("inputSchema");
+    out.extend(crate::store::decisions::schemas("inputSchema"));
+    out
+}
+
+fn chat_tool(name: &str) -> Option<&'static str> {
+    crate::store::board::TOOLS
+        .iter()
+        .chain(&crate::store::decisions::TOOLS)
+        .find(|&&t| t == name)
+        .copied()
+}
+
 pub fn schemas() -> Value {
     let mut schemas = json!([
         {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately. Use read_subagent to check progress.",
@@ -104,10 +119,7 @@ pub fn schemas() -> Value {
         {"name":"project_tests","description":"Run the project's locked offline Cargo workspace tests under Dingo permission checks. Includes local TCP and sandbox tests.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
     ]);
-    schemas
-        .as_array_mut()
-        .unwrap()
-        .extend(crate::store::board::schemas("inputSchema"));
+    schemas.as_array_mut().unwrap().extend(chat_schemas());
     schemas
         .as_array_mut()
         .unwrap()
@@ -117,7 +129,7 @@ pub fn schemas() -> Value {
 
 fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> {
     let fields = args.as_object().ok_or("expected a JSON object")?;
-    if let Some(&tool) = crate::store::board::TOOLS.iter().find(|&&t| t == name) {
+    if let Some(tool) = chat_tool(name) {
         return Ok((tool, args.clone()));
     }
     match name {
@@ -239,12 +251,14 @@ pub(crate) fn call(
         return Err("Dingo tool budget exhausted".into());
     }
     let (tool, input) = operation(name, args)?;
-    let board = crate::store::board::TOOLS.contains(&tool);
-    if id.starts_with("board-") && !board {
-        return Err("Board tools only".into());
+    let chat = chat_tool(tool).is_some();
+    // These only write what the user is asked or told, so a planning agent may use them too.
+    let decision = crate::store::decisions::TOOLS.contains(&tool);
+    if id.starts_with("board-") && !chat {
+        return Err("Chat tools only".into());
     }
-    if (live.mode == Some(PermissionMode::ReadOnly) && tool != "read_board")
-        || ((ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly) && !board)
+    if (live.mode == Some(PermissionMode::ReadOnly) && tool != "read_board" && !decision)
+        || ((ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly) && !chat)
     {
         return Err("Dingo is read-only".into());
     }

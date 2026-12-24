@@ -177,6 +177,7 @@ fn settings_page_has_left_nav_and_all_sections() {
         ("quota-btn", "quota"),
         ("settings-nav-mcp", "mcp"),
         ("settings-nav-learning", "learning"),
+        ("settings-nav-features", "features"),
         ("settings-nav-maintenance", "maintenance"),
         ("merge-queue-btn", "merge"),
         ("settings-nav-about", "about"),

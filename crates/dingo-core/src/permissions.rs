@@ -97,6 +97,9 @@ fn default_allow_tools() -> Vec<String> {
         "read_subagent",
         "wait_subagent",
         "read_board",
+        "ask_user",
+        "note_assumption",
+        "read_decisions",
         "list_bots",
         "list_runs",
         "read_run_logs",
@@ -2441,7 +2444,8 @@ fn find_denied_bash_path_arg<'a>(
 /// Classifies the side-effect severity of a non-bash tool invocation.
 pub fn classify_tool_effect(tool_name: &str, _input: &Value) -> EffectClass {
     match tool_name {
-        // Provably read-only.
+        // Provably read-only. The decision tools only put something in front of the user.
+        "ask_user" | "note_assumption" | "read_decisions" => EffectClass::Read,
         "read" | "grep" | "glob" | "repo_map" | "list_dir" | "load_skill" | "read_subagent"
         | "wait_subagent" | "read_board" | "list_bots" | "list_runs" | "read_run_logs"
         | "list_roles" | "list_workflows" | "todo_read" | "memory_search" | "memory_get"

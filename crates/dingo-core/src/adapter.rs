@@ -967,6 +967,8 @@ impl CliAdapter for ClaudeAdapter {
             if ctx.actor.bot_id.is_some() {
                 allowed.extend(
                     crate::store::board::TOOLS
+                        .iter()
+                        .chain(&crate::store::decisions::TOOLS)
                         .map(|t| format!("mcp__{DELEGATE_SESSION_SERVER}__{t}")),
                 );
             }
@@ -1509,7 +1511,7 @@ impl CodexAdapter {
 
 // Only these turn-scoped MCP operations delegate their permission checks to Dingo.
 fn codex_session_config(exe: &std::path::Path, socket: &std::path::Path, turn: &str) -> String {
-    let tools = r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"}}"#;
+    let tools = r#"{spawn_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"},ask_user={approval_mode="approve"},note_assumption={approval_mode="approve"},read_decisions={approval_mode="approve"}}"#;
     format!(
         r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}],tool_timeout_sec=620,tools={tools}}}"#,
         serde_json::json!(exe.to_string_lossy()),
@@ -3123,7 +3125,10 @@ mod tests {
         let server = &parsed["mcp_servers"]["dingo_session"];
         assert!(server.get("default_tools_approval_mode").is_none());
         let tools = server["tools"].as_table().unwrap();
-        assert_eq!(tools.len(), 4 + crate::store::board::TOOLS.len());
+        assert_eq!(
+            tools.len(),
+            4 + crate::store::board::TOOLS.len() + crate::store::decisions::TOOLS.len()
+        );
         for name in [
             "spawn_subagent",
             "read_subagent",
@@ -3132,6 +3137,7 @@ mod tests {
         ]
         .into_iter()
         .chain(crate::store::board::TOOLS)
+        .chain(crate::store::decisions::TOOLS)
         {
             assert_eq!(tools[name]["approval_mode"].as_str(), Some("approve"));
         }
