@@ -31,6 +31,7 @@ pub const FILES: &str = "files";
 pub const DIFF_GROUPS: &str = "diff_groups";
 pub const PROOF: &str = "proof";
 pub const AWAY: &str = "away";
+pub const LOAD: &str = "load";
 
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
@@ -107,6 +108,23 @@ pub const FEATURES: &[FeatureDef] = &[
             title: "Counts as away after",
             choices: &[("60", "1 hour"), ("15", "15 minutes"), ("480", "8 hours")],
         }],
+    },
+    FeatureDef {
+        id: LOAD,
+        title: "Computer load",
+        about: "Says when the computer is short of power or memory, and which session uses it.",
+        options: &[
+            OptionDef {
+                key: "shows",
+                title: "When it shows",
+                choices: &[("busy", "Only when it gets tight"), ("always", "Always")],
+            },
+            OptionDef {
+                key: "place",
+                title: "Where it shows",
+                choices: &[("sidebar", "In the sidebar"), ("status", "Under the chat")],
+            },
+        ],
     },
 ];
 
