@@ -682,20 +682,35 @@ fn spawn_channel(
     Ok((capture, handle))
 }
 
-/// What to tell the user when a recorder ended by itself. Code 6 means that the system denied it.
+/// What to tell the user when a recorder ended by itself. Code 6 means that the system denied it,
+/// 7 that there is no microphone.
 fn capture_warning(mic: bool, code: Option<i32>, windows: bool) -> &'static str {
-    match (mic, code == Some(6)) {
-        (true, true) if windows => {
+    match (mic, code) {
+        (true, Some(6)) if windows => {
             "Microphone access is off. In Windows Settings, under Privacy & security > Microphone, let desktop apps access your microphone."
         }
-        (true, true) => {
+        (true, Some(6)) => {
             "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
         }
-        (true, false) => "Your microphone is not being recorded. Check that it is connected.",
-        (false, true) if !windows => {
+        (true, Some(7)) => {
+            "No microphone is connected, so your voice is not recorded. Connect one, then start a new recording."
+        }
+        (true, _) => "Your microphone is not being recorded. Check that it is connected.",
+        (false, Some(6)) if !windows => {
             "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings."
         }
         (false, _) => "Computer sound is not being recorded, only your microphone.",
+    }
+}
+
+/// Both channels can fail in one meeting, so a second warning joins the first.
+fn add_warning(warning: &mut Option<String>, text: &str) {
+    match warning {
+        Some(existing) => {
+            existing.push(' ');
+            existing.push_str(text);
+        }
+        None => *warning = Some(text.to_owned()),
     }
 }
 
@@ -736,15 +751,20 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     if let Some(active) = guard.active.as_mut() {
         if let Some(child) = active.mic_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                active.warning = Some(capture_warning(true, exit.code(), cfg!(windows)).to_owned());
+                add_warning(
+                    &mut active.warning,
+                    capture_warning(true, exit.code(), cfg!(windows)),
+                );
                 active.mic_capture = None;
             }
         }
         if let Some(child) = active.sys_capture.as_mut() {
             if let Ok(Some(exit)) = child.try_wait() {
-                if active.warning.is_none() {
-                    active.warning =
-                        Some(capture_warning(false, exit.code(), cfg!(windows)).to_owned());
+                if exit.code() != Some(0) {
+                    add_warning(
+                        &mut active.warning,
+                        capture_warning(false, exit.code(), cfg!(windows)),
+                    );
                 }
                 active.sys_capture = None;
             }
@@ -1554,6 +1574,16 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn a_missing_microphone_does_not_hide_the_system_audio_warning() {
+        let mut warning = None;
+        add_warning(&mut warning, capture_warning(true, Some(7), false));
+        add_warning(&mut warning, "System audio permission denied.");
+        let text = warning.unwrap();
+        assert!(text.starts_with("No microphone is connected"), "{text}");
+        assert!(text.ends_with("System audio permission denied."), "{text}");
     }
 
     #[test]

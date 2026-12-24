@@ -6,7 +6,8 @@ import ScreenCaptureKit
 
 // Streams mono signed 16-bit LE PCM @ 16 kHz to stdout.
 // Never writes audio files to disk.
-// Exit codes: 0 ok, 2 unsupported macOS, 4 bad args, 5 runtime error, 6 permission denied.
+// Exit codes: 0 ok, 2 unsupported macOS, 4 bad args, 5 runtime error, 6 permission denied,
+// 7 no microphone connected.
 private let targetRate: Double = 16_000
 private let outFormat = AVAudioFormat(
     commonFormat: .pcmFormatInt16,
@@ -153,7 +154,21 @@ private func isBuiltInSpeakerOutput() -> Bool {
     return true
 }
 
+private func hasInputDevice() -> Bool {
+    var deviceID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    return AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID) == noErr
+        && deviceID != kAudioObjectUnknown
+}
+
 private func runMic(stop: StopSignal) async throws {
+    // Without a device, AVAudioEngine reports a made-up format and installTap aborts the process.
+    guard hasInputDevice() else { exit(7) }
     let status = AVCaptureDevice.authorizationStatus(for: .audio)
     if status == .denied || status == .restricted {
         exit(6)
