@@ -1,5 +1,6 @@
 //! Rooms own their discussion and votes. A turn is a separate read-only bot run.
 use super::*;
+use crate::cli_settings::plain_path;
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS rooms(
@@ -50,6 +51,7 @@ impl SqliteStore {
                 p.canonicalize()
                     .ok()
                     .filter(|p| p.is_dir())
+                    .map(plain_path)
                     .ok_or("Project folder unavailable")
             })
             .transpose()?;
@@ -94,7 +96,11 @@ impl SqliteStore {
             conn.prepare("SELECT data FROM rooms WHERE ?1 IS NULL OR id=?1 ORDER BY updated DESC")?;
         let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
         rows.map(|row| {
-            serde_json::from_str(&row?).map_err(|e| StoreError::InvalidData(e.to_string()))
+            let mut room: Room =
+                serde_json::from_str(&row?).map_err(|e| StoreError::InvalidData(e.to_string()))?;
+            // Versions before 0.1.4 saved the path as Windows canonicalizes it.
+            room.project = room.project.map(plain_path);
+            Ok(room)
         })
         .collect()
     }
@@ -524,6 +530,14 @@ mod tests {
             )
             .unwrap();
         (db, r)
+    }
+    #[test]
+    fn a_project_saved_in_the_form_of_canonicalize_is_given_as_users_write_it() {
+        let (db, mut room) = setup();
+        room.project = Some(PathBuf::from(r"\\?\C:\work"));
+        db.save_room(&mut room).unwrap();
+        let read = db.rooms(Some(&room.id)).unwrap().remove(0);
+        assert_eq!(read.project, Some(PathBuf::from(r"C:\work")));
     }
     #[test]
     fn routing_and_handshake() {
