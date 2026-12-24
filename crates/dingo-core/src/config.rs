@@ -1237,6 +1237,61 @@ impl ProjectConfig {
     }
 }
 
+/// The coding CLIs that Dingo looks for when nothing says which one to use, best first. The web
+/// UI recommends in the same order.
+pub const WORKER_PREFERENCE: [CliKind; 4] = [
+    CliKind::Claude,
+    CliKind::Codex,
+    CliKind::OpenCode,
+    CliKind::Agy,
+];
+
+/// The first CLI of [`WORKER_PREFERENCE`] on this computer. Without any, the first one: its
+/// error names a tool to install.
+pub fn default_worker() -> CliKind {
+    first_installed(&installed_workers())
+}
+
+/// Claude when it is installed, else the worker, so that a review does not need a second tool.
+fn default_reviewer() -> CliKind {
+    let installed = installed_workers();
+    if installed.contains(&CliKind::Claude) {
+        CliKind::Claude
+    } else {
+        first_installed(&installed)
+    }
+}
+
+fn first_installed(installed: &[CliKind]) -> CliKind {
+    installed.first().copied().unwrap_or(WORKER_PREFERENCE[0])
+}
+
+/// The installed CLIs in order of preference. Settings are read often, so the answer is kept for
+/// a few seconds. A CLI that was just installed counts after that.
+#[cfg(not(test))]
+fn installed_workers() -> Vec<CliKind> {
+    use std::time::Instant;
+    static FOUND: Mutex<Option<(Instant, Vec<CliKind>)>> = Mutex::new(None);
+    let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, installed)) = found.as_ref() {
+        if at.elapsed().as_secs() < 10 {
+            return installed.clone();
+        }
+    }
+    let installed: Vec<CliKind> = WORKER_PREFERENCE
+        .into_iter()
+        .filter(|kind| crate::workflows::cli_binary_on_path(kind.binary_name()))
+        .collect();
+    *found = Some((Instant::now(), installed.clone()));
+    installed
+}
+
+/// Unit tests must not depend on the computer they run on.
+#[cfg(test)]
+fn installed_workers() -> Vec<CliKind> {
+    vec![CliKind::OpenCode, CliKind::Claude]
+}
+
 /// Default CLI roles and retry limits for a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1283,8 +1338,8 @@ pub struct DefaultsConfig {
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: default_worker(),
+            reviewer: Some(default_reviewer()),
             max_retries: 2,
             max_tool_calls: default_max_tool_calls(),
             context_window_tokens: default_context_window_tokens(),
@@ -1706,8 +1761,10 @@ impl ProjectConfig {
         r#"# Dingo project configuration
 
 [defaults]
-worker = "opencode"
-reviewer = "claude"
+# Dingo uses the first of claude, codex, opencode and agy that is installed.
+# Uncomment these to choose one for everyone who works on this project.
+# worker = "claude"
+# reviewer = "claude"
 max_retries = 2
 
 [verify]
@@ -2856,6 +2913,17 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
             ProjectConfig::from_toml_str("[defaults]\ndefault_workflow = \"plan-build\"\n")
                 .expect("parse default_workflow");
         assert_eq!(with_wf.default_workflow_name(), "plan-build");
+    }
+
+    #[test]
+    fn the_default_worker_is_one_that_is_installed() {
+        assert_eq!(
+            first_installed(&[CliKind::Codex, CliKind::Agy]),
+            CliKind::Codex
+        );
+        assert_eq!(first_installed(&[]), CliKind::Claude);
+        assert_eq!(DefaultsConfig::default().worker, installed_workers()[0]);
+        assert_eq!(DefaultsConfig::default().reviewer, Some(CliKind::Claude));
     }
 
     #[test]

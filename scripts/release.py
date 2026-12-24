@@ -208,11 +208,14 @@ def release_info(tag: str) -> dict | None:
     raise ReleaseError(result.stderr.strip())
 
 
-def draft(run_id: str, notes: Path) -> None:
+def draft(run_id: str, notes: Path, replace: bool) -> None:
     version, head = check(), pushed_head()
     tag = f"v{version}"
-    if release_info(tag):
-        raise ReleaseError(f"{tag} exists already")
+    existing = release_info(tag)
+    if existing and not existing["isDraft"]:
+        raise ReleaseError(f"{tag} is published already, take the next number")
+    if existing and not replace:
+        raise ReleaseError(f"{tag} has a draft already, use --replace for a new one")
     text = notes.read_text(encoding="utf-8")
     wrong = sorted({f for f in re.findall(rf"dingo-(?:cli|desktop)-({NUMBER}?)-(?:macos|windows|linux)", text) if f != version})
     if wrong:
@@ -227,6 +230,8 @@ def draft(run_id: str, notes: Path) -> None:
         run("gh", "run", "download", run_id, "-R", REPO, "-n", "dingo-packages-all", "-D", raw)
         files = collect_assets(Path(raw), version)
         print(f"{len(files) - 1} packages match their checksums. Uploading...")
+        if existing:
+            run("gh", "release", "delete", tag, "-R", REPO, "--yes")
         url = run("gh", "release", "create", tag, "-R", REPO, "--draft", "--target", head, "--title", f"Dingo {tag}", "--notes-file", str(notes.resolve()), *map(str, files))
     print(f"Draft: {url}")
 
@@ -325,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     drafting = commands.add_parser("draft")
     drafting.add_argument("--run", required=True)
     drafting.add_argument("--notes", required=True, type=Path)
+    drafting.add_argument("--replace", action="store_true", help="delete an unpublished draft of the same version")
     args = parser.parse_args(argv)
     try:
         if args.command == "bump":
@@ -335,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "review":
             review()
         elif args.command == "draft":
-            draft(args.run, args.notes)
+            draft(args.run, args.notes, args.replace)
         elif args.command == "publish":
             publish()
         elif args.command == "live":

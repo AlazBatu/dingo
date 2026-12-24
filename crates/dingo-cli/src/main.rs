@@ -287,7 +287,7 @@ enum Commands {
     Run {
         /// Task prompt to execute (reads from piped stdin when omitted).
         prompt: Option<String>,
-        /// CLI backend (defaults to `.dingo/config.toml` or opencode).
+        /// CLI backend (defaults to `.dingo/config.toml`, else the first installed of claude, codex, opencode, agy).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Model name override for the backend.
@@ -393,7 +393,7 @@ enum Commands {
         /// Parent run ID or unique prefix (defaults to $DINGO_RUN_ID).
         #[arg(long)]
         parent: Option<String>,
-        /// CLI backend (defaults to `.dingo/config.toml` or opencode).
+        /// CLI backend (defaults to `.dingo/config.toml`, else the first installed of claude, codex, opencode, agy).
         #[arg(long)]
         worker: Option<CliKind>,
         /// Model name override for the dispatched run.

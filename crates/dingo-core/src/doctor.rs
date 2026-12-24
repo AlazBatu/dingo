@@ -444,12 +444,16 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             out.push_str(&format!("       hint: {hint}\n"));
         }
     }
-    let summary = if report.ok {
-        "Doctor summary: OK (no failing checks)"
-    } else {
-        "Doctor summary: FAILED (see FAIL entries above)"
-    };
-    out.push_str(summary);
+    let warnings = report
+        .checks
+        .iter()
+        .filter(|c| c.status == DoctorStatus::Warn)
+        .count();
+    out.push_str(&match (report.ok, warnings) {
+        (false, _) => "Doctor summary: FAILED (see FAIL entries above)".to_owned(),
+        (true, 0) => "Doctor summary: OK (no failing checks)".to_owned(),
+        (true, n) => format!("Doctor summary: OK, with {n} to look at (see WARN entries above)"),
+    });
     out
 }
 
