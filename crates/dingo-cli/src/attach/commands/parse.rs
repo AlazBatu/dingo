@@ -71,6 +71,7 @@ pub enum InputAction {
         name: String,
     },
     ShowHelp,
+    OpenPage(PageKind),
     ShowAgents,
     ListThemes,
     SetTheme(super::super::theme::Theme),
@@ -84,7 +85,6 @@ pub enum InputAction {
         allow_no_verify: bool,
         max_iterations: Option<u32>,
     },
-    ListWorkflows,
     RunWorkflow {
         workflow_name: Option<String>,
         task: String,
@@ -118,7 +118,6 @@ pub enum InputAction {
         name: String,
         prompt: String,
     },
-    ListSkills,
     Cancel {
         run_id: String,
     },
@@ -201,6 +200,10 @@ pub fn parse_input_action(
         return action;
     }
 
+    if let Some(page) = PageKind::from_command(trimmed) {
+        return InputAction::OpenPage(page);
+    }
+
     match trimmed {
         "/changes" | "/diff" => return InputAction::ToggleDiff,
         "/commits" => return InputAction::ToggleCommits,
@@ -255,9 +258,7 @@ pub fn parse_input_action(
         "/delete" => return InputAction::ConfirmDelete,
         "/merge-queue" => return InputAction::MergeQueue { squash: false },
         "/merge-queue squash" => return InputAction::MergeQueue { squash: true },
-        "/skills" => return InputAction::ListSkills,
         "/roles" => return InputAction::ListRoles,
-        "/workflows" => return InputAction::ListWorkflows,
         "/mcp" => return InputAction::ListMcp,
         _ if trimmed.starts_with("/mcp ") => {
             return parse_mcp_command(trimmed);
@@ -265,7 +266,6 @@ pub fn parse_input_action(
         "/agents" | "/todos" | "/map" => return InputAction::ShowAgents,
         "/all" => return InputAction::ToggleAllProjects,
         "/keys" | "/help" => return InputAction::ShowHelp,
-        "/memory" => return InputAction::ListMemory { query: None },
         "/handoff" => return InputAction::Handoff,
         "/quota" => return InputAction::ShowQuota { refresh: false },
         "/quota refresh" => return InputAction::ShowQuota { refresh: true },

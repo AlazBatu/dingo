@@ -194,7 +194,7 @@ fn parse_input_routes_commands_and_follow_ups() {
     );
     assert_eq!(
         parse_input_action("/skills", Some("r1"), root, CliKind::OpenCode),
-        InputAction::ListSkills
+        InputAction::OpenPage(PageKind::Skills)
     );
     assert_eq!(
         parse_input_action("/skill debugging", Some("r1"), root, CliKind::OpenCode),
@@ -322,7 +322,7 @@ fn parses_plan_and_cancel_commands() {
     );
     assert_eq!(
         parse_input_action("/workflows", Some("r1"), root, CliKind::Claude),
-        InputAction::ListWorkflows
+        InputAction::OpenPage(PageKind::Workflows)
     );
     assert_eq!(
         parse_input_action(
@@ -748,7 +748,7 @@ fn parses_memory_handoff_and_docs_slash_commands() {
     let root = Path::new("/tmp");
     assert_eq!(
         parse_input_action("/memory", Some("r1"), root, CliKind::Claude),
-        InputAction::ListMemory { query: None }
+        InputAction::OpenPage(PageKind::Memory)
     );
     assert_eq!(
         parse_input_action("/memory oauth pkce", Some("r1"), root, CliKind::Claude),
@@ -3140,7 +3140,9 @@ fn the_list_puts_what_waits_first_and_finds_sessions_and_commands() {
     state.apply_server_message(asked, &mut writer);
 
     press(&mut state, &mut writer, KeyCode::Tab);
+    state.banner = None;
     let shown = screen(&mut state, 100, 30);
+    assert!(shown.contains("An agent waits for your answer"));
     let at = |text: &str| {
         shown
             .find(text)
@@ -3150,6 +3152,11 @@ fn the_list_puts_what_waits_first_and_finds_sessions_and_commands() {
     assert!(at("Publish the package") < at("Ready to merge"));
     assert!(at("Fix the queue") < at("Earlier"));
     assert!(at("Earlier") < at("Explain the cart"));
+
+    let mut turn = run_with("turn", "Room discussion", RunStatus::Completed);
+    turn.trigger = Some("room".to_owned());
+    state.runs.push(turn);
+    assert!(!screen(&mut state, 100, 30).contains("Room discussion"));
 
     // The words of an agent find its session.
     type_text(&mut state, &mut writer, "count lines");
@@ -3202,6 +3209,10 @@ fn changes_lead_to_the_merge() {
         shown.contains("+ new") && shown.contains("− old"),
         "{shown}"
     );
+    press(&mut state, &mut writer, KeyCode::Char('c'));
+    assert_eq!(state.input_buf.as_str(), "In a.txt: ");
+    state.input_buf.clear();
+    ctrl(&mut state, &mut writer, 'd');
     press(&mut state, &mut writer, KeyCode::Char('m'));
     assert!(screen(&mut state, 100, 30).contains("Merge into main?"));
     press(&mut state, &mut writer, KeyCode::Right);
@@ -3322,6 +3333,37 @@ fn every_screen_draws_in_every_size() {
     state.question = None;
     state.new_session_draft = true;
     screen(&mut state, 40, 12);
+    for page in PageKind::ALL.into_iter().chain([PageKind::Index]) {
+        state.open_page(page);
+        screen(&mut state, 40, 12);
+        state.apply_loaded(Loaded::Rows(page, Ok(Vec::new())));
+        press(&mut state, &mut writer, KeyCode::Char('n'));
+        state.input_buf.clear();
+        screen(&mut state, 40, 12);
+        screen(&mut state, 200, 60);
+    }
+}
+
+#[test]
+fn a_refused_form_keeps_what_was_written() {
+    let (mut state, mut writer, _reader) = window(Vec::new());
+    state.open_page(PageKind::Memory);
+    state.apply_loaded(Loaded::Rows(PageKind::Memory, Ok(Vec::new())));
+    press(&mut state, &mut writer, KeyCode::Char('n'));
+    type_text(&mut state, &mut writer, "Use tabs");
+    let refused = Loaded::Done(PageKind::Memory, Err("The disk is full".to_owned()));
+    state.apply_loaded(refused);
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("Use tabs") && shown.contains("The disk is full"),
+        "{shown}"
+    );
+    press(&mut state, &mut writer, KeyCode::Esc);
+    assert_eq!(
+        state.screen,
+        Screen::Page,
+        "Esc closes the form, not the page"
+    );
 }
 
 #[test]
@@ -3334,6 +3376,7 @@ fn the_keys_page_names_only_keys_that_work() {
         ("Tab", Screen::Sessions),
         ("Ctrl+D", Screen::Changes),
         ("Ctrl+T", Screen::Agents),
+        ("Ctrl+P", Screen::Page),
         ("F1", Screen::Help),
     ] {
         assert!(
