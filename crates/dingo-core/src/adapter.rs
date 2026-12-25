@@ -1,5 +1,6 @@
 //! CLI adapter boundary, subprocess runners, and normalized agent event protocol.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -2507,8 +2508,11 @@ fn run_cli_stream(
 /// (deduplicated by `message.id`) and suppresses the duplicate cumulative `"result"` usage
 /// whenever per-turn usage was observed, so both cumulative DB totals and latest active context
 /// footprint stay accurate.
+///
+/// A result names its call only by ID, so the parser remembers which tool each open call used.
 #[derive(Debug, Default)]
 pub struct ClaudeStreamParser {
+    open_tools: HashMap<String, String>,
     seen_assistant_usage: bool,
     pending_msg_id: Option<String>,
     pending_usage: Option<AgentEvent>,
@@ -2527,6 +2531,7 @@ impl ClaudeStreamParser {
             "assistant" => {
                 let mut events = Vec::new();
                 let msg = val.get("message");
+                self.remember_tools(msg);
                 let msg_id = msg
                     .and_then(|m| m.get("id"))
                     .and_then(Value::as_str)
@@ -2566,7 +2571,32 @@ impl ClaudeStreamParser {
                 events.extend(parse_claude_line_inner(&val, emit_result_usage));
                 events
             }
-            _ => parse_claude_line_inner(&val, true),
+            _ => {
+                let mut events = parse_claude_line_inner(&val, true);
+                for event in &mut events {
+                    if let AgentEvent::ToolResult { name, .. } = event {
+                        if let Some(tool) = self.open_tools.remove(name) {
+                            *name = tool;
+                        }
+                    }
+                }
+                events
+            }
+        }
+    }
+
+    fn remember_tools(&mut self, message: Option<&Value>) {
+        let blocks = message
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array);
+        for block in blocks.into_iter().flatten() {
+            if let (Some("tool_use"), Some(id), Some(name)) = (
+                block["type"].as_str(),
+                block["id"].as_str(),
+                block["name"].as_str(),
+            ) {
+                self.open_tools.insert(id.to_owned(), name.to_owned());
+            }
         }
     }
 
@@ -3941,6 +3971,28 @@ mod tests {
         );
         assert!(args.contains("TASK"), "{args}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_results_carry_the_name_of_their_tool() {
+        let mut parser = ClaudeStreamParser::default();
+        let lines = [
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_2","name":"Grep","input":{}}]}}"#,
+            // The second call can be ready first.
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"b"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a"}]}}"#,
+        ];
+        let results: Vec<_> = lines
+            .iter()
+            .flat_map(|line| parser.parse_line(line))
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { name, output, .. } => Some((name, output)),
+                _ => None,
+            })
+            .collect();
+        let pair = |name: &str, output: &str| (name.to_owned(), output.to_owned());
+        assert_eq!(results, [pair("Grep", "b"), pair("Read", "a")]);
     }
 
     #[test]

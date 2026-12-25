@@ -966,16 +966,19 @@
     @media (hover: hover) { :is(.code-copy-btn, .copy-text, .speak-text, .edit-text, .undo-text, .more-btn, .queue-action):not(:disabled):hover { background: var(--hover); color: var(--text); } }
     .code-copy-btn.copied { color: var(--green); }
     :is(.copy-text, .speak-text, .edit-text, .undo-text) .glyph { width: 13px; height: 13px; }
-    .msg-tools { align-items: center; position: absolute; right: 0; top: -26px; display: flex; gap: 2px; opacity: 0; transition: opacity .12s ease-out; }
+    .msg-tools { align-items: center; position: absolute; right: 0; top: -26px; display: flex; gap: 2px; border-radius: var(--r1); background: var(--sheet); opacity: 0; transition: opacity .12s ease-out; }
     .msg-user .msg-tools { position: static; }
+    /* The buttons of a message take the place of the count in the row above it. */
+    .turn-body > :has(+ .msg-assistant:is(:hover, :focus-within)) > .row-head .end { visibility: hidden; }
     :is(.msg:hover, .msg:focus-within) .msg-tools, .msg-tools:has([aria-pressed="true"]) { opacity: 1; }
     #timeline .msg:focus { outline: 2px solid var(--accent); outline-offset: 6px; border-radius: var(--r1); }
 
     /* One row per step: icon, what happened, detail, time. */
     .row-head { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 0; border: 0; border-radius: var(--r1); background: none; color: var(--faint); text-align: left; }
     .row-head > .glyph { width: 14px; height: 14px; }
-    .row-head .lbl { flex: none; color: var(--text-2); }
-    .row-head .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* The detail gives way first, then the label. A row never widens the chat. */
+    .row-head .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+    .row-head .sub { flex-shrink: 9999; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row-head .chev { width: 12px; height: 12px; stroke-width: 1.9; transition: rotate .15s ease-out; }
     .row-head[aria-expanded="true"] > .chev { rotate: 90deg; }
     .row-head .end { flex: none; margin-left: auto; padding-left: 12px; font-size: var(--t2); font-variant-numeric: tabular-nums; }
@@ -7591,6 +7594,7 @@
       var head = el(opts.fold ? 'button' : 'div', 'row-head' + (opts.err ? ' err' : ''));
       if (opts.fold) { head.type = 'button'; head.setAttribute('aria-expanded', String(!!opts.open)); }
       head.append(opts.busy ? el('span', 'spin') : icon(opts.icon), el('span', 'lbl', opts.label));
+      if (!opts.sub) head.lastChild.title = opts.label;
       if (opts.sub) { var sub = el('span', 'sub' + (opts.mono ? ' mono' : ''), opts.sub); sub.title = opts.sub; head.append(sub); }
       if (opts.fold) { var chev = icon('next'); chev.classList.add('chev'); head.append(chev); }
       if (opts.end) head.append(opts.end);
@@ -7628,6 +7632,9 @@
       return box;
     }
 
+    function isRefused(t) {
+      return t.isError && /permission denied|operation not permitted|approval request failed|readonly database|read-only mode|haven't granted/i.test(t.output || '');
+    }
     function buildStep(t, keyPrefix) {
       if (t.kind === 'thinking') return buildThought(t, keyPrefix);
       var kind = t.toolKind;
@@ -7636,7 +7643,7 @@
       var end = editStat([t]) || (ms >= 1000 ? el('span', 'end', formatDurationMs(ms)) : null);
       var row = foldRow('step' + (t.isError ? ' err' : '') + (!t.done ? ' pending' : ''), keyPrefix + 's' + t.seq, {
         icon: t.isError ? 'close' : KIND_ICON[kind], busy: !t.done, err: t.isError,
-        label: t.done ? KIND_DONE[kind] : KIND_NOW[kind],
+        label: isRefused(t) ? 'Refused' : t.done ? KIND_DONE[kind] : KIND_NOW[kind],
         sub: target, mono: kind !== 'web' && kind !== 'other' && kind !== 'lookup', end: end
       }, function (box) { fillStep(box, t); }, !!stepPicture(t));
       row.dataset.tool = t.name;
@@ -7673,6 +7680,7 @@
       if (!t.done || (pair && !t.isError)) return;
       var outHead = el('div', 'io-head');
       outHead.append(el('span', 'io-label', t.isError ? 'Error' : 'Output'));
+      if (isRefused(t)) box.append(el('p', 'empty-note', 'Access was refused. The mode of this session, the rules of the provider or the rights on the file can cause this.'));
       box.append(outHead, buildToolOutput(t.output));
     }
 
@@ -9170,6 +9178,10 @@
         placeAgents(at);
         var prev = items.length ? items[items.length - 1] : null;
 
+        /* No step of a turn outlives it, so a call that was cut off never takes a later result. */
+        if (etype === 'started' || etype === 'completed' || etype === 'failed') {
+          openTools = openTools.filter(function (t) { return t.role !== role || !(t.done = true); });
+        }
         if (etype === 'thinking') {
           var thought = String(inner.text || '');
           if (prev && prev.kind === 'thinking' && prev.role === role) { prev.text += thought; prev.endedAt = at; }
@@ -9227,10 +9239,11 @@
         if (etype === 'tool_result') {
           var name = inner.name || 'tool';
           var out = inner.output !== undefined ? String(inner.output) : '';
-          var match = null;
-          for (var i = 0; i < openTools.length; i++) {
-            if (openTools[i].name === name) { match = openTools[i]; openTools.splice(i, 1); break; }
-          }
+          /* Up to 0.2.0 a result of Claude had the ID of its call for a name. It ends the oldest open step. */
+          var isId = /^toolu_/.test(name);
+          if (isId) name = 'a tool';
+          var found = openTools.findIndex(function (t) { return isId ? t.role === role : t.name === name; });
+          var match = found < 0 ? null : openTools.splice(found, 1)[0];
           if (!match) {
             match = { kind: 'tool', role: role, name: name, toolKind: toolKind(name), raw: null, preview: out.replace(/\s+/g, ' ').slice(0, 120), input: '', seq: ev.seq };
             items.push(match);
@@ -9240,9 +9253,6 @@
           match.endedAt = at;
           match.isError = !!inner.is_error;
           if (match.isError && items.indexOf(match) < 0) items.push(match);
-          if (match.isError && /permission denied|operation not permitted|approval request failed|readonly database|read-only mode/i.test(out)) {
-            items.push({kind: 'error', role: role, text: name + ' · Permission blocked. Open the tool step for details. Check Dingo mode and provider restrictions.', created_at_ms: at, seq: 'p' + ev.seq});
-          }
           return;
         }
         if (etype === 'failed' || etype === 'error') {
