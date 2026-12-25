@@ -556,8 +556,27 @@ fn protect_database(profile: &mut String, data_dir: &Path) -> Result<(), String>
             escape_path_str(path)
         ));
     }
+    // What the user allows. An agent may read these, but not write itself more rights.
+    for name in SETTINGS_OF_THE_USER {
+        let path = canonicalize(data_dir).join(name);
+        let path = path
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("cannot encode Dingo's settings in sandbox profile")?;
+        profile.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            escape_path_str(path)
+        ));
+    }
     Ok(())
 }
+
+const SETTINGS_OF_THE_USER: [&str; 4] = [
+    "provider-modes.json",
+    "permission-rules.json",
+    "trust.json",
+    "role-routing.json",
+];
 
 pub fn wrap_shell_command(
     mode: SandboxMode,

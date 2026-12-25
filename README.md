@@ -199,7 +199,7 @@ Undo, `/rewind`, and `dingo rewind` can put your files back as they were before 
 
 - **Refused, with no file changed:** one of those files was changed again since (the message names it), or another session was writing in the same directory during the turn.
 - **Your own checkout:** edits you make there while a turn runs, its `on_finish` hooks included, count as the turn's. Dingo never moves your branch, so a turn during which it got new commits cannot be undone.
-- **Left alone:** files that git ignores, submodules, and nested repositories. An Alpha session that only delegates changes no files itself, so undo the child session that did.
+- **Left alone:** files that git ignores, submodules, and nested repositories. What a subagent changed is undone in its own session.
 - **Exact:** files come back byte for byte, whatever line-ending rules, Git LFS, or other git filters do.
 - **Large files:** Dingo keeps no copy of a file over 50 MB that git does not hold already. If a turn changes one, the run says so, and its undo is refused by name until you put that file back yourself.
 - **Interrupted:** if Dingo is closed during an undo, the next undo, turn, or start of the Dingo daemon takes it back or finishes it.
@@ -243,6 +243,21 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 
 - **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for files outside the listed folders that a vendor CLI's settings start or load.
 - **Agents cannot approve or revoke by accident.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
+
+### What agents may do
+
+Claude, Codex, OpenCode and agy work in Dingo as they do in their own terminal: with their own tools, MCP servers and subagents, and with what they leave running after an answer. Each asks by its own rules, and its question comes to you in the chat. In **Settings → General** you choose the mode of each program:
+
+| Program | Modes, the default first |
+| --- | --- |
+| Claude | Auto, Ask for approval, Accept edits, Full access |
+| Codex | Work in the project, Ask for approval, Approve for me, Full access |
+| OpenCode | OpenCode's own rules, Ask for approval |
+| agy | Auto, Ask for approval, Full access |
+
+- **Above the modes** stands one setting for all of them: "Ask about everything" and "Read only" overrule each mode.
+- **In every mode** Dingo's own database stays closed to agents on macOS, and a repository's own settings wait for your approval.
+- **Alpha works itself.** It changes files in your project folder and starts Hunter for large work, which Hunter does in a separate copy made from the last commit. To let Alpha only hand out work, set `alpha_solo = false` under `[defaults]` in `~/.dingo/config.toml` or in a project's `.dingo/config.toml`.
 
 ### What the sandbox lets a command write
 
