@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn the_report_of_a_test_runner_is_no_loop() {
         let before = "I fixed the sum in calc.py and ran the tests of the project again. "
-            .repeat(1)
+            .to_owned()
             + "They cover the two functions in it, and nothing else has changed since then. "
             + "The first one took the wrong sign, which made every result too small by far.";
         let report = format!(
