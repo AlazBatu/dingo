@@ -39,10 +39,11 @@ fn project() -> Project {
     let project = Project::new();
     HOOK.call_once(|| {
         let home = PathBuf::from(std::env::var_os("HOME").expect("isolated home"));
+        std::fs::create_dir_all(home.join(".dingo")).expect("create user config dir");
         write(
             &home,
             ".dingo/config.toml",
-            "[defaults]\nalpha_solo = true\n[hooks]\non_finish = [\"if test -f finish.sh; then sh finish.sh; fi\"]\n",
+            "[hooks]\non_finish = [\"if test -f finish.sh; then sh finish.sh; fi\"]\n",
         );
     });
     project

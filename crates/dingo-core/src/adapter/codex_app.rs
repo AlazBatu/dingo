@@ -1,6 +1,6 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
-use super::live::{allowed, answers, Call, Dialog, Input};
-use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind, CodexAdapter};
+use super::live::{allowed, answers, Ask, Call, Dialog, Input, Pieces};
+use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
 use crate::permissions::unwrap_shell;
 use crate::provider_modes::Mode;
 use crate::tools::is_run_cancelled;
@@ -14,38 +14,31 @@ pub(super) struct Turn {
     cwd: PathBuf,
     /// Codex keeps these with the thread, also when it compacts it.
     instructions: Option<String>,
-    prompt: String,
-    pictures: Vec<PathBuf>,
-    mode: Mode,
-    model: Option<String>,
-    effort: Option<String>,
+    ask: Ask,
     resume: Option<String>,
     thread: Option<String>,
     turn: Option<String>,
     commands: HashMap<String, Value>,
+    pieces: Pieces,
+    /// The message that has reached the chat piece by piece already.
+    streamed: Option<String>,
     /// Codex was started with the profile of Dingo and has to use it.
     profile: bool,
 }
 
 impl Turn {
     pub(super) fn new(
-        adapter: &CodexAdapter,
         cwd: &Path,
         resume: Option<&str>,
         instructions: Option<&str>,
-        prompt: String,
-        pictures: Vec<PathBuf>,
-        mode: Mode,
+        ask: Ask,
     ) -> Self {
         Self {
             stdin: None,
             cwd: cwd.into(),
             instructions: instructions.map(str::to_owned),
-            prompt,
-            pictures,
-            mode,
-            model: adapter.model_override.clone(),
-            effort: adapter.effort.map(|e| e.as_str().into()),
+            profile: ask.mode != Mode::Full && crate::sandbox::needs_database_guard(),
+            ask,
             resume: resume
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -53,12 +46,13 @@ impl Turn {
             thread: None,
             turn: None,
             commands: HashMap::new(),
-            profile: mode != Mode::Full && crate::sandbox::needs_database_guard(),
+            pieces: Pieces::default(),
+            streamed: None,
         }
     }
 
     fn policy(&self) -> &'static str {
-        if self.mode == Mode::Full {
+        if self.ask.mode == Mode::Full {
             "never"
         } else {
             "on-request"
@@ -66,18 +60,29 @@ impl Turn {
     }
 
     fn reviewer(&self) -> &'static str {
-        if self.mode == Mode::Auto {
+        if self.ask.mode == Mode::Auto {
             "auto_review"
         } else {
             "user"
         }
     }
 
+    fn begin_turn(&mut self) -> Result<(), AdapterError> {
+        let mut input = vec![json!({"type":"text","text":self.ask.prompt})];
+        for (_, path) in &self.ask.pictures {
+            input.push(json!({"type":"localImage","path":path}));
+        }
+        self.send(json!({"id":3,"method":"turn/start","params":{
+            "threadId":self.thread,"cwd":self.cwd,"approvalPolicy":self.policy(),
+            "approvalsReviewer":self.reviewer(),
+            "model":self.ask.model,"effort":self.ask.effort,"input":input
+        }}))
+    }
+
     fn send(&mut self, msg: Value) -> Result<(), AdapterError> {
-        self.stdin
-            .as_mut()
-            .ok_or_else(|| failure("Codex input is closed"))?
-            .send(&msg);
+        if let Some(stdin) = &mut self.stdin {
+            stdin.send(&msg);
+        }
         Ok(())
     }
 
@@ -93,13 +98,13 @@ impl Turn {
         match msg["id"].as_u64() {
             Some(1) => {
                 self.send(json!({"method":"initialized","params":{}}))?;
-                let sandbox = match self.mode {
+                let sandbox = match self.ask.mode {
                     Mode::Plan | Mode::Ask => "read-only",
                     Mode::Edits | Mode::Auto => "workspace-write",
                     Mode::Full => "danger-full-access",
                 };
                 let mut params = json!({"cwd":self.cwd,
-                    "approvalPolicy":self.policy(),"approvalsReviewer":self.reviewer(),"model":self.model,
+                    "approvalPolicy":self.policy(),"approvalsReviewer":self.reviewer(),"model":self.ask.model,
                     "developerInstructions":self.instructions});
                 // This older setting would replace the profile.
                 if !self.profile {
@@ -129,18 +134,10 @@ impl Turn {
                     model: result["model"]
                         .as_str()
                         .map(str::to_owned)
-                        .or_else(|| self.model.clone()),
+                        .or_else(|| self.ask.model.clone()),
                     session_id: self.thread.clone(),
                 });
-                let mut input = vec![json!({"type":"text","text":self.prompt})];
-                for path in &self.pictures {
-                    input.push(json!({"type":"localImage","path":path}));
-                }
-                self.send(json!({"id":3,"method":"turn/start","params":{
-                    "threadId":thread,"cwd":self.cwd,"approvalPolicy":self.policy(),
-                    "approvalsReviewer":self.reviewer(),
-                    "model":self.model,"effort":self.effort,"input":input
-                }}))
+                self.begin_turn()
             }
             Some(3) => {
                 let id = result["turn"]["id"]
@@ -156,6 +153,19 @@ impl Turn {
 }
 
 impl Dialog for Turn {
+    fn ask(&mut self, ask: Ask) {
+        self.ask = ask;
+        if self.thread.is_some() {
+            self.turn = None;
+            self.commands.clear();
+            let _ = self.begin_turn();
+        }
+    }
+
+    fn close(&mut self) {
+        self.stdin = None;
+    }
+
     fn open(&mut self, stdin: Input) -> Result<(), AdapterError> {
         self.stdin = Some(stdin);
         self.send(json!({"id":1,"method":"initialize","params":{
@@ -213,7 +223,7 @@ impl Dialog for Turn {
                         summary: summary.to_owned(),
                         shown: json!({"reason":p["reason"],"additionalPermissions":wants}),
                     };
-                    let yes = allowed(call, self.mode, &self.cwd, waiting).is_ok();
+                    let yes = allowed(call, self.ask.mode, &self.cwd, waiting).is_ok();
                     json!({"permissions":if yes {wants.clone()} else {json!({})},"scope":"turn"})
                 }
                 "item/tool/requestUserInput" => {
@@ -252,13 +262,31 @@ impl Dialog for Turn {
                     if let Some(id) = item["id"].as_str() {
                         self.commands.insert(id.to_owned(), item.clone());
                     }
+                    // The user sees a command while it runs.
+                    if item["type"] == "commandExecution" {
+                        self.pieces.flush(emit);
+                        super::codex_command(item, emit);
+                    }
+                }
+            }
+            "item/agentMessage/delta" if same_turn => {
+                if let (Some(text), Some(id)) = (p["delta"].as_str(), p["itemId"].as_str()) {
+                    self.streamed = Some(id.to_owned());
+                    self.pieces.add(text, false, emit);
                 }
             }
             "item/completed" if same_turn => {
-                if let Some(id) = p["item"]["id"].as_str() {
-                    self.commands.remove(id);
-                }
-                super::codex_item(&p["item"], emit);
+                let item = &p["item"];
+                let id = item["id"].as_str().unwrap_or_default();
+                self.pieces.flush(emit);
+                let shown =
+                    self.commands.remove(id).is_some() && item["type"] == "commandExecution";
+                let streamed = self.streamed.take().is_some_and(|streamed| streamed == id);
+                super::codex_item(item, &mut |event| match event {
+                    AgentEvent::ToolCall { .. } if shown => {}
+                    AgentEvent::TextDelta { .. } if streamed => {}
+                    event => emit(event),
+                });
             }
             "thread/tokenUsage/updated" if same_turn => {
                 let usage = &p["tokenUsage"]["last"];
@@ -279,7 +307,6 @@ impl Dialog for Turn {
                     && self.turn.is_some()
                     && p["turn"]["id"].as_str() == self.turn.as_deref() =>
             {
-                self.stdin.take();
                 match p["turn"]["status"].as_str() {
                     Some("completed") => emit(AgentEvent::Completed { summary: None }),
                     Some("interrupted") => return Err(AdapterError::Cancelled),
@@ -309,7 +336,7 @@ fn failure(message: &str) -> AdapterError {
 impl Turn {
     fn approve_command(&self, params: &Value, item: Option<&Value>, waiting: &AtomicBool) -> bool {
         // A turn that may only read runs what it needs in its sandbox.
-        if self.mode == Mode::Plan {
+        if self.ask.mode == Mode::Plan {
             return false;
         }
         // Never grant a session, prefix, or persistent network rule.
@@ -382,7 +409,7 @@ impl Turn {
 
     /// Codex runs what is harmless in its sandbox. What it asks about needs the user.
     fn asking(&self) -> Mode {
-        match self.mode {
+        match self.ask.mode {
             Mode::Edits | Mode::Auto => Mode::Ask,
             mode => mode,
         }

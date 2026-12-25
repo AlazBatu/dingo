@@ -762,6 +762,7 @@ fn merge_locked(
 
     if let Some(wt_path) = worktree_path {
         if wt_path.exists() {
+            crate::adapter::kept::end_in(wt_path);
             let wt_str = wt_path.to_string_lossy().into_owned();
             run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
         }
@@ -1136,6 +1137,7 @@ pub fn remove_worktree(
     branch_name: &str,
 ) -> Result<(), WorkspaceError> {
     if worktree_path.exists() {
+        crate::adapter::kept::end_in(worktree_path);
         let wt_str = worktree_path.to_string_lossy().into_owned();
         run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
     }

@@ -1984,6 +1984,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
         "can_reload": host.can_restart(),
         "active_runs": active_runs,
         "pending_approvals": pending_approvals,
+        "background_runs": dingo_core::adapter::kept::working_in_the_background(data_dir),
         "expired_approvals": expired_approvals,
         "waiting_decisions": read_decisions(data_dir, "").unwrap_or_default(),
     })
