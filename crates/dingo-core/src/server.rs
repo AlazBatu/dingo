@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::actor::ActorContext;
-use crate::adapter::{adapter_for_with_model_effort, AgentEvent, CliKind};
+use crate::adapter::{adapter_for_with_model_effort, AgentEvent, ProviderId};
 use crate::config::{
     load_role_instructions, load_role_summary, load_run_role_instructions,
     resolve_effort_with_overrides, role_mode_limit, DefaultsConfig, EffortLevel, ProjectConfig,
@@ -156,8 +156,8 @@ pub enum ClientRequest {
         trigger: Option<String>,
         project_root: PathBuf,
         prompt: String,
-        worker: Option<CliKind>,
-        reviewer: Option<CliKind>,
+        worker: Option<ProviderId>,
+        reviewer: Option<ProviderId>,
         no_review: bool,
         auto_merge: bool,
         #[serde(default)]
@@ -235,7 +235,7 @@ pub enum ClientRequest {
     },
     SetRunModel {
         run_id: String,
-        worker: CliKind,
+        worker: ProviderId,
         model: Option<String>,
     },
     SetRunEffort {
@@ -244,7 +244,7 @@ pub enum ClientRequest {
     },
     SetRoleModel {
         role: String,
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         model: Option<String>,
     },
     Fork {
@@ -286,7 +286,7 @@ pub enum ClientRequest {
         #[serde(default)]
         parent_run_id: Option<String>,
         #[serde(default)]
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         #[serde(default)]
         model: Option<String>,
     },
@@ -480,7 +480,7 @@ pub enum ServerMessage {
     },
     RoleModelChanged {
         role: String,
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         model: Option<String>,
     },
     CompactThresholdChanged {
@@ -1339,7 +1339,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<CliKind>().ok());
+            .and_then(|s| s.parse::<ProviderId>().ok());
         spawn_start_run(
             data_dir,
             broker,
@@ -1877,9 +1877,9 @@ fn handle_client(
                     b.broadcast(&ServerMessage::PermissionModeChanged { mode });
                 }
                 crate::adapter::kept::limit_to(match mode {
-                    PermissionMode::ReadOnly => crate::provider_modes::Mode::Plan,
-                    PermissionMode::Ask => crate::provider_modes::Mode::Ask,
-                    PermissionMode::Auto => crate::provider_modes::Mode::Full,
+                    PermissionMode::ReadOnly => crate::providers::modes::Mode::Plan,
+                    PermissionMode::Ask => crate::providers::modes::Mode::Ask,
+                    PermissionMode::Auto => crate::providers::modes::Mode::Full,
                 });
             }
             ClientRequest::SetRunModel {
@@ -2603,7 +2603,7 @@ fn resolve_role_backend(
     project_root: &Path,
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     crate::config::resolve_role_with_overrides(config, project_root, overrides, role_name)
 }
 
@@ -2624,8 +2624,8 @@ fn prepare_start_run_options(
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
     prompt: String,
-    worker: Option<CliKind>,
-    reviewer: Option<CliKind>,
+    worker: Option<ProviderId>,
+    reviewer: Option<ProviderId>,
     no_review: bool,
     auto_merge: bool,
     parent_run_id: Option<String>,
@@ -3216,8 +3216,8 @@ fn spawn_start_run(
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
     prompt: String,
-    worker: Option<CliKind>,
-    reviewer: Option<CliKind>,
+    worker: Option<ProviderId>,
+    reviewer: Option<ProviderId>,
     no_review: bool,
     auto_merge: bool,
     parent_run_id: Option<String>,
@@ -3768,7 +3768,7 @@ fn spawn_goal_run(
     allow_no_verify: bool,
     max_iterations: Option<u32>,
     parent_run_id: Option<String>,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<String>,
 ) -> Result<(), String> {
     let trimmed_goal = goal.trim().to_owned();
@@ -4125,7 +4125,7 @@ fn update_run_routing(
     Ok(())
 }
 
-fn follow_routing(run: &RunRecord) -> (CliKind, Option<String>, Option<EffortLevel>) {
+fn follow_routing(run: &RunRecord) -> (ProviderId, Option<String>, Option<EffortLevel>) {
     let route = run.routing.clone().unwrap_or_default();
     (
         route.worker.unwrap_or(run.worker),
@@ -5808,8 +5808,8 @@ mod tests {
                 run_id: "r1".to_owned(),
                 parent_run_id: Some("p1".to_owned()),
                 role_name: "worker".to_owned(),
-                worker: CliKind::Claude,
-                reviewer: Some(CliKind::OpenCode),
+                worker: ProviderId::CLAUDE,
+                reviewer: Some(ProviderId::OPENCODE),
                 prompt: "hello".to_owned(),
                 name: Some("Atlas".to_owned()),
                 exec_dir: Some(PathBuf::from("/tmp/wt")),
@@ -5897,7 +5897,7 @@ mod tests {
             },
             ServerMessage::RoleModelChanged {
                 role: "worker".to_owned(),
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: Some("claude-opus-5-5".to_owned()),
             },
             ServerMessage::SearchResults {
@@ -5917,7 +5917,7 @@ mod tests {
                     role_name: "orchestrator".to_owned(),
                     project_root: PathBuf::from("/tmp/p"),
                     prompt: "fork".to_owned(),
-                    worker: CliKind::OpenCode,
+                    worker: ProviderId::OPENCODE,
                     reviewer: None,
                     status: RunStatus::ReadyForMerge,
                     merge_policy: MergePolicy::ManualApproval,
@@ -6245,7 +6245,7 @@ mod tests {
             role_name: "orchestrator".to_owned(),
             project_root: dir.clone(),
             prompt: "running job".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
@@ -6757,7 +6757,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "do work".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
@@ -6867,20 +6867,20 @@ mod tests {
         {
             let store = SqliteStore::open(&db).unwrap();
             let mut a = sample_run("a", &dir);
-            a.worker = CliKind::OpenCode;
+            a.worker = ProviderId::OPENCODE;
             a.session_id = Some("old-session".into());
             a.status = RunStatus::Running;
             store.insert_run(&a).unwrap();
             let mut b = sample_run("b", &dir);
             b.routing = Some(RoleModelConfig {
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: Some("other".into()),
                 effort: None,
             });
             store.insert_run(&b).unwrap();
             update_run_routing(&dir, &broker, "a", |r| r.effort = Some(EffortLevel::High)).unwrap();
             update_run_routing(&dir, &broker, "a", |r| {
-                r.worker = Some(CliKind::Codex);
+                r.worker = Some(ProviderId::CODEX);
                 r.model = Some("gpt-6.3-astra".into());
             })
             .unwrap();
@@ -6888,14 +6888,14 @@ mod tests {
         drop(broker);
         let store = SqliteStore::open(&db).unwrap();
         let a = store.get_run("a").unwrap().unwrap();
-        assert_eq!(a.worker, CliKind::OpenCode);
+        assert_eq!(a.worker, ProviderId::OPENCODE);
         assert_eq!(a.session_id.as_deref(), Some("old-session"));
         assert_eq!(a.status, RunStatus::Running);
         assert!(store.list_events("a").unwrap().is_empty());
         assert_eq!(
             follow_routing(&a),
             (
-                CliKind::Codex,
+                ProviderId::CODEX,
                 Some("gpt-6.3-astra".into()),
                 Some(EffortLevel::High)
             )
@@ -6903,12 +6903,12 @@ mod tests {
         let b = store.get_run("b").unwrap().unwrap();
         assert_eq!(
             follow_routing(&b),
-            (CliKind::Claude, Some("other".into()), None)
+            (ProviderId::CLAUDE, Some("other".into()), None)
         );
         store.update_routing("a", |r| r.effort = None).unwrap();
         assert_eq!(
             follow_routing(&store.get_run("a").unwrap().unwrap()),
-            (CliKind::Codex, Some("gpt-6.3-astra".into()), None)
+            (ProviderId::CODEX, Some("gpt-6.3-astra".into()), None)
         );
         drop(store);
         fs::remove_dir_all(dir).unwrap();
@@ -6917,8 +6917,8 @@ mod tests {
     #[test]
     fn legacy_session_keeps_its_provider_instead_of_project_default() {
         let mut run = sample_run("legacy", Path::new("/tmp"));
-        run.worker = CliKind::Codex;
-        assert_eq!(follow_routing(&run), (CliKind::Codex, None, None));
+        run.worker = ProviderId::CODEX;
+        assert_eq!(follow_routing(&run), (ProviderId::CODEX, None, None));
     }
 
     #[test]
@@ -7688,7 +7688,7 @@ mod tests {
         .expect("approve schedules");
         let store = SqliteStore::open(&data.join("state.db")).expect("store");
         let mut run = sample_run("parent", &repo);
-        run.worker = CliKind::OpenCode;
+        run.worker = ProviderId::OPENCODE;
         run.worktree_path = None;
         run.branch_name = None;
         store.insert_run(&run).expect("insert run");
@@ -7706,7 +7706,7 @@ mod tests {
         let broker = Arc::new(Mutex::new(Broker::new()));
         let start_all = || {
             let verify = Some("true".to_owned());
-            let opencode = Some(CliKind::OpenCode);
+            let opencode = Some(ProviderId::OPENCODE);
             let (goal, solo) = ("g".to_owned(), Some("solo".to_owned()));
             [
                 spawn_follow_run(&data, &broker, "parent", "more".to_owned(), true),

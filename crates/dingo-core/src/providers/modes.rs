@@ -3,7 +3,7 @@
 //! The CLI judges its calls itself, the way it does in a terminal. What it asks about comes to the
 //! user. `permission_mode` of a run only tightens this: `ask` starts the CLI in the mode that asks
 //! about everything, `read-only` in its planning mode.
-use crate::adapter::CliKind;
+use super::ProviderId;
 use crate::permissions::PermissionMode;
 use crate::tools::ToolRunContext;
 use serde::Serialize;
@@ -45,87 +45,36 @@ pub struct Offer {
     pub about: &'static str,
 }
 
-const fn offer(id: Mode, label: &'static str, about: &'static str) -> Offer {
-    Offer { id, label, about }
+impl Offer {
+    pub(super) const fn new(id: Mode, label: &'static str, about: &'static str) -> Self {
+        Self { id, label, about }
+    }
 }
 
-const ASK: Offer = offer(
+pub(super) const ASK: Offer = Offer::new(
     Mode::Ask,
     "Ask for approval",
     "Asks before it edits a file or runs a command.",
 );
 
-const CLAUDE: &[Offer] = &[
-    offer(
-        Mode::Auto,
-        "Auto",
-        "Claude checks each step itself and asks you only when it is unsure.",
-    ),
-    ASK,
-    offer(
-        Mode::Edits,
-        "Accept edits",
-        "Edits files without asking. Asks before most commands.",
-    ),
-    offer(
-        Mode::Full,
-        "Full access",
-        "Never asks. It can change any file and use the network.",
-    ),
-];
+pub(super) const ACCEPT_EDITS: Offer = Offer::new(
+    Mode::Edits,
+    "Accept edits",
+    "Edits files without asking. Asks before most commands.",
+);
 
-const CODEX: &[Offer] = &[
-            offer(
-                Mode::Edits,
-                "Work in the project",
-                "Edits and runs commands in the project. Asks before it uses the network or another folder.",
-            ),
-            ASK,
-            offer(
-                Mode::Auto,
-                "Approve for me",
-                "Like the first, but Codex reviews its own requests instead of asking you.",
-            ),
-            offer(
-                Mode::Full,
-                "Full access",
-                "Never asks. It can change any file and use the network.",
-            ),
-];
+pub(super) const FULL: Offer = Offer::new(
+    Mode::Full,
+    "Full access",
+    "Never asks. It can change any file and use the network.",
+);
 
-const OPENCODE: &[Offer] = &[
-    offer(
-        Mode::Auto,
-        "OpenCode's own rules",
-        "Asks only about what your OpenCode settings say. Without such settings it never asks.",
-    ),
-    ASK,
-];
-
-const AGY: &[Offer] = &[
-    offer(
-        Mode::Auto,
-        "Auto",
-        "Edits files and runs everyday commands. Asks about the rest.",
-    ),
-    ASK,
-    offer(
-        Mode::Full,
-        "Full access",
-        "Never asks. It can change any file and use the network.",
-    ),
-];
-
-/// What the user can choose for `cli`, the default first. Empty for backends that Dingo itself
-/// gives their tools.
-pub const fn offers(cli: CliKind) -> &'static [Offer] {
-    match cli {
-        CliKind::Claude => CLAUDE,
-        CliKind::Codex => CODEX,
-        CliKind::OpenCode => OPENCODE,
-        CliKind::Agy => AGY,
-        _ => &[],
-    }
+/// What the user can choose for `cli`, the default first. Empty for providers whose tools are
+/// Dingo's own.
+pub fn offers(cli: ProviderId) -> &'static [Offer] {
+    cli.provider()
+        .program()
+        .map_or(&[], |program| program.modes)
 }
 
 /// The user's choices, by the name of the CLI.
@@ -136,8 +85,8 @@ pub fn load(data_dir: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn chosen(data_dir: &Path, cli: CliKind) -> Option<Mode> {
-    let choice = load(data_dir).remove(cli.binary_name());
+pub(crate) fn chosen(data_dir: &Path, cli: ProviderId) -> Option<Mode> {
+    let choice = load(data_dir).remove(cli.name());
     let offers = offers(cli);
     offers
         .iter()
@@ -147,7 +96,7 @@ pub(crate) fn chosen(data_dir: &Path, cli: CliKind) -> Option<Mode> {
 }
 
 /// Saves the choice for one CLI. `Err` when it does not offer this.
-pub fn save(data_dir: &Path, cli: CliKind, id: &str) -> io::Result<()> {
+pub fn save(data_dir: &Path, cli: ProviderId, id: &str) -> io::Result<()> {
     if !offers(cli).iter().any(|offer| offer.id.id() == id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -155,16 +104,23 @@ pub fn save(data_dir: &Path, cli: CliKind, id: &str) -> io::Result<()> {
         ));
     }
     let mut all = load(data_dir);
-    all.insert(cli.binary_name().to_owned(), id.to_owned());
+    all.insert(cli.name().to_owned(), id.to_owned());
     crate::trust::write_atomic(&data_dir.join(FILE), &serde_json::to_vec_pretty(&all)?)
 }
 
 /// Every CLI with its choices, for the settings screen.
 pub fn overview(data_dir: &Path) -> serde_json::Value {
-    let rows = [CliKind::Claude, CliKind::Codex, CliKind::OpenCode, CliKind::Agy].map(|cli| {
-        serde_json::json!({"provider": cli.binary_name(), "mode": chosen(data_dir, cli), "modes": offers(cli)})
-    });
-    rows.to_vec().into()
+    let rows: Vec<serde_json::Value> = super::programs()
+        .map(|(provider, program)| {
+            serde_json::json!({
+                "provider": provider.id,
+                "label": provider.name,
+                "mode": chosen(data_dir, provider.id),
+                "modes": program.modes,
+            })
+        })
+        .collect();
+    rows.into()
 }
 
 /// Whether nothing may change through this run. A lead that only delegates reads and hands out
@@ -176,7 +132,7 @@ pub(crate) fn only_reads(ctx: &ToolRunContext) -> bool {
 }
 
 /// The mode for a turn of `cli` in this run.
-pub(crate) fn for_run(ctx: &ToolRunContext, cli: CliKind) -> Mode {
+pub(crate) fn for_run(ctx: &ToolRunContext, cli: ProviderId) -> Mode {
     match ctx.permission_policy.mode {
         _ if only_reads(ctx) => Mode::Plan,
         PermissionMode::ReadOnly => Mode::Plan,
@@ -193,15 +149,15 @@ mod tests {
     fn a_choice_is_kept_and_one_that_the_cli_does_not_offer_is_refused() {
         let dir = std::env::temp_dir().join(format!("dingo-modes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(chosen(&dir, CliKind::Claude), Some(Mode::Auto));
-        save(&dir, CliKind::Claude, "full").unwrap();
-        save(&dir, CliKind::Codex, "ask").unwrap();
-        assert_eq!(chosen(&dir, CliKind::Claude), Some(Mode::Full));
-        assert_eq!(chosen(&dir, CliKind::Codex), Some(Mode::Ask));
-        assert!(save(&dir, CliKind::OpenCode, "full").is_err());
-        assert!(save(&dir, CliKind::Ollama, "auto").is_err());
+        assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Auto));
+        save(&dir, ProviderId::CLAUDE, "full").unwrap();
+        save(&dir, ProviderId::CODEX, "ask").unwrap();
+        assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Full));
+        assert_eq!(chosen(&dir, ProviderId::CODEX), Some(Mode::Ask));
+        assert!(save(&dir, ProviderId::OPENCODE, "full").is_err());
+        assert!(save(&dir, ProviderId::OLLAMA, "auto").is_err());
         std::fs::write(dir.join(FILE), r#"{"claude":"gone"}"#).unwrap();
-        assert_eq!(chosen(&dir, CliKind::Claude), Some(Mode::Auto));
+        assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Auto));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

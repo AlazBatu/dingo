@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
+use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId};
 use dingo_core::engine::{continue_run, execute_run, ContinueOptions, RunOptions};
 use dingo_core::permissions::PermissionPolicy;
 use dingo_core::rewind::rewind_run_with_options;
@@ -16,8 +16,8 @@ use dingo_core::workspace::{merge_worktree_branch, MergePolicy};
 struct Turn<'a>(&'a (dyn Fn(&Path) + Sync));
 
 impl CliAdapter for Turn<'_> {
-    fn kind(&self) -> CliKind {
-        CliKind::OpenCode
+    fn kind(&self) -> ProviderId {
+        ProviderId::OPENCODE
     }
 
     fn run(
@@ -75,7 +75,7 @@ impl Project {
             parent_run_id: parent.map(str::to_owned),
             role_name: role.to_owned(),
             prompt: "work".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,

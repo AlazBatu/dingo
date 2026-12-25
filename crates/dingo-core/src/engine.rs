@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::actor::{ActorContext, Capability};
 use crate::adapter::{
-    adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind,
+    adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId,
 };
 use crate::commit_message::{build_commit_message, CommitContext};
 use crate::config::{
@@ -332,8 +332,8 @@ pub enum RunProgress {
         parent_run_id: Option<String>,
         #[serde(default = "default_worker_role")]
         role_name: String,
-        worker: CliKind,
-        reviewer: Option<CliKind>,
+        worker: ProviderId,
+        reviewer: Option<ProviderId>,
         prompt: String,
         #[serde(default)]
         name: Option<String>,
@@ -371,8 +371,8 @@ pub struct RunOptions {
     pub parent_run_id: Option<String>,
     pub role_name: String,
     pub prompt: String,
-    pub worker: CliKind,
-    pub reviewer: Option<CliKind>,
+    pub worker: ProviderId,
+    pub reviewer: Option<ProviderId>,
     pub merge_policy: MergePolicy,
     pub isolated_worktree: bool,
     pub max_retries: u32,
@@ -406,7 +406,7 @@ impl std::fmt::Debug for RunOptions {
 pub struct ContinueOptions {
     pub data_dir: PathBuf,
     pub follow_up_prompt: String,
-    pub reviewer: Option<CliKind>,
+    pub reviewer: Option<ProviderId>,
     pub max_retries: u32,
     pub max_tool_calls: u32,
     pub context_window_tokens: u64,
@@ -628,9 +628,9 @@ fn sleep_with_cancel(duration: Duration, cancel_flag: Option<&Arc<AtomicBool>>) 
 /// exhausted in `quota_snapshot`.
 pub fn select_fallback_worker(
     fallback_workers: &[String],
-    tried: &HashSet<CliKind>,
+    tried: &HashSet<ProviderId>,
     quota_snapshot: Option<&QuotaSnapshot>,
-) -> Option<(CliKind, Option<String>)> {
+) -> Option<(ProviderId, Option<String>)> {
     for raw in fallback_workers {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -643,7 +643,7 @@ pub fn select_fallback_worker(
             }
             None => (trimmed, None),
         };
-        let Ok(kind) = CliKind::from_str(worker_str) else {
+        let Ok(kind) = ProviderId::from_str(worker_str) else {
             continue;
         };
         if tried.contains(&kind) {
@@ -661,16 +661,16 @@ pub fn select_fallback_worker(
 
 fn next_approved_route(
     routes: &[String],
-    tried: &HashSet<(CliKind, Option<String>)>,
+    tried: &HashSet<(ProviderId, Option<String>)>,
     quota: Option<&QuotaSnapshot>,
-) -> Option<(CliKind, Option<String>)> {
+) -> Option<(ProviderId, Option<String>)> {
     routes
         .iter()
         .filter_map(|raw| select_fallback_worker(std::slice::from_ref(raw), &HashSet::new(), quota))
         .find(|pair| !tried.contains(pair))
 }
 
-type FallbackAdapterFactory<'a> = &'a dyn Fn(CliKind, Option<&str>) -> Box<dyn CliAdapter>;
+type FallbackAdapterFactory<'a> = &'a dyn Fn(ProviderId, Option<&str>) -> Box<dyn CliAdapter>;
 
 struct RunContext<'a> {
     store: &'a SqliteStore,
@@ -1023,7 +1023,7 @@ impl<'a> RunContext<'a> {
                 let mut final_summary: Option<String> = None;
                 let mut failure_message: Option<String> = None;
                 let mut store_error: Option<StoreError> = None;
-                let mut usage_source = current_kind.binary_name().to_owned();
+                let mut usage_source = current_kind.name().to_owned();
                 let mut in_thought = false;
                 let mut work = WorkSeen::default();
 
@@ -1075,7 +1075,7 @@ impl<'a> RunContext<'a> {
                                 AgentEvent::Started {
                                     session_id, model, ..
                                 } => {
-                                    if current_kind == CliKind::OpenAi {
+                                    if current_kind == ProviderId::OPENAI {
                                         if let Some((profile, _)) = model
                                             .as_deref()
                                             .and_then(|s| s.strip_prefix('@'))
@@ -1165,7 +1165,7 @@ impl<'a> RunContext<'a> {
                 if let Some(err) = store_error {
                     return Err(err.into());
                 }
-                let source = format!("{display}: {}", active_adapter.kind().binary_name());
+                let source = format!("{display}: {}", active_adapter.kind().name());
                 self.warn_from_cli(&source, &active_adapter.take_run_notices());
 
                 let output_text = if !text_buf.trim().is_empty() {
@@ -1844,7 +1844,7 @@ fn run_execution_loop_inner(
                 run_id: &short_id,
                 attempt,
                 role: params.primary_role,
-                worker: worker_adapter.binary_name(),
+                worker: worker_adapter.kind().name(),
             });
             let _ = commit_worktree_changes(handle, &commit_msg)?;
         }
@@ -2282,7 +2282,7 @@ fn resolve_pack_role_backend(
     project_root: &Path,
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
     let (mut worker, mut model) = cfg.resolve_role_with_file(project_root, &canonical);
     let override_cfg = overrides
@@ -2434,7 +2434,7 @@ pub fn latest_role_context_tokens(events: &[StoredEvent], role: &str) -> u64 {
 pub fn latest_context_tokens(events: &[StoredEvent], run: &RunRecord) -> u64 {
     // Codex turn.completed sums every model call, not the active context.
     // Leave automatic compaction to Codex until it reports a per-call footprint.
-    if run.worker == CliKind::Codex {
+    if run.worker == ProviderId::CODEX {
         return 0;
     }
     latest_role_context_tokens(events, &run.role_name)
@@ -2651,7 +2651,7 @@ fn build_compaction_digest(
 pub fn switch_run_backend(
     store: &SqliteStore,
     run_id: &str,
-    new_worker: CliKind,
+    new_worker: ProviderId,
     summarizer: Option<&dyn CliAdapter>,
 ) -> Result<bool, EngineError> {
     let run = store
@@ -3810,7 +3810,7 @@ pub fn continue_run(
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
     // The first subagent creates the session's worktree, so a lead moves there with its next
     // turn. Codex takes a thread along to another directory.
-    let moves_with_its_session = run.worker == CliKind::Codex
+    let moves_with_its_session = run.worker == ProviderId::CODEX
         && crate::role_id_for_name(&run.role_name) == "alpha"
         && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
     if !moves_with_its_session {
@@ -4191,13 +4191,13 @@ mod tests {
     }
 
     struct ScriptedAdapter {
-        kind: CliKind,
+        kind: ProviderId,
         responses: RefCell<Vec<Vec<AgentEvent>>>,
         write_file_on_call: Option<(&'static str, &'static str)>,
     }
 
     impl ScriptedAdapter {
-        fn new(kind: CliKind, responses: Vec<Vec<AgentEvent>>) -> Self {
+        fn new(kind: ProviderId, responses: Vec<Vec<AgentEvent>>) -> Self {
             Self {
                 kind,
                 responses: RefCell::new(responses),
@@ -4207,7 +4207,7 @@ mod tests {
     }
 
     impl CliAdapter for ScriptedAdapter {
-        fn kind(&self) -> CliKind {
+        fn kind(&self) -> ProviderId {
             self.kind
         }
 
@@ -4331,7 +4331,7 @@ mod tests {
                     role_name: "worker".to_owned(),
                     project_root: PathBuf::from("/tmp/repo"),
                     prompt: "Task".to_owned(),
-                    worker: CliKind::OpenCode,
+                    worker: ProviderId::OPENCODE,
                     reviewer: None,
                     status: seed,
                     merge_policy: MergePolicy::ManualApproval,
@@ -4476,10 +4476,10 @@ mod tests {
         let work_dir = TempDirGuard::new("dingo-eng-work");
 
         let worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![
                 AgentEvent::Started {
-                    cli: CliKind::OpenCode,
+                    cli: ProviderId::OPENCODE,
                     model: None,
                     session_id: None,
                 },
@@ -4498,10 +4498,10 @@ mod tests {
         );
 
         let reviewer = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("sonnet".to_owned()),
                     session_id: None,
                 },
@@ -4526,8 +4526,8 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Build feature".to_owned(),
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::OPENCODE,
+            reviewer: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 1,
@@ -4561,7 +4561,7 @@ mod tests {
         let work_dir = TempDirGuard::new("dingo-retry-work");
 
         let worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![
                 vec![AgentEvent::TextDelta {
                     text: "Attempt 1".to_owned(),
@@ -4572,7 +4572,7 @@ mod tests {
             ],
         );
         let reviewer = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![
                 vec![AgentEvent::TextDelta {
                     text: "VERDICT: REJECT: missing error handling".to_owned(),
@@ -4590,8 +4590,8 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Fix bug".to_owned(),
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::OPENCODE,
+            reviewer: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 1,
@@ -4621,8 +4621,8 @@ mod tests {
         }
 
         impl CliAdapter for CreateFileOnSecondCall {
-            fn kind(&self) -> CliKind {
-                CliKind::OpenCode
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
             }
 
             fn run(
@@ -4657,7 +4657,7 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Create pass.flag".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
@@ -4707,7 +4707,7 @@ mod tests {
             ],
         );
         let mut worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Created hello.txt".to_owned()),
             }]],
@@ -4720,7 +4720,7 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Add hello.txt".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
@@ -4752,7 +4752,7 @@ mod tests {
         );
         let worker = |file: &'static str| {
             let done = AgentEvent::Completed { summary: None };
-            let mut worker = ScriptedAdapter::new(CliKind::OpenCode, vec![vec![done]]);
+            let mut worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![vec![done]]);
             worker.write_file_on_call = Some((file, "from the worktree\n"));
             worker
         };
@@ -4767,7 +4767,7 @@ mod tests {
             parent_run_id: None,
             role_name: "hunter".to_owned(),
             prompt: "Add first.txt".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
@@ -4886,7 +4886,7 @@ mod tests {
         );
 
         let mut worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Created hello.txt".to_owned()),
             }]],
@@ -4894,7 +4894,7 @@ mod tests {
         worker.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
 
         let reviewer = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![AgentEvent::TextDelta {
                 text: "VERDICT: APPROVE".to_owned(),
             }]],
@@ -4907,8 +4907,8 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Add hello.txt".to_owned(),
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::OPENCODE,
+            reviewer: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
             max_retries: 0,
@@ -4955,7 +4955,7 @@ mod tests {
         // Block `<data_dir>/worktrees` so worktree creation fails before the execution loop starts.
         fs::write(data_dir.0.join("worktrees"), "not a directory").expect("block worktrees dir");
 
-        let worker = ScriptedAdapter::new(CliKind::OpenCode, vec![]);
+        let worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
         let options = RunOptions {
             actor: crate::actor::ActorContext::user(),
             project_root: repo_dir.0.clone(),
@@ -4963,7 +4963,7 @@ mod tests {
             parent_run_id: None,
             role_name: "worker".to_owned(),
             prompt: "Do work".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
@@ -5083,8 +5083,8 @@ mod tests {
         }
 
         impl CliAdapter for RecordingAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
 
             fn run(
@@ -5105,7 +5105,7 @@ mod tests {
                     .borrow_mut()
                     .push(resume_session_id.map(ToOwned::to_owned));
                 on_event(AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("sonnet".to_owned()),
                     session_id: Some("sess-worker-1".to_owned()),
                 });
@@ -5142,7 +5142,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Initial".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5208,8 +5208,8 @@ mod tests {
         }
 
         impl CliAdapter for RecordingAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Codex
+            fn kind(&self) -> ProviderId {
+                ProviderId::CODEX
             }
 
             fn run(
@@ -5233,7 +5233,7 @@ mod tests {
                     fs::write(request.working_dir.join("parser.txt"), "from worktree")?;
                 }
                 on_event(AgentEvent::Started {
-                    cli: CliKind::Codex,
+                    cli: ProviderId::CODEX,
                     model: None,
                     session_id: Some(format!("sess-{}", self.seen_sessions.borrow().len())),
                 });
@@ -5266,7 +5266,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Build the parser".to_owned(),
-                worker: CliKind::Codex,
+                worker: ProviderId::CODEX,
                 reviewer: None,
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
@@ -5347,7 +5347,7 @@ mod tests {
             &store,
             &worker,
             None,
-            &alpha_options(&data_dir, &work_dir, CliKind::Codex),
+            &alpha_options(&data_dir, &work_dir, ProviderId::CODEX),
             &mut |_| {},
         )
         .expect("lead run");
@@ -5403,13 +5403,13 @@ mod tests {
         );
 
         let orchestrator = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Let me plan this.".to_owned(),
             }]],
         );
         let mut child_worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Child finished.".to_owned(),
             }]],
@@ -5427,8 +5427,8 @@ mod tests {
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Discuss architecture".to_owned(),
-                worker: CliKind::Claude,
-                reviewer: Some(CliKind::OpenCode),
+                worker: ProviderId::CLAUDE,
+                reviewer: Some(ProviderId::OPENCODE),
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 2,
@@ -5462,7 +5462,7 @@ mod tests {
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Implement change".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5501,7 +5501,7 @@ mod tests {
         );
 
         let child2_worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Second child finished.".to_owned(),
             }]],
@@ -5517,7 +5517,7 @@ mod tests {
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Verify shared file".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5537,7 +5537,7 @@ mod tests {
         assert_eq!(child2_run.status, RunStatus::Completed);
 
         let mut isolated_worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Isolated edit.".to_owned(),
             }]],
@@ -5554,7 +5554,7 @@ mod tests {
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Experimental isolated branch".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: true,
@@ -5585,8 +5585,8 @@ mod tests {
         }
 
         impl CliAdapter for PromptCaptureAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
 
             fn run(
@@ -5596,7 +5596,7 @@ mod tests {
             ) -> Result<(), AdapterError> {
                 self.seen_prompts.borrow_mut().push(request.prompt.clone());
                 on_event(AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: None,
                     session_id: Some("sess-parent".to_owned()),
                 });
@@ -5612,7 +5612,7 @@ mod tests {
         let work_dir = TempDirGuard::new("dingo-parent-notify-work");
 
         let parent_adapter = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Parent idle.".to_owned(),
             }]],
@@ -5628,7 +5628,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Plan the work".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5649,7 +5649,7 @@ mod tests {
         let child_completed = execute_run(
             &store,
             &ScriptedAdapter::new(
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 vec![vec![AgentEvent::TextDelta {
                     text: "Child finished work.".to_owned(),
                 }]],
@@ -5662,7 +5662,7 @@ mod tests {
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Implement step".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5695,7 +5695,7 @@ mod tests {
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Fail a step".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5715,7 +5715,7 @@ mod tests {
 
         let child_cancelled = execute_run(
             &store,
-            &ScriptedAdapter::new(CliKind::OpenCode, vec![]),
+            &ScriptedAdapter::new(ProviderId::OPENCODE, vec![]),
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
@@ -5724,7 +5724,7 @@ mod tests {
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "worker".to_owned(),
                 prompt: "Cancel a step".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5816,8 +5816,8 @@ mod tests {
         }
 
         impl CliAdapter for PromptCaptureAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
 
             fn run(
@@ -5850,7 +5850,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Initial".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -5921,8 +5921,8 @@ mod tests {
         }
 
         impl CliAdapter for PromptCaptureAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
 
             fn run(
@@ -5932,7 +5932,7 @@ mod tests {
             ) -> Result<(), AdapterError> {
                 self.seen_prompts.borrow_mut().push(request.prompt.clone());
                 on_event(AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: None,
                     session_id: Some("sess-initial".to_owned()),
                 });
@@ -5961,7 +5961,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Build auth".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -6025,8 +6025,8 @@ mod tests {
         struct PlanToolCheckAdapter;
 
         impl CliAdapter for PlanToolCheckAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::ClaudeOauth
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE_OAUTH
             }
 
             fn run(
@@ -6066,8 +6066,8 @@ mod tests {
                 parent_run_id: None,
                 role_name: "planner".to_owned(),
                 prompt: "Design refactor".to_owned(),
-                worker: CliKind::ClaudeOauth,
-                reviewer: Some(CliKind::Claude),
+                worker: ProviderId::CLAUDE_OAUTH,
+                reviewer: Some(ProviderId::CLAUDE),
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 2,
@@ -6092,8 +6092,8 @@ mod tests {
     struct ErroringAdapter;
 
     impl CliAdapter for ErroringAdapter {
-        fn kind(&self) -> CliKind {
-            CliKind::OpenCode
+        fn kind(&self) -> ProviderId {
+            ProviderId::OPENCODE
         }
 
         fn run(
@@ -6126,7 +6126,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Fail fast".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -6157,7 +6157,7 @@ mod tests {
         let data_dir = TempDirGuard::new("dingo-cancel-data");
         let work_dir = TempDirGuard::new("dingo-cancel-work");
         let flag = Arc::new(AtomicBool::new(true));
-        let worker = ScriptedAdapter::new(CliKind::OpenCode, vec![]);
+        let worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
 
         let record = execute_run(
             &store,
@@ -6170,7 +6170,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Should abort".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -6210,11 +6210,11 @@ mod tests {
         let work_dir = TempDirGuard::new("dingo-ac-work");
 
         let adapter = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![
                 vec![
                     AgentEvent::Started {
-                        cli: CliKind::Claude,
+                        cli: ProviderId::CLAUDE,
                         model: None,
                         session_id: Some("sess-heavy".to_owned()),
                     },
@@ -6249,7 +6249,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Explore repo".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -6336,10 +6336,10 @@ mod tests {
         );
 
         let mut worker = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: None,
                     session_id: Some("sess-chat-only".to_owned()),
                 },
@@ -6361,7 +6361,7 @@ mod tests {
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Modify app".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -6521,7 +6521,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "Work".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
@@ -6668,7 +6668,7 @@ mod tests {
         cfg.roles.insert(
             "worker".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::ClaudeOauth),
+                worker: Some(ProviderId::CLAUDE_OAUTH),
                 model: Some("claude-sonnet-5-5".to_owned()),
                 ..RoleModelConfig::default()
             },
@@ -6725,7 +6725,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let marker_path = project_dir.0.join("finish_marker.txt");
         let run_once = || {
             let worker = ScriptedAdapter::new(
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 vec![vec![AgentEvent::TextDelta {
                     text: "Done".to_owned(),
                 }]],
@@ -6741,7 +6741,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     parent_run_id: None,
                     role_name: "orchestrator".to_owned(),
                     prompt: "Say hi".to_owned(),
-                    worker: CliKind::OpenCode,
+                    worker: ProviderId::OPENCODE,
                     reviewer: None,
                     merge_policy: MergePolicy::ManualApproval,
                     isolated_worktree: false,
@@ -6782,8 +6782,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
     fn what_a_cli_reports_is_said_once_per_run_even_when_the_text_changes() {
         struct Chatty(RefCell<u32>);
         impl CliAdapter for Chatty {
-            fn kind(&self) -> CliKind {
-                CliKind::Agy
+            fn kind(&self) -> ProviderId {
+                ProviderId::AGY
             }
             fn run(
                 &self,
@@ -6804,7 +6804,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let project = TempDirGuard::new("dingo-chatty-proj");
         let data = TempDirGuard::new("dingo-chatty-data");
         let worker = Chatty(RefCell::new(0));
-        let options = alpha_options(&data, &project, CliKind::Agy);
+        let options = alpha_options(&data, &project, ProviderId::AGY);
         let run = execute_run(&store, &worker, None, &options, &mut |_| {}).expect("run");
         for _ in 0..2 {
             let options = ContinueOptions {
@@ -6871,7 +6871,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             let done = AgentEvent::TextDelta {
                 text: "Done".to_owned(),
             };
-            ScriptedAdapter::new(CliKind::OpenCode, vec![vec![done]])
+            ScriptedAdapter::new(ProviderId::OPENCODE, vec![vec![done]])
         };
         let options = RunOptions {
             actor: crate::actor::ActorContext::user(),
@@ -6880,7 +6880,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             prompt: "Say hi".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
@@ -6961,10 +6961,10 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         );
 
         let mut worker = ScriptedAdapter::new(
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("claude-sonnet-5-5".to_owned()),
                     session_id: Some("sess-before-rewind".to_owned()),
                 },
@@ -6986,7 +6986,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Modify app".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -7049,13 +7049,16 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         .unwrap();
         let routes = cfg.defaults.approved_fallbacks("worker");
         assert!(cfg.defaults.approved_fallbacks("orchestrator").is_empty());
-        let mut tried = HashSet::from([(CliKind::OpenAi, Some("@local/primary".to_owned()))]);
+        let mut tried = HashSet::from([(ProviderId::OPENAI, Some("@local/primary".to_owned()))]);
         let backup = next_approved_route(&routes, &tried, None).unwrap();
-        assert_eq!(backup, (CliKind::OpenAi, Some("@local/backup".to_owned())));
+        assert_eq!(
+            backup,
+            (ProviderId::OPENAI, Some("@local/backup".to_owned()))
+        );
         tried.insert(backup);
         assert_eq!(
             next_approved_route(&routes, &tried, None),
-            Some((CliKind::OpenCode, Some("last".to_owned())))
+            Some((ProviderId::OPENCODE, Some("last".to_owned())))
         );
         assert!(next_approved_route(&[], &tried, None).is_none());
     }
@@ -7133,23 +7136,23 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             "antigravity:gemini-2.5-pro".to_owned(),
         ];
         let mut tried = HashSet::new();
-        tried.insert(CliKind::OpenCode);
+        tried.insert(ProviderId::OPENCODE);
         let chosen = select_fallback_worker(&fallbacks, &tried, Some(&snapshot));
         assert_eq!(
             chosen,
-            Some((CliKind::Antigravity, Some("gemini-2.5-pro".to_owned())))
+            Some((ProviderId::ANTIGRAVITY, Some("gemini-2.5-pro".to_owned())))
         );
 
         // 3. End-to-end RunContext retry + fallback failover on AdapterError::RateLimited.
         struct AlwaysRateLimitedAdapter {
-            kind: CliKind,
+            kind: ProviderId,
             calls: RefCell<u32>,
             seen_sessions: RefCell<Vec<Option<String>>>,
             fail_count: u32,
         }
 
         impl CliAdapter for AlwaysRateLimitedAdapter {
-            fn kind(&self) -> CliKind {
+            fn kind(&self) -> ProviderId {
                 self.kind
             }
 
@@ -7206,7 +7209,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 role_name: "worker".to_owned(),
                 project_root: work_dir.0.clone(),
                 prompt: "Task".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 status: RunStatus::Running,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7231,7 +7234,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         // 3a. Succeeds on retry while preserving session_id.
         let mut cfg = ProjectConfig::default();
         let retry_adapter = AlwaysRateLimitedAdapter {
-            kind: CliKind::OpenCode,
+            kind: ProviderId::OPENCODE,
             calls: RefCell::new(0),
             seen_sessions: RefCell::new(Vec::new()),
             fail_count: 1,
@@ -7284,21 +7287,21 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         // 3b. Exhausted retries fail over to healthy fallback worker and switch to full prompt.
         cfg.defaults.fallback_workers = vec!["claude-oauth".to_owned(), "antigravity".to_owned()];
         let always_rl = AlwaysRateLimitedAdapter {
-            kind: CliKind::OpenCode,
+            kind: ProviderId::OPENCODE,
             calls: RefCell::new(0),
             seen_sessions: RefCell::new(Vec::new()),
             fail_count: 99,
         };
         let captured_fallback_prompts =
-            Arc::new(std::sync::Mutex::new(Vec::<(CliKind, String)>::new()));
+            Arc::new(std::sync::Mutex::new(Vec::<(ProviderId, String)>::new()));
         let cap_clone = Arc::clone(&captured_fallback_prompts);
-        let factory = move |kind: CliKind, _model: Option<&str>| -> Box<dyn CliAdapter> {
+        let factory = move |kind: ProviderId, _model: Option<&str>| -> Box<dyn CliAdapter> {
             struct CapturingFallback {
-                kind: CliKind,
-                captured: Arc<std::sync::Mutex<Vec<(CliKind, String)>>>,
+                kind: ProviderId,
+                captured: Arc<std::sync::Mutex<Vec<(ProviderId, String)>>>,
             }
             impl CliAdapter for CapturingFallback {
-                fn kind(&self) -> CliKind {
+                fn kind(&self) -> ProviderId {
                     self.kind
                 }
                 fn run(
@@ -7380,7 +7383,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         drop(ctx_fb);
         let captured = captured_fallback_prompts.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].0, CliKind::Antigravity);
+        assert_eq!(captured[0].0, ProviderId::ANTIGRAVITY);
         assert_eq!(captured[0].1, "FULL TASK + feedback");
         assert!(progress_fb.iter().any(|p| matches!(
             p,
@@ -7399,8 +7402,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         }
 
         impl CliAdapter for CaptureBothAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
 
             fn run(
@@ -7413,7 +7416,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     .push(request.role_instructions.clone());
                 self.seen_prompts.borrow_mut().push(request.prompt.clone());
                 on_event(AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("claude-sonnet-5-5".to_owned()),
                     session_id: Some("sess-frozen".to_owned()),
                 });
@@ -7445,7 +7448,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Turn one question".to_owned(),
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -7543,8 +7546,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         }
 
         impl CliAdapter for SessionRetryAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::ClaudeOauth
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE_OAUTH
             }
 
             fn run(
@@ -7567,7 +7570,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     .borrow_mut()
                     .push(resume_session_id.map(ToOwned::to_owned));
                 on_event(AgentEvent::Started {
-                    cli: CliKind::ClaudeOauth,
+                    cli: ProviderId::CLAUDE_OAUTH,
                     model: Some("claude-sonnet-5-5".to_owned()),
                     session_id: Some("api-sess-42".to_owned()),
                 });
@@ -7600,7 +7603,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "UNIQUE_ORIGINAL_TASK_MARKER create delta.flag".to_owned(),
-                worker: CliKind::ClaudeOauth,
+                worker: ProviderId::CLAUDE_OAUTH,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -7645,8 +7648,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/proj"),
             prompt: "Work".to_owned(),
-            worker: CliKind::Antigravity,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::ANTIGRAVITY,
+            reviewer: Some(ProviderId::CLAUDE),
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             // Cumulative billing sum across turns intentionally huge: must NOT be used.
@@ -7678,7 +7681,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 seq: 0,
                 role: "worker".to_owned(),
                 event: AgentEvent::Started {
-                    cli: CliKind::Antigravity,
+                    cli: ProviderId::ANTIGRAVITY,
                     model: Some("gemini-2.5-pro".to_owned()),
                     session_id: Some("sess-1".to_owned()),
                 },
@@ -7700,7 +7703,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 seq: 2,
                 role: "reviewer".to_owned(),
                 event: AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("claude-sonnet-5-5".to_owned()),
                     session_id: None,
                 },
@@ -7723,7 +7726,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let (used, window, threshold) =
             resolve_auto_compact_params(&events, &run, &cfg, 200_000, 99);
         let mut codex = run.clone();
-        codex.worker = CliKind::Codex;
+        codex.worker = ProviderId::CODEX;
         let (total, limit, pct) = resolve_auto_compact_params(&events, &codex, &cfg, 200_000, 80);
         assert_eq!(total, 0, "Codex turn totals are not a context measurement");
         assert!(!should_auto_compact(total, limit, pct));
@@ -7745,7 +7748,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 seq: 0,
                 role: "worker".to_owned(),
                 event: AgentEvent::Started {
-                    cli: CliKind::OpenCode,
+                    cli: ProviderId::OPENCODE,
                     model: Some("opencode-go/deepseek-v4-pro".to_owned()),
                     session_id: Some("sess-ds".to_owned()),
                 },
@@ -7765,7 +7768,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
         ];
         let mut opencode_run = run.clone();
-        opencode_run.worker = CliKind::OpenCode;
+        opencode_run.worker = ProviderId::OPENCODE;
         let (used_ds, window_ds, threshold_ds) =
             resolve_auto_compact_params(&deepseek_events, &opencode_run, &cfg, 200_000, 80);
         assert_eq!(used_ds, 170_000);
@@ -7781,7 +7784,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 seq: 0,
                 role: "worker".to_owned(),
                 event: AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model: Some("claude-opus-4-5-20251101".to_owned()),
                     session_id: Some("sess-2".to_owned()),
                 },
@@ -7832,8 +7835,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         }
 
         impl CliAdapter for PidCheckingAdapter {
-            fn kind(&self) -> CliKind {
-                CliKind::OpenCode
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
             }
 
             fn run(
@@ -7866,7 +7869,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "orchestrator".to_owned(),
                 prompt: "Check PID".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
@@ -7904,7 +7907,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 role_name: "worker".to_owned(),
                 project_root: work_dir.0.clone(),
                 prompt: "Crashed run".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 status: RunStatus::Running,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7978,7 +7981,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         .expect("approve project config");
 
         let mut worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Added merged.txt".to_owned()),
             }]],
@@ -7996,7 +7999,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 parent_run_id: None,
                 role_name: "worker".to_owned(),
                 prompt: "Add merged.txt".to_owned(),
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 reviewer: None,
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
@@ -8024,7 +8027,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         // Verify continue_run also executes on_finish hooks consistently.
         fs::remove_file(repo_dir.0.join("hook_cwd.txt")).expect("remove marker");
         let cont_worker = ScriptedAdapter::new(
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Continued".to_owned(),
             }]],
@@ -8068,16 +8071,16 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         let work_dir = TempDirGuard::new("dingo-think-work");
         let run = execute_run(
             &store,
-            &ScriptedAdapter::new(CliKind::Claude, vec![events]),
+            &ScriptedAdapter::new(ProviderId::CLAUDE, vec![events]),
             None,
-            &alpha_options(&data_dir, &work_dir, CliKind::Claude),
+            &alpha_options(&data_dir, &work_dir, ProviderId::CLAUDE),
             &mut |_| {},
         )
         .expect("run");
         (store, run, data_dir, work_dir)
     }
 
-    fn alpha_options(data: &TempDirGuard, work: &TempDirGuard, worker: CliKind) -> RunOptions {
+    fn alpha_options(data: &TempDirGuard, work: &TempDirGuard, worker: ProviderId) -> RunOptions {
         RunOptions {
             actor: crate::actor::ActorContext::user(),
             project_root: work.0.clone(),
@@ -8150,7 +8153,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
     fn thinking_never_reaches_the_answer_later_prompts_or_the_parent() {
         const SECRET: &str = "private-chain-of-thought";
         let mut events = vec![AgentEvent::Started {
-            cli: CliKind::Claude,
+            cli: ProviderId::CLAUDE,
             model: None,
             session_id: Some("sess-1".to_owned()),
         }];
@@ -8177,8 +8180,8 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
 
         struct PromptCapture(RefCell<String>);
         impl CliAdapter for PromptCapture {
-            fn kind(&self) -> CliKind {
-                CliKind::Claude
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
             }
             fn run(
                 &self,
@@ -8227,7 +8230,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
     #[test]
     fn context_used_follows_the_last_request_and_resets_with_the_session() {
         let started = AgentEvent::Started {
-            cli: CliKind::Claude,
+            cli: ProviderId::CLAUDE,
             model: None,
             session_id: Some("sess-1".to_owned()),
         };
@@ -8272,9 +8275,9 @@ EOF
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let run = execute_run(
             &store,
-            &crate::adapter::ClaudeAdapter::with_binary(bin),
+            &crate::adapter::ProgramAgent::with_binary(ProviderId::CLAUDE, bin),
             None,
-            &alpha_options(&data_dir, &work_dir, CliKind::Claude),
+            &alpha_options(&data_dir, &work_dir, ProviderId::CLAUDE),
             &mut |_| {},
         )
         .expect("run");

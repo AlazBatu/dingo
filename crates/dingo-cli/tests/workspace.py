@@ -1047,6 +1047,16 @@ def respond(route):
                                           for s in workflow["spec"]["steps"]])],
             workers=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
             key_store=machine["key_store"],
+            provider_names=[
+                dict(id=id, name=name, label=name, env_var=env, same_as=twin, hears=id != "agy")
+                for id, name, env, twin in [
+                    ("claude", "Claude", None, None), ("codex", "Codex", None, None),
+                    ("opencode", "OpenCode", None, None), ("agy", "Antigravity", None, None),
+                    ("claude-oauth", "Claude", None, "claude"), ("antigravity", "Antigravity", None, "agy"),
+                    ("anthropic", "Anthropic", "ANTHROPIC_API_KEY", None), ("openai", "OpenAI", "OPENAI_API_KEY", None),
+                    ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", None), ("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", None),
+                    ("refuseless", "Refuseless", "REFUSELESS_API_KEY", None), ("ollama", "Ollama", None, None)]
+            ],
             provider_modes=[
                 dict(provider="claude", mode="auto", modes=[
                     dict(id="auto", label="Auto", about="Claude checks each step itself."),

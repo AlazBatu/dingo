@@ -67,7 +67,7 @@ impl Endpoint {
         std::env::var(self.env_name())
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| crate::providers::read_provider_api_key(&self.account()))
+            .or_else(|| crate::credentials::read_provider_api_key(&self.account()))
     }
 }
 impl SqliteStore {

@@ -466,7 +466,7 @@ pub fn validate_memory_write(title: &str, body: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{AgentEvent, CliKind};
+    use crate::adapter::{AgentEvent, ProviderId};
     use crate::engine::RunStatus;
     use crate::store::now_ms;
     use crate::workspace::MergePolicy;
@@ -506,7 +506,7 @@ mod tests {
             role_name: "orchestrator".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "Implement OAuth device flow and add tests".to_owned(),
-            worker: CliKind::ClaudeOauth,
+            worker: ProviderId::CLAUDE_OAUTH,
             reviewer: None,
             status,
             merge_policy: MergePolicy::ManualApproval,

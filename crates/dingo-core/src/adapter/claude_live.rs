@@ -2,7 +2,7 @@
 use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, answers, as_base64, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser};
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
 use std::path::PathBuf;

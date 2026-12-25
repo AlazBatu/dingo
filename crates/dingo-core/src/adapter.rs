@@ -1,11 +1,9 @@
 //! CLI adapter boundary, subprocess runners, and normalized agent event protocol.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
@@ -23,108 +21,19 @@ use crate::process::{
     configure_process_group, kill_process_group_immediate, terminate_process_group,
     ChildProcessGroupGuard, DEFAULT_KILL_GRACE,
 };
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
 
 mod acp;
 mod claude_live;
 mod codex_app;
 pub mod kept;
-mod live;
+pub(crate) mod live;
+mod program;
 
-/// Supported coding agent backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CliKind {
-    Claude,
-    #[serde(rename = "opencode")]
-    OpenCode,
-    /// Anthropic Messages API driven with the Claude Code subscription OAuth token.
-    #[serde(rename = "claude-oauth")]
-    ClaudeOauth,
-    /// Google Cloud Code endpoint driven with the Antigravity subscription OAuth token.
-    #[serde(rename = "antigravity")]
-    Antigravity,
-    /// Google's Antigravity CLI (`agy -p --output-format stream-json`), which resolves
-    /// client-side model aliases such as Gemini 4 Neon.
-    #[serde(rename = "agy")]
-    Agy,
-    /// OpenAI Chat Completions API (`OPENAI_API_KEY`).
-    #[serde(rename = "openai")]
-    OpenAi,
-    /// OpenRouter OpenAI-compatible gateway (`OPENROUTER_API_KEY`).
-    #[serde(rename = "openrouter")]
-    OpenRouter,
-    /// DeepSeek OpenAI-compatible API (`DEEPSEEK_API_KEY`).
-    #[serde(rename = "deepseek")]
-    DeepSeek,
-    /// Local Ollama OpenAI-compatible endpoint (`http://127.0.0.1:11434/v1`).
-    #[serde(rename = "ollama")]
-    Ollama,
-    /// Direct Anthropic Messages API using `ANTHROPIC_API_KEY` (no OAuth required).
-    #[serde(rename = "anthropic")]
-    Anthropic,
-    /// Refuseless OpenAI-compatible gateway (`REFUSELESS_API_KEY`).
-    #[serde(rename = "refuseless")]
-    Refuseless,
-    /// OpenAI Codex CLI (`codex exec --json`).
-    #[serde(rename = "codex")]
-    Codex,
-}
+pub use crate::native::NativeAgent;
+pub use program::ProgramAgent;
 
-impl CliKind {
-    /// Returns the executable binary name (or wire name for API-backed backends).
-    pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::OpenCode => "opencode",
-            Self::ClaudeOauth => "claude-oauth",
-            Self::Antigravity => "antigravity",
-            Self::Agy => "agy",
-            Self::OpenAi => "openai",
-            Self::OpenRouter => "openrouter",
-            Self::DeepSeek => "deepseek",
-            Self::Ollama => "ollama",
-            Self::Anthropic => "anthropic",
-            Self::Refuseless => "refuseless",
-            Self::Codex => "codex",
-        }
-    }
-}
-
-impl fmt::Display for CliKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.binary_name())
-    }
-}
-
-/// Error returned when parsing an unknown CLI kind name.
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error(
-    "unsupported backend kind '{0}'; expected one of: claude, opencode, claude-oauth, antigravity, agy, openai, openrouter, deepseek, ollama, anthropic, refuseless, codex"
-)]
-pub struct ParseCliKindError(String);
-
-impl FromStr for CliKind {
-    type Err = ParseCliKindError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "claude" => Ok(Self::Claude),
-            "opencode" | "open-code" => Ok(Self::OpenCode),
-            "claude-oauth" | "claude_oauth" | "claude-subscription" => Ok(Self::ClaudeOauth),
-            "antigravity" | "antigravity-oauth" | "gemini" => Ok(Self::Antigravity),
-            "agy" | "antigravity-cli" => Ok(Self::Agy),
-            "openai" => Ok(Self::OpenAi),
-            "openrouter" | "open-router" => Ok(Self::OpenRouter),
-            "deepseek" | "deep-seek" => Ok(Self::DeepSeek),
-            "ollama" => Ok(Self::Ollama),
-            "anthropic" | "claude-api" => Ok(Self::Anthropic),
-            "refuseless" | "refuse-less" => Ok(Self::Refuseless),
-            "codex" | "codex-cli" => Ok(Self::Codex),
-            other => Err(ParseCliKindError(other.to_owned())),
-        }
-    }
-}
+pub use crate::providers::{ProviderId, UnknownProvider};
 
 /// Semantic `major.minor` version of the serialized `AgentEvent` schema.
 ///
@@ -151,7 +60,8 @@ pub fn is_compatible_schema(client: &str, server: &str) -> bool {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     Started {
-        cli: CliKind,
+        #[serde(deserialize_with = "crate::providers::read_stored")]
+        cli: ProviderId,
         model: Option<String>,
         session_id: Option<String>,
     },
@@ -284,11 +194,7 @@ impl AdapterError {
 
 /// Contract implemented by every coding CLI backend adapter.
 pub trait CliAdapter {
-    fn kind(&self) -> CliKind;
-
-    fn binary_name(&self) -> &'static str {
-        self.kind().binary_name()
-    }
+    fn kind(&self) -> ProviderId;
 
     fn run(
         &self,
@@ -476,7 +382,7 @@ fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'s
 
 /// The folders of pictures that this run may get in a message: its own, the one of a message sent
 /// before the session existed, and those of the sessions it was started from.
-fn attachment_folders(ctx: &crate::tools::ToolRunContext) -> Vec<PathBuf> {
+pub(crate) fn attachment_folders(ctx: &crate::tools::ToolRunContext) -> Vec<PathBuf> {
     let attachments = ctx.data_dir.join("attachments");
     let mut folders = vec![attachments.join("draft"), attachments.join(&ctx.run_id)];
     let db = ctx.data_dir.join("state.db");
@@ -611,19 +517,19 @@ pub(crate) fn opencode_variant(effort: Option<EffortLevel>) -> Option<&'static s
     })
 }
 
-/// Returns the default adapter implementation for the given [`CliKind`].
-pub fn adapter_for(kind: CliKind) -> Box<dyn CliAdapter> {
+/// Returns the default adapter implementation for the given [`ProviderId`].
+pub fn adapter_for(kind: ProviderId) -> Box<dyn CliAdapter> {
     adapter_for_with_model(kind, None)
 }
 
 /// Returns an adapter implementation for `kind`, optionally overriding its target model.
-pub fn adapter_for_with_model(kind: CliKind, model: Option<&str>) -> Box<dyn CliAdapter> {
+pub fn adapter_for_with_model(kind: ProviderId, model: Option<&str>) -> Box<dyn CliAdapter> {
     adapter_for_with_timeouts(kind, model, &TimeoutsConfig::default())
 }
 
 /// Returns an adapter for `kind` with an optional model and configured reasoning effort.
 pub fn adapter_for_with_model_effort(
-    kind: CliKind,
+    kind: ProviderId,
     model: Option<&str>,
     effort: Option<EffortLevel>,
 ) -> Box<dyn CliAdapter> {
@@ -632,7 +538,7 @@ pub fn adapter_for_with_model_effort(
 
 /// Returns an adapter implementation for `kind`, overriding its model and timeout policy.
 pub fn adapter_for_with_timeouts(
-    kind: CliKind,
+    kind: ProviderId,
     model: Option<&str>,
     timeouts: &TimeoutsConfig,
 ) -> Box<dyn CliAdapter> {
@@ -641,89 +547,30 @@ pub fn adapter_for_with_timeouts(
 
 /// Returns an adapter for `kind` with model, configured reasoning `effort` and timeouts.
 ///
-/// `claude`, `agy` (`--effort`), `opencode` (`--variant`), `claude-oauth` (`output_config.effort`)
-/// and `antigravity` (Gemini `thinkingLevel`) honor `effort`. The caller resolves live overrides
-/// (`/effort`, `--effort`), role and default config into this single value.
+/// The caller resolves live overrides (`/effort`, `--effort`), role and default config into the
+/// one `effort`.
 pub fn adapter_for_with_effort(
-    kind: CliKind,
+    kind: ProviderId,
     model: Option<&str>,
     effort: Option<EffortLevel>,
     timeouts: &TimeoutsConfig,
 ) -> Box<dyn CliAdapter> {
-    let clean_model = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(ToOwned::to_owned);
-    let wall = Some(Duration::from_secs(timeouts.agent_wall_secs));
-    let idle =
-        (timeouts.agent_idle_secs > 0).then(|| Duration::from_secs(timeouts.agent_idle_secs));
-
-    match kind {
-        CliKind::Claude => {
-            let mut adapter = ClaudeAdapter::new()
-                .with_timeouts(wall, idle)
-                .with_effort(effort);
-            if let Some(m) = clean_model {
-                adapter = adapter.with_model(m);
-            }
-            Box::new(adapter)
-        }
-        CliKind::OpenCode => {
-            let mut adapter = OpenCodeAdapter::new()
-                .with_timeouts(wall, idle)
-                .with_effort(effort);
-            if let Some(m) = clean_model {
-                adapter = adapter.with_model(m);
-            }
-            Box::new(adapter)
-        }
-        CliKind::ClaudeOauth => Box::new(
-            crate::providers::ClaudeOauthAdapter::with_model(clean_model)
-                .with_effort(effort)
-                .with_timeouts(timeouts.http_connect_secs, timeouts.http_read_secs),
-        ),
-        CliKind::Antigravity => Box::new(
-            crate::providers::AntigravityAdapter::with_model(clean_model)
-                .with_effort(effort)
-                .with_timeouts(timeouts.http_connect_secs, timeouts.http_read_secs),
-        ),
-        CliKind::Agy => {
-            let mut adapter = AgyAdapter::new()
-                .with_timeouts(wall, idle)
-                .with_effort(effort);
-            if let Some(m) = clean_model {
-                adapter = adapter.with_model(m);
-            }
-            Box::new(adapter)
-        }
-        CliKind::OpenAi
-        | CliKind::OpenRouter
-        | CliKind::DeepSeek
-        | CliKind::Ollama
-        | CliKind::Refuseless => Box::new(
-            crate::openai_compat::OpenAiCompatAdapter::for_kind(kind, clean_model.as_deref())
-                .with_effort(effort)
-                .with_timeouts(timeouts.http_connect_secs, timeouts.http_read_secs),
-        ),
-        CliKind::Anthropic => Box::new(
-            crate::providers::ClaudeOauthAdapter::with_api_key_model(clean_model)
-                .with_effort(effort)
-                .with_timeouts(timeouts.http_connect_secs, timeouts.http_read_secs),
-        ),
-        CliKind::Codex => {
-            let mut adapter = CodexAdapter::new().with_timeouts(wall, idle);
-            adapter.effort = effort;
-            if let Some(m) = clean_model {
-                adapter = adapter.with_model(m);
-            }
-            Box::new(adapter)
-        }
+    if kind.provider().program().is_none() {
+        return Box::new(NativeAgent::new(kind, model, timeouts).with_effort(effort));
     }
+    let agent = ProgramAgent::new(kind).with_effort(effort).with_timeouts(
+        Some(Duration::from_secs(timeouts.agent_wall_secs)),
+        (timeouts.agent_idle_secs > 0).then(|| Duration::from_secs(timeouts.agent_idle_secs)),
+    );
+    Box::new(match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(model) => agent.with_model(model),
+        None => agent,
+    })
 }
 
 fn agent_command(binary: &str) -> Result<Command, AdapterError> {
     let program = crate::cli_shims::resolve_cli_binary(binary);
-    if program == std::path::Path::new(binary) && crate::cli_shims::SHIMMED_CLIS.contains(&binary) {
+    if program == std::path::Path::new(binary) && crate::cli_shims::is_shimmed(binary) {
         return Err(AdapterError::SpawnFailed {
             binary: binary.to_owned(),
             source: std::io::Error::new(
@@ -895,387 +742,6 @@ fn approve_cli(
     }
 }
 
-/// Adapter for Claude Code (`claude -p --output-format stream-json --verbose`).
-///
-/// **Security note:** External CLIs (`claude`, `opencode`, `agy`) manage their own built-in
-/// tool execution and do **not** enforce Dingo's `.dingo/permissions.toml` `deny_bash` or
-/// `deny_paths` rules. Use native API adapters (`claude-oauth`, `antigravity`) when strict
-/// Dingo tool-policy enforcement is required.
-#[derive(Debug, Clone)]
-pub struct ClaudeAdapter {
-    binary_override: Option<PathBuf>,
-    model_override: Option<String>,
-    effort: Option<EffortLevel>,
-    wall_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-}
-
-impl Default for ClaudeAdapter {
-    fn default() -> Self {
-        let t = TimeoutsConfig::default();
-        Self {
-            binary_override: None,
-            model_override: None,
-            effort: None,
-            wall_timeout: Some(Duration::from_secs(t.agent_wall_secs)),
-            idle_timeout: Some(Duration::from_secs(t.agent_idle_secs)),
-        }
-    }
-}
-
-impl ClaudeAdapter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_binary(binary: PathBuf) -> Self {
-        Self {
-            binary_override: Some(binary),
-            ..Self::default()
-        }
-    }
-
-    /// Sets the configured reasoning effort (`None` keeps the CLI default).
-    pub fn with_effort(mut self, effort: Option<EffortLevel>) -> Self {
-        self.effort = effort;
-        self
-    }
-
-    pub fn with_model(mut self, model: String) -> Self {
-        self.model_override = Some(model);
-        self
-    }
-
-    pub fn with_timeouts(mut self, wall: Option<Duration>, idle: Option<Duration>) -> Self {
-        self.wall_timeout = wall;
-        self.idle_timeout = idle;
-        self
-    }
-
-    fn binary(&self) -> &str {
-        self.binary_override
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("claude")
-    }
-}
-
-impl CliAdapter for ClaudeAdapter {
-    fn kind(&self) -> CliKind {
-        CliKind::Claude
-    }
-
-    fn run(
-        &self,
-        request: &AdapterRequest,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        self.run_with_session(request, None, on_event)
-    }
-
-    fn run_with_session(
-        &self,
-        request: &AdapterRequest,
-        resume_session_id: Option<&str>,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
-        let mut belongings = kept::Belongings::default();
-        let tools = delegate_session_server(&request.working_dir);
-        let has_tools = tools.is_some();
-        if let Some((registration, server)) = tools {
-            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
-            belongings.tools = registration;
-        }
-        let context = crate::tools::current_run_context();
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
-
-        let held_back = held_back_for_run(CliKind::Claude, &request.working_dir);
-        let mut cmd = agent_command(self.binary())?;
-        let mode = live::mode(CliKind::Claude);
-        let session = session_to_resume(resume_session_id);
-        cmd.arg("-p")
-            .args(["--input-format", "stream-json"])
-            .args(["--output-format", "stream-json"])
-            .arg("--verbose")
-            .arg("--include-partial-messages")
-            .args(["--permission-prompt-tool", "stdio"])
-            .args(["--permission-mode", claude_live::flag(mode)])
-            .arg("--mcp-config")
-            .arg(&mcp_json)
-            .arg("--settings")
-            .arg(claude_run_settings(
-                held_back.as_ref(),
-                &request.working_dir,
-                &readable,
-                claude_live::always_asks(mode),
-            ));
-        if mode == Mode::Full {
-            cmd.arg("--allow-dangerously-skip-permissions");
-        }
-        // Claude loads the servers of the user, their plugins and their account itself. Those of the
-        // repository need an approval of their own, and come with it from Dingo.
-        let above = request.working_dir.ancestors();
-        if held_back.is_none() && above.into_iter().any(|dir| dir.join(".mcp.json").exists()) {
-            cmd.arg("--strict-mcp-config");
-        }
-        let mut instructions: Vec<String> = request.role_instructions.iter().cloned().collect();
-        if held_back.is_some() {
-            instructions.extend(leave_out_claude_repo_settings(
-                &mut cmd,
-                &request.working_dir,
-            ));
-        }
-
-        if let Some(ctx) = context {
-            if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.actor.delegate_only) {
-                cmd.arg(flag).arg(tools);
-            }
-            if has_tools {
-                // Dingo's own gate checks each of these calls.
-                cmd.arg("--allowedTools")
-                    .arg(format!("mcp__{DELEGATE_SESSION_SERVER}"));
-            }
-        }
-        if let Some(ref model) = self.model_override {
-            cmd.arg("--model").arg(model);
-        }
-
-        if let Some(level) = effort_cli_arg(self.effort) {
-            cmd.arg("--effort").arg(level);
-        }
-
-        if let Some(session) = &session {
-            cmd.arg("--resume").arg(session);
-        }
-
-        let instructions = instructions.join("\n\n");
-        let instructions = instructions.trim();
-        if cfg!(windows) || instructions.len() > MAX_ARGUMENT_BYTES {
-            if !instructions.is_empty() {
-                let file = InstructionFile::write(instructions)?;
-                cmd.arg("--append-system-prompt-file").arg(&file.0);
-                belongings.file = Some(file);
-            }
-        } else if !instructions.is_empty() {
-            cmd.arg("--append-system-prompt").arg(instructions);
-        }
-
-        cmd.current_dir(&request.working_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let ask = live::Ask {
-            pictures: live::pictures(&request.prompt, &readable),
-            prompt: request.prompt.clone(),
-            mode,
-            model: self.model_override.clone(),
-            effort: None,
-        };
-        let turn = claude_live::Turn::new(request.working_dir.clone(), mode, ask.model.clone());
-        let limits = Limits {
-            wall: self.wall_timeout,
-            idle: self.idle_timeout,
-        };
-        converse(
-            (CliKind::Claude, self.binary()),
-            session.as_deref(),
-            cmd,
-            belongings,
-            Box::new(turn),
-            ask,
-            limits,
-            on_event,
-        )
-    }
-}
-
-/// Adapter for OpenCode (`opencode run --format json`).
-///
-/// **Security note:** External CLIs (`claude`, `opencode`, `agy`) manage their own built-in
-/// tool execution and do **not** enforce Dingo's `.dingo/permissions.toml` `deny_bash` or
-/// `deny_paths` rules. Use native API adapters (`claude-oauth`, `antigravity`) when strict
-/// Dingo tool-policy enforcement is required.
-#[derive(Debug, Clone)]
-pub struct OpenCodeAdapter {
-    binary_override: Option<PathBuf>,
-    model_override: Option<String>,
-    effort: Option<EffortLevel>,
-    home_override: Option<PathBuf>,
-    wall_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-}
-
-impl Default for OpenCodeAdapter {
-    fn default() -> Self {
-        let t = TimeoutsConfig::default();
-        Self {
-            binary_override: None,
-            model_override: None,
-            effort: None,
-            home_override: None,
-            wall_timeout: Some(Duration::from_secs(t.agent_wall_secs)),
-            idle_timeout: Some(Duration::from_secs(t.agent_idle_secs)),
-        }
-    }
-}
-
-impl OpenCodeAdapter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_binary(binary: PathBuf) -> Self {
-        Self {
-            binary_override: Some(binary),
-            ..Self::default()
-        }
-    }
-
-    pub fn with_model(mut self, model: String) -> Self {
-        self.model_override = Some(model);
-        self
-    }
-
-    /// Sets the reasoning effort, appended to `--model` as `#variant` when a model is set.
-    pub fn with_effort(mut self, effort: Option<EffortLevel>) -> Self {
-        self.effort = effort;
-        self
-    }
-
-    /// Overrides the home directory used to read `~/.cache/opencode/models.json`.
-    pub fn with_home(mut self, home: PathBuf) -> Self {
-        self.home_override = Some(home);
-        self
-    }
-
-    pub fn with_timeouts(mut self, wall: Option<Duration>, idle: Option<Duration>) -> Self {
-        self.wall_timeout = wall;
-        self.idle_timeout = idle;
-        self
-    }
-
-    fn binary(&self) -> &str {
-        self.binary_override
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("opencode")
-    }
-
-    fn resolve_model_arg(&self, model: &str) -> crate::config::OpencodeVariantResolution {
-        match self.home_override.as_deref() {
-            Some(home) => {
-                crate::config::resolve_opencode_variant_with_home(Some(home), model, self.effort)
-            }
-            None => crate::config::resolve_opencode_variant(model, self.effort),
-        }
-    }
-}
-
-impl CliAdapter for OpenCodeAdapter {
-    fn kind(&self) -> CliKind {
-        CliKind::OpenCode
-    }
-
-    fn preflight_notices(&self) -> Vec<String> {
-        let Some(model) = self.model_override.as_deref() else {
-            return Vec::new();
-        };
-        self.resolve_model_arg(model).warning.into_iter().collect()
-    }
-
-    fn run(
-        &self,
-        request: &AdapterRequest,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        self.run_with_session(request, None, on_event)
-    }
-
-    fn run_with_session(
-        &self,
-        request: &AdapterRequest,
-        resume_session_id: Option<&str>,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
-        let mut belongings = kept::Belongings::default();
-        if let Some((registration, server)) = delegate_session_server(&request.working_dir) {
-            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
-            belongings.tools = registration;
-        }
-        let context = crate::tools::current_run_context();
-        let mode = live::mode(CliKind::OpenCode);
-        let held_back = held_back_for_run(CliKind::OpenCode, &request.working_dir);
-        let mut rules = held_back.as_ref().map_or_else(Vec::new, |held| {
-            held.rules
-                .opencode_permissions(mode == Mode::Plan, mode == Mode::Auto)
-        });
-        if matches!(mode, Mode::Plan | Mode::Ask) {
-            // OpenCode asks about nothing by itself, and its plan agent runs any command.
-            rules.splice(0..0, opencode_asks_first());
-        }
-        // OpenCode puts each skill it may use into every request, with its full description.
-        if let Some(ctx) = crate::tools::current_run_context() {
-            let off = crate::skills::switched_off_skills(Some(&ctx.data_dir), &ctx.project_root);
-            rules.extend(off.into_iter().map(
-                |name| serde_json::json!({"action": "skill", "resource": name, "effect": "deny"}),
-            ));
-        }
-        let mut cmd = agent_command(self.binary())?;
-        cmd.current_dir(&request.working_dir).arg("acp").env(
-            "OPENCODE_CONFIG_CONTENT",
-            opencode_runtime_config(
-                std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
-                crate::tools::current_run_context().is_some_and(|ctx| ctx.actor.delegate_only),
-                &mcp_servers,
-                rules,
-            ),
-        );
-        if held_back.is_some() {
-            leave_out_opencode_repo_settings(&mut cmd);
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        let mut ask = live::Ask {
-            pictures: live::pictures(&request.prompt, &readable),
-            prompt: request.prompt.clone(),
-            mode,
-            model: None,
-            effort: None,
-        };
-        if let Some(model) = &self.model_override {
-            let resolution = self.resolve_model_arg(model);
-            let (model, variant) = match resolution.model_arg.split_once('#') {
-                Some((model, variant)) => (model, Some(variant.to_owned())),
-                None => (resolution.model_arg.as_str(), None),
-            };
-            ask.model = Some(model.to_owned());
-            ask.effort = variant;
-        }
-        let mut turn = acp::Turn::new(CliKind::OpenCode, request.working_dir.clone(), ask.clone());
-        turn.instructions = request.role_instructions.clone();
-        let session = session_to_resume(resume_session_id);
-        turn.resume.clone_from(&session);
-        let limits = Limits {
-            wall: self.wall_timeout,
-            idle: self.idle_timeout,
-        };
-        converse(
-            (CliKind::OpenCode, self.binary()),
-            session.as_deref(),
-            cmd,
-            belongings,
-            Box::new(turn),
-            ask,
-            limits,
-            on_event,
-        )
-    }
-}
-
 /// Rules that make OpenCode ask about every tool, except those that only read or are Dingo's.
 fn opencode_asks_first() -> Vec<Value> {
     const FREE: [&str; 10] = [
@@ -1299,198 +765,6 @@ fn session_to_resume(id: Option<&str>) -> Option<String> {
     id.map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-}
-
-/// Adapter for Google's Antigravity CLI
-/// (`agy -p --output-format stream-json [--model M] [--conversation ID]`).
-///
-/// **Security note:** External CLIs (`claude`, `opencode`, `agy`) manage their own built-in
-/// tool execution and do **not** enforce Dingo's `.dingo/permissions.toml` `deny_bash` or
-/// `deny_paths` rules. Use native API adapters (`claude-oauth`, `antigravity`) when strict
-/// Dingo tool-policy enforcement is required.
-#[derive(Debug, Clone)]
-pub struct AgyAdapter {
-    binary_override: Option<PathBuf>,
-    model_override: Option<String>,
-    effort: Option<EffortLevel>,
-    wall_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-}
-
-impl Default for AgyAdapter {
-    fn default() -> Self {
-        let t = TimeoutsConfig::default();
-        Self {
-            binary_override: None,
-            model_override: None,
-            effort: None,
-            wall_timeout: Some(Duration::from_secs(t.agent_wall_secs)),
-            idle_timeout: Some(Duration::from_secs(t.agent_idle_secs)),
-        }
-    }
-}
-
-impl AgyAdapter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_binary(binary: PathBuf) -> Self {
-        Self {
-            binary_override: Some(binary),
-            ..Self::default()
-        }
-    }
-
-    /// Sets the configured reasoning effort (`None` keeps the CLI default).
-    pub fn with_effort(mut self, effort: Option<EffortLevel>) -> Self {
-        self.effort = effort;
-        self
-    }
-
-    pub fn with_model(mut self, model: String) -> Self {
-        self.model_override = Some(model);
-        self
-    }
-
-    pub fn with_timeouts(mut self, wall: Option<Duration>, idle: Option<Duration>) -> Self {
-        self.wall_timeout = wall;
-        self.idle_timeout = idle;
-        self
-    }
-
-    fn binary(&self) -> &str {
-        self.binary_override
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("agy")
-    }
-}
-
-impl CliAdapter for AgyAdapter {
-    fn kind(&self) -> CliKind {
-        CliKind::Agy
-    }
-
-    fn run(
-        &self,
-        request: &AdapterRequest,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        self.run_with_session(request, None, on_event)
-    }
-
-    fn run_with_session(
-        &self,
-        request: &AdapterRequest,
-        resume_session_id: Option<&str>,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        // agy runs the repository's hooks, MCP servers and plugins without asking when it
-        // prints, and neither an option, a setting nor its trust list stops that.
-        let held_back = held_back_for_run(CliKind::Agy, &request.working_dir);
-        if let Some(held) = held_back.filter(HeldBack::is_noticeable) {
-            return Err(AdapterError::NotApproved(held.notice()));
-        }
-        let context = crate::tools::current_run_context();
-        let mode = live::mode(CliKind::Agy);
-        let mut servers = runnable_mcp_servers(&request.working_dir);
-        let mut belongings = kept::Belongings::default();
-        if let Some((registration, server)) = delegate_session_server(&request.working_dir) {
-            servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
-            belongings.tools = registration;
-        }
-        let mut cmd = agent_command(self.binary())?;
-        cmd.arg("acp")
-            .current_dir(&request.working_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        let ask = live::Ask {
-            pictures: live::pictures(&request.prompt, &readable),
-            prompt: request.prompt.clone(),
-            mode,
-            model: self.model_override.clone(),
-            effort: effort_cli_arg(self.effort).map(str::to_owned),
-        };
-        let mut turn = acp::Turn::new(CliKind::Agy, request.working_dir.clone(), ask.clone());
-        turn.instructions = request.role_instructions.clone();
-        let session = session_to_resume(resume_session_id);
-        turn.resume.clone_from(&session);
-        turn.servers = servers;
-        let limits = Limits {
-            wall: self.wall_timeout,
-            idle: self.idle_timeout,
-        };
-        converse(
-            (CliKind::Agy, self.binary()),
-            session.as_deref(),
-            cmd,
-            belongings,
-            Box::new(turn),
-            ask,
-            limits,
-            on_event,
-        )
-    }
-}
-
-/// Codex app-server for interactive daemon turns, exec for unattended and read-only runs.
-#[derive(Debug, Clone)]
-pub struct CodexAdapter {
-    binary_override: Option<PathBuf>,
-    model_override: Option<String>,
-    effort: Option<EffortLevel>,
-    wall_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-}
-
-impl Default for CodexAdapter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CodexAdapter {
-    pub fn new() -> Self {
-        Self {
-            binary_override: None,
-            model_override: None,
-            effort: None,
-            wall_timeout: None,
-            idle_timeout: None,
-        }
-    }
-
-    pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
-        Self {
-            binary_override: Some(binary.into()),
-            model_override: None,
-            effort: None,
-            wall_timeout: None,
-            idle_timeout: None,
-        }
-    }
-
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        let m = model.into();
-        let trimmed = m.trim();
-        self.model_override = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        self
-    }
-
-    pub fn with_timeouts(mut self, wall: Option<Duration>, idle: Option<Duration>) -> Self {
-        self.wall_timeout = wall;
-        self.idle_timeout = idle;
-        self
-    }
-
-    fn binary(&self) -> &str {
-        self.binary_override
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("codex")
-    }
 }
 
 // Only these turn-scoped MCP operations delegate their permission checks to Dingo.
@@ -1553,202 +827,6 @@ fn check_codex_profile(
     }
 }
 
-impl CliAdapter for CodexAdapter {
-    fn kind(&self) -> CliKind {
-        CliKind::Codex
-    }
-
-    fn run(
-        &self,
-        request: &AdapterRequest,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        self.run_with_session(request, None, on_event)
-    }
-
-    fn run_with_session(
-        &self,
-        request: &AdapterRequest,
-        resume_session_id: Option<&str>,
-        on_event: &mut dyn FnMut(AgentEvent),
-    ) -> Result<(), AdapterError> {
-        let mut prompt = request.prompt.clone();
-        let resume_session_id = resume_session_id.map(str::trim).filter(|s| !s.is_empty());
-        let instructions = request
-            .role_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let ctx = crate::tools::current_run_context();
-        let read_only = ctx
-            .as_ref()
-            .is_some_and(|c| cli_mode(c) == PermissionMode::ReadOnly);
-
-        let delegate_only = ctx.as_ref().is_some_and(|c| c.actor.delegate_only);
-        let is_live = ctx.as_ref().is_some_and(|c| c.approval_handler.is_some());
-        let mode = match live::mode(CliKind::Codex) {
-            // Without the user nothing but the sandbox can judge a command.
-            Mode::Ask if !is_live => Mode::Edits,
-            mode => mode,
-        };
-        let mut cmd = agent_command(self.binary())?;
-        cmd.current_dir(&request.working_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Codex refuses a folder it reaches through a link.
-        let working_dir = std::fs::canonicalize(&request.working_dir)
-            .unwrap_or_else(|_| request.working_dir.clone());
-        #[cfg(target_os = "macos")]
-        if let Some(context) = &ctx {
-            cmd.current_dir(&working_dir);
-            let may_write = matches!(mode, Mode::Edits | Mode::Auto);
-            let build_cache = crate::workspace::shared_cargo_target_dir(
-                &context.project_root,
-                &request.working_dir,
-            );
-            let profile = crate::sandbox::codex_profile(&context.data_dir, may_write, build_cache)
-                .map_err(AdapterError::ExecutionFailed)?;
-            let servers = crate::sandbox::codex_guarded_servers(&context.data_dir)
-                .map_err(AdapterError::ExecutionFailed)?;
-            // With full access Codex has no sandbox of its own, and runs in Dingo's instead.
-            let own =
-                (mode != Mode::Full || !is_live).then_some(profile.into_iter().chain(servers));
-            for value in own.into_iter().flatten() {
-                cmd.arg("-c").arg(value);
-            }
-        }
-        let held_back = held_back_for_run(CliKind::Codex, &request.working_dir);
-        set_codex_trust(&mut cmd, &request.working_dir, held_back.is_none());
-        if let Some(text) = held_back.and_then(|_| codex_overrides(&request.working_dir)) {
-            prompt = format!(
-                "Follow these files instead of the AGENTS.md in the same folder:\n{text}\n\n{prompt}"
-            );
-        }
-
-        if let Some(context) = ctx.as_ref().filter(|_| is_live) {
-            let scope = crate::session_tools::register(context, &request.working_dir)
-                .or_else(|| crate::session_tools::register_board(context, &request.working_dir))
-                .or_else(|| crate::session_tools::register_browser(context, &request.working_dir));
-            if cfg!(target_os = "macos") && mode != Mode::Full {
-                // Otherwise a command gets no network, even when the user allows it.
-                cmd.args(["-c", "features.exec_permission_approvals=true"]);
-                prompt = format!("{CODEX_NETWORK}\n\n{prompt}");
-            }
-            cmd.arg("app-server");
-            if let Some(scope) = &scope {
-                cmd.arg("-c").arg(codex_session_config(
-                    &std::env::current_exe()?,
-                    &crate::server::socket_path(&context.data_dir),
-                    &scope.0,
-                    crate::browser::available(context),
-                ));
-                if !scope.0.starts_with("board-") && !scope.0.starts_with("browser-") {
-                    prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
-                }
-            }
-            let ask = live::Ask {
-                pictures: live::pictures(&request.prompt, &attachment_folders(context)),
-                prompt,
-                mode,
-                model: self.model_override.clone(),
-                effort: self.effort.map(|effort| effort.as_str().to_owned()),
-            };
-            let folder = if cfg!(target_os = "macos") {
-                &working_dir
-            } else {
-                &request.working_dir
-            };
-            let turn = codex_app::Turn::new(folder, resume_session_id, instructions, ask.clone());
-            let belongings = kept::Belongings {
-                tools: scope,
-                file: None,
-            };
-            let limits = Limits {
-                wall: self.wall_timeout,
-                idle: self.idle_timeout,
-            };
-            return converse(
-                (CliKind::Codex, self.binary()),
-                resume_session_id,
-                cmd,
-                belongings,
-                Box::new(turn),
-                ask,
-                limits,
-                on_event,
-            );
-        }
-
-        // The read-only sandbox blocks `dingo dispatch` from the shell, so delegate-only
-        // Alpha delegates through the daemon-less MCP endpoint instead.
-        let _delegate_session = ctx
-            .as_ref()
-            .filter(|c| c.actor.delegate_only)
-            .and_then(|c| delegate_endpoint(c, &std::env::current_exe().ok()?, &request.working_dir))
-            .map(|(registration, server)| {
-                cmd.arg("-c").arg(codex_delegate_config(&server));
-                prompt = format!("For delegation use the {DELEGATE_SESSION_SERVER} MCP tools spawn_subagent and read_subagent; the shell is read-only.\n\n{prompt}");
-                registration
-            });
-        #[cfg(target_os = "macos")]
-        if let Some(context) = &ctx {
-            check_codex_profile(self.binary(), &context.data_dir, &request.working_dir)?;
-        }
-        // Nobody can answer a question here, so Codex refuses what it would ask about. The
-        // settings of the user may name a model to answer instead.
-        cmd.args(["-c", "approvals_reviewer=\"user\""])
-            .args(["exec", "--json"]);
-        // This older setting would replace the profile from above.
-        if !crate::sandbox::needs_database_guard() {
-            cmd.arg("--sandbox").arg(if read_only || delegate_only {
-                "read-only"
-            } else {
-                "workspace-write"
-            });
-        }
-        if let Some(effort) = self.effort {
-            cmd.arg("-c")
-                .arg(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
-        }
-        if let Some(ref model) = self.model_override {
-            cmd.arg("--model").arg(model);
-        }
-        if let Some(text) = instructions {
-            // Codex keeps developer instructions with the thread, also when it compacts it.
-            // Text in the prompt would go out again with every turn.
-            if text.len() <= MAX_ARGUMENT_BYTES {
-                cmd.arg("-c").arg(format!(
-                    "developer_instructions={}",
-                    serde_json::json!(text)
-                ));
-            } else if resume_session_id.is_none() {
-                prompt = format!("{text}\n\n{prompt}");
-            }
-        }
-        if let Some(sid) = resume_session_id {
-            cmd.arg("resume").arg(sid);
-        }
-        // `-` makes Codex read the prompt from stdin.
-        cmd.arg("-");
-
-        run_streaming_command_with_timeouts(
-            self.binary(),
-            cmd,
-            &prompt,
-            self.wall_timeout,
-            self.idle_timeout,
-            parse_codex_line,
-            &mut |mut event| {
-                if let AgentEvent::Started { model, .. } = &mut event {
-                    model.clone_from(&self.model_override);
-                }
-                on_event(event);
-            },
-        )
-    }
-}
-
 /// Parses a single JSONL line emitted by `codex exec --json`.
 pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
     let trimmed = line.trim();
@@ -1767,7 +845,7 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             events.push(AgentEvent::Started {
-                cli: CliKind::Codex,
+                cli: ProviderId::CODEX,
                 model: None,
                 session_id: sid,
             });
@@ -2161,7 +1239,7 @@ fn ended_early(
 /// does not run yet, or was started in a way that no longer fits.
 #[allow(clippy::too_many_arguments)]
 fn converse(
-    (cli, binary): (CliKind, &str),
+    (cli, binary): (ProviderId, &str),
     conversation: Option<&str>,
     cmd: Command,
     belongings: kept::Belongings,
@@ -2322,6 +1400,19 @@ fn start_cli(
     kept::Process::watch(guard, workspace_root)
 }
 
+/// Puts what the user wrote to a working agent into the chat.
+pub(crate) fn show_as_the_users(ctx: &crate::tools::ToolRunContext, text: &str) {
+    let Ok(store) = crate::store::SqliteStore::open(&ctx.data_dir.join("state.db")) else {
+        return;
+    };
+    let event = AgentEvent::TextDelta {
+        text: text.to_owned(),
+    };
+    if let Ok(seq) = store.next_event_seq(&ctx.run_id) {
+        let _ = store.append_event(&ctx.run_id, seq, "user", &event);
+    }
+}
+
 /// Gives the agent what the user wrote since it began. A CLI that cannot take it now gets it with
 /// its next turn, which starts right after this one.
 fn pass_on_what_the_user_adds(turn: &mut dyn live::Dialog) {
@@ -2330,13 +1421,7 @@ fn pass_on_what_the_user_adds(turn: &mut dyn live::Dialog) {
     };
     for message in crate::inbox::take_from_user(&ctx.data_dir, &ctx.run_id) {
         if turn.add(&message.body) {
-            let Ok(store) = crate::store::SqliteStore::open(&ctx.data_dir.join("state.db")) else {
-                continue;
-            };
-            let event = AgentEvent::TextDelta { text: message.body };
-            if let Ok(seq) = store.next_event_seq(&ctx.run_id) {
-                let _ = store.append_event(&ctx.run_id, seq, "user", &event);
-            }
+            show_as_the_users(&ctx, &message.body);
         } else {
             let now = crate::clock::now_ms();
             let _ = crate::inbox::enqueue_message_with_status(
@@ -2700,7 +1785,7 @@ fn parse_claude_line_inner(val: &Value, include_usage: bool) -> Vec<AgentEvent> 
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
                 vec![AgentEvent::Started {
-                    cli: CliKind::Claude,
+                    cli: ProviderId::CLAUDE,
                     model,
                     session_id,
                 }]
@@ -2891,7 +1976,7 @@ mod tests {
             (
                 r#"{"type":"started","cli":"claude","model":"opus","session_id":"s1"}"#,
                 E::Started {
-                    cli: super::CliKind::Claude,
+                    cli: super::ProviderId::CLAUDE,
                     model: Some("opus".into()),
                     session_id: Some("s1".into()),
                 },
@@ -2899,7 +1984,7 @@ mod tests {
             (
                 r#"{"type":"started","cli":"claude","model":null,"session_id":null}"#,
                 E::Started {
-                    cli: super::CliKind::Claude,
+                    cli: super::ProviderId::CLAUDE,
                     model: None,
                     session_id: None,
                 },
@@ -2996,7 +2081,7 @@ mod tests {
 
     #[cfg(unix)]
     fn recorded_args_with_opencode(
-        adapter_kind: CliKind,
+        adapter_kind: ProviderId,
         effort: Option<EffortLevel>,
         opencode_model: &str,
         opencode_home: Option<&std::path::Path>,
@@ -3024,14 +2109,14 @@ mod tests {
         };
         // The fake CLI emits no stream-json; only the recorded argv matters here.
         let _ = match adapter_kind {
-            CliKind::Claude => ClaudeAdapter::with_binary(bin.clone())
+            ProviderId::CLAUDE => ProgramAgent::with_binary(ProviderId::CLAUDE, bin.clone())
                 .with_effort(effort)
                 .run(&req, &mut |_| {}),
-            CliKind::Agy => AgyAdapter::with_binary(bin.clone())
+            ProviderId::AGY => ProgramAgent::with_binary(ProviderId::AGY, bin.clone())
                 .with_effort(effort)
                 .run(&req, &mut |_| {}),
-            CliKind::OpenCode => {
-                let mut adapter = OpenCodeAdapter::with_binary(bin.clone())
+            ProviderId::OPENCODE => {
+                let mut adapter = ProgramAgent::with_binary(ProviderId::OPENCODE, bin.clone())
                     .with_model(opencode_model.to_owned())
                     .with_effort(effort);
                 if let Some(home) = opencode_home {
@@ -3039,10 +2124,10 @@ mod tests {
                 }
                 adapter.run(&req, &mut |_| {})
             }
-            CliKind::Codex => {
-                let mut adapter =
-                    CodexAdapter::with_binary(bin.clone()).with_model("gpt-6.3-astra");
-                adapter.effort = effort;
+            ProviderId::CODEX => {
+                let mut adapter = ProgramAgent::with_binary(ProviderId::CODEX, bin.clone())
+                    .with_model("gpt-6.3-astra");
+                adapter = adapter.with_effort(effort);
                 adapter.run_with_session(&req, Some("session-id"), &mut |_| {})
             }
             other => panic!("unsupported {other}"),
@@ -3053,7 +2138,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn recorded_args(adapter_kind: CliKind, effort: Option<EffortLevel>) -> String {
+    fn recorded_args(adapter_kind: ProviderId, effort: Option<EffortLevel>) -> String {
         recorded_args_with_opencode(adapter_kind, effort, "opencode/test-model", None)
     }
 
@@ -3127,14 +2212,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_resume_receives_session_model_and_optional_effort() {
-        let args = recorded_args(CliKind::Codex, Some(EffortLevel::High));
+        let args = recorded_args(ProviderId::CODEX, Some(EffortLevel::High));
         assert!(
             args.contains(
                 "-c\nmodel_reasoning_effort=\"high\"\n--model\ngpt-6.3-astra\nresume\nsession-id"
             ),
             "{args}"
         );
-        assert!(!recorded_args(CliKind::Codex, None).contains("model_reasoning_effort"));
+        assert!(!recorded_args(ProviderId::CODEX, None).contains("model_reasoning_effort"));
     }
 
     #[test]
@@ -3142,7 +2227,7 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
         write_opencode_models_cache(&home);
-        let adapter = OpenCodeAdapter::new()
+        let adapter = ProgramAgent::new(ProviderId::OPENCODE)
             .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
             .with_effort(Some(EffortLevel::Medium))
             .with_home(home.clone());
@@ -3164,7 +2249,7 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-home-{}", uuid::Uuid::new_v4()));
         write_opencode_models_cache(&home);
-        let adapter = OpenCodeAdapter::new()
+        let adapter = ProgramAgent::new(ProviderId::OPENCODE)
             .with_model("opencode-go/deepseek-v4.1-flash#low".to_owned())
             .with_effort(Some(EffortLevel::Medium))
             .with_home(home.clone());
@@ -3182,7 +2267,7 @@ mod tests {
         let home =
             std::env::temp_dir().join(format!("dingo-opencode-empty-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
-        let adapter = OpenCodeAdapter::new()
+        let adapter = ProgramAgent::new(ProviderId::OPENCODE)
             .with_model("opencode-go/deepseek-v4.1-flash".to_owned())
             .with_effort(Some(EffortLevel::Medium))
             .with_home(home.clone());
@@ -3371,9 +2456,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn claude_gets_the_configured_effort_flag() {
-        let with = recorded_args(CliKind::Claude, Some(EffortLevel::XHigh));
+        let with = recorded_args(ProviderId::CLAUDE, Some(EffortLevel::XHigh));
         assert!(with.contains("--effort\nxhigh\n"), "{with}");
-        let without = recorded_args(CliKind::Claude, None);
+        let without = recorded_args(ProviderId::CLAUDE, None);
         assert!(!without.contains("--effort"), "{without}");
     }
     use super::*;
@@ -3381,23 +2466,23 @@ mod tests {
     #[test]
     fn new_provider_kinds_parse_and_codex_jsonl_parses() {
         for (name, expected) in [
-            ("openai", CliKind::OpenAi),
-            ("openrouter", CliKind::OpenRouter),
-            ("deepseek", CliKind::DeepSeek),
-            ("ollama", CliKind::Ollama),
-            ("anthropic", CliKind::Anthropic),
-            ("claude-api", CliKind::Anthropic),
-            ("refuseless", CliKind::Refuseless),
-            ("refuse-less", CliKind::Refuseless),
-            ("codex", CliKind::Codex),
+            ("openai", ProviderId::OPENAI),
+            ("openrouter", ProviderId::OPENROUTER),
+            ("deepseek", ProviderId::DEEPSEEK),
+            ("ollama", ProviderId::OLLAMA),
+            ("anthropic", ProviderId::ANTHROPIC),
+            ("claude-api", ProviderId::ANTHROPIC),
+            ("refuseless", ProviderId::REFUSELESS),
+            ("refuse-less", ProviderId::REFUSELESS),
+            ("codex", ProviderId::CODEX),
         ] {
-            assert_eq!(name.parse::<CliKind>(), Ok(expected));
+            assert_eq!(name.parse::<ProviderId>(), Ok(expected));
         }
 
         let started = parse_codex_line(r#"{"type":"thread.started","thread_id":"th_123"}"#);
         assert!(matches!(
             started.first(),
-            Some(AgentEvent::Started { cli: CliKind::Codex, session_id: Some(s), .. }) if s == "th_123"
+            Some(AgentEvent::Started { cli: ProviderId::CODEX, session_id: Some(s), .. }) if s == "th_123"
         ));
 
         let msg = parse_codex_line(
@@ -3440,7 +2525,7 @@ mod tests {
     fn agent_event_round_trip_serialization() {
         let events = vec![
             AgentEvent::Started {
-                cli: CliKind::Claude,
+                cli: ProviderId::CLAUDE,
                 model: Some("sonnet".to_owned()),
                 session_id: Some("sess_abc".to_owned()),
             },
@@ -3480,12 +2565,12 @@ mod tests {
 
     #[test]
     fn cli_kind_display_and_parse() {
-        assert_eq!(CliKind::Claude.to_string(), "claude");
-        assert_eq!(CliKind::OpenCode.to_string(), "opencode");
-        assert_eq!("claude".parse::<CliKind>(), Ok(CliKind::Claude));
-        assert_eq!("opencode".parse::<CliKind>(), Ok(CliKind::OpenCode));
-        assert_eq!("gemini".parse::<CliKind>(), Ok(CliKind::Antigravity));
-        assert!("unknown".parse::<CliKind>().is_err());
+        assert_eq!(ProviderId::CLAUDE.to_string(), "claude");
+        assert_eq!(ProviderId::OPENCODE.to_string(), "opencode");
+        assert_eq!("claude".parse::<ProviderId>(), Ok(ProviderId::CLAUDE));
+        assert_eq!("opencode".parse::<ProviderId>(), Ok(ProviderId::OPENCODE));
+        assert_eq!("gemini".parse::<ProviderId>(), Ok(ProviderId::ANTIGRAVITY));
+        assert!("unknown".parse::<ProviderId>().is_err());
     }
 
     #[test]
@@ -3493,7 +2578,7 @@ mod tests {
         assert_eq!(
             parse_claude_line(r#"{"type":"system","subtype":"init","model":"claude-opus-5-5"}"#),
             vec![AgentEvent::Started {
-                cli: CliKind::Claude,
+                cli: ProviderId::CLAUDE,
                 model: Some("claude-opus-5-5".to_owned()),
                 session_id: None,
             }]
@@ -3788,8 +2873,8 @@ mod tests {
     fn adapter_for_with_model_does_not_mutate_process_env() {
         let before_claude = std::env::var("DINGO_CLAUDE_MODEL").ok();
         let before_ag = std::env::var("DINGO_ANTIGRAVITY_MODEL").ok();
-        let _c = adapter_for_with_model(CliKind::ClaudeOauth, Some("claude-opus-4-6"));
-        let _a = adapter_for_with_model(CliKind::Antigravity, Some("gemini-4-neon-high"));
+        let _c = adapter_for_with_model(ProviderId::CLAUDE_OAUTH, Some("claude-opus-4-6"));
+        let _a = adapter_for_with_model(ProviderId::ANTIGRAVITY, Some("gemini-4-neon-high"));
         assert_eq!(std::env::var("DINGO_CLAUDE_MODEL").ok(), before_claude);
         assert_eq!(std::env::var("DINGO_ANTIGRAVITY_MODEL").ok(), before_ag);
     }
@@ -3887,7 +2972,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn claude_is_asked_for_readable_thinking() {
-        let claude = recorded_args(CliKind::Claude, None);
+        let claude = recorded_args(ProviderId::CLAUDE, None);
         let lines: Vec<&str> = claude.lines().collect();
         let at = lines.iter().position(|l| *l == "--settings").expect("flag");
         let settings: Value = serde_json::from_str(lines[at + 1]).unwrap();
@@ -3896,7 +2981,7 @@ mod tests {
 
     /// What a stub CLI got for `request`: its arguments, its stdin, and the instruction file.
     #[cfg(unix)]
-    fn received(kind: CliKind, request: &AdapterRequest) -> (Vec<String>, String, String) {
+    fn received(kind: ProviderId, request: &AdapterRequest) -> (Vec<String>, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("dingo-received-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3924,16 +3009,16 @@ mod tests {
         };
         let limit = Some(Duration::from_secs(20));
         let ran = match kind {
-            CliKind::Claude => ClaudeAdapter::with_binary(bin)
+            ProviderId::CLAUDE => ProgramAgent::with_binary(ProviderId::CLAUDE, bin)
                 .with_timeouts(limit, None)
                 .run(&request, &mut |_| {}),
-            CliKind::OpenCode => OpenCodeAdapter::with_binary(bin)
+            ProviderId::OPENCODE => ProgramAgent::with_binary(ProviderId::OPENCODE, bin)
                 .with_timeouts(limit, None)
                 .run(&request, &mut |_| {}),
-            CliKind::Codex => CodexAdapter::with_binary(bin)
+            ProviderId::CODEX => ProgramAgent::with_binary(ProviderId::CODEX, bin)
                 .with_timeouts(limit, None)
                 .run(&request, &mut |_| {}),
-            CliKind::Agy => AgyAdapter::with_binary(bin)
+            ProviderId::AGY => ProgramAgent::with_binary(ProviderId::AGY, bin)
                 .with_timeouts(limit, None)
                 .run(&request, &mut |_| {}),
             other => panic!("unsupported {other}"),
@@ -3957,10 +3042,10 @@ mod tests {
             working_dir: PathBuf::new(),
             role_instructions: None,
         };
-        let (_, stdin, _) = received(CliKind::Codex, &request);
+        let (_, stdin, _) = received(ProviderId::CODEX, &request);
         assert!(stdin == request.prompt, "codex got {} bytes", stdin.len());
         let as_json = serde_json::to_string(&request.prompt).unwrap();
-        for kind in [CliKind::Claude, CliKind::OpenCode, CliKind::Agy] {
+        for kind in [ProviderId::CLAUDE, ProviderId::OPENCODE, ProviderId::AGY] {
             let (args, stdin, _) = received(kind, &request);
             assert!(stdin.contains(&as_json), "{kind} got {} bytes", stdin.len());
             assert!(!args.iter().any(|arg| arg.contains("first line")), "{kind}");
@@ -3976,13 +3061,13 @@ mod tests {
             role_instructions: Some(instructions),
         };
         let long = "Follow the rules.\n".repeat(20_000);
-        let (args, _, file) = received(CliKind::Claude, &request(long.clone()));
+        let (args, _, file) = received(ProviderId::CLAUDE, &request(long.clone()));
         assert!(file == long.trim(), "got {} bytes", file.len());
         let at = args.iter().position(|a| a == "--append-system-prompt-file");
         let path = &args[at.expect("file argument") + 1];
         assert!(!std::path::Path::new(path).exists(), "{path} is left over");
 
-        let (args, _, file) = received(CliKind::Claude, &request("Be brief.".to_owned()));
+        let (args, _, file) = received(ProviderId::CLAUDE, &request("Be brief.".to_owned()));
         assert!(args.contains(&"Be brief.".to_owned()), "{args:?}");
         assert_eq!(file, "");
     }
@@ -3995,7 +3080,10 @@ mod tests {
             working_dir: PathBuf::new(),
             role_instructions: Some(instructions),
         };
-        let (args, stdin, _) = received(CliKind::Codex, &request("Say \"yes\".\nBe brief.".into()));
+        let (args, stdin, _) = received(
+            ProviderId::CODEX,
+            &request("Say \"yes\".\nBe brief.".into()),
+        );
         let setting = args
             .iter()
             .find_map(|arg| arg.strip_prefix("developer_instructions="))
@@ -4006,7 +3094,7 @@ mod tests {
 
         // Longer than an argument may be.
         let long = "Follow the rules.\n".repeat(20_000);
-        let (args, stdin, _) = received(CliKind::Codex, &request(long.clone()));
+        let (args, stdin, _) = received(ProviderId::CODEX, &request(long.clone()));
         assert!(!args.iter().any(|arg| arg.contains("Follow the rules")));
         assert!(stdin == format!("{}\n\nhi", long.trim()));
     }

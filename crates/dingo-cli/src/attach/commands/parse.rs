@@ -5,7 +5,7 @@ pub enum InputAction {
     Ignore,
     /// Open an empty new-session draft that waits for the first message.
     NewDraft,
-    SetWorker(CliKind),
+    SetWorker(ProviderId),
     ToggleDiff,
     ToggleCommits,
     /// `/effort <level|default> [role]`: live effort for all roles, or for one role.
@@ -29,7 +29,7 @@ pub enum InputAction {
     RetryRun,
     SetReviewer {
         enabled: bool,
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         model: Option<String>,
     },
     SetToolProfile {
@@ -47,7 +47,7 @@ pub enum InputAction {
     Start {
         project_root: PathBuf,
         prompt: String,
-        worker: CliKind,
+        worker: ProviderId,
         parent_run_id: Option<String>,
         role_name: String,
         no_review: bool,
@@ -56,7 +56,7 @@ pub enum InputAction {
         parent_run_id: Option<String>,
         project_root: PathBuf,
         prompt: String,
-        worker: CliKind,
+        worker: ProviderId,
         role_name: String,
     },
     ListRoles,
@@ -124,7 +124,7 @@ pub enum InputAction {
     SetPermissionMode(PermissionMode),
     SetRoleModel {
         role: String,
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         model: Option<String>,
     },
     Rewind {
@@ -136,13 +136,13 @@ pub enum InputAction {
         run_id: String,
     },
     Compare {
-        workers: Vec<CliKind>,
+        workers: Vec<ProviderId>,
         prompt: String,
     },
     Advise {
         project_root: PathBuf,
         prompt: String,
-        worker: CliKind,
+        worker: ProviderId,
     },
     ListMcp,
     McpEnable {
@@ -186,7 +186,7 @@ pub fn parse_input_action(
     raw: &str,
     selected_run_id: Option<&str>,
     project_root: &Path,
-    default_worker: CliKind,
+    default_worker: ProviderId,
 ) -> InputAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -315,17 +315,9 @@ pub fn parse_input_action(
         let Some(raw_provider) = parts.next() else {
             return InputAction::ShowApiKeys;
         };
-        let provider = match raw_provider.to_ascii_lowercase().as_str() {
-            "refuseless" | "refuse-less" => "refuseless",
-            "openai" => "openai",
-            "openrouter" => "openrouter",
-            "deepseek" => "deepseek",
-            "anthropic" | "claude-api" => "anthropic",
-            other => {
-                return InputAction::Notice(format!(
-                    "unknown API key provider '{other}' (supported: refuseless, openai, openrouter, deepseek, anthropic)"
-                ));
-            }
+        let provider = match crate::web::key_provider(raw_provider) {
+            Ok(provider) => provider.id.name(),
+            Err(message) => return InputAction::Notice(message),
         };
         let Some(value) = parts.next() else {
             return InputAction::Notice(format!(
@@ -427,7 +419,7 @@ pub fn parse_input_action(
                 model: None,
             };
         }
-        let Ok(worker) = first.parse::<CliKind>() else {
+        let Ok(worker) = first.parse::<ProviderId>() else {
             return InputAction::Notice(format!(
                 "unknown reviewer backend '{first}'; expected off, on, claude, opencode, claude-oauth, antigravity, agy"
             ));
@@ -504,7 +496,7 @@ pub fn parse_input_action(
         if arg.is_empty() {
             return InputAction::Notice(format!("active backend: {default_worker}"));
         }
-        return match arg.parse::<CliKind>() {
+        return match arg.parse::<ProviderId>() {
             Ok(kind) => InputAction::SetWorker(kind),
             Err(err) => InputAction::Notice(err.to_string()),
         };
@@ -546,7 +538,7 @@ pub fn parse_input_action(
         if parts.is_empty() {
             return InputAction::Notice("usage: /model [role] <backend> [model]".to_owned());
         }
-        if let Ok(kind) = parts[0].parse::<CliKind>() {
+        if let Ok(kind) = parts[0].parse::<ProviderId>() {
             let model = if parts.len() > 1 {
                 Some(parts[1..].join(" "))
             } else {
@@ -562,7 +554,7 @@ pub fn parse_input_action(
             return InputAction::Notice("usage: /model [role] <backend> [model]".to_owned());
         }
         let role = dingo_core::role_id_for_name(parts[0]).to_ascii_lowercase();
-        let worker = match parts[1].parse::<CliKind>() {
+        let worker = match parts[1].parse::<ProviderId>() {
             Ok(k) => Some(k),
             Err(err) => return InputAction::Notice(err.to_string()),
         };
@@ -596,7 +588,7 @@ pub fn parse_input_action(
             if t.is_empty() {
                 continue;
             }
-            match t.parse::<CliKind>() {
+            match t.parse::<ProviderId>() {
                 Ok(kind) => workers.push(kind),
                 Err(err) => return InputAction::Notice(err.to_string()),
             }
@@ -980,7 +972,7 @@ fn parse_mcp_command(trimmed: &str) -> InputAction {
     }
 }
 
-fn parse_advise(rest: &str, project_root: &Path, default_worker: CliKind) -> InputAction {
+fn parse_advise(rest: &str, project_root: &Path, default_worker: ProviderId) -> InputAction {
     let arg = rest.trim();
     if arg.is_empty() {
         return InputAction::Notice(ADVISE_USAGE.to_owned());
@@ -989,7 +981,7 @@ fn parse_advise(rest: &str, project_root: &Path, default_worker: CliKind) -> Inp
         Some((head, tail)) => (head, tail.trim()),
         None => (arg, ""),
     };
-    if let Ok(kind) = first.parse::<CliKind>() {
+    if let Ok(kind) = first.parse::<ProviderId>() {
         if remainder.is_empty() {
             return InputAction::Notice(ADVISE_USAGE.to_owned());
         }

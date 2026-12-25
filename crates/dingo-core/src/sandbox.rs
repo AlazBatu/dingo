@@ -202,7 +202,7 @@ pub fn default_toolchain_writable(home: &Path, cargo_home: &Path) -> Vec<PathBuf
         }
     }
     if let Ok(dir) = home.join(".cache").canonicalize() {
-        paths.extend(shared_caches(&dir, crate::workflows::cli_binary_on_path));
+        paths.extend(shared_caches(&dir, crate::providers::installed));
     }
     paths.extend(gradle_lock_files(&home.join(".gradle")));
     paths
@@ -751,30 +751,12 @@ pub fn landlock_writable_paths(
 /// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
 /// need write access to when running inside an OS sandbox.
 pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
-    let base = Path::new(binary)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(binary)
-        .to_ascii_lowercase();
-    let rels: &[&str] = match base.as_str() {
-        "claude" => &[".claude", ".claude.json", ".config/claude", ".cache/claude"],
-        "opencode" => &[
-            ".local/share/opencode",
-            ".local/state/opencode",
-            ".config/opencode",
-            ".cache/opencode",
-        ],
-        "agy" => &[
-            ".gemini",
-            ".config/antigravity",
-            ".cache/antigravity",
-            "Library/Application Support/Antigravity",
-        ],
-        "codex" => &[".codex", ".config/codex"],
-        "gemini" => &[".gemini", ".config/gemini"],
-        _ => &[],
+    let Some((_, program)) = crate::providers::of_program(binary) else {
+        return Vec::new();
     };
-    rels.iter()
+    program
+        .state
+        .iter()
         .map(|rel| home.join(rel))
         // Landlock can only name what is there. Before its first start a CLI has none of it.
         .filter(|path| cfg!(target_os = "macos") || path.exists())
@@ -897,7 +879,7 @@ pub fn sandbox_external_cli_command(
     let only_reads = cfg.mode != SandboxMode::ReadOnly
         && vendor != "codex"
         && crate::tools::current_run_context()
-            .is_some_and(|ctx| crate::provider_modes::only_reads(&ctx))
+            .is_some_and(|ctx| crate::providers::modes::only_reads(&ctx))
         && can_confine();
     if cfg.mode == SandboxMode::Off && !only_reads && !needs_database_guard() {
         return Ok(cmd);

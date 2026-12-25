@@ -3396,7 +3396,7 @@
     /* These programs read a new message at their next step, as they do in a terminal. */
     function takesMessagesWhileItWorks(id) {
       var run = getRun(id);
-      return !!run && run.status === 'running' && ['claude', 'codex', 'opencode'].includes(run.worker) && !queueFor(id, false).length;
+      return !!run && run.status === 'running' && providerInfo(run.worker).hears && !queueFor(id, false).length;
     }
     function addWhileItWorks(dest, text) {
       function wait() {
@@ -3712,11 +3712,11 @@
       );
       return svg;
     }
-    var QUOTA_PROVIDER = { 'claude-oauth': 'claude' };
     var WINDOW_NAMES = { '5h': '5 hours', '7d': 'week', month: 'month' };
     function quotaFor(worker) {
-      var id = QUOTA_PROVIDER[worker] || worker;
-      return ((state.quota && state.quota.providers) || []).find(function (p) { return p.provider === id && (p.windows || []).length; }) || null;
+      var limits = ((state.quota && state.quota.providers) || []).filter(function (p) { return (p.windows || []).length; });
+      function of(id) { return limits.find(function (p) { return p.provider === id; }); }
+      return of(worker) || of(providerInfo(worker).same_as) || null;
     }
     function windowLeft(w) {
       var left = w.remaining_pct != null ? Number(w.remaining_pct) : 100 - Number(w.used_pct || 0);
@@ -3768,9 +3768,12 @@
       btn.replaceChildren.apply(btn, parts);
       btn.setAttribute('aria-label', 'Usage: ' + parts.map(function (p) { return p.textContent; }).join(', '));
     }
-    function providerShortName(id) {
-      return { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', refuseless: 'Refuseless', agy: 'Antigravity', antigravity: 'Antigravity' }[id] || id;
+    /* What the server says about a provider. It knows every one, also those the user added. */
+    function providerInfo(id) {
+      var all = (state.config && state.config.provider_names) || [];
+      return all.find(function (p) { return p.id === id; }) || { id: id, name: id };
     }
+    function providerShortName(id) { return providerInfo(id).name; }
     function limitName(id) { return id === 'opencode' ? 'OpenCode Go' : providerShortName(id); }
     function renderStatusStrip() {
       var run = getRun(state.selectedId);
@@ -6340,7 +6343,7 @@
     var EFFORT_SUFFIX = /-(low|medium|high|xhigh)$/;
     /* The same account through a second door. The pack table still offers it as a
        provider; the model list does not repeat every model for it. */
-    var SAME_MODELS = { 'claude-oauth': 'claude', antigravity: 'agy' };
+    function sameModels(id) { return providerInfo(id).same_as; }
     function effortText(id) { return (EFFORT_TEXT[id || ''] || [id])[0]; }
 
     /* Some providers list one model once per effort level. Show the model once
@@ -6525,7 +6528,7 @@
           var selected = -1;
           providerCatalogList().filter(function (p) {
             if (only) return p.id === only;
-            var twin = SAME_MODELS[p.id];
+            var twin = sameModels(p.id);
             return p.available !== false && !(twin && p.id !== route.worker && providerMeta(twin).available);
           }).forEach(function (p) {
             var families = modelFamilies(p).filter(function (f) {
@@ -7003,12 +7006,9 @@
 
     function preferredReadyWorker() {
       var list = detectedProviderList();
-      var readyById = {};
-      list.forEach(function (p) { if (p && p.id && p.available === true) readyById[p.id] = p; });
-      var order = ['claude', 'codex', 'opencode', 'agy', 'claude-oauth', 'antigravity', 'anthropic', 'openai', 'openrouter', 'deepseek', 'refuseless', 'ollama'];
-      for (var i = 0; i < order.length; i++) {
-        if (readyById[order[i]]) return order[i];
-      }
+      /* The list begins with what Dingo recommends. */
+      var ready = list.find(function (p) { return p && p.id && p.available === true; });
+      if (ready) return ready.id;
       var rec = state.config && state.config.recommended_worker;
       return rec || '';
     }
@@ -13842,12 +13842,14 @@
     function slashCommands() {
       return SLASH_COMMANDS.filter(function (c) { return c.cmd !== '/caffeinate' || state.canStayAwake; });
     }
-    var KEY_PROVIDERS = ['anthropic', 'refuseless', 'openai', 'openrouter', 'deepseek'];
+    function keyProviders() {
+      return ((state.config && state.config.provider_names) || []).filter(function (p) { return p.env_var; }).map(function (p) { return p.id; });
+    }
     var slashState = { items: [], selected: 0, title: 'Slash Commands' };
 
     function computeWebSuggestions(raw) {
       var skills = (state.config && state.config.skills) ? state.config.skills : [];
-      var workers = (state.config && state.config.workers) ? state.config.workers : ['claude', 'claude-oauth', 'agy', 'antigravity', 'opencode', 'refuseless', 'openai', 'openrouter', 'deepseek'];
+      var workers = (state.config && state.config.workers) || [];
 
       /* Inline @file autocomplete anywhere in input */
       if (raw && !/\s$/.test(raw)) {
@@ -13982,7 +13984,7 @@
           var qk = (kp[0] || '').toLowerCase();
           return {
             title: 'API Key Providers',
-            items: KEY_PROVIDERS.filter(function (p) { return !qk || p.indexOf(qk) >= 0; })
+            items: keyProviders().filter(function (p) { return !qk || p.indexOf(qk) >= 0; })
               .map(function (p) { return { label: p, insert: '/key ' + p + ' ', desc: 'Store or clear the key' }; })
           };
         }
@@ -17920,11 +17922,7 @@
 
     function authKind(p) {
       var kind = p && p.auth_kind ? String(p.auth_kind) : '';
-      if (kind === 'cli_oauth' || kind === 'oauth' || kind === 'api_key' || kind === 'local') return kind;
-      /* Fallback for daemons that predate auth_kind in /api/providers. */
-      var id = (p && p.id) || '';
-      if (id === 'ollama' || id === 'local') return 'local';
-      if (id === 'claude' || id === 'codex' || id === 'opencode' || id === 'antigravity' || id === 'agy' || id === 'gemini') return 'cli_oauth';
+      if (kind === 'cli_oauth' || kind === 'oauth' || kind === 'local') return kind;
       return 'api_key';
     }
 

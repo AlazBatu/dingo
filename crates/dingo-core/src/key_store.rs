@@ -8,7 +8,7 @@
 //! No message from here contains a key, and no key is an argument of a process: every user of
 //! the computer can list those.
 
-use crate::providers::ProviderError;
+use crate::credentials::ProviderError;
 
 /// Service name of the user's API keys in the store of the operating system.
 pub const API_KEY_KEYCHAIN_SERVICE: &str = "dingo-api-key";
@@ -84,8 +84,8 @@ mod store {
     use std::time::{Duration, Instant};
 
     use super::{refused, API_KEY_KEYCHAIN_SERVICE};
+    use crate::credentials::ProviderError;
     use crate::process::{run_command_capture, ChildProcessGroupGuard, RunCommandOptions};
-    use crate::providers::ProviderError;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -180,7 +180,7 @@ mod store {
     };
 
     use super::{refused, API_KEY_KEYCHAIN_SERVICE};
-    use crate::providers::ProviderError;
+    use crate::credentials::ProviderError;
 
     pub fn name() -> String {
         "Windows Credential Manager".to_owned()
@@ -261,7 +261,7 @@ mod store {
     use std::path::PathBuf;
 
     use super::{files, refused};
-    use crate::providers::ProviderError;
+    use crate::credentials::ProviderError;
 
     fn dir() -> Result<PathBuf, ProviderError> {
         let data = crate::config::resolve_data_dir().map_err(|err| refused(&err.to_string()))?;
@@ -296,7 +296,7 @@ mod files {
     use std::path::{Path, PathBuf};
 
     use super::refused;
-    use crate::providers::{write_secret_file_atomic, ProviderError};
+    use crate::credentials::{write_secret_file_atomic, ProviderError};
 
     pub const FOLDER: &str = "api-keys";
 

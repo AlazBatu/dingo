@@ -673,7 +673,7 @@ fn build_suggested_tags(
     if !role.is_empty() {
         tags.insert(format!("role:{role}"));
     }
-    tags.insert(format!("worker:{}", run.worker.binary_name()));
+    tags.insert(format!("worker:{}", run.worker.name()));
 
     if is_succeeded && !issues.is_empty() {
         tags.insert("recovered".to_owned());
@@ -769,7 +769,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::adapter::CliKind;
+    use crate::adapter::ProviderId;
     use crate::workspace::MergePolicy;
 
     fn sample_run(
@@ -789,7 +789,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/dingo-repo"),
             prompt: "Implement retrospective analyzer".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status,
             merge_policy: MergePolicy::ManualApproval,

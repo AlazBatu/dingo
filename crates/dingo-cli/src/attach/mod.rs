@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use dingo_core::adapter::{AgentEvent, CliKind};
+use dingo_core::adapter::{AgentEvent, ProviderId};
 use dingo_core::config::{discover_roles, ProjectConfig};
 use dingo_core::docs::{check_project_docs, load_docs_gate, resolve_docs_gate};
 use dingo_core::engine::{RunProgress, RunStatus};

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
+use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId};
 use dingo_core::engine::{
     continue_run, execute_run, switch_run_backend, ContinueOptions, RunOptions, RunProgress,
     RunStatus,
@@ -88,8 +88,8 @@ impl Scripted {
 }
 
 impl CliAdapter for Scripted {
-    fn kind(&self) -> CliKind {
-        CliKind::OpenCode
+    fn kind(&self) -> ProviderId {
+        ProviderId::OPENCODE
     }
 
     fn run(
@@ -105,7 +105,7 @@ impl CliAdapter for Scripted {
             flag.store(true, Ordering::SeqCst);
         }
         on_event(AgentEvent::Started {
-            cli: CliKind::OpenCode,
+            cli: ProviderId::OPENCODE,
             model: Some("scripted".to_owned()),
             session_id: None,
         });
@@ -127,13 +127,13 @@ impl CliAdapter for Scripted {
 /// Adapter that records the prompt and resume session it was invoked with, so tests can
 /// assert what a switched-in backend actually receives. No network, no sleeps.
 struct Recording {
-    kind: CliKind,
+    kind: ProviderId,
     prompts: RefCell<Vec<String>>,
     resumed: RefCell<Vec<Option<String>>>,
 }
 
 impl Recording {
-    fn new(kind: CliKind) -> Self {
+    fn new(kind: ProviderId) -> Self {
         Self {
             kind,
             prompts: RefCell::new(Vec::new()),
@@ -143,7 +143,7 @@ impl Recording {
 }
 
 impl CliAdapter for Recording {
-    fn kind(&self) -> CliKind {
+    fn kind(&self) -> ProviderId {
         self.kind
     }
 
@@ -192,7 +192,7 @@ fn options(
         parent_run_id: None,
         role_name: "worker".to_owned(),
         prompt: "do the thing".to_owned(),
-        worker: CliKind::OpenCode,
+        worker: ProviderId::OPENCODE,
         reviewer: None,
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: isolated,
@@ -365,26 +365,26 @@ fn backend_switch_compacts_context_and_clears_session_id() {
         &mut |_| {},
     )
     .expect("initial run");
-    assert_eq!(record.worker, CliKind::OpenCode);
+    assert_eq!(record.worker, ProviderId::OPENCODE);
 
     // Session id issued by the old backend's CLI: must never reach the new backend.
     store
         .set_session_id(&record.id, "opencode-session-1")
         .expect("seed session id");
 
-    let switched =
-        switch_run_backend(&store, &record.id, CliKind::ClaudeOauth, None).expect("switch backend");
+    let switched = switch_run_backend(&store, &record.id, ProviderId::CLAUDE_OAUTH, None)
+        .expect("switch backend");
     assert!(switched);
 
     let after_switch = store.get_run(&record.id).expect("get").expect("exists");
-    assert_eq!(after_switch.worker, CliKind::ClaudeOauth);
+    assert_eq!(after_switch.worker, ProviderId::CLAUDE_OAUTH);
     assert_eq!(after_switch.session_id, None);
     let digest = after_switch.compacted_context.expect("compacted context");
     assert!(digest.contains("do the thing"), "digest: {digest}");
     assert!(digest.contains("scripted done"), "digest: {digest}");
 
     // Continue with the new backend: no stale session, digest prepended to the prompt.
-    let new_worker = Recording::new(CliKind::ClaudeOauth);
+    let new_worker = Recording::new(ProviderId::CLAUDE_OAUTH);
     let continued = continue_run(
         &store,
         &record.id,
@@ -413,7 +413,7 @@ fn backend_switch_compacts_context_and_clears_session_id() {
         continued.status,
         RunStatus::Failed | RunStatus::Cancelled
     ));
-    assert_eq!(continued.worker, CliKind::ClaudeOauth);
+    assert_eq!(continued.worker, ProviderId::CLAUDE_OAUTH);
     assert_eq!(*new_worker.resumed.borrow(), vec![None]);
     let prompt = new_worker.prompts.borrow()[0].clone();
     assert!(
@@ -426,12 +426,12 @@ fn backend_switch_compacts_context_and_clears_session_id() {
     store
         .set_session_id(&record.id, "claude-session-1")
         .expect("seed new session id");
-    let switched_again =
-        switch_run_backend(&store, &record.id, CliKind::ClaudeOauth, None).expect("no-op switch");
+    let switched_again = switch_run_backend(&store, &record.id, ProviderId::CLAUDE_OAUTH, None)
+        .expect("no-op switch");
     assert!(!switched_again);
     let unchanged = store.get_run(&record.id).expect("get").expect("exists");
     assert_eq!(unchanged.session_id.as_deref(), Some("claude-session-1"));
-    assert_eq!(unchanged.worker, CliKind::ClaudeOauth);
+    assert_eq!(unchanged.worker, ProviderId::CLAUDE_OAUTH);
     assert_eq!(
         unchanged.compacted_context.as_deref(),
         Some(digest.as_str())

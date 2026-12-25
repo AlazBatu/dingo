@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::adapter::CliKind;
+use crate::adapter::ProviderId;
 use crate::model_catalog::ModelInfo;
 use crate::permissions::PermissionMode;
 use crate::sandbox::{SandboxMode, SandboxNetwork};
@@ -653,15 +653,15 @@ pub fn resolve_context_window_for_model(model: &str, fallback_default: u64) -> u
 }
 
 /// Resolves a CLI provider's currently configured default model from its local config/state.
-pub fn resolve_provider_default_model(kind: CliKind) -> Option<String> {
+pub fn resolve_provider_default_model(kind: ProviderId) -> Option<String> {
     let home = user_home_dir()?;
     resolve_provider_default_model_with_home(kind, &home)
 }
 
 /// Deterministic variant of [`resolve_provider_default_model`] accepting an explicit `home` path.
-pub fn resolve_provider_default_model_with_home(kind: CliKind, home: &Path) -> Option<String> {
+pub fn resolve_provider_default_model_with_home(kind: ProviderId, home: &Path) -> Option<String> {
     match kind {
-        CliKind::OpenCode => {
+        ProviderId::OPENCODE => {
             for name in ["opencode.json", "opencode.jsonc"] {
                 let cfg_path = home.join(".config").join("opencode").join(name);
                 if let Ok(raw) = fs::read_to_string(cfg_path) {
@@ -692,7 +692,7 @@ pub fn resolve_provider_default_model_with_home(kind: CliKind, home: &Path) -> O
             }
             Some(format!("{provider}/{model}"))
         }
-        CliKind::Codex => {
+        ProviderId::CODEX => {
             let raw = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
             for line in raw.lines() {
                 let trimmed = line.trim();
@@ -791,7 +791,7 @@ impl std::str::FromStr for EffortLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RoleModelConfig {
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<EffortLevel>,
@@ -841,7 +841,7 @@ pub fn resolve_role_with_overrides(
     project_root: &Path,
     overrides: &HashMap<String, RoleModelConfig>,
     role_name: &str,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
     let (mut active_worker, mut active_model) =
         config.resolve_role_with_file(project_root, &canonical);
@@ -1030,7 +1030,7 @@ impl std::str::FromStr for RolePermissionProfile {
 pub struct RoleFrontmatter {
     pub name: Option<String>,
     pub description: Option<String>,
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     pub model: Option<String>,
     pub instructions: Option<String>,
     pub skills: Vec<String>,
@@ -1044,7 +1044,7 @@ pub struct RoleDefinition {
     pub name: String,
     pub description: String,
     pub instructions: String,
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     pub model: Option<String>,
     pub skills: Vec<String>,
     pub default_soul: Option<String>,
@@ -1083,7 +1083,7 @@ pub struct RoleSummary {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     pub model: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
@@ -1162,7 +1162,7 @@ impl Default for SkillsConfig {
 impl ProjectConfig {
     /// Resolves `(worker, optional_model)` for `role_name`, merging `[roles.<name>]` over defaults.
     /// Checks the canonical Pack role ID first, then falls back to its legacy config alias.
-    pub fn resolve_role(&self, role_name: &str) -> (CliKind, Option<String>) {
+    pub fn resolve_role(&self, role_name: &str) -> (ProviderId, Option<String>) {
         let canonical = crate::role_id_for_name(role_name);
         // Only when it is needed: the default may ask the installed CLIs for their login.
         let fallback_worker = || {
@@ -1197,7 +1197,7 @@ impl ProjectConfig {
         &self,
         project_root: &Path,
         role_name: &str,
-    ) -> (CliKind, Option<String>) {
+    ) -> (ProviderId, Option<String>) {
         let canonical = crate::role_id_for_name(role_name);
         let (mut worker, mut model) = self.resolve_role(&canonical);
         let has_config_entry = self.roles.contains_key(&canonical)
@@ -1241,30 +1241,13 @@ impl ProjectConfig {
     }
 }
 
-/// The coding CLIs that Dingo looks for when nothing says which one to use, best first. The web
-/// UI recommends in the same order.
-pub const WORKER_PREFERENCE: [CliKind; 4] = [
-    CliKind::Claude,
-    CliKind::Codex,
-    CliKind::OpenCode,
-    CliKind::Agy,
-];
-
-/// The providers that Dingo can use with nothing but an API key, best first.
-const API_KEY_WORKERS: [CliKind; 5] = [
-    CliKind::Anthropic,
-    CliKind::OpenAi,
-    CliKind::OpenRouter,
-    CliKind::DeepSeek,
-    CliKind::Refuseless,
-];
-
-/// What a session uses when nobody chose: the first of [`WORKER_PREFERENCE`] with a login, else
+/// What a session uses when nobody chose: the first program in the list of
+/// [`crate::providers`] with a login, else
 /// the first that is installed. An API key costs money per request, so it counts only when no
 /// CLI is installed at all. Without a key too, the first CLI: its error names a tool to install.
-pub fn default_worker() -> CliKind {
+pub fn default_worker() -> ProviderId {
     use std::time::{Duration, Instant};
-    static CHOSEN: Mutex<Option<(Instant, Vec<CliKind>, CliKind)>> = Mutex::new(None);
+    static CHOSEN: Mutex<Option<(Instant, Vec<ProviderId>, ProviderId)>> = Mutex::new(None);
     let installed = installed_workers();
     if installed.len() < 2 {
         return choose_worker(&installed, |_| true, keyed_worker);
@@ -1282,73 +1265,74 @@ pub fn default_worker() -> CliKind {
 }
 
 fn choose_worker(
-    installed: &[CliKind],
-    logged_in: impl Fn(CliKind) -> bool,
-    with_key: impl FnOnce() -> Option<CliKind>,
-) -> CliKind {
+    installed: &[ProviderId],
+    logged_in: impl Fn(ProviderId) -> bool,
+    with_key: impl FnOnce() -> Option<ProviderId>,
+) -> ProviderId {
     installed
         .iter()
         .copied()
         .find(|kind| logged_in(*kind))
         .or(installed.first().copied())
         .or_else(with_key)
-        .unwrap_or(WORKER_PREFERENCE[0])
+        .unwrap_or(ProviderId::CLAUDE)
 }
 
 /// The first provider with an API key. Reading a stored key can start a program, so the answer
 /// is kept for a few seconds.
-fn keyed_worker() -> Option<CliKind> {
+fn keyed_worker() -> Option<ProviderId> {
     use std::time::Instant;
-    static FOUND: Mutex<Option<(Instant, Option<CliKind>)>> = Mutex::new(None);
+    static FOUND: Mutex<Option<(Instant, Option<ProviderId>)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, worker)) = found.as_ref() {
         if at.elapsed().as_secs() < 10 {
             return *worker;
         }
     }
-    let worker = API_KEY_WORKERS
-        .into_iter()
-        .find(|kind| crate::workflows::probe_provider_availability(*kind).available);
+    let worker = crate::providers::with_key()
+        .find(|(provider, _)| provider.key().is_some())
+        .map(|(provider, _)| provider.id);
     *found = Some((Instant::now(), worker));
     worker
 }
 
 #[cfg(not(test))]
-fn is_logged_in(kind: CliKind) -> bool {
+fn is_logged_in(kind: ProviderId) -> bool {
     match kind {
         // `opencode` starts without a login too, with fewer models.
-        CliKind::OpenCode => user_home_dir()
+        ProviderId::OPENCODE => user_home_dir()
             .and_then(|home| fs::read(home.join(".local/share/opencode/auth.json")).ok())
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
             .is_some_and(|auth| auth.as_object().is_some_and(|entries| !entries.is_empty())),
         // Dingo does not hand a stored OpenAI key to `codex`, so only its own login counts.
-        CliKind::Codex => {
+        ProviderId::CODEX => {
             user_home_dir().is_some_and(|home| home.join(".codex").join("auth.json").is_file())
         }
-        kind => crate::workflows::probe_provider_availability(kind).available,
+        kind => kind.provider().probe().available,
     }
 }
 
 #[cfg(test)]
-fn is_logged_in(_: CliKind) -> bool {
+fn is_logged_in(_: ProviderId) -> bool {
     true
 }
 
 /// The installed CLIs in order of preference. Settings are read often, so the answer is kept for
 /// a few seconds. A CLI that was just installed counts after that.
 #[cfg(not(test))]
-fn installed_workers() -> Vec<CliKind> {
+fn installed_workers() -> Vec<ProviderId> {
     use std::time::Instant;
-    static FOUND: Mutex<Option<(Instant, Vec<CliKind>)>> = Mutex::new(None);
+    static FOUND: Mutex<Option<(Instant, Vec<ProviderId>)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, installed)) = found.as_ref() {
         if at.elapsed().as_secs() < 10 {
             return installed.clone();
         }
     }
-    let installed: Vec<CliKind> = WORKER_PREFERENCE
-        .into_iter()
-        .filter(|kind| crate::workflows::cli_binary_on_path(kind.binary_name()))
+    let installed: Vec<ProviderId> = crate::providers::programs()
+        .map(|(provider, _)| provider)
+        .filter(|provider| provider.is_installed())
+        .map(|provider| provider.id)
         .collect();
     *found = Some((Instant::now(), installed.clone()));
     installed
@@ -1356,8 +1340,8 @@ fn installed_workers() -> Vec<CliKind> {
 
 /// Unit tests must not depend on the computer they run on.
 #[cfg(test)]
-fn installed_workers() -> Vec<CliKind> {
-    vec![CliKind::OpenCode, CliKind::Claude]
+fn installed_workers() -> Vec<ProviderId> {
+    vec![ProviderId::OPENCODE, ProviderId::CLAUDE]
 }
 
 /// Default CLI roles and retry limits for a project.
@@ -1365,9 +1349,9 @@ fn installed_workers() -> Vec<CliKind> {
 #[serde(default)]
 pub struct DefaultsConfig {
     /// `None` when nobody chose one. Read it through [`DefaultsConfig::worker`].
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     /// `None` when nobody chose one. Read it through [`DefaultsConfig::reviewer`].
-    pub reviewer: Option<CliKind>,
+    pub reviewer: Option<ProviderId>,
     pub max_retries: u32,
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: u32,
@@ -1433,11 +1417,11 @@ const fn default_alpha_solo() -> bool {
 }
 
 impl DefaultsConfig {
-    pub fn worker(&self) -> CliKind {
+    pub fn worker(&self) -> ProviderId {
         self.worker.unwrap_or_else(default_worker)
     }
 
-    pub fn reviewer(&self) -> CliKind {
+    pub fn reviewer(&self) -> ProviderId {
         self.reviewer.unwrap_or_else(default_worker)
     }
 
@@ -1471,7 +1455,7 @@ impl DefaultsConfig {
             .iter()
             .filter(|raw| {
                 raw.split_once(':').is_some_and(|(kind, model)| {
-                    !model.trim().is_empty() && kind.trim().parse::<CliKind>().is_ok()
+                    !model.trim().is_empty() && kind.trim().parse::<ProviderId>().is_ok()
                 })
             })
             .cloned()
@@ -2160,7 +2144,7 @@ pub fn parse_role_frontmatter(raw: &str) -> RoleFrontmatter {
             "name" => out.name = Some(val),
             "description" => out.description = Some(val),
             "worker" => {
-                if let Ok(parsed) = val.parse::<CliKind>() {
+                if let Ok(parsed) = val.parse::<ProviderId>() {
                     out.worker = Some(parsed);
                 }
             }
@@ -2378,7 +2362,7 @@ pub fn create_role(
     name: &str,
     description: &str,
     instructions: &str,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
     let home = user_home_dir();
@@ -2403,7 +2387,7 @@ pub fn create_role_with(
     name: &str,
     description: &str,
     instructions: &str,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
     let valid_name = validate_role_name(name)?;
@@ -2911,12 +2895,12 @@ mod tests {
         .unwrap();
         let (scout_worker, scout_model) =
             resolve_role_with_overrides(&cfg, &dir.0, &overrides, "planner");
-        assert_eq!(scout_worker, CliKind::OpenCode);
+        assert_eq!(scout_worker, ProviderId::OPENCODE);
         assert_eq!(scout_model.as_deref(), Some("planner-model"));
         // Canonical `hunter` overrides legacy `worker` when both are in role-routing.json.
         let (hunter_worker, hunter_model) =
             resolve_role_with_overrides(&cfg, &dir.0, &overrides, "hunter");
-        assert_eq!(hunter_worker, CliKind::Claude);
+        assert_eq!(hunter_worker, ProviderId::CLAUDE);
         assert_eq!(hunter_model.as_deref(), Some("hunter-model"));
     }
 
@@ -2932,30 +2916,33 @@ mod tests {
         .expect("write role");
 
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(CliKind::OpenCode);
+        cfg.defaults.worker = Some(ProviderId::OPENCODE);
 
         // Role file wins over defaults when config.toml has no [roles.<name>] entry.
         assert_eq!(
             cfg.resolve_role_with_file(&dir.0, "sonnet-worker"),
-            (CliKind::ClaudeOauth, Some("claude-sonnet-5-5".to_owned()))
+            (
+                ProviderId::CLAUDE_OAUTH,
+                Some("claude-sonnet-5-5".to_owned())
+            )
         );
         // Unknown roles still fall back to the defaults.
         assert_eq!(
             cfg.resolve_role_with_file(&dir.0, "nope"),
-            (CliKind::OpenCode, None)
+            (ProviderId::OPENCODE, None)
         );
         // An explicit [roles.<name>] entry in config.toml beats the role file.
         cfg.roles.insert(
             "sonnet-worker".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: Some("opus".to_owned()),
                 effort: None,
             },
         );
         assert_eq!(
             cfg.resolve_role_with_file(&dir.0, "sonnet-worker"),
-            (CliKind::Claude, Some("opus".to_owned()))
+            (ProviderId::CLAUDE, Some("opus".to_owned()))
         );
     }
 
@@ -2972,8 +2959,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 "#;
 
         let config = ProjectConfig::from_toml_str(raw).expect("parse project config");
-        assert_eq!(config.defaults.worker(), CliKind::Claude);
-        assert_eq!(config.defaults.reviewer, Some(CliKind::OpenCode));
+        assert_eq!(config.defaults.worker(), ProviderId::CLAUDE);
+        assert_eq!(config.defaults.reviewer, Some(ProviderId::OPENCODE));
         assert_eq!(config.defaults.max_retries, 3);
         assert_eq!(
             config.verify.commands,
@@ -2987,7 +2974,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     #[test]
     fn parses_empty_toml_with_defaults() {
         let config = ProjectConfig::from_toml_str("").expect("parse empty config");
-        assert_eq!(config.defaults.worker(), CliKind::OpenCode);
+        assert_eq!(config.defaults.worker(), ProviderId::OPENCODE);
         assert_eq!(config.defaults.reviewer, None);
         assert_eq!(config.defaults.max_retries, 2);
         assert_eq!(config.defaults.max_tool_calls, 80);
@@ -3002,20 +2989,23 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 
     #[test]
     fn the_default_worker_is_installed_and_logged_in() {
-        use CliKind::{Agy, Claude, Codex, OpenAi, OpenCode};
-        let choose = |installed: &[CliKind], logged_in: &[CliKind], key: Option<CliKind>| {
-            choose_worker(installed, |kind| logged_in.contains(&kind), || key)
-        };
-        assert_eq!(choose(&[Claude, Codex], &[Claude, Codex], None), Claude);
-        assert_eq!(choose(&[Claude, Codex], &[Codex], None), Codex);
-        assert_eq!(choose(&[OpenCode, Agy], &[], None), OpenCode);
-        assert_eq!(choose(&[], &[], None), Claude);
+        let (claude, codex) = (ProviderId::CLAUDE, ProviderId::CODEX);
+        let (opencode, agy) = (ProviderId::OPENCODE, ProviderId::AGY);
+        let openai = ProviderId::OPENAI;
+        let choose =
+            |installed: &[ProviderId], logged_in: &[ProviderId], key: Option<ProviderId>| {
+                choose_worker(installed, |kind| logged_in.contains(&kind), || key)
+            };
+        assert_eq!(choose(&[claude, codex], &[claude, codex], None), claude);
+        assert_eq!(choose(&[claude, codex], &[codex], None), codex);
+        assert_eq!(choose(&[opencode, agy], &[], None), opencode);
+        assert_eq!(choose(&[], &[], None), claude);
         // A key costs money, so it never replaces a CLI, not even one without a login.
-        assert_eq!(choose(&[], &[], Some(OpenAi)), OpenAi);
-        assert_eq!(choose(&[Agy], &[], Some(OpenAi)), Agy);
+        assert_eq!(choose(&[], &[], Some(openai)), openai);
+        assert_eq!(choose(&[agy], &[], Some(openai)), agy);
 
         let chosen = ProjectConfig::from_toml_str("[defaults]\nworker = \"agy\"\n").unwrap();
-        assert_eq!(chosen.defaults.worker(), Agy);
+        assert_eq!(chosen.defaults.worker(), agy);
         assert_eq!(DefaultsConfig::default().worker, None);
     }
 
@@ -3027,7 +3017,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         fs::write(project.0.join("Cargo.toml"), "[package]\n").unwrap();
         let template = ProjectConfig::default_toml(&project.0);
         let config = ProjectConfig::from_toml_str(&template).expect("parse default template");
-        assert_eq!(config.defaults.worker(), CliKind::OpenCode);
+        assert_eq!(config.defaults.worker(), ProviderId::OPENCODE);
         assert_eq!(config.defaults.reviewer, None);
         assert_eq!(config.verify.commands, vec!["cargo test --workspace"]);
     }
@@ -3114,7 +3104,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let loaded = ProjectConfig::load_from_dir(&temp.0)
             .expect("load config")
             .expect("config should exist");
-        assert_eq!(loaded.defaults.worker(), CliKind::OpenCode);
+        assert_eq!(loaded.defaults.worker(), ProviderId::OPENCODE);
 
         let err = init_project(&temp.0, false).expect_err("refuse overwrite");
         assert!(matches!(err, ConfigError::AlreadyInitialized(_)));
@@ -3165,7 +3155,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let defaults = load();
         assert_eq!(
             defaults.worker(),
-            CliKind::Claude,
+            ProviderId::CLAUDE,
             "other repo keys still apply"
         );
         assert_eq!(defaults.sandbox, SandboxMode::WorkspaceWrite);
@@ -3384,13 +3374,13 @@ model = "claude-sonnet-5-5"
         assert_eq!(cfg.defaults.auto_compact_threshold_pct, 80);
         assert_eq!(
             cfg.resolve_role("orchestrator"),
-            (CliKind::ClaudeOauth, Some("claude-opus-5-5".to_owned()))
+            (ProviderId::CLAUDE_OAUTH, Some("claude-opus-5-5".to_owned()))
         );
         assert_eq!(
             cfg.resolve_role("worker"),
-            (CliKind::OpenCode, Some("claude-sonnet-5-5".to_owned()))
+            (ProviderId::OPENCODE, Some("claude-sonnet-5-5".to_owned()))
         );
-        assert_eq!(cfg.resolve_role("reviewer"), (CliKind::Claude, None));
+        assert_eq!(cfg.resolve_role("reviewer"), (ProviderId::CLAUDE, None));
     }
 
     #[test]
@@ -3422,7 +3412,7 @@ diagnostics = "cargo check --message-format=short"
             "designer",
             "Global UI specialist",
             "Design cleanly globally.",
-            Some(CliKind::ClaudeOauth),
+            Some(ProviderId::CLAUDE_OAUTH),
             None,
         )
         .expect("create global role");
@@ -3435,7 +3425,7 @@ diagnostics = "cargo check --message-format=short"
             "designer",
             "Project UI specialist",
             "Follow repo tokens.",
-            Some(CliKind::ClaudeOauth),
+            Some(ProviderId::CLAUDE_OAUTH),
             Some("claude-sonnet-4-5"),
         )
         .expect("create project override role");
@@ -3634,7 +3624,7 @@ diagnostics = "cargo check --message-format=short"
             name: "visual-designer".to_owned(),
             description: "Owns visual polish and layout".to_owned(),
             instructions: "Design and polish UI with existing design skills.".to_owned(),
-            worker: Some(CliKind::ClaudeOauth),
+            worker: Some(ProviderId::CLAUDE_OAUTH),
             model: Some("claude-sonnet-5-5".to_owned()),
             skills: vec!["impeccable".to_owned(), "frontend-design".to_owned()],
             default_soul: Some("mentor".to_owned()),
@@ -3866,11 +3856,11 @@ http_read_secs = 180
         .expect("write codex config");
 
         assert_eq!(
-            resolve_provider_default_model_with_home(CliKind::OpenCode, &home).as_deref(),
+            resolve_provider_default_model_with_home(ProviderId::OPENCODE, &home).as_deref(),
             Some("opencode-go/deepseek-v4-pro")
         );
         assert_eq!(
-            resolve_provider_default_model_with_home(CliKind::Codex, &home).as_deref(),
+            resolve_provider_default_model_with_home(ProviderId::CODEX, &home).as_deref(),
             Some("gpt-6.3-astra")
         );
         let _ = fs::remove_dir_all(&home);

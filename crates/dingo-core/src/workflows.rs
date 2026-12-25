@@ -4,13 +4,11 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,7 +20,7 @@ pub use versions::{
     MAX_WORKFLOW_VERSIONS,
 };
 
-use crate::adapter::{adapter_for_with_model_effort, CliAdapter, CliKind};
+use crate::adapter::{adapter_for_with_model_effort, CliAdapter, ProviderId};
 use crate::clock::now_ms;
 use crate::config::{
     effort_for_role, load_persisted_role_overrides, load_role_instructions,
@@ -31,6 +29,7 @@ use crate::config::{
 };
 use crate::engine::{execute_run, parse_review_verdict, ReviewVerdict, RunOptions, RunStatus};
 use crate::permissions::{load_permission_policy, PermissionMode, PermissionPolicy};
+pub use crate::providers::ProviderAuthState;
 use crate::store::{
     NewWorkflowStep, RunRecord, SqliteStore, WorkflowRunSnapshot, WorkflowStepSnapshot,
 };
@@ -53,7 +52,7 @@ pub struct WorkflowStep {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     #[serde(default = "default_true")]
     pub no_review: bool,
     #[serde(default)]
@@ -101,36 +100,6 @@ pub struct WorkflowRunResult {
     pub workflow_run_id: Option<String>,
 }
 
-/// Live authentication/availability result for one workflow backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderAuthState {
-    pub provider: CliKind,
-    pub available: bool,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
-impl ProviderAuthState {
-    pub fn available(provider: CliKind, status: impl Into<String>) -> Self {
-        Self {
-            provider,
-            available: true,
-            status: status.into(),
-            hint: None,
-        }
-    }
-
-    pub fn unavailable(provider: CliKind, status: impl Into<String>, hint: Option<String>) -> Self {
-        Self {
-            provider,
-            available: false,
-            status: status.into(),
-            hint,
-        }
-    }
-}
-
 /// Preflight decision for a single workflow seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,14 +114,14 @@ pub enum WorkflowSeatAction {
 pub struct WorkflowSeatPreview {
     pub step_id: String,
     pub role: String,
-    pub requested_worker: CliKind,
-    pub worker: CliKind,
+    pub requested_worker: ProviderId,
+    pub worker: ProviderId,
     #[serde(default)]
     pub model: Option<String>,
     pub available: bool,
     pub action: WorkflowSeatAction,
     #[serde(default)]
-    pub substituted_from: Option<CliKind>,
+    pub substituted_from: Option<ProviderId>,
     #[serde(default)]
     pub blocked_by: Vec<String>,
     #[serde(default)]
@@ -240,7 +209,7 @@ pub struct WorkflowExecutionPolicy {
     pub fallback_workers: Vec<String>,
     pub step_fallbacks: HashMap<String, Vec<String>>,
     /// Effective worker per step (from routing and preflight substitutions).
-    pub step_workers: HashMap<String, CliKind>,
+    pub step_workers: HashMap<String, ProviderId>,
     /// Effective model per step (including explicit `worker:model` fallback entries).
     pub step_models: HashMap<String, Option<String>>,
     /// Steps skipped before execution, mapped to their reason.
@@ -436,7 +405,7 @@ fn best_of_n() -> WorkflowSpec {
 }
 
 /// Parses one `fallback_workers` entry (`"worker"` or `"worker:model"`).
-fn parse_worker_spec(raw: &str) -> Option<(CliKind, Option<String>)> {
+fn parse_worker_spec(raw: &str) -> Option<(ProviderId, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -448,7 +417,7 @@ fn parse_worker_spec(raw: &str) -> Option<(CliKind, Option<String>)> {
         }
         None => (trimmed, None),
     };
-    let kind = worker.parse::<CliKind>().ok()?;
+    let kind = worker.parse::<ProviderId>().ok()?;
     Some((kind, model))
 }
 
@@ -461,7 +430,7 @@ pub fn resolve_council_step_worker_with_routing(
     config: &ProjectConfig,
     project_root: &Path,
     role_overrides: &HashMap<String, RoleModelConfig>,
-) -> Option<CliKind> {
+) -> Option<ProviderId> {
     if step.worker.is_some() {
         return step.worker;
     }
@@ -474,8 +443,8 @@ pub fn resolve_council_step_worker_with_routing(
         "c" | "vote_c" => 2,
         _ => return None,
     };
-    let mut pool: Vec<CliKind> = Vec::new();
-    let mut push_unique = |kind: CliKind| {
+    let mut pool: Vec<ProviderId> = Vec::new();
+    let mut push_unique = |kind: ProviderId| {
         if !pool.contains(&kind) {
             pool.push(kind);
         }
@@ -499,7 +468,7 @@ pub fn resolve_council_step_worker(
     spec_name: &str,
     step: &WorkflowStep,
     config: &ProjectConfig,
-) -> Option<CliKind> {
+) -> Option<ProviderId> {
     resolve_council_step_worker_with_routing(
         spec_name,
         step,
@@ -517,7 +486,7 @@ pub fn resolve_workflow_step_worker(
     config: &ProjectConfig,
     project_root: &Path,
     role_overrides: &HashMap<String, RoleModelConfig>,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     let (role_worker, role_model) =
         resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
     if let Some(explicit) = step.worker {
@@ -541,260 +510,6 @@ pub fn resolve_workflow_step_worker(
     (role_worker, role_model)
 }
 
-pub(crate) fn cli_binary_on_path(name: &str) -> bool {
-    let resolved = crate::cli_shims::resolve_cli_binary(name);
-    resolved != Path::new(name)
-}
-
-fn in_env(env_var: &str) -> bool {
-    std::env::var(env_var).is_ok_and(|value| !value.trim().is_empty())
-}
-
-fn has_api_key(env_var: &str, provider: &str) -> bool {
-    in_env(env_var) || crate::providers::read_provider_api_key(provider).is_some()
-}
-
-fn has_claude_credentials_file() -> bool {
-    user_home_dir()
-        .map(|home| home.join(".claude").join(".credentials.json").is_file())
-        .unwrap_or(false)
-}
-
-fn parse_claude_auth_status_logged_in(text: &str) -> Option<bool> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    if end < start {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
-    value
-        .get("loggedIn")
-        .or_else(|| value.get("logged_in"))
-        .and_then(serde_json::Value::as_bool)
-}
-
-fn probe_claude_cli_auth() -> ProviderAuthState {
-    let kind = CliKind::Claude;
-    if !cli_binary_on_path("claude") {
-        return ProviderAuthState::unavailable(
-            kind,
-            "claude CLI not installed",
-            Some("install Claude Code CLI and run `claude auth login`".to_owned()),
-        );
-    }
-    let mut cmd = crate::cli_shims::probe_command("claude");
-    cmd.args(["auth", "status"]);
-    cmd.env_remove("DINGO_RUN_ID");
-    let options = crate::process::RunCommandOptions {
-        wall_timeout: Some(Duration::from_secs(4)),
-        ..crate::process::RunCommandOptions::default()
-    };
-    if let Ok(out) = crate::process::run_command_capture(cmd, &options, None) {
-        let combined = format!("{}\n{}", out.stdout, out.stderr);
-        if let Some(logged_in) = parse_claude_auth_status_logged_in(&combined) {
-            return if logged_in {
-                ProviderAuthState::available(kind, "Claude CLI logged in")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "Claude CLI is not logged in (loggedIn:false)",
-                    Some("run `claude auth login` or configure a fallback backend".to_owned()),
-                )
-            };
-        }
-        let lower = combined.to_ascii_lowercase();
-        if lower.contains("not logged in")
-            || lower.contains("loggedin\":false")
-            || lower.contains("loggedin\": false")
-        {
-            return ProviderAuthState::unavailable(
-                kind,
-                "Claude CLI is not logged in",
-                Some("run `claude auth login` or configure a fallback backend".to_owned()),
-            );
-        }
-        if out.success() && lower.contains("logged in") {
-            return ProviderAuthState::available(kind, "Claude CLI logged in");
-        }
-    }
-    if has_claude_credentials_file() || in_env("ANTHROPIC_API_KEY") {
-        ProviderAuthState::available(kind, "Claude credentials found")
-    } else {
-        ProviderAuthState::unavailable(
-            kind,
-            "Claude CLI is not logged in",
-            Some("run `claude auth login` or configure a fallback backend".to_owned()),
-        )
-    }
-}
-
-fn agy_login() -> Result<(), String> {
-    match crate::providers::resolve_antigravity_token() {
-        Ok(_) => return Ok(()),
-        Err(err) if cfg!(target_os = "macos") => return Err(err.to_string()),
-        Err(_) => {}
-    }
-    // Its token can be read on macOS only. Elsewhere, listing models needs the login.
-    let mut cmd = crate::cli_shims::probe_command("agy");
-    cmd.arg("models");
-    cmd.env_remove("DINGO_RUN_ID");
-    let options = crate::process::RunCommandOptions {
-        wall_timeout: Some(Duration::from_secs(6)),
-        ..crate::process::RunCommandOptions::default()
-    };
-    match crate::process::run_command_capture(cmd, &options, None) {
-        Ok(out) if out.success() && !out.stdout.trim().is_empty() => Ok(()),
-        Ok(_) => Err("`agy models` lists no models".to_owned()),
-        Err(err) => Err(format!("`agy models` did not run: {err}")),
-    }
-}
-
-/// Probes live provider authentication/availability for workflow preflight.
-pub fn probe_provider_availability(kind: CliKind) -> ProviderAuthState {
-    match kind {
-        CliKind::Claude => probe_claude_cli_auth(),
-        CliKind::ClaudeOauth => match crate::providers::resolve_claude_tokens() {
-            Ok(_) => ProviderAuthState::available(kind, "Claude OAuth token resolved"),
-            Err(err) => ProviderAuthState::unavailable(
-                kind,
-                format!("Claude OAuth not logged in or expired: {err}"),
-                Some("run `claude auth login` or configure a fallback backend".to_owned()),
-            ),
-        },
-        CliKind::Antigravity => match crate::providers::resolve_antigravity_token() {
-            Ok(_) => ProviderAuthState::available(kind, "Antigravity OAuth token resolved"),
-            Err(err) => ProviderAuthState::unavailable(
-                kind,
-                format!("Antigravity OAuth not logged in or expired: {err}"),
-                Some("run `agy login` or configure a fallback backend".to_owned()),
-            ),
-        },
-        CliKind::Agy => {
-            if !cli_binary_on_path("agy") {
-                return ProviderAuthState::unavailable(
-                    kind,
-                    "agy CLI not installed",
-                    Some("install Antigravity CLI and run `agy login`".to_owned()),
-                );
-            }
-            match agy_login() {
-                Ok(()) => ProviderAuthState::available(kind, "agy CLI and login ready"),
-                Err(err) => ProviderAuthState::unavailable(
-                    kind,
-                    format!("agy CLI is not logged in: {err}"),
-                    Some("run `agy login` or configure a fallback backend".to_owned()),
-                ),
-            }
-        }
-        CliKind::OpenCode => {
-            if cli_binary_on_path("opencode") {
-                ProviderAuthState::available(kind, "opencode CLI ready")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "opencode CLI not installed",
-                    Some("install opencode or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::Codex => {
-            if !cli_binary_on_path("codex") {
-                return ProviderAuthState::unavailable(
-                    kind,
-                    "codex CLI not installed",
-                    Some(
-                        "install Codex CLI and log in, or configure a fallback backend".to_owned(),
-                    ),
-                );
-            }
-            let auth_file = user_home_dir()
-                .map(|home| home.join(".codex").join("auth.json").is_file())
-                .unwrap_or(false);
-            // Dingo hands a stored key to its own API client only, never to a CLI.
-            if auth_file || in_env("OPENAI_API_KEY") {
-                ProviderAuthState::available(kind, "codex CLI login found")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "codex CLI is not logged in",
-                    Some("run `codex login` or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::OpenAi => {
-            if has_api_key("OPENAI_API_KEY", "openai") {
-                ProviderAuthState::available(kind, "OpenAI API key configured")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "OPENAI_API_KEY is missing",
-                    Some("store a key with `/key openai <api-key>`, set OPENAI_API_KEY or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::OpenRouter => {
-            if has_api_key("OPENROUTER_API_KEY", "openrouter") {
-                ProviderAuthState::available(kind, "OpenRouter API key configured")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "OPENROUTER_API_KEY is missing",
-                    Some("store a key with `/key openrouter <api-key>`, set OPENROUTER_API_KEY or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::DeepSeek => {
-            if has_api_key("DEEPSEEK_API_KEY", "deepseek") {
-                ProviderAuthState::available(kind, "DeepSeek API key configured")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "DEEPSEEK_API_KEY is missing",
-                    Some("store a key with `/key deepseek <api-key>`, set DEEPSEEK_API_KEY or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::Anthropic => {
-            if has_api_key("ANTHROPIC_API_KEY", "anthropic") {
-                ProviderAuthState::available(kind, "Anthropic API key configured")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "ANTHROPIC_API_KEY is missing",
-                    Some("store a key with `/key anthropic <api-key>`, set ANTHROPIC_API_KEY or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::Refuseless => {
-            if has_api_key("REFUSELESS_API_KEY", "refuseless") {
-                ProviderAuthState::available(kind, "Refuseless API key configured")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "REFUSELESS_API_KEY is missing",
-                    Some("store a key with `/key refuseless <api-key>`, set REFUSELESS_API_KEY or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-        CliKind::Ollama => {
-            let up = TcpStream::connect_timeout(
-                &SocketAddr::from(([127, 0, 0, 1], 11434)),
-                Duration::from_millis(120),
-            )
-            .is_ok();
-            if up {
-                ProviderAuthState::available(kind, "Ollama local server running")
-            } else {
-                ProviderAuthState::unavailable(
-                    kind,
-                    "Ollama local server not running",
-                    Some("start `ollama serve` or configure a fallback backend".to_owned()),
-                )
-            }
-        }
-    }
-}
-
 /// Plans seats for `spec` using live provider availability: unavailable providers are substituted
 /// with an available configured fallback worker, or skipped (with dependents blocked).
 pub fn preflight_workflow<F>(
@@ -805,7 +520,7 @@ pub fn preflight_workflow<F>(
     probe: &F,
 ) -> Result<WorkflowPreflight, WorkflowError>
 where
-    F: Fn(CliKind) -> ProviderAuthState,
+    F: Fn(ProviderId) -> ProviderAuthState,
 {
     preflight_with_routes(config, project_root, spec, role_overrides, &|kind, _| {
         probe(kind)
@@ -825,7 +540,8 @@ pub(crate) fn preflight_with_profiles(
         spec,
         role_overrides,
         &|kind, model| {
-            if let (CliKind::OpenAi, Some(route)) = (kind, model.filter(|s| s.starts_with('@'))) {
+            if let (ProviderId::OPENAI, Some(route)) = (kind, model.filter(|s| s.starts_with('@')))
+            {
                 let ready = SqliteStore::open(&data_dir.join("state.db"))
                     .and_then(|db| db.endpoint_for(route))
                     .is_ok_and(|ep| {
@@ -838,7 +554,7 @@ pub(crate) fn preflight_with_profiles(
                     ProviderAuthState::unavailable(kind, "Missing profile or credentials", None)
                 }
             } else {
-                probe_provider_availability(kind)
+                kind.provider().probe()
             }
         },
     )
@@ -849,13 +565,13 @@ fn preflight_with_routes(
     project_root: &Path,
     spec: &WorkflowSpec,
     role_overrides: &HashMap<String, RoleModelConfig>,
-    probe: &impl Fn(CliKind, Option<&str>) -> ProviderAuthState,
+    probe: &impl Fn(ProviderId, Option<&str>) -> ProviderAuthState,
 ) -> Result<WorkflowPreflight, WorkflowError> {
     validate_workflow(spec)?;
     let waves = topological_waves(&spec.steps)?;
     let mut probe_cache = HashMap::new();
-    let mut probe_cached = |kind: CliKind, model: Option<&str>| -> ProviderAuthState {
-        let profile = model.filter(|s| kind == CliKind::OpenAi && s.starts_with('@'));
+    let mut probe_cached = |kind: ProviderId, model: Option<&str>| -> ProviderAuthState {
+        let profile = model.filter(|s| kind == ProviderId::OPENAI && s.starts_with('@'));
         probe_cache
             .entry((kind, profile.map(str::to_owned)))
             .or_insert_with(|| probe(kind, profile))
@@ -884,7 +600,7 @@ fn preflight_with_routes(
             continue;
         }
 
-        let mut replacement: Option<(CliKind, Option<String>)> = None;
+        let mut replacement: Option<(ProviderId, Option<String>)> = None;
         for raw in &config.defaults.approved_fallbacks(&step.role) {
             let Some((kind, explicit_model)) = parse_worker_spec(raw) else {
                 continue;
@@ -1802,8 +1518,8 @@ fn auth_failure_text(record: &RunRecord) -> Option<String> {
 
 fn next_auth_fallback_worker(
     fallback_workers: &[String],
-    attempted: &HashSet<(CliKind, Option<String>)>,
-) -> Option<(CliKind, Option<String>)> {
+    attempted: &HashSet<(ProviderId, Option<String>)>,
+) -> Option<(ProviderId, Option<String>)> {
     for raw in fallback_workers {
         let Some((kind, model)) = parse_worker_spec(raw) else {
             continue;
@@ -3048,6 +2764,7 @@ mod tests {
     use super::*;
     use std::env;
     use std::sync::Mutex;
+    use std::time::Duration;
     use uuid::Uuid;
 
     struct TempDirGuard(PathBuf);
@@ -3270,7 +2987,7 @@ mod tests {
             role_name: step.role.clone(),
             project_root: PathBuf::from("/tmp/p"),
             prompt,
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
@@ -3689,7 +3406,7 @@ mod tests {
         let mut config = ProjectConfig::default();
         config.verify.commands = vec!["cargo test".to_owned()];
         config.defaults.max_retries = 3;
-        config.defaults.reviewer = Some(CliKind::Claude);
+        config.defaults.reviewer = Some(ProviderId::CLAUDE);
 
         let policy = PermissionPolicy::default();
         assert_eq!(policy.mode, PermissionMode::Auto);
@@ -3849,13 +3566,13 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(CliKind::Codex);
-        cfg.defaults.reviewer = Some(CliKind::Claude);
+        cfg.defaults.worker = Some(ProviderId::CODEX);
+        cfg.defaults.reviewer = Some(ProviderId::CLAUDE);
         cfg.defaults.fallback_workers = vec!["agy".to_owned()];
         cfg.roles.insert(
             "planner".into(),
             RoleModelConfig {
-                worker: Some(CliKind::OpenCode),
+                worker: Some(ProviderId::OPENCODE),
                 ..Default::default()
             },
         );
@@ -3863,17 +3580,17 @@ mod tests {
         let a = resolve_council_step_worker("council", &council.steps[0], &cfg);
         let b = resolve_council_step_worker("council", &council.steps[1], &cfg);
         let c = resolve_council_step_worker("council", &council.steps[2], &cfg);
-        assert!(![a, b, c].contains(&Some(CliKind::Agy)));
+        assert!(![a, b, c].contains(&Some(ProviderId::AGY)));
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
 
         // Explicit worker override on a step is always respected.
         let mut pinned = council.steps[1].clone();
-        pinned.worker = Some(CliKind::Agy);
+        pinned.worker = Some(ProviderId::AGY);
         assert_eq!(
             resolve_council_step_worker("council", &pinned, &cfg),
-            Some(CliKind::Agy)
+            Some(ProviderId::AGY)
         );
     }
 
@@ -3884,14 +3601,14 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(CliKind::Claude);
-        cfg.defaults.reviewer = Some(CliKind::Claude);
+        cfg.defaults.worker = Some(ProviderId::CLAUDE);
+        cfg.defaults.reviewer = Some(ProviderId::CLAUDE);
 
         let mut overrides = HashMap::new();
         overrides.insert(
             "planner".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::OpenCode),
+                worker: Some(ProviderId::OPENCODE),
                 model: Some("planner-model".to_owned()),
                 effort: None,
             },
@@ -3899,7 +3616,7 @@ mod tests {
         overrides.insert(
             "worker".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::Codex),
+                worker: Some(ProviderId::CODEX),
                 model: Some("worker-model".to_owned()),
                 effort: None,
             },
@@ -3926,9 +3643,9 @@ mod tests {
             Path::new("."),
             &overrides,
         );
-        assert_eq!(a, Some(CliKind::OpenCode));
-        assert_eq!(b, Some(CliKind::Claude));
-        assert_eq!(c, Some(CliKind::Codex));
+        assert_eq!(a, Some(ProviderId::OPENCODE));
+        assert_eq!(b, Some(ProviderId::CLAUDE));
+        assert_eq!(c, Some(ProviderId::CODEX));
 
         let (worker, model) = resolve_workflow_step_worker(
             "egm",
@@ -3945,7 +3662,7 @@ mod tests {
             Path::new("."),
             &overrides,
         );
-        assert_eq!(worker, CliKind::Codex);
+        assert_eq!(worker, ProviderId::CODEX);
         assert_eq!(model.as_deref(), Some("worker-model"));
     }
 
@@ -3976,7 +3693,7 @@ mod tests {
         let overrides = HashMap::from([(
             "worker".into(),
             RoleModelConfig {
-                worker: Some(CliKind::OpenAi),
+                worker: Some(ProviderId::OPENAI),
                 model: Some("@absent/one".into()),
                 effort: None,
             },
@@ -4015,16 +3732,16 @@ mod tests {
             }],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(CliKind::Claude);
+        cfg.defaults.worker = Some(ProviderId::CLAUDE);
         cfg.defaults.fallback_workers = vec!["opencode:fallback-model".to_owned()];
-        let probe = |kind: CliKind| match kind {
-            CliKind::Claude => ProviderAuthState::unavailable(
-                CliKind::Claude,
+        let probe = |kind: ProviderId| match kind {
+            ProviderId::CLAUDE => ProviderAuthState::unavailable(
+                ProviderId::CLAUDE,
                 "Claude CLI is not logged in (loggedIn:false)",
                 Some("run `claude auth login`".to_owned()),
             ),
-            CliKind::OpenCode => {
-                ProviderAuthState::available(CliKind::OpenCode, "opencode CLI ready")
+            ProviderId::OPENCODE => {
+                ProviderAuthState::available(ProviderId::OPENCODE, "opencode CLI ready")
             }
             other => ProviderAuthState::unavailable(other, "unavailable", None),
         };
@@ -4033,18 +3750,18 @@ mod tests {
         assert!(preflight.runnable);
         assert_eq!(preflight.warnings.len(), 1);
         let seat = preflight.seat("plan").expect("seat");
-        assert_eq!(seat.requested_worker, CliKind::Claude);
-        assert_eq!(seat.worker, CliKind::OpenCode);
+        assert_eq!(seat.requested_worker, ProviderId::CLAUDE);
+        assert_eq!(seat.worker, ProviderId::OPENCODE);
         assert_eq!(seat.model.as_deref(), Some("fallback-model"));
         assert_eq!(seat.action, WorkflowSeatAction::Substitute);
-        assert_eq!(seat.substituted_from, Some(CliKind::Claude));
+        assert_eq!(seat.substituted_from, Some(ProviderId::CLAUDE));
         assert!(seat
             .warning
             .as_deref()
             .unwrap_or("")
             .contains("loggedIn:false"));
         let policy = preflight.execution_policy(cfg.defaults.fallback_workers.clone());
-        assert_eq!(policy.step_workers.get("plan"), Some(&CliKind::OpenCode));
+        assert_eq!(policy.step_workers.get("plan"), Some(&ProviderId::OPENCODE));
         assert_eq!(
             policy.step_models.get("plan"),
             Some(&Some("fallback-model".to_owned()))
@@ -4087,11 +3804,11 @@ mod tests {
             ],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(CliKind::OpenCode);
+        cfg.defaults.worker = Some(ProviderId::OPENCODE);
         cfg.roles.insert(
             "claude_role".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: None,
                 effort: None,
             },
@@ -4099,14 +3816,14 @@ mod tests {
         cfg.roles.insert(
             "opencode_role".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::OpenCode),
+                worker: Some(ProviderId::OPENCODE),
                 model: None,
                 effort: None,
             },
         );
-        let probe = |kind: CliKind| match kind {
-            CliKind::Claude => ProviderAuthState::unavailable(
-                CliKind::Claude,
+        let probe = |kind: ProviderId| match kind {
+            ProviderId::CLAUDE => ProviderAuthState::unavailable(
+                ProviderId::CLAUDE,
                 "Claude CLI is not logged in (loggedIn:false)",
                 None,
             ),
@@ -4132,7 +3849,7 @@ mod tests {
         assert!(policy.skip_steps.contains_key("a"));
         assert!(policy.skip_steps.contains_key("c"));
         assert!(!policy.skip_steps.contains_key("b"));
-        assert_eq!(policy.step_workers.get("b"), Some(&CliKind::OpenCode));
+        assert_eq!(policy.step_workers.get("b"), Some(&ProviderId::OPENCODE));
     }
 
     #[test]
@@ -4265,12 +3982,12 @@ mod tests {
                 role: "worker".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 no_review: true,
                 isolated: false,
             }],
         };
-        let calls = Mutex::new(Vec::<Option<CliKind>>::new());
+        let calls = Mutex::new(Vec::<Option<ProviderId>>::new());
         let result = execute_workflow_with_policy(
             &spec,
             "task",
@@ -4283,7 +4000,7 @@ mod tests {
             &|step, prompt, parent| {
                 calls.lock().unwrap().push(step.worker);
                 let mut record = dummy_record(step, prompt, parent, "done".to_owned());
-                if step.worker == Some(CliKind::Claude) {
+                if step.worker == Some(ProviderId::CLAUDE) {
                     record.status = RunStatus::Failed;
                     record.summary = None;
                     record.error = Some("HTTP 401 Unauthorized: OAuth token expired".to_owned());
@@ -4296,7 +4013,7 @@ mod tests {
         assert!(result.succeeded, "fallback should complete the step");
         assert_eq!(
             calls.into_inner().unwrap(),
-            vec![Some(CliKind::Claude), Some(CliKind::OpenCode)]
+            vec![Some(ProviderId::CLAUDE), Some(ProviderId::OPENCODE)]
         );
         assert_eq!(result.steps.len(), 1);
         assert_eq!(result.steps[0].status, RunStatus::Completed);
@@ -4507,12 +4224,12 @@ mod tests {
                 role: "worker".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 no_review: true,
                 isolated: false,
             }],
         };
-        let calls = Mutex::new(Vec::<(Option<CliKind>, Option<String>)>::new());
+        let calls = Mutex::new(Vec::<(Option<ProviderId>, Option<String>)>::new());
         let result = execute_workflow_with_policy_and_model(
             &spec,
             "task",
@@ -4528,7 +4245,7 @@ mod tests {
                     .unwrap()
                     .push((step.worker, model.map(str::to_owned)));
                 let mut record = dummy_record(step, prompt, parent, "done".to_owned());
-                if step.worker == Some(CliKind::Claude) {
+                if step.worker == Some(ProviderId::CLAUDE) {
                     record.status = RunStatus::Failed;
                     record.summary = None;
                     record.error = Some("authentication_error: OAuth token has expired".to_owned());
@@ -4542,8 +4259,11 @@ mod tests {
         assert_eq!(
             calls.into_inner().unwrap(),
             vec![
-                (Some(CliKind::Claude), None),
-                (Some(CliKind::OpenCode), Some("fallback-model".to_owned())),
+                (Some(ProviderId::CLAUDE), None),
+                (
+                    Some(ProviderId::OPENCODE),
+                    Some("fallback-model".to_owned())
+                ),
             ]
         );
     }

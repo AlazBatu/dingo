@@ -169,7 +169,7 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::CliKind;
+    use crate::adapter::ProviderId;
     use crate::inbox::load_inbox;
     use crate::workspace::MergePolicy;
     use std::path::PathBuf;
@@ -204,7 +204,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/project"),
             prompt: "task".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             status,
             merge_policy: MergePolicy::ManualApproval,

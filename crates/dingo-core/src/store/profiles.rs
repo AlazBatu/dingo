@@ -310,7 +310,7 @@ fn activate(
 ) -> Result<(), StoreError> {
     let ts = now_ms();
     let changed=tx.execute("UPDATE bots SET name=?,role_id=?,worker=?,model=?,effort=?,soul=?,approval_mode=?,status=?,active_revision=?,updated_at_ms=? WHERE id=? AND active_revision IS ?",
-        params![p.name,p.role,p.routing.worker.map(|w|w.binary_name()),p.routing.model,p.routing.effort.map(|e|e.as_str()),p.soul,if p.ask{"ask"}else{"auto"},if p.archived{"archived"}else{"active"},rev,ts,id,base])?;
+        params![p.name,p.role,p.routing.worker.map(|w|w.name()),p.routing.model,p.routing.effort.map(|e|e.as_str()),p.soul,if p.ask{"ask"}else{"auto"},if p.archived{"archived"}else{"active"},rev,ts,id,base])?;
     if changed != 1 {
         return Err(invalid("stale bot revision"));
     }

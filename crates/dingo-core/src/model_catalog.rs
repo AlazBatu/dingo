@@ -11,12 +11,13 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::adapter::CliKind;
+use crate::adapter::ProviderId;
 use crate::config::{load_cached_model_limits, models_dev_info_with_home, user_home_dir};
 use crate::cost::{
     ModelPricing, PRICING_CLAUDE_FABLE, PRICING_CLAUDE_HAIKU, PRICING_CLAUDE_OPUS,
     PRICING_CLAUDE_SONNET,
 };
+use crate::providers::Facts;
 
 /// Known facts about one model. Prices are USD per million tokens.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -152,7 +153,7 @@ pub fn refresh_claude_models() -> bool {
         }
         cache.refreshing = true;
     }
-    let models = crate::providers::fetch_claude_models()
+    let models = crate::credentials::fetch_claude_models()
         .map(|payload| parse_api_models(&payload))
         .unwrap_or_default();
     let Ok(mut cache) = CLAUDE_API_MODELS.lock() else {
@@ -183,39 +184,49 @@ fn parse_api_models(payload: &Value) -> Vec<ApiModel> {
 }
 
 /// Everything known about `model` on `backend`, or `None` when nothing is.
-pub fn model_info(backend: CliKind, model: &str) -> Option<ModelInfo> {
+pub fn model_info(backend: ProviderId, model: &str) -> Option<ModelInfo> {
     model_info_with_home(user_home_dir().as_deref(), backend, model)
 }
 
 /// [`model_info`] reading the catalog files under `home`.
 pub(crate) fn model_info_with_home(
     home: Option<&Path>,
-    backend: CliKind,
+    backend: ProviderId,
     model: &str,
 ) -> Option<ModelInfo> {
     let model = model.trim();
-    match backend {
-        CliKind::Claude | CliKind::ClaudeOauth | CliKind::Anthropic => {
+    let provider = backend.provider();
+    let known = match provider.facts {
+        Facts::Claude => {
             let api = CLAUDE_API_MODELS
                 .lock()
                 .ok()
                 .and_then(|cache| cache.models.iter().find(|m| m.id == model).cloned());
             claude_info(home, model, api)
         }
-        CliKind::Codex => codex_info(home?, model),
-        CliKind::OpenCode => models_dev_info_with_home(home?, model),
-        CliKind::OpenAi | CliKind::OpenRouter | CliKind::DeepSeek => {
-            models_dev_info_with_home(home?, &format!("{backend}/{model}"))
+        Facts::Codex => home.and_then(|home| codex_info(home, model)),
+        Facts::ModelsDev("") => home.and_then(|home| models_dev_info_with_home(home, model)),
+        Facts::ModelsDev(vendor) => {
+            home.and_then(|home| models_dev_info_with_home(home, &format!("{vendor}/{model}")))
         }
         // These serve other vendors' models under their own ids, so the window is the one that
         // auto-compaction already derives from the closest name.
-        CliKind::Agy | CliKind::Antigravity => antigravity_info(home?, model),
-        CliKind::Refuseless => load_cached_model_limits(home?, model).map(|context| ModelInfo {
+        Facts::Google => home.and_then(|home| antigravity_info(home, model)),
+        Facts::ClosestName => home
+            .and_then(|home| load_cached_model_limits(home, model))
+            .map(|context| ModelInfo {
+                context: Some(context),
+                ..ModelInfo::default()
+            }),
+        Facts::Nowhere => None,
+    };
+    // What the user wrote down counts for more than a guess.
+    match provider.context {
+        Some(context) => Some(ModelInfo {
             context: Some(context),
-            ..ModelInfo::default()
+            ..known.unwrap_or_default()
         }),
-        // The window of a local model is a server setting, not a property of the model.
-        CliKind::Ollama => None,
+        None => known,
     }
 }
 

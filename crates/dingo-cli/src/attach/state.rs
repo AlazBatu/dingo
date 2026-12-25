@@ -242,9 +242,9 @@ pub(crate) struct AttachState {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) preferred_run_id: Option<String>,
     pub(crate) effort: Option<dingo_core::config::EffortLevel>,
-    pub(crate) default_worker: CliKind,
-    pub(crate) worker_override: Option<CliKind>,
-    pub(crate) role_models: HashMap<String, (Option<CliKind>, Option<String>)>,
+    pub(crate) default_worker: ProviderId,
+    pub(crate) worker_override: Option<ProviderId>,
+    pub(crate) role_models: HashMap<String, (Option<ProviderId>, Option<String>)>,
     pub(crate) slash_selected_idx: usize,
     pub(crate) slash_dismissed: bool,
     /// `Ctrl+N` draft: the next plain message starts a new session instead of following one.
@@ -379,7 +379,7 @@ pub(crate) struct AttachState {
 }
 
 impl AttachState {
-    pub(crate) fn new(project_root: PathBuf, default_worker: CliKind) -> Self {
+    pub(crate) fn new(project_root: PathBuf, default_worker: ProviderId) -> Self {
         let skills = discover_skills(&project_root);
         let context_window_tokens = ProjectConfig::load_from_dir(&project_root)
             .ok()

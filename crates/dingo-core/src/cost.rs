@@ -3,7 +3,7 @@
 //! Converts persisted [`RunRecord`] token counters (`input_tokens`, `output_tokens`,
 //! `cache_read_tokens`, `cache_write_tokens`) into estimated USD costs, then aggregates
 //! runs by project, model, agent role, and worker backend. [`crate::model_catalog`] prices
-//! the models it knows; the table here covers other names by family, then by [`CliKind`].
+//! the models it knows; the table here covers other names by family, then by [`ProviderId`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::CliKind;
+use crate::adapter::ProviderId;
 use crate::config::user_home_dir;
 use crate::model_catalog::model_info_with_home;
+use crate::providers::SignIn;
 use crate::store::RunRecord;
 
 const TOKENS_PER_MILLION: f64 = 1_000_000.0;
@@ -159,14 +160,14 @@ const PRICING_GEMINI_HYDROGEN: ModelPricing = ModelPricing {
     cache_write_per_mtok: 1.50,
 };
 
-const PRICING_GEMINI_NEON: ModelPricing = ModelPricing {
+pub(crate) const PRICING_GEMINI_NEON: ModelPricing = ModelPricing {
     input_per_mtok: 3.00,
     output_per_mtok: 15.00,
     cache_read_per_mtok: 0.15,
     cache_write_per_mtok: 3.00,
 };
 
-const PRICING_GEMINI_PRO: ModelPricing = ModelPricing {
+pub(crate) const PRICING_GEMINI_PRO: ModelPricing = ModelPricing {
     input_per_mtok: 2.00,
     output_per_mtok: 12.00,
     cache_read_per_mtok: 0.20,
@@ -195,7 +196,7 @@ const PRICING_GPT_5_MINI: ModelPricing = ModelPricing {
     cache_write_per_mtok: 0.25,
 };
 
-const PRICING_GPT_4_1: ModelPricing = ModelPricing {
+pub(crate) const PRICING_GPT_4_1: ModelPricing = ModelPricing {
     input_per_mtok: 2.00,
     output_per_mtok: 8.00,
     cache_read_per_mtok: 0.50,
@@ -230,7 +231,7 @@ const PRICING_O4_MINI: ModelPricing = ModelPricing {
     cache_write_per_mtok: 1.10,
 };
 
-const PRICING_CODEX: ModelPricing = ModelPricing {
+pub(crate) const PRICING_CODEX: ModelPricing = ModelPricing {
     input_per_mtok: 1.50,
     output_per_mtok: 6.00,
     cache_read_per_mtok: 0.375,
@@ -251,14 +252,14 @@ const PRICING_DEEPSEEK_PRO: ModelPricing = ModelPricing {
     cache_write_per_mtok: 0.66,
 };
 
-const PRICING_DEEPSEEK: ModelPricing = ModelPricing {
+pub(crate) const PRICING_DEEPSEEK: ModelPricing = ModelPricing {
     input_per_mtok: 0.15,
     output_per_mtok: 0.60,
     cache_read_per_mtok: 0.003,
     cache_write_per_mtok: 0.15,
 };
 
-const PRICING_GENERIC_GATEWAY: ModelPricing = ModelPricing {
+pub(crate) const PRICING_GENERIC_GATEWAY: ModelPricing = ModelPricing {
     input_per_mtok: 1.00,
     output_per_mtok: 5.00,
     cache_read_per_mtok: 0.25,
@@ -373,43 +374,27 @@ pub fn lookup_model_pricing(model: &str) -> Option<ModelPricing> {
     None
 }
 
-/// Returns the default pricing for a worker backend when no specific model rule matches.
-pub const fn default_pricing_for_worker(worker: CliKind) -> ModelPricing {
-    match worker {
-        CliKind::Claude | CliKind::ClaudeOauth | CliKind::Anthropic => PRICING_CLAUDE_SONNET,
-        CliKind::Antigravity => PRICING_GEMINI_PRO,
-        CliKind::Agy => PRICING_GEMINI_NEON,
-        CliKind::OpenAi => PRICING_GPT_4_1,
-        CliKind::Codex => PRICING_CODEX,
-        CliKind::DeepSeek => PRICING_DEEPSEEK,
-        CliKind::OpenCode | CliKind::OpenRouter | CliKind::Refuseless => PRICING_GENERIC_GATEWAY,
-        CliKind::Ollama => ModelPricing::ZERO,
-    }
-}
-
 /// Resolves the effective pricing and source for a `(model, worker)` pair, reading the catalog
 /// files under `home`. Without a home only built-in prices apply.
 ///
-/// Local [`CliKind::Ollama`] runs always resolve to zero cost.
+/// A model on this computer costs nothing.
 pub(crate) fn resolve_pricing(
     home: Option<&Path>,
     model: &str,
-    worker: CliKind,
+    worker: ProviderId,
 ) -> (ModelPricing, PricingSource) {
-    if worker == CliKind::Ollama {
+    let provider = worker.provider();
+    if matches!(provider.sign_in, SignIn::Server(_)) {
         return (ModelPricing::ZERO, PricingSource::ProviderDefault);
     }
     let listed = model_info_with_home(home, worker, model).and_then(|info| info.pricing());
     match listed.or_else(|| lookup_model_pricing(model)) {
         Some(pricing) => (pricing, PricingSource::ModelMatch),
-        None => (
-            default_pricing_for_worker(worker),
-            PricingSource::ProviderDefault,
-        ),
+        None => (provider.price, PricingSource::ProviderDefault),
     }
 }
 
-/// Resolves the model name for a run, preferring `record.routing.model` over `worker.binary_name()`.
+/// Resolves the model name for a run, preferring `record.routing.model` over `worker.name()`.
 pub fn resolve_model_name(record: &RunRecord) -> String {
     record
         .routing
@@ -418,7 +403,7 @@ pub fn resolve_model_name(record: &RunRecord) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| record.worker.binary_name().to_owned())
+        .unwrap_or_else(|| record.worker.name().to_owned())
 }
 
 /// Per-run cost estimate derived from persisted token usage and model/provider pricing.
@@ -427,7 +412,7 @@ pub struct RunCostEstimate {
     pub run_id: String,
     pub display_name: String,
     pub project_root: PathBuf,
-    pub worker: CliKind,
+    pub worker: ProviderId,
     pub model: String,
     pub role_name: String,
     pub input_tokens: u64,
@@ -458,7 +443,7 @@ pub(crate) fn estimate_run_cost_with_home(
     let (pricing, pricing_source) = match explicit_model {
         Some(explicit) => resolve_pricing(home, explicit, record.worker),
         None => (
-            default_pricing_for_worker(record.worker),
+            record.worker.provider().price,
             PricingSource::ProviderDefault,
         ),
     };
@@ -624,7 +609,7 @@ fn build_cost_dashboard_with_home(
         let agent_label = est.role_name.clone();
         accumulate_bucket(&mut by_agent, agent_key, agent_label, &est);
 
-        let worker_key = est.worker.binary_name().to_owned();
+        let worker_key = est.worker.name().to_owned();
         let worker_label = worker_key.clone();
         accumulate_bucket(&mut by_worker, worker_key, worker_label, &est);
 
@@ -699,7 +684,7 @@ mod tests {
     fn make_run(
         id: &str,
         project_root: &str,
-        worker: CliKind,
+        worker: ProviderId,
         model: Option<&str>,
         role_name: &str,
         tokens: (u64, u64, u64, u64),
@@ -836,7 +821,11 @@ mod tests {
         ];
         for (names, [input, cache_write, cache_read, output]) in published {
             for name in names {
-                for worker in [CliKind::ClaudeOauth, CliKind::Agy, CliKind::OpenRouter] {
+                for worker in [
+                    ProviderId::CLAUDE_OAUTH,
+                    ProviderId::AGY,
+                    ProviderId::OPENROUTER,
+                ] {
                     assert_eq!(
                         resolve_pricing(None, name, worker),
                         (
@@ -873,20 +862,24 @@ mod tests {
         let tokens = (1_000_000, 100_000, 50_000_000, 1_000_000);
         for (worker, model, expected) in [
             // 1*0.2 + 0.1*0.8 + 50*0.004 + 1*0.2; without a listed write price, writes are input.
-            (CliKind::OpenCode, "opencode-go/deepseek-v4.1-flash", 0.68),
+            (
+                ProviderId::OPENCODE,
+                "opencode-go/deepseek-v4.1-flash",
+                0.68,
+            ),
             // 1*2 + 0.1*10 + 50*2 + 1*2: no listed cache price means no discount.
-            (CliKind::OpenCode, "opencode-go/kimi-k3.1-pro", 105.0),
-            (CliKind::OpenCode, "opencode-go/claude-opus-4-1", 155.2),
-            (CliKind::OpenCode, "opencode-go/beam-free", 0.0),
+            (ProviderId::OPENCODE, "opencode-go/kimi-k3.1-pro", 105.0),
+            (ProviderId::OPENCODE, "opencode-go/claude-opus-4-1", 155.2),
+            (ProviderId::OPENCODE, "opencode-go/beam-free", 0.0),
             // 1*8 + 0.1*40 + 50*0.4 + 1*10
-            (CliKind::Codex, "gpt-6.3-astra", 42.0),
+            (ProviderId::CODEX, "gpt-6.3-astra", 42.0),
             // 1*6 + 0.1*30 + 50*0.3 + 1*6
-            (CliKind::Agy, "gemini-4-neon-high", 30.0),
-            (CliKind::Antigravity, "gemini-4-neon", 30.0),
+            (ProviderId::AGY, "gemini-4-neon-high", 30.0),
+            (ProviderId::ANTIGRAVITY, "gemini-4-neon", 30.0),
             // Not the exact name, so the family rule: 1*3 + 0.1*15 + 50*0.15 + 1*3
-            (CliKind::Agy, "gemini-4.0-neon-tiered", 15.0),
+            (ProviderId::AGY, "gemini-4.0-neon-tiered", 15.0),
             // Listed without a price, so the family rule: 0.15 + 0.06 + 0.15 + 0.15
-            (CliKind::OpenCode, "opencode-go/deepseek-unpriced", 0.51),
+            (ProviderId::OPENCODE, "opencode-go/deepseek-unpriced", 0.51),
         ] {
             let run = make_run("r", "/repo", worker, Some(model), "worker", tokens);
             let est = estimate_run_cost_with_home(Some(&home.0), &run);
@@ -897,7 +890,7 @@ mod tests {
         let unknown = make_run(
             "u",
             "/repo",
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             Some("opencode-go/unlisted"),
             "worker",
             tokens,
@@ -914,7 +907,7 @@ mod tests {
         let run = make_run(
             "r",
             "/repo",
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
             Some("opencode-go/deepseek-v4.1-flash"),
             "worker",
             (1_000_000, 100_000, 50_000_000, 0),
@@ -932,7 +925,7 @@ mod tests {
         let mut with_model = make_run(
             "r1",
             "/repo/a",
-            CliKind::ClaudeOauth,
+            ProviderId::CLAUDE_OAUTH,
             Some("  claude-opus-5-5  "),
             "planner",
             (0, 0, 0, 0),
@@ -940,7 +933,7 @@ mod tests {
         assert_eq!(resolve_model_name(&with_model), "claude-opus-5-5");
 
         with_model.routing = Some(RoleModelConfig {
-            worker: Some(CliKind::ClaudeOauth),
+            worker: Some(ProviderId::CLAUDE_OAUTH),
             model: Some("   ".to_owned()),
             effort: None,
         });
@@ -956,7 +949,7 @@ mod tests {
         let ollama_run = make_run(
             "r2",
             "/repo/a",
-            CliKind::Ollama,
+            ProviderId::OLLAMA,
             Some("deepseek-r1:14b"),
             "worker",
             (500_000, 200_000, 100_000, 0),
@@ -972,7 +965,7 @@ mod tests {
         let cached_run = make_run(
             "cached",
             "/repo/alpha",
-            CliKind::ClaudeOauth,
+            ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
             "worker",
             (100_000, 50_000, 1_000_000, 200_000),
@@ -980,7 +973,7 @@ mod tests {
         let uncached_equivalent = make_run(
             "uncached",
             "/repo/alpha",
-            CliKind::ClaudeOauth,
+            ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
             "worker",
             (1_300_000, 50_000, 0, 0),
@@ -1019,7 +1012,7 @@ mod tests {
             make_run(
                 "run-b",
                 "/work/proj-a",
-                CliKind::ClaudeOauth,
+                ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
                 "reviewer",
                 (5_000_000, 0, 0, 0), // $20.00
@@ -1027,7 +1020,7 @@ mod tests {
             make_run(
                 "run-a",
                 "/work/proj-a",
-                CliKind::ClaudeOauth,
+                ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
                 "worker",
                 (5_000_000, 0, 0, 0), // $20.00 (tie on USD & tokens -> run-a before run-b)
@@ -1035,7 +1028,7 @@ mod tests {
             make_run(
                 "run-c",
                 "/work/proj-b",
-                CliKind::Agy,
+                ProviderId::AGY,
                 Some("gemini-4-neon-high"),
                 "planner",
                 (1_000_000, 0, 0, 0), // $3.00
@@ -1043,7 +1036,7 @@ mod tests {
             make_run(
                 "run-d",
                 "/work/proj-b",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 None, // provider default: codex ($1.50 in, $6.00 out)
                 "worker",
                 (1_000_000, 500_000, 0, 0), // $1.50 + $3.00 = $4.50
@@ -1097,7 +1090,7 @@ mod tests {
             make_run(
                 "r-z",
                 "/work/z-proj",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 None,
                 "worker",
                 (100, 0, 0, 0),
@@ -1105,7 +1098,7 @@ mod tests {
             make_run(
                 "r-a",
                 "/work/a-proj",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 None,
                 "worker",
                 (100, 0, 0, 0),
@@ -1113,7 +1106,7 @@ mod tests {
             make_run(
                 "r-big",
                 "/work/m-proj",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 None,
                 "worker",
                 (500, 0, 0, 0),
@@ -1133,7 +1126,7 @@ mod tests {
         let runs = vec![make_run(
             "serde-1",
             "/work/dingo",
-            CliKind::ClaudeOauth,
+            ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
             "worker",
             (10_000, 2_000, 50_000, 1_000),
@@ -1154,27 +1147,27 @@ mod tests {
     #[test]
     fn all_provider_defaults_are_valid_and_discounted_for_cache() {
         let providers = [
-            CliKind::Claude,
-            CliKind::OpenCode,
-            CliKind::ClaudeOauth,
-            CliKind::Antigravity,
-            CliKind::Agy,
-            CliKind::OpenAi,
-            CliKind::OpenRouter,
-            CliKind::DeepSeek,
-            CliKind::Ollama,
-            CliKind::Anthropic,
-            CliKind::Refuseless,
-            CliKind::Codex,
+            ProviderId::CLAUDE,
+            ProviderId::OPENCODE,
+            ProviderId::CLAUDE_OAUTH,
+            ProviderId::ANTIGRAVITY,
+            ProviderId::AGY,
+            ProviderId::OPENAI,
+            ProviderId::OPENROUTER,
+            ProviderId::DEEPSEEK,
+            ProviderId::OLLAMA,
+            ProviderId::ANTHROPIC,
+            ProviderId::REFUSELESS,
+            ProviderId::CODEX,
         ];
 
         for worker in providers {
-            let p = default_pricing_for_worker(worker);
+            let p = worker.provider().price;
             assert!(p.input_per_mtok.is_finite() && p.input_per_mtok >= 0.0);
             assert!(p.output_per_mtok.is_finite() && p.output_per_mtok >= p.input_per_mtok);
             assert!(p.cache_read_per_mtok.is_finite() && p.cache_read_per_mtok >= 0.0);
             assert!(p.cache_write_per_mtok.is_finite() && p.cache_write_per_mtok >= 0.0);
-            if worker == CliKind::Ollama {
+            if worker == ProviderId::OLLAMA {
                 assert_eq!(p, ModelPricing::ZERO);
             } else {
                 assert!(p.input_per_mtok > 0.0);
@@ -1194,7 +1187,7 @@ mod tests {
             make_run(
                 "r-1",
                 "/",
-                CliKind::OpenAi,
+                ProviderId::OPENAI,
                 Some("unknown-x"),
                 "  ",
                 (100, 10, 0, 0),
@@ -1202,7 +1195,7 @@ mod tests {
             make_run(
                 "r-2",
                 "/tmp/p",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 None,
                 "architect",
                 (500, 0, 0, 0),
@@ -1210,7 +1203,7 @@ mod tests {
             make_run(
                 "r-3",
                 "/tmp/p",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 None,
                 "architect",
                 (1_000, 0, 0, 0),

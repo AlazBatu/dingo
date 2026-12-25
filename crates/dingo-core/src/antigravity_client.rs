@@ -105,6 +105,17 @@ pub fn apply_common_headers(request: ureq::Request, token: &str) -> ureq::Reques
         .set("content-type", "application/json")
 }
 
+/// The same headers for a request that is sent elsewhere.
+pub(crate) fn common_headers(token: &str) -> Vec<(String, String)> {
+    [
+        ("authorization", format!("Bearer {token}").as_str()),
+        ("user-agent", USER_AGENT),
+        ("x-goog-api-client", GOOG_API_CLIENT),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .to_vec()
+}
+
 /// Calls `v1internal:loadCodeAssist` to discover the `cloudaicompanionProject` ID.
 pub fn discover_project_id(agent: &ureq::Agent, base_url: &str, token: &str) -> Option<String> {
     let load_url = format!(
