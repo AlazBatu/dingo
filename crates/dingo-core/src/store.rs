@@ -1353,6 +1353,17 @@ impl SqliteStore {
         Ok(pid.is_some_and(crate::process::is_process_alive))
     }
 
+    /// Remembers that the user stopped the run, before the run itself has noticed. It may never
+    /// do so, when Dingo is closed right after.
+    pub fn note_cancel(&self, run_id: &str) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE runs SET error = 'cancelled by user'
+             WHERE id = ?1 AND status IN ('queued', 'running', 'verifying', 'reviewing')",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
     /// When the run last showed that it was working.
     pub fn last_heartbeat(&self, run_id: &str) -> Result<Option<i64>, StoreError> {
         let conn = self.lock_conn()?;
@@ -2532,20 +2543,39 @@ impl SqliteStore {
 
     /// Marks any non-terminal active runs left over from an unclean daemon shutdown as failed,
     /// and clears unconfirmed (`accepted = 0`) follow receipts so a crash mid-dispatch never
-    /// permanently locks out retries.
+    /// permanently locks out retries. A run that another living process works on, such as
+    /// `dingo run` in a terminal, is not left over.
     pub fn recover_stale_runs(&self) -> Result<usize, StoreError> {
         let conn = self.lock_conn()?;
         let updated_at_ms = now_ms();
-        let count = conn.execute(
-            r#"
-            UPDATE runs
-            SET status = 'failed',
-                error = COALESCE(error, 'interrupted by daemon restart'),
-                updated_at_ms = ?1
-            WHERE status IN ('queued', 'running', 'verifying', 'reviewing')
-            "#,
-            params![updated_at_ms],
-        )?;
+        let active: Vec<(String, Option<u32>, Option<i64>)> = conn
+            .prepare(
+                "SELECT id, pid, heartbeat_at_ms FROM runs
+                 WHERE status IN ('queued', 'running', 'verifying', 'reviewing')",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut count = 0;
+        for (id, pid, heartbeat) in active {
+            let works_elsewhere = pid.is_some_and(|pid| {
+                pid != std::process::id() && crate::process::is_process_alive(pid)
+            }) && heartbeat.is_some_and(|beat| {
+                updated_at_ms.saturating_sub(beat) < crate::engine::DEFAULT_STALE_HEARTBEAT_MS
+            });
+            if works_elsewhere {
+                continue;
+            }
+            count += conn.execute(
+                r#"
+                UPDATE runs
+                SET status = 'failed',
+                    error = COALESCE(error, 'interrupted by daemon restart'),
+                    updated_at_ms = ?1
+                WHERE id = ?2
+                "#,
+                params![updated_at_ms, id],
+            )?;
+        }
         let _ = conn.execute("DELETE FROM follow_receipts WHERE accepted = 0", []);
         Ok(count)
     }

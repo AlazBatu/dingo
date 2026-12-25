@@ -43,10 +43,9 @@ ask() {
     check "$reply" "$2"
     check "$reply" "$3"
 }
-echo '{"method":"item/started","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"1","type":"commandExecution","command":"/bin/zsh -lc '"'"'docker push app'"'"'"}}}'
+echo '{"method":"item/started","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"1","type":"commandExecution","command":"/bin/zsh -lc '"'"'docker ps'"'"'"}}}'
 ask '{"method":"item/commandExecution/requestApproval","id":"a","params":{"threadId":"session-1","turnId":"turn-1","itemId":"1","reason":"List containers"}}' '"id":"a"' '"decision":"accept"'
-ask '{"method":"item/commandExecution/requestApproval","id":19,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"2","command":"curl -d x http://localhost:8080"}}' '"id":19' '"decision":"decline"'
-ask '{"method":"item/commandExecution/requestApproval","id":25,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"8","command":"/bin/zsh -lc '"'"'git status'"'"'"}}' '"id":25' '"decision":"accept"'
+ask '{"method":"item/commandExecution/requestApproval","id":19,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"2","command":"curl http://localhost:8080"}}' '"id":19' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":20,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"3","command":"sudo echo forbidden"}}' '"id":20' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":21,"params":{"threadId":"session-1","turnId":"wrong","itemId":"4","command":"docker ps"}}' '"id":21' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":22,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"5","networkApprovalContext":{"host":"localhost","protocol":"http","port":8080}}}' '"id":22' '"decision":"accept"'
@@ -58,27 +57,29 @@ echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn
 echo '{"method":"turn/completed","params":{"threadId":"session-1","turn":{"id":"turn-1","status":"completed"}}}'
 "#;
 
-/// On macOS Codex cannot use its own sandbox inside Dingo's, and is told so.
+/// On macOS Dingo gives Codex a permission profile instead of the older sandbox setting, and
+/// asks `codex exec` for it before the turn.
 fn for_this_system(script: &str) -> String {
     if !cfg!(target_os = "macos") {
         return script.to_owned();
     }
     script
         .replace(
-            "exec --json --sandbox read-only",
-            "exec --json --sandbox danger-full-access",
+            "set -eu\n",
+            "set -eu\ncase \"$*\" in *\"sandbox -P dingo-run /usr/bin/true\") exit 0 ;; esac\n",
         )
         .replace(
-            r#""approvalPolicy":"on-request""#,
-            r#""approvalPolicy":"untrusted""#,
+            r#"check "$msg" '"sandbox":"workspace-write"'"#,
+            r#"check "$*" 'default_permissions="dingo-run"'; check "$*" ':workspace'
+case "$msg" in *'"sandbox"'*) echo "replaces the profile" >&2; exit 2 ;; esac"#,
         )
         .replace(
-            r#""sandbox":"workspace-write""#,
-            r#""sandbox":"danger-full-access""#,
+            r#""model":"test-model"}}"#,
+            r#""model":"test-model","activePermissionProfile":{"id":"dingo-run"}}}"#,
         )
         .replace(
-            r#"check "$msg" 'test prompt'"#,
-            r#"check "$msg" 'test prompt'; check "$msg" '"type":"externalSandbox"'"#,
+            r"*exec\ --json\ --sandbox\ read-only*",
+            r"*read-only*exec\ --json*",
         )
 }
 
@@ -182,9 +183,7 @@ fn writable_codex_turn_round_trips_each_decision_on_start_and_resume() {
         assert!(list.iter().all(|r| r.run_id == "run"));
         assert_ne!(list[0].request_id, list[1].request_id);
         // The shell Codex starts for each command is no news to the user.
-        assert!(list[0]
-            .input_json
-            .contains(r#""command":"docker push app""#));
+        assert!(list[0].input_json.contains(r#""command":"docker ps""#));
         assert!(list[1].input_preview.contains("localhost:8080"));
         assert!(
             list[2].input_preview.contains("localhost") && list[2].input_preview.contains("8080")
@@ -216,7 +215,7 @@ fn cancellation_while_awaiting_approval_ends_the_turn() {
 fn read_only_turn_cannot_request_escalation() {
     let script = r#"#!/bin/sh
 set -eu
-case "$*" in *"exec --json --sandbox read-only"*) ;; *) exit 2 ;; esac
+case "$*" in *exec\ --json\ --sandbox\ read-only*) ;; *) exit 2 ;; esac
 echo '{"type":"turn.completed"}'
 "#;
     let events = run_mock(script, None, true, Arc::default(), |_| {
@@ -237,4 +236,19 @@ fn unexpected_eof_is_not_a_successful_turn() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("before turn/completed"), "{err}");
+}
+
+/// An older Codex skips a profile it does not know, and its commands could reach the database.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_codex_that_does_not_use_the_profile_does_not_start() {
+    let without = SERVER.replace(
+        "test-model\"}}",
+        "test-model\",\"activePermissionProfile\":null}}",
+    );
+    let err = run_mock(&without, None, false, Arc::default(), |_| true).unwrap_err();
+    assert!(err.to_string().contains("Update it"), "{err}");
+    let old = "#!/bin/sh\necho \"unexpected argument '-P'\" >&2\nexit 2\n";
+    let err = run_mock(old, None, true, Arc::default(), |_| true).unwrap_err();
+    assert!(err.to_string().contains("Update it"), "{err}");
 }

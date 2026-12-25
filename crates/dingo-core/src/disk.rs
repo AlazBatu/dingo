@@ -23,6 +23,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
             }
             stat.assume_init()
         };
+        if stat.f_flag & libc::ST_RDONLY != 0 {
+            return None;
+        }
         #[allow(clippy::unnecessary_cast)]
         Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     }

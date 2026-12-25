@@ -685,36 +685,6 @@ fn allowed_in_auto(
     )
 }
 
-/// Like [`evaluate_permission_in_workspace`] for a shell command that the OS keeps from writing
-/// outside `workspace_root`. `auto` then need not ask about a command only because Dingo does not
-/// know it, such as `python3 build.py`. It still asks before anything that reaches other people
-/// or machines, or that has another program outside the sandbox do the work.
-pub(crate) fn evaluate_confined_command(
-    policy: &PermissionPolicy,
-    workspace_root: &Path,
-    command: &str,
-) -> PermissionDecision {
-    const LEAVES_SANDBOX: &[&str] = &["open", "launchctl", "crontab", "at", "batch", "security"];
-    let input = serde_json::json!({ "command": command });
-    let decision = evaluate_permission_in_workspace(policy, workspace_root, "bash", &input);
-    if policy.mode != PermissionMode::Auto || !matches!(decision, PermissionDecision::Ask(_)) {
-        return decision;
-    }
-    let analysis = analyze_shell_command(command);
-    let stays_inside = !analysis.has_unparseable_segment
-        && !analysis.commands.is_empty()
-        && match_bash_rules(&analysis, &policy.ask_bash).is_none()
-        && analysis.commands.iter().all(|cmd| {
-            classify_shell_command(cmd) != EffectClass::ExternalWrite
-                && !LEAVES_SANDBOX.contains(&cmd.cmd.as_str())
-        });
-    if stays_inside {
-        PermissionDecision::Allow
-    } else {
-        decision
-    }
-}
-
 /// The script of `sh -c script`, the form in which Codex reports every command, else `command`.
 pub(crate) fn unwrap_shell(command: &str) -> String {
     let words = shlex::split(command).unwrap_or_default();
@@ -2703,6 +2673,30 @@ fn classify_git(cmd: &ParsedCommand) -> EffectClass {
     }
 }
 
+/// Whether `dingo dispatch` starts a subagent of this run with the routing of its role. With
+/// another model, or cut loose from the run that `DINGO_RUN_ID` names, it is something the user
+/// has to be asked about: it runs on their bill and outside the limits of this run.
+fn delegates_plainly(cmd: &ParsedCommand) -> bool {
+    let mut args = cmd.all_args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--worker" | "--model" | "--effort" => return false,
+            "--parent" => {
+                let value = value.or_else(|| args.next().map(String::as_str));
+                if !matches!(value, Some("$DINGO_RUN_ID" | "${DINGO_RUN_ID}")) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !cmd.env_prefixed
+}
+
 fn classify_dingo(cmd: &ParsedCommand) -> EffectClass {
     let sub = cmd.positionals.first().map(String::as_str);
     let action = cmd.positionals.get(1).map(String::as_str);
@@ -2712,6 +2706,7 @@ fn classify_dingo(cmd: &ParsedCommand) -> EffectClass {
             EffectClass::Read
         }
         Some("memory") if matches!(action, Some("list" | "search" | "get")) => EffectClass::Read,
+        Some("dispatch" | "run") if !delegates_plainly(cmd) => EffectClass::ExternalWrite,
         Some("dispatch" | "run") => EffectClass::LocalWrite,
         _ => EffectClass::Admin,
     }
@@ -4587,6 +4582,26 @@ mod tests {
                 actor_tool_denial(&worker, &policy, &root, &control, "bash", &input).is_some(),
                 "{root:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_plain_delegation_goes_without_a_question() {
+        let effect = classify_shell_effect;
+        for plain in [
+            "dingo dispatch --parent \"$DINGO_RUN_ID\" --role scout --wait 'use --model x'",
+            "dingo dispatch 'work'",
+        ] {
+            assert_eq!(effect(plain), EffectClass::LocalWrite, "{plain}");
+        }
+        for asks in [
+            "dingo dispatch work --model claude-opus-5-6",
+            "dingo dispatch work --worker=claude",
+            "dingo run work --effort high",
+            "DINGO_RUN_ID= dingo dispatch work",
+            "dingo dispatch --parent 11111111 work",
+        ] {
+            assert_eq!(effect(asks), EffectClass::ExternalWrite, "{asks}");
         }
     }
 

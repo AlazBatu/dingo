@@ -1230,7 +1230,12 @@ impl<'a> RunContext<'a> {
                     return Ok(AgentPhaseResult {
                         output_text,
                         summary: final_summary,
-                        error: failure_message.or_else(|| work.blocked()),
+                        // A person reads what Alpha answers. Of a subagent they see the status.
+                        error: failure_message.or_else(|| {
+                            (crate::role_id_for_name(role) != "alpha")
+                                .then(|| work.blocked())
+                                .flatten()
+                        }),
                     });
                 };
 
@@ -1378,7 +1383,7 @@ impl<'a> RunContext<'a> {
     }
 }
 
-/// What became of the commands and edits an agent tried in one turn.
+/// What became of the steps an agent tried in one turn.
 #[derive(Default)]
 struct WorkSeen {
     done: bool,
@@ -1388,27 +1393,25 @@ struct WorkSeen {
 
 impl WorkSeen {
     fn note(&mut self, tool: &str, output: &str, is_error: bool) {
-        const WORK: &[&str] = &[
-            "bash",
-            "shell",
-            "write",
-            "edit",
-            "multiedit",
-            "patch",
-            "apply_patch",
-            "multi_edit",
-            "write_file",
-            "run_command",
+        /// They say something to somebody or look for a tool, and get no work done.
+        const TALK: &[&str] = &[
+            "toolsearch",
+            "read_decisions",
+            "note_assumption",
+            "ask_user",
+            "read_board",
+            "post_board",
         ];
-        if !WORK.contains(&tool.to_ascii_lowercase().as_str()) {
-            return;
-        }
-        if is_error && crate::permissions::is_refusal(output) {
+        let tool = tool.to_ascii_lowercase();
+        let tool = tool.rsplit("__").next().unwrap_or(&tool);
+        // A program that names one folder it may not open among many is no refusal.
+        let refused = is_error && output.len() < 500 && crate::permissions::is_refusal(output);
+        if refused {
             self.refused += 1;
             if self.first_refusal.is_empty() {
                 self.first_refusal = output.trim().chars().take(200).collect();
             }
-        } else {
+        } else if !TALK.contains(&tool) {
             // A command that ran and failed, such as a red test, is work too.
             self.done = true;
         }
@@ -4233,14 +4236,21 @@ mod tests {
             work.blocked()
         };
         let refused = ("bash", "permission denied by user for 'bash'", true);
-        let blocked = seen(&[refused, ("read_decisions", "none", false), refused]);
+        let blocked = seen(&[
+            refused,
+            ("mcp__dingo_session__read_decisions", "none", false),
+            refused,
+        ]);
         assert!(blocked.unwrap().starts_with("All 2 steps"));
         assert!(seen(&[("Bash", "This command requires approval", true)]).is_some());
 
         assert_eq!(seen(&[]), None);
         assert_eq!(seen(&[refused, ("edit", "edited a", false)]), None);
         assert_eq!(seen(&[refused, ("bash", "test failed", true)]), None);
-        assert_eq!(seen(&[("Read", "Permission denied", true)]), None);
+        // It read files and answered.
+        assert_eq!(seen(&[refused, ("Read", "text", false)]), None);
+        let listing = format!("{}find: /x: Permission denied", "/a/file\n".repeat(100));
+        assert_eq!(seen(&[("bash", &listing, true)]), None);
     }
 
     #[test]

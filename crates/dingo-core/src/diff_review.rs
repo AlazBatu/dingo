@@ -131,9 +131,12 @@ impl DiffReviewState {
         for file in files {
             self.marks
                 .insert(file.path.clone(), mark_of(&file.path, &file.hunks));
+            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             for hunk in &file.hunks {
-                self.marks
-                    .insert(hunk.id.clone(), mark_of(&file.path, [hunk]));
+                let mark = mark_of(&file.path, [hunk]);
+                let nth = seen.entry(mark.clone()).or_default();
+                self.marks.insert(hunk.id.clone(), format!("{mark}#{nth}"));
+                *nth += 1;
             }
         }
         let decided = |key: &String| {
@@ -145,29 +148,36 @@ impl DiffReviewState {
     }
 
     /// Moves each decision to where its change is in `files` now. A decision about a change that
-    /// the agent has since altered or taken back is over.
+    /// the agent has since altered or taken back is over. Of several changes that look the same,
+    /// a rejection stays with one of them as long as there is one.
     pub fn settle(&mut self, files: &[DiffFile]) {
-        let mut now: BTreeMap<String, String> = BTreeMap::new();
+        if self.marks.is_empty() {
+            // Saved by a version that kept no marks: the positions are all there is.
+            return;
+        }
+        let mut now: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for file in files {
             for hunk in &file.hunks {
-                now.entry(format!("h{}", mark_of(&file.path, [hunk])))
-                    .or_insert_with(|| hunk.id.clone());
+                now.entry(mark_of(&file.path, [hunk]))
+                    .or_default()
+                    .push(hunk.id.clone());
             }
-            now.insert(
-                format!("f{}", mark_of(&file.path, &file.hunks)),
-                file.path.clone(),
-            );
         }
         let old = std::mem::replace(self, Self::new(self.run_id.clone()));
         self.updated_at_ms = old.updated_at_ms;
         for (key, mark) in &old.marks {
-            let is_file = old.file_decisions.contains_key(key);
-            let kind = if is_file || files.iter().any(|file| file.path == *key) {
-                'f'
-            } else {
-                'h'
+            let rejected = old.hunk_decisions.get(key) == Some(&ReviewDecision::Rejected);
+            let new_key = match mark.split_once('#') {
+                Some((mark, nth)) => now.get(mark).and_then(|ids| {
+                    let nth: usize = nth.parse().ok()?;
+                    ids.get(nth).or_else(|| ids.last().filter(|_| rejected))
+                }),
+                None => files
+                    .iter()
+                    .find(|file| file.path == *key && mark_of(&file.path, &file.hunks) == *mark)
+                    .map(|file| &file.path),
             };
-            let Some(new_key) = now.get(&format!("{kind}{mark}")) else {
+            let Some(new_key) = new_key else {
                 continue;
             };
             if let Some(decision) = old.file_decisions.get(key) {
@@ -179,8 +189,8 @@ impl DiffReviewState {
             if let Some(comment) = old.comments.get(key) {
                 self.comments.insert(new_key.clone(), comment.clone());
             }
-            self.marks.insert(new_key.clone(), mark.clone());
         }
+        self.mark(files);
     }
 }
 
@@ -713,7 +723,12 @@ pub fn summarize_review(files: &[DiffFile], state: &DiffReviewState) -> DiffRevi
 pub fn merge_objection(data_dir: &Path, run: &crate::store::RunRecord) -> Option<String> {
     let mut state = match load_diff_review(data_dir, &run.id) {
         Ok(state) => state,
-        Err(err) => return Some(format!("Cannot read your review of these changes: {err}")),
+        Err(_) => {
+            return Some(
+                "Your review of these changes cannot be read. Approve or reject one of them again, then merge."
+                    .to_owned(),
+            )
+        }
     };
     let rejected = |state: &DiffReviewState| {
         (state.hunk_decisions.values())
@@ -905,6 +920,25 @@ mod tests {
         // The first change is gone and the second one moved.
         assert_eq!(decided(&diff(&[(25, "two")])), at("0:0"));
         assert_eq!(decided(&diff(&[(1, "one"), (20, "better")])).0.len(), 0);
+
+        // Two changes that look the same keep decisions of their own.
+        let twins = diff(&[(1, "one"), (20, "one")]);
+        let mut state = DiffReviewState::new("r");
+        let decide = |state: &mut DiffReviewState, id: &str, decision| {
+            state.hunk_decisions.insert(id.into(), decision);
+        };
+        decide(&mut state, "0:0", ReviewDecision::Rejected);
+        decide(&mut state, "0:1", ReviewDecision::Approved);
+        state.mark(&twins);
+        let before = state.clone();
+        state.settle(&twins);
+        assert_eq!(state, before);
+        let mut second = DiffReviewState::new("r");
+        decide(&mut second, "0:1", ReviewDecision::Rejected);
+        second.mark(&twins);
+        second.settle(&diff(&[(1, "one")]));
+        assert_eq!(second.hunk_decisions["0:0"], ReviewDecision::Rejected);
+        let before = diff(&[(1, "one"), (20, "two")]);
 
         let mut whole = DiffReviewState::new("r");
         whole

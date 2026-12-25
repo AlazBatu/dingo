@@ -4947,7 +4947,7 @@ fn execute_cancel(
         .and_then(|s| s.find_run_by_prefix(run_id).ok().flatten())
         .map(|r| r.id);
 
-    let mut b = broker
+    let b = broker
         .lock()
         .map_err(|_| "broker lock poisoned".to_owned())?;
 
@@ -4994,9 +4994,16 @@ fn execute_cancel(
     if let Some(flag) = flag {
         flag.store(true, Ordering::Relaxed);
     }
-    b.broadcast(&ServerMessage::Cancelled {
-        run_id: resolved_id,
-    });
+    drop(b);
+    // Before anybody hears of it: they may close Dingo at once.
+    if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+        let _ = store.note_cancel(&resolved_id);
+    }
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Cancelled {
+            run_id: resolved_id,
+        });
+    }
     Ok(())
 }
 
@@ -6652,6 +6659,8 @@ mod tests {
         add("child", &|run| run.parent_run_id = Some("lead".into()));
         add("room", &|run| run.trigger = Some("room".into()));
         add("cancelled", &|run| run.status = RunStatus::Cancelled);
+        add("just-stopped", &|_| {});
+        store.note_cancel("just-stopped").unwrap();
         add("own-error", &|run| {
             run.status = RunStatus::Failed;
             run.error = Some("usage limit".into());
