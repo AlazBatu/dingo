@@ -258,28 +258,31 @@ pub(super) fn later(text: &str) {
 #[derive(Default)]
 pub(crate) struct Pieces {
     text: String,
-    thinking: bool,
+    thought: String,
 }
 
 impl Pieces {
+    /// Some providers send the end of a thought after the first word of the answer, which must
+    /// not tear that word apart.
     pub(crate) fn add(&mut self, text: &str, thinking: bool, emit: &mut dyn FnMut(AgentEvent)) {
         const ENOUGH: usize = 80;
-        if self.thinking != thinking {
-            self.flush(emit);
+        if thinking {
+            self.thought.push_str(text);
+            return;
         }
-        self.thinking = thinking;
         self.text.push_str(text);
-        if !thinking && (self.text.len() >= ENOUGH || self.text.ends_with('\n')) {
+        if self.text.len() >= ENOUGH || self.text.ends_with('\n') {
             self.flush(emit);
         }
     }
 
     pub(crate) fn flush(&mut self, emit: &mut dyn FnMut(AgentEvent)) {
+        let thought = std::mem::take(&mut self.thought);
+        if !thought.is_empty() {
+            emit(AgentEvent::Thinking { text: thought });
+        }
         let text = std::mem::take(&mut self.text);
-        if text.is_empty() {
-        } else if self.thinking {
-            emit(AgentEvent::Thinking { text });
-        } else {
+        if !text.is_empty() {
             emit(AgentEvent::TextDelta { text });
         }
     }
@@ -421,8 +424,9 @@ mod tests {
         let mut pieces = Pieces::default();
         for (text, thinking) in [
             ("so ", true),
-            ("then", true),
+            ("the", true),
             ("Hel", false),
+            ("n", true),
             ("lo\n", false),
             ("end", false),
         ] {
