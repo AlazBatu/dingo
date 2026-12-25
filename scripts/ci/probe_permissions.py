@@ -20,6 +20,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import http.server
 from pathlib import Path
 
@@ -81,6 +82,23 @@ def commands(cli: str, *cmds: str) -> list:
     return [["Bash", {"command": cmd, "description": "d"}] for cmd in cmds]
 
 
+def goes_on_after_a_restart(probe: Session, cli: str) -> bool:
+    """Ends the daemon in the middle of a command, and starts it again."""
+    Model.script, Model.between, Model.requests = commands(cli, "sleep 20"), None, []
+    with probe.serving() as server:
+        probe.call("dispatch", "Long work", "--worker", cli, "--no-review", "--json")
+        time.sleep(4)
+        server.kill()
+    Model.script = []
+    asked = len(Model.requests)
+    with probe.serving():
+        for _ in range(100):
+            time.sleep(0.1)
+            if any("Dingo stopped while you were working" in request for request in Model.requests[asked:]):
+                return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dingo", default="target/debug/dingo")
@@ -138,6 +156,7 @@ def main():
                 checks["edits a file"] = "from a patch" in told[5]
                 checks["cannot change its own settings"] = "#" not in probe.codex_config.read_text()
                 checks["asks nothing in its copy"] = not any("outside" not in what for _, what in probe.asked)
+            checks["goes on after a restart"] = goes_on_after_a_restart(probe, cli)
             for name, ok in checks.items():
                 failed += not ok
                 print(f"{'ok  ' if ok else 'FAIL'} {cli}: {name}")

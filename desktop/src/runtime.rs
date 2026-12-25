@@ -282,7 +282,22 @@ pub fn login_shell_path() -> Option<OsString> {
             } else {
                 "/bin/bash"
             };
-            read_login_path(&shell.unwrap_or_else(|| system.into()), LOGIN_SHELL_TIMEOUT)
+            let shell = shell.unwrap_or_else(|| system.into());
+            let kept = env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/share/dingo/login-path"));
+            let read = move || read_login_path(&shell, LOGIN_SHELL_TIMEOUT);
+            let Some(kept) = kept else {
+                return read();
+            };
+            // The files of a shell take most of a second, and nothing shows until then. What
+            // changed since the last start counts from the next one.
+            if let Some(path) = kept_path(&kept) {
+                thread::spawn(move || read().map(|path| keep_path(&kept, &path)));
+                return Some(path);
+            }
+            let path = read()?;
+            keep_path(&kept, &path);
+            Some(path)
         })
         .clone()
     }
@@ -290,6 +305,36 @@ pub fn login_shell_path() -> Option<OsString> {
     {
         None
     }
+}
+
+/// Stores `path` with the folders in it that exist, one per line.
+#[cfg(unix)]
+fn keep_path(file: &Path, path: &OsStr) {
+    let mut lines = vec![path.to_owned()];
+    lines.extend(
+        env::split_paths(path)
+            .filter(|dir| dir.is_dir())
+            .map(PathBuf::into_os_string),
+    );
+    let next = file.with_extension("next");
+    if fs::write(&next, lines.join(OsStr::new("\n")).as_encoded_bytes()).is_ok() {
+        let _ = fs::rename(next, file);
+    }
+}
+
+/// The path of the last start, unless one of its folders is gone: another version of Node has
+/// another folder, and the old path would hide every tool in it.
+#[cfg(unix)]
+fn kept_path(file: &Path) -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let text = fs::read(file).ok()?;
+    let mut lines = text
+        .split(|byte| *byte == b'\n')
+        .map(|line| OsString::from_vec(line.to_vec()));
+    let path = lines.next().filter(|path| !path.is_empty())?;
+    let mut folders = lines.peekable();
+    folders.peek()?;
+    folders.all(|dir| Path::new(&dir).is_dir()).then_some(path)
 }
 
 #[cfg(unix)]
@@ -918,6 +963,23 @@ pub fn open_in_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_path_of_the_last_start_counts_while_its_folders_exist() {
+        let dir = env::temp_dir().join(format!("dingo-kept-path-{}", std::process::id()));
+        let (tools, file) = (dir.join("node-1/bin"), dir.join("login-path"));
+        fs::create_dir_all(&tools).unwrap();
+        assert_eq!(kept_path(&file), None);
+        let path = env::join_paths([tools.as_path(), Path::new("/no/such/folder")]).unwrap();
+        keep_path(&file, &path);
+        assert_eq!(kept_path(&file), Some(path));
+        fs::remove_dir_all(dir.join("node-1")).unwrap();
+        assert_eq!(kept_path(&file), None);
+        fs::write(&file, "").unwrap();
+        assert_eq!(kept_path(&file), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn only_web_pages_open_in_the_browser() {

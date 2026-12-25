@@ -686,6 +686,8 @@ def respond(route):
                 retry_workflow_state["retried"] = True
                 retry_workflow_state["pending_graphs"] = 1
             return route.fulfill(json=dict(ok=True))
+        if path.endswith("/api/looking"):  # sent whenever the window comes to the front
+            return route.fulfill(json=dict(ok=True))
         posts.append((path, payload))
         if path.endswith("/api/onboarding"):
             onboarding_state["complete"] = bool((payload or {}).get("complete"))

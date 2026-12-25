@@ -612,7 +612,7 @@ fn serve(
     drop(old);
     let log = record.folder.join(SERVER_LOG);
     let server = dev_server::start(ctx, working_dir, command, port, &log, |pid| {
-        let at = started_at(pid);
+        let at = crate::process::started_at(pid);
         record.server = Some(Started { pid, at });
         write_record(&ctx.data_dir, &ctx.run_id, &record)
     })?;
@@ -749,7 +749,7 @@ fn end_processes(record: &Record) {
         }
     }
     if let Some(server) = &record.server {
-        if !server.at.is_empty() && started_at(server.pid) == server.at {
+        if !server.at.is_empty() && crate::process::started_at(server.pid) == server.at {
             crate::process::terminate_process_group(server.pid, Duration::from_secs(1));
         }
     }
@@ -780,12 +780,6 @@ fn kill(pid: u32) {
 
 fn process_command(pid: u32) -> String {
     ps(&["-ww", "-o", "command=", "-p", &pid.to_string()])
-}
-
-fn started_at(pid: u32) -> String {
-    ps(&["-o", "lstart=", "-p", &pid.to_string()])
-        .trim()
-        .to_owned()
 }
 
 fn processes_naming(folder: &Path) -> Vec<u32> {

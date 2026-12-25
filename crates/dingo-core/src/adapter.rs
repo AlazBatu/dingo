@@ -2300,6 +2300,8 @@ fn run_cli_stream(
         })?
         .with_grace(DEFAULT_KILL_GRACE);
     let pid = guard.id().unwrap_or(0);
+    let _listed =
+        crate::tools::current_run_context().map(|ctx| crate::orphans::list(&ctx.data_dir, pid));
 
     let stdout = guard
         .child_mut()

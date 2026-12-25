@@ -1188,6 +1188,8 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
         }
     }
     let _ = store.recover_stale_runs();
+    crate::orphans::end_all(data_dir);
+    resume_interrupted_runs(&store, data_dir, now_ms);
     crate::adapter::remove_old_instruction_files();
     crate::browser::end_all(data_dir);
     crate::rewind::settle_interrupted_undos(&store);
@@ -2736,6 +2738,90 @@ fn is_wakeable_parent_status(status: RunStatus) -> bool {
     matches!(status, RunStatus::Completed | RunStatus::ReadyForMerge)
 }
 
+/// Prefix of the inbox message that tells a session it was cut off.
+const INTERRUPTED: &str = "interrupted-";
+/// How the note about it starts in the chat.
+const INTERRUPTED_NOTE: &str = "[interrupted]";
+/// After this long the user has moved on, and a session that starts by itself surprises them.
+const RESUME_WITHIN_MS: i64 = 60 * 60 * 1000;
+
+/// Lets sessions go on that were working when Dingo stopped. Only what the user started: a
+/// lead decides about its subagents. A session that is cut off again before the user wrote
+/// anything stays as it is, since it may be what stops Dingo.
+fn resume_interrupted_runs(store: &SqliteStore, data_dir: &Path, now: i64) {
+    let on = crate::features::Features::load(data_dir)
+        .is_ok_and(|features| features.enabled(crate::features::RESUME, None));
+    let runs = store.list_runs(200).unwrap_or_default();
+    for run in runs {
+        let cut_off = run.status == RunStatus::Failed
+            && run.error.as_deref().is_some_and(|error| {
+                error.starts_with("crash recovery") || error == "interrupted by daemon restart"
+            });
+        let from_user = run.parent_run_id.is_none()
+            && matches!(run.trigger.as_deref(), None | Some("user" | "bot_chat"));
+        let recent = store
+            .last_heartbeat(&run.id)
+            .ok()
+            .flatten()
+            .is_some_and(|beat| now.saturating_sub(beat) < RESUME_WITHIN_MS);
+        if !(on && cut_off && from_user && recent) {
+            continue;
+        }
+        let events = store.list_events(&run.id).unwrap_or_default();
+        let since_user = events
+            .iter()
+            .rev()
+            .take_while(|event| event.role != "user")
+            .filter_map(|event| match &event.event {
+                AgentEvent::TextDelta { text } if event.role == "system" => Some(text),
+                _ => None,
+            });
+        if { since_user }.any(|text| text.starts_with(INTERRUPTED_NOTE)) {
+            continue;
+        }
+        let children: Vec<String> = store
+            .list_children(&run.id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|child| {
+                child.status == RunStatus::Failed && child.updated_at_ms >= run.updated_at_ms - 5000
+            })
+            .map(|child| {
+                format!(
+                    "{} ({})",
+                    child.display_name(),
+                    &child.id[..8.min(child.id.len())]
+                )
+            })
+            .collect();
+        let mut body = "Dingo stopped while you were working, and runs again now. The last step may be done, half done or not started: look before you repeat anything that has an effect outside this workspace. Then go on with the task.".to_owned();
+        if !children.is_empty() {
+            body.push_str(&format!(
+                " These subagents stopped too and do not go on by themselves: {}.",
+                children.join(", ")
+            ));
+        }
+        let queued = crate::inbox::enqueue_message(
+            data_dir,
+            &run.id,
+            &format!("{INTERRUPTED}{now}"),
+            crate::inbox::DeliveryLane::Steer,
+            &body,
+            true,
+            now,
+        );
+        if queued.is_err() {
+            continue;
+        }
+        if let Ok(seq) = store.next_event_seq(&run.id) {
+            let text = format!(
+                "{INTERRUPTED_NOTE} Dingo stopped while this session was working. It goes on now."
+            );
+            let _ = store.append_event(&run.id, seq, "system", &AgentEvent::TextDelta { text });
+        }
+    }
+}
+
 /// Wakes an idle run that holds durable `wake_on_restart` steer notices by starting a
 /// follow-up turn with an empty prompt; `continue_run` drains the inbox into that turn.
 fn wake_run_with_pending_notices_with<F>(
@@ -2754,6 +2840,7 @@ where
     if !has_wake_notice {
         return Ok(false);
     }
+    let was_cut_off = (state.messages.iter()).any(|message| message.id.starts_with(INTERRUPTED));
     {
         let b = broker
             .lock()
@@ -2772,7 +2859,7 @@ where
     else {
         return Ok(false);
     };
-    if !is_wakeable_parent_status(run.status) {
+    if !is_wakeable_parent_status(run.status) && !(was_cut_off && run.status == RunStatus::Failed) {
         return Ok(false);
     }
     match spawn_follow(data_dir, broker, &run.id, String::new(), false) {
@@ -4981,6 +5068,11 @@ fn execute_delete(
 fn maybe_dispatch_notification(data_dir: &Path, event: crate::notify::NotificationEvent) {
     let path = data_dir.join(crate::notify::NOTIFY_CONFIG_FILE);
     if !path.exists() {
+        let on = crate::features::Features::load(data_dir)
+            .is_ok_and(|features| features.enabled(crate::features::NOTIFY, None));
+        if on && !crate::notify::user_is_looking(data_dir, now_ms()) {
+            thread::spawn(move || crate::notify::show_on_this_computer(&event));
+        }
         return;
     }
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -6541,6 +6633,62 @@ mod tests {
             .expect("cancelled skip");
         assert!(!woke);
         assert_eq!(calls.get(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_that_was_cut_off_goes_on_once() {
+        let dir = std::env::temp_dir().join(format!("dingo-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let add = |id: &str, change: &dyn Fn(&mut RunRecord)| {
+            let mut run = sample_run(id, &dir);
+            run.status = RunStatus::Running;
+            change(&mut run);
+            store.insert_run(&run).unwrap();
+            store.touch_run_heartbeat(id).unwrap();
+        };
+        add("lead", &|_| {});
+        add("child", &|run| run.parent_run_id = Some("lead".into()));
+        add("room", &|run| run.trigger = Some("room".into()));
+        add("cancelled", &|run| run.status = RunStatus::Cancelled);
+        add("own-error", &|run| {
+            run.status = RunStatus::Failed;
+            run.error = Some("usage limit".into());
+        });
+        let waiting = || crate::inbox::list_wake_on_restart_runs(&dir).unwrap();
+
+        store.recover_stale_runs().unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms() + 2 * RESUME_WITHIN_MS);
+        assert_eq!(waiting().len(), 0, "too long ago");
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(waiting(), ["lead"]);
+        let notice = crate::inbox::load_inbox(&dir, "lead").unwrap().messages[0]
+            .body
+            .clone();
+        assert!(notice.contains("child"), "{notice}");
+
+        // The session starts although it ended as failed, and gets its notice.
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let started = std::cell::Cell::new(0);
+        let start = |_: &Path, _: &Arc<Mutex<Broker>>, _: &str, _: String, _: bool| {
+            started.set(started.get() + 1);
+            Ok(())
+        };
+        assert!(wake_run_with_pending_notices_with(&dir, &broker, "lead", start).unwrap());
+        assert_eq!(started.get(), 1);
+        crate::inbox::drain_steer_messages(&dir, "lead").unwrap();
+
+        // Cut off again before the user wrote anything: it may be what stops Dingo.
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(waiting().len(), 0);
+        let seq = store.next_event_seq("lead").unwrap();
+        let text = "go on".to_owned();
+        store
+            .append_event("lead", seq, "user", &AgentEvent::TextDelta { text })
+            .unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(waiting(), ["lead"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

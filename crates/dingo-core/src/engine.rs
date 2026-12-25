@@ -788,6 +788,29 @@ fn unsaid_warnings(store: &SqliteStore, run_id: &str, messages: Vec<String>) -> 
     texts
 }
 
+/// Like [`unsaid_warnings`] for one message, and nothing either when the session that started
+/// this run, or another subagent of it, has said it.
+fn unsaid_in_session(store: &SqliteStore, run_id: &str, message: String) -> Vec<String> {
+    let texts = unsaid_warnings(store, run_id, vec![message]);
+    let Some(parent) = store
+        .get_run(run_id)
+        .ok()
+        .flatten()
+        .and_then(|run| run.parent_run_id)
+    else {
+        return texts;
+    };
+    let siblings = store.list_children(&parent).unwrap_or_default();
+    let mut said = warnings_of(store, &parent);
+    for sibling in siblings.iter().filter(|run| run.id != run_id) {
+        said.extend(warnings_of(store, &sibling.id));
+    }
+    texts
+        .into_iter()
+        .filter(|text| !said.contains(text))
+        .collect()
+}
+
 /// Records a warning on a run that is not executing, unless it already carries it, and
 /// returns it for the clients that watch the run.
 pub(crate) fn warn_idle_run(
@@ -971,6 +994,21 @@ impl<'a> RunContext<'a> {
         tried_routes.insert((adapter.kind(), starting_model));
         tried_routes.insert((adapter.kind(), None));
         let mut announced_notices = HashSet::new();
+        match crate::disk::check(&[&request.working_dir, self.data_dir]) {
+            crate::disk::Space::Enough => {}
+            crate::disk::Space::Low(text) => {
+                for text in unsaid_in_session(self.store, self.run_id, text) {
+                    self.emit_system_notice(text);
+                }
+            }
+            crate::disk::Space::Full(text) => {
+                return Ok(AgentPhaseResult {
+                    output_text: String::new(),
+                    summary: None,
+                    error: Some(text),
+                });
+            }
+        }
         let display = crate::role_display_name(role);
 
         let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
@@ -1002,7 +1040,10 @@ impl<'a> RunContext<'a> {
                 let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
                 for notice in active_adapter.preflight_notices() {
                     if announced_notices.insert(notice.clone()) {
-                        self.emit_system_notice(warning(&format!("{display}: {notice}")));
+                        let notice = format!("{display}: {notice}");
+                        for text in unsaid_in_session(self.store, self.run_id, notice) {
+                            self.emit_system_notice(text);
+                        }
                     }
                 }
                 let held_back = crate::cli_settings::held_back_for_run(
