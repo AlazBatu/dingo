@@ -401,28 +401,49 @@ impl CliAdapter for NativeAgent {
 type Results = (Vec<(String, bool)>, Vec<Picture>);
 
 /// Runs the calls one after the other. Each has a result in the end, also when the user stops, or
-/// the provider would refuse the conversation from then on.
+/// the provider would refuse the conversation from then on. Several subagents of one answer work at
+/// the same time.
 fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Results {
-    let mut results = Vec::with_capacity(calls.len());
+    let waits = |call: &Call| {
+        call.name == SPAWN
+            && call
+                .input
+                .as_ref()
+                .is_ok_and(|input| input["wait"] != false)
+    };
+    let together = calls.iter().filter(|call| waits(call)).count() > 1;
+    let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
+    let mut started = Vec::new();
     let mut seen = Vec::new();
-    for call in calls {
+    for (at, call) in calls.iter().enumerate() {
         if is_run_cancelled() {
-            results.push(("The user stopped before this ran.".to_owned(), true));
+            results[at] = Some(("The user stopped before this ran.".to_owned(), true));
             continue;
         }
-        let name = call.name.clone();
         emit(AgentEvent::ToolCall {
-            name: name.clone(),
+            name: call.name.clone(),
             input: call
                 .input
                 .clone()
                 .unwrap_or_else(|raw| json!({ "input": raw })),
         });
         let (output, is_error) = match &call.input {
+            Ok(input) if together && waits(call) => {
+                let mut input = input.clone();
+                input["wait"] = json!(false);
+                let start = execute_tool(folder, SPAWN, &input);
+                let answer: Value = serde_json::from_str(&start.output).unwrap_or_default();
+                if let Some(id) = answer["child_run_id"].as_str().filter(|_| !start.is_error) {
+                    started.push((at, id.to_owned()));
+                    continue;
+                }
+                (start.output, start.is_error)
+            }
             Ok(input) => {
-                let result = execute_tool(folder, &name, input);
+                let result = execute_tool(folder, &call.name, input);
                 // Only what the tool itself says, not a file that says the same.
-                if name == "read" && !result.is_error && result.output.starts_with("[image: ") {
+                let is_picture = result.output.starts_with("[image: ");
+                if call.name == "read" && !result.is_error && is_picture {
                     seen.extend(pictures(&result.output, &[PathBuf::from("/")]));
                 }
                 (result.output, result.is_error)
@@ -432,15 +453,48 @@ fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Results {
                 true,
             ),
         };
-        let output = truncate_tool_output(&output, MAX_TOOL_OUTPUT_BYTES);
-        emit(AgentEvent::ToolResult {
-            name,
-            output: output.clone(),
-            is_error,
-        });
-        results.push((output, is_error));
+        results[at] = Some(finish(&call.name, &output, is_error, emit));
     }
-    (results, seen)
+    for (at, id) in started {
+        let result = wait_for(folder, &id);
+        results[at] = Some(finish(SPAWN, &result.output, result.is_error, emit));
+    }
+    (results.into_iter().flatten().collect(), seen)
+}
+
+const SPAWN: &str = "spawn_subagent";
+
+/// Shows the result of a call, and returns it as the model gets it.
+fn finish(name: &str, output: &str, is_error: bool, emit: &mut Emit) -> (String, bool) {
+    let output = truncate_tool_output(output, MAX_TOOL_OUTPUT_BYTES);
+    emit(AgentEvent::ToolResult {
+        name: name.to_owned(),
+        output: output.clone(),
+        is_error,
+    });
+    (output, is_error)
+}
+
+/// The result of a subagent that is at work.
+fn wait_for(folder: &Path, id: &str) -> crate::tools::ToolOutput {
+    // One call waits ten minutes at most.
+    const CALLS: usize = 12;
+    let ask = || {
+        execute_tool(
+            folder,
+            "wait_subagent",
+            &json!({"run_id":id,"timeout_secs":600}),
+        )
+    };
+    let mut last = ask();
+    for _ in 1..CALLS {
+        let answer: Value = serde_json::from_str(&last.output).unwrap_or_default();
+        if last.is_error || answer["timed_out"] != true {
+            break;
+        }
+        last = ask();
+    }
+    last
 }
 
 fn encoded(pictures: &[Picture]) -> Vec<(&'static str, String)> {

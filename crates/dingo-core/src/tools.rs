@@ -2217,24 +2217,49 @@ fn tool_start_session(input: &Value) -> Result<String, String> {
     )
 }
 
-/// A subagent does its own work. One that hands it to another of its role only adds a round, and
-/// the next one would do the same.
+/// A subagent can split large work among others of its role. It cannot hand on all of it, which
+/// only adds a round, and who has got a part does it, or the chain would have no end.
 pub(crate) fn refuse_to_pass_on(
     store: &SqliteStore,
     parent: &str,
     role: &str,
+    prompt: &str,
 ) -> Result<(), String> {
-    let Ok(Some(parent)) = store.get_run(parent) else {
+    let run = |id: &str| store.get_run(id).ok().flatten();
+    let role_id = crate::role_id_for_name(role);
+    let of_role = |run: &RunRecord| crate::role_id_for_name(&run.role_name) == role_id;
+    let Some(parent) = run(parent).filter(of_role) else {
         return Ok(());
     };
-    let same = crate::role_id_for_name(&parent.role_name) == crate::role_id_for_name(role);
-    if parent.parent_run_id.is_none() || !same {
+    let Some(above) = parent.parent_run_id.as_deref() else {
         return Ok(());
-    }
+    };
     let role = crate::role_display_name(role);
-    Err(format!(
-        "you are {role} yourself, and this work was given to you: do it here"
-    ))
+    if run(above).as_ref().is_some_and(of_role) {
+        return Err(format!(
+            "this is a part of work that {role} has split already: do it here"
+        ));
+    }
+    if says_the_same(&parent.prompt, prompt) {
+        return Err(format!(
+            "you are {role} yourself, and this is the whole task you were given: do it here, or split it into independent parts"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether two tasks share most of their words. A part of a task has far fewer.
+fn says_the_same(one: &str, other: &str) -> bool {
+    let words = |text: &str| -> std::collections::HashSet<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() > 2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let (one, other) = (words(one), words(other));
+    let shared = one.intersection(&other).count();
+    shared * 10 >= one.len().max(other.len()) * 6
 }
 
 fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
@@ -2278,7 +2303,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
 
     if let Some(parent) = &parent_run_id {
         if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
-            refuse_to_pass_on(&store, parent, &role_name)?;
+            refuse_to_pass_on(&store, parent, &role_name, &prompt)?;
         }
     }
     if is_daemon_running(&data_dir) {
@@ -4287,7 +4312,7 @@ pub fn tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "spawn_subagent",
-            "description": "Spawn a child coding subagent. Shares the session's single worktree branch by default so multiple subagents collaborate before one final merge; pass `isolated: true` only for competing experiments.",
+            "description": "Spawn a child coding subagent, for a part of large work that is independent of the rest. Do small work yourself. Shares the session's single worktree branch by default so multiple subagents collaborate before one final merge; pass `isolated: true` only for competing experiments.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -5084,23 +5109,31 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_does_not_hand_its_work_to_its_own_role() {
+    fn a_subagent_can_split_its_work_but_not_hand_it_on() {
         let dir = TempDirGuard::new("dingo-tools-pass-on");
         let store = SqliteStore::open(&dir.0.join("state.db")).expect("open store");
+        let task = "Move the settings screen to the new form parts, add tests for each form and update the README";
         let run = |id: &str, role: &str, parent: Option<&str>| {
             let mut run = crate::store::tests::sample_run(id, 1);
             run.role_name = role.to_owned();
+            run.prompt = task.to_owned();
             run.parent_run_id = parent.map(str::to_owned);
             store.insert_run(&run).expect("insert");
         };
         run("lead", "alpha", None);
         run("child", "hunter", Some("lead"));
+        run("part", "hunter", Some("child"));
         run("own", "hunter", None);
-        assert!(refuse_to_pass_on(&store, "child", "worker").is_err());
-        assert!(refuse_to_pass_on(&store, "child", "scout").is_ok());
-        assert!(refuse_to_pass_on(&store, "lead", "hunter").is_ok());
-        // The user talks to this one, and it may split its work.
-        assert!(refuse_to_pass_on(&store, "own", "hunter").is_ok());
+        let may = |parent: &str, role: &str, prompt: &str| {
+            refuse_to_pass_on(&store, parent, role, prompt).is_ok()
+        };
+        let part = "Add tests for the login form in tests/login.rs";
+        assert!(may("child", "worker", part));
+        assert!(!may("child", "worker", &format!("{task}. Report briefly.")));
+        assert!(may("child", "scout", task));
+        assert!(!may("part", "hunter", part));
+        assert!(may("part", "scout", part));
+        assert!(may("lead", "hunter", task) && may("own", "hunter", task));
     }
 
     #[test]
