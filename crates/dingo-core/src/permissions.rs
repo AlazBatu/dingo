@@ -990,11 +990,17 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
             let tool = input.get("tool").and_then(Value::as_str).unwrap_or("?");
             format!("{server}.{tool}")
         }
-        "spawn_subagent" => input
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        "spawn_subagent" | "start_session" => {
+            let chosen: Vec<&str> = ["worker", "model", "effort"]
+                .iter()
+                .filter_map(|key| input[*key].as_str())
+                .collect();
+            let prompt = input["prompt"].as_str().unwrap_or("");
+            match chosen.is_empty() {
+                true => prompt.to_owned(),
+                false => format!("on {}: {prompt}", chosen.join(", ")),
+            }
+        }
         "create_role" => input
             .get("name")
             .and_then(Value::as_str)
@@ -2492,7 +2498,15 @@ fn find_denied_bash_path_arg<'a>(
 // ============================================================================
 
 /// Classifies the side-effect severity of a non-bash tool invocation.
-pub fn classify_tool_effect(tool_name: &str, _input: &Value) -> EffectClass {
+pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
+    // The routing of the roles is the user's, and so is the bill.
+    if tool_name == "spawn_subagent"
+        && ["worker", "model", "effort"]
+            .iter()
+            .any(|key| !input[*key].is_null())
+    {
+        return EffectClass::ExternalWrite;
+    }
     match tool_name {
         // Provably read-only. The decision tools only put something in front of the user.
         "ask_user" | "note_assumption" | "read_decisions" => EffectClass::Read,
@@ -2509,7 +2523,7 @@ pub fn classify_tool_effect(tool_name: &str, _input: &Value) -> EffectClass {
         // Privileged administration.
         "create_role" | "learn_skill" => EffectClass::Admin,
         // External side-effecting services: always ask.
-        "mcp_call_tool" | "auto_merge" => EffectClass::ExternalWrite,
+        "mcp_call_tool" | "auto_merge" | "start_session" => EffectClass::ExternalWrite,
         // Core orchestration writes (store/.dingo internal writes) remain local writes.
         "post_board" | "send_bot_message" | "respond_request" | "todo_write" | "memory_save"
         | "create_routine" | "save_bot" | "create_workflow" | "spawn_subagent" | "run_workflow" => {
@@ -3234,7 +3248,11 @@ pub fn actor_tool_denial(
             "tool '{tool_name}' requires Admin capability, which this actor does not have; ask a human operator to run it"
         ));
     }
-    if matches!(tool_name, "spawn_subagent" | "run_workflow") && !actor.has(Capability::Spawn) {
+    if matches!(
+        tool_name,
+        "spawn_subagent" | "start_session" | "run_workflow"
+    ) && !actor.has(Capability::Spawn)
+    {
         return Some(format!("tool '{tool_name}' requires the Spawn capability"));
     }
     None

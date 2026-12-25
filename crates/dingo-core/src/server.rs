@@ -834,6 +834,11 @@ fn max_concurrent_runs_for(project_root: &Path) -> usize {
         .unwrap_or_else(|| DefaultsConfig::default().effective_max_concurrent_runs())
 }
 
+/// Whether a start was refused only because too many runs are active.
+pub(crate) fn is_at_capacity(error: &str) -> bool {
+    error.starts_with("daemon at capacity") || error.starts_with("parallel run limit reached")
+}
+
 /// Slot reserved in the broker (under its lock) between the capacity check and the run
 /// being inserted into `active_runs`; released on drop.
 struct RunSlotGuard {
@@ -3128,10 +3133,19 @@ fn spawn_start_run(
     // Held until the run is registered in `active_runs` (or the start fails).
     let _slot = RunSlotGuard::reserve(broker, max_concurrent_runs_for(&project_root))?;
 
-    if parent_run_id.is_some()
-        && (bot_id.is_some() || worker.is_some() || model.is_some() || effort.is_some())
-    {
-        return Err("delegated tasks must use role routing".into());
+    if let Some(parent) = &parent_run_id {
+        let chosen = crate::tools::ChosenRouting {
+            worker,
+            model: model.clone(),
+            effort,
+        };
+        if bot_id.is_none()
+            && (chosen == Default::default() || crate::tools::take_allowed_routing(parent, &chosen))
+        {
+            Ok(())
+        } else {
+            Err("delegated tasks must use role routing")
+        }?;
     }
     let default_alpha = parent_run_id.is_none()
         && role_name

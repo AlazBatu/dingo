@@ -832,6 +832,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "load_skill" => tool_load_skill(working_dir, input),
             "learn_skill" => tool_learn_skill(working_dir, input),
             "spawn_subagent" => tool_spawn_subagent(working_dir, input),
+            "start_session" => tool_start_session(input),
             "read_subagent" => tool_read_subagent(input),
             "wait_subagent" => tool_wait_subagent(input),
             name if crate::store::board::TOOLS.contains(&name) => tool_board(name, input),
@@ -2098,16 +2099,94 @@ fn tool_load_skill(working_dir: &Path, input: &Value) -> Result<String, String> 
     }
 }
 
+/// The backend, model and effort that somebody named for one agent instead of those of its role.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChosenRouting {
+    pub worker: Option<CliKind>,
+    pub model: Option<String>,
+    pub effort: Option<crate::config::EffortLevel>,
+}
+
+impl ChosenRouting {
+    fn from_input(input: &Value) -> Result<Self, String> {
+        let text = |key: &str| {
+            input[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let model = text("model");
+        let named = text("worker").map(|s| s.parse::<CliKind>()).transpose();
+        let effort = text("effort").map(|s| s.parse()).transpose();
+        Ok(Self {
+            worker: named
+                .map_err(|e| e.to_string())?
+                .or_else(|| model.as_deref().and_then(vendor_of)),
+            model,
+            effort: effort?,
+        })
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The CLI that runs a model with this name. `provider/model` is how OpenCode writes them.
+fn vendor_of(model: &str) -> Option<CliKind> {
+    let model = model.to_ascii_lowercase();
+    if model.contains('/') {
+        return Some(CliKind::OpenCode);
+    }
+    [
+        ("claude", CliKind::Claude),
+        ("gpt", CliKind::Codex),
+        ("gemini", CliKind::Agy),
+    ]
+    .iter()
+    .find(|(prefix, _)| model.starts_with(prefix))
+    .map(|(_, kind)| *kind)
+}
+
+/// Routings the user allowed for a child of a run that the daemon has yet to start. Everything
+/// that reaches the daemon without one, such as `dingo dispatch --model` of an agent, has to
+/// use the routing of its role: models differ a hundredfold in price.
+static ALLOWED_ROUTINGS: std::sync::Mutex<Vec<(String, ChosenRouting)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Takes the user's permission for `routing`, if there is one.
+pub(crate) fn take_allowed_routing(parent_run_id: &str, routing: &ChosenRouting) -> bool {
+    let mut allowed = ALLOWED_ROUTINGS.lock().unwrap_or_else(|p| p.into_inner());
+    let at = allowed
+        .iter()
+        .position(|(parent, chosen)| parent == parent_run_id && chosen == routing);
+    at.map(|at| allowed.swap_remove(at)).is_some()
+}
+
+/// Descriptions of what an agent may choose only for the user.
+pub(crate) const CHOSEN_MODEL: &str = "Leave out unless the user named a model for this work. The user is asked before it runs. Examples: claude-opus-5-6, gpt-6.3-astra, opencode-go/glm-5.";
+pub(crate) const CHOSEN_EFFORT: &str = "Leave out unless the user named an effort for this work.";
+
+/// Starts a session of its own next to this one. The user is always asked first.
+fn tool_start_session(input: &Value) -> Result<String, String> {
+    let ctx = current_run_context().ok_or("only an agent can start a session")?;
+    spawn_via_daemon(
+        &ctx.data_dir,
+        &ctx.project_root,
+        None,
+        "alpha".to_owned(),
+        get_str(input, "prompt")?.to_owned(),
+        ChosenRouting::from_input(input)?,
+        false,
+        false,
+        false,
+    )
+}
+
 fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
     let prompt = get_str(input, "prompt")?.to_owned();
-    let worker_override = input
-        .get("worker")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<CliKind>())
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let routing = ChosenRouting::from_input(input)?;
     let role_name = input
         .get("role")
         .and_then(Value::as_str)
@@ -2126,13 +2205,6 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         .unwrap_or(false);
 
     let ctx = current_run_context();
-    if ctx.is_some()
-        && (worker_override.is_some()
-            || input.get("model").is_some()
-            || input.get("effort").is_some())
-    {
-        return Err("delegated tasks must use role routing".into());
-    }
     let parent_run_id = ctx.as_ref().map(|c| c.run_id.clone());
     // Children never inherit `Admin`: a spawned subagent is always a `child_of` the current
     // actor, so Alpha (or any bot) can never escalate to Admin through delegation.
@@ -2152,13 +2224,20 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     };
 
     if is_daemon_running(&data_dir) {
+        // The gate in front of this tool asked the user about the routing.
+        if let Some(parent) = parent_run_id.as_ref().filter(|_| !routing.is_default()) {
+            ALLOWED_ROUTINGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((parent.clone(), routing.clone()));
+        }
         return spawn_via_daemon(
             &data_dir,
             &project_root,
             parent_run_id,
             role_name,
             prompt,
-            worker_override,
+            routing,
             no_review,
             isolated,
             wait,
@@ -2170,9 +2249,13 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     let overrides = crate::config::load_persisted_role_overrides(&data_dir);
     let (role_worker, model) =
         crate::config::resolve_role_with_overrides(&config, &project_root, &overrides, &role_name);
-    let active_worker = worker_override.unwrap_or(role_worker);
-    let effort =
-        crate::config::resolve_effort_with_overrides(&config, &overrides, None, &role_name);
+    let active_worker = routing.worker.unwrap_or(role_worker);
+    let model = routing
+        .model
+        .or(model.filter(|_| active_worker == role_worker));
+    let effort = routing.effort.or_else(|| {
+        crate::config::resolve_effort_with_overrides(&config, &overrides, None, &role_name)
+    });
     let routing = crate::config::RoleModelConfig {
         worker: Some(active_worker),
         model: model.clone(),
@@ -2278,7 +2361,51 @@ fn spawn_via_daemon(
     parent_run_id: Option<String>,
     role_name: String,
     prompt: String,
-    worker: Option<CliKind>,
+    routing: ChosenRouting,
+    no_review: bool,
+    isolated: bool,
+    wait: bool,
+) -> Result<String, String> {
+    // An agent told "try again later" tries again at once, dozens of times.
+    const FOR_A_PLACE: Duration = Duration::from_secs(300);
+    let started = Instant::now();
+    loop {
+        let answer = spawn_via_daemon_now(
+            data_dir,
+            project_root,
+            parent_run_id.clone(),
+            role_name.clone(),
+            prompt.clone(),
+            routing.clone(),
+            no_review,
+            isolated,
+            wait,
+        );
+        match answer {
+            Err(full) if crate::server::is_at_capacity(&full) => {
+                if started.elapsed() >= FOR_A_PLACE {
+                    return Err(format!(
+                        "{full}. No place became free in 5 minutes. Wait for one of your subagents with wait_subagent, or end your turn and tell the user."
+                    ));
+                }
+                if is_run_cancelled() {
+                    return Err("run cancelled by user".into());
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+            answer => return answer,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_via_daemon_now(
+    data_dir: &Path,
+    project_root: &Path,
+    parent_run_id: Option<String>,
+    role_name: String,
+    prompt: String,
+    routing: ChosenRouting,
     no_review: bool,
     isolated: bool,
     wait: bool,
@@ -2296,15 +2423,15 @@ fn spawn_via_daemon(
         trigger: None,
         project_root: project_root.to_path_buf(),
         prompt: prompt.clone(),
-        worker,
+        worker: routing.worker,
         reviewer: None,
         no_review,
         auto_merge: false,
         parent_run_id: parent_run_id.clone(),
         role_name: Some(role_name),
         isolated_worktree: isolated,
-        model: None,
-        effort: None,
+        model: routing.model,
+        effort: routing.effort,
         soul: None,
     };
     let req_id = format!("spawn-{}", Uuid::new_v4());
@@ -3482,7 +3609,10 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
                 step_parent,
                 step.role.clone(),
                 prompt,
-                step.worker,
+                ChosenRouting {
+                    worker: step.worker,
+                    ..Default::default()
+                },
                 step.no_review,
                 step.isolated,
                 true,
@@ -4070,7 +4200,9 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
                     "role": { "type": "string", "description": "Optional role name (defaults to Hunter)." },
                     "wait": { "type": "boolean", "description": "Wait for child completion and return summary (default true)." },
                     "no_review": { "type": "boolean", "description": "Skip Watchdog review gate for this child run." },
-                    "isolated": { "type": "boolean", "description": "Create a separate dedicated worktree/branch instead of sharing the session worktree (default false)." }
+                    "isolated": { "type": "boolean", "description": "Create a separate dedicated worktree/branch instead of sharing the session worktree (default false)." },
+                    "model": { "type": "string", "description": CHOSEN_MODEL },
+                    "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh"], "description": CHOSEN_EFFORT }
                 },
                 "required": ["prompt"],
             }
@@ -7558,6 +7690,35 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             "idle timeout took {:?}",
             start_idle.elapsed()
         );
+    }
+
+    #[test]
+    fn a_model_of_its_own_needs_the_user_each_time() {
+        use crate::permissions::{evaluate_permission, PermissionPolicy};
+        let ask = |tool: &str, input: Value| {
+            evaluate_permission(&PermissionPolicy::default(), tool, &input)
+        };
+        let plain = json!({ "prompt": "work", "role": "hunter" });
+        assert_eq!(ask("spawn_subagent", plain), PermissionDecision::Allow);
+        let chosen = json!({ "prompt": "work", "model": "claude-opus-5-6", "effort": "medium" });
+        for tool in ["spawn_subagent", "start_session"] {
+            let PermissionDecision::Ask(question) = ask(tool, chosen.clone()) else {
+                panic!("{tool} did not ask");
+            };
+            assert!(question.contains("claude-opus-5-6, medium"), "{question}");
+        }
+
+        let routing = ChosenRouting::from_input(&chosen).unwrap();
+        assert_eq!(routing.worker, Some(CliKind::Claude));
+        assert!(!take_allowed_routing("parent", &routing));
+        ALLOWED_ROUTINGS
+            .lock()
+            .unwrap()
+            .push(("parent".into(), routing.clone()));
+        assert!(!take_allowed_routing("other", &routing));
+        assert!(!take_allowed_routing("parent", &ChosenRouting::default()));
+        assert!(take_allowed_routing("parent", &routing));
+        assert!(!take_allowed_routing("parent", &routing), "only once");
     }
 
     #[cfg(unix)]

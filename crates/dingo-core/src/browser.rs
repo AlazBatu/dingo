@@ -100,6 +100,26 @@ impl Programs {
     }
 }
 
+/// Whether the agents of this computer can use a browser at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    /// The user has not turned it on.
+    Off,
+    /// Turned on, but a program is missing, or this system is not supported.
+    Missing,
+}
+
+pub fn readiness(data_dir: &Path) -> Readiness {
+    if Programs::load(data_dir).is_some() {
+        Readiness::Ready
+    } else if cfg!(target_os = "macos") && !is_enabled(data_dir) {
+        Readiness::Off
+    } else {
+        Readiness::Missing
+    }
+}
+
 /// Whether this run may use the browser: it is on, and a daemon owns the run and can clean up.
 pub fn available(ctx: &ToolRunContext) -> bool {
     ctx.approval_handler.is_some()

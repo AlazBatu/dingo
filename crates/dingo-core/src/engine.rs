@@ -2021,6 +2021,22 @@ pub fn build_effective_role_instructions(
     )
 }
 
+/// What Alpha cannot find out by itself: which Dingo it runs in, and what its workers have that it
+/// has not. Without this it looks for the answer in source code, which may be of another version.
+fn about_this_dingo(data_dir: Option<&Path>) -> String {
+    let browser = match data_dir.map(crate::browser::readiness) {
+        Some(crate::browser::Readiness::Ready) => "Browser testing is on. Hunter has a `browser` tool that opens pages of this project and pages on this computer (localhost), tries them out and shows the user pictures. You do not have it, so delegate such work to Hunter. It opens no sites on the internet: give the user a link to those.",
+        Some(crate::browser::Readiness::Off) => "Browser testing is off, so no agent can open a page. When the user wants that, tell them to turn on Browser testing in Settings.",
+        _ => "This computer has no browser for agents, so no agent can open a page: give the user a link.",
+    };
+    format!(
+        "- This is Dingo {}. Your tools and these instructions say what it can do. Source code does not, not even Dingo's own: it may be of another version.\n\
+         - {browser}\n\
+         - When the user names a model or an effort for some work, pass `model` and `effort` to `spawn_subagent`. When they ask for a new or separate session, use `start_session`. The user is asked before either runs.\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// Like [`build_effective_role_instructions`], also loading per-project pinned/disabled skills
 /// saved in `data_dir/project-skills.json`. The run starts in `exec_dir`: `project_root`, or a
 /// worktree of its repository.
@@ -2077,6 +2093,16 @@ pub fn build_effective_role_instructions_with_data_dir(
             out.push('\n');
         }
         out.push_str(base);
+    }
+
+    if canonical_role == "alpha" {
+        out.push_str(&about_this_dingo(data_dir));
+    }
+    if exec_dir != project_root {
+        out.push_str(&format!(
+            "- You work in a copy of the repository. What Git ignores, such as local notes in `docs/`, is only in `{}`: read it there.\n",
+            project_root.display()
+        ));
     }
 
     push_project_context(&mut out, project_root);
