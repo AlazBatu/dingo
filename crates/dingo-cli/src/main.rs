@@ -2416,6 +2416,10 @@ fn handle_merge(
         return Ok(exit_code(EXIT_OK));
     }
 
+    if let Some(objection) = dingo_core::diff_review::merge_objection(data_dir, &run) {
+        return Err(objection);
+    }
+
     let stat = diff_worktree_branch(&run.project_root, base_branch, branch_name, true)
         .map_err(|e| e.to_string())?;
     if !json_output {

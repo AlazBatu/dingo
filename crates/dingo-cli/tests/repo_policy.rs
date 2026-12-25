@@ -1588,7 +1588,14 @@ fn what_a_repo_denies_claude_stays_denied_without_an_approval() {
     let denied = ["Bash(git tag:*)", &secrets, "Read(./.env)", "WebFetch"];
     assert_eq!(permissions["deny"], serde_json::json!(denied));
     assert_eq!(permissions["ask"], serde_json::json!(["Bash(git push:*)"]));
-    assert!(permissions["allow"].is_null(), "{permissions}");
+    // Only what Dingo itself allows: the pictures of this session.
+    let allowed = permissions["allow"].as_array().expect("allow");
+    assert!(
+        (allowed.iter()).all(|rule| rule
+            .as_str()
+            .is_some_and(|rule| rule.contains("/attachments/"))),
+        "{permissions}"
+    );
     for said in [
         "model, environment variables",
         "its deny and ask rules still apply",

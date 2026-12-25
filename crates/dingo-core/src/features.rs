@@ -35,6 +35,8 @@ pub const PROOF: &str = "proof";
 pub const AWAY: &str = "away";
 pub const LOAD: &str = "load";
 pub const COMPACT: &str = "compact";
+pub const NOTIFY: &str = "notify";
+pub const RESUME: &str = "resume";
 
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
@@ -136,6 +138,22 @@ pub const FEATURES: &[FeatureDef] = &[
             title: "Counts as away after",
             choices: &[("60", "1 hour"), ("15", "15 minutes"), ("480", "8 hours")],
         }],
+    },
+    // Windows shows notifications only of apps that registered for them.
+    #[cfg(not(windows))]
+    FeatureDef {
+        id: NOTIFY,
+        title: "Notifications",
+        about: "Tells you when a session finishes or needs an answer while you look at another app.",
+        switch: true,
+        options: &[],
+    },
+    FeatureDef {
+        id: RESUME,
+        title: "Go on after a restart",
+        about: "When Dingo closes in the middle of a task, the session goes on as soon as Dingo runs again.",
+        switch: true,
+        options: &[],
     },
     FeatureDef {
         id: LOAD,

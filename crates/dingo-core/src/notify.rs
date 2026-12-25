@@ -770,6 +770,79 @@ pub fn send_notification_with(
     }
 }
 
+/// File that the window of Dingo touches while it is in front.
+const LOOKING_FILE: &str = "looking";
+/// The window writes it every 15 seconds.
+const LOOKING_MS: i64 = 40_000;
+
+/// Remembers whether the user has a window of Dingo in front.
+pub fn note_looking(data_dir: &Path, looking: bool, now_ms: i64) -> std::io::Result<()> {
+    let path = data_dir.join(LOOKING_FILE);
+    if looking {
+        return fs::write(path, now_ms.to_string());
+    }
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+pub fn user_is_looking(data_dir: &Path, now_ms: i64) -> bool {
+    fs::read_to_string(data_dir.join(LOOKING_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|at| (0..LOOKING_MS).contains(&now_ms.saturating_sub(at)))
+}
+
+/// Title and text for a person at this computer, who has no use for IDs.
+fn local_text(event: &NotificationEvent) -> (&'static str, String) {
+    let first_line = |text: &str| {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+        sanitize_text(line.unwrap_or_default(), 160)
+    };
+    match event {
+        NotificationEvent::RunCompleted {
+            status, summary, ..
+        } if status == "failed" => ("A session stopped", first_line(summary)),
+        NotificationEvent::RunCompleted { summary, .. } => {
+            ("A session is finished", first_line(summary))
+        }
+        NotificationEvent::WorkflowCompleted { summary, .. } => {
+            ("A workflow is finished", first_line(summary))
+        }
+        NotificationEvent::ApprovalRequested { detail, .. } => {
+            ("Dingo needs an answer", first_line(detail))
+        }
+    }
+}
+
+/// Shows `event` in the notifications of this computer. Without that there is nothing to do.
+pub fn show_on_this_computer(event: &NotificationEvent) {
+    if env::var_os("DINGO_TEST_NO_GUI").is_some() || cfg!(test) {
+        return;
+    }
+    let (title, body) = local_text(event);
+    let mut command = if cfg!(target_os = "macos") {
+        let Ok(command) = macos_notification_command(title, &body) else {
+            return;
+        };
+        let mut osascript = Command::new(command.program);
+        osascript.args(command.args);
+        osascript
+    } else if cfg!(target_os = "linux") {
+        let mut send = Command::new("notify-send");
+        send.args(["--app-name=Dingo", "--", title, &body]);
+        send
+    } else {
+        return;
+    };
+    let _ = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 fn deliver_macos(config: &NotifyConfig, event: &NotificationEvent) -> Delivery {
     if !config.macos_enabled {
         return delivery(Channel::MacOs, DeliveryOutcome::Skipped("disabled"));
@@ -979,6 +1052,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_person_who_looks_at_dingo_gets_no_notification() {
+        let dir = TempDir::new();
+        assert!(!user_is_looking(&dir.0, 1_000_000));
+        note_looking(&dir.0, true, 1_000_000).unwrap();
+        assert!(user_is_looking(&dir.0, 1_020_000));
+        assert!(!user_is_looking(&dir.0, 1_100_000), "the window is gone");
+        note_looking(&dir.0, false, 1_020_000).unwrap();
+        note_looking(&dir.0, false, 1_020_000).unwrap();
+        assert!(!user_is_looking(&dir.0, 1_020_000));
+    }
+
+    #[test]
+    fn a_local_notification_names_no_ids() {
+        let failed = NotificationEvent::RunCompleted {
+            run_id: "98f3f5da".to_owned(),
+            role: "alpha".to_owned(),
+            status: "failed".to_owned(),
+            summary: "\n  The disk is full.\nMore".to_owned(),
+        };
+        let shown = local_text(&failed);
+        assert_eq!(shown, ("A session stopped", "The disk is full.".to_owned()));
+        let asked = NotificationEvent::ApprovalRequested {
+            request_id: "r1".to_owned(),
+            title: "Approval needed: bash".to_owned(),
+            detail: "Allow this command?".to_owned(),
+        };
+        assert_eq!(local_text(&asked).1, "Allow this command?");
     }
 
     fn run_event() -> NotificationEvent {

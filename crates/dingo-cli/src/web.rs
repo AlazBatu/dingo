@@ -664,6 +664,16 @@ fn handle_connection(
             let (status, body) = api_reply_decision(data_dir, id, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("POST", Route::Looking) => {
+            let looking = request.body.contains("true");
+            let noted = dingo_core::notify::note_looking(data_dir, looking, now_ms());
+            respond_result(
+                &mut stream,
+                noted
+                    .map(|()| serde_json::json!({ "ok": true }))
+                    .map_err(|e| e.to_string()),
+            );
+        }
         ("GET" | "POST", Route::Features) => {
             let change = (request.method == "POST").then_some(request.body.as_str());
             let (status, body) = api_features(data_dir, &request.query, change);
@@ -1365,6 +1375,7 @@ enum Route {
     RunFileRaw(String),
     RunFileReveal(String),
     Features,
+    Looking,
     Load,
     Themes,
     Rooms,
@@ -1428,6 +1439,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
         p[0].parse().ok().map(Route::Decision)
     }),
     ("/api/features", |_| Some(Route::Features)),
+    ("/api/looking", |_| Some(Route::Looking)),
     ("/api/themes", |_| Some(Route::Themes)),
     ("/api/load", |_| Some(Route::Load)),
     ("/api/skills/delete", |_| Some(Route::SkillsDelete)),

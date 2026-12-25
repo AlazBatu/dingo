@@ -88,8 +88,9 @@ fn default_max_concurrent_runs() -> usize {
     8
 }
 
+/// Only for an agent that goes round in circles: one that hangs is stopped by the idle limit.
 fn default_agent_wall_secs() -> u64 {
-    1800
+    4 * 3600
 }
 
 fn default_agent_idle_secs() -> u64 {
@@ -3729,7 +3730,7 @@ install_git_hook = false
     #[test]
     fn timeouts_config_defaults_and_overrides() {
         let default_cfg = ProjectConfig::from_toml_str("").expect("parse empty config");
-        assert_eq!(default_cfg.timeouts.agent_wall_secs, 1800);
+        assert_eq!(default_cfg.timeouts.agent_wall_secs, 4 * 3600);
         assert_eq!(default_cfg.timeouts.agent_idle_secs, 900);
         assert_eq!(default_cfg.timeouts.verify_secs, 300);
         assert_eq!(default_cfg.timeouts.hook_secs, 60);

@@ -213,7 +213,7 @@ class Probe:
         )
         try:
             time.sleep(2)
-            yield
+            yield server
         finally:
             server.terminate()
             server.wait()

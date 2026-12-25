@@ -91,6 +91,17 @@ pub fn configure_process_group(cmd: &mut Command) {
     }
 }
 
+/// When the process started, in the words of `ps`. Empty when there is none. With the number it
+/// names one process, since numbers are used again.
+pub(crate) fn started_at(pid: u32) -> String {
+    let ps = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output();
+    ps.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// Sends a graceful termination request to the process tree, waits up to `grace`, then
 /// escalates to a hard kill. On Windows the tree is killed through the Job Object when one
 /// was registered for `pid`, falling back to `TerminateProcess` for the single pid.

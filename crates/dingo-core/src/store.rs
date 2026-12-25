@@ -1353,6 +1353,19 @@ impl SqliteStore {
         Ok(pid.is_some_and(crate::process::is_process_alive))
     }
 
+    /// When the run last showed that it was working.
+    pub fn last_heartbeat(&self, run_id: &str) -> Result<Option<i64>, StoreError> {
+        let conn = self.lock_conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT heartbeat_at_ms FROM runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Recovers direct CLI runs stuck in active non-terminal statuses (`running`, `verifying`,
     /// `reviewing`) whose recorded process is no longer alive or whose heartbeat is older than
     /// `stale_heartbeat_ms`. Marks each recovered run `failed`, appends a crash recovery event,

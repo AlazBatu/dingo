@@ -3458,20 +3458,60 @@ fn tool_web_fetch(input: &Value) -> Result<String, String> {
     let content_type = resp.content_type().to_owned();
 
     let mut buf = Vec::new();
-    let mut reader = resp.into_reader().take(256 * 1024);
-    reader
+    resp.into_reader()
+        .take(MAX_FETCH_BYTES as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed reading response body: {e}"))?;
-    let raw = String::from_utf8_lossy(&buf).into_owned();
-
-    let is_html = content_type.contains("html")
-        || raw.trim_start().starts_with("<!DOCTYPE")
-        || raw.trim_start().starts_with("<html");
-    let body = if is_html { strip_html_text(&raw) } else { raw };
-
+    let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+    let body = fetched_text(&buf, &content_type, offset);
     Ok(format!(
         "URL: {url}\nStatus: {status}\nContent-Type: {content_type}\n\n{body}"
     ))
+}
+
+/// How much of a page is read. Its text is far shorter than its HTML.
+const MAX_FETCH_BYTES: usize = 8 * 1024 * 1024;
+/// How much text of a page an agent gets in one call. Leaves room for the lines around it.
+const MAX_FETCH_TEXT: usize = MAX_TOOL_OUTPUT_BYTES - 2 * 1024;
+
+/// The text of a fetched page from byte `offset` on. It says itself what is missing.
+fn fetched_text(raw: &[u8], content_type: &str, offset: usize) -> String {
+    let cut = raw.len() > MAX_FETCH_BYTES;
+    let raw = String::from_utf8_lossy(&raw[..raw.len().min(MAX_FETCH_BYTES)]);
+    let start = raw.trim_start();
+    let is_html = content_type.contains("html")
+        || start.starts_with("<!DOCTYPE")
+        || start.starts_with("<html");
+    let body = if is_html {
+        strip_html_text(&raw)
+    } else {
+        raw.into_owned()
+    };
+    if is_html && body.trim().is_empty() {
+        return "[This page has no text without JavaScript. Look for another source, or an API or raw version of it.]".to_owned();
+    }
+    let boundary = |mut at: usize| {
+        at = at.min(body.len());
+        while !body.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let start = boundary(offset);
+    let end = boundary(start + MAX_FETCH_TEXT);
+    let mut text = body[start..end].to_owned();
+    if end < body.len() {
+        text.push_str(&format!(
+            "\n\n[Bytes {start} to {end} of {}. For the next part call web_fetch again with offset {end}.]",
+            body.len()
+        ));
+    } else if cut {
+        text.push_str(&format!(
+            "\n\n[The page is larger than {} MB, and its end is missing.]",
+            MAX_FETCH_BYTES / (1024 * 1024)
+        ));
+    }
+    text
 }
 
 fn strip_html_text(html: &str) -> String {
@@ -4298,7 +4338,8 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch." }
+                    "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch." },
+                    "offset": { "type": "integer", "description": "Where to go on in a long page. The end of the previous part names it." }
                 },
                 "required": ["url"],
             }
@@ -7690,6 +7731,40 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             "idle timeout took {:?}",
             start_idle.elapsed()
         );
+    }
+
+    #[test]
+    fn a_fetched_page_keeps_its_end_or_says_that_it_is_missing() {
+        // Pages carry far more markup than text, much of it before the text.
+        let markup = "<div class=\"x\"></div>".repeat(30_000);
+        let page = format!("<html>{markup}<p>start</p>{markup}<p>the end</p></html>");
+        let text = fetched_text(page.as_bytes(), "text/html", 0);
+        assert!(text.contains("start") && text.contains("the end"), "{text}");
+
+        let words: String = (0..9_000).map(|n| format!("ğ{n} ")).collect();
+        let long = format!("<html><p>{words}</p>last</html>");
+        let (mut offset, mut whole) = (0, String::new());
+        loop {
+            let part = fetched_text(long.as_bytes(), "text/html", offset);
+            assert!(part.len() < MAX_TOOL_OUTPUT_BYTES - 1024);
+            let Some((text, note)) = part.split_once("\n\n[Bytes ") else {
+                whole.push_str(&part);
+                break;
+            };
+            whole.push_str(text);
+            offset = note
+                .trim_end_matches(".]")
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+        }
+        assert_eq!(whole, strip_html_text(&long));
+
+        let empty = b"<html><script>render()</script><div id=root></div></html>";
+        assert!(fetched_text(empty, "text/html", 0).contains("JavaScript"));
+        assert_eq!(fetched_text(b"{}", "application/json", 0), "{}");
     }
 
     #[test]

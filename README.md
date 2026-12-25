@@ -185,6 +185,8 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Rooms** | Multi-bot group chat with `@bot` / `@everyone` routing and natural voice addressing. |
 | **Board & Routines** | Shared project scratchpad, and routines on a week calendar that repeat or run once (`dingo schedule run-due`). |
 | **Questions & Assumptions** | An agent can ask you to choose and shows what each choice changes. It also lists what it decided without asking, so you can correct it. Answer in the app or in the terminal. |
+| **Notifications** | Dingo tells you when a session finishes or needs an answer while you look at another app (macOS and Linux). |
+| **Review** | Approve or reject each change. Rejected changes hold the merge back, and one button puts them in the message box for the agent. |
 | **Files** | Preview of Word, Excel, CSV, PDF, Markdown, notebooks and images next to the chat, with notes on a cell or a paragraph that go back to the agent. |
 | **Browser testing (macOS)** | Agents open the page they build in Chrome, Chromium or Edge with an empty profile, click through it and take pictures. Off until you turn it on in Settings. It reaches only the project's own page and the local ports you allow. |
 | **Themes** | Light and dark, built-in palettes, and the color themes of your VS Code. |
@@ -248,6 +250,7 @@ With `sandbox = "workspace_write"` under `[defaults]`, shell commands and checks
 
 - **Allow more.** List folders in your own config, for example `sandbox_extra_writable = ["~/.cache/huggingface"]` under `[defaults]` in `~/.dingo/config.toml`. If a listed path is a link inside another writable folder, list the link's target instead.
 - **uv downloads twice.** `uvx` runs tools straight from uv's cache, so sandboxed commands use a separate one, `sandbox-cache/uv` in Dingo's data directory (`~/.local/share/dingo`). The first sandboxed install downloads packages you may already have, and the second cache takes disk space. You can delete it at any time.
+- **Codex on macOS always runs in it.** macOS cannot start Codex's own sandbox inside the one that keeps agents away from Dingo's database, so Codex leaves its own out. Its commands write only to the workspace, temporary files, caches and Codex's session files. Unlike Codex's own sandbox, this one lets commands use the network. In `auto` mode Dingo asks before a command that writes to other people or machines, such as `git push`.
 
 ### Exit codes
 
