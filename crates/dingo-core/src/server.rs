@@ -5141,6 +5141,7 @@ fn make_approval_handler(
             },
         );
 
+        let _waiting = crate::permissions::WaitingForUser::enter(&req.run_id);
         // No wall-clock deadline: wait until a client answers. Only cancellation or a
         // dropped decision channel ends the wait early.
         loop {

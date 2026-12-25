@@ -1,7 +1,8 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind, CodexAdapter};
 use crate::permissions::{
-    evaluate_permission_in_workspace, ApprovalRequest, PermissionDecision, PermissionMode,
+    evaluate_confined_command, evaluate_permission_in_workspace, unwrap_shell, ApprovalRequest,
+    PermissionDecision, PermissionMode,
 };
 use crate::security::redact_secrets;
 use crate::tools::{current_run_context, is_run_cancelled};
@@ -24,6 +25,8 @@ pub(super) struct Turn {
     thread: Option<String>,
     turn: Option<String>,
     commands: HashMap<String, Value>,
+    /// Dingo's sandbox is around Codex, which then has to leave out its own.
+    confined: bool,
 }
 
 impl Turn {
@@ -48,6 +51,18 @@ impl Turn {
             thread: None,
             turn: None,
             commands: HashMap::new(),
+            confined: crate::sandbox::needs_database_guard(),
+        }
+    }
+
+    /// When Codex asks. Without a sandbox of its own it has no reason to ask before a command
+    /// leaves one, so it asks before every command that is not a known read, and
+    /// [`approve_command`] answers most of them without the user.
+    fn approval_policy(&self) -> &'static str {
+        if self.confined {
+            "untrusted"
+        } else {
+            "on-request"
         }
     }
 
@@ -82,13 +97,15 @@ impl Turn {
                 self.send(json!({"method":"initialized","params":{}}))?;
                 // Delegate-only Alpha never writes the workspace itself; anything beyond
                 // reads must come back through the approval gate.
-                let sandbox = if current_run_context().is_some_and(|c| c.actor.delegate_only) {
+                let sandbox = if self.confined {
+                    "danger-full-access"
+                } else if current_run_context().is_some_and(|c| c.actor.delegate_only) {
                     "read-only"
                 } else {
                     "workspace-write"
                 };
                 let mut params = json!({"cwd":self.cwd,"sandbox":sandbox,
-                    "approvalPolicy":"on-request","model":self.model,
+                    "approvalPolicy":self.approval_policy(),"model":self.model,
                     "developerInstructions":self.instructions});
                 let method = if let Some(id) = &self.resume {
                     params["threadId"] = json!(id);
@@ -112,11 +129,16 @@ impl Turn {
                         .or_else(|| self.model.clone()),
                     session_id: self.thread.clone(),
                 });
-                self.send(json!({"id":3,"method":"turn/start","params":{
-                    "threadId":thread,"cwd":self.cwd,"approvalPolicy":"on-request",
+                let mut params = json!({
+                    "threadId":thread,"cwd":self.cwd,"approvalPolicy":self.approval_policy(),
                     "model":self.model,"effort":self.effort,
                     "input":[{"type":"text","text":self.prompt}]
-                }}))
+                });
+                if self.confined {
+                    params["sandboxPolicy"] =
+                        json!({"type":"externalSandbox","networkAccess":"enabled"});
+                }
+                self.send(json!({"id":3,"method":"turn/start","params":params}))
             }
             Some(3) => {
                 let id = result["turn"]["id"]
@@ -151,14 +173,16 @@ impl Turn {
                 "item/commandExecution/requestApproval" => {
                     waiting.store(true, Ordering::Release);
                     let item = p["itemId"].as_str().and_then(|id| self.commands.get(id));
-                    let accept = same_turn && approve_command(p, item, &self.cwd);
+                    let accept = same_turn && approve_command(p, item, &self.cwd, self.confined);
                     waiting.store(false, Ordering::Release);
                     if is_run_cancelled() {
                         return Err(AdapterError::Cancelled);
                     }
                     json!({"decision":if accept {"accept"} else {"decline"}})
                 }
-                "item/fileChange/requestApproval" => json!({"decision":"decline"}),
+                "item/fileChange/requestApproval" => {
+                    json!({"decision":if self.confined && same_turn && may_edit() {"accept"} else {"decline"}})
+                }
                 "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
                 "mcpServer/elicitation/request" => json!({"action":"decline","content":null}),
                 _ => {
@@ -229,7 +253,17 @@ fn failure(message: &str) -> AdapterError {
     classify_cli_failure("codex app-server", None, message, None)
 }
 
-fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
+/// Whether Codex may change files. Where, its sandbox decides.
+fn may_edit() -> bool {
+    current_run_context().is_some_and(|ctx| {
+        !ctx.read_only
+            && !ctx.actor.delegate_only
+            && ctx.permission_policy.mode != PermissionMode::ReadOnly
+            && ctx.actor.has(crate::actor::Capability::WriteWorkspace)
+    })
+}
+
+fn approve_command(params: &Value, item: Option<&Value>, root: &Path, confined: bool) -> bool {
     let Some(ctx) = current_run_context() else {
         return false;
     };
@@ -252,7 +286,10 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
             .as_str()
             .or_else(|| item.and_then(|i| i[key].as_str()))
     };
-    let command = field("command").filter(|s| !s.trim().is_empty());
+    let command = field("command")
+        .filter(|s| !s.trim().is_empty())
+        .map(unwrap_shell);
+    let command = command.as_deref();
     let network = &params["networkApprovalContext"];
     let host = network["host"].as_str().filter(|s| !s.trim().is_empty());
     if command.is_none() && host.is_none() {
@@ -277,11 +314,20 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
     {
         return false;
     }
-    if matches!(
-        evaluate_permission_in_workspace(&ctx.permission_policy, root, "bash", &input),
-        PermissionDecision::Deny(_)
-    ) {
-        return false;
+    match evaluate_permission_in_workspace(&ctx.permission_policy, root, "bash", &input) {
+        PermissionDecision::Deny(_) => return false,
+        // `auto` asks only where it would ask any other agent.
+        PermissionDecision::Allow if host.is_none() => return true,
+        _ => {}
+    }
+    if confined && host.is_none() {
+        if let Some(command) = command {
+            if evaluate_confined_command(&ctx.permission_policy, root, command)
+                == PermissionDecision::Allow
+            {
+                return true;
+            }
+        }
     }
     let mut preview = json!({"command":command,"cwd":cwd});
     for key in ["reason", "networkApprovalContext", "additionalPermissions"] {
@@ -295,6 +341,8 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
         tool_name: "bash".into(),
         summary: if host.is_some() {
             "Allow this Codex network request?"
+        } else if confined {
+            "Allow this command?"
         } else {
             "Allow this Codex command outside its sandbox once?"
         }

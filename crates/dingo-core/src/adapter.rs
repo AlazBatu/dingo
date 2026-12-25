@@ -431,17 +431,28 @@ pub(crate) const DELEGATE_SESSION_SERVER: &str = "dingo_session";
 /// The settings Claude Code gets on top of the user's: readable reasoning, since `thinking`
 /// blocks arrive empty otherwise, and the rules that apply although the repository's own
 /// settings are off.
-fn claude_run_settings(held_back: Option<&HeldBack>, working_dir: &std::path::Path) -> String {
+fn claude_run_settings(
+    held_back: Option<&HeldBack>,
+    working_dir: &std::path::Path,
+    readable: &[PathBuf],
+) -> String {
     let mut settings = serde_json::json!({"showThinkingSummaries": true});
+    let mut allow: Vec<String> = readable
+        .iter()
+        .filter_map(|dir| crate::cli_settings::claude_read_rule(dir))
+        .collect();
+    let mut permissions = serde_json::Map::new();
     if let Some(held) = held_back {
-        let mut permissions = held.rules.claude_permissions();
-        let readable = crate::cli_settings::claude_may_read_skills_above(working_dir);
-        if !readable.is_empty() {
-            permissions.insert("allow".to_owned(), readable.into());
-        }
-        if !permissions.is_empty() {
-            settings["permissions"] = permissions.into();
-        }
+        permissions = held.rules.claude_permissions();
+        allow.extend(crate::cli_settings::claude_may_read_skills_above(
+            working_dir,
+        ));
+    }
+    if !allow.is_empty() {
+        permissions.insert("allow".to_owned(), allow.into());
+    }
+    if !permissions.is_empty() {
+        settings["permissions"] = permissions.into();
     }
     settings.to_string()
 }
@@ -450,16 +461,37 @@ fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'s
     delegate_only.then_some(("--disallowedTools", CLAUDE_DELEGATE_DISALLOWED_TOOLS))
 }
 
-/// Pre-approves the scoped delegation tools for delegate-only Claude in `-p` mode.
-fn claude_allowed_tools_arg(delegate_only: bool) -> Option<(&'static str, String)> {
-    delegate_only.then(|| {
-        (
-            "--allowedTools",
-            format!(
-                "mcp__{DELEGATE_SESSION_SERVER}__spawn_subagent,mcp__{DELEGATE_SESSION_SERVER}__wait_subagent,mcp__{DELEGATE_SESSION_SERVER}__read_subagent"
-            ),
-        )
-    })
+/// MCP server that answers the permission questions of Claude Code.
+const APPROVAL_SERVER: &str = "dingo_approval";
+
+/// The folders of pictures that this run may get in a message: its own, the one of a message sent
+/// before the session existed, and those of the sessions it was started from.
+fn attachment_folders(ctx: &crate::tools::ToolRunContext) -> Vec<PathBuf> {
+    let attachments = ctx.data_dir.join("attachments");
+    let mut folders = vec![attachments.join("draft"), attachments.join(&ctx.run_id)];
+    let db = ctx.data_dir.join("state.db");
+    let Some(store) = db
+        .is_file()
+        .then(|| crate::store::SqliteStore::open(&db).ok())
+        .flatten()
+    else {
+        return folders;
+    };
+    let mut id = ctx.run_id.clone();
+    while let Some(parent) = store
+        .get_run(&id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.parent_run_id)
+    {
+        let folder = attachments.join(&parent);
+        if folders.contains(&folder) {
+            break;
+        }
+        folders.push(folder);
+        id = parent;
+    }
+    folders
 }
 
 /// For delegate-only Alpha, returns the MCP server that exposes `spawn_subagent`/
@@ -479,6 +511,24 @@ fn delegate_session_server(
     })?;
     let exe = std::env::current_exe().ok()?;
     delegate_endpoint(&ctx, &exe, working_dir)
+}
+
+/// The MCP server that passes the calls of a CLI on to the daemon, for one registered scope.
+fn session_tools_server(
+    ctx: &crate::tools::ToolRunContext,
+    exe: &std::path::Path,
+    scope: &str,
+) -> crate::mcp::McpServerConfig {
+    let socket = crate::server::socket_path(&ctx.data_dir);
+    crate::mcp::McpServerConfig {
+        command: exe.to_string_lossy().into_owned(),
+        args: vec![
+            "session-tools".to_owned(),
+            socket.to_string_lossy().into_owned(),
+            scope.to_owned(),
+        ],
+        ..Default::default()
+    }
 }
 
 fn delegate_endpoint(
@@ -501,20 +551,10 @@ fn delegate_endpoint(
             .or_else(|| crate::session_tools::register_board(ctx, working_dir))
             .or_else(|| crate::session_tools::register_browser(ctx, working_dir))
         {
-            let socket = crate::server::socket_path(&ctx.data_dir);
-            let mut args = vec![
-                "session-tools".to_owned(),
-                socket.to_string_lossy().into_owned(),
-                registration.0.clone(),
-            ];
+            let mut server = session_tools_server(ctx, exe, &registration.0);
             if crate::browser::available(ctx) {
-                args.push("--browser".to_owned());
+                server.args.push("--browser".to_owned());
             }
-            let server = crate::mcp::McpServerConfig {
-                command,
-                args,
-                ..Default::default()
-            };
             return Some((Some(registration), server));
         }
     }
@@ -930,10 +970,20 @@ impl CliAdapter for ClaudeAdapter {
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
         let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
-        let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
+        let delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
             mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
             reg
         });
+        let context = crate::tools::current_run_context();
+        let approvals = context.as_ref().and_then(|ctx| {
+            let scope = crate::session_tools::register_approvals(ctx, &request.working_dir)?;
+            mcp_servers.insert(
+                APPROVAL_SERVER.to_owned(),
+                session_tools_server(ctx, &std::env::current_exe().ok()?, &scope.0),
+            );
+            Some(scope)
+        });
+        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
         let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
 
         let held_back = held_back_for_run(CliKind::Claude, &request.working_dir);
@@ -949,7 +999,14 @@ impl CliAdapter for ClaudeAdapter {
             .arg(claude_run_settings(
                 held_back.as_ref(),
                 &request.working_dir,
+                &readable,
             ));
+        if approvals.is_some() {
+            cmd.arg("--permission-prompt-tool").arg(format!(
+                "mcp__{APPROVAL_SERVER}__{}",
+                crate::session_tools::APPROVAL_TOOL
+            ));
+        }
         let mut instructions: Vec<String> = request.role_instructions.iter().cloned().collect();
         if held_back.is_some() {
             instructions.extend(leave_out_claude_repo_settings(
@@ -958,7 +1015,7 @@ impl CliAdapter for ClaudeAdapter {
             ));
         }
 
-        if let Some(ctx) = crate::tools::current_run_context() {
+        if let Some(ctx) = context {
             cmd.arg("--permission-mode").arg(match cli_mode(&ctx) {
                 PermissionMode::ReadOnly => "plan",
                 PermissionMode::Auto | PermissionMode::Ask => "acceptEdits",
@@ -966,28 +1023,10 @@ impl CliAdapter for ClaudeAdapter {
             if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.actor.delegate_only) {
                 cmd.arg(flag).arg(tools);
             }
-            let mut allowed = claude_allowed_tools_arg(ctx.actor.delegate_only)
-                .map(|(_, s)| vec![s])
-                .unwrap_or_default();
-            if ctx.actor.bot_id.as_deref() == Some("alpha") {
-                allowed.push(format!("mcp__{DELEGATE_SESSION_SERVER}__create_routine"));
-            }
-            if ctx.actor.bot_id.is_some() {
-                allowed.extend(
-                    crate::store::board::TOOLS
-                        .iter()
-                        .chain(&crate::store::decisions::TOOLS)
-                        .map(|t| format!("mcp__{DELEGATE_SESSION_SERVER}__{t}")),
-                );
-            }
-            if crate::browser::available(&ctx) {
-                allowed.push(format!(
-                    "mcp__{DELEGATE_SESSION_SERVER}__{}",
-                    crate::browser::TOOL
-                ));
-            }
-            if !allowed.is_empty() {
-                cmd.arg("--allowedTools").arg(allowed.join(","));
+            if delegate_session.is_some() {
+                // Dingo's own gate checks each of these calls.
+                cmd.arg("--allowedTools")
+                    .arg(format!("mcp__{DELEGATE_SESSION_SERVER}"));
             }
         }
         if let Some(ref model) = self.model_override {
@@ -1538,7 +1577,11 @@ fn codex_session_config(
     browser: bool,
 ) -> String {
     let flag = if browser { r#","--browser""# } else { "" };
-    let tools = r#"{browser={approval_mode="approve"},spawn_subagent={approval_mode="approve"},wait_subagent={approval_mode="approve"},read_subagent={approval_mode="approve"},project_tests={approval_mode="approve"},create_routine={approval_mode="approve"},read_board={approval_mode="approve"},post_board={approval_mode="approve"},send_bot_message={approval_mode="approve"},respond_request={approval_mode="approve"},ask_user={approval_mode="approve"},note_assumption={approval_mode="approve"},read_decisions={approval_mode="approve"}}"#;
+    let tools: Vec<String> = crate::session_tools::names()
+        .iter()
+        .map(|name| format!(r#"{name}={{approval_mode="approve"}}"#))
+        .collect();
+    let tools = format!("{{{}}}", tools.join(","));
     format!(
         r#"mcp_servers.dingo_session={{command={},args=["session-tools",{},{}{flag}],tool_timeout_sec=620,tools={tools}}}"#,
         serde_json::json!(exe.to_string_lossy()),
@@ -1578,6 +1621,12 @@ impl CliAdapter for CodexAdapter {
         let read_only = ctx
             .as_ref()
             .is_some_and(|c| cli_mode(c) == PermissionMode::ReadOnly);
+
+        let delegate_only = ctx.as_ref().is_some_and(|c| c.actor.delegate_only);
+        let confined = crate::sandbox::needs_database_guard();
+        let _sandbox = ctx.as_ref().filter(|_| confined).map(|c| {
+            crate::sandbox::enter_codex_sandbox(&c.data_dir, !read_only && !delegate_only)
+        });
 
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
@@ -1634,7 +1683,6 @@ impl CliAdapter for CodexAdapter {
             }
         }
 
-        let delegate_only = ctx.as_ref().is_some_and(|c| c.actor.delegate_only);
         // The read-only sandbox blocks `dingo dispatch` from the shell, so delegate-only
         // Alpha delegates through the daemon-less MCP endpoint instead.
         let _delegate_session = ctx
@@ -1646,12 +1694,13 @@ impl CliAdapter for CodexAdapter {
                 prompt = format!("For delegation use the {DELEGATE_SESSION_SERVER} MCP tools spawn_subagent and read_subagent; the shell is read-only.\n\n{prompt}");
                 registration
             });
-        cmd.args(["exec", "--json", "--sandbox"])
-            .arg(if read_only || delegate_only {
-                "read-only"
-            } else {
-                "workspace-write"
-            });
+        cmd.args(["exec", "--json", "--sandbox"]).arg(if confined {
+            "danger-full-access"
+        } else if read_only || delegate_only {
+            "read-only"
+        } else {
+            "workspace-write"
+        });
         if let Some(effort) = self.effort {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
@@ -2299,6 +2348,7 @@ fn run_cli_stream(
     let pending_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let awaiting_approval = Arc::new(AtomicBool::new(false));
     let watchdog = {
+        let run_id = crate::tools::current_run_context().map(|ctx| ctx.run_id);
         let pending_tools = pending_tools.clone();
         let awaiting_approval = Arc::clone(&awaiting_approval);
         let done = Arc::clone(&done);
@@ -2322,7 +2372,11 @@ fn run_cli_stream(
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_check);
                 last_check = now;
-                if awaiting_approval.load(Ordering::Acquire) {
+                if awaiting_approval.load(Ordering::Acquire)
+                    || run_id
+                        .as_deref()
+                        .is_some_and(crate::permissions::WaitingForUser::is_waiting)
+                {
                     last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(50));
                     continue;
@@ -3205,22 +3259,19 @@ mod tests {
         let server = &parsed["mcp_servers"]["dingo_session"];
         assert!(server.get("default_tools_approval_mode").is_none());
         let tools = server["tools"].as_table().unwrap();
-        assert_eq!(
-            tools.len(),
-            6 + crate::store::board::TOOLS.len() + crate::store::decisions::TOOLS.len()
-        );
+        assert_eq!(tools.len(), crate::session_tools::names().len());
+        // Alpha's instructions name these, and Codex refuses a tool it would have to ask about.
         for name in [
             crate::browser::TOOL,
             "spawn_subagent",
             "wait_subagent",
-            "read_subagent",
-            "project_tests",
-            "create_routine",
-        ]
-        .into_iter()
-        .chain(crate::store::board::TOOLS)
-        .chain(crate::store::decisions::TOOLS)
-        {
+            "list_runs",
+            "read_run_logs",
+            "memory_search",
+            "save_bot",
+            "ask_user",
+            "read_board",
+        ] {
             assert_eq!(tools[name]["approval_mode"].as_str(), Some("approve"));
         }
     }
@@ -3508,14 +3559,6 @@ mod tests {
             );
         }
         assert_eq!(claude_disallowed_tools_arg(false), None);
-        let (flag, allowed) = claude_allowed_tools_arg(true).expect("delegate allowlist");
-        assert_eq!(flag, "--allowedTools");
-        assert!(!allowed.contains("Bash"), "{allowed}");
-        assert!(
-            allowed.contains("mcp__dingo_session__spawn_subagent"),
-            "{allowed}"
-        );
-        assert_eq!(claude_allowed_tools_arg(false), None);
     }
 
     #[cfg(unix)]

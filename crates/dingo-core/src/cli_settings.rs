@@ -475,10 +475,14 @@ pub(crate) fn claude_may_read_skills_above(working_dir: &Path) -> Vec<String> {
     for (_, dir) in dirs_up(&working_dir, |dir| dir.starts_with(repo)).skip(1) {
         let folders = crate::skills::PROJECT_FOLDERS.map(|folder| dir.join(folder).join("skills"));
         let folders = folders.iter().filter(|folder| folder.is_dir());
-        let patterns = folders.filter_map(|dir| rules::claude_path(&dir.to_string_lossy()));
-        rules.extend(patterns.map(|path| format!("Read({path}/**)")));
+        rules.extend(folders.filter_map(|dir| claude_read_rule(dir)));
     }
     rules
+}
+
+/// The rule that lets Claude Code read everything in `dir` without asking.
+pub(crate) fn claude_read_rule(dir: &Path) -> Option<String> {
+    rules::claude_path(&dir.to_string_lossy()).map(|path| format!("Read({path}/**)"))
 }
 
 /// A directory a CLI looks in.

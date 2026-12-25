@@ -685,6 +685,53 @@ fn allowed_in_auto(
     )
 }
 
+/// Like [`evaluate_permission_in_workspace`] for a shell command that the OS keeps from writing
+/// outside `workspace_root`. `auto` then need not ask about a command only because Dingo does not
+/// know it, such as `python3 build.py`. It still asks before anything that reaches other people
+/// or machines, or that has another program outside the sandbox do the work.
+pub(crate) fn evaluate_confined_command(
+    policy: &PermissionPolicy,
+    workspace_root: &Path,
+    command: &str,
+) -> PermissionDecision {
+    const LEAVES_SANDBOX: &[&str] = &["open", "launchctl", "crontab", "at", "batch", "security"];
+    let input = serde_json::json!({ "command": command });
+    let decision = evaluate_permission_in_workspace(policy, workspace_root, "bash", &input);
+    if policy.mode != PermissionMode::Auto || !matches!(decision, PermissionDecision::Ask(_)) {
+        return decision;
+    }
+    let analysis = analyze_shell_command(command);
+    let stays_inside = !analysis.has_unparseable_segment
+        && !analysis.commands.is_empty()
+        && match_bash_rules(&analysis, &policy.ask_bash).is_none()
+        && analysis.commands.iter().all(|cmd| {
+            classify_shell_command(cmd) != EffectClass::ExternalWrite
+                && !LEAVES_SANDBOX.contains(&cmd.cmd.as_str())
+        });
+    if stays_inside {
+        PermissionDecision::Allow
+    } else {
+        decision
+    }
+}
+
+/// The script of `sh -c script`, the form in which Codex reports every command, else `command`.
+pub(crate) fn unwrap_shell(command: &str) -> String {
+    let words = shlex::split(command).unwrap_or_default();
+    match words.as_slice() {
+        [shell, flag, script]
+            if matches!(flag.as_str(), "-c" | "-lc")
+                && matches!(
+                    Path::new(shell).file_name().and_then(|name| name.to_str()),
+                    Some("sh" | "bash" | "zsh")
+                ) =>
+        {
+            script.clone()
+        }
+        _ => command.to_owned(),
+    }
+}
+
 /// Computes the [`EffectClass`] for a tool invocation, applying the workspace-aware upgrade
 /// that turns a workspace file write into [`EffectClass::ExternalWrite`] when the target
 /// path escapes the workspace root.
@@ -850,8 +897,8 @@ fn write_target_leaves_workspace(target: &str, root: &Path) -> bool {
         return true;
     };
     !resolved.starts_with(&root_real)
-        || ControlPaths::default().contains(&absolute)
-        || ControlPaths::default().contains(&resolved)
+        || ControlPaths::default().contains(&absolute, root)
+        || ControlPaths::default().contains(&resolved, root)
 }
 
 /// Where `path` really is, even when it does not exist yet, in the one spelling that two such
@@ -2885,7 +2932,37 @@ fn delegate_git_command_allowed(cmd: &ParsedCommand) -> bool {
     }
 }
 
-/// Locations that hold Dingo's own control state: runtime data (state.db, inbox, worktrees),
+/// While one of these exists, a question of the run is in front of the user. That time counts
+/// against no limit of the agent.
+pub(crate) struct WaitingForUser(String);
+
+static WAITING_FOR_USER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+impl WaitingForUser {
+    pub(crate) fn enter(run_id: &str) -> Self {
+        Self::runs().push(run_id.to_owned());
+        Self(run_id.to_owned())
+    }
+
+    pub(crate) fn is_waiting(run_id: &str) -> bool {
+        Self::runs().iter().any(|id| id == run_id)
+    }
+
+    fn runs() -> std::sync::MutexGuard<'static, Vec<String>> {
+        WAITING_FOR_USER.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for WaitingForUser {
+    fn drop(&mut self) {
+        let mut runs = Self::runs();
+        if let Some(at) = runs.iter().position(|id| *id == self.0) {
+            runs.swap_remove(at);
+        }
+    }
+}
+
+/// Locations that hold Dingo's own control state: runtime data (state.db, inbox, other worktrees),
 /// `.dingo/` config, permission, role and skill directories. Bot actors must never write
 /// here, or they could rewrite their own authority.
 #[derive(Debug, Clone, Default)]
@@ -2914,16 +2991,48 @@ impl ControlPaths {
         }
     }
 
-    /// `true` when `path` (absolute) is a protected control path. Besides the configured
-    /// roots, any `.dingo` directory, skills directory, or `state.db` file is protected so
-    /// worktree copies and symlinked layouts are covered too.
-    pub fn contains(&self, path: &Path) -> bool {
+    /// `true` when `path` (absolute) is a protected control path for an agent that works in
+    /// `workspace_root`. Besides the configured roots, any `.dingo` directory, skills directory,
+    /// or `state.db` file is protected so worktree copies and symlinked layouts are covered too.
+    ///
+    /// Dingo keeps worktrees and bot workspaces inside its data directory. The one the agent
+    /// works in is its workspace, not control state.
+    pub fn contains(&self, path: &Path, workspace_root: &Path) -> bool {
+        let own = self.own_workspace(workspace_root);
         [clean_lexical_path(path), canonicalize_existing_prefix(path)]
             .iter()
-            .any(|candidate| self.contains_resolved(candidate))
+            .any(|candidate| self.contains_resolved(candidate, &own))
     }
 
-    fn contains_resolved(&self, path: &Path) -> bool {
+    /// The names of `workspace_root`'s copy when it lies in `worktrees/<id>` or
+    /// `bots/<id>/workspace` of a data directory, else nothing.
+    fn own_workspace(&self, workspace_root: &Path) -> Vec<PathBuf> {
+        let mut own = Vec::new();
+        for workspace in [
+            clean_lexical_path(workspace_root),
+            canonicalize_existing_prefix(workspace_root),
+        ] {
+            for root in &self.roots {
+                for root in [clean_lexical_path(root), canonicalize_existing_prefix(root)] {
+                    let Ok(inside) = workspace.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let parts: Vec<_> = inside.iter().collect();
+                    let depth = match parts.first().and_then(|part| part.to_str()) {
+                        Some("worktrees") => 2,
+                        Some("bots") if parts.get(2).is_some_and(|part| *part == "workspace") => 3,
+                        _ => continue,
+                    };
+                    if parts.len() >= depth {
+                        own.push(root.join(parts[..depth].iter().collect::<PathBuf>()));
+                    }
+                }
+            }
+        }
+        own
+    }
+
+    fn contains_resolved(&self, path: &Path, own: &[PathBuf]) -> bool {
         let names: Vec<String> = path
             .components()
             .filter_map(|c| match c {
@@ -2942,6 +3051,9 @@ impl ControlPaths {
         }
         if names.last().is_some_and(|n| n.starts_with("state.db")) {
             return true;
+        }
+        if own.iter().any(|workspace| path.starts_with(workspace)) {
+            return false;
         }
         self.roots.iter().any(|root| {
             path.starts_with(clean_lexical_path(root))
@@ -3016,7 +3128,7 @@ fn bash_control_path_target(
             } else {
                 workspace_root.join(expanded)
             };
-            if control.contains(&absolute) {
+            if control.contains(&absolute, workspace_root) {
                 return Some(candidate.to_owned());
             }
         }
@@ -3066,7 +3178,7 @@ pub fn actor_tool_denial(
                 } else {
                     workspace_root.join(path)
                 };
-                if control.contains(&absolute) {
+                if control.contains(&absolute, workspace_root) {
                     return Some(format!(
                         "permission denied: actors without Admin cannot write to protected control path '{raw}'"
                     ));
@@ -4284,14 +4396,14 @@ mod tests {
             "/work/proj/.claude/skills/x/SKILL.md",
             "/work/proj/src/../.dingo/config.toml",
         ] {
-            assert!(control.contains(Path::new(protected)), "{protected}");
+            assert!(control.contains(Path::new(protected), root), "{protected}");
         }
         for open in [
             "/work/proj/src/lib.rs",
             "/work/proj/README.md",
             "/home/u/notes.md",
         ] {
-            assert!(!control.contains(Path::new(open)), "{open}");
+            assert!(!control.contains(Path::new(open), root), "{open}");
         }
     }
 
@@ -4382,6 +4494,63 @@ mod tests {
         assert!(
             actor_tool_denial(&user, &policy, root, &control, "create_workflow", &wf).is_none()
         );
+    }
+
+    #[test]
+    fn an_agent_may_work_in_its_own_copy_inside_the_data_directory() {
+        let policy = PermissionPolicy::default();
+        let data = Path::new("/data/dingo");
+        let project = Path::new("/work/proj");
+        let control = ControlPaths::new(data, project, Some(Path::new("/home/u")));
+        let worker = ActorContext::child_of(&ActorContext::alpha());
+        for root in ["worktrees/98f3f5da", "bots/helper/workspace"] {
+            let root = data.join(root);
+            let bash = |cmd: &str| {
+                let input = json!({ "command": cmd });
+                actor_tool_denial(&worker, &policy, &root, &control, "bash", &input)
+            };
+            let write = |path: &str| {
+                let input = json!({ "path": path, "content": "x" });
+                actor_tool_denial(&worker, &policy, &root, &control, "write", &input)
+            };
+            for cmd in [
+                "/bin/zsh -lc 'git worktree list'",
+                "cargo test --workspace",
+                "mkdir -p out && touch out/a",
+            ] {
+                assert_eq!(bash(cmd), None, "{cmd}");
+            }
+            assert_eq!(write("src/a.rs"), None);
+            assert_eq!(write(root.join("src/a.rs").to_str().unwrap()), None);
+
+            for cmd in [
+                "rm -rf ../../worktrees/11111111",
+                "rm -rf /data/dingo/worktrees/11111111",
+                "tee /data/dingo/inbox/r.json",
+                "cp x ../../role-routing.json",
+                "touch .dingo/config.toml",
+                "rm state.db",
+            ] {
+                assert!(bash(cmd).is_some(), "{cmd}");
+            }
+            for path in [
+                "../../inbox/r.json",
+                "/data/dingo/worktrees/11111111/a",
+                ".dingo/permissions.toml",
+                "../98f3f5da2/a",
+            ] {
+                assert!(write(path).is_some(), "{path}");
+            }
+        }
+        // The folder of all copies is not a copy.
+        let input = json!({ "command": "rm -rf 11111111" });
+        for root in ["worktrees", "bots/helper", ""] {
+            let root = data.join(root);
+            assert!(
+                actor_tool_denial(&worker, &policy, &root, &control, "bash", &input).is_some(),
+                "{root:?}"
+            );
+        }
     }
 
     #[test]

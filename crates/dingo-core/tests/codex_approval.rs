@@ -43,9 +43,10 @@ ask() {
     check "$reply" "$2"
     check "$reply" "$3"
 }
-echo '{"method":"item/started","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"1","type":"commandExecution","command":"docker ps"}}}'
+echo '{"method":"item/started","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"1","type":"commandExecution","command":"/bin/zsh -lc '"'"'docker push app'"'"'"}}}'
 ask '{"method":"item/commandExecution/requestApproval","id":"a","params":{"threadId":"session-1","turnId":"turn-1","itemId":"1","reason":"List containers"}}' '"id":"a"' '"decision":"accept"'
-ask '{"method":"item/commandExecution/requestApproval","id":19,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"2","command":"curl http://localhost:8080"}}' '"id":19' '"decision":"decline"'
+ask '{"method":"item/commandExecution/requestApproval","id":19,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"2","command":"curl -d x http://localhost:8080"}}' '"id":19' '"decision":"decline"'
+ask '{"method":"item/commandExecution/requestApproval","id":25,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"8","command":"/bin/zsh -lc '"'"'git status'"'"'"}}' '"id":25' '"decision":"accept"'
 ask '{"method":"item/commandExecution/requestApproval","id":20,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"3","command":"sudo echo forbidden"}}' '"id":20' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":21,"params":{"threadId":"session-1","turnId":"wrong","itemId":"4","command":"docker ps"}}' '"id":21' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":22,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"5","networkApprovalContext":{"host":"localhost","protocol":"http","port":8080}}}' '"id":22' '"decision":"accept"'
@@ -56,6 +57,30 @@ echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn
 echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"out","type":"agentMessage","text":"done"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"session-1","turn":{"id":"turn-1","status":"completed"}}}'
 "#;
+
+/// On macOS Codex cannot use its own sandbox inside Dingo's, and is told so.
+fn for_this_system(script: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return script.to_owned();
+    }
+    script
+        .replace(
+            "exec --json --sandbox read-only",
+            "exec --json --sandbox danger-full-access",
+        )
+        .replace(
+            r#""approvalPolicy":"on-request""#,
+            r#""approvalPolicy":"untrusted""#,
+        )
+        .replace(
+            r#""sandbox":"workspace-write""#,
+            r#""sandbox":"danger-full-access""#,
+        )
+        .replace(
+            r#"check "$msg" 'test prompt'"#,
+            r#"check "$msg" 'test prompt'; check "$msg" '"type":"externalSandbox"'"#,
+        )
+}
 
 fn run_mock(
     script: &str,
@@ -78,7 +103,9 @@ fn run_mock_in(
     handler: impl Fn(ApprovalRequest) -> bool + Send + Sync + 'static,
 ) -> Result<Vec<AgentEvent>, AdapterError> {
     let binary = root.join("mock-server");
-    fs::write(&binary, script).unwrap();
+    fs::write(&binary, for_this_system(script)).unwrap();
+    // Dingo's own data directory exists before any run.
+    fs::create_dir_all(root.join("data")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let adapter = CodexAdapter::with_binary(&binary)
         .with_model("test-model")
@@ -154,7 +181,10 @@ fn writable_codex_turn_round_trips_each_decision_on_start_and_resume() {
         )));
         assert!(list.iter().all(|r| r.run_id == "run"));
         assert_ne!(list[0].request_id, list[1].request_id);
-        assert!(list[0].input_preview.contains("docker ps"));
+        // The shell Codex starts for each command is no news to the user.
+        assert!(list[0]
+            .input_json
+            .contains(r#""command":"docker push app""#));
         assert!(list[1].input_preview.contains("localhost:8080"));
         assert!(
             list[2].input_preview.contains("localhost") && list[2].input_preview.contains("8080")

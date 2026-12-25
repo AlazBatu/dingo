@@ -506,7 +506,9 @@ pub fn try_wrap_command_with_denied_exec(
 // Even with the optional workspace sandbox off, a model-controlled subprocess
 // must not inherit the daemon's access to SQLite. Keep the daemon itself outside
 // Seatbelt so its scoped session tools can still perform authorized operations.
-fn needs_database_guard() -> bool {
+///
+/// macOS cannot start a sandbox inside another one, so a CLI under this guard cannot use its own.
+pub(crate) fn needs_database_guard() -> bool {
     cfg!(target_os = "macos") && crate::tools::current_run_context().is_some()
 }
 
@@ -726,14 +728,28 @@ pub fn landlock_writable_paths(
     paths
 }
 
+fn cli_name(binary: &str) -> String {
+    Path::new(binary)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(binary)
+        .to_ascii_lowercase()
+}
+
+fn is_codex(binary: &str) -> bool {
+    cli_name(binary) == "codex"
+}
+
 /// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
 /// need write access to when running inside an OS sandbox.
 pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
-    let base = Path::new(binary)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(binary)
-        .to_ascii_lowercase();
+    if is_codex(binary) {
+        return [codex_home(home), home.join(".config/codex")]
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect();
+    }
+    let base = cli_name(binary);
     let rels: &[&str] = match base.as_str() {
         "claude" => &[".claude", ".claude.json", ".config/claude", ".cache/claude"],
         "opencode" => &[
@@ -747,7 +763,6 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
             ".cache/antigravity",
             "Library/Application Support/Antigravity",
         ],
-        "codex" => &[".codex", ".config/codex"],
         "gemini" => &[".gemini", ".config/gemini"],
         _ => &[],
     };
@@ -755,6 +770,45 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
         .map(|rel| home.join(rel))
         .filter(|path| path.exists())
         .collect()
+}
+
+/// What makes Codex run commands, load instructions or trust a folder in later sessions. Codex
+/// keeps it next to the state it has to write, and its commands share its sandbox.
+#[cfg(target_os = "macos")]
+fn codex_settings(home: &Path) -> Vec<PathBuf> {
+    let dir = codex_home(home);
+    [
+        "config.toml",
+        "AGENTS.md",
+        "AGENTS.override.md",
+        "hooks.json",
+        "prompts",
+        "rules",
+    ]
+    .iter()
+    .map(|name| dir.join(name))
+    .collect()
+}
+
+fn codex_home(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+}
+
+/// Installs, until the guard is dropped, the sandbox for a Codex that has to leave out its own:
+/// the one the user chose for Dingo, but never none.
+pub(crate) fn enter_codex_sandbox(data_dir: &Path, may_write: bool) -> SandboxGuard {
+    let mut cfg = global_sandbox();
+    if !may_write {
+        cfg.mode = SandboxMode::ReadOnly;
+    } else if cfg.mode == SandboxMode::Off {
+        cfg.mode = SandboxMode::WorkspaceWrite;
+        let home = crate::config::user_home_dir().unwrap_or_default();
+        cfg.extra_writable
+            .extend(extra_writable_paths(&home, data_dir, &[], cfg.mode));
+    }
+    enter_sandbox(cfg.mode, cfg.extra_writable, cfg.network)
 }
 
 /// Wraps an external CLI `Command` (such as `claude`, `opencode`, `agy`) in the OS sandbox
@@ -772,25 +826,38 @@ pub fn sandbox_external_cli_command(
     }
     ensure_sandbox_supported(cfg.mode)?;
 
+    let home = crate::config::user_home_dir();
+    let state = home
+        .as_deref()
+        .map(|home| cli_state_writable_paths(home, binary))
+        .unwrap_or_default();
+    let mut mode = cfg.mode;
     let mut writable = cfg.extra_writable.clone();
-    if let Some(target) = command_env_cargo_target_dir(&cmd) {
+    let mut root = workspace_root;
+    if mode == SandboxMode::ReadOnly {
+        // The CLI itself still has to keep its session.
+        writable.clear();
+        if let Some(first) = state.first() {
+            mode = SandboxMode::WorkspaceWrite;
+            root = first;
+        }
+    } else if let Some(target) = command_env_cargo_target_dir(&cmd) {
         if !writable.contains(&target) {
             writable.push(target);
         }
     }
-    if let Some(home) = crate::config::user_home_dir() {
-        writable.extend(cli_state_writable_paths(&home, binary));
-    }
+    writable.extend(state.iter().cloned());
 
     let program = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let (wrapped_prog, wrapped_args) = try_wrap_command_with_denied_exec(
-        cfg.mode,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let (wrapped_prog, mut wrapped_args) = try_wrap_command_with_denied_exec(
+        mode,
         SandboxNetwork::Allow,
-        workspace_root,
+        root,
         &writable,
         &program,
         &args,
@@ -798,6 +865,15 @@ pub fn sandbox_external_cli_command(
     )?;
 
     if wrapped_prog != program {
+        #[cfg(target_os = "macos")]
+        if let Some(home) = home.as_deref().filter(|_| is_codex(binary)) {
+            for path in codex_settings(home) {
+                wrapped_args[1].push_str(&format!(
+                    "(deny file-write* (subpath \"{}\"))\n",
+                    escape_path_str(&canonicalize(&path).to_string_lossy())
+                ));
+            }
+        }
         let mut rebuilt = std::process::Command::new(wrapped_prog);
         rebuilt.args(wrapped_args);
         if let Some(dir) = cmd.get_current_dir() {
@@ -822,7 +898,7 @@ pub fn sandbox_external_cli_command(
         cmd = rebuilt;
     }
 
-    apply_process_sandbox(&mut cmd, cfg.mode, workspace_root, &writable);
+    apply_process_sandbox(&mut cmd, mode, root, &writable);
     Ok(cmd)
 }
 
