@@ -165,7 +165,7 @@ def main():
             }
             if cli == "claude":
                 checks["sees a pasted picture"] = "image" in told[4]
-                checks["asks the user"] = len(probe.asked) == 2
+                checks["asks the user"] = len(probe.asked) == 3
             else:
                 checks["edits a file"] = "from a patch" in told[5]
                 checks["cannot change its own settings"] = "#" not in probe.codex_config.read_text()

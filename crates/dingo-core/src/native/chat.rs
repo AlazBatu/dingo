@@ -150,6 +150,10 @@ impl Talk for Chat {
             return;
         };
         for (key, value) in delta {
+            // Some send a thought under both names.
+            if key == "reasoning" && delta.get("reasoning_content").is_some_and(Value::is_string) {
+                continue;
+            }
             match (key.as_str(), value) {
                 ("tool_calls", Value::Array(calls)) => add_calls(message, calls),
                 ("content" | "reasoning_content" | "reasoning", Value::String(text)) => {
