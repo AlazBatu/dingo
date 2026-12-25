@@ -5234,6 +5234,7 @@ mod tests {
                 for suffix in -wal -shm -journal; do
                     (echo test > "$1/state.db$suffix") && exit 13
                 done
+                (echo '{"claude":"full"}' > "$1/provider-modes.json") && exit 14
                 exit 0
             "#,
                 )
