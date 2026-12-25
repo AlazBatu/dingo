@@ -2765,6 +2765,16 @@ fn resume_interrupted_runs(store: &SqliteStore, data_dir: &Path, now: i64) {
             .ok()
             .flatten()
             .is_some_and(|beat| now.saturating_sub(beat) < RESUME_WITHIN_MS);
+        if on && cut_off && recent {
+            // A lead that ended its turn to wait for this subagent would wait for good.
+            let waits = (run.parent_run_id.as_deref())
+                .and_then(|parent| store.get_run(parent).ok().flatten())
+                .is_some_and(|lead| is_wakeable_parent_status(lead.status));
+            if waits {
+                let _ =
+                    crate::parent_notify::notify_parent_of_child_terminal(store, data_dir, &run);
+            }
+        }
         if !(on && cut_off && from_user && recent) {
             continue;
         }
@@ -6671,13 +6681,20 @@ mod tests {
             run.status = RunStatus::Failed;
             run.error = Some("usage limit".into());
         });
+        add("idle-lead", &|run| run.status = RunStatus::Completed);
+        add("its-child", &|run| {
+            run.parent_run_id = Some("idle-lead".into())
+        });
         let waiting = || crate::inbox::list_wake_on_restart_runs(&dir).unwrap();
 
         store.recover_stale_runs(None).unwrap();
         resume_interrupted_runs(&store, &dir, now_ms() + 2 * RESUME_WITHIN_MS);
         assert_eq!(waiting().len(), 0, "too long ago");
         resume_interrupted_runs(&store, &dir, now_ms());
-        assert_eq!(waiting(), ["lead"]);
+        let mut woken = waiting();
+        woken.sort();
+        assert_eq!(woken, ["idle-lead", "lead"]);
+        crate::inbox::drain_steer_messages(&dir, "idle-lead").unwrap();
         let notice = crate::inbox::load_inbox(&dir, "lead").unwrap().messages[0]
             .body
             .clone();

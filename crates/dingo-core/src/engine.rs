@@ -2082,7 +2082,7 @@ pub fn build_effective_role_instructions(
 fn about_this_dingo(data_dir: Option<&Path>) -> String {
     let browser = match data_dir.map(crate::browser::readiness) {
         Some(crate::browser::Readiness::Ready) => "Browser testing is on. Hunter has a `browser` tool that opens pages of this project and pages on this computer (localhost), tries them out and shows the user pictures. You do not have it, so delegate such work to Hunter. It opens no sites on the internet: give the user a link to those.",
-        Some(crate::browser::Readiness::Off) => "Browser testing is off, so no agent can open a page. When the user wants that, tell them to turn on Browser testing in Settings.",
+        Some(crate::browser::Readiness::Off) => "Browser testing is off, so no agent can open a page. When the user turns it on in Settings, agents open pages of this project and pages on this computer (localhost), but never sites on the internet: give the user a link to those.",
         _ => "This computer has no browser for agents, so no agent can open a page: give the user a link.",
     };
     format!(
