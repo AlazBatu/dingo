@@ -142,7 +142,9 @@ fn a_streamed_answer_calls_a_tool_and_the_next_message_knows_it_all() {
     let call = |call: Value| delta(json!({ "tool_calls": [call] }));
     let (address, asked) = server(vec![
         stream(&[
-            delta(json!({"role":"assistant","reasoning_content":"Look first.","reasoning":"Look first."})),
+            delta(
+                json!({"role":"assistant","reasoning_content":"Look first.","reasoning":"Look first."}),
+            ),
             delta(json!({"content":"I "})),
             delta(json!({"content":"look."})),
             call(json!({"index":0,"id":"c1","function":{"name":"read","arguments":""}})),
