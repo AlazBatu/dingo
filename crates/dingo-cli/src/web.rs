@@ -6438,7 +6438,8 @@ fn load_parsed_diff_and_review(
     let run = resolve_run_checked(data_dir, run_id)?;
     let (diff, base) = collect_run_diff(&run).map_err(|body| (500, body))?;
     let files = parse_unified_diff(&diff);
-    let state = load_diff_review(data_dir, &run.id).map_err(map_diff_review_io_err)?;
+    let mut state = load_diff_review(data_dir, &run.id).map_err(map_diff_review_io_err)?;
+    state.settle(&files);
     Ok((files, state, base))
 }
 
@@ -6529,6 +6530,14 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
         Err(err) => return err,
     };
 
+    if let (Some(path), None) = (&file_path, &hunk_id) {
+        // A decision about the whole file, or none, replaces those about its parts.
+        if clear || decision.is_some() {
+            for hunk in (files.iter().filter(|file| file.path == *path)).flat_map(|f| &f.hunks) {
+                state.hunk_decisions.remove(&hunk.id);
+            }
+        }
+    }
     if clear {
         if let Some(ref hid) = hunk_id {
             state.hunk_decisions.remove(hid);
@@ -6560,6 +6569,7 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
         }
     }
 
+    state.mark(&files);
     state.updated_at_ms = now_ms();
     if let Err(err) = save_diff_review(data_dir, &state) {
         return map_diff_review_io_err(err);

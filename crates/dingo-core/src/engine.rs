@@ -997,6 +997,7 @@ impl<'a> RunContext<'a> {
                 let mut store_error: Option<StoreError> = None;
                 let mut usage_source = current_kind.binary_name().to_owned();
                 let mut in_thought = false;
+                let mut work = WorkSeen::default();
 
                 let active_adapter: &dyn CliAdapter = owned_fallback.as_deref().unwrap_or(adapter);
                 for notice in active_adapter.preflight_notices() {
@@ -1112,9 +1113,13 @@ impl<'a> RunContext<'a> {
                                 AgentEvent::Failed { message } => {
                                     failure_message = Some(message.clone());
                                 }
+                                AgentEvent::ToolResult {
+                                    name,
+                                    output,
+                                    is_error,
+                                } => work.note(name, output, *is_error),
                                 AgentEvent::Thinking { .. }
                                 | AgentEvent::ToolCall { .. }
-                                | AgentEvent::ToolResult { .. }
                                 | AgentEvent::Unknown => {}
                             }
                         }
@@ -1184,7 +1189,7 @@ impl<'a> RunContext<'a> {
                     return Ok(AgentPhaseResult {
                         output_text,
                         summary: final_summary,
-                        error: failure_message,
+                        error: failure_message.or_else(|| work.blocked()),
                     });
                 };
 
@@ -1328,6 +1333,55 @@ impl<'a> RunContext<'a> {
             output_text: String::new(),
             summary: None,
             error: Some("adapter retry loop exited unexpectedly".to_owned()),
+        })
+    }
+}
+
+/// What became of the commands and edits an agent tried in one turn.
+#[derive(Default)]
+struct WorkSeen {
+    done: bool,
+    refused: usize,
+    first_refusal: String,
+}
+
+impl WorkSeen {
+    fn note(&mut self, tool: &str, output: &str, is_error: bool) {
+        const WORK: &[&str] = &[
+            "bash",
+            "shell",
+            "write",
+            "edit",
+            "multiedit",
+            "patch",
+            "apply_patch",
+            "multi_edit",
+            "write_file",
+            "run_command",
+        ];
+        if !WORK.contains(&tool.to_ascii_lowercase().as_str()) {
+            return;
+        }
+        if is_error && crate::permissions::is_refusal(output) {
+            self.refused += 1;
+            if self.first_refusal.is_empty() {
+                self.first_refusal = output.trim().chars().take(200).collect();
+            }
+        } else {
+            // A command that ran and failed, such as a red test, is work too.
+            self.done = true;
+        }
+    }
+
+    /// The CLI says "completed" when its model stops talking, also when none of the work the
+    /// model tried was allowed. A person who sees that would look for a result.
+    fn blocked(&self) -> Option<String> {
+        (self.refused > 0 && !self.done).then(|| {
+            let what = match self.refused {
+                1 => "The only step it tried was refused".to_owned(),
+                n => format!("All {n} steps it tried were refused"),
+            };
+            format!("{what}: {}", self.first_refusal)
         })
     }
 }
@@ -3294,6 +3348,8 @@ fn finalize_run(
     let merges = outcome.ready_for_merge
         && !is_direct_mode
         && merge_policy == MergePolicy::AutoMerge
+        && !matches!(ctx.store.get_run(ctx.run_id), Ok(Some(run))
+            if crate::diff_review::merge_objection(ctx.data_dir, &run).is_some())
         && auto_merge_approved(ctx, worktree_handle);
     let merge_result = merges.then(|| match worktree_handle {
         Some(handle) => merge_worktree_branch(
@@ -4098,6 +4154,26 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn a_turn_whose_every_step_was_refused_did_no_work() {
+        let seen = |results: &[(&str, &str, bool)]| {
+            let mut work = WorkSeen::default();
+            for (tool, output, is_error) in results {
+                work.note(tool, output, *is_error);
+            }
+            work.blocked()
+        };
+        let refused = ("bash", "permission denied by user for 'bash'", true);
+        let blocked = seen(&[refused, ("read_decisions", "none", false), refused]);
+        assert!(blocked.unwrap().starts_with("All 2 steps"));
+        assert!(seen(&[("Bash", "This command requires approval", true)]).is_some());
+
+        assert_eq!(seen(&[]), None);
+        assert_eq!(seen(&[refused, ("edit", "edited a", false)]), None);
+        assert_eq!(seen(&[refused, ("bash", "test failed", true)]), None);
+        assert_eq!(seen(&[("Read", "Permission denied", true)]), None);
     }
 
     #[test]

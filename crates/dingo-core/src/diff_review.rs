@@ -90,8 +90,26 @@ pub struct DiffReviewState {
     pub hunk_decisions: BTreeMap<String, ReviewDecision>,
     #[serde(default)]
     pub comments: BTreeMap<String, String>,
+    /// What each decided or commented change looked like, under the key of the decision.
+    #[serde(default)]
+    pub marks: BTreeMap<String, String>,
     #[serde(default)]
     pub updated_at_ms: i64,
+}
+
+/// What `file` changes, regardless of where the lines are now.
+fn mark_of<'a>(path: &str, hunks: impl IntoIterator<Item = &'a DiffHunk>) -> String {
+    let mut text = path.to_owned();
+    for line in hunks.into_iter().flat_map(|hunk| &hunk.lines) {
+        let sign = match line.kind {
+            DiffLineKind::Add => "\n+",
+            DiffLineKind::Delete => "\n-",
+            DiffLineKind::Context | DiffLineKind::Meta => continue,
+        };
+        text.push_str(sign);
+        text.push_str(&line.text);
+    }
+    crate::trust::sha256_hex(text.as_bytes())
 }
 
 impl DiffReviewState {
@@ -102,7 +120,66 @@ impl DiffReviewState {
             file_decisions: BTreeMap::new(),
             hunk_decisions: BTreeMap::new(),
             comments: BTreeMap::new(),
+            marks: BTreeMap::new(),
             updated_at_ms: 0,
+        }
+    }
+
+    /// Remembers what every decision in this state is about.
+    pub fn mark(&mut self, files: &[DiffFile]) {
+        self.marks.clear();
+        for file in files {
+            self.marks
+                .insert(file.path.clone(), mark_of(&file.path, &file.hunks));
+            for hunk in &file.hunks {
+                self.marks
+                    .insert(hunk.id.clone(), mark_of(&file.path, [hunk]));
+            }
+        }
+        let decided = |key: &String| {
+            self.file_decisions.contains_key(key)
+                || self.hunk_decisions.contains_key(key)
+                || self.comments.contains_key(key)
+        };
+        self.marks.retain(|key, _| decided(key));
+    }
+
+    /// Moves each decision to where its change is in `files` now. A decision about a change that
+    /// the agent has since altered or taken back is over.
+    pub fn settle(&mut self, files: &[DiffFile]) {
+        let mut now: BTreeMap<String, String> = BTreeMap::new();
+        for file in files {
+            for hunk in &file.hunks {
+                now.entry(format!("h{}", mark_of(&file.path, [hunk])))
+                    .or_insert_with(|| hunk.id.clone());
+            }
+            now.insert(
+                format!("f{}", mark_of(&file.path, &file.hunks)),
+                file.path.clone(),
+            );
+        }
+        let old = std::mem::replace(self, Self::new(self.run_id.clone()));
+        self.updated_at_ms = old.updated_at_ms;
+        for (key, mark) in &old.marks {
+            let is_file = old.file_decisions.contains_key(key);
+            let kind = if is_file || files.iter().any(|file| file.path == *key) {
+                'f'
+            } else {
+                'h'
+            };
+            let Some(new_key) = now.get(&format!("{kind}{mark}")) else {
+                continue;
+            };
+            if let Some(decision) = old.file_decisions.get(key) {
+                self.file_decisions.insert(new_key.clone(), *decision);
+            }
+            if let Some(decision) = old.hunk_decisions.get(key) {
+                self.hunk_decisions.insert(new_key.clone(), *decision);
+            }
+            if let Some(comment) = old.comments.get(key) {
+                self.comments.insert(new_key.clone(), comment.clone());
+            }
+            self.marks.insert(new_key.clone(), mark.clone());
         }
     }
 }
@@ -631,6 +708,51 @@ pub fn summarize_review(files: &[DiffFile], state: &DiffReviewState) -> DiffRevi
     summary
 }
 
+/// Why the user's review keeps `run` from being merged: it still has changes they rejected.
+/// A review that cannot be read holds the merge back too, since it may hold a rejection.
+pub fn merge_objection(data_dir: &Path, run: &crate::store::RunRecord) -> Option<String> {
+    let mut state = match load_diff_review(data_dir, &run.id) {
+        Ok(state) => state,
+        Err(err) => return Some(format!("Cannot read your review of these changes: {err}")),
+    };
+    let rejected = |state: &DiffReviewState| {
+        (state.hunk_decisions.values())
+            .chain(state.file_decisions.values())
+            .any(|decision| *decision == ReviewDecision::Rejected)
+    };
+    if !rejected(&state) {
+        return None;
+    }
+    let (branch, base) = (run.branch_name.as_deref()?, run.base_branch.as_deref()?);
+    let diff = match crate::workspace::diff_worktree_branch(&run.project_root, base, branch, false)
+    {
+        Ok(diff) => diff,
+        Err(err) => {
+            return Some(format!(
+                "Cannot compare these changes with your review: {err}"
+            ))
+        }
+    };
+    let files = parse_unified_diff(&diff);
+    state.settle(&files);
+    let summary = summarize_review(&files, &state);
+    let whole_files = files
+        .iter()
+        .filter(|file| file.hunks.is_empty())
+        .filter(|file| state.file_decisions.get(&file.path) == Some(&ReviewDecision::Rejected))
+        .count();
+    match summary.rejected_hunks + whole_files {
+        0 => None,
+        1 => Some(
+            "You rejected 1 of these changes. Ask the agent to change it, or approve it, and merge again."
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "You rejected {n} of these changes. Ask the agent to change them, or approve them, and merge again."
+        )),
+    }
+}
+
 /// Validates that `run_id` is safe for use as a filename under `diff-reviews/`.
 ///
 /// Rejects empty strings, overly long identifiers, path separators, `.` / `..`,
@@ -750,6 +872,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn a_decision_stays_with_its_change_and_ends_when_the_agent_alters_it() {
+        let diff = |hunks: &[(usize, &str)]| {
+            let mut out = String::from("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n");
+            for (line, text) in hunks {
+                out.push_str(&format!("@@ -{line},1 +{line},1 @@\n-old\n+{text}\n"));
+            }
+            parse_unified_diff(&out)
+        };
+        let before = diff(&[(1, "one"), (20, "two")]);
+        let mut state = DiffReviewState::new("r");
+        state
+            .hunk_decisions
+            .insert("0:1".into(), ReviewDecision::Rejected);
+        state.comments.insert("0:1".into(), "why".into());
+        state.mark(&before);
+        let decided = |files: &[DiffFile]| {
+            let mut state = state.clone();
+            state.settle(files);
+            (state.hunk_decisions, state.comments)
+        };
+        let at = |id: &str| {
+            (
+                BTreeMap::from([(id.to_owned(), ReviewDecision::Rejected)]),
+                BTreeMap::from([(id.to_owned(), "why".to_owned())]),
+            )
+        };
+        assert_eq!(decided(&before), at("0:1"));
+        // The first change is gone and the second one moved.
+        assert_eq!(decided(&diff(&[(25, "two")])), at("0:0"));
+        assert_eq!(decided(&diff(&[(1, "one"), (20, "better")])).0.len(), 0);
+
+        let mut whole = DiffReviewState::new("r");
+        whole
+            .file_decisions
+            .insert("a.rs".into(), ReviewDecision::Rejected);
+        whole.mark(&before);
+        whole.settle(&before);
+        assert_eq!(whole.file_decisions.len(), 1);
+        whole.settle(&diff(&[(1, "one")]));
+        assert_eq!(whole.file_decisions.len(), 0);
     }
 
     #[test]

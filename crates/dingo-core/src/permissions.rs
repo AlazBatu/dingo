@@ -2932,6 +2932,25 @@ fn delegate_git_command_allowed(cmd: &ParsedCommand) -> bool {
     }
 }
 
+/// Whether the output of a failed call says that somebody or something did not allow it, in the
+/// words of Dingo, the CLIs and the operating system.
+pub(crate) fn is_refusal(output: &str) -> bool {
+    let output = output.to_ascii_lowercase();
+    [
+        "permission denied",
+        "operation not permitted",
+        "denied by sandbox",
+        "denied by the user",
+        "requires approval",
+        "haven't granted",
+        "rejected by user",
+        "requested permissions",
+        "require approval",
+    ]
+    .iter()
+    .any(|said| output.contains(said))
+}
+
 /// While one of these exists, a question of the run is in front of the user. That time counts
 /// against no limit of the agent.
 pub(crate) struct WaitingForUser(String);
