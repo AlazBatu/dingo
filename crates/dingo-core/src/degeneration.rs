@@ -87,7 +87,10 @@ pub fn detect_degeneration(text: &str, cfg: &DegenerationConfig) -> Option<Degen
 
     let mut best: Option<(usize, usize, f64)> = None;
     if let Some((cut, repeats, coverage)) = window_hit {
-        if repeats >= cfg.min_repeats && coverage >= cfg.min_coverage {
+        // The line of dashes that a test runner prints is no loop.
+        let repeated = coverage * (bytes.len() - cut) as f64;
+        let long_enough = repeated >= MIN_TEXT_BYTES as f64;
+        if repeats >= cfg.min_repeats && coverage >= cfg.min_coverage && long_enough {
             best = Some((cut, repeats, coverage));
         }
     }
@@ -340,6 +343,26 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_of_a_test_runner_is_no_loop() {
+        let before = "I fixed the sum in calc.py and ran the tests of the project again. "
+            .repeat(1)
+            + "They cover the two functions in it, and nothing else has changed since then. "
+            + "The first one took the wrong sign, which made every result too small by far.";
+        let report = format!(
+            "{before}\n\ntest_add ... ok\n\n{}\nRan 1 test in 0.000s\n\nOK",
+            "-".repeat(70)
+        );
+        assert!(report.len() > MIN_TEXT_BYTES);
+        let config = DegenerationConfig::default();
+        assert_eq!(
+            truncate_degeneration(&report, &config),
+            (report.clone(), None)
+        );
+        let stuck = format!("{before}\n{}", "-".repeat(4000));
+        assert!(detect_degeneration(&stuck, &config).is_some());
+    }
 
     fn repeated_unit() -> String {
         // 60 distinct printable ASCII bytes: no shorter internal period to confuse the detector.

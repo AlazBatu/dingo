@@ -2341,7 +2341,7 @@ fn build_turn_context_preamble_with_config(
         pack_lines.push(line);
     }
     sections.push(format!(
-        "Pack routing (default — ALWAYS delegate with the Hunter / Scout / Watchdog role and omit backend/model overrides, even if a skill recommends another model):\n{}",
+        "Pack routing (when you delegate, name the Hunter / Scout / Watchdog role and omit backend/model overrides, even if a skill recommends another model):\n{}",
         pack_lines.join("\n")
     ));
 

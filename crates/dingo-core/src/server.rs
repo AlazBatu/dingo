@@ -3258,6 +3258,11 @@ fn spawn_start_run(
             Err("delegated tasks must use role routing")
         }?;
     }
+    if let Some(parent) = &parent_run_id {
+        let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+        let role = role_name.as_deref().unwrap_or("hunter");
+        crate::tools::refuse_to_pass_on(&store, parent, role)?;
+    }
     let default_alpha = parent_run_id.is_none()
         && role_name
             .as_deref()
