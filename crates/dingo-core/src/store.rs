@@ -4937,6 +4937,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_list_of_other_sessions_does_not_read_like_a_request() {
+        let mut run = sample_run("0123456789", 1);
+        run.summary = None;
+        run.prompt = "[image: /data/attachments/draft/a.png]\n[image: /b.png] Copy the text".into();
+        let list = super::identity::format_bot_runs_awareness(&[run]).unwrap();
+        assert!(list.contains(") \"Copy the text\"\n"), "{list}");
+        assert!(!list.contains(".png"), "{list}");
+        // The message of the user comes right after it.
+        assert!(
+            list.ends_with("End of the list of other sessions.\n"),
+            "{list}"
+        );
+    }
+
+    #[test]
     fn bot_chat_skips_projects_and_recent_bot_runs_keeps_legacy_alpha_without_subagents() {
         let db = SqliteStore::open_in_memory().unwrap();
         let mut bot_chat = sample_run("bc1", 10);
