@@ -100,22 +100,8 @@ fn init_git_repo(dir: &Path) {
     ]);
 }
 
-const OPENCODE_STUB_SOURCE: &str = r#"
-use std::env;
-use std::fs::OpenOptions;
-use std::io::Write;
-
-fn main() {
-    if let Ok(path) = env::var("DINGO_STUB_LOG") {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "invoked");
-        }
-    }
-    println!("{{\"type\":\"step_start\",\"sessionID\":\"oc-smoke-1\"}}");
-    println!("{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"smoke ok\"}}}}");
-    println!("{{\"type\":\"step_finish\",\"part\":{{\"reason\":\"stop\"}}}}");
-}
-"#;
+const OPENCODE_STUB_SOURCE: &str =
+    include_str!("../../dingo-core/tests/fixtures/offline_opencode_stub.rs");
 
 fn compile_opencode_stub(bin_dir: &Path) -> PathBuf {
     fs::create_dir_all(bin_dir).expect("create stub bin dir");
@@ -258,6 +244,7 @@ fn run_with_offline_opencode_stub_works_in_space_and_non_ascii_paths() {
         .current_dir(&repo)
         .env("PATH", &path)
         .env("DINGO_STUB_LOG", &log)
+        .env("DINGO_STUB_TEXT", "smoke ok")
         .args([
             "run",
             "say hello",

@@ -7540,24 +7540,19 @@ mod tests {
     }
 
     #[test]
-    fn approvals_are_checked_against_the_config_the_user_approved() {
+    fn a_project_can_keep_alpha_from_working_itself() {
         let dir = std::env::temp_dir().join(format!("dingo-scope-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join(".dingo")).expect("create project");
-        fs::write(
-            dir.join(".dingo/config.toml"),
-            "[defaults]\nalpha_solo = true\n",
-        )
-        .expect("write config");
         let store = SqliteStore::open(&dir.join("state.db")).expect("store");
         let mut run = queueable_run("scope-1", &dir, &dir, "dingo/scope", "main");
         run.role_name = "alpha".to_owned();
         store.insert_run(&run).expect("insert run");
         let delegate_only = || ApprovalScope::load(&dir, "scope-1").actor.delegate_only;
 
-        assert!(delegate_only(), "a repo turned Solo mode on by itself");
-        crate::trust::approve_project_file(&dir, crate::trust::TrustKind::Config, &dir, None, 1)
-            .expect("approve config");
         assert!(!delegate_only());
+        let config = "[defaults]\nalpha_solo = false\n";
+        fs::write(dir.join(".dingo/config.toml"), config).expect("write config");
+        assert!(delegate_only());
         let _ = fs::remove_dir_all(&dir);
     }
 

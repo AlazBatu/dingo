@@ -23,6 +23,7 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 uuid.workspace = true
 url = "2"
+base64 = "0.22"
 # `native-certs`: company networks sign inspected traffic with a certificate only the system knows.
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs", "json"] }
 

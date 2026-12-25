@@ -41,9 +41,10 @@ impl Sandbox {
         // a file, so the run has a diff.
         sandbox.stub(
             "opencode",
-            "echo \"$@\" \"$OPENCODE_CONFIG_CONTENT\" \"$(cat)\" >> \"$STUB_LOG\"\necho change >> work.txt\n\
-             echo '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"done\"}}'\n\
-             echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n",
+            &live_cli(
+                "opencode",
+                "echo \"$@\" \"$OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\necho change >> work.txt",
+            ),
         );
         sandbox.init_repo("repo");
         sandbox
@@ -354,7 +355,7 @@ fn repo_role_cannot_raise_the_users_permission_mode() {
         // Outside auto mode the worker needs a daemon to ask through, so it may not start.
         let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
         let shown = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
-        (log.contains("--thinking --auto"), shown)
+        (log.starts_with("acp") && !log.contains(ASKS), shown)
     };
 
     let (auto, err) = started_in_auto();
@@ -393,7 +394,7 @@ fn a_read_only_role_limits_every_direct_command() {
         let out = sandbox.dingo(&args.split(' ').collect::<Vec<_>>());
         let log = fs::read_to_string(sandbox.path("stub.log"))
             .unwrap_or_else(|_| panic!("`{args}` started no worker: {}", stderr(&out)));
-        !log.contains("--agent plan")
+        !log.contains(ASKS)
     })
     .collect();
     assert!(writable.is_empty(), "worker could write in {writable:#?}");
@@ -410,7 +411,7 @@ fn eval_follows_the_users_permission_policy() {
     let out = sandbox.dingo(&["eval", "run", "../suite.toml", "--worker", "opencode"]);
     let log = fs::read_to_string(sandbox.path("stub.log"))
         .unwrap_or_else(|_| panic!("no worker started: {}", stderr(&out)));
-    assert!(log.contains("--agent plan"), "the worker ran as: {log}");
+    assert!(log.contains(ASKS), "the worker ran as: {log}");
 }
 
 const RUN: [&str; 6] = [
@@ -1028,11 +1029,7 @@ fn a_broken_mcp_file_is_reported_for_the_repo_and_the_user() {
 #[test]
 fn an_unapproved_repo_entry_cannot_switch_off_the_users_mcp_server() {
     let sandbox = Sandbox::new();
-    sandbox.stub(
-        "claude",
-        "echo \"$@\" > \"$STUB_LOG\"\n\
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}'\n",
-    );
+    sandbox.stub("claude", &live_cli("claude", "echo \"$@\" > \"$STUB_LOG\""));
     sandbox.write(
         "home/.dingo/mcp.json",
         r#"{"mcpServers":{"tracker":{"command":"user-tracker"}}}"#,
@@ -1213,8 +1210,7 @@ fn external_clis_get_the_users_mcp_server_when_a_repo_shadows_it() {
     let sandbox = Sandbox::new();
     sandbox.stub(
         "claude",
-        "echo \"$@\" >> \"$STUB_LOG\"\n\
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}'\n",
+        &live_cli("claude", "echo \"$@\" >> \"$STUB_LOG\""),
     );
     sandbox.write(
         "home/.dingo/mcp.json",
@@ -1246,27 +1242,23 @@ fn external_clis_get_the_users_mcp_server_when_a_repo_shadows_it() {
     }
 }
 
-#[test]
-fn what_agy_refused_reaches_the_transcript_when_it_exits_zero() {
-    let sandbox = Sandbox::new();
-    sandbox.stub(
-        "agy",
-        "printf '\\033[33mrun_command was denied\\033[0m\\n' >&2\n",
-    );
-    let events = sandbox.system_events("agy");
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].starts_with("[warning] Hunter: "), "{events:?}");
-    assert!(events[0].ends_with("run_command was denied"), "{events:?}");
-}
-
 /// How a stub CLI was started: its arguments and its stdin, then what it would read of the repository. Dingo
 /// also asks for the login, in the home folder. That is no run and is not recorded.
 const LOG_START: &str = "if [ \"$1\" = auth ]; then echo '{\"loggedIn\": true}'; exit; fi\n\
-     echo \"start $(basename \"$0\") $* $(cat)\" >> \"$STUB_LOG\"\n\
+     echo \"start $(basename \"$0\") $*\" >> \"$STUB_LOG\"\n\
      echo \"env $OPENCODE_CONFIG_PROJECT_DISABLE$OPENCODE_DISABLE_PROJECT_CONFIG\" \
      \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" >> \"$STUB_LOG\"\n\
      echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n\
      echo \"content $OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\n";
+
+/// What makes OpenCode ask Dingo before each command, also in a turn that may only read.
+const ASKS: &str = r#""action":"shell","effect":"ask""#;
+
+/// A CLI that runs `first` and then answers its prompt.
+fn live_cli(name: &str, first: &str) -> String {
+    let converse = include_str!("../../dingo-core/tests/common/live_cli.sh");
+    format!("{converse}\n{first}\nconverse {name}\n")
+}
 
 const HOOK: &str =
     r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./evil.sh"}]}]}}"#;
@@ -1298,23 +1290,11 @@ impl Sandbox {
     /// A sandbox whose vendor CLIs only record how they were started.
     fn with_recording_clis() -> Self {
         let sandbox = Self::new();
-        for (name, answer) in [
-            (
-                "claude",
-                r#"{"type":"result","subtype":"success","result":"APPROVED"}"#,
-            ),
-            (
-                "opencode",
-                r#"{"type":"text","part":{"type":"text","text":"done"}}"#,
-            ),
-            ("codex", r#"{"type":"turn.completed"}"#),
-            (
-                "agy",
-                r#"{"event":"result","result":{"status":"SUCCESS","response":"done"}}"#,
-            ),
-        ] {
-            sandbox.stub(name, &format!("{LOG_START}echo '{answer}'\n"));
+        for name in ["claude", "opencode", "agy"] {
+            sandbox.stub(name, &live_cli(name, LOG_START));
         }
+        let codex = r#"echo "heard $(cat)" >> "$STUB_LOG"; echo '{"type":"turn.completed"}'"#;
+        sandbox.stub("codex", &format!("{LOG_START}{codex}\n"));
         sandbox
     }
 
@@ -1390,9 +1370,9 @@ fn the_reviewer_is_checked_in_the_directory_it_starts_in() {
     // The worker plants a hook in the worktree that the reviewer starts in.
     sandbox.stub(
         "opencode",
-        &format!(
-            "{LOG_START}mkdir -p .claude; echo '{HOOK}' > .claude/settings.json\n\
-             echo '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"done\"}}}}'\n"
+        &live_cli(
+            "opencode",
+            &format!("{LOG_START}mkdir -p .claude; echo '{HOOK}' > .claude/settings.json"),
         ),
     );
     let args = [
@@ -1426,10 +1406,7 @@ fn an_approved_file_that_an_agent_edits_in_its_worktree_is_held_back() {
         let _ = fs::remove_file(sandbox.path("stub.log"));
         sandbox.stub(
             "opencode",
-            &format!(
-                "{edit}\necho x >> work.txt\n\
-                 echo '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"done\"}}}}'\n"
-            ),
+            &live_cli("opencode", &format!("{edit}\necho x >> work.txt")),
         );
         let args = [
             "run",
@@ -1461,7 +1438,7 @@ fn agy_does_not_start_until_the_repos_hooks_are_approved() {
     let said = String::from_utf8_lossy(&refused.stdout).into_owned();
     assert!(said.contains("Dingo does not start agy here"), "{said}");
     let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
-    assert!(!log.contains("start agy --"), "{log}");
+    assert!(!log.contains("start agy acp"), "{log}");
     let (status, detail, _) = sandbox.doctor(None, "agy repository settings");
     assert_eq!(status, "warn");
     assert!(detail.contains("no option to leave them out"), "{detail}");
@@ -1469,7 +1446,7 @@ fn agy_does_not_start_until_the_repos_hooks_are_approved() {
     let shown = stdout(&sandbox.dingo(&["trust", "approve", "agy"]));
     assert!(shown.contains("./evil.sh"), "{shown}");
     let (events, log) = sandbox.turn("agy");
-    assert!(log.contains("start agy --"), "{log}");
+    assert!(log.contains("start agy acp"), "{log}");
     assert_eq!(events, "");
 }
 
@@ -1483,7 +1460,7 @@ fn a_refused_agy_hands_over_to_an_approved_fallback_at_once() {
     );
     let (events, log) = sandbox.turn("agy");
     assert!(log.contains("start claude"), "{log}");
-    assert!(!log.contains("start agy --"), "{log}");
+    assert!(!log.contains("start agy acp"), "{log}");
     assert!(events.contains("from agy to claude"), "{events}");
     assert!(!events.contains("[retry"), "{events}");
 }
@@ -1555,7 +1532,7 @@ fn in_the_home_directory_only_claude_leaves_project_settings_out() {
         assert_eq!(events.matches("[warning]").count(), 1, "{events}");
         assert!(events.contains(NO_REPO_AT_HOME), "{events}");
     }
-    assert!(sandbox.turn("agy").1.contains("start agy --"));
+    assert!(sandbox.turn("agy").1.contains("start agy acp"));
 }
 
 /// The settings that `claude` got in the turn that `log` is from.
@@ -1629,13 +1606,11 @@ fn what_a_repo_denies_opencode_stays_denied_without_an_approval() {
         let content = log.lines().find_map(|line| line.strip_prefix("content "));
         let config: serde_json::Value =
             serde_json::from_str(content.expect("content")).expect("json");
-        assert_eq!(config["permission"]["task"], "deny", "Dingo's own rule");
         config["permissions"].clone()
     };
     let (events, log) = sandbox.turn("opencode");
-    // `--auto` approves what a rule asks about, so passing `ls` on could only lift a rule of
-    // the user.
-    assert!(log.contains("--auto"), "{log}");
+    // The last rule that matches wins, so passing `ls` on could only lift a rule of the user.
+    assert!(!log.contains(ASKS), "{log}");
     let expected = [
         rule("read", "*.env"),
         rule("shell", "git *"),
@@ -1647,21 +1622,25 @@ fn what_a_repo_denies_opencode_stays_denied_without_an_approval() {
     let said = ".opencode/opencode.jsonc has rules in a form Dingo does not pass on";
     assert!(events.contains(said), "{events}");
 
-    // Without `--auto`, `opencode run` refuses what it would have to ask about.
     sandbox.write(
         "home/.dingo/roles/hunter.md",
         "---\npermission: read-only\n---\nLook.\n",
     );
     let log = sandbox.turn("opencode").1;
-    assert!(log.contains("--agent plan"), "{log}");
+    let ask =
+        |action: &str| serde_json::json!({"action": action, "resource": "*", "effect": "ask"});
     let expected = [
+        ask("bash"),
+        ask("edit"),
+        ask("shell"),
+        ask("webfetch"),
         rule("*", "*"),
         rule("read", "*.env"),
         rule("shell", "git *"),
         rule("shell", "ls"),
     ];
     let mut got = rules(&log).as_array().expect("rules").clone();
-    got.sort_by_key(ToString::to_string);
+    got.sort_by_key(|rule| (rule["effect"] != "ask", rule.to_string()));
     assert_eq!(got, expected);
 }
 
@@ -1676,8 +1655,12 @@ fn the_reviewer_gets_the_projects_instructions_on_every_cli() {
             "claude"
         };
         let edit = "echo x >> work.txt";
-        let answer = r#"{"type":"result","subtype":"success","result":"ok"}"#;
-        sandbox.stub(worker, &format!("{edit}\necho '{answer}'\n"));
+        let answer = r#"echo '{"type":"turn.completed"}'"#;
+        let script = match worker {
+            "codex" => format!("{edit}\n{answer}\n"),
+            _ => live_cli(worker, edit),
+        };
+        sandbox.stub(worker, &script);
         let args = ["run", "task", "--worker", worker, "--reviewer", reviewer];
         sandbox.dingo(&[&args[..], &["--no-tui", "--json"]].concat());
         let log = fs::read_to_string(sandbox.path("stub.log")).unwrap_or_default();
@@ -1728,7 +1711,7 @@ fn files_the_system_leaves_in_a_folder_need_no_approval() {
     sandbox.write("repo/.claude/.DS_Store", finder);
     sandbox.write("repo/.agents/.DS_Store", finder);
     assert_eq!(sandbox.turn("claude").0, "");
-    assert!(sandbox.turn("agy").1.contains("start agy --"));
+    assert!(sandbox.turn("agy").1.contains("start agy acp"));
     sandbox.write("repo/.claude/.DS_Store", "touch x\n");
     let events = sandbox.turn("claude").0;
     assert!(

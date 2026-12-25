@@ -48,6 +48,12 @@ struct Question {
     reversible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diagram: Option<Diagram>,
+    /// A CLI holds its turn until this is answered, so the answer needs no message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live: bool,
+    /// The user may choose several options.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    many: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -284,6 +290,21 @@ impl Row {
                "created_ms":self.created_ms,"resolved_ms":self.resolved_ms})
     }
 
+    /// What the user answered, in their words and those of the options.
+    fn spoken_answer(&self) -> String {
+        let Ok(q) = parse::<Question>(self.body.clone()) else {
+            return String::new();
+        };
+        let Some(Ok(DecisionReply::Answer { options, note, .. })) =
+            self.answer.clone().map(parse::<DecisionReply>)
+        else {
+            return String::new();
+        };
+        let mut said: Vec<&str> = options.iter().filter_map(|o| q.label(o)).collect();
+        said.extend((!note.trim().is_empty()).then_some(note.as_str()));
+        said.join(", ")
+    }
+
     /// The decision in one line, for an agent that reads the history.
     fn line(&self) -> String {
         if self.kind == "assumption" {
@@ -309,6 +330,108 @@ impl Row {
         };
         format!("{title} → {said}")
     }
+}
+
+/// Questions of a CLI that holds its turn for the answers. Whatever ends the wait takes the ones
+/// without an answer away again.
+struct LiveQuestions {
+    store: SqliteStore,
+    ids: Vec<i64>,
+}
+
+impl Drop for LiveQuestions {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.store.lock_conn() {
+            for id in &self.ids {
+                let _ = conn.execute("DELETE FROM decisions WHERE id=? AND status='open'", [id]);
+            }
+        }
+    }
+}
+
+/// Puts `questions`, in the form of Claude Code's `AskUserQuestion`, in front of the user and waits
+/// for all answers. The result has the text of each question with its answer.
+pub(crate) fn ask_and_wait(
+    ctx: &crate::tools::ToolRunContext,
+    questions: &Value,
+) -> Result<BTreeMap<String, String>, String> {
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let (_, project) = store
+        .decision_project(&ctx.run_id)
+        .map_err(|e| e.to_string())?;
+    let features = Features::load(&ctx.data_dir).unwrap_or_default();
+    if !features.enabled(QUESTIONS, Some(&project)) {
+        return Err("The user turned questions off. Decide yourself and say so.".to_owned());
+    }
+    let mut asked = LiveQuestions {
+        store,
+        ids: Vec::new(),
+    };
+    let mut texts = Vec::new();
+    for question in questions.as_array().into_iter().flatten() {
+        let text = question["question"].as_str().unwrap_or_default().to_owned();
+        let options: Vec<Choice> = question["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(at, option)| Choice {
+                id: format!("o{at}"),
+                label: option["label"].as_str().unwrap_or_default().to_owned(),
+                summary: option["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                outcomes: BTreeMap::new(),
+                parts: BTreeMap::new(),
+            })
+            .collect();
+        let body = Question {
+            title: text.clone(),
+            detail: String::new(),
+            options,
+            recommended: String::new(),
+            reversible: false,
+            diagram: None,
+            live: true,
+            many: question["multiSelect"] == true,
+        };
+        let id = asked
+            .store
+            .insert_decision(
+                &ctx.run_id,
+                &project,
+                "question",
+                &json!(body),
+                "open",
+                None,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string())?;
+        asked.ids.push(id);
+        texts.push(text);
+    }
+    let _waiting = crate::permissions::WaitingForUser::enter(&ctx.run_id);
+    let mut answers = BTreeMap::new();
+    for (id, text) in asked.ids.iter().zip(texts) {
+        let answer = loop {
+            if crate::tools::is_run_cancelled() {
+                return Err("The user stopped the run.".to_owned());
+            }
+            let row = asked
+                .store
+                .decision_rows("id=CAST(?1 AS INTEGER)", &id.to_string())
+                .map_err(|e| e.to_string())?
+                .pop()
+                .ok_or("The question is gone.")?;
+            if row.status == "answered" {
+                break row.spoken_answer();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        answers.insert(text, answer);
+    }
+    Ok(answers)
 }
 
 impl SqliteStore {
@@ -567,6 +690,13 @@ impl SqliteStore {
                     .ok_or_else(|| invalid("That option does not exist"))
             })
             .collect::<Result<_, _>>()?;
+        if q.live {
+            return match labels.len() {
+                0 if note.trim().is_empty() => Err(invalid("Choose an option or write a note")),
+                2.. if !q.many => Err(invalid("Choose one option")),
+                _ => Ok(None),
+            };
+        }
         let mut out = format!("[answer to question #{id}] {}\n", q.title);
         match labels.as_slice() {
             [] if note.trim().is_empty() => {

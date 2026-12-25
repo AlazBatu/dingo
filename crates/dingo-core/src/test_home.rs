@@ -7,7 +7,7 @@ use std::process::Command;
 const ROOT: &str = "DINGO_TEST_OWN_HOME";
 
 /// In the child process, its home: an empty `.dingo`, and a `bin` on the `PATH` that holds
-/// an offline `opencode`, which writes its arguments to `opencode.log`. In the parent process
+/// an offline `opencode`, which writes how it was started to `opencode.log`. In the parent process
 /// it runs the test called `name` in that child and returns `None`.
 pub(crate) fn enter(name: &str) -> Option<PathBuf> {
     if let Some(home) = std::env::var_os(ROOT) {
@@ -20,9 +20,11 @@ pub(crate) fn enter(name: &str) -> Option<PathBuf> {
     let stub = bin.join("opencode");
     std::fs::write(
         &stub,
-        "#!/bin/sh\necho \"$@\" >> \"$HOME/opencode.log\"\n\
-         echo '{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"done\"}}'\n\
-         echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n",
+        concat!(
+            "#!/bin/sh\necho \"$@ $OPENCODE_CONFIG_CONTENT\" >> \"$HOME/opencode.log\"\n",
+            include_str!("../tests/common/live_cli.sh"),
+            "converse opencode\n"
+        ),
     )
     .expect("write stub");
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755))

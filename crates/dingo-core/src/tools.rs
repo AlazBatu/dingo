@@ -7828,7 +7828,8 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         let _guard = enter_run_context(ctx);
         let input = json!({ "prompt": "work", "role": "hunter", "no_review": true });
         execute_tool(&repo, "spawn_subagent", &input);
-        assert_eq!(*asked.lock().unwrap(), ["spawn_subagent", "external_cli"]);
-        assert!(!home.join("opencode.log").exists(), "the child ran in auto");
+        assert_eq!(*asked.lock().unwrap(), ["spawn_subagent"]);
+        let log = fs::read_to_string(home.join("opencode.log")).expect("the child ran");
+        assert!(log.contains(r#""effect":"ask""#), "it ran in auto: {log}");
     }
 }

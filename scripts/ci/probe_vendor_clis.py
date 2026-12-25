@@ -145,7 +145,7 @@ class Probe:
             "GOOGLE_GEMINI_BASE_URL": api,
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
         }
-        model = {"name": "m", "tool_call": True, "limit": {"context": 200000, "output": 8000}}
+        model = {"name": "m", "tool_call": True, "attachment": True, "modalities": {"input": ["text", "image"], "output": ["text"]}, "limit": {"context": 200000, "output": 8000}}
         options = {"baseURL": f"{api}/v1", "apiKey": "dummy"}
         provider = {"npm": "@ai-sdk/anthropic", "options": options, "models": {"m": model}}
         self.write(self.home / ".config/opencode/opencode.json", {"model": "mock/m", "provider": {"mock": provider}})

@@ -43,6 +43,7 @@ pub mod perm_store;
 pub mod permissions;
 pub mod process;
 pub mod prompt_guard;
+pub mod provider_modes;
 pub mod providers;
 pub mod quota;
 pub mod read_proof;

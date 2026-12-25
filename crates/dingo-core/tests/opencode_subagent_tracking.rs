@@ -66,7 +66,7 @@ fn make_run(
 }
 
 #[test]
-fn opencode_orchestrator_denies_native_subagent_and_tracks_parent_child_run() {
+fn opencode_keeps_its_own_tools_and_a_dispatched_child_is_tracked() {
     let tmp = TempDir::new("dingo-oc-subagent");
     let db_path = tmp.0.join("state.db");
     let store = SqliteStore::open(&db_path).expect("open store");
@@ -106,11 +106,9 @@ fn opencode_orchestrator_denies_native_subagent_and_tracks_parent_child_run() {
     run_result.expect("fake opencode adapter run");
     assert!(seen_text.contains("dingo dispatch --parent"));
 
-    // Verify OpenCode received config denying native `subagent` and `task` tools.
     let raw_cfg = fs::read_to_string(&cfg_dump).expect("read dumped OPENCODE_CONFIG_CONTENT");
     let parsed: serde_json::Value = serde_json::from_str(&raw_cfg).expect("parse config json");
-    assert_eq!(parsed["permission"]["subagent"], "deny");
-    assert_eq!(parsed["permission"]["task"], "deny");
+    assert_eq!(parsed["permission"], serde_json::json!({}));
     if let Some(mcp) = parsed.get("mcp") {
         assert!(mcp.is_object(), "mcp key must be an object when present");
     }

@@ -21,7 +21,7 @@ pub enum EditDecision {
 /// Pure guard for bot-definition edits.
 ///
 /// * A human with `Admin` may edit anything.
-/// * Delegate-only Alpha may freely edit *other* bots (that is its job), but editing its
+/// * Alpha may freely edit *other* bots (that is its job), but editing its
 ///   own prompt / permission / approval-mode requires a human, and it may never edit its own
 ///   config.
 /// * Anyone else (worker children, non-Alpha bots, Admin-less users) is denied.
@@ -32,7 +32,7 @@ pub fn authorize_bot_edit(
 ) -> EditDecision {
     match &actor.kind {
         ActorKind::User if actor.has(Capability::Admin) => EditDecision::Apply,
-        ActorKind::Bot { id } if id == "alpha" && actor.delegate_only => {
+        ActorKind::Bot { id } if id == "alpha" && actor.lead => {
             if id.eq_ignore_ascii_case(target_bot_id) {
                 match field_class {
                     EditField::Config => EditDecision::Deny,
