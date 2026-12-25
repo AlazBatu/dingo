@@ -62,6 +62,7 @@ pub(super) struct Process {
     /// the number. The next daemon ends them when this one cannot.
     work: HashMap<u32, (String, Option<crate::orphans::Listed>)>,
     pub cwd: PathBuf,
+    run_id: Option<String>,
     _listed: Option<crate::orphans::Listed>,
 }
 
@@ -115,8 +116,10 @@ impl Process {
                 }
             }
         });
-        let listed =
-            crate::tools::current_run_context().map(|ctx| crate::orphans::list(&ctx.data_dir, pid));
+        let context = crate::tools::current_run_context();
+        let listed = context
+            .as_ref()
+            .map(|ctx| crate::orphans::list(&ctx.data_dir, pid));
         Ok(Self {
             guard: guard.with_grace(DEFAULT_KILL_GRACE),
             pid,
@@ -127,6 +130,7 @@ impl Process {
             first_call: None,
             work: HashMap::new(),
             cwd,
+            run_id: context.map(|ctx| ctx.run_id),
             _listed: listed,
         })
     }
@@ -145,7 +149,7 @@ impl Process {
         if let Some(first_call) = self.first_call {
             // `ps` counts in seconds.
             let newest = first_call.elapsed() + Duration::from_secs(1);
-            for (pid, age) in programs_below(self.pid) {
+            for (pid, age) in programs_of(self.pid, self.run_id.as_deref()) {
                 if age <= newest && !self.work.contains_key(&pid) {
                     let listed = crate::orphans::list(data_dir, pid);
                     let started = crate::process::started_at(pid);
@@ -170,41 +174,101 @@ impl Process {
     }
 }
 
-/// Every program that `root` started, itself or through others, with its age. Empty where `ps` is
-/// missing.
-fn programs_below(root: u32) -> Vec<(u32, Duration)> {
-    let mut found: Vec<(u32, Duration)> = Vec::new();
+/// Every program that `root` started, itself or through others, with its age. Also one that has
+/// detached itself, as with `nohup`, when it tells the session it was started in or shares its
+/// process group with one that does. Empty where `ps` is missing.
+fn programs_of(root: u32, run_id: Option<&str>) -> Vec<(u32, Duration)> {
+    struct Program {
+        pid: u32,
+        parent: u32,
+        group: u32,
+        age: Duration,
+        /// OpenCode runs its commands below a helper that stays.
+        helper: bool,
+        ours: bool,
+    }
     if !cfg!(unix) {
-        return found;
+        return Vec::new();
     }
     let mut ps = std::process::Command::new("ps");
-    ps.args(["-axo", "pid=,ppid=,etime=,stat=,command="]);
+    // On macOS `E` adds the environment to the command.
+    let all = if cfg!(target_os = "macos") {
+        "-axEwwo"
+    } else {
+        "-axwwo"
+    };
+    ps.args([all, "pid=,ppid=,pgid=,etime=,stat=,command="]);
     let Ok(output) = crate::process::command_output(ps) else {
-        return found;
+        return Vec::new();
+    };
+    let sign = run_id.map(|id| format!("DINGO_RUN_ID={id}"));
+    // Programs of the system hide their environment.
+    let noted = run_id.map(|id| std::fs::read_to_string(job_logs(id).join("detached")));
+    let noted = noted.and_then(Result::ok).unwrap_or_default();
+    let is_ours = |pid: u32, line: &str| {
+        let Some(sign) = &sign else {
+            return false;
+        };
+        if noted.lines().any(|line| line.trim().parse() == Ok(pid)) {
+            return true;
+        }
+        if cfg!(target_os = "linux") {
+            let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            return environment
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == sign.as_bytes());
+        }
+        line.split(' ').any(|word| word == sign)
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    let programs: Vec<(u32, u32, Duration, bool)> = text
+    let programs: Vec<Program> = text
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let pid = parts.next()?.parse().ok()?;
             let parent = parts.next()?.parse().ok()?;
+            let group = parts.next()?.parse().ok()?;
             let age = age(parts.next()?)?;
-            let ended = parts.next()?.starts_with('Z');
-            // OpenCode runs its commands below a helper that stays.
-            let helper = parts
-                .next()
-                .is_some_and(|program| program.contains("/opencode-pty/"));
-            (!ended).then_some((pid, parent, age, helper))
+            if parts.next()?.starts_with('Z') {
+                return None;
+            }
+            let command = parts.next().unwrap_or_default();
+            // A daemon that a command of the agent started serves everybody.
+            let serves =
+                command.ends_with("/dingo") && matches!(parts.next(), Some("serve" | "web"));
+            Some(Program {
+                pid,
+                parent,
+                group,
+                age,
+                helper: command.contains("/opencode-pty/"),
+                ours: !serves && pid != std::process::id() && is_ours(pid, line),
+            })
         })
         .collect();
+    let mut found: Vec<(u32, Duration)> = Vec::new();
+    let detached = |program: &&Program| program.parent == 1 && program.pid != root;
+    let groups: Vec<u32> = programs
+        .iter()
+        .filter(detached)
+        .filter(|program| program.ours && program.group != root)
+        .map(|program| program.group)
+        .collect();
+    let apart = programs
+        .iter()
+        .filter(detached)
+        .filter(|program| program.ours || groups.contains(&program.group));
     let mut open = vec![root];
+    for program in apart {
+        found.push((program.pid, program.age));
+        open.push(program.pid);
+    }
     while let Some(above) = open.pop() {
-        for (pid, _, age, helper) in programs.iter().filter(|program| program.1 == above) {
-            if !found.iter().any(|(known, _)| known == pid) {
-                open.push(*pid);
-                if !helper {
-                    found.push((*pid, *age));
+        for program in programs.iter().filter(|program| program.parent == above) {
+            if !found.iter().any(|(known, _)| *known == program.pid) {
+                open.push(program.pid);
+                if !program.helper {
+                    found.push((program.pid, program.age));
                 }
             }
         }
@@ -359,8 +423,8 @@ fn jobs() -> MutexGuard<'static, HashMap<String, Vec<Job>>> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
-/// Where the background commands of a session write.
-fn job_logs(run_id: &str) -> PathBuf {
+/// Where the background commands of a session write, and where `nohup` is noted.
+pub(crate) fn job_logs(run_id: &str) -> PathBuf {
     std::env::temp_dir().join("dingo-jobs").join(run_id)
 }
 

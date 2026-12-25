@@ -3396,7 +3396,7 @@
     /* These programs read a new message at their next step, as they do in a terminal. */
     function takesMessagesWhileItWorks(id) {
       var run = getRun(id);
-      return !!run && run.status === 'running' && providerInfo(run.worker).hears && !queueFor(id, false).length;
+      return !!run && run.status === 'running' && !queueFor(id, false).length;
     }
     function addWhileItWorks(dest, text) {
       function wait() {

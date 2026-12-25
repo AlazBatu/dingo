@@ -1048,7 +1048,7 @@ def respond(route):
             workers=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
             key_store=machine["key_store"],
             provider_names=[
-                dict(id=id, name=name, label=name, env_var=env, same_as=twin, hears=id != "agy")
+                dict(id=id, name=name, label=name, env_var=env, same_as=twin)
                 for id, name, env, twin in [
                     ("claude", "Claude", None, None), ("codex", "Codex", None, None),
                     ("opencode", "OpenCode", None, None), ("agy", "Antigravity", None, None),
