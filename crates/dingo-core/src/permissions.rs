@@ -704,6 +704,7 @@ pub(crate) fn only_looks_around(tool_name: &str, input: &Value, workspace_root: 
         words
             .flat_map(|word| word.split('='))
             .all(|word| word.is_empty() || !path_leaves_workspace(word, workspace_root))
+            && !goes_elsewhere(command, workspace_root)
     };
     effect_class(tool_name, input, Some(workspace_root)) == EffectClass::Read
         && match tool_name {
@@ -764,14 +765,28 @@ pub(crate) fn effect_class(
         // targets outside it.
         let root = workspace_root.unwrap_or(Path::new("/__dingo_workspace__"));
         let command = input.get("command").and_then(Value::as_str).unwrap_or("");
-        if shell_write_targets(command)
-            .iter()
-            .any(|target| write_target_leaves_workspace(target, root))
+        // After a `cd` out of the project the names of files mean others.
+        if goes_elsewhere(command, root)
+            || shell_write_targets(command)
+                .iter()
+                .any(|target| write_target_leaves_workspace(target, root))
         {
             effect = EffectClass::ExternalWrite;
         }
     }
     effect
+}
+
+/// Whether the command changes to a folder outside the workspace, or to one that only the shell
+/// knows, such as with `cd` alone or `cd -`.
+fn goes_elsewhere(command: &str, root: &Path) -> bool {
+    let analysis = analyze_shell_command(command);
+    let mut changes = analysis.commands.iter().filter(|cmd| cmd.cmd == "cd");
+    changes.any(|cmd| {
+        cmd.positionals.first().map_or(true, |folder| {
+            folder == "-" || write_target_leaves_workspace(folder, root)
+        })
+    })
 }
 
 /// Paths a shell command may write: write redirections plus the destination arguments of
@@ -2592,6 +2607,10 @@ fn has_unquoted_separator(command: &str) -> bool {
 
 fn classify_shell_command(cmd: &ParsedCommand) -> EffectClass {
     let mut effect = classify_command_by_name(cmd);
+    // `GIT_EXTERNAL_DIFF=./x git diff` starts a program although `git diff` only reads.
+    if effect == EffectClass::Read && cmd.env_prefixed {
+        effect = EffectClass::LocalWrite;
+    }
     // A write redirection upgrades a Read command to at least LocalWrite.
     if effect == EffectClass::Read && !cmd.redirections.is_empty() {
         for (op, target) in &cmd.redirections {
@@ -2654,16 +2673,17 @@ fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
         "hostname" | "date" if !cmd.positionals.is_empty() || !cmd.flags.is_empty() => {
             EffectClass::Admin
         }
+        "set" if cmd.positionals.is_empty() => EffectClass::Read,
+        // A variable can name a program that a later command starts.
+        "export" => EffectClass::LocalWrite,
         "tree" if cmd.flags.iter().any(|f| f == "-o") => EffectClass::LocalWrite,
         "ls" | "dir" | "cat" | "head" | "tail" | "less" | "more" | "grep" | "rg" | "ag" | "pwd"
         | "wc" | "echo" | "printf" | "date" | "whoami" | "id" | "env" | "which" | "type"
         | "true" | "false" | "uname" | "hostname" | "sort" | "uniq" | "basename" | "dirname"
         | "realpath" | "file" | "stat" | "du" | "df" | "cut" | "tr" | "sleep" | "test" | "["
-        | "cd" | "export" | "set" | "wait" | "exit" | "diff" | "cmp" | "comm" | "ps" | "lsof"
-        | "pgrep" | "uptime" | "seq" | "tree" | "nl" | "od" | "md5" | "md5sum" | "shasum"
-        | "sha256sum" | "column" | "paste" | "rev" | "tac" | "readlink" | "nproc" | "sw_vers" => {
-            EffectClass::Read
-        }
+        | "cd" | "wait" | "exit" | "diff" | "cmp" | "comm" | "ps" | "lsof" | "pgrep" | "uptime"
+        | "seq" | "tree" | "nl" | "od" | "md5" | "md5sum" | "shasum" | "sha256sum" | "column"
+        | "paste" | "rev" | "tac" | "readlink" | "nproc" | "sw_vers" => EffectClass::Read,
         _ => EffectClass::Admin,
     }
 }
@@ -2710,9 +2730,10 @@ fn is_plain_replacement(script: &str) -> bool {
 /// `awk` can run programs and write files, but only with these words in its script.
 fn classify_awk(cmd: &ParsedCommand) -> EffectClass {
     const REACHES_OUT: [&str; 7] = ["system", "|", ">", "getline", "close", "@", "fflush"];
-    let script = cmd.positionals.first().map_or("", String::as_str);
-    let from_file = cmd.flags.iter().any(|f| !matches!(f.as_str(), "-F" | "-v"));
-    if script.is_empty() || from_file || REACHES_OUT.iter().any(|word| script.contains(word)) {
+    let other_flags = cmd.flags.iter().any(|f| !matches!(f.as_str(), "-F" | "-v"));
+    // Which word is the script depends on the options, so none may have such a word.
+    let reaches_out = |arg: &String| REACHES_OUT.iter().any(|word| arg.contains(word));
+    if cmd.positionals.is_empty() || other_flags || cmd.all_args.iter().any(reaches_out) {
         EffectClass::Admin
     } else {
         EffectClass::Read
@@ -3953,6 +3974,37 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_outside_the_project_makes_a_write_leave_it() {
+        let root = std::env::temp_dir().join(format!("dingo-cd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let effect = |command: &str| {
+            effect_class(
+                "bash",
+                &serde_json::json!({ "command": command }),
+                Some(&root),
+            )
+        };
+        for leaves in [
+            "cd ~ && echo x >> a",
+            "cd .. && touch a",
+            "cd && touch a",
+            "cd - && touch a",
+        ] {
+            assert_eq!(effect(leaves), EffectClass::ExternalWrite, "{leaves}");
+        }
+        assert_eq!(effect("cd sub && touch a"), EffectClass::LocalWrite);
+        assert_eq!(effect("cd sub && cat a"), EffectClass::Read);
+        // A variable can make a command that only reads start a program.
+        for runs in [
+            "export GIT_EXTERNAL_DIFF=./x && git diff",
+            "GIT_EXTERNAL_DIFF=./x git diff",
+        ] {
+            assert_ne!(effect(runs), EffectClass::Read, "{runs}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn effect_class_classifies_shell_commands() {
         for reads in [
             "awk '{print $2}' a.txt",
@@ -3965,6 +4017,7 @@ mod tests {
             "awk 'BEGIN{system(\"x\")}'",
             "awk '{print > \"x\"}' a.txt",
             "awk -f run.awk",
+            "awk -v a=1 'BEGIN{system(\"x\")}'",
             "sed 's/a/b/w out' a.txt",
             "sed 's/a/b/e' a.txt",
             "sed 's/a/b/;w out' a.txt",

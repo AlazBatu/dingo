@@ -132,6 +132,10 @@ impl Talk for CloudCode {
         }
     }
 
+    fn is_complete(&self, body: &Value) -> bool {
+        body["candidates"][0]["finishReason"].is_string()
+    }
+
     fn reply(&self, body: Value, shown: bool, emit: &mut Emit) -> Result<Reply, AdapterError> {
         let body = body.get("response").unwrap_or(&body);
         let count = |key: &str| body["usageMetadata"][key].as_u64().unwrap_or(0);

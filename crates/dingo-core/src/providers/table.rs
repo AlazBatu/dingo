@@ -252,7 +252,8 @@ fn table() -> Vec<Provider> {
             name: "Anthropic",
             label: "Anthropic API",
             about: "Claude with an API key",
-            reach: anthropic("ANTHROPIC_BASE_URL"),
+            // Not the variable of Claude Code: a stored key would go to an address meant for that.
+            reach: anthropic("DINGO_ANTHROPIC_BASE_URL"),
             sign_in: SignIn::Key("ANTHROPIC_API_KEY"),
             install_url: None,
             default_model: "claude-sonnet-5-5",

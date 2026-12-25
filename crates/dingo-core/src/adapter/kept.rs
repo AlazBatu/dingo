@@ -359,6 +359,22 @@ fn jobs() -> MutexGuard<'static, HashMap<String, Vec<Job>>> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
+/// Where the background commands of a session write.
+fn job_logs(run_id: &str) -> PathBuf {
+    std::env::temp_dir().join("dingo-jobs").join(run_id)
+}
+
+/// The log of a background command of this session under `path`, which lies outside its project.
+pub(crate) fn own_log(run_id: &str, path: &str) -> Option<PathBuf> {
+    let folder = std::fs::canonicalize(job_logs(run_id)).ok()?;
+    let log = std::fs::canonicalize(path).ok()?;
+    (log.parent() == Some(folder.as_path())).then_some(log)
+}
+
+pub(crate) fn forget_logs(run_id: &str) {
+    let _ = std::fs::remove_dir_all(job_logs(run_id));
+}
+
 /// Starts `cmd` and leaves it running for the session. Returns what the agent has to know.
 pub(crate) fn run_in_background(
     ctx: &crate::tools::ToolRunContext,
@@ -367,7 +383,9 @@ pub(crate) fn run_in_background(
     cwd: &Path,
 ) -> Result<String, String> {
     let failed = |err: std::io::Error| format!("cannot start the command: {err}");
-    let log = std::env::temp_dir().join(format!("dingo-{}.log", uuid::Uuid::new_v4()));
+    let folder = job_logs(&ctx.run_id);
+    std::fs::create_dir_all(&folder).map_err(failed)?;
+    let log = folder.join(format!("{}.log", uuid::Uuid::new_v4()));
     let out = std::fs::File::create(&log).map_err(failed)?;
     let errors = out.try_clone().map_err(failed)?;
     crate::process::configure_process_group(&mut cmd);

@@ -12,7 +12,7 @@ use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter};
 use crate::config::{EffortLevel, TimeoutsConfig};
 use crate::credentials::{
     api_sessions_dir, load_api_session_history, save_api_session_history, truncate_tool_output,
-    validate_session_id, MAX_TOOL_OUTPUT_BYTES,
+    validate_session_id, ApiSessionHistory, MAX_TOOL_OUTPUT_BYTES,
 };
 use crate::permissions::PermissionMode;
 use crate::providers::modes::Mode;
@@ -20,7 +20,7 @@ use crate::providers::{Provider, ProviderId, Wire};
 use crate::tools::{current_run_context, enter_run_context, execute_tool, is_run_cancelled};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SYSTEM_PROMPT: &str = "You are a coding agent. You work in the folder of a project with the tools you are given. \
 Read before you change, keep each change to what the request needs, and check it with the tests or the build before you finish. \
@@ -86,6 +86,9 @@ trait Talk {
     /// Adds one event of a streamed answer to `body`, which grows into the answer that the
     /// provider would send at once. Text goes to `pieces` as it comes.
     fn event(&self, body: &mut Value, event: &Value, pieces: &mut Pieces, emit: &mut Emit);
+
+    /// Whether the streamed answer says that it is complete.
+    fn is_complete(&self, body: &Value) -> bool;
 
     /// Reads a whole answer. `shown` says that its text has reached the user already.
     fn reply(&self, body: Value, shown: bool, emit: &mut Emit) -> Result<Reply, AdapterError>;
@@ -198,7 +201,8 @@ impl NativeAgent {
         crate::model_catalog::model_info(self.provider.id, model).and_then(|info| info.context)
     }
 
-    /// Asks once more after a failure that passes, as long as the user has seen nothing yet.
+    /// Asks once more after a failure that passes when the turn has done something already, as long
+    /// as the user has seen nothing of the answer.
     fn ask(
         &self,
         talk: &dyn Talk,
@@ -207,11 +211,12 @@ impl NativeAgent {
         underway: bool,
         emit: &mut Emit,
     ) -> Result<Reply, AdapterError> {
-        let mut retries = 0;
+        let mut retries = if underway { 0 } else { MAX_RETRIES };
         let mut shortened = false;
         loop {
             let post = talk.request(&Question { system, history })?;
             let mut said = false;
+            let asked = Instant::now();
             let answer = {
                 let mut hear = |event| {
                     said = true;
@@ -245,8 +250,10 @@ impl NativeAgent {
                 }
                 _ => return Err(err),
             };
-            // A long wait is for the engine, which can take another provider.
-            if retries >= MAX_RETRIES || wait > Duration::from_secs(20) {
+            // The engine tries the first request of a turn again itself, says so, and can take
+            // another provider. That is also better than to wait for a server that hangs.
+            let slow = asked.elapsed() > Duration::from_secs(20);
+            if retries >= MAX_RETRIES || wait > Duration::from_secs(20) || slow {
                 return Err(err);
             }
             retries += 1;
@@ -310,10 +317,7 @@ impl CliAdapter for NativeAgent {
             &request.prompt,
             &encoded(&pictures(&request.prompt, &readable)),
         );
-        // A second try of the same message finds it there.
-        if session.history.last() != Some(&first) {
-            session.history.push(first);
-        }
+        session.begin(first);
         let window = self.window(talk.model());
         let budget = context.as_ref().map(|ctx| ctx.max_tool_calls as usize);
         let rounds = match budget {
@@ -324,11 +328,16 @@ impl CliAdapter for NativeAgent {
         let mut said = String::new();
         let mut continued = 0;
         for round in 0..rounds {
+            session.save();
             if is_run_cancelled() {
                 return Err(AdapterError::Cancelled);
             }
-            session.save();
-            let reply = self.ask(talk, &system, &mut session.history, round > 0, on_event)?;
+            let answer = self.ask(talk, &system, &mut session.history, round > 0, on_event);
+            if round == 0 && matches!(answer, Err(AdapterError::ProcessFailed { .. })) {
+                // The provider does not take this message. It would not take it later either.
+                session.take_back();
+            }
+            let reply = answer?;
             if !reply.text.trim().is_empty() {
                 said = reply.text.trim().to_owned();
             }
@@ -341,7 +350,7 @@ impl CliAdapter for NativeAgent {
                 session.history.push(reply.message);
             }
             if !reply.calls.is_empty() {
-                let (results, seen) = run_tools(&request.working_dir, &reply.calls, on_event)?;
+                let (results, seen) = run_tools(&request.working_dir, &reply.calls, on_event);
                 let results: Vec<_> = reply
                     .calls
                     .iter()
@@ -367,6 +376,7 @@ impl CliAdapter for NativeAgent {
                 session.history.push(talk.user(&text, &pictures));
             }
             if !goes_on {
+                session.open_since = None;
                 session.save();
                 on_event(AgentEvent::Completed {
                     summary: Some(said).filter(|text| !text.is_empty()),
@@ -390,12 +400,15 @@ impl CliAdapter for NativeAgent {
 /// What each call gave back, with whether it failed, and the pictures that were read.
 type Results = (Vec<(String, bool)>, Vec<Picture>);
 
-fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Result<Results, AdapterError> {
+/// Runs the calls one after the other. Each has a result in the end, also when the user stops, or
+/// the provider would refuse the conversation from then on.
+fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Results {
     let mut results = Vec::with_capacity(calls.len());
     let mut seen = Vec::new();
     for call in calls {
         if is_run_cancelled() {
-            return Err(AdapterError::Cancelled);
+            results.push(("The user stopped before this ran.".to_owned(), true));
+            continue;
         }
         let name = call.name.clone();
         emit(AgentEvent::ToolCall {
@@ -427,7 +440,7 @@ fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Result<Results, 
         });
         results.push((output, is_error));
     }
-    Ok((results, seen))
+    (results, seen)
 }
 
 fn encoded(pictures: &[Picture]) -> Vec<(&'static str, String)> {
@@ -453,6 +466,8 @@ struct Session {
     provider: &'static str,
     folder: Option<PathBuf>,
     history: Vec<Value>,
+    /// Where the present turn begins, until it has come to its end.
+    open_since: Option<usize>,
 }
 
 impl Session {
@@ -464,20 +479,46 @@ impl Session {
         };
         let provider = agent.provider.id.name();
         let resume = resume.and_then(validate_session_id);
-        let history = resume
+        let saved = resume
             .zip(folder.as_deref())
             .and_then(|(id, folder)| load_api_session_history(folder, id, provider));
         Self {
             id: resume.map_or_else(|| format!("api-{}", uuid::Uuid::new_v4()), str::to_owned),
             provider,
             folder,
-            history: history.unwrap_or_default(),
+            open_since: saved.as_ref().and_then(|saved| saved.open_since),
+            history: saved.map(|saved| saved.messages).unwrap_or_default(),
+        }
+    }
+
+    /// Adds the message of a turn. A second try of a turn that did not come to its end goes on
+    /// where it stood.
+    fn begin(&mut self, message: Value) {
+        let again = self
+            .open_since
+            .is_some_and(|at| self.history.get(at) == Some(&message));
+        if !again {
+            self.open_since = Some(self.history.len());
+            self.history.push(message);
+        }
+    }
+
+    /// Forgets the present turn.
+    fn take_back(&mut self) {
+        if let Some(at) = self.open_since.take() {
+            self.history.truncate(at);
+            self.save();
         }
     }
 
     fn save(&self) {
         if let Some(folder) = &self.folder {
-            let _ = save_api_session_history(folder, &self.id, self.provider, &self.history);
+            let saved = ApiSessionHistory {
+                provider: self.provider.to_owned(),
+                messages: self.history.clone(),
+                open_since: self.open_since,
+            };
+            let _ = save_api_session_history(folder, &self.id, &saved);
         }
     }
 }
@@ -514,6 +555,7 @@ fn too_long(message: &str) -> bool {
         "too many tokens",
         "prompt is too long",
         "maximum context",
+        "maximum number of tokens",
     ]
     .iter()
     .any(|sign| message.contains(sign))

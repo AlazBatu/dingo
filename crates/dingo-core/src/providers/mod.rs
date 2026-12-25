@@ -119,6 +119,15 @@ pub(crate) fn read_stored<'de, D: Deserializer<'de>>(from: D) -> Result<Provider
     Ok(ProviderId::stored(&String::deserialize(from)?))
 }
 
+/// [`read_stored`] for a choice that can be missing. One provider that is gone must not take the
+/// choices for the others away.
+pub(crate) fn read_stored_choice<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Option<ProviderId>, D::Error> {
+    let name = Option::<String>::deserialize(from)?;
+    Ok(name.map(|name| ProviderId::stored(&name)))
+}
+
 /// Everything Dingo knows about a provider.
 #[derive(Debug, Clone)]
 pub struct Provider {
@@ -330,13 +339,34 @@ pub fn programs() -> impl Iterator<Item = (&'static Provider, &'static Program)>
 
 /// The provider whose program is `binary`, a name or a path.
 pub fn of_program(binary: &str) -> Option<(&'static Provider, &'static Program)> {
+    let name = program_name(binary)?;
+    programs().find(|(_, program)| program_name(program.binary).as_ref() == Some(&name))
+}
+
+/// The name of a program without its folder and ending.
+fn program_name(binary: &str) -> Option<String> {
     let path = std::path::Path::new(binary);
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
-    let name = [".exe", ".cmd"]
+    let plain = [".exe", ".cmd"]
         .iter()
-        .find_map(|end| name.strip_suffix(end))
-        .unwrap_or(&name);
-    programs().find(|(_, program)| program.binary == name)
+        .find_map(|end| name.strip_suffix(end));
+    Some(plain.unwrap_or(&name).to_owned())
+}
+
+/// What the program `binary` may write below the home folder to keep its state. Several agents
+/// can start through the same one, such as `npx`.
+pub(crate) fn state_of_program(binary: &str) -> Vec<&'static str> {
+    let name = program_name(binary);
+    programs()
+        .filter(|(_, program)| program_name(program.binary) == name)
+        .flat_map(|(_, program)| program.state.iter().copied())
+        .collect()
+}
+
+/// The programs of the agents that Dingo knows from the start.
+pub(crate) fn built_in_programs() -> impl Iterator<Item = &'static str> {
+    let built_in = table::built_in().iter();
+    built_in.filter_map(|provider| Some(provider.program()?.binary))
 }
 
 /// The providers that need nothing but an API key.
@@ -371,5 +401,11 @@ mod tests {
         assert!(!gone.provider().probe().available);
         assert!("was-here-once".parse::<ProviderId>().is_err());
         assert_eq!(ProviderId::stored("codex"), ProviderId::CODEX);
+        // The choices for the other roles stay.
+        let routes = r#"{"hunter":{"worker":"was-here-once"},"scout":{"worker":"codex"}}"#;
+        type Routes = BTreeMap<String, crate::config::RoleModelConfig>;
+        let routes: Routes = serde_json::from_str(routes).unwrap();
+        assert_eq!(routes["hunter"].worker, Some(gone));
+        assert_eq!(routes["scout"].worker, Some(ProviderId::CODEX));
     }
 }

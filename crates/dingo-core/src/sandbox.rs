@@ -751,12 +751,8 @@ pub fn landlock_writable_paths(
 /// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
 /// need write access to when running inside an OS sandbox.
 pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
-    let Some((_, program)) = crate::providers::of_program(binary) else {
-        return Vec::new();
-    };
-    program
-        .state
-        .iter()
+    crate::providers::state_of_program(binary)
+        .into_iter()
         .map(|rel| home.join(rel))
         // Landlock can only name what is there. Before its first start a CLI has none of it.
         .filter(|path| cfg!(target_os = "macos") || path.exists())
