@@ -760,6 +760,7 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
         "claude" => &[".claude", ".claude.json", ".config/claude", ".cache/claude"],
         "opencode" => &[
             ".local/share/opencode",
+            ".local/state/opencode",
             ".config/opencode",
             ".cache/opencode",
         ],
@@ -775,7 +776,8 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
     };
     rels.iter()
         .map(|rel| home.join(rel))
-        .filter(|path| path.exists())
+        // Landlock can only name what is there. Before its first start a CLI has none of it.
+        .filter(|path| cfg!(target_os = "macos") || path.exists())
         .collect()
 }
 
@@ -889,7 +891,15 @@ pub fn sandbox_external_cli_command(
     workspace_root: &Path,
 ) -> Result<std::process::Command, String> {
     let cfg = global_sandbox();
-    if cfg.mode == SandboxMode::Off && !needs_database_guard() {
+    let vendor = Path::new(binary).file_name().unwrap_or_default();
+    // The rules of a vendor can let a command through that Dingo never hears of. Codex has such a
+    // sandbox itself.
+    let only_reads = cfg.mode != SandboxMode::ReadOnly
+        && vendor != "codex"
+        && crate::tools::current_run_context()
+            .is_some_and(|ctx| crate::provider_modes::only_reads(&ctx))
+        && can_confine();
+    if cfg.mode == SandboxMode::Off && !only_reads && !needs_database_guard() {
         return Ok(cmd);
     }
     let own_profile = std::ffi::OsString::from(format!("default_permissions=\"{CODEX_PROFILE}\""));
@@ -902,14 +912,27 @@ pub fn sandbox_external_cli_command(
     }
     ensure_sandbox_supported(cfg.mode)?;
 
-    let mut writable = cfg.extra_writable.clone();
+    // The CLI still has to keep its session, and its MCP servers use the caches.
+    let scratch = std::env::temp_dir();
+    let (mode, workspace_root, mut writable) = if only_reads {
+        let home = crate::config::user_home_dir().unwrap_or_default();
+        let caches = default_toolchain_writable(&home, &cargo_home(&home));
+        (SandboxMode::WorkspaceWrite, scratch.as_path(), caches)
+    } else {
+        (cfg.mode, workspace_root, cfg.extra_writable.clone())
+    };
     if let Some(target) = command_env_cargo_target_dir(&cmd) {
         if !writable.contains(&target) {
             writable.push(target);
         }
     }
     if let Some(home) = crate::config::user_home_dir() {
-        writable.extend(cli_state_writable_paths(&home, binary));
+        let state = cli_state_writable_paths(&home, binary);
+        // A CLI makes its own folder at its first start, but not the one around it.
+        for folder in state.iter().filter_map(|path| path.parent()) {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        writable.extend(state);
     }
 
     let program = cmd.get_program().to_string_lossy().into_owned();
@@ -918,7 +941,7 @@ pub fn sandbox_external_cli_command(
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let (wrapped_prog, wrapped_args) = try_wrap_command_with_denied_exec(
-        cfg.mode,
+        mode,
         SandboxNetwork::Allow,
         workspace_root,
         &writable,
@@ -952,8 +975,18 @@ pub fn sandbox_external_cli_command(
         cmd = rebuilt;
     }
 
-    apply_process_sandbox(&mut cmd, cfg.mode, workspace_root, &writable);
+    apply_process_sandbox(&mut cmd, mode, workspace_root, &writable);
     Ok(cmd)
+}
+
+/// Whether this system can keep a program from writing files.
+fn can_confine() -> bool {
+    match std::env::consts::OS {
+        "macos" => sandbox_exec_available(),
+        "linux" => std::fs::read_to_string("/sys/kernel/security/lsm")
+            .is_ok_and(|modules| modules.contains("landlock")),
+        _ => false,
+    }
 }
 
 /// One line for the output of a failed command that the sandbox may have blocked, naming the
@@ -1273,16 +1306,16 @@ mod tests {
     }
 
     #[test]
-    fn cli_state_writable_paths_returns_only_existing_vendor_dirs() {
+    fn a_cli_may_write_its_own_state() {
         let home = std::env::temp_dir().join(format!("dingo-cli-state-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join(".claude")).expect("create .claude");
         std::fs::create_dir_all(home.join(".config/opencode")).expect("create opencode");
 
         let claude_paths = cli_state_writable_paths(&home, "/usr/local/bin/claude");
-        assert_eq!(claude_paths, vec![home.join(".claude")]);
+        assert!(claude_paths.contains(&home.join(".claude")));
 
         let opencode_paths = cli_state_writable_paths(&home, "opencode");
-        assert_eq!(opencode_paths, vec![home.join(".config/opencode")]);
+        assert!(opencode_paths.contains(&home.join(".config/opencode")));
 
         assert!(cli_state_writable_paths(&home, "unknown-cli").is_empty());
         let _ = std::fs::remove_dir_all(&home);

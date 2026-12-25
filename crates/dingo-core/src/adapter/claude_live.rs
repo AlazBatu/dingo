@@ -1,5 +1,5 @@
 //! One turn of Claude Code over its two-way JSON protocol, the one its own SDK uses.
-use super::kept::message_beside;
+use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, answers, as_base64, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser};
 use crate::provider_modes::Mode;
@@ -20,6 +20,7 @@ pub(super) struct Turn {
     pieces: Pieces,
     /// What Claude says still runs in the background.
     background: bool,
+    session: Option<String>,
     /// The lines of a turn that Claude began by itself, when something in the background ended.
     by_itself: Vec<String>,
 }
@@ -35,6 +36,26 @@ pub(super) const fn flag(mode: Mode) -> &'static str {
     }
 }
 
+/// How Claude names the tools of Dingo.
+const OWN_TOOLS: &str = "mcp__dingo_session__";
+
+/// What Claude has to ask about in the modes that promise it. A rule to ask counts for more than
+/// one that allows, and than the judgment of Claude itself.
+pub(super) const fn always_asks(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Plan | Mode::Ask => &[
+            "Bash",
+            "PowerShell",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "WebFetch",
+            "mcp__*",
+        ],
+        _ => &[],
+    }
+}
+
 impl Turn {
     pub(super) fn new(cwd: PathBuf, mode: Mode, model: Option<String>) -> Self {
         Self {
@@ -47,6 +68,7 @@ impl Turn {
             streamed: false,
             pieces: Pieces::default(),
             background: false,
+            session: None,
             by_itself: Vec::new(),
         }
     }
@@ -107,6 +129,9 @@ impl Turn {
 
     /// Notes what Claude says about its work in the background.
     fn note(&mut self, message: &Value) {
+        if let Some(session) = message["session_id"].as_str() {
+            self.session = Some(session.to_owned());
+        }
         if message["subtype"] == "background_tasks_changed" {
             let tasks = message["tasks"].as_array();
             self.background = tasks.is_some_and(|tasks| !tasks.is_empty());
@@ -138,18 +163,23 @@ impl Turn {
         if let (Some(reason), true) = (request["decision_reason"].as_str(), shown.is_object()) {
             shown["reason"] = json!(reason);
         }
-        // Claude weighs its calls itself in this mode. What it still asks about is not harmless.
-        let mode = match self.mode {
-            Mode::Auto => Mode::Ask,
-            mode => mode,
-        };
+        // Dingo checks the calls of its own tools itself.
+        if tool.starts_with(OWN_TOOLS) {
+            return Ok(input.clone());
+        }
         let call = Call {
             name: &name,
             input: checked,
             summary,
             shown,
+            // In the other two modes Dingo has Claude ask about every command.
+            judged: match self.mode {
+                Mode::Plan => false,
+                Mode::Ask => tool != "Bash",
+                _ => true,
+            },
         };
-        allowed(call, mode, &self.cwd, waiting).map(|()| input.clone())
+        allowed(call, self.mode, &self.cwd, waiting).map(|()| input.clone())
     }
 }
 
@@ -183,11 +213,14 @@ impl Dialog for Turn {
 
     fn ask(&mut self, ask: Ask) {
         let prompt = message_beside(&ask.prompt);
-        self.ask = Some(Ask { prompt, ..ask });
         if self.began_by_itself() {
             // Claude is already at it. A message of the user has its turn after that.
-            self.ask = self.ask.take().filter(|ask| !ask.prompt.is_empty());
-        } else if self.input.is_some() {
+            self.ask = prompt.map(|prompt| Ask { prompt, ..ask });
+            return;
+        }
+        let prompt = prompt.unwrap_or_else(|| WORK_IS_GONE.to_owned());
+        self.ask = Some(Ask { prompt, ..ask });
+        if self.input.is_some() {
             self.say();
         }
     }
@@ -195,6 +228,10 @@ impl Dialog for Turn {
     fn add(&mut self, text: &str) -> bool {
         self.send(&json!({"type":"user","message":{"role":"user","content":text}}));
         self.input.is_some()
+    }
+
+    fn session(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 
     fn close(&mut self) {

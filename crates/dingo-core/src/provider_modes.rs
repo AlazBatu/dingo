@@ -13,7 +13,8 @@ use std::path::Path;
 
 const FILE: &str = "provider-modes.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// From the least that an agent may do to the most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     /// Only for runs that must not change anything. Never a setting.
@@ -135,7 +136,7 @@ pub fn load(data_dir: &Path) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-fn chosen(data_dir: &Path, cli: CliKind) -> Option<Mode> {
+pub(crate) fn chosen(data_dir: &Path, cli: CliKind) -> Option<Mode> {
     let choice = load(data_dir).remove(cli.binary_name());
     let offers = offers(cli);
     offers
@@ -166,10 +167,18 @@ pub fn overview(data_dir: &Path) -> serde_json::Value {
     rows.to_vec().into()
 }
 
+/// Whether nothing may change through this run. A lead that only delegates reads and hands out
+/// work.
+pub(crate) fn only_reads(ctx: &ToolRunContext) -> bool {
+    ctx.read_only
+        || ctx.actor.delegate_only
+        || ctx.permission_policy.mode == PermissionMode::ReadOnly
+}
+
 /// The mode for a turn of `cli` in this run.
 pub(crate) fn for_run(ctx: &ToolRunContext, cli: CliKind) -> Mode {
     match ctx.permission_policy.mode {
-        _ if ctx.read_only => Mode::Plan,
+        _ if only_reads(ctx) => Mode::Plan,
         PermissionMode::ReadOnly => Mode::Plan,
         PermissionMode::Ask => Mode::Ask,
         PermissionMode::Auto => chosen(&ctx.data_dir, cli).unwrap_or(Mode::Ask),

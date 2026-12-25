@@ -1,11 +1,11 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
-use super::live::{allowed, answers, Ask, Call, Dialog, Input, Pieces};
+use super::live::{allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
 use crate::permissions::unwrap_shell;
 use crate::provider_modes::Mode;
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -24,6 +24,8 @@ pub(super) struct Turn {
     streamed: Option<String>,
     /// Codex was started with the profile of Dingo and has to use it.
     profile: bool,
+    /// What the user wrote during the turn, until Codex says that it took it.
+    added: VecDeque<String>,
 }
 
 impl Turn {
@@ -48,6 +50,7 @@ impl Turn {
             commands: HashMap::new(),
             pieces: Pieces::default(),
             streamed: None,
+            added: VecDeque::new(),
         }
     }
 
@@ -93,6 +96,9 @@ impl Turn {
     ) -> Result<(), AdapterError> {
         // An answer to what the user added.
         if msg["id"] == 4 {
+            if let Some(text) = self.added.pop_front().filter(|_| msg["error"].is_object()) {
+                later(&text);
+            }
             return Ok(());
         }
         if let Some(err) = msg["error"]["message"].as_str() {
@@ -174,7 +180,12 @@ impl Dialog for Turn {
             "threadId":self.thread,"expectedTurnId":turn,
             "input":[{"type":"text","text":text}]
         }}));
+        self.added.push_back(text.to_owned());
         true
+    }
+
+    fn session(&self) -> Option<&str> {
+        self.thread.as_deref()
     }
 
     fn close(&mut self) {
@@ -237,6 +248,7 @@ impl Dialog for Turn {
                         input: wants.clone(),
                         summary: summary.to_owned(),
                         shown: json!({"reason":p["reason"],"additionalPermissions":wants}),
+                        judged: true,
                     };
                     let yes = allowed(call, self.ask.mode, &self.cwd, waiting).is_ok();
                     json!({"permissions":if yes {wants.clone()} else {json!({})},"scope":"turn"})
@@ -253,6 +265,14 @@ impl Dialog for Turn {
                         })
                         .collect();
                     json!({"answers":answers})
+                }
+                "mcpServer/elicitation/request" if !p["_meta"]["codex_approval_kind"].is_null() => {
+                    let action = if self.approve_tool(p, waiting) {
+                        "accept"
+                    } else {
+                        "decline"
+                    };
+                    json!({"action":action,"content":{}})
                 }
                 "mcpServer/elicitation/request" => super::live::form(p, waiting),
                 _ => {
@@ -398,8 +418,24 @@ impl Turn {
             input: json!({"command":command,"path":cwd}),
             summary: summary.to_owned(),
             shown,
+            // Codex runs what is harmless in its sandbox. What it asks about needs the user.
+            judged: true,
         };
-        allowed(call, self.asking(), &self.cwd, waiting).is_ok()
+        allowed(call, self.ask.mode, &self.cwd, waiting).is_ok()
+    }
+
+    /// A tool of an MCP server that Codex does not run without a yes.
+    fn approve_tool(&self, params: &Value, waiting: &AtomicBool) -> bool {
+        let meta = &params["_meta"];
+        let message = params["message"].as_str().unwrap_or("Use an MCP tool?");
+        let call = Call {
+            name: "mcp_call_tool",
+            input: json!({"server":params["serverName"],"arguments":meta["tool_params"]}),
+            summary: message.to_owned(),
+            shown: json!({"server":params["serverName"],"arguments":meta["tool_params"]}),
+            judged: true,
+        };
+        allowed(call, self.ask.mode, &self.cwd, waiting).is_ok()
     }
 
     fn approve_edit(&self, params: &Value, item: Option<&Value>, waiting: &AtomicBool) -> bool {
@@ -410,23 +446,16 @@ impl Turn {
             .flatten()
             .filter_map(|change| change["path"].as_str())
             .collect();
-        let Some(first) = paths.first() else {
+        let Some(path) = riskiest(&paths, &self.cwd) else {
             return false;
         };
         let call = Call {
             name: "edit",
-            input: json!({"path":first}),
+            input: json!({"path":path}),
             summary: format!("edit: {}", paths.join(", ")),
             shown: json!({"path":paths.join(", "),"reason":params["reason"]}),
+            judged: true,
         };
-        allowed(call, self.asking(), &self.cwd, waiting).is_ok()
-    }
-
-    /// Codex runs what is harmless in its sandbox. What it asks about needs the user.
-    fn asking(&self) -> Mode {
-        match self.ask.mode {
-            Mode::Edits | Mode::Auto => Mode::Ask,
-            mode => mode,
-        }
+        allowed(call, self.ask.mode, &self.cwd, waiting).is_ok()
     }
 }
