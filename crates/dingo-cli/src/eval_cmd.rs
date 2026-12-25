@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use dingo_core::adapter::CliKind;
+use dingo_core::adapter::ProviderId;
 use dingo_core::config::ProjectConfig;
 use dingo_core::eval::{
     collect_run_metrics, evaluate_case, load_suite, run_suite_with_adapter, EvalCase,
@@ -22,7 +22,7 @@ pub(crate) enum EvalAction {
         suite: PathBuf,
         /// Backend override (`claude`, `opencode`, `claude-oauth`, `antigravity`, `agy`).
         #[arg(long)]
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         /// Optional model override for the worker.
         #[arg(long)]
         model: Option<String>,
@@ -82,7 +82,7 @@ fn eval_run(
     cwd: &Path,
     data_dir: &Path,
     suite_path: &Path,
-    worker_override: Option<CliKind>,
+    worker_override: Option<ProviderId>,
     model_override: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {

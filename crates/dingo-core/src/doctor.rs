@@ -6,9 +6,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProjectConfig;
+use crate::credentials::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::mcp::discover_mcp_servers;
 use crate::permissions::load_permission_policy;
-use crate::providers::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::server::{is_daemon_running, socket_path};
 use crate::skipped::{skipped_in, Reason, Skipped, Subject};
 use crate::store::SqliteStore;
@@ -67,7 +67,7 @@ fn is_shim_block(inside_run: bool, shimmed: bool, exit_code: Option<i32>) -> boo
 
 fn probe_cli_version(binary: &str, args: &[&str]) -> DoctorCheck {
     let inside_run = std::env::var_os("DINGO_RUN_ID").is_some();
-    let shimmed = crate::cli_shims::SHIMMED_CLIS.contains(&binary);
+    let shimmed = crate::cli_shims::is_shimmed(binary);
     let mut cmd = crate::cli_shims::probe_command(binary);
     cmd.args(args);
     match crate::process::command_output(cmd) {
@@ -235,36 +235,29 @@ fn probe_skipped(skipped: &Skipped, project_root: &Path, data_dir: &Path) -> Doc
     }
 }
 
-/// Summarizes the declared capabilities of every CLI adapter.
-fn probe_adapter_capabilities() -> DoctorCheck {
-    let caps = crate::capabilities::all_adapter_capabilities();
-    let names: Vec<&str> = caps.iter().map(|c| c.name.as_str()).collect();
-    let lines: Vec<String> = caps
+/// Names every provider, and what is wrong in the file with those of the user.
+fn probe_providers() -> DoctorCheck {
+    let names: Vec<&str> = crate::providers::all()
         .iter()
-        .map(crate::capabilities::format_capabilities_summary)
+        .map(|p| p.id.name())
         .collect();
-
-    if caps.is_empty() {
-        return DoctorCheck {
-            category: "capabilities".to_owned(),
-            name: "adapter-matrix".to_owned(),
-            status: DoctorStatus::Warn,
-            detail: "no adapters declared".to_owned(),
-            hint: Some("declare CliKind capabilities in dingo-core::capabilities".to_owned()),
-        };
-    }
-
+    let problems = crate::providers::file::problems();
     DoctorCheck {
-        category: "capabilities".to_owned(),
-        name: "adapter-matrix".to_owned(),
-        status: DoctorStatus::Ok,
-        detail: format!(
-            "{} adapters declared: {}\n       {}",
-            caps.len(),
-            names.join(", "),
-            lines.join("\n       ")
-        ),
-        hint: None,
+        category: "providers".to_owned(),
+        name: "list".to_owned(),
+        status: if problems.is_empty() {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Warn
+        },
+        detail: names.join(", "),
+        hint: (!problems.is_empty()).then(|| {
+            format!(
+                "fix ~/.dingo/{}: {}",
+                crate::providers::file::FILE,
+                problems.join("; ")
+            )
+        }),
     }
 }
 
@@ -279,17 +272,15 @@ pub const REPLACE_OLDER_DAEMON: &str =
 /// Runs end-to-end diagnostics across CLIs, OAuth providers, daemon, SQLite store, and project
 /// config. `daemon_is_older` says that the running daemon is not the installed build.
 pub fn run_doctor(project_root: &Path, data_dir: &Path, daemon_is_older: bool) -> DoctorReport {
-    let mut checks = vec![
-        // 1. CLI binaries
-        probe_cli_version("claude", &["--version"]),
-        probe_cli_version("opencode", &["--version"]),
-        probe_cli_version("agy", &["--version"]),
-        probe_cli_version("codex", &["--version"]),
+    let mut checks: Vec<DoctorCheck> = crate::providers::programs()
+        .map(|(_, program)| probe_cli_version(program.binary, &["--version"]))
+        .collect();
+    checks.extend([
         probe_cli_version("git", &["--version"]),
         // 2. Subscription OAuth tokens
         probe_claude_oauth(),
         probe_antigravity_oauth(),
-    ];
+    ]);
 
     // 3. Daemon & socket
     let sock = socket_path(data_dir);
@@ -423,7 +414,7 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path, daemon_is_older: bool) -
     });
 
     // 7. Declared adapter capabilities
-    checks.push(probe_adapter_capabilities());
+    checks.push(probe_providers());
 
     let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
     DoctorReport { ok, checks }
@@ -526,34 +517,14 @@ mod tests {
     }
 
     #[test]
-    fn doctor_reports_adapter_capabilities() {
-        let dir = std::env::temp_dir().join(format!("dingo-doc-caps-{}", Uuid::new_v4()));
-        let data_dir = dir.join("data");
-        fs::create_dir_all(&data_dir).unwrap();
-        let report = run_doctor(&dir, &data_dir, false);
-        let check = report
-            .checks
-            .iter()
-            .find(|c| c.name == "adapter-matrix")
-            .expect("adapter-matrix check");
-        assert_eq!(check.category, "capabilities");
-        assert_eq!(check.status, DoctorStatus::Ok, "{check:?}");
+    fn doctor_names_every_provider() {
+        let check = probe_providers();
+        assert_eq!(check.status, DoctorStatus::Ok);
         assert!(
-            check.detail.contains("adapters declared"),
-            "detail lacks adapter count: {}",
+            check.detail.contains("claude, codex, opencode"),
+            "{}",
             check.detail
         );
-        for needle in ["claude", "codex", "agy", "+resume", "+tools"] {
-            assert!(
-                check.detail.contains(needle),
-                "detail missing {needle:?}: {}",
-                check.detail
-            );
-        }
-        let formatted = format_doctor_report(&report);
-        assert!(formatted.contains("capabilities"));
-        assert!(formatted.contains("adapter-matrix"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

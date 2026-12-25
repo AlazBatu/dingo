@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use dingo_core::adapter::{AdapterRequest, AgentEvent, CliAdapter, CodexAdapter};
+use dingo_core::adapter::{AdapterRequest, AgentEvent, CliAdapter, ProgramAgent, ProviderId};
 use dingo_core::cli_shims::resolve_cli_binary;
 use dingo_core::tools::{enter_run_context, ToolRunContext};
 
@@ -76,7 +76,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"nvm-test"}'
         role_instructions: None,
     };
     let mut events = Vec::new();
-    CodexAdapter::new()
+    ProgramAgent::new(ProviderId::CODEX)
         .run(&request, &mut |ev| events.push(ev))
         .unwrap();
     assert!(events.iter().any(|ev| matches!(

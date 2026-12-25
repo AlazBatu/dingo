@@ -334,7 +334,7 @@ pub(crate) fn format_usage_lines(scope: UsageScope, rows: &[UsageRow]) -> Vec<St
 mod tests {
     use super::super::super::{Step, StepKind, StepState};
     use super::*;
-    use dingo_core::adapter::CliKind;
+    use dingo_core::adapter::ProviderId;
 
     #[test]
     fn parses_view_commands_and_arguments() {
@@ -430,7 +430,7 @@ mod tests {
     fn usage_table_shows_backends_totals_and_cache_ratio() {
         let rows = vec![
             UsageRow {
-                worker: CliKind::Claude,
+                worker: ProviderId::CLAUDE,
                 runs: 2,
                 input_tokens: 1_000,
                 output_tokens: 200,
@@ -439,7 +439,7 @@ mod tests {
                 tool_calls: 12,
             },
             UsageRow {
-                worker: CliKind::OpenCode,
+                worker: ProviderId::OPENCODE,
                 runs: 1,
                 input_tokens: 500,
                 output_tokens: 50,

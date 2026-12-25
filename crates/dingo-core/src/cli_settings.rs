@@ -24,7 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use self::rules::RepoRules;
-use crate::adapter::CliKind;
+use crate::adapter::ProviderId;
 use crate::skipped::Reason;
 use crate::trust::{check_trust, printable, sha256_hex, TrustDecision, TrustKind};
 
@@ -67,14 +67,8 @@ const DEFINITIONS: [&str; 7] = [
 
 /// The approval that covers what a repository sets for `cli`; `None` for backends that read no
 /// project settings of their own.
-pub fn trust_kind(cli: CliKind) -> Option<TrustKind> {
-    match cli {
-        CliKind::Claude => Some(TrustKind::Claude),
-        CliKind::OpenCode => Some(TrustKind::OpenCode),
-        CliKind::Codex => Some(TrustKind::Codex),
-        CliKind::Agy => Some(TrustKind::Agy),
-        _ => None,
-    }
+pub fn trust_kind(cli: ProviderId) -> Option<TrustKind> {
+    cli.provider().program()?.repository
 }
 
 /// The files and folders `kind`'s CLI takes settings from in each directory it looks in. Found
@@ -345,7 +339,7 @@ fn is_home(dir: &Path) -> bool {
 }
 
 /// [`held_back`] for a CLI about to start in `working_dir` on this thread.
-pub fn held_back_for_run(cli: CliKind, working_dir: &Path) -> Option<HeldBack> {
+pub fn held_back_for_run(cli: ProviderId, working_dir: &Path) -> Option<HeldBack> {
     let kind = trust_kind(cli)?;
     match crate::tools::current_run_context() {
         Some(ctx) => held_back(kind, &ctx.project_root, working_dir, Some(&ctx.data_dir)),

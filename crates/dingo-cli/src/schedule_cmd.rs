@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use dingo_core::adapter::CliKind;
+use dingo_core::adapter::ProviderId;
 use dingo_core::config::ProjectConfig;
 use dingo_core::schedule::{self, Job, RefusedJob, StartError};
 
@@ -149,7 +149,7 @@ fn dispatch_job(cwd: &Path, data_dir: &Path, job: &Job) -> Result<(), String> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<CliKind>())
+        .map(|s| s.parse::<ProviderId>())
         .transpose()
         .map_err(|e| format!("job '{}' has invalid backend: {e}", job.name))?;
 

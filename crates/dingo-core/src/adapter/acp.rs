@@ -2,9 +2,10 @@
 //! <https://agentclientprotocol.com>
 use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, as_base64, form, later, riskiest, Ask, Call, Dialog, Input, Pieces};
-use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
+use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
 use crate::mcp::{McpServerConfig, McpTransportKind};
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
+use crate::providers::{Acp, Provider};
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -24,7 +25,8 @@ const ADDED: u64 = 6;
 const MAX_REFUSALS: usize = 10;
 
 pub(super) struct Turn {
-    cli: CliKind,
+    provider: &'static Provider,
+    acp: &'static Acp,
     cwd: PathBuf,
     ask: Ask,
     pub resume: Option<String>,
@@ -61,6 +63,8 @@ struct State {
     /// Why the last call may not run. OpenCode ends its turn after a no.
     refused: Option<String>,
     refusals: usize,
+    /// The CLI cannot resume a session, only load it.
+    loads: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -103,9 +107,15 @@ impl Tokens {
 }
 
 impl Turn {
-    pub(super) fn new(cli: CliKind, cwd: PathBuf, ask: Ask) -> Self {
+    pub(super) fn new(
+        provider: &'static Provider,
+        acp: &'static Acp,
+        cwd: PathBuf,
+        ask: Ask,
+    ) -> Self {
         Self {
-            cli,
+            provider,
+            acp,
             cwd,
             ask,
             resume: None,
@@ -116,7 +126,7 @@ impl Turn {
     }
 
     fn failure(&self, message: &str) -> AdapterError {
-        classify_cli_failure(self.cli.binary_name(), None, message, None)
+        classify_cli_failure(self.provider.id.name(), None, message, None)
     }
 
     fn send(&mut self, message: Value) -> Result<(), AdapterError> {
@@ -148,7 +158,7 @@ impl Turn {
 
     /// Lists what this message wants to be different from what the CLI has.
     fn choose(&mut self) {
-        let mode = self.mode_id().map(str::to_owned);
+        let mode = self.mode_id();
         let wanted = [
             ("model", self.ask.model.clone()),
             ("thought_level", self.ask.effort.clone()),
@@ -183,7 +193,15 @@ impl Turn {
                 .into_iter()
                 .flatten()
                 .find(|option| option["category"] == category);
-            let Some(option) = option else { continue };
+            let Some(option) = option else {
+                let modes = &offered["modes"];
+                let other = modes["currentModeId"] != value.as_str();
+                if category == "mode" && other && listed(&modes["availableModes"], "id") {
+                    let params = json!({"sessionId":session,"modeId":value});
+                    return self.request(OPTION, "session/set_mode", params);
+                }
+                continue;
+            };
             if option["currentValue"] == value.as_str() {
                 continue;
             }
@@ -196,14 +214,19 @@ impl Turn {
         self.send_prompt()
     }
 
-    fn mode_id(&self) -> Option<&'static str> {
-        match (self.cli, self.ask.mode) {
-            (_, Mode::Plan) => Some("plan"),
-            (CliKind::Agy, Mode::Auto | Mode::Edits) => Some("accept-edits"),
-            (CliKind::Agy, _) => Some("default"),
-            // A session keeps the mode it had when it could only read.
-            _ => (current(&self.state.offered, "mode")? == "plan").then_some("build"),
+    /// The name of the wanted mode, or of any that lets the agent work when it is still in the one
+    /// for reading.
+    fn mode_id(&self) -> Option<String> {
+        let name = |mode| self.acp.modes.iter().find(|(m, _)| *m == mode);
+        if let Some((_, name)) = name(self.ask.mode) {
+            return Some((*name).to_owned());
         }
+        let (_, reading) = name(Mode::Plan)?;
+        let offered = &self.state.offered;
+        let now = current(offered, "mode")?;
+        let modes = offers(offered, "mode");
+        let other = modes.into_iter().find(|id| id != reading)?;
+        (now == *reading).then_some(other)
     }
 
     fn send_prompt(&mut self) -> Result<(), AdapterError> {
@@ -249,6 +272,12 @@ impl Turn {
                 .unwrap_or("the request failed");
             // An older CLI can only load a session, which repeats it first.
             if id == Some(SESSION) && error["code"] == -32601 && self.resume.is_some() {
+                // One that can do neither starts anew.
+                if std::mem::replace(&mut self.state.loads, true) {
+                    self.resume = None;
+                    self.open_session()?;
+                    return Ok(false);
+                }
                 let servers = self.listed_servers();
                 let params = json!({"cwd":self.cwd,"mcpServers":servers,"sessionId":self.resume});
                 self.request(SESSION, "session/load", params)?;
@@ -272,7 +301,7 @@ impl Turn {
                 self.state.offered = result.clone();
                 self.choose();
                 emit(AgentEvent::Started {
-                    cli: self.cli,
+                    cli: self.provider.id,
                     model: self.ask.model.clone().or_else(|| current(result, "model")),
                     session_id: Some(session),
                 });
@@ -415,7 +444,7 @@ impl Turn {
 
     /// agy reaches every MCP tool through one of its own.
     fn reaches_mcp(&self, tool: &Value) -> bool {
-        self.cli == CliKind::Agy
+        self.provider.id == ProviderId::AGY
             && tool["kind"] != "execute"
             && tool["rawInput"]["ServerName"].is_string()
     }
@@ -455,8 +484,7 @@ impl Turn {
             input,
             summary: format!("{name}: {title}"),
             shown: raw.clone(),
-            // OpenCode asks what its own settings say.
-            judged: self.cli == CliKind::OpenCode && self.ask.mode == Mode::Auto,
+            judged: self.acp.judges && self.ask.mode == Mode::Auto,
         };
         // Dingo checks the calls of its own tools itself.
         let own = self.reaches_mcp(tool) && raw["ServerName"] == super::DELEGATE_SESSION_SERVER;
@@ -489,13 +517,32 @@ impl Turn {
     }
 }
 
+/// The option of the session for this category, such as its model.
+fn option<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
+    let options = session["configOptions"].as_array()?;
+    options.iter().find(|option| option["category"] == category)
+}
+
 fn current(session: &Value, category: &str) -> Option<String> {
-    session["configOptions"]
-        .as_array()?
-        .iter()
-        .find(|option| option["category"] == category)?["currentValue"]
-        .as_str()
-        .map(str::to_owned)
+    let chosen = match (option(session, category), category) {
+        (Some(option), _) => &option["currentValue"],
+        (None, "mode") => &session["modes"]["currentModeId"],
+        (None, "model") => &session["models"]["currentModelId"],
+        _ => return None,
+    };
+    chosen.as_str().map(str::to_owned)
+}
+
+/// The values that the session offers for this category.
+fn offers(session: &Value, category: &str) -> Vec<String> {
+    let (list, key) = match option(session, category) {
+        Some(option) => (&option["options"], "value"),
+        None => (&session["modes"]["availableModes"], "id"),
+    };
+    let entries = list.as_array().into_iter().flatten();
+    entries
+        .filter_map(|entry| entry[key].as_str().map(str::to_owned))
+        .collect()
 }
 
 fn server((name, config): (&String, &McpServerConfig)) -> Option<Value> {

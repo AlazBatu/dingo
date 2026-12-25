@@ -1,8 +1,8 @@
 //! What the CLIs that keep a conversation open over stdin and stdout have in common: a question of
 //! the CLI reaches the user, and the turn goes on with the answer.
-use super::{AdapterError, AgentEvent, CliKind};
+use super::{AdapterError, AgentEvent, ProviderId};
 use crate::permissions::{ApprovalRequest, EffectClass, PermissionDecision};
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
 use crate::security::redact_secrets;
 use crate::tools::{current_run_context, ToolRunContext};
 use base64::Engine as _;
@@ -103,9 +103,9 @@ impl Input {
     }
 }
 
-pub(super) fn mode(cli: CliKind) -> Mode {
+pub(super) fn mode(cli: ProviderId) -> Mode {
     match current_run_context() {
-        Some(ctx) => crate::provider_modes::for_run(&ctx, cli),
+        Some(ctx) => crate::providers::modes::for_run(&ctx, cli),
         None => Mode::Ask,
     }
 }
@@ -205,7 +205,7 @@ fn refused(ctx: &ToolRunContext, name: &str, input: &Value, cwd: &Path) -> Optio
 }
 
 /// The pictures that `prompt` names as `[image: path]`, as long as they came with a message.
-pub(super) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
     prompt
         .split("[image: ")
@@ -232,7 +232,7 @@ pub(super) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
         .collect()
 }
 
-pub(super) fn as_base64(picture: &Path) -> Option<String> {
+pub(crate) fn as_base64(picture: &Path) -> Option<String> {
     let bytes = std::fs::read(picture).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
@@ -256,13 +256,13 @@ pub(super) fn later(text: &str) {
 /// Text that arrives a few letters at a time, put together so that the chat does not store a row
 /// for each piece.
 #[derive(Default)]
-pub(super) struct Pieces {
+pub(crate) struct Pieces {
     text: String,
     thinking: bool,
 }
 
 impl Pieces {
-    pub(super) fn add(&mut self, text: &str, thinking: bool, emit: &mut dyn FnMut(AgentEvent)) {
+    pub(crate) fn add(&mut self, text: &str, thinking: bool, emit: &mut dyn FnMut(AgentEvent)) {
         const ENOUGH: usize = 80;
         if self.thinking != thinking {
             self.flush(emit);
@@ -274,7 +274,7 @@ impl Pieces {
         }
     }
 
-    pub(super) fn flush(&mut self, emit: &mut dyn FnMut(AgentEvent)) {
+    pub(crate) fn flush(&mut self, emit: &mut dyn FnMut(AgentEvent)) {
         let text = std::mem::take(&mut self.text);
         if text.is_empty() {
         } else if self.thinking {

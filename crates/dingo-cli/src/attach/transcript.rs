@@ -1070,7 +1070,7 @@ mod tests {
         let mut entries = Vec::new();
         for text in ["One.", "Two."] {
             let started = AgentEvent::Started {
-                cli: CliKind::Claude,
+                cli: ProviderId::CLAUDE,
                 model: None,
                 session_id: None,
             };

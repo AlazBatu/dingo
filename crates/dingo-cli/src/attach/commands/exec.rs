@@ -96,22 +96,16 @@ pub(crate) fn execute_input_action(
     match action {
         InputAction::Ignore => {}
         InputAction::ShowApiKeys => {
-            const PROVIDERS: &[(&str, &str)] = &[
-                ("anthropic", "ANTHROPIC_API_KEY"),
-                ("refuseless", "REFUSELESS_API_KEY"),
-                ("openai", "OPENAI_API_KEY"),
-                ("openrouter", "OPENROUTER_API_KEY"),
-                ("deepseek", "DEEPSEEK_API_KEY"),
-            ];
             let mut lines = vec![format!(
                 "Provider API keys (env first, then {}):",
-                dingo_core::providers::key_store_name()
+                dingo_core::credentials::key_store_name()
             )];
-            for (name, env_var) in PROVIDERS {
+            for (provider, env_var) in dingo_core::providers::with_key() {
+                let name = provider.id.name();
                 let in_env = std::env::var(env_var)
                     .ok()
                     .is_some_and(|v| !v.trim().is_empty());
-                let stored = dingo_core::providers::read_provider_api_key(name).is_some();
+                let stored = dingo_core::credentials::read_provider_api_key(name).is_some();
                 let status = match (in_env, stored) {
                     (true, true) => "env + stored (env takes precedence)",
                     (true, false) => "env",
@@ -136,11 +130,11 @@ pub(crate) fn execute_input_action(
         }
         InputAction::OpenLoginModal => open_login_modal(state),
         InputAction::SetApiKey { provider, api_key } => {
-            match dingo_core::providers::write_provider_api_key(&provider, &api_key) {
+            match dingo_core::credentials::write_provider_api_key(&provider, &api_key) {
                 Ok(()) => {
                     let msg = format!(
                         "Saved {provider} API key to {} (use `/model {provider}` to switch)",
-                        dingo_core::providers::key_store_name()
+                        dingo_core::credentials::key_store_name()
                     );
                     push_system_entries(
                         state,
@@ -165,7 +159,7 @@ pub(crate) fn execute_input_action(
             }
         }
         InputAction::ClearApiKey { provider } => {
-            match dingo_core::providers::delete_provider_api_key(&provider) {
+            match dingo_core::credentials::delete_provider_api_key(&provider) {
                 Ok(()) => {
                     let msg = format!("Removed the stored {provider} API key");
                     push_system_entries(

@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::actor::{ActorContext, Capability};
-use crate::adapter::{adapter_for, AgentEvent, CliKind};
+use crate::adapter::{adapter_for, AgentEvent, ProviderId};
 use crate::config::{
     create_role, discover_roles, load_role_instructions, load_run_role_instructions,
     resolve_data_dir, ProjectConfig,
@@ -1112,6 +1112,18 @@ fn stamp_from_meta_and_hash(meta: &fs::Metadata, content_hash: u64) -> FileStamp
     }
 }
 
+const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
+
+fn is_picture(path: &Path) -> bool {
+    let kind = path
+        .extension()
+        .and_then(|kind| kind.to_str())
+        .unwrap_or_default();
+    ["png", "jpg", "jpeg", "gif", "webp"]
+        .iter()
+        .any(|known| kind.eq_ignore_ascii_case(known))
+}
+
 fn tool_read(working_dir: &Path, input: &Value) -> Result<String, String> {
     let path = get_str(input, "path")?;
     let offset = input
@@ -1141,6 +1153,16 @@ fn tool_read(working_dir: &Path, input: &Value) -> Result<String, String> {
     }
 
     let file_len = sym_meta.len();
+    // Whoever leads the conversation shows it to the model.
+    if is_picture(&resolved) {
+        return if file_len <= MAX_PICTURE_BYTES {
+            Ok(format!("[image: {}]", resolved.display()))
+        } else {
+            Err(format!(
+                "the picture {path} is larger than 5 MB; make a smaller copy first"
+            ))
+        };
+    }
     let is_sliced = offset.is_some() || limit.is_some();
     if !is_sliced && file_len > MAX_READ_FILE_BYTES as u64 {
         return Err(format!(
@@ -1606,6 +1628,11 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
     } else {
         None
     };
+
+    if input["background"] == true {
+        let ctx = current_run_context().ok_or("only a session can leave a command running")?;
+        return crate::adapter::kept::run_in_background(&ctx, cmd, command, working_dir);
+    }
 
     let opts = RunCommandOptions {
         wall_timeout: Some(Duration::from_secs(timeout_secs)),
@@ -2102,7 +2129,7 @@ fn tool_load_skill(working_dir: &Path, input: &Value) -> Result<String, String> 
 /// The backend, model and effort that somebody named for one agent instead of those of its role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChosenRouting {
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<crate::config::EffortLevel>,
 }
@@ -2117,7 +2144,7 @@ impl ChosenRouting {
                 .map(str::to_owned)
         };
         let model = text("model");
-        let named = text("worker").map(|s| s.parse::<CliKind>()).transpose();
+        let named = text("worker").map(|s| s.parse::<ProviderId>()).transpose();
         let effort = text("effort").map(|s| s.parse()).transpose();
         Ok(Self {
             worker: named
@@ -2134,15 +2161,15 @@ impl ChosenRouting {
 }
 
 /// The CLI that runs a model with this name. `provider/model` is how OpenCode writes them.
-fn vendor_of(model: &str) -> Option<CliKind> {
+fn vendor_of(model: &str) -> Option<ProviderId> {
     let model = model.to_ascii_lowercase();
     if model.contains('/') {
-        return Some(CliKind::OpenCode);
+        return Some(ProviderId::OPENCODE);
     }
     [
-        ("claude", CliKind::Claude),
-        ("gpt", CliKind::Codex),
-        ("gemini", CliKind::Agy),
+        ("claude", ProviderId::CLAUDE),
+        ("gpt", ProviderId::CODEX),
+        ("gemini", ProviderId::AGY),
     ]
     .iter()
     .find(|(prefix, _)| model.starts_with(prefix))
@@ -2542,7 +2569,7 @@ pub(crate) fn format_run_inspection(run: &RunRecord) -> Value {
         "parent_run_id": run.parent_run_id,
         "role_name": crate::role_display_name(&run.role_name),
         "status": run.status.as_str(),
-        "worker": run.worker.binary_name(),
+        "worker": run.worker.name(),
         "branch": run.branch_name,
         "summary": run.summary,
         "error": run.error,
@@ -3340,11 +3367,13 @@ fn tool_list_roles(working_dir: &Path) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-fn parse_optional_cli_kind(raw: Option<&str>) -> Result<Option<CliKind>, String> {
+fn parse_optional_cli_kind(raw: Option<&str>) -> Result<Option<ProviderId>, String> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    val.parse::<CliKind>().map(Some).map_err(|e| e.to_string())
+    val.parse::<ProviderId>()
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 fn tool_create_role(working_dir: &Path, input: &Value) -> Result<String, String> {
@@ -4091,28 +4120,16 @@ fn tool_session_search(working_dir: &Path, input: &Value) -> Result<String, Stri
     .map_err(|e| e.to_string())
 }
 
-fn gemini_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "parameters": {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-        }
-    })
-}
-
 fn path_prop() -> Value {
     json!({ "type": "string", "description": "Relative file path inside the workspace." })
 }
 
 /// Returns the tool list in Anthropic `tools` format.
-pub fn anthropic_tool_schemas() -> Vec<Value> {
+pub fn tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "read",
-            "description": "Read a text file with line numbers (supports optional 1-based offset and limit).",
+            "description": "Read a text file with line numbers (supports optional 1-based offset and limit), or look at a picture (png, jpg, gif, webp).",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -4151,13 +4168,14 @@ pub fn anthropic_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "bash",
-            "description": "Run a shell command with `sh -c` inside the workspace.",
+            "description": "Run a shell command with `sh -c` inside the workspace. It is stopped after timeout_secs (120 unless you say otherwise, at most 600). With background=true it goes on after your answer, and you are told when it ends.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
                     "timeout_secs": { "type": "integer" },
-                    "idle_timeout_secs": { "type": "integer" }
+                    "idle_timeout_secs": { "type": "integer" },
+                    "background": { "type": "boolean", "description": "Leave it running, for a server or a long job." }
                 },
                 "required": ["command"],
             }
@@ -4565,335 +4583,6 @@ fn browser_schema() -> Option<Value> {
         .map(|_| crate::browser::schema("input_schema"))
 }
 
-/// Returns the tool list in Gemini `functionDeclarations` format.
-pub fn gemini_tool_schemas() -> Vec<Value> {
-    vec![
-        gemini_def(
-            "read",
-            "Read a text file with line numbers (supports optional 1-based offset and limit).",
-            json!({
-                "path": path_prop(),
-                "offset": { "type": "integer" },
-                "limit": { "type": "integer" }
-            }),
-            &["path"],
-        ),
-        gemini_def(
-            "write",
-            "Create or overwrite a text file.",
-            json!({ "path": path_prop(), "content": { "type": "string" } }),
-            &["path", "content"],
-        ),
-        gemini_def(
-            "edit",
-            "Replace old_string with new_string in a file (single unique match by default, or all occurrences with replace_all=true).",
-            json!({
-                "path": path_prop(),
-                "old_string": { "type": "string" },
-                "new_string": { "type": "string" },
-                "replace_all": { "type": "boolean" }
-            }),
-            &["path", "old_string", "new_string"],
-        ),
-        gemini_def(
-            "bash",
-            "Run a shell command with `sh -c` inside the workspace.",
-            json!({
-                "command": { "type": "string" },
-                "timeout_secs": { "type": "integer" },
-                "idle_timeout_secs": { "type": "integer" }
-            }),
-            &["command"],
-        ),
-        gemini_def(
-            "grep",
-            "Search files recursively using a regular expression (or literal substring with literal=true), with optional glob include filter.",
-            json!({
-                "pattern": { "type": "string" },
-                "path": path_prop(),
-                "include": { "type": "string" },
-                "literal": { "type": "boolean" }
-            }),
-            &["pattern"],
-        ),
-        gemini_def(
-            "glob",
-            "Find files matching a wildcard pattern (e.g., '*.rs' or 'crates/**/*.rs').",
-            json!({ "pattern": { "type": "string" }, "path": path_prop() }),
-            &["pattern"],
-        ),
-        gemini_def(
-            "list_dir",
-            "List direct entries of a workspace directory in deterministic sorted order (excluding denied paths).",
-            json!({ "path": path_prop() }),
-            &[],
-        ),
-        gemini_def(
-            "repo_map",
-            "Build a compact repository map: per source file (rs, py, ts, tsx, js, go, java, kt, swift, c, h, cpp) a `path:` line followed by indented top-level symbol signatures, ranked by symbol count and clipped to max_bytes.",
-            json!({ "path": path_prop(), "max_bytes": { "type": "integer" } }),
-            &[],
-        ),
-        gemini_def(
-            "load_skill",
-            "Load the full instructions for an installed SKILL.md skill by name.",
-            json!({ "name": { "type": "string" } }),
-            &["name"],
-        ),
-        gemini_def(
-            "learn_skill",
-            "Create a reusable SKILL.md skill in .dingo/skills/<slug>/SKILL.md from a session workflow. Generates frontmatter, scans content with prompt_guard, and writes atomically.",
-            json!({
-                "name": { "type": "string" },
-                "description": { "type": "string" },
-                "body": { "type": "string" },
-                "overwrite": { "type": "boolean" }
-            }),
-            &["name", "description", "body"],
-        ),
-        gemini_def(
-            "spawn_subagent",
-            "Spawn a child coding subagent. Shares the session's single worktree branch by default so multiple subagents collaborate before one final merge; pass `isolated: true` only for competing experiments.",
-            json!({
-                "prompt": { "type": "string" },
-                "worker": { "type": "string" },
-                "role": { "type": "string" },
-                "wait": { "type": "boolean" },
-                "no_review": { "type": "boolean" },
-                "isolated": { "type": "boolean" }
-            }),
-            &["prompt"],
-        ),
-        gemini_def(
-            "read_subagent",
-            "Inspect one child subagent run by run_id or list all children of the current run when run_id is omitted.",
-            json!({ "run_id": { "type": "string" } }),
-            &[],
-        ),
-        gemini_def(
-            "wait_subagent",
-            "Wait until an asynchronous child subagent run finishes and return its summary and diff stat.",
-            json!({
-                "run_id": { "type": "string" },
-                "timeout_secs": { "type": "integer" }
-            }),
-            &["run_id"],
-        ),
-        gemini_def(
-            "mcp_list_tools",
-            "List tools exposed by configured stdio MCP servers (optional server filter).",
-            json!({ "server": { "type": "string" } }),
-            &[],
-        ),
-        gemini_def(
-            "mcp_call_tool",
-            "Invoke a tool exposed by a configured stdio MCP server.",
-            json!({
-                "server": { "type": "string" },
-                "tool": { "type": "string" },
-                "arguments": { "type": "object" }
-            }),
-            &["server", "tool"],
-        ),
-        gemini_def(
-            "list_roles",
-            "List available custom and built-in agent roles (.dingo/roles/*.md and $HOME/.dingo/roles/*.md).",
-            json!({}),
-            &[],
-        ),
-        gemini_def(
-            "create_role",
-            "Create or update a reusable role markdown file (.dingo/roles/<name>.md or global $HOME/.dingo/roles/<name>.md).",
-            json!({
-                "name": { "type": "string" },
-                "description": { "type": "string" },
-                "instructions": { "type": "string" },
-                "worker": { "type": "string" },
-                "model": { "type": "string" },
-                "scope": { "type": "string" }
-            }),
-            &["name", "description", "instructions"],
-        ),
-        gemini_def(
-            "diagnostics",
-            "Run project compiler/typechecker diagnostics (configured [hooks].diagnostics or auto-detected cargo/tsc/python check).",
-            json!({ "path": path_prop() }),
-            &[],
-        ),
-        gemini_def(
-            "web_fetch",
-            "Fetch an http:// or https:// URL and return readable plain text (HTML tags stripped).",
-            json!({ "url": { "type": "string" } }),
-            &["url"],
-        ),
-        gemini_def(
-            "list_workflows",
-            "List available built-in, global (~/.dingo/workflows), and project (.dingo/workflows) multi-step workflows plus default workflow.",
-            json!({}),
-            &[],
-        ),
-        gemini_def(
-            "create_workflow",
-            "Create or update a declarative multi-step workflow (.dingo/workflows/<name>.toml or global ~/.dingo/workflows/<name>.toml).",
-            json!({
-                "name": { "type": "string" },
-                "description": { "type": "string" },
-                "scope": { "type": "string" },
-                "steps": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "role": { "type": "string" },
-                            "prompt_template": { "type": "string" },
-                            "depends_on": { "type": "array", "items": { "type": "string" } },
-                            "worker": { "type": "string" },
-                            "no_review": { "type": "boolean" },
-                            "isolated": { "type": "boolean" }
-                        },
-                        "required": ["id", "role", "prompt_template"]
-                    }
-                }
-            }),
-            &["name", "description", "steps"],
-        ),
-        gemini_def(
-            "run_workflow",
-            "Execute a named workflow DAG (or the configured/default `egm` workflow when `name` is omitted) wave-by-wave.",
-            json!({
-                "name": { "type": "string" },
-                "task": { "type": "string" }
-            }),
-            &["task"],
-        ),
-        gemini_def(
-            "todo_read",
-            "Read the persistent checklist items for the current session.",
-            json!({}),
-            &[],
-        ),
-        gemini_def(
-            "todo_write",
-            "Create or update the persistent checklist items for the current session.",
-            json!({
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "content": { "type": "string" },
-                            "status": { "type": "string" }
-                        },
-                        "required": ["content", "status"]
-                    }
-                }
-            }),
-            &["items"],
-        ),
-        gemini_def(
-            "memory_search",
-            "Search persistent project memory entries (compact metadata index; use memory_get for full body).",
-            json!({
-                "query": { "type": "string" },
-                "kind": { "type": "string" },
-                "limit": { "type": "integer" }
-            }),
-            &[],
-        ),
-        gemini_def(
-            "memory_get",
-            "Fetch full details of a persistent project memory entry by ID.",
-            json!({
-                "id": { "type": "integer" }
-            }),
-            &["id"],
-        ),
-        gemini_def(
-            "memory_save",
-            "Save a note that future agents and the user will read. Save only what would change how someone works here next time: a decision, a preference, or a trap and how to avoid it. Never save raw error text, tool or run IDs, or a summary of what you did. Pass 'id' to update an existing note instead of adding a near-duplicate.",
-            json!({
-                "id": { "type": "integer" },
-                "title": { "type": "string" },
-                "body": { "type": "string" },
-                "kind": { "type": "string" },
-                "tags": { "type": "array", "items": { "type": "string" } },
-                "files": { "type": "array", "items": { "type": "string" } },
-                "pinned": { "type": "boolean" }
-            }),
-            &["title", "body"],
-        ),
-        gemini_def(
-            "memory_delete",
-            "Delete a stale or incorrect persistent memory entry by ID.",
-            json!({
-                "id": { "type": "integer" }
-            }),
-            &["id"],
-        ),
-        gemini_def(
-            "session_search",
-            "Search past Dingo sessions and their event transcripts via SQLite FTS5 to recall earlier tasks, bugs, or decisions.",
-            json!({
-                "query": { "type": "string" },
-                "limit": { "type": "integer" },
-                "include_snippets": { "type": "boolean" }
-            }),
-            &["query"],
-        ),
-        gemini_def(
-            "list_bots",
-            "List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active versions.",
-            json!({}),
-            &[],
-        ),
-        gemini_def(
-            "delete_bot",
-            DELETE_BOT_DESCRIPTION,
-            json!({"id":{"type":"string"}}),
-            &["id"],
-        ),
-        gemini_def(
-            "save_bot",
-            "Create or update a persistent Dingo bot definition (not a temporary subagent).",
-            json!({
-                "id": { "type": "string" },
-                "name": { "type": "string" },
-                "role": { "type": "string" },
-                "instructions": { "type": "string" },
-                "color": { "type": "string" },
-                "avatar": { "type": "string", "description": "Omit: a new bot gets a random dingo face. Only a value read from list_bots is accepted." },
-                "soul": { "type": "string" },
-                "skills": { "type": "array", "items": { "type": "string" } },
-                "read_only": { "type": "boolean" },
-                "ask": { "type": "boolean" }
-            }),
-            &["id"],
-        ),
-        gemini_def(
-            "list_runs",
-            "List active or recent Dingo sessions (root sessions by default, including legacy Alpha runs).",
-            json!({
-                "status": { "type": "string" },
-                "bot_id": { "type": "string" },
-                "include_subagents": { "type": "boolean" },
-                "limit": { "type": "integer" }
-            }),
-            &[],
-        ),
-        gemini_def(
-            "read_run_logs",
-            "Read metadata and recent event logs for a Dingo session by ID or prefix.",
-            json!({
-                "run_id": { "type": "string" },
-                "limit": { "type": "integer" }
-            }),
-            &["run_id"],
-        ),
-    ].into_iter().chain(crate::store::board::schemas("parameters")).chain(crate::store::decisions::schemas("parameters")).chain([crate::store::routines::schema("parameters")]).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4921,11 +4610,7 @@ mod tests {
 
     #[test]
     fn every_tool_array_schema_declares_items() {
-        for def in gemini_tool_schemas() {
-            let name = def["name"].as_str().unwrap_or("?").to_owned();
-            assert_arrays_have_items(&def, &format!("gemini:{name}"));
-        }
-        for def in anthropic_tool_schemas() {
+        for def in tool_schemas() {
             let name = def["name"].as_str().unwrap_or("?").to_owned();
             assert_arrays_have_items(&def, &format!("anthropic:{name}"));
         }
@@ -5061,21 +4746,6 @@ mod tests {
         let loaded = execute_tool(&dir.0, "load_skill", &json!({ "name": "demo" }));
         assert!(!loaded.is_error);
         assert!(loaded.output.contains("Follow demo steps."));
-    }
-
-    #[test]
-    fn anthropic_and_gemini_schemas_cover_same_tools() {
-        let anthropic_schemas = anthropic_tool_schemas();
-        let anthropic_names: Vec<&str> = anthropic_schemas
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        let gemini_schemas = gemini_tool_schemas();
-        let gemini_names: Vec<&str> = gemini_schemas
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert_eq!(anthropic_names, gemini_names);
     }
 
     #[test]
@@ -5690,7 +5360,7 @@ mod tests {
             role_name: "orchestrator".to_owned(),
             project_root: dir.0.clone(),
             prompt: "coordinate".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
@@ -5721,8 +5391,8 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: dir.0.clone(),
             prompt: "implement feature".to_owned(),
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::OPENCODE,
+            reviewer: Some(ProviderId::CLAUDE),
             status: RunStatus::Queued,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6419,7 +6089,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             role_name: "orchestrator".to_owned(),
             project_root: dir.0.clone(),
             prompt: "top".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
@@ -6643,7 +6313,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             worktree_path: None,
             branch_name: None,
             base_branch: None,
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             merge_policy: crate::workspace::MergePolicy::ManualApproval,
             prompt: "Fix flaky landlock sandbox test".to_owned(),
@@ -7791,7 +7461,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         }
 
         let routing = ChosenRouting::from_input(&chosen).unwrap();
-        assert_eq!(routing.worker, Some(CliKind::Claude));
+        assert_eq!(routing.worker, Some(ProviderId::CLAUDE));
         assert!(!take_allowed_routing("parent", &routing));
         ALLOWED_ROUTINGS
             .lock()

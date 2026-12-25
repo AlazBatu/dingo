@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{adapter_for_with_model_effort, CliKind};
+use crate::adapter::{adapter_for_with_model_effort, ProviderId};
 use crate::config::{
     effort_for_role, load_role_summary, load_run_role_instructions, ProjectConfig, RoleModelConfig,
     VerifyConfig,
@@ -33,7 +33,7 @@ pub struct GoalOptions {
     pub max_iterations: u32,
     pub max_no_progress: u32,
     pub role: String,
-    pub worker: Option<CliKind>,
+    pub worker: Option<ProviderId>,
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -130,7 +130,7 @@ fn resolve_role_with_override(
     config: &ProjectConfig,
     ov: &RoleModelConfig,
     role_name: &str,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     let (mut active_worker, mut active_model) = config.resolve_role(role_name);
     if let Some(w) = ov.worker {
         if w != active_worker && ov.model.is_none() {
@@ -155,9 +155,9 @@ pub fn resolve_goal_backend(
     role_overrides: &HashMap<String, RoleModelConfig>,
     parent_run: Option<&RunRecord>,
     goal_role: &str,
-    explicit_worker: Option<CliKind>,
+    explicit_worker: Option<ProviderId>,
     explicit_model: Option<&str>,
-) -> (CliKind, Option<String>) {
+) -> (ProviderId, Option<String>) {
     let (mut active_worker, mut active_model) = if let Some(parent) = parent_run {
         let (cfg_worker, cfg_model) = config.resolve_role(&parent.role_name);
         let mut w = parent.worker;
@@ -968,7 +968,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "iter".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
@@ -1369,13 +1369,13 @@ mod tests {
         let store = SqliteStore::open(&db_path).expect("open db");
         let mut parent = insert_dummy_run(&store, "parent-orch", None);
         parent.role_name = "orchestrator".to_owned();
-        parent.worker = CliKind::OpenCode;
+        parent.worker = ProviderId::OPENCODE;
 
         let mut config = ProjectConfig::default();
         config.roles.insert(
             "worker".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: Some("sonnet".to_owned()),
                 effort: None,
             },
@@ -1383,7 +1383,7 @@ mod tests {
         config.roles.insert(
             "orchestrator".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::OpenCode),
+                worker: Some(ProviderId::OPENCODE),
                 model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
                 effort: None,
             },
@@ -1393,7 +1393,7 @@ mod tests {
         assert_eq!(
             resolve_goal_backend(&config, &overrides, Some(&parent), "worker", None, None),
             (
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 Some("opencode-go/deepseek-v4.1-flash".to_owned())
             )
         );
@@ -1402,7 +1402,7 @@ mod tests {
         live_overrides.insert(
             "orchestrator".to_owned(),
             RoleModelConfig {
-                worker: Some(CliKind::Agy),
+                worker: Some(ProviderId::AGY),
                 model: Some("gemini-4-neon-high".to_owned()),
                 effort: None,
             },
@@ -1416,7 +1416,7 @@ mod tests {
                 None,
                 None
             ),
-            (CliKind::Agy, Some("gemini-4-neon-high".to_owned()))
+            (ProviderId::AGY, Some("gemini-4-neon-high".to_owned()))
         );
 
         assert_eq!(
@@ -1425,15 +1425,15 @@ mod tests {
                 &live_overrides,
                 Some(&parent),
                 "worker",
-                Some(CliKind::Claude),
+                Some(ProviderId::CLAUDE),
                 None
             ),
-            (CliKind::Claude, None)
+            (ProviderId::CLAUDE, None)
         );
 
         assert_eq!(
             resolve_goal_backend(&config, &live_overrides, None, "worker", None, None),
-            (CliKind::Agy, Some("gemini-4-neon-high".to_owned()))
+            (ProviderId::AGY, Some("gemini-4-neon-high".to_owned()))
         );
     }
 

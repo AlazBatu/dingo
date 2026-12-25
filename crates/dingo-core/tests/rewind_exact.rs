@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
-use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
+use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId};
 use dingo_core::engine::{execute_run, RunOptions, RunProgress, RunStatus};
 use dingo_core::store::{RunRecord, SqliteStore};
 use dingo_core::workspace::MergePolicy;
@@ -386,8 +386,8 @@ struct Agent<'a> {
 }
 
 impl CliAdapter for Agent<'_> {
-    fn kind(&self) -> CliKind {
-        CliKind::OpenCode
+    fn kind(&self) -> ProviderId {
+        ProviderId::OPENCODE
     }
 
     fn run(
@@ -426,7 +426,7 @@ fn run_turn(
         parent_run_id: None,
         role_name: role.to_owned(),
         prompt: "work".to_owned(),
-        worker: CliKind::OpenCode,
+        worker: ProviderId::OPENCODE,
         reviewer: None,
         merge_policy,
         isolated_worktree: false,

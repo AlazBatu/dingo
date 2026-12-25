@@ -16,9 +16,14 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Agent CLIs that must be delegated through `dingo dispatch` inside a run.
-/// Each name is also the `--worker` value that `dingo dispatch` accepts.
-pub const SHIMMED_CLIS: &[&str] = &["claude", "opencode", "agy", "codex"];
+/// The agents that must be started through `dingo dispatch` inside a run.
+fn shimmed() -> impl Iterator<Item = &'static str> {
+    crate::providers::programs().map(|(_, program)| program.binary)
+}
+
+pub fn is_shimmed(name: &str) -> bool {
+    shimmed().any(|binary| binary == name)
+}
 
 /// Marker file that identifies a Dingo shim directory, so binary lookup can skip it.
 const SHIM_MARKER: &str = ".dingo-shims";
@@ -101,7 +106,7 @@ pub fn ensure_shim_dir(data_dir: &Path) -> io::Result<PathBuf> {
         &dir.join(SHIM_MARKER),
         "Dingo CLI shims; see cli_shims.rs\n",
     )?;
-    for name in SHIMMED_CLIS {
+    for name in shimmed() {
         #[cfg(windows)]
         {
             let path = dir.join(format!("{name}.cmd"));
@@ -164,7 +169,7 @@ pub fn path_with_shims(shim_dir: &Path, current: Option<&OsStr>) -> OsString {
 /// Names that already contain a path separator, and names not found, are returned unchanged.
 pub fn resolve_cli_binary(name: &str) -> PathBuf {
     let found = resolve_cli_binary_in(name, std::env::var_os("PATH").as_deref());
-    if found != Path::new(name) || !SHIMMED_CLIS.contains(&name) {
+    if found != Path::new(name) || !is_shimmed(name) {
         return found;
     }
     install_bin_dirs()
@@ -389,7 +394,7 @@ pub fn agent_cli_paths() -> Vec<PathBuf> {
 fn agent_cli_paths_in(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in dirs {
-        for name in SHIMMED_CLIS {
+        for name in shimmed() {
             for candidate_name in cli_name_candidates(name) {
                 let candidate = dir.join(candidate_name);
                 if !is_executable_file(&candidate) {
@@ -681,7 +686,7 @@ mod windows_shim_tests {
             uuid::Uuid::new_v4()
         ));
         let shims = ensure_shim_dir(&dir).expect("ensure shim dir");
-        for name in SHIMMED_CLIS {
+        for name in shimmed() {
             let cmd = shims.join(format!("{name}.cmd"));
             assert!(cmd.is_file(), "missing {}", cmd.display());
             assert!(!shims.join(name).exists());

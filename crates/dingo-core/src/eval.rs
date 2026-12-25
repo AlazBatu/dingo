@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
+use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId};
 use crate::engine::{execute_run, system_prompt_fingerprint, RunOptions, RunStatus};
 use crate::permissions::load_role_permission_policy;
 use crate::store::SqliteStore;
@@ -243,7 +243,7 @@ impl<'a> PromptStabilityProbeAdapter<'a> {
 }
 
 impl CliAdapter for PromptStabilityProbeAdapter<'_> {
-    fn kind(&self) -> CliKind {
+    fn kind(&self) -> ProviderId {
         self.inner.kind()
     }
 
@@ -264,7 +264,7 @@ impl CliAdapter for PromptStabilityProbeAdapter<'_> {
 pub fn run_suite_with_adapter(
     store: &SqliteStore,
     adapter: &dyn CliAdapter,
-    worker_kind: CliKind,
+    worker_kind: ProviderId,
     project_root: &Path,
     data_dir: &Path,
     suite: &EvalSuite,
@@ -326,8 +326,8 @@ mod tests {
     }
 
     impl CliAdapter for ScriptedEvalAdapter {
-        fn kind(&self) -> CliKind {
-            CliKind::OpenCode
+        fn kind(&self) -> ProviderId {
+            ProviderId::OPENCODE
         }
 
         fn run(
@@ -336,7 +336,7 @@ mod tests {
             on_event: &mut dyn FnMut(AgentEvent),
         ) -> Result<(), AdapterError> {
             on_event(AgentEvent::Started {
-                cli: CliKind::OpenCode,
+                cli: ProviderId::OPENCODE,
                 model: Some("eval-mock".to_owned()),
                 session_id: None,
             });
@@ -426,7 +426,7 @@ max_tokens = 10
         };
 
         let report =
-            run_suite_with_adapter(&store, &adapter, CliKind::OpenCode, &repo, &data, &suite)
+            run_suite_with_adapter(&store, &adapter, ProviderId::OPENCODE, &repo, &data, &suite)
                 .expect("run suite");
 
         assert_eq!(report.suite, "smoke");

@@ -383,7 +383,7 @@ fn with_next_step(ctx: &ToolRunContext, output: String) -> String {
             .and_then(|store| store.get_run(&ctx.run_id))
             .is_ok_and(|run| {
                 run.is_some_and(|run| {
-                    run.parent_run_id.is_none() && run.worker == crate::adapter::CliKind::Codex
+                    run.parent_run_id.is_none() && run.worker == crate::adapter::ProviderId::CODEX
                 })
             });
     let next = if ends_turn {
@@ -711,11 +711,11 @@ mod tests {
 
     #[test]
     fn only_a_chat_on_codex_ends_its_turn_while_a_subagent_works() {
-        use crate::adapter::CliKind;
+        use crate::adapter::ProviderId;
         let dir = std::env::temp_dir().join(format!("dingo-st-next-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::store::SqliteStore::open(&dir.join("state.db")).unwrap();
-        let next = |parent: Option<&str>, worker: CliKind, trigger: &str| {
+        let next = |parent: Option<&str>, worker: ProviderId, trigger: &str| {
             let run = crate::store::RunRecord {
                 routing: None,
                 bot_id: None,
@@ -758,12 +758,12 @@ mod tests {
             assert_eq!(answer["child_run_id"], "c");
             answer["next"].as_str().unwrap().to_owned()
         };
-        assert!(next(None, CliKind::Codex, "user").contains("end your turn"));
+        assert!(next(None, ProviderId::CODEX, "user").contains("end your turn"));
         for (parent, worker, trigger) in [
-            (Some("p"), CliKind::Codex, "subagent"),
-            (None, CliKind::Claude, "user"),
-            (None, CliKind::Codex, "room"),
-            (None, CliKind::Codex, "routine"),
+            (Some("p"), ProviderId::CODEX, "subagent"),
+            (None, ProviderId::CLAUDE, "user"),
+            (None, ProviderId::CODEX, "room"),
+            (None, ProviderId::CODEX, "routine"),
         ] {
             let next = next(parent, worker, trigger);
             assert!(next.contains("wait_subagent"), "{worker} {trigger}: {next}");
@@ -787,7 +787,7 @@ mod tests {
             role_name: "orchestrator".into(),
             project_root: dir.clone(),
             prompt: "check bots".into(),
-            worker: crate::adapter::CliKind::OpenCode,
+            worker: crate::adapter::ProviderId::OPENCODE,
             reviewer: None,
             status: crate::engine::RunStatus::Completed,
             merge_policy: crate::workspace::MergePolicy::ManualApproval,

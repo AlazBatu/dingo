@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dingo_core::adapter::CliKind;
+use dingo_core::adapter::ProviderId;
 use dingo_core::engine::RunStatus;
 use dingo_core::permissions::PermissionMode;
 use dingo_core::server::{
@@ -97,7 +97,7 @@ fn completed_auditor_run(repo: &Path) -> RunRecord {
         role_name: "auditor".to_owned(),
         project_root: repo.to_path_buf(),
         prompt: "audit".to_owned(),
-        worker: CliKind::OpenCode,
+        worker: ProviderId::OPENCODE,
         reviewer: None,
         status: RunStatus::Completed,
         merge_policy: MergePolicy::ManualApproval,
@@ -199,7 +199,7 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
         trigger: None,
         project_root: fixture.repo(),
         prompt: "audit".to_owned(),
-        worker: Some(CliKind::OpenCode),
+        worker: Some(ProviderId::OPENCODE),
         reviewer: None,
         no_review: true,
         auto_merge: false,

@@ -8,13 +8,14 @@
 //! The raw key is never written to the chat buffer, the banner or the status
 //! line: only the masked width leaves this module.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::*;
+use dingo_core::providers::{Provider, SignIn};
 
 /// Footer keybindings rendered inside the modal and mirrored in the status bar.
 pub(crate) const LOGIN_FOOTER: &str =
@@ -61,88 +62,14 @@ impl AuthMode {
     }
 }
 
-/// Adapter definition: stable order, label and probe inputs.
-struct ProviderDef {
-    id: &'static str,
-    label: &'static str,
-    mode: AuthMode,
-    binary: Option<&'static str>,
+fn auth_mode(provider: &Provider) -> AuthMode {
+    match provider.sign_in {
+        SignIn::Key(env) => AuthMode::ApiKey(env),
+        SignIn::Server(run) => AuthMode::Local(run),
+        SignIn::Command { run, .. } if provider.program().is_some() => AuthMode::Cli(run),
+        SignIn::Command { run, .. } => AuthMode::OAuth(run),
+    }
 }
-
-const PROVIDERS: &[ProviderDef] = &[
-    ProviderDef {
-        id: "claude",
-        label: "Claude Code CLI",
-        mode: AuthMode::Cli("claude auth login"),
-        binary: Some("claude"),
-    },
-    ProviderDef {
-        id: "claude-oauth",
-        label: "Claude OAuth (subscription)",
-        mode: AuthMode::OAuth("claude auth login"),
-        binary: Some("claude"),
-    },
-    ProviderDef {
-        id: "codex",
-        label: "OpenAI Codex CLI",
-        mode: AuthMode::Cli("codex login"),
-        binary: Some("codex"),
-    },
-    ProviderDef {
-        id: "opencode",
-        label: "OpenCode CLI",
-        mode: AuthMode::Cli("opencode auth login"),
-        binary: Some("opencode"),
-    },
-    ProviderDef {
-        id: "agy",
-        label: "Antigravity CLI",
-        mode: AuthMode::Cli("agy login"),
-        binary: Some("agy"),
-    },
-    ProviderDef {
-        id: "antigravity",
-        label: "Antigravity (Gemini OAuth)",
-        mode: AuthMode::OAuth("agy login"),
-        binary: Some("agy"),
-    },
-    ProviderDef {
-        id: "anthropic",
-        label: "Anthropic Messages API",
-        mode: AuthMode::ApiKey("ANTHROPIC_API_KEY"),
-        binary: None,
-    },
-    ProviderDef {
-        id: "openai",
-        label: "OpenAI API",
-        mode: AuthMode::ApiKey("OPENAI_API_KEY"),
-        binary: None,
-    },
-    ProviderDef {
-        id: "openrouter",
-        label: "OpenRouter API",
-        mode: AuthMode::ApiKey("OPENROUTER_API_KEY"),
-        binary: None,
-    },
-    ProviderDef {
-        id: "deepseek",
-        label: "DeepSeek API",
-        mode: AuthMode::ApiKey("DEEPSEEK_API_KEY"),
-        binary: None,
-    },
-    ProviderDef {
-        id: "refuseless",
-        label: "Refuseless gateway",
-        mode: AuthMode::ApiKey("REFUSELESS_API_KEY"),
-        binary: None,
-    },
-    ProviderDef {
-        id: "ollama",
-        label: "Ollama (local)",
-        mode: AuthMode::Local("ollama serve"),
-        binary: Some("ollama"),
-    },
-];
 
 /// Live probe result for one adapter row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +86,7 @@ impl ProviderStatus {
     /// Command that makes this row ready.
     fn command(&self) -> Option<&'static str> {
         if self.source == Some(NO_MODEL) {
-            return Some(dingo_core::openai_compat::OLLAMA_PULL_COMMAND);
+            return Some(dingo_core::ollama::OLLAMA_PULL_COMMAND);
         }
         self.mode.command()
     }
@@ -210,8 +137,10 @@ pub(crate) struct LoginState {
 impl LoginState {
     /// Probes every adapter. Runs on open and on `r`.
     pub(crate) fn probe() -> Self {
-        let providers: Vec<ProviderStatus> = PROVIDERS.iter().map(probe_provider).collect();
+        let all = dingo_core::providers::all();
+        let providers: Vec<ProviderStatus> = all.into_iter().map(probe_provider).collect();
         let ready = providers.iter().filter(|p| p.connected).count();
+        let count = providers.len();
         Self {
             providers,
             selected: 0,
@@ -219,7 +148,7 @@ impl LoginState {
             key_store: crate::web::key_store(),
             status: format!(
                 "Connections: {ready}/{} ready · Enter to sign in or set a key",
-                PROVIDERS.len()
+                count
             ),
         }
     }
@@ -250,21 +179,16 @@ impl LoginState {
 
     /// Re-probes every adapter in place and keeps the selection stable.
     pub(crate) fn refresh(&mut self) {
-        for (idx, def) in PROVIDERS.iter().enumerate() {
-            if idx < self.providers.len() {
-                self.providers[idx] = probe_provider(def);
-            }
-        }
+        let all = dingo_core::providers::all();
+        self.providers = all.into_iter().map(probe_provider).collect();
         let ready = self.providers.iter().filter(|p| p.connected).count();
         self.status = format!("Refreshed: {ready}/{} ready", self.providers.len());
     }
 
     /// Re-probes only the adapter at `idx` so set/remove updates instantly.
     fn refresh_one(&mut self, idx: usize) {
-        if let Some(def) = PROVIDERS.get(idx) {
-            if let Some(slot) = self.providers.get_mut(idx) {
-                *slot = probe_provider(def);
-            }
+        if let Some(slot) = self.providers.get_mut(idx) {
+            *slot = probe_provider(ProviderId::stored(slot.id).provider());
         }
     }
 
@@ -364,7 +288,7 @@ impl LoginState {
         }
         let idx = self.selected.min(self.providers.len() - 1);
         let id = self.providers[idx].id;
-        match dingo_core::providers::write_provider_api_key(id, &key) {
+        match dingo_core::credentials::write_provider_api_key(id, &key) {
             Ok(()) => {
                 self.key_input = None;
                 self.refresh_one(idx);
@@ -427,7 +351,7 @@ impl LoginState {
             return;
         };
         let bin = command.split_whitespace().next().unwrap_or(command);
-        if !binary_exists(bin) {
+        if dingo_core::cli_shims::resolve_cli_binary(bin) == std::path::Path::new(bin) {
             self.status
                 .push_str(" · binary not found, install it first");
             return;
@@ -450,7 +374,7 @@ impl LoginState {
             self.status = format!("{id} logs in through its CLI — press Enter to copy the command");
             return;
         }
-        match dingo_core::providers::delete_provider_api_key(id) {
+        match dingo_core::credentials::delete_provider_api_key(id) {
             Ok(()) => {
                 self.refresh_one(idx);
                 let still_env = self
@@ -533,49 +457,46 @@ fn masked_len(key: &str) -> String {
 }
 
 /// Probes one adapter: env → key store → OAuth cache → CLI binary → local port.
-fn probe_provider(def: &ProviderDef) -> ProviderStatus {
-    let (source, connected) = match def.mode {
+fn probe_provider(provider: &'static Provider) -> ProviderStatus {
+    let mode = auth_mode(provider);
+    let id = provider.id.name();
+    let (source, connected) = match mode {
         AuthMode::ApiKey(env_var) => {
             let in_env = std::env::var(env_var)
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty());
             if in_env {
                 (Some("Env"), true)
-            } else if dingo_core::providers::read_provider_api_key(def.id).is_some() {
+            } else if dingo_core::credentials::read_provider_api_key(id).is_some() {
                 (Some(STORED_KEY), true)
             } else {
                 (None, false)
             }
         }
-        AuthMode::Cli(_) => {
-            let found = def.binary.is_some_and(binary_exists);
-            (Some(AuthMode::Cli("").source_label()), found)
-        }
+        AuthMode::Cli(_) => (Some(mode.source_label()), provider.is_installed()),
         AuthMode::OAuth(_) => {
-            let creds = match def.id {
-                "claude-oauth" => dingo_core::providers::claude_signed_in(),
+            let creds = match id {
+                "claude-oauth" => dingo_core::credentials::claude_signed_in(),
                 "antigravity" => antigravity_credentials_present(),
                 _ => false,
             };
             (Some(AuthMode::OAuth("").source_label()), creds)
         }
-        AuthMode::Local(_) => match dingo_core::openai_compat::installed_ollama_models() {
+        AuthMode::Local(_) if provider.id != ProviderId::OLLAMA => {
+            (Some(mode.source_label()), provider.probe().available)
+        }
+        AuthMode::Local(_) => match dingo_core::ollama::installed_ollama_models() {
             Some(models) if models.is_empty() => (Some(NO_MODEL), false),
             models => (Some(AuthMode::Local("").source_label()), models.is_some()),
         },
     };
     ProviderStatus {
-        id: def.id,
-        label: def.label,
-        mode: def.mode,
+        id,
+        label: provider.label,
+        mode,
         source,
         connected,
     }
-}
-
-/// `true` when `name` resolves to an executable on PATH or a known install dir.
-fn binary_exists(name: &str) -> bool {
-    dingo_core::cli_shims::resolve_cli_binary(name) != Path::new(name)
 }
 
 fn dingo_home() -> Option<PathBuf> {

@@ -197,7 +197,7 @@ fn resolve_worker_and_model(run: &RunRecord) -> (String, String) {
         .as_ref()
         .and_then(|r| r.worker)
         .unwrap_or(run.worker)
-        .binary_name()
+        .name()
         .to_owned();
     let model = run
         .routing
@@ -254,7 +254,7 @@ fn sort_entries(entries: &mut [AgentPerfEntry]) {
 mod tests {
     use std::path::PathBuf;
 
-    use crate::adapter::CliKind;
+    use crate::adapter::ProviderId;
     use crate::config::RoleModelConfig;
     use crate::workspace::MergePolicy;
 
@@ -269,7 +269,7 @@ mod tests {
     fn make_run(
         id: &str,
         prompt: &str,
-        worker: CliKind,
+        worker: ProviderId,
         model: Option<&str>,
         status: RunStatus,
         created_at_ms: i64,
@@ -328,7 +328,7 @@ mod tests {
             make_run(
                 "r1",
                 "Design the architecture for plugin loading",
-                CliKind::ClaudeOauth,
+                ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
                 RunStatus::Completed,
                 1_000,
@@ -339,7 +339,7 @@ mod tests {
             make_run(
                 "r2",
                 "Review the PR diff for security issues",
-                CliKind::ClaudeOauth,
+                ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
                 RunStatus::ReadyForMerge,
                 2_000,
@@ -350,7 +350,7 @@ mod tests {
             make_run(
                 "r3",
                 "Fix the crash when parsing empty config",
-                CliKind::Agy,
+                ProviderId::AGY,
                 Some("gemini-4-neon-high"),
                 RunStatus::Completed,
                 3_000,
@@ -361,7 +361,7 @@ mod tests {
             make_run(
                 "r4",
                 "Fix typo in README",
-                CliKind::Agy,
+                ProviderId::AGY,
                 Some("gemini-4-neon-high"),
                 RunStatus::Completed,
                 4_000,
@@ -372,7 +372,7 @@ mod tests {
             make_run(
                 "r5",
                 "Add webhook retry backoff logic",
-                CliKind::Agy,
+                ProviderId::AGY,
                 Some("gemini-4-neon-high"),
                 RunStatus::Completed,
                 5_000,
@@ -416,7 +416,7 @@ mod tests {
             make_run(
                 "s1",
                 "Build feature A",
-                CliKind::Claude,
+                ProviderId::CLAUDE,
                 Some("claude-sonnet-5-5"),
                 RunStatus::Completed,
                 0,
@@ -427,7 +427,7 @@ mod tests {
             make_run(
                 "s2",
                 "Build feature B",
-                CliKind::Claude,
+                ProviderId::CLAUDE,
                 Some("claude-sonnet-5-5"),
                 RunStatus::ReadyForMerge,
                 0,
@@ -438,7 +438,7 @@ mod tests {
             make_run(
                 "f1",
                 "Build feature C",
-                CliKind::Claude,
+                ProviderId::CLAUDE,
                 Some("claude-sonnet-5-5"),
                 RunStatus::Failed,
                 0,
@@ -449,7 +449,7 @@ mod tests {
             make_run(
                 "c1",
                 "Build feature D",
-                CliKind::Claude,
+                ProviderId::CLAUDE,
                 Some("claude-sonnet-5-5"),
                 RunStatus::Cancelled,
                 0,
@@ -460,7 +460,7 @@ mod tests {
             make_run(
                 "q1",
                 "Build feature E",
-                CliKind::Claude,
+                ProviderId::CLAUDE,
                 Some("claude-sonnet-5-5"),
                 RunStatus::Running,
                 0,
@@ -486,7 +486,7 @@ mod tests {
             make_run(
                 "o1",
                 "Implement A",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 None,
                 RunStatus::Completed,
                 5_000,
@@ -497,7 +497,7 @@ mod tests {
             make_run(
                 "o2",
                 "Implement B",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 None,
                 RunStatus::Completed,
                 1_000,
@@ -508,7 +508,7 @@ mod tests {
             make_run(
                 "o3",
                 "Implement C",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 None,
                 RunStatus::Completed,
                 1_000,
@@ -527,7 +527,7 @@ mod tests {
             make_run(
                 "e1",
                 "Implement A",
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 Some("deepseek-v4.1-flash"),
                 RunStatus::Completed,
                 0,
@@ -538,7 +538,7 @@ mod tests {
             make_run(
                 "e2",
                 "Implement B",
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 Some("deepseek-v4.1-flash"),
                 RunStatus::Completed,
                 0,
@@ -549,7 +549,7 @@ mod tests {
             make_run(
                 "e3",
                 "Implement C",
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 Some("deepseek-v4.1-flash"),
                 RunStatus::Completed,
                 0,
@@ -560,7 +560,7 @@ mod tests {
             make_run(
                 "e4",
                 "Implement D",
-                CliKind::OpenCode,
+                ProviderId::OPENCODE,
                 Some("deepseek-v4.1-flash"),
                 RunStatus::Completed,
                 0,
@@ -582,7 +582,7 @@ mod tests {
             make_run(
                 "a1",
                 "Implement fast local",
-                CliKind::Ollama,
+                ProviderId::OLLAMA,
                 Some("qwen3-coder-30b"),
                 RunStatus::Completed,
                 0,
@@ -595,7 +595,7 @@ mod tests {
             make_run(
                 "b1",
                 "Implement slow fail",
-                CliKind::ClaudeOauth,
+                ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
                 RunStatus::Failed,
                 0,
@@ -607,7 +607,7 @@ mod tests {
             make_run(
                 "c1",
                 "Implement medium",
-                CliKind::Agy,
+                ProviderId::AGY,
                 Some("gemini-4-neon-high"),
                 RunStatus::Completed,
                 0,
@@ -639,7 +639,7 @@ mod tests {
             make_run(
                 "t1",
                 "Implement X",
-                CliKind::OpenAi,
+                ProviderId::OPENAI,
                 Some("gpt-5"),
                 RunStatus::Completed,
                 0,
@@ -650,7 +650,7 @@ mod tests {
             make_run(
                 "t2",
                 "Implement Y",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 Some("gpt-5"),
                 RunStatus::Completed,
                 0,
@@ -661,7 +661,7 @@ mod tests {
             make_run(
                 "t3",
                 "Implement Z",
-                CliKind::Codex,
+                ProviderId::CODEX,
                 Some("gpt-5"),
                 RunStatus::Completed,
                 0,
@@ -672,7 +672,7 @@ mod tests {
             make_run(
                 "t4",
                 "Implement W",
-                CliKind::OpenRouter,
+                ProviderId::OPENROUTER,
                 Some("gpt-5"),
                 RunStatus::Completed,
                 0,

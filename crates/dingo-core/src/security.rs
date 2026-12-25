@@ -2,8 +2,7 @@
 
 use std::env;
 
-use crate::adapter::CliKind;
-use crate::capabilities::all_cli_kinds;
+use crate::adapter::ProviderId;
 
 /// Safe environment variable names/prefixes forwarded to agent `bash` tool subprocesses.
 const ALLOWED_ENV_EXACT: &[&str] = &[
@@ -203,35 +202,23 @@ fn names_status(text: &str, code: &str) -> bool {
 
 /// The backend an adapter error is about. An adapter names itself before it quotes the
 /// provider, so only the first words count and a model name further on does not.
-fn failed_backend(raw: &str) -> Option<CliKind> {
+fn failed_backend(raw: &str) -> Option<ProviderId> {
     raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .filter(|word| !word.is_empty())
         .take(6)
         .find_map(|word| {
-            all_cli_kinds()
-                .into_iter()
-                .find(|kind| kind.binary_name() == word)
+            let all = crate::providers::all();
+            all.iter().find(|p| p.id.name() == word).map(|p| p.id)
         })
 }
 
 /// How to sign in to `backend` again. Both the terminal UI and the web UI have `/login`.
-fn sign_in_hint(backend: Option<CliKind>) -> String {
+fn sign_in_hint(backend: Option<ProviderId>) -> String {
     let Some(kind) = backend else {
         return "Sign in to this provider again with `/login`, check `dingo doctor`, or switch backend with `/model`.".to_owned();
     };
-    let name = kind.binary_name();
-    let fix = match kind {
-        CliKind::Claude | CliKind::ClaudeOauth => "run `claude auth login`",
-        CliKind::Codex => "run `codex login`",
-        CliKind::OpenCode => "run `opencode auth login`",
-        CliKind::Agy | CliKind::Antigravity => "run `agy login`",
-        CliKind::Anthropic => "set `ANTHROPIC_API_KEY`",
-        CliKind::OpenAi => "set `OPENAI_API_KEY`",
-        CliKind::OpenRouter => "set `OPENROUTER_API_KEY`",
-        CliKind::DeepSeek => "set `DEEPSEEK_API_KEY`",
-        CliKind::Refuseless => "set `REFUSELESS_API_KEY`",
-        CliKind::Ollama => "check who may use the server at `OLLAMA_HOST`",
-    };
+    let name = kind.name();
+    let fix = kind.provider().how_to_sign_in();
     format!("{name} needs a working login: {fix} or open `/login`, check `dingo doctor`, or switch backend with `/model`.")
 }
 
@@ -239,7 +226,7 @@ fn sign_in_hint(backend: Option<CliKind>) -> String {
 pub fn classify_provider_error(raw: &str) -> Option<ProviderErrorHint> {
     let lower = raw.to_ascii_lowercase();
     let backend = failed_backend(&lower);
-    let name = backend.map_or("The provider", CliKind::binary_name);
+    let name = backend.map_or("The provider", ProviderId::name);
     if lower.contains("oauth session expired")
         || lower.contains("failed to authenticate")
         || lower.contains("invalid_grant")

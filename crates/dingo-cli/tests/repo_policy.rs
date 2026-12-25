@@ -1252,7 +1252,7 @@ const LOG_START: &str = "if [ \"$1\" = auth ]; then echo '{\"loggedIn\": true}';
      echo \"content $OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\n";
 
 /// What makes OpenCode ask Dingo before each command, also in a turn that may only read.
-const ASKS: &str = r#""action":"shell","effect":"ask""#;
+const ASKS: &str = r#""action":"*","effect":"ask""#;
 
 /// A CLI that runs `first` and then answers its prompt.
 fn live_cli(name: &str, first: &str) -> String {
@@ -1627,20 +1627,18 @@ fn what_a_repo_denies_opencode_stays_denied_without_an_approval() {
         "---\npermission: read-only\n---\nLook.\n",
     );
     let log = sandbox.turn("opencode").1;
-    let ask =
-        |action: &str| serde_json::json!({"action": action, "resource": "*", "effect": "ask"});
     let expected = [
-        ask("bash"),
-        ask("edit"),
-        ask("shell"),
-        ask("webfetch"),
         rule("*", "*"),
         rule("read", "*.env"),
         rule("shell", "git *"),
         rule("shell", "ls"),
     ];
+    assert!(log.contains(ASKS), "{log}");
+    // Those of Dingo come first, since the last rule that matches wins.
     let mut got = rules(&log).as_array().expect("rules").clone();
-    got.sort_by_key(|rule| (rule["effect"] != "ask", rule.to_string()));
+    let own = got.iter().rposition(|rule| rule["effect"] != "deny");
+    got.drain(..=own.expect("rules of Dingo"));
+    got.sort_by_key(ToString::to_string);
     assert_eq!(got, expected);
 }
 

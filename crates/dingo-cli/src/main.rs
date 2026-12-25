@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use dingo_core::adapter::{
-    adapter_for_with_model_effort, AgentEvent, CliKind, EVENT_SCHEMA_VERSION,
+    adapter_for_with_model_effort, AgentEvent, ProviderId, EVENT_SCHEMA_VERSION,
 };
 use dingo_core::cli_settings;
 use dingo_core::config::EffortLevel;
@@ -309,13 +309,13 @@ enum Commands {
         prompt: Option<String>,
         /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         /// Model name override for the backend.
         #[arg(long)]
         model: Option<String>,
         /// Reviewer CLI backend (defaults to `.dingo/config.toml` or claude).
         #[arg(long)]
-        reviewer: Option<CliKind>,
+        reviewer: Option<ProviderId>,
         /// Skip the reviewer step after verification.
         #[arg(long)]
         no_review: bool,
@@ -398,7 +398,7 @@ enum Commands {
         prompt: String,
         /// Comma-separated list of backends (e.g. `claude,opencode`).
         #[arg(long, value_delimiter = ',')]
-        workers: Vec<CliKind>,
+        workers: Vec<ProviderId>,
         /// Skip the reviewer step for comparison runs.
         #[arg(long)]
         no_review: bool,
@@ -415,7 +415,7 @@ enum Commands {
         parent: Option<String>,
         /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         /// Model name override for the dispatched run.
         #[arg(long)]
         model: Option<String>,
@@ -606,7 +606,7 @@ enum Commands {
         parent: Option<String>,
         /// Optional backend override (defaults to active/parent session or role config).
         #[arg(long)]
-        worker: Option<CliKind>,
+        worker: Option<ProviderId>,
         /// Optional explicit model override.
         #[arg(long)]
         model: Option<String>,
@@ -634,7 +634,7 @@ enum Commands {
     Models {
         /// Filter to a single backend (`antigravity`/`gemini`, `claude-oauth`, `claude`, `opencode`, `agy`).
         #[arg(long)]
-        backend: Option<CliKind>,
+        backend: Option<ProviderId>,
         /// Emit a machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -774,7 +774,7 @@ struct RoleMutationArgs {
     instructions: Option<String>,
     /// Optional backend override for this role.
     #[arg(long)]
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     /// Optional model override for this role.
     #[arg(long)]
     model: Option<String>,
@@ -1897,9 +1897,9 @@ fn handle_run(
     cwd: &Path,
     data_dir: &Path,
     prompt_arg: Option<String>,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<String>,
-    reviewer: Option<CliKind>,
+    reviewer: Option<ProviderId>,
     no_review: bool,
     no_tui: bool,
     auto_merge: bool,
@@ -2353,7 +2353,7 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
             short_id,
             callsign,
             run.status.as_str(),
-            run.worker.binary_name(),
+            run.worker.name(),
             branch,
             tokens,
             cache,
@@ -2613,12 +2613,12 @@ fn handle_compare(
     cwd: &Path,
     data_dir: &Path,
     prompt: String,
-    workers: Vec<CliKind>,
+    workers: Vec<ProviderId>,
     no_review: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let backends = if workers.is_empty() {
-        vec![CliKind::Claude, CliKind::OpenCode]
+        vec![ProviderId::CLAUDE, ProviderId::OPENCODE]
     } else {
         workers
     };
@@ -2780,7 +2780,7 @@ fn handle_dispatch(
     data_dir: &Path,
     prompt: String,
     parent: Option<String>,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<String>,
     role: Option<String>,
     no_review: bool,
@@ -2808,7 +2808,7 @@ fn handle_dispatch_with_soul(
     data_dir: &Path,
     prompt: String,
     parent: Option<String>,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<String>,
     role: Option<String>,
     soul: Option<String>,
@@ -4769,7 +4769,7 @@ fn handle_goal(
     allow_no_verify: bool,
     max_iter: u32,
     parent: Option<String>,
-    worker: Option<CliKind>,
+    worker: Option<ProviderId>,
     model: Option<String>,
     json_output: bool,
 ) -> Result<ExitCode, String> {
@@ -5385,23 +5385,15 @@ fn handle_quota(data_dir: &Path, json: bool) -> Result<ExitCode, String> {
 
 fn handle_models(
     data_dir: &Path,
-    backend: Option<CliKind>,
+    backend: Option<ProviderId>,
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let snapshot = collect_quota_snapshot(&store);
+    // Claude's subscription shares its limits with Claude Code.
     let wanted_provider = backend.map(|k| match k {
-        CliKind::Antigravity => "antigravity",
-        CliKind::Claude | CliKind::ClaudeOauth => "claude",
-        CliKind::OpenCode => "opencode",
-        CliKind::Agy => "agy",
-        CliKind::OpenAi => "openai",
-        CliKind::OpenRouter => "openrouter",
-        CliKind::DeepSeek => "deepseek",
-        CliKind::Ollama => "ollama",
-        CliKind::Anthropic => "anthropic",
-        CliKind::Refuseless => "refuseless",
-        CliKind::Codex => "codex",
+        ProviderId::CLAUDE_OAUTH => "claude",
+        other => other.name(),
     });
 
     let providers: Vec<_> = snapshot
@@ -7077,7 +7069,7 @@ mod tests {
                 max_iter: 4,
                 verify: Some(_),
                 allow_no_verify: false,
-                worker: Some(CliKind::OpenCode),
+                worker: Some(ProviderId::OPENCODE),
                 model: Some(_),
                 ..
             })
@@ -7154,7 +7146,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Models {
-                backend: Some(CliKind::Antigravity),
+                backend: Some(ProviderId::ANTIGRAVITY),
                 ..
             })
         ));
@@ -7216,7 +7208,7 @@ mod tests {
             run_id: "run-1".to_owned(),
             parent_run_id: None,
             role_name: "worker".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             prompt: "do work".to_owned(),
             name: Some("Atlas".to_owned()),
@@ -7272,7 +7264,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: std::path::PathBuf::from("/tmp/project"),
             prompt: "task".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
@@ -7419,7 +7411,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: std::path::PathBuf::from("/tmp/project"),
             prompt: "task".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,

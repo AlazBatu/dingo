@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dingo_core::adapter::{AgentEvent, CliKind};
+use dingo_core::adapter::{AgentEvent, ProviderId};
 use dingo_core::clock::now_ms;
 use dingo_core::config::{discover_roles, EffortLevel, ProjectConfig};
 use dingo_core::cost::{build_cost_dashboard, estimate_run_cost, PricingSource};
@@ -46,6 +46,7 @@ use dingo_core::mcp::{
 use dingo_core::model_catalog::{self, ModelInfo};
 use dingo_core::perf_score::build_perf_report;
 use dingo_core::permissions::{ApprovalRequest, PermissionMode};
+use dingo_core::providers::{Facts, Provider, SignIn};
 use dingo_core::retrospective::{
     format_retrospective_memory, generate_retrospective, RetrospectiveProposal,
 };
@@ -1939,7 +1940,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
             if let Ok(run) = resolve_run(data_dir, &req.run_id) {
                 item["owner"] = serde_json::json!({
                     "name": run.display_name(), "project_root": run.project_root,
-                    "role": run.role_name, "worker": run.worker.binary_name()
+                    "role": run.role_name, "worker": run.worker.name()
                 });
             }
             item
@@ -1961,7 +1962,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
                     if let Ok(run) = resolve_run(data_dir, &req.run_id) {
                         item["owner"] = serde_json::json!({
                             "name": run.display_name(), "project_root": run.project_root,
-                            "role": run.role_name, "worker": run.worker.binary_name()
+                            "role": run.role_name, "worker": run.worker.name()
                         });
                     }
                     item
@@ -2008,7 +2009,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
             serde_json::json!({
                 "name": r.name,
                 "description": r.description,
-                "worker": r.worker.map(|w| w.binary_name()),
+                "worker": r.worker.map(|w| w.name()),
                 "model": r.model,
             })
         })
@@ -2028,23 +2029,21 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         })
         .collect();
 
-    let workers = [
-        CliKind::Claude,
-        CliKind::ClaudeOauth,
-        CliKind::Agy,
-        CliKind::Antigravity,
-        CliKind::Codex,
-        CliKind::OpenCode,
-        CliKind::Refuseless,
-        CliKind::Anthropic,
-        CliKind::OpenAi,
-        CliKind::OpenRouter,
-        CliKind::DeepSeek,
-        CliKind::Ollama,
-    ]
-    .iter()
-    .map(|w| w.binary_name())
-    .collect::<Vec<_>>();
+    let providers = dingo_core::providers::all();
+    let workers: Vec<&str> = providers.iter().map(|p| p.id.name()).collect();
+    let provider_names: Vec<serde_json::Value> = providers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "label": p.label,
+                "env_var": p.key_env(),
+                "same_as": same_account(p),
+                "hears": hears_while_it_works(p),
+            })
+        })
+        .collect();
 
     let skills: Vec<serde_json::Value> = dingo_core::skills::discover_skills(&project_root)
         .into_iter()
@@ -2074,7 +2073,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         role_routing.insert(
             role_name.to_owned(),
             serde_json::json!({
-                "worker": rw.binary_name(),
+                "worker": rw.name(),
                 "model": rm,
                 "effort": eff,
             }),
@@ -2095,7 +2094,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         "cwd_is_home": is_home(&project_root),
         "cwd": project_root,
         "daemon_running": is_daemon_running(data_dir),
-        "default_worker": default_worker.binary_name(),
+        "default_worker": default_worker.name(),
         "recommended_worker": recommended_worker,
         "default_model": default_model,
         "role_routing": role_routing,
@@ -2107,7 +2106,8 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         "skills": skills,
         "souls": souls,
         "permission_modes": ["auto", "ask", "read-only"],
-        "provider_modes": dingo_core::provider_modes::overview(data_dir),
+        "provider_names": provider_names,
+        "provider_modes": dingo_core::providers::modes::overview(data_dir),
         "effort_levels": ["low", "medium", "high", "xhigh"],
         "key_store": key_store(),
     })
@@ -2174,14 +2174,7 @@ fn read_codex_configured_model() -> Option<String> {
 /// that a key has to come from an environment variable; every system has a store now.
 pub(crate) fn key_store() -> Option<&'static str> {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    Some(NAME.get_or_init(dingo_core::providers::key_store_name))
-}
-
-fn env_or_keychain(env_var: &str, provider: &str) -> bool {
-    let in_env = std::env::var(env_var)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    in_env || dingo_core::providers::read_provider_api_key(provider).is_some()
+    Some(NAME.get_or_init(dingo_core::credentials::key_store_name))
 }
 
 fn dedup_models(mut list: Vec<String>) -> Vec<String> {
@@ -2193,115 +2186,49 @@ fn dedup_models(mut list: Vec<String>) -> Vec<String> {
     list
 }
 
-/// Models to offer for `provider` when its live probe returned none.
-fn known_models_for(provider: &str) -> Vec<String> {
-    if matches!(provider, "claude" | "claude-oauth" | "anthropic") {
-        return model_catalog::claude_model_ids();
-    }
-    if let ("codex", Some(cached)) = (provider, model_catalog::codex_model_ids()) {
-        return cached;
-    }
-    let slice: &[&str] = match provider {
-        "codex" | "openai" => &["gpt-6.3-astra", "gpt-6-luna", "gpt-5.4", "o3", "o4-mini"],
-        "agy" => &[
-            "gemini-4-neon-high",
-            "gemini-4-neon-xhigh",
-            "gemini-4-carbon-high",
-            "gemini-4-hydrogen-high",
-            "claude-opus-5-5-high",
-        ],
-        "antigravity" => &[
-            "gemini-3.8-flash-tiered",
-            "gemini-3.5-flash-lite",
-            "gemini-3-pro-high",
-        ],
-        "opencode" => &[
-            "opencode-go/claude-haiku-5-5",
-            "opencode-go/gpt-6-luna",
-            "opencode-go/gemini-4-argon",
-            "opencode-go/deepseek-v4-pro",
-        ],
-        "openrouter" => &[
-            "anthropic/claude-sonnet-5-5",
-            "openai/gpt-6.3-astra",
-            "google/gemini-3-pro",
-            "deepseek/deepseek-v4-pro",
-        ],
-        "deepseek" => &["deepseek-reasoner", "deepseek-chat"],
-        "refuseless" => &[
-            "deepseek-v4.1-flash-abliterated-fast",
-            "deepseek-v4.1-flash-abliterated",
-            "deepseek-v4.1-flash-fast",
-            "kimi-k3.1-pro-abliterated",
-            "kimi-k3.1-pro",
-            "kimi-3.1-pro-fast",
-            "glm-5.3-abliterated",
-            "glm-5.3-flash-abliterated",
-            "qwen4-35b-abliterated",
-            "qwen4-35b",
-            "minimax-m3.1-flash",
-            "ergo-1.0",
-        ],
-        _ => &[],
+/// The provider that stands for the same account, when this is a second way to it.
+fn same_account(provider: &Provider) -> Option<ProviderId> {
+    let tool = provider.tool().filter(|_| provider.api().is_some())?;
+    dingo_core::providers::of_program(tool).map(|(first, _)| first.id)
+}
+
+/// Whether an agent at work gets a message at its next step. The others get it after their turn.
+fn hears_while_it_works(provider: &Provider) -> bool {
+    provider.api().is_some()
+        || [ProviderId::CLAUDE, ProviderId::CODEX, ProviderId::OPENCODE].contains(&provider.id)
+}
+
+/// Models to offer for `provider` while it has not listed its own.
+pub(crate) fn known_models(provider: &Provider) -> Vec<String> {
+    let cached = match provider.facts {
+        Facts::Claude => Some(model_catalog::claude_model_ids()),
+        Facts::Codex => model_catalog::codex_model_ids(),
+        _ => None,
     };
-    slice.iter().map(|s| (*s).to_owned()).collect()
+    cached.unwrap_or_else(|| provider.models.iter().map(|m| (*m).to_owned()).collect())
 }
 
-/// Authentication mechanism used by a provider entry.
-fn provider_auth_kind(provider: &str) -> &'static str {
-    match provider {
-        "claude" | "codex" | "opencode" | "agy" => "cli_oauth",
-        "claude-oauth" | "antigravity" => "oauth",
-        "anthropic" | "openai" | "openrouter" | "deepseek" | "refuseless" => "api_key",
-        "ollama" => "local",
-        _ => "none",
-    }
+/// The provider that takes an API key under this name.
+pub(crate) fn key_provider(name: &str) -> Result<&'static Provider, String> {
+    let name = name.trim();
+    let named = name.parse::<ProviderId>().ok().map(ProviderId::provider);
+    named.filter(|p| p.key_env().is_some()).ok_or_else(|| {
+        let known: Vec<&str> = dingo_core::providers::with_key()
+            .map(|(p, _)| p.id.name())
+            .collect();
+        format!(
+            "unknown API key provider '{name}' (supported: {})",
+            known.join(", ")
+        )
+    })
 }
 
-/// Environment variable carrying the provider API key, when one exists.
-fn provider_env_var(provider: &str) -> Option<&'static str> {
-    match provider {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        "openrouter" => Some("OPENROUTER_API_KEY"),
-        "deepseek" => Some("DEEPSEEK_API_KEY"),
-        "refuseless" => Some("REFUSELESS_API_KEY"),
-        _ => None,
-    }
-}
-
-/// Command a user runs to authenticate or start the provider.
-fn provider_login_command(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" | "claude-oauth" => Some("claude auth login"),
-        "codex" => Some("codex login"),
-        "opencode" => Some("opencode auth login"),
-        "agy" | "antigravity" => Some("agy login"),
-        "ollama" => Some("ollama serve"),
-        _ => None,
-    }
-}
-
-/// Binary that performs the login flow, reported via `cli_installed`.
-fn provider_login_binary(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" | "claude-oauth" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "agy" | "antigravity" => Some("agy"),
-        _ => None,
-    }
-}
-
-/// Official page that says how to install the program behind `provider`.
-fn provider_install_url(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" | "claude-oauth" => Some("https://code.claude.com/docs/en/setup"),
-        "codex" => Some("https://developers.openai.com/codex/cli"),
-        "opencode" => Some("https://opencode.ai/docs/"),
-        "agy" | "antigravity" => Some("https://antigravity.google/docs/install/?tab=cli"),
-        "ollama" => Some("https://ollama.com/download"),
-        _ => None,
+fn auth_kind(provider: &Provider) -> &'static str {
+    match provider.sign_in {
+        SignIn::Key(_) => "api_key",
+        SignIn::Server(_) => "local",
+        SignIn::Command { .. } if provider.program().is_some() => "cli_oauth",
+        SignIn::Command { .. } => "oauth",
     }
 }
 
@@ -2323,7 +2250,7 @@ fn api_key_auth_source(env_var: &str, provider: &str) -> &'static str {
     let in_env = std::env::var(env_var)
         .ok()
         .is_some_and(|v| !v.trim().is_empty());
-    let in_keychain = dingo_core::providers::read_provider_api_key(provider).is_some();
+    let in_keychain = dingo_core::credentials::read_provider_api_key(provider).is_some();
     match (in_env, in_keychain) {
         (true, true) => "env+keychain",
         (true, false) => "env",
@@ -2346,8 +2273,8 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
     let has_claude_creds = home
         .as_ref()
         .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file())
-        || dingo_core::providers::claude_signed_in();
-    let has_antigravity_creds = dingo_core::providers::resolve_antigravity_token().is_ok();
+        || dingo_core::credentials::claude_signed_in();
+    let has_antigravity_creds = dingo_core::credentials::resolve_antigravity_token().is_ok();
     let has_codex_auth_file = home
         .as_ref()
         .is_some_and(|h| h.join(".codex").join("auth.json").is_file());
@@ -2357,7 +2284,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
             .is_some_and(|v| !v.trim().is_empty());
     let codex_cfg_model = read_codex_configured_model();
 
-    let ollama_models = dingo_core::openai_compat::installed_ollama_models();
+    let ollama_models = dingo_core::ollama::installed_ollama_models();
     let ollama_empty = ollama_models.as_ref().is_some_and(Vec::is_empty);
 
     let live_name = |provider_key: &str, model: &str| -> Option<String> {
@@ -2373,159 +2300,97 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
             .unwrap_or_default()
     };
 
-    let agy_live = live_models("agy");
-    let opencode_live = live_models("opencode");
-    let antigravity_live = live_models("antigravity");
-
-    let specs: &[(&str, &str)] = &[
-        ("claude", "Claude Code CLI"),
-        ("claude-oauth", "Claude OAuth"),
-        ("codex", "Codex CLI"),
-        ("opencode", "OpenCode CLI"),
-        ("agy", "Antigravity CLI"),
-        ("antigravity", "Antigravity OAuth"),
-        ("anthropic", "Anthropic API"),
-        ("openai", "OpenAI API"),
-        ("openrouter", "OpenRouter"),
-        ("deepseek", "DeepSeek API"),
-        ("refuseless", "Refuseless"),
-        ("ollama", "Ollama Local"),
-    ];
-
-    let mut entries = Vec::with_capacity(specs.len());
-    for (id, label) in specs {
-        let (mut available, mut status, mut models, is_live, mut auth_source) = match *id {
-            "claude" => {
-                let cli = binary_on_path("claude");
-                let ok =
-                    cli && (has_claude_creds || env_or_keychain("ANTHROPIC_API_KEY", "anthropic"));
-                let st = if ok {
-                    "Logged in · CLI ready"
-                } else if cli {
-                    "Installed, not signed in"
-                } else {
-                    "Not installed"
-                };
-                let src = if has_claude_creds {
-                    "cli"
-                } else {
-                    api_key_auth_source("ANTHROPIC_API_KEY", "anthropic")
-                };
-                (ok, st.to_owned(), known_models_for("claude"), false, src)
+    let mut entries = Vec::new();
+    for provider in dingo_core::providers::all() {
+        let id = provider.id.name();
+        let installed = provider.is_installed();
+        let listed = live_models(id);
+        let mut own = Vec::new();
+        // Where the login comes from, or `none`.
+        let mut auth_source = match (provider.id, provider.sign_in) {
+            (ProviderId::CLAUDE, _) if has_claude_creds => "cli",
+            (ProviderId::CLAUDE, _) => api_key_auth_source("ANTHROPIC_API_KEY", "anthropic"),
+            (ProviderId::CODEX, _) if has_codex_auth_file => "cli",
+            (ProviderId::CODEX, _) => api_key_auth_source("OPENAI_API_KEY", "openai"),
+            (_, SignIn::Key(env)) => api_key_auth_source(env, id),
+            (_, SignIn::Command { .. }) if provider.program().is_some() && installed => "cli",
+            (_, SignIn::Command { .. }) => "none",
+            (_, SignIn::Server(_)) => "local",
+        };
+        let (mut available, mut status) = match (provider.id, provider.sign_in) {
+            (ProviderId::OLLAMA, _) => {
+                let (ok, status, models) = ollama_state(ollama_models.clone());
+                own = models;
+                (ok, status)
             }
-            "claude-oauth" => {
-                let st = if has_claude_creds {
-                    "Logged in · OAuth"
-                } else {
-                    "Not logged in"
-                };
-                (
-                    has_claude_creds,
-                    st.to_owned(),
-                    known_models_for("claude-oauth"),
-                    false,
-                    if has_claude_creds { "oauth" } else { "none" },
-                )
-            }
-            "codex" => {
-                let cli = binary_on_path("codex");
-                let ok = cli && has_codex_auth;
-                let mut ms = Vec::new();
-                if let Some(ref m) = codex_cfg_model {
-                    ms.push(m.clone());
-                }
-                ms.extend(known_models_for("codex"));
-                let st = match (ok, codex_cfg_model.as_deref()) {
-                    (true, Some(m)) => format!("Logged in · {m}"),
-                    (true, None) => "Logged in · CLI ready".to_owned(),
-                    (false, _) if cli => "Installed, not signed in".to_owned(),
-                    _ => "Not installed".to_owned(),
-                };
-                let src = if has_codex_auth_file {
-                    "cli"
-                } else {
-                    api_key_auth_source("OPENAI_API_KEY", "openai")
-                };
-                (ok, st, ms, ok && codex_cfg_model.is_some(), src)
-            }
-            "opencode" => {
-                let cli = binary_on_path("opencode");
-                let ok = cli && !opencode_live.is_empty();
-                let st = if ok {
-                    format!("Live · {} models", opencode_live.len())
-                } else if cli {
-                    "Installed, no models yet".to_owned()
-                } else {
-                    "Not installed".to_owned()
-                };
-                let ms = if ok {
-                    opencode_live.clone()
-                } else {
-                    known_models_for("opencode")
-                };
-                (ok, st, ms, ok, if cli { "cli" } else { "none" })
-            }
-            "agy" => {
-                let cli = binary_on_path("agy");
-                let ok = cli && (!agy_live.is_empty() || has_antigravity_creds);
-                let live = ok && !agy_live.is_empty();
-                let st = if live {
-                    format!("Live · {} models", agy_live.len())
-                } else if ok {
-                    "Logged in · CLI ready".to_owned()
-                } else if cli {
-                    "Installed, not signed in".to_owned()
-                } else {
-                    "Not installed".to_owned()
-                };
-                let ms = if live {
-                    agy_live.clone()
-                } else {
-                    known_models_for("agy")
-                };
-                (ok, st, ms, live, if cli { "cli" } else { "none" })
-            }
-            "antigravity" => {
-                let ok = has_antigravity_creds;
-                let live = ok && !antigravity_live.is_empty();
-                let st = if live {
-                    format!("Live · {} models", antigravity_live.len())
-                } else if ok {
-                    "Logged in · OAuth".to_owned()
-                } else {
-                    "Not logged in".to_owned()
-                };
-                let ms = if live {
-                    antigravity_live.clone()
-                } else {
-                    known_models_for("antigravity")
-                };
-                (ok, st, ms, live, if ok { "oauth" } else { "none" })
-            }
-            "anthropic" | "openai" | "openrouter" | "deepseek" | "refuseless" => {
-                let env_var = match *id {
-                    "anthropic" => "ANTHROPIC_API_KEY",
-                    "openai" => "OPENAI_API_KEY",
-                    "openrouter" => "OPENROUTER_API_KEY",
-                    "deepseek" => "DEEPSEEK_API_KEY",
-                    _ => "REFUSELESS_API_KEY",
-                };
-                let ok = env_or_keychain(env_var, id);
+            (_, SignIn::Key(_)) => {
+                let ok = auth_source != "none";
                 (
                     ok,
                     if ok { "API key set" } else { "API key missing" }.to_owned(),
-                    known_models_for(id),
-                    false,
-                    api_key_auth_source(env_var, id),
                 )
             }
-            "ollama" => {
-                let (ok, st, ms) = ollama_state(ollama_models.clone());
-                (ok, st, ms, ok, if ok { "local" } else { "none" })
+            (_, SignIn::Server(_)) => {
+                let probe = provider.probe();
+                (probe.available, probe.status)
             }
-            _ => (false, "Unavailable".to_owned(), Vec::new(), false, "none"),
+            (_, SignIn::Command { .. }) if provider.program().is_some() => {
+                let signed_in = match provider.id {
+                    ProviderId::CLAUDE => auth_source != "none",
+                    ProviderId::CODEX => has_codex_auth,
+                    ProviderId::OPENCODE => !listed.is_empty(),
+                    ProviderId::AGY => !listed.is_empty() || has_antigravity_creds,
+                    // Only the program knows, and says so when it starts.
+                    _ => true,
+                };
+                let status = match (installed, signed_in) {
+                    (false, _) => "Not installed".to_owned(),
+                    (true, false) if provider.id == ProviderId::OPENCODE => {
+                        "Installed, no models yet".to_owned()
+                    }
+                    (true, false) => "Installed, not signed in".to_owned(),
+                    (true, true) if !listed.is_empty() => format!("Live · {} models", listed.len()),
+                    (true, true) => "Logged in · CLI ready".to_owned(),
+                };
+                (installed && signed_in, status)
+            }
+            (_, SignIn::Command { .. }) => {
+                let ok = match provider.id {
+                    ProviderId::CLAUDE_OAUTH => has_claude_creds,
+                    _ => has_antigravity_creds,
+                };
+                if ok {
+                    auth_source = "oauth";
+                }
+                let status = match ok {
+                    true if !listed.is_empty() => format!("Live · {} models", listed.len()),
+                    true => "Logged in · OAuth".to_owned(),
+                    false => "Not logged in".to_owned(),
+                };
+                (ok, status)
+            }
         };
-        if *id == "openai" {
+        if !available && matches!(provider.sign_in, SignIn::Server(_)) {
+            auth_source = "none";
+        }
+        let mut is_live = available && (!listed.is_empty() || !own.is_empty());
+        if provider.id == ProviderId::CODEX && available {
+            if let Some(model) = &codex_cfg_model {
+                status = format!("Logged in · {model}");
+                is_live = true;
+            }
+        }
+        let mut models = match (available, listed.is_empty(), own.is_empty()) {
+            (true, false, _) => listed,
+            (_, _, false) => own,
+            _ => {
+                let set = codex_cfg_model
+                    .clone()
+                    .filter(|_| provider.id == ProviderId::CODEX);
+                set.into_iter().chain(known_models(provider)).collect()
+            }
+        };
+        if provider.id == ProviderId::OPENAI {
             if let Ok(profiles) =
                 crate::open_store(data_dir).and_then(|db| db.endpoints().map_err(|e| e.to_string()))
             {
@@ -2546,10 +2411,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
         let model_info: BTreeMap<&str, ModelInfo> = models
             .iter()
             .filter_map(|model| {
-                let known = id
-                    .parse()
-                    .ok()
-                    .and_then(|kind| model_catalog::model_info(kind, model));
+                let known = model_catalog::model_info(provider.id, model);
                 let name = live_name(id, model);
                 if known.is_none() && name.is_none() {
                     return None;
@@ -2559,55 +2421,40 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
                 Some((model.as_str(), info))
             })
             .collect();
-        let resolved_cli = provider_login_binary(id).and_then(|bin| {
+        let resolved_cli = provider.tool().and_then(|bin| {
             let path = dingo_core::cli_shims::resolve_cli_binary(bin);
             (path != Path::new(bin)).then(|| path.display().to_string())
         });
-        let cli_installed = provider_login_binary(id).map(|_| resolved_cli.is_some());
+        let cli_installed = provider.tool().map(|_| resolved_cli.is_some());
         // A server that runs without a model needs the model, not a second server.
-        let login_command = if *id == "ollama" && ollama_empty {
-            Some(dingo_core::openai_compat::OLLAMA_PULL_COMMAND)
+        let login_command = if provider.id == ProviderId::OLLAMA && ollama_empty {
+            Some(dingo_core::ollama::OLLAMA_PULL_COMMAND)
         } else {
-            provider_login_command(id)
+            provider.sign_in_command()
         };
         entries.push(serde_json::json!({
             "id": id,
-            "label": label,
+            "name": provider.name,
+            "label": provider.label,
+            "about": provider.about,
             "available": available,
             "status": status,
             "live": is_live,
             "models": models,
             "model_info": model_info,
-            "auth_kind": provider_auth_kind(id),
+            "auth_kind": auth_kind(provider),
             "auth_source": auth_source,
             "cli_installed": cli_installed,
             "cli_path": resolved_cli,
-            "env_var": provider_env_var(id),
+            "env_var": provider.key_env(),
             "login_command": login_command,
-            "install_url": provider_install_url(id),
+            "install_url": provider.install_url,
         }));
     }
 
-    const RECOMMENDED_ORDER: &[&str] = &[
-        "claude",
-        "codex",
-        "opencode",
-        "agy",
-        "claude-oauth",
-        "antigravity",
-        "anthropic",
-        "openai",
-        "openrouter",
-        "deepseek",
-        "refuseless",
-        "ollama",
-    ];
-    let recommended_worker = RECOMMENDED_ORDER.iter().find_map(|candidate| {
-        entries.iter().find_map(|entry| {
-            (entry["id"].as_str() == Some(*candidate) && entry["available"].as_bool() == Some(true))
-                .then(|| (*candidate).to_owned())
-        })
-    });
+    // The list begins with what Dingo recommends.
+    let ready = entries.iter().find(|entry| entry["available"] == true);
+    let recommended_worker = ready.map(|entry| entry["id"].clone());
     let ready_count = entries
         .iter()
         .filter(|entry| entry["available"].as_bool() == Some(true))
@@ -2640,8 +2487,8 @@ fn api_providers(data_dir: &Path, query: &str) -> String {
     payload.to_string()
 }
 
-/// Reads and normalizes the `provider` field from a JSON POST body.
-fn provider_id_from_body(body: &str) -> Result<String, (u16, String)> {
+/// The provider that a JSON POST body names.
+fn provider_from_body(body: &str) -> Result<&'static Provider, (u16, String)> {
     let val = parse_json_body(body)?;
     let id = val
         .get("provider")
@@ -2652,7 +2499,8 @@ fn provider_id_from_body(body: &str) -> Result<String, (u16, String)> {
     if id.is_empty() {
         return Err((400, json_error("provider is required")));
     }
-    Ok(id)
+    let known = id.parse::<ProviderId>().map(ProviderId::provider);
+    known.map_err(|_| (400, json_error(&format!("unknown provider '{id}'"))))
 }
 
 fn provider_entry_from_catalog(
@@ -2674,16 +2522,20 @@ fn apple_script_literal(value: &str) -> String {
 
 /// POST /api/providers/verify — re-probes a single provider and refreshes the cache.
 fn api_verify_provider(data_dir: &Path, body: &str) -> (u16, String) {
-    let provider = match provider_id_from_body(body) {
-        Ok(id) => id,
+    let provider = match provider_from_body(body) {
+        Ok(provider) => provider.id,
         Err(err) => return err,
     };
-    if provider_auth_kind(&provider) == "none" {
-        return (400, json_error("unknown provider"));
-    }
-    let live = matches!(provider.as_str(), "antigravity" | "agy" | "opencode");
+    // These list their models only when asked, which takes a moment.
+    let live = [
+        ProviderId::ANTIGRAVITY,
+        ProviderId::AGY,
+        ProviderId::OPENCODE,
+    ]
+    .contains(&provider);
+    let provider = provider.name();
     let mut payload = provider_catalog(data_dir, live);
-    let Some(entry) = provider_entry_from_catalog(&payload, &provider) else {
+    let Some(entry) = provider_entry_from_catalog(&payload, provider) else {
         return (400, json_error("unknown provider"));
     };
     // Preserve previously discovered models for unrelated backends.
@@ -2720,52 +2572,34 @@ fn api_verify_provider(data_dir: &Path, body: &str) -> (u16, String) {
 
 /// POST /api/providers/login — launches the provider's login/start flow when possible.
 fn api_provider_login(_data_dir: &Path, body: &str) -> (u16, String) {
-    let provider = match provider_id_from_body(body) {
-        Ok(id) => id,
+    let provider = match provider_from_body(body) {
+        Ok(provider) => provider,
         Err(err) => return err,
     };
     invalidate_provider_cache();
-    if provider_auth_kind(&provider) == "none" {
-        return (400, json_error(&format!("unknown provider '{provider}'")));
-    }
-    match provider_auth_kind(&provider) {
-        "api_key" => {
+    let (bin, command) = match provider.sign_in {
+        SignIn::Key(_) => {
             return (
                 400,
                 json_error("use /api/keys to set an API key for this provider"),
             );
         }
-        "local" => {
+        SignIn::Server(command) => {
             return (
                 200,
                 serde_json::json!({
                     "ok": true,
                     "launched": false,
-                    "command": "ollama serve",
-                    "message": "Start the Ollama app or run this command, then choose Check again.",
+                    "command": command,
+                    "message": "Start the app or run this command, then choose Check again.",
                 })
                 .to_string(),
             );
         }
-        "cli_oauth" | "oauth" => {}
-        _ => {
-            return (
-                400,
-                json_error(&format!("provider '{provider}' does not support login")),
-            );
-        }
-    }
-    let (Some(bin), Some(command)) = (
-        provider_login_binary(&provider),
-        provider_login_command(&provider),
-    ) else {
-        return (
-            400,
-            json_error(&format!("provider '{provider}' does not support login")),
-        );
+        SignIn::Command { run, tool } => (tool, run),
     };
     if !binary_on_path(bin) {
-        let install_url = provider_install_url(&provider);
+        let install_url = provider.install_url;
         return (
             200,
             serde_json::json!({
@@ -2864,9 +2698,9 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
         "generated_name": run.has_generated_name(),
         "status": run.status.as_str(),
         "role": run.role_name,
-        "worker": run.worker.binary_name(),
+        "worker": run.worker.name(),
         "routing": run.routing,
-        "reviewer": run.reviewer.map(|r| r.binary_name()),
+        "reviewer": run.reviewer.map(|r| r.name()),
         "project_root": run.project_root,
         "prompt": run.prompt,
         "tokens": {
@@ -2890,7 +2724,8 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
 /// could be applied because the model's own price is unknown.
 fn known_run_cost(run: &RunRecord) -> Option<f64> {
     let cost = estimate_run_cost(run);
-    let known = cost.pricing_source == PricingSource::ModelMatch || run.worker == CliKind::Ollama;
+    let known =
+        cost.pricing_source == PricingSource::ModelMatch || run.worker == ProviderId::OLLAMA;
     known.then_some(cost.estimated_usd)
 }
 
@@ -3756,7 +3591,8 @@ fn api_endpoints(data_dir: &Path, body: Option<&str>) -> (u16, String) {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
         {
-            if let Err(e) = dingo_core::providers::write_provider_api_key(&profile.account(), key) {
+            if let Err(e) = dingo_core::credentials::write_provider_api_key(&profile.account(), key)
+            {
                 return (
                     400,
                     json_error(&format!(
@@ -3953,12 +3789,12 @@ fn parse_json_body(body: &str) -> Result<serde_json::Value, (u16, String)> {
     serde_json::from_str(body).map_err(|e| (400, json_error(&format!("invalid JSON: {e}"))))
 }
 
-fn parse_cli_kind(raw: &str) -> Option<CliKind> {
+fn parse_cli_kind(raw: &str) -> Option<ProviderId> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s == "default" {
         return None;
     }
-    serde_json::from_value::<CliKind>(serde_json::Value::String(s)).ok()
+    serde_json::from_value::<ProviderId>(serde_json::Value::String(s)).ok()
 }
 
 fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
@@ -5017,7 +4853,7 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
         let (Some(cli), Some(mode)) = (cli, choice["mode"].as_str()) else {
             return (400, json_error("invalid provider_mode"));
         };
-        if let Err(err) = dingo_core::provider_modes::save(data_dir, cli, mode) {
+        if let Err(err) = dingo_core::providers::modes::save(data_dir, cli, mode) {
             return (400, json_error(&err.to_string()));
         }
         applied.push("provider_mode");
@@ -5466,20 +5302,13 @@ fn api_update(data_dir: &Path, query: &str) -> String {
 }
 
 fn api_list_keys() -> String {
-    const PROVIDERS: &[(&str, &str)] = &[
-        ("refuseless", "REFUSELESS_API_KEY"),
-        ("anthropic", "ANTHROPIC_API_KEY"),
-        ("openai", "OPENAI_API_KEY"),
-        ("openrouter", "OPENROUTER_API_KEY"),
-        ("deepseek", "DEEPSEEK_API_KEY"),
-    ];
-    let keys: Vec<serde_json::Value> = PROVIDERS
-        .iter()
+    let keys: Vec<serde_json::Value> = dingo_core::providers::with_key()
+        .map(|(provider, env_var)| (provider.id.name(), env_var))
         .map(|(name, env_var)| {
             let in_env = std::env::var(env_var)
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty());
-            let in_keychain = dingo_core::providers::read_provider_api_key(name).is_some();
+            let in_keychain = dingo_core::credentials::read_provider_api_key(name).is_some();
             let status = match (in_env, in_keychain) {
                 (true, true) => "env + keychain",
                 (true, false) => "env",
@@ -5508,24 +5337,13 @@ fn api_set_key(body: &str) -> (u16, String) {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let provider = match raw_provider.as_str() {
-        "refuseless" | "refuse-less" => "refuseless",
-        "anthropic" => "anthropic",
-        "openai" => "openai",
-        "openrouter" => "openrouter",
-        "deepseek" => "deepseek",
-        other => {
-            return (
-                400,
-                json_error(&format!(
-                    "unknown provider '{other}' (supported: refuseless, anthropic, openai, openrouter, deepseek)"
-                )),
-            );
-        }
+    let provider = match key_provider(&raw_provider) {
+        Ok(provider) => provider.id.name(),
+        Err(message) => return (400, json_error(&message)),
     };
     let clear = val.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     if clear {
-        return match dingo_core::providers::delete_provider_api_key(provider) {
+        return match dingo_core::credentials::delete_provider_api_key(provider) {
             Ok(()) => {
                 invalidate_provider_cache();
                 (
@@ -5545,7 +5363,7 @@ fn api_set_key(body: &str) -> (u16, String) {
     else {
         return (400, json_error("api_key is required"));
     };
-    match dingo_core::providers::write_provider_api_key(provider, api_key) {
+    match dingo_core::credentials::write_provider_api_key(provider, api_key) {
         Ok(()) => {
             invalidate_provider_cache();
             (
@@ -6951,7 +6769,7 @@ mod tests {
                         } => {
                             seen.lock().expect("lock").push(SeenRoleModel {
                                 role: role.clone(),
-                                worker: worker.map(|w| w.binary_name().to_owned()),
+                                worker: worker.map(|w| w.name().to_owned()),
                                 model: model.clone(),
                             });
                             ServerMessage::Pong
@@ -7249,7 +7067,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/dummy"),
             prompt: "test prompt".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
@@ -8466,7 +8284,7 @@ mod tests {
         assert_eq!(after["spec"], edit["spec"]);
         assert!(post("save", &edit).starts_with("HTTP/1.1 409 Conflict"));
         let loaded = workflows::load_workflow(&project, "test-flow").unwrap();
-        assert_eq!(loaded.steps[0].worker, Some(CliKind::Codex));
+        assert_eq!(loaded.steps[0].worker, Some(ProviderId::CODEX));
         assert_eq!(after["versions"].as_array().unwrap().len(), 1);
         let mut revert = serde_json::json!({
             "project_root": project, "expected_revision": before["revision"], "version": after["versions"][0]["id"]
@@ -9322,7 +9140,7 @@ mod tests {
         run_a.id = "costruna12345678".to_owned();
         run_a.project_root = PathBuf::from("/tmp/proj-alpha");
         run_a.prompt = "Fix bug in parser".to_owned();
-        run_a.worker = CliKind::Claude;
+        run_a.worker = ProviderId::CLAUDE;
         run_a.status = RunStatus::Completed;
         run_a.input_tokens = 2_000;
         run_a.output_tokens = 1_000;
@@ -9334,7 +9152,7 @@ mod tests {
         run_b.id = "costrunb12345678".to_owned();
         run_b.project_root = PathBuf::from("/tmp/proj-beta");
         run_b.prompt = "Implement feature X".to_owned();
-        run_b.worker = CliKind::Codex;
+        run_b.worker = ProviderId::CODEX;
         run_b.status = RunStatus::Failed;
         run_b.input_tokens = 5_000;
         run_b.output_tokens = 2_500;
@@ -9769,7 +9587,7 @@ mod tests {
     #[test]
     fn run_json_reports_context_and_only_known_costs() {
         let mut run = make_run();
-        run.worker = CliKind::Claude;
+        run.worker = ProviderId::CLAUDE;
         run.context_used = None;
         run.input_tokens = 1_000_000;
         run.output_tokens = 0;
@@ -9800,7 +9618,7 @@ mod tests {
             Some(estimate_run_cost(&run).estimated_usd)
         );
 
-        run.worker = CliKind::OpenCode;
+        run.worker = ProviderId::OPENCODE;
         run.routing.as_mut().unwrap().model = Some("opencode-go/unpriced-model".to_owned());
         assert!(run_json(&run)["cost_usd"].is_null());
     }
@@ -9925,7 +9743,7 @@ mod tests {
         assert!(!ready && status.contains("no model"), "{status}");
         let models = vec!["gemma4:12b".to_owned()];
         assert_eq!(ollama_state(Some(models.clone())).2, models);
-        assert!(known_models_for("ollama").is_empty());
+        assert!(known_models(ProviderId::OLLAMA.provider()).is_empty());
     }
 
     #[test]
@@ -9951,7 +9769,7 @@ mod tests {
         let addr = start_server(&dir);
         let host = format!("127.0.0.1:{}", addr.port());
         let body = json_body(&raw_request(addr, &host, "/api/config"));
-        let expected = dingo_core::providers::key_store_name();
+        let expected = dingo_core::credentials::key_store_name();
         assert_eq!(body["key_store"], serde_json::json!(expected));
     }
 

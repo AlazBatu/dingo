@@ -1199,8 +1199,8 @@ mod tests {
     }
 
     impl CliAdapter for ScriptedAdapter {
-        fn kind(&self) -> crate::adapter::CliKind {
-            crate::adapter::CliKind::OpenCode
+        fn kind(&self) -> crate::adapter::ProviderId {
+            crate::adapter::ProviderId::OPENCODE
         }
 
         fn run(
@@ -1263,7 +1263,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: format!("Implement feature {id}"),
-            worker: crate::adapter::CliKind::OpenCode,
+            worker: crate::adapter::ProviderId::OPENCODE,
             reviewer: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
@@ -1979,8 +1979,8 @@ mod tests {
             calls: &'a std::sync::atomic::AtomicUsize,
         }
         impl CliAdapter for SlowAdapter<'_> {
-            fn kind(&self) -> crate::adapter::CliKind {
-                crate::adapter::CliKind::OpenCode
+            fn kind(&self) -> crate::adapter::ProviderId {
+                crate::adapter::ProviderId::OPENCODE
             }
             fn run(
                 &self,

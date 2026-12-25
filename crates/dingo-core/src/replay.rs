@@ -420,7 +420,7 @@ pub fn format_sharegpt_jsonl(trajectory: &ShareGptTrajectory) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::CliKind;
+    use crate::adapter::ProviderId;
     use crate::engine::RunStatus;
     use crate::store::RunRecord;
     use crate::workspace::MergePolicy;
@@ -440,7 +440,7 @@ mod tests {
             role_name: "orchestrator".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "Add doctor command".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
@@ -519,7 +519,7 @@ mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "Inspect README".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,

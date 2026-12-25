@@ -2,9 +2,9 @@
 //! another command that an agent left running goes on, a turn that the CLI begins by itself when
 //! such work ends is shown, and the next message needs no new start.
 use super::live::Dialog;
-use super::{AdapterError, CliKind};
+use super::{AdapterError, ProviderId};
 use crate::process::{ChildProcessGroupGuard, DEFAULT_KILL_GRACE};
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -235,7 +235,7 @@ pub(super) struct Belongings {
 struct Kept {
     /// How it was started. A turn that would start it in another way needs a new one.
     key: String,
-    cli: CliKind,
+    cli: ProviderId,
     /// What the agent may do, also when it goes on by itself.
     mode: Mode,
     data_dir: PathBuf,
@@ -289,11 +289,14 @@ pub(crate) fn limit_to(mode: Mode) {
 
 fn end_who_may_do_more() {
     let limit = *LIMIT.lock().unwrap_or_else(|p| p.into_inner());
+    if limit == Mode::Plan {
+        end_jobs(|_, _| true);
+    }
     let mut kept = all();
     let ids: Vec<String> = kept
         .iter()
         .filter(|(_, one)| {
-            let chosen = crate::provider_modes::chosen(&one.data_dir, one.cli);
+            let chosen = crate::providers::modes::chosen(&one.data_dir, one.cli);
             one.mode > chosen.map_or(limit, |chosen| chosen.min(limit))
         })
         .map(|(id, _)| id.clone())
@@ -307,10 +310,9 @@ pub(super) fn put(
     run_id: &str,
     data_dir: &Path,
     key: String,
-    (cli, mode): (CliKind, Mode),
+    (cli, mode): (ProviderId, Mode),
     mut open: Open,
 ) {
-    static WATCH: Once = Once::new();
     let has_work = open.1.has_work() || open.0.has_work(data_dir);
     let kept = Kept {
         key,
@@ -324,14 +326,131 @@ pub(super) fn put(
     };
     let before = all().insert(run_id.to_owned(), kept);
     drop(before);
+    watch();
+}
+
+fn watch() {
+    static WATCH: Once = Once::new();
     WATCH.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_millis(500));
+            look_after_jobs();
             end_who_may_do_more();
             look_after_all();
             tell_who_works();
         });
     });
+}
+
+/// A command that an agent led by Dingo itself left running.
+struct Job {
+    data_dir: PathBuf,
+    cwd: PathBuf,
+    command: String,
+    log: PathBuf,
+    guard: ChildProcessGroupGuard,
+    _listed: crate::orphans::Listed,
+}
+
+fn jobs() -> MutexGuard<'static, HashMap<String, Vec<Job>>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, Vec<Job>>>> = OnceLock::new();
+    JOBS.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Starts `cmd` and leaves it running for the session. Returns what the agent has to know.
+pub(crate) fn run_in_background(
+    ctx: &crate::tools::ToolRunContext,
+    mut cmd: std::process::Command,
+    command: &str,
+    cwd: &Path,
+) -> Result<String, String> {
+    let failed = |err: std::io::Error| format!("cannot start the command: {err}");
+    let log = std::env::temp_dir().join(format!("dingo-{}.log", uuid::Uuid::new_v4()));
+    let out = std::fs::File::create(&log).map_err(failed)?;
+    let errors = out.try_clone().map_err(failed)?;
+    crate::process::configure_process_group(&mut cmd);
+    let nothing = std::process::Stdio::null();
+    let child = crate::process::spawn_command(cmd, nothing, out.into(), errors.into());
+    let guard = ChildProcessGroupGuard::try_new(child.map_err(failed)?).map_err(failed)?;
+    let pid = guard.id().unwrap_or(0);
+    let job = Job {
+        data_dir: ctx.data_dir.clone(),
+        cwd: cwd.to_path_buf(),
+        command: command.to_owned(),
+        log: log.clone(),
+        guard: guard.with_grace(DEFAULT_KILL_GRACE),
+        _listed: crate::orphans::list(&ctx.data_dir, pid),
+    };
+    jobs().entry(ctx.run_id.clone()).or_default().push(job);
+    watch();
+    Ok(format!(
+        "It runs in the background as process {pid} and writes to {}. Read that file when you need its output. You are told when it ends.",
+        log.display()
+    ))
+}
+
+/// Tells each session about its commands that have ended.
+fn look_after_jobs() {
+    let mut ended = Vec::new();
+    let mut all = jobs();
+    for (run_id, list) in &mut *all {
+        let mut at = 0;
+        while at < list.len() {
+            match list[at].guard.try_wait() {
+                Ok(None) => at += 1,
+                status => {
+                    let code = status.ok().flatten().and_then(|status| status.code());
+                    ended.push((run_id.clone(), list.remove(at), code));
+                }
+            }
+        }
+    }
+    all.retain(|_, list| !list.is_empty());
+    drop(all);
+    for (run_id, job, code) in ended {
+        let output = std::fs::read(&job.log).unwrap_or_default();
+        let output =
+            String::from_utf8_lossy(&output[output.len().saturating_sub(2000)..]).into_owned();
+        let how = code.map_or("was stopped".to_owned(), |code| {
+            format!("ended with exit code {code}")
+        });
+        let body = format!(
+            "Your background command `{}` {how}. The end of its output:\n{}",
+            job.command,
+            crate::security::redact_secrets(output.trim())
+        );
+        let told = crate::inbox::enqueue_message_with_status(
+            &job.data_dir,
+            &run_id,
+            &format!("job-{}", uuid::Uuid::new_v4()),
+            crate::inbox::DeliveryLane::Steer,
+            &body,
+            true,
+            crate::clock::now_ms(),
+        );
+        if let (Ok(_), Some(wake)) = (told, WAKE.get()) {
+            wake(&run_id);
+        }
+    }
+}
+
+/// Ends the commands that `ends` picks, by session and command.
+fn end_jobs(ends: impl Fn(&str, &Job) -> bool) -> bool {
+    let mut ended = Vec::new();
+    let mut all = jobs();
+    for (run_id, list) in &mut *all {
+        let (gone, rest) = std::mem::take(list)
+            .into_iter()
+            .partition(|job| ends(run_id, job));
+        *list = rest;
+        ended.extend::<Vec<Job>>(gone);
+    }
+    all.retain(|_, list| !list.is_empty());
+    drop(all);
+    // Ending one can take a moment.
+    !ended.is_empty()
 }
 
 /// The sessions whose agent left something running, for other processes of Dingo.
@@ -350,7 +469,14 @@ pub(crate) fn nobody_works(data_dir: &Path) {
 fn tell_who_works() {
     static TOLD: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
     let kept = all();
-    let Some(data_dir) = kept.values().next().map(|one| one.data_dir.clone()) else {
+    let mut ids: Vec<String> = Vec::new();
+    let mut of_jobs = None;
+    for (id, list) in &*jobs() {
+        ids.push(id.clone());
+        of_jobs = list.first().map(|job| job.data_dir.clone()).or(of_jobs);
+    }
+    let of_kept = kept.values().next().map(|one| one.data_dir.clone());
+    let Some(data_dir) = of_kept.or(of_jobs) else {
         drop(kept);
         if let Some((data_dir, ids)) = TOLD.lock().unwrap_or_else(|p| p.into_inner()).take() {
             if !ids.is_empty() {
@@ -359,13 +485,14 @@ fn tell_who_works() {
         }
         return;
     };
-    let mut ids: Vec<String> = kept
-        .iter()
-        .filter(|(_, one)| one.has_work)
-        .map(|(id, _)| id.clone())
-        .collect();
+    ids.extend(
+        kept.iter()
+            .filter(|(_, one)| one.has_work)
+            .map(|(id, _)| id.clone()),
+    );
     drop(kept);
     ids.sort();
+    ids.dedup();
     let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
     let news = Some((data_dir.clone(), ids.clone()));
     if *told != news {
@@ -446,12 +573,13 @@ fn look_after_all() {
 /// Ends the CLI of a session, with everything it left running.
 pub fn end(run_id: &str) -> bool {
     let kept = all().remove(run_id);
-    kept.is_some()
+    end_jobs(|id, _| id == run_id) || kept.is_some()
 }
 
 /// Ends every CLI that works in `folder`, before the folder goes away or its files move.
 pub(crate) fn end_in(folder: &Path) {
     let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    end_jobs(|_, job| std::fs::canonicalize(&job.cwd).map_or(true, |cwd| cwd.starts_with(&folder)));
     let mut kept = all();
     let ids: Vec<String> = kept
         .iter()
@@ -472,4 +600,5 @@ pub(crate) fn end_in(folder: &Path) {
 pub(crate) fn end_all() {
     let kept = std::mem::take(&mut *all());
     drop(kept);
+    end_jobs(|_, _| true);
 }

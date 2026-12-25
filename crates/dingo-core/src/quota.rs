@@ -11,11 +11,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::adapter::CliKind;
+use crate::adapter::ProviderId;
 use crate::antigravity_client;
 use crate::config::user_home_dir;
+use crate::credentials::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::process::{run_command_capture, RunCommandOptions};
-use crate::providers::{resolve_antigravity_token, resolve_claude_tokens};
 use crate::store::{now_ms, SqliteStore};
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -625,16 +625,16 @@ fn fetch_opencode_status(
 }
 
 /// Returns `true` when `snapshot` indicates that `cli`'s provider quota is completely exhausted.
-pub fn is_worker_exhausted(snapshot: &QuotaSnapshot, cli: CliKind) -> bool {
+pub fn is_worker_exhausted(snapshot: &QuotaSnapshot, cli: ProviderId) -> bool {
     match cli {
-        CliKind::Claude | CliKind::ClaudeOauth => {
+        ProviderId::CLAUDE | ProviderId::CLAUDE_OAUTH => {
             let Some(p) = snapshot.provider("claude") else {
                 return false;
             };
             p.windows.iter().any(|w| w.remaining_pct == 0)
         }
-        CliKind::Antigravity | CliKind::Agy => {
-            let status = if cli == CliKind::Agy {
+        ProviderId::ANTIGRAVITY | ProviderId::AGY => {
+            let status = if cli == ProviderId::AGY {
                 snapshot
                     .provider("agy")
                     .filter(|p| {
@@ -665,27 +665,21 @@ pub fn is_worker_exhausted(snapshot: &QuotaSnapshot, cli: CliKind) -> bool {
             }
             !p.windows.is_empty() && p.windows.iter().all(|w| w.remaining_pct == 0)
         }
-        CliKind::OpenCode => {
+        ProviderId::OPENCODE => {
             let Some(p) = snapshot.provider("opencode") else {
                 return false;
             };
             !p.windows.is_empty() && p.windows.iter().all(|w| w.remaining_pct == 0)
         }
-        CliKind::OpenAi
-        | CliKind::OpenRouter
-        | CliKind::DeepSeek
-        | CliKind::Ollama
-        | CliKind::Anthropic
-        | CliKind::Refuseless
-        | CliKind::Codex => false,
+        _ => false,
     }
 }
 
 /// Returns the first worker in `candidates` that is not marked exhausted in `snapshot`.
 pub fn select_available_worker(
     snapshot: &QuotaSnapshot,
-    candidates: &[CliKind],
-) -> Option<CliKind> {
+    candidates: &[ProviderId],
+) -> Option<ProviderId> {
     candidates
         .iter()
         .copied()
@@ -1173,13 +1167,16 @@ mod tests {
             ],
         };
 
-        assert!(is_worker_exhausted(&snapshot, CliKind::Claude));
-        assert!(is_worker_exhausted(&snapshot, CliKind::ClaudeOauth));
-        assert!(!is_worker_exhausted(&snapshot, CliKind::Antigravity));
-        assert!(!is_worker_exhausted(&snapshot, CliKind::Agy));
+        assert!(is_worker_exhausted(&snapshot, ProviderId::CLAUDE));
+        assert!(is_worker_exhausted(&snapshot, ProviderId::CLAUDE_OAUTH));
+        assert!(!is_worker_exhausted(&snapshot, ProviderId::ANTIGRAVITY));
+        assert!(!is_worker_exhausted(&snapshot, ProviderId::AGY));
         assert_eq!(
-            select_available_worker(&snapshot, &[CliKind::ClaudeOauth, CliKind::Antigravity]),
-            Some(CliKind::Antigravity)
+            select_available_worker(
+                &snapshot,
+                &[ProviderId::CLAUDE_OAUTH, ProviderId::ANTIGRAVITY]
+            ),
+            Some(ProviderId::ANTIGRAVITY)
         );
     }
 }

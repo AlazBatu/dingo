@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::offline_opencode_stub;
-use dingo_core::adapter::{AgentEvent, CliKind};
+use dingo_core::adapter::{AgentEvent, ProviderId};
 use dingo_core::engine::RunStatus;
 use dingo_core::server::{
     run_server, socket_path, ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage,
@@ -138,7 +138,7 @@ fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatu
         role_name: "orchestrator".to_owned(),
         project_root: project_root.to_path_buf(),
         prompt: "initial prompt".to_owned(),
-        worker: CliKind::OpenCode,
+        worker: ProviderId::OPENCODE,
         reviewer: None,
         status,
         merge_policy: MergePolicy::ManualApproval,

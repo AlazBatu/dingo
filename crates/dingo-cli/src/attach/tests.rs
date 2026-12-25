@@ -5,43 +5,48 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 fn parse_input_routes_commands_and_follow_ups() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("   ", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("   ", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Ignore
     );
     assert_eq!(
-        parse_input_action("/diff", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/diff", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::ToggleDiff
     );
     assert_eq!(
-        parse_input_action("/merge", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/merge", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::ConfirmMerge { squash: false }
     );
     assert_eq!(
-        parse_input_action("/merge squash", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/merge squash", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::ConfirmMerge { squash: true }
     );
     assert_eq!(
-        parse_input_action("/merge-queue squash", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action(
+            "/merge-queue squash",
+            Some("r1"),
+            root,
+            ProviderId::OPENCODE
+        ),
         InputAction::MergeQueue { squash: true }
     );
     assert_eq!(
-        parse_input_action("/rewind", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/rewind", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::RewindList {
             run_id: "r1".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/rewind list", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/rewind list", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::RewindList {
             run_id: "r1".to_owned(),
         }
     );
     assert!(matches!(
-        parse_input_action("/rewind", None, root, CliKind::OpenCode),
+        parse_input_action("/rewind", None, root, ProviderId::OPENCODE),
         InputAction::Notice(_)
     ));
     assert_eq!(
-        parse_input_action("/rewind 2", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/rewind 2", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Rewind {
             run_id: "r1".to_owned(),
             steps: 2,
@@ -52,10 +57,10 @@ fn parse_input_routes_commands_and_follow_ups() {
             "/model worker claude claude-opus-5-5",
             Some("r1"),
             root,
-            CliKind::OpenCode
+            ProviderId::OPENCODE
         ) == InputAction::SetRoleModel {
             role: "hunter".to_owned(),
-            worker: Some(CliKind::Claude),
+            worker: Some(ProviderId::CLAUDE),
             model: Some("claude-opus-5-5".to_owned()),
         }
     );
@@ -70,11 +75,11 @@ fn parse_input_routes_commands_and_follow_ups() {
                 &format!("/model {alias} claude claude-opus-5-5"),
                 Some("r1"),
                 root,
-                CliKind::OpenCode
+                ProviderId::OPENCODE
             ),
             InputAction::SetRoleModel {
                 role: expected.to_owned(),
-                worker: Some(CliKind::Claude),
+                worker: Some(ProviderId::CLAUDE),
                 model: Some("claude-opus-5-5".to_owned()),
             },
             "{alias} must resolve to {expected}"
@@ -85,43 +90,48 @@ fn parse_input_routes_commands_and_follow_ups() {
             "/compare claude,opencode fix bug",
             Some("r1"),
             root,
-            CliKind::OpenCode
+            ProviderId::OPENCODE
         ),
         InputAction::Compare {
-            workers: vec![CliKind::Claude, CliKind::OpenCode],
+            workers: vec![ProviderId::CLAUDE, ProviderId::OPENCODE],
             prompt: "fix bug".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/quit", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/quit", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Quit
     );
     assert_eq!(
-        parse_input_action("/alpha claude", Some("r1"), root, CliKind::OpenCode),
-        InputAction::SetWorker(CliKind::Claude)
+        parse_input_action("/alpha claude", Some("r1"), root, ProviderId::OPENCODE),
+        InputAction::SetWorker(ProviderId::CLAUDE)
     );
     assert_eq!(
-        parse_input_action("/worker claude", Some("r1"), root, CliKind::OpenCode),
-        InputAction::SetWorker(CliKind::Claude)
+        parse_input_action("/worker claude", Some("r1"), root, ProviderId::OPENCODE),
+        InputAction::SetWorker(ProviderId::CLAUDE)
     );
     assert_eq!(
-        parse_input_action("/new add tests", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/new add tests", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "add tests".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
         }
     );
     assert_eq!(
-        parse_input_action("/spawn build helper", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action(
+            "/spawn build helper",
+            Some("r1"),
+            root,
+            ProviderId::OPENCODE
+        ),
         InputAction::Spawn {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "build helper".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             role_name: "hunter".to_owned(),
         }
     );
@@ -130,13 +140,13 @@ fn parse_input_routes_commands_and_follow_ups() {
             "/spawn --role designer refine button",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Spawn {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "refine button".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             role_name: "designer".to_owned(),
         }
     );
@@ -145,13 +155,13 @@ fn parse_input_routes_commands_and_follow_ups() {
             "/spawn --role Hunter build helper",
             Some("r1"),
             root,
-            CliKind::OpenCode
+            ProviderId::OPENCODE
         ),
         InputAction::Spawn {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "build helper".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             role_name: "hunter".to_owned(),
         }
     );
@@ -160,61 +170,61 @@ fn parse_input_routes_commands_and_follow_ups() {
             "/spawn --role=Scout plan helper",
             Some("r1"),
             root,
-            CliKind::OpenCode
+            ProviderId::OPENCODE
         ),
         InputAction::Spawn {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "plan helper".to_owned(),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
             role_name: "scout".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/roles", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/roles", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::ListRoles
     );
     assert_eq!(
-        parse_input_action("/fork", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/fork", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Fork {
             run_id: "r1".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/search auth bug", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/search auth bug", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Search {
             query: "auth bug".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/compact", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/compact", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Compact {
             run_id: "r1".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/skills", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/skills", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::OpenPage(PageKind::Skills)
     );
     assert_eq!(
-        parse_input_action("/skill debugging", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/skill debugging", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::ShowSkill {
             name: "debugging".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("add edge case", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("add edge case", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Follow {
             run_id: "r1".to_owned(),
             prompt: "add edge case".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("first task", None, root, CliKind::Claude),
+        parse_input_action("first task", None, root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "first task".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -277,51 +287,51 @@ fn consecutive_text_deltas_merge_into_single_flowing_entry() {
 fn parses_plan_and_cancel_commands() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/plan design auth", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/plan design auth", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "design auth".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
         }
     );
     assert_eq!(
-        parse_input_action("/cancel", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/cancel", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Cancel {
             run_id: "r1".to_owned(),
         }
     );
     assert!(matches!(
-        parse_input_action("/cancel", None, root, CliKind::Claude),
+        parse_input_action("/cancel", None, root, ProviderId::CLAUDE),
         InputAction::Notice(_)
     ));
     assert_eq!(
-        parse_input_action("/mcp", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ListMcp
     );
     assert_eq!(
-        parse_input_action("/mode ask", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mode ask", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::SetPermissionMode(PermissionMode::Ask)
     );
     assert_eq!(
-        parse_input_action("/mode read-only", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mode read-only", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::SetPermissionMode(PermissionMode::ReadOnly)
     );
     assert_eq!(
-        parse_input_action("/rename Valkyrie", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/rename Valkyrie", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Rename {
             run_id: "r1".to_owned(),
             name: "Valkyrie".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/map", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/map", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowAgents
     );
     assert_eq!(
-        parse_input_action("/workflows", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/workflows", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::OpenPage(PageKind::Workflows)
     );
     assert_eq!(
@@ -329,7 +339,7 @@ fn parses_plan_and_cancel_commands() {
             "/workflow egm build auth",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::RunWorkflow {
             workflow_name: Some("egm".to_owned()),
@@ -337,7 +347,7 @@ fn parses_plan_and_cancel_commands() {
         }
     );
     assert_eq!(
-        parse_input_action("/workflow build auth", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/workflow build auth", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::RunWorkflow {
             workflow_name: None,
             task: "build auth".to_owned(),
@@ -349,33 +359,33 @@ fn parses_plan_and_cancel_commands() {
 fn parses_mcp_management_commands_usage_and_suggestions() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/mcp", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ListMcp
     );
     assert_eq!(
-        parse_input_action("/mcp list", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp list", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ListMcp
     );
     assert_eq!(
-        parse_input_action("/mcp enable docs", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp enable docs", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::McpEnable {
             name: "docs".to_owned()
         }
     );
     assert_eq!(
-        parse_input_action("/mcp disable docs", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp disable docs", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::McpDisable {
             name: "docs".to_owned()
         }
     );
     assert_eq!(
-        parse_input_action("/mcp test docs", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp test docs", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::McpTest {
             name: "docs".to_owned()
         }
     );
     assert_eq!(
-        parse_input_action("/mcp remove docs", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/mcp remove docs", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::McpRemove {
             name: "docs".to_owned()
         }
@@ -385,7 +395,7 @@ fn parses_mcp_management_commands_usage_and_suggestions() {
             "/mcp add docs npx -y @modelcontextprotocol/server-filesystem /tmp",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::McpAdd {
             name: "docs".to_owned(),
@@ -406,7 +416,7 @@ fn parses_mcp_management_commands_usage_and_suggestions() {
         "/mcp add docs",
         "/mcp unknown",
     ] {
-        match parse_input_action(bad, Some("r1"), root, CliKind::Claude) {
+        match parse_input_action(bad, Some("r1"), root, ProviderId::CLAUDE) {
             InputAction::Notice(msg) => {
                 assert!(msg.starts_with("MCP:"), "{bad}: {msg}");
                 assert!(msg.contains("usage"), "{bad}: {msg}");
@@ -432,10 +442,11 @@ fn parses_mcp_management_commands_usage_and_suggestions() {
 fn mcp_tui_commands_manage_project_config_and_report_errors() {
     let dir = unique_temp_dir("mcp-tui");
     let data_dir = unique_temp_dir("mcp-tui-data");
-    let mut state = AttachState::new(dir.clone(), CliKind::Claude).with_data_dir(data_dir.clone());
+    let mut state =
+        AttachState::new(dir.clone(), ProviderId::CLAUDE).with_data_dir(data_dir.clone());
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     let run = |state: &mut AttachState, writer: &mut LocalStream, line: &str| -> Option<String> {
-        let action = parse_input_action(line, None, &dir, CliKind::Claude);
+        let action = parse_input_action(line, None, &dir, ProviderId::CLAUDE);
         execute_input_action(action, state, writer);
         state.banner.clone()
     };
@@ -619,15 +630,15 @@ fn expand_at_file_references_attaches_safe_files_and_ignores_escapes_and_emails(
 fn parses_goal_todos_and_help_slash_commands() {
     let root = Path::new("/tmp");
     assert_eq!(
-        parse_input_action("/help", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/help", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowHelp
     );
     assert_eq!(
-        parse_input_action("/todos", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/todos", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowAgents
     );
     assert!(matches!(
-        parse_input_action("/goal", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/goal", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg.contains("usage: /goal")
     ));
     assert_eq!(
@@ -635,7 +646,7 @@ fn parses_goal_todos_and_help_slash_commands() {
             "/goal --max-iter 5 --verify \"cargo test\" finish auth",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::RunGoal {
             goal: "finish auth".to_owned(),
@@ -649,7 +660,7 @@ fn parses_goal_todos_and_help_slash_commands() {
             "/goal --verify=\"pytest -q\" --max-iter=3 ship api",
             None,
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::RunGoal {
             goal: "ship api".to_owned(),
@@ -663,7 +674,7 @@ fn parses_goal_todos_and_help_slash_commands() {
             "/goal --allow-no-verify --max-iter 4 tidy docs",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::RunGoal {
             goal: "tidy docs".to_owned(),
@@ -676,7 +687,7 @@ fn parses_goal_todos_and_help_slash_commands() {
 
 #[test]
 fn goal_iteration_and_completion_reflect_in_parent_chat_buffer() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(
         ServerMessage::GoalIteration {
@@ -747,11 +758,11 @@ fn consecutive_persisted_goal_summaries_are_not_deduplicated() {
 fn parses_memory_handoff_and_docs_slash_commands() {
     let root = Path::new("/tmp");
     assert_eq!(
-        parse_input_action("/memory", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/memory", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::OpenPage(PageKind::Memory)
     );
     assert_eq!(
-        parse_input_action("/memory oauth pkce", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/memory oauth pkce", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ListMemory {
             query: Some("oauth pkce".to_owned())
         }
@@ -761,22 +772,22 @@ fn parses_memory_handoff_and_docs_slash_commands() {
             "/remember Never bypass permissions",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Remember {
             note: "Never bypass permissions".to_owned()
         }
     );
     assert_eq!(
-        parse_input_action("/handoff", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/handoff", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Handoff
     );
     assert_eq!(
-        parse_input_action("/docs check", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/docs check", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::DocsCheck
     );
     assert_eq!(
-        parse_input_action("/docs resolve", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/docs resolve", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::DocsResolve
     );
 }
@@ -789,19 +800,19 @@ fn parses_short_model_and_gemini_alias() {
             "/model antigravity gemini-3.8-flash-tiered",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::SetRoleModel {
             role: "alpha".to_owned(),
-            worker: Some(CliKind::Antigravity),
+            worker: Some(ProviderId::ANTIGRAVITY),
             model: Some("gemini-3.8-flash-tiered".to_owned()),
         }
     );
     assert_eq!(
-        parse_input_action("/model gemini", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/model gemini", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::SetRoleModel {
             role: "alpha".to_owned(),
-            worker: Some(CliKind::Antigravity),
+            worker: Some(ProviderId::ANTIGRAVITY),
             model: None,
         }
     );
@@ -810,11 +821,11 @@ fn parses_short_model_and_gemini_alias() {
             "/model worker gemini gemini-3-pro-high",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::SetRoleModel {
             role: "hunter".to_owned(),
-            worker: Some(CliKind::Antigravity),
+            worker: Some(ProviderId::ANTIGRAVITY),
             model: Some("gemini-3-pro-high".to_owned()),
         }
     );
@@ -824,11 +835,11 @@ fn parses_short_model_and_gemini_alias() {
 fn new_session_draft_waits_and_shows_target_model() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/new", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action("/new", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::NewDraft
     );
 
-    let mut state = AttachState::new(root.to_path_buf(), CliKind::OpenCode);
+    let mut state = AttachState::new(root.to_path_buf(), ProviderId::OPENCODE);
     state.input_buf.set_text("leftover");
     state.open_new_session_draft();
     assert!(state.new_session_draft);
@@ -838,13 +849,13 @@ fn new_session_draft_waits_and_shows_target_model() {
 
     state.role_models.insert(
         "orchestrator".to_owned(),
-        (Some(CliKind::Agy), Some("gemini-4-neon-high".to_owned())),
+        (Some(ProviderId::AGY), Some("gemini-4-neon-high".to_owned())),
     );
     assert_eq!(state.new_session_target_label(), "agy/gemini-4-neon-high");
 
     // In a draft the first plain message starts a session, not a follow-up.
     assert!(matches!(
-        parse_input_action("hello", None, root, CliKind::Agy),
+        parse_input_action("hello", None, root, ProviderId::AGY),
         InputAction::Start { .. }
     ));
 }
@@ -911,20 +922,20 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
         .iter()
         .any(|s| s.insert_text == "/model worker gemini gemini-3-pro-high"));
 
-    let alpha_match = compute_slash_suggestions("/alpha g");
+    let alpha_match = compute_slash_suggestions("/alpha refu");
     assert_eq!(alpha_match.len(), 1);
-    assert_eq!(alpha_match[0].insert_text, "/alpha gemini");
+    assert_eq!(alpha_match[0].insert_text, "/alpha refuseless");
 
     assert!(compute_slash_suggestions("plain prompt").is_empty());
     assert!(compute_slash_suggestions("/new build auth").is_empty());
 
     let root = Path::new("/tmp");
     assert_eq!(
-        parse_input_action("/quota", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/quota", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowQuota { refresh: false }
     );
     assert_eq!(
-        parse_input_action("/quota refresh", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/quota refresh", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowQuota { refresh: true }
     );
 
@@ -955,7 +966,7 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
 fn parses_all_projects_toggle_and_filters_by_project_root() {
     let root = Path::new("/tmp/project-a");
     assert_eq!(
-        parse_input_action("/all", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/all", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ToggleAllProjects
     );
     assert!(runs_match_project(
@@ -972,7 +983,7 @@ fn parses_all_projects_toggle_and_filters_by_project_root() {
 fn parses_delete_command_and_suggests_autocomplete() {
     let root = Path::new("/tmp/project-a");
     assert_eq!(
-        parse_input_action("/delete", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/delete", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ConfirmDelete
     );
     let suggestions = compute_slash_suggestions_with_quota("/del", None);
@@ -1042,7 +1053,7 @@ fn chat_buffers_are_capped_and_oldest_entries_dropped() {
 
 #[test]
 fn lru_eviction_keeps_most_recent_run_buffers() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let total = MAX_CACHED_RUN_BUFFERS + 2;
     for i in 0..total {
         let id = format!("run-{i}");
@@ -1068,7 +1079,7 @@ fn lru_eviction_keeps_most_recent_run_buffers() {
 
 #[test]
 fn apply_server_message_enforces_entry_cap() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     let oversized: Vec<ChatEntry> = (0..(MAX_CHAT_ENTRIES_PER_RUN + 25))
         .map(|i| ChatEntry::Status {
@@ -1088,7 +1099,7 @@ fn apply_server_message_enforces_entry_cap() {
 
 #[test]
 fn dirty_flag_tracks_server_and_key_mutations() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     assert!(state.dirty, "new state starts dirty");
 
     state.dirty = false;
@@ -1114,7 +1125,7 @@ fn test_run_record(id: &str) -> RunRecord {
         role_name: "worker".to_owned(),
         project_root: PathBuf::from("/tmp/repo"),
         prompt: "do a thing".to_owned(),
-        worker: CliKind::Claude,
+        worker: ProviderId::CLAUDE,
         reviewer: None,
         status: RunStatus::Running,
         merge_policy: dingo_core::workspace::MergePolicy::default(),
@@ -1198,7 +1209,7 @@ fn queue_approvals(state: &mut AttachState, requests: &[ApprovalRequest]) {
 
 #[test]
 fn approval_queue_keeps_fifo_order_and_dedupes_replayed_ids() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     queue_approvals(
         &mut state,
         &[
@@ -1235,7 +1246,7 @@ fn approval_queue_keeps_fifo_order_and_dedupes_replayed_ids() {
 
 #[test]
 fn completed_run_and_deleted_run_prune_pending_approvals() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let mut r1 = test_run_record("r1");
     r1.status = RunStatus::Running;
     state.all_runs = vec![r1.clone(), test_run_record("r2")];
@@ -1275,12 +1286,12 @@ fn completed_run_and_deleted_run_prune_pending_approvals() {
 
 #[test]
 fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.role_models.insert(
         "orchestrator".to_owned(),
-        (Some(CliKind::OpenCode), Some("old-model".to_owned())),
+        (Some(ProviderId::OPENCODE), Some("old-model".to_owned())),
     );
     let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
@@ -1292,7 +1303,7 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
 
     assert_eq!(
         state.role_models.get("orchestrator"),
-        Some(&(Some(CliKind::OpenCode), Some("old-model".to_owned()))),
+        Some(&(Some(ProviderId::OPENCODE), Some("old-model".to_owned()))),
         "a rejected model change must not be applied locally"
     );
     assert!(
@@ -1304,7 +1315,7 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
 
 #[test]
 fn approval_resolved_and_cancelled_events_prune_the_queue_by_id() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     queue_approvals(
         &mut state,
         &[
@@ -1383,11 +1394,11 @@ fn splits_chained_slash_commands_only() {
 fn parses_copy_commands_and_extracts_borderless_transcript() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/copy", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/copy", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Copy { all: false }
     );
     assert_eq!(
-        parse_input_action("/copy all", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/copy all", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Copy { all: true }
     );
 
@@ -1421,12 +1432,12 @@ fn session_search_matches_display_role_names() {
 
 #[test]
 fn role_change_banners_use_display_names() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(
         ServerMessage::RoleModelChanged {
             role: "orchestrator".to_owned(),
-            worker: Some(CliKind::Codex),
+            worker: Some(ProviderId::CODEX),
             model: Some("gpt-6".to_owned()),
         },
         &mut writer,
@@ -1459,26 +1470,36 @@ fn base64_and_osc52_encoding_are_self_contained() {
 fn parses_compact_threshold_vs_manual_compact() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/compact", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/compact", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Compact {
             run_id: "r1".to_owned()
         }
     );
     assert_eq!(
-        parse_input_action("/compact-threshold 75", Some("r1"), root, CliKind::Claude),
+        parse_input_action(
+            "/compact-threshold 75",
+            Some("r1"),
+            root,
+            ProviderId::CLAUDE
+        ),
         InputAction::SetCompactThreshold(75)
     );
     assert_eq!(
-        parse_input_action("/compact-threshold 75%", Some("r1"), root, CliKind::Claude),
+        parse_input_action(
+            "/compact-threshold 75%",
+            Some("r1"),
+            root,
+            ProviderId::CLAUDE
+        ),
         InputAction::SetCompactThreshold(75)
     );
     assert_eq!(
-        parse_input_action("/compact 80%", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/compact 80%", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::SetCompactThreshold(80)
     );
     assert!(
         matches!(
-            parse_input_action("/compact-threshold 5", Some("r1"), root, CliKind::Claude),
+            parse_input_action("/compact-threshold 5", Some("r1"), root, ProviderId::CLAUDE),
             InputAction::Notice(_)
         ),
         "out-of-range threshold should be rejected"
@@ -1489,7 +1510,7 @@ fn parses_compact_threshold_vs_manual_compact() {
 fn parses_skill_inspect_and_run_actions() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/skill apple-design", None, root, CliKind::Claude),
+        parse_input_action("/skill apple-design", None, root, ProviderId::CLAUDE),
         InputAction::ShowSkill {
             name: "apple-design".to_owned(),
         }
@@ -1499,7 +1520,7 @@ fn parses_skill_inspect_and_run_actions() {
             "/skill apple-design review the settings view",
             None,
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::RunSkill {
             name: "apple-design".to_owned(),
@@ -1511,7 +1532,7 @@ fn parses_skill_inspect_and_run_actions() {
 #[test]
 fn parses_learn_slash_commands_and_prompts() {
     let root = Path::new("/tmp/repo");
-    match parse_input_action("/learn", Some("r1"), root, CliKind::Claude) {
+    match parse_input_action("/learn", Some("r1"), root, ProviderId::CLAUDE) {
         InputAction::Follow { run_id, prompt } => {
             assert_eq!(run_id, "r1");
             assert!(prompt.contains("Extract a reusable skill"), "{prompt}");
@@ -1520,7 +1541,7 @@ fn parses_learn_slash_commands_and_prompts() {
         }
         other => panic!("expected Follow, got {other:?}"),
     }
-    match parse_input_action("/learn explore", Some("r1"), root, CliKind::Claude) {
+    match parse_input_action("/learn explore", Some("r1"), root, ProviderId::CLAUDE) {
         InputAction::Follow { prompt, .. } => {
             assert!(prompt.contains("Explore the current session"), "{prompt}");
             assert!(prompt.contains("Do not call `learn_skill`"), "{prompt}");
@@ -1535,7 +1556,7 @@ fn parses_learn_slash_commands_and_prompts() {
         "/learn explore auth flow",
         Some("r1"),
         root,
-        CliKind::Claude,
+        ProviderId::CLAUDE,
     ) {
         InputAction::Follow { prompt, .. } => {
             assert!(prompt.contains("Focus: `auth flow`."), "{prompt}");
@@ -1547,7 +1568,7 @@ fn parses_learn_slash_commands_and_prompts() {
         "/learn release checklist",
         Some("r1"),
         root,
-        CliKind::Claude,
+        ProviderId::CLAUDE,
     ) {
         InputAction::Follow { prompt, .. } => {
             assert!(prompt.contains("Focus: `release checklist`."), "{prompt}");
@@ -1557,11 +1578,11 @@ fn parses_learn_slash_commands_and_prompts() {
         other => panic!("expected Follow for focus, got {other:?}"),
     }
     assert!(matches!(
-        parse_input_action("/learn", None, root, CliKind::Claude),
+        parse_input_action("/learn", None, root, ProviderId::CLAUDE),
         InputAction::Notice(_)
     ));
     assert!(matches!(
-        parse_input_action("/learn explore", None, root, CliKind::Claude),
+        parse_input_action("/learn explore", None, root, ProviderId::CLAUDE),
         InputAction::Notice(_)
     ));
     let suggestions = compute_slash_suggestions("/le");
@@ -1577,7 +1598,7 @@ fn parses_learn_slash_commands_and_prompts() {
 #[test]
 fn learn_slash_exec_sends_prompt_to_selected_session() {
     let dir = unique_temp_dir("learn-tui");
-    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    let mut state = AttachState::new(dir.clone(), ProviderId::CLAUDE);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     let (mut writer, mut reader) = approval_pair();
@@ -1586,7 +1607,7 @@ fn learn_slash_exec_sends_prompt_to_selected_session() {
         "/learn explore auth flow",
         Some("r1"),
         &dir,
-        CliKind::Claude,
+        ProviderId::CLAUDE,
     );
     execute_input_action(explore, &mut state, &mut writer);
     match read_sent_request(&mut reader) {
@@ -1598,7 +1619,7 @@ fn learn_slash_exec_sends_prompt_to_selected_session() {
         other => panic!("expected FollowOnce, got {other:?}"),
     }
 
-    let write = parse_input_action("/learn deploy checks", Some("r1"), &dir, CliKind::Claude);
+    let write = parse_input_action("/learn deploy checks", Some("r1"), &dir, ProviderId::CLAUDE);
     execute_input_action(write, &mut state, &mut writer);
     match read_sent_request(&mut reader) {
         ClientRequest::FollowOnce { run_id, prompt, .. } => {
@@ -1668,33 +1689,33 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
     let root = Path::new("/tmp/repo");
 
     assert_eq!(
-        parse_input_action("/hunt", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/hunt", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(None),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
         }
     );
     assert_eq!(
-        parse_input_action("/hunt src/lib.rs", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/hunt src/lib.rs", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(Some("src/lib.rs")),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
         }
     );
     assert_eq!(
-        parse_input_action("/hunt   ", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/hunt   ", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(None),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1702,11 +1723,11 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
     );
 
     assert_eq!(
-        parse_input_action("/sniff", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/sniff", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: sniff_prompt(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1714,19 +1735,19 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
     );
 
     assert!(matches!(
-        parse_input_action("/track", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/track", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == TRACK_USAGE
     ));
     assert!(matches!(
-        parse_input_action("/track   ", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/track   ", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == TRACK_USAGE
     ));
     assert_eq!(
-        parse_input_action("/track spawn_reader", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/track spawn_reader", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: track_prompt("spawn_reader"),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1734,19 +1755,19 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
     );
 
     assert!(matches!(
-        parse_input_action("/pack", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/pack", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == PACK_USAGE
     ));
     assert!(matches!(
-        parse_input_action("/pack   ", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/pack   ", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == PACK_USAGE
     ));
     assert_eq!(
-        parse_input_action("/pack implement auth", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/pack implement auth", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: pack_prompt("implement auth"),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -1759,19 +1780,19 @@ fn parses_advise_backend_selection_and_usage() {
     let root = Path::new("/tmp/repo");
 
     assert!(matches!(
-        parse_input_action("/advise", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/advise", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == ADVISE_USAGE
     ));
     assert!(matches!(
-        parse_input_action("/get-advise", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/get-advise", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == ADVISE_USAGE
     ));
     assert!(matches!(
-        parse_input_action("/advise   ", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/advise   ", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == ADVISE_USAGE
     ));
     assert!(matches!(
-        parse_input_action("/advise claude", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/advise claude", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Notice(msg) if msg == ADVISE_USAGE
     ));
 
@@ -1780,26 +1801,26 @@ fn parses_advise_backend_selection_and_usage() {
             "/advise claude how do I fix this?",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("how do I fix this?"),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
         }
     );
-    // "gemini" is an alias for CliKind::Antigravity.
+    // "gemini" is an alias for ProviderId::ANTIGRAVITY.
     assert_eq!(
         parse_input_action(
             "/advise gemini review this design",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("review this design"),
-            worker: CliKind::Antigravity,
+            worker: ProviderId::ANTIGRAVITY,
         }
     );
     // No explicit backend: a deterministic non-default backend is chosen.
@@ -1808,12 +1829,12 @@ fn parses_advise_backend_selection_and_usage() {
             "/advise is this correct?",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("is this correct?"),
-            worker: pick_adviser_backend(CliKind::Claude),
+            worker: pick_adviser_backend(ProviderId::CLAUDE),
         }
     );
     // The /get-advise alias routes identically.
@@ -1822,12 +1843,12 @@ fn parses_advise_backend_selection_and_usage() {
             "/get-advise opencode why so slow?",
             Some("r1"),
             root,
-            CliKind::Claude
+            ProviderId::CLAUDE
         ),
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("why so slow?"),
-            worker: CliKind::OpenCode,
+            worker: ProviderId::OPENCODE,
         }
     );
 }
@@ -1835,11 +1856,11 @@ fn parses_advise_backend_selection_and_usage() {
 #[test]
 fn pick_adviser_backend_is_deterministic_and_never_default() {
     for default in [
-        CliKind::Claude,
-        CliKind::OpenCode,
-        CliKind::ClaudeOauth,
-        CliKind::Antigravity,
-        CliKind::Agy,
+        ProviderId::CLAUDE,
+        ProviderId::OPENCODE,
+        ProviderId::CLAUDE_OAUTH,
+        ProviderId::ANTIGRAVITY,
+        ProviderId::AGY,
     ] {
         let first = pick_adviser_backend(default);
         let second = pick_adviser_backend(default);
@@ -2013,7 +2034,7 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
     let miss = seed_run_with_event(&store, "miss", "plasma coil inspection");
 
     let mut state =
-        AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude).with_data_dir(dir.clone());
+        AttachState::new(PathBuf::from("/tmp/a"), ProviderId::CLAUDE).with_data_dir(dir.clone());
     state.runs = vec![hit.clone(), miss.clone()];
     state.all_runs = state.runs.clone();
     state.screen = Screen::Sessions;
@@ -2073,7 +2094,7 @@ fn finished_run_refreshes_event_search_hits_for_the_active_filter() {
     let hit = seed_run_with_event(&store, "hit", "quasar bloom telemetry");
 
     let mut state =
-        AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude).with_data_dir(dir.clone());
+        AttachState::new(PathBuf::from("/tmp/a"), ProviderId::CLAUDE).with_data_dir(dir.clone());
     state.runs = vec![hit.clone()];
     state.all_runs = state.runs.clone();
     state.screen = Screen::Sessions;
@@ -2123,7 +2144,7 @@ fn press_with(
 
 #[test]
 fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/a"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "hello world".chars() {
@@ -2174,7 +2195,7 @@ fn chat_input_edits_in_the_middle_with_arrows_and_word_keys() {
 
 #[test]
 fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/a"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     for ch in "helo".chars() {
@@ -2196,7 +2217,7 @@ fn typing_and_backspace_happen_at_the_cursor_not_the_end() {
 
 #[test]
 fn multiline_up_down_walk_wrapped_lines_before_history() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/a"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/a"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.prompt_history = vec!["older prompt".to_owned()];
     state.last_input_width = 20;
@@ -2222,18 +2243,23 @@ fn multiline_up_down_walk_wrapped_lines_before_history() {
 fn parses_and_suggests_key_slash_command() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/key", None, root, CliKind::Claude),
+        parse_input_action("/key", None, root, ProviderId::CLAUDE),
         InputAction::ShowApiKeys
     );
     assert_eq!(
-        parse_input_action("/key refuseless sk-test-123", None, root, CliKind::Claude),
+        parse_input_action(
+            "/key refuseless sk-test-123",
+            None,
+            root,
+            ProviderId::CLAUDE
+        ),
         InputAction::SetApiKey {
             provider: "refuseless".to_owned(),
             api_key: "sk-test-123".to_owned(),
         }
     );
     assert_eq!(
-        parse_input_action("/key refuseless clear", None, root, CliKind::Claude),
+        parse_input_action("/key refuseless clear", None, root, ProviderId::CLAUDE),
         InputAction::ClearApiKey {
             provider: "refuseless".to_owned(),
         }
@@ -2266,31 +2292,31 @@ fn parses_and_suggests_key_slash_command() {
 fn parse_web_commands_route_start_open_and_stop() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/web stop", None, root, CliKind::Claude),
+        parse_input_action("/web stop", None, root, ProviderId::CLAUDE),
         InputAction::StopWeb
     );
     assert_eq!(
-        parse_input_action("/web open", None, root, CliKind::Claude),
+        parse_input_action("/web open", None, root, ProviderId::CLAUDE),
         InputAction::OpenWeb {
             port: None,
             open_browser: true
         }
     );
     assert_eq!(
-        parse_input_action("/web 8080 stop", None, root, CliKind::Claude),
+        parse_input_action("/web 8080 stop", None, root, ProviderId::CLAUDE),
         InputAction::Notice("usage: /web [port] [--no-open|open] | /web stop".to_owned()),
         "stop mixed with a port is ambiguous"
     );
     assert_eq!(
-        parse_input_action("/web stop --no-open", None, root, CliKind::Claude),
+        parse_input_action("/web stop --no-open", None, root, ProviderId::CLAUDE),
         InputAction::Notice("usage: /web [port] [--no-open|open] | /web stop".to_owned()),
     );
     assert_eq!(
-        parse_input_action("/web  stop ", None, root, CliKind::Claude),
+        parse_input_action("/web  stop ", None, root, ProviderId::CLAUDE),
         InputAction::StopWeb
     );
     assert_eq!(
-        parse_input_action("/web 8080 --no-open", None, root, CliKind::Claude),
+        parse_input_action("/web 8080 --no-open", None, root, ProviderId::CLAUDE),
         InputAction::OpenWeb {
             port: Some(8080),
             open_browser: false
@@ -2301,7 +2327,7 @@ fn parse_web_commands_route_start_open_and_stop() {
 #[test]
 fn model_and_effort_target_only_the_open_session() {
     use std::io::{BufRead, BufReader};
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::OpenCode);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::OPENCODE);
     let mut run = test_run_record("pinned");
     run.role_name = "orchestrator".to_owned();
     state.runs.push(run);
@@ -2316,7 +2342,7 @@ fn model_and_effort_target_only_the_open_session() {
             text,
             Some("pinned"),
             Path::new("/tmp/repo"),
-            CliKind::OpenCode,
+            ProviderId::OPENCODE,
         );
         execute_input_action(action, &mut state, &mut writer);
         let v: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
@@ -2324,7 +2350,7 @@ fn model_and_effort_target_only_the_open_session() {
         assert_eq!(v["run_id"], "pinned");
     }
     assert!(state.role_models.is_empty());
-    assert_eq!(state.default_worker, CliKind::OpenCode);
+    assert_eq!(state.default_worker, ProviderId::OPENCODE);
 }
 
 #[test]
@@ -2332,7 +2358,7 @@ fn login_aliases_and_anthropic_key_parse() {
     let root = Path::new("/tmp/repo");
     for cmd in ["/login", "/auth", "/providers"] {
         assert_eq!(
-            parse_input_action(cmd, None, root, CliKind::OpenCode),
+            parse_input_action(cmd, None, root, ProviderId::OPENCODE),
             InputAction::OpenLoginModal,
             "{cmd} must open the Connections overlay"
         );
@@ -2342,7 +2368,7 @@ fn login_aliases_and_anthropic_key_parse() {
             "/key anthropic sk-ant-secret",
             Some("r1"),
             root,
-            CliKind::OpenCode
+            ProviderId::OPENCODE
         ),
         InputAction::SetApiKey {
             provider: "anthropic".to_owned(),
@@ -2350,12 +2376,17 @@ fn login_aliases_and_anthropic_key_parse() {
         }
     );
     assert_eq!(
-        parse_input_action("/key anthropic clear", Some("r1"), root, CliKind::OpenCode),
+        parse_input_action(
+            "/key anthropic clear",
+            Some("r1"),
+            root,
+            ProviderId::OPENCODE
+        ),
         InputAction::ClearApiKey {
             provider: "anthropic".to_owned(),
         }
     );
-    match parse_input_action("/key nope abc", Some("r1"), root, CliKind::OpenCode) {
+    match parse_input_action("/key nope abc", Some("r1"), root, ProviderId::OPENCODE) {
         InputAction::Notice(msg) => {
             assert!(
                 msg.contains("anthropic"),
@@ -2380,7 +2411,7 @@ fn login_aliases_and_anthropic_key_parse() {
 
 #[test]
 fn login_command_opens_modal_with_all_adapters_and_escape_closes() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
 
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
@@ -2390,10 +2421,10 @@ fn login_command_opens_modal_with_all_adapters_and_escape_closes() {
         ids,
         [
             "claude",
-            "claude-oauth",
             "codex",
             "opencode",
             "agy",
+            "claude-oauth",
             "antigravity",
             "anthropic",
             "openai",
@@ -2444,7 +2475,7 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
     let idx = state
@@ -2492,7 +2523,7 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
         .expect("draw");
     let screen = screen_text(terminal.backend().buffer());
     assert!(screen.contains("Connections"), "overlay title");
-    assert!(screen.contains("Anthropic Messages API"), "adapter row");
+    assert!(screen.contains("Anthropic API"), "adapter row");
     assert!(screen.contains("↑/↓: select"), "footer keybindings");
     assert!(screen.contains(&masked), "masked key is rendered");
     assert!(
@@ -2515,7 +2546,7 @@ fn login_modal_masks_api_key_and_escape_cancels_entry() {
 
 #[test]
 fn login_modal_navigates_and_refreshes_provider_status() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     execute_input_action(InputAction::OpenLoginModal, &mut state, &mut writer);
 
@@ -2546,7 +2577,7 @@ fn login_modal_navigates_and_refreshes_provider_status() {
 
 #[test]
 fn per_session_drafts_keep_text_and_cursor_with_each_run() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     state.runs = vec![test_run_record("r1"), test_run_record("r2")];
     state.selected_idx = 0;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
@@ -2590,7 +2621,7 @@ fn per_session_drafts_keep_text_and_cursor_with_each_run() {
 
 #[test]
 fn failed_start_restores_the_typed_prompt_for_a_retry() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     let (mut dead, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
@@ -2617,7 +2648,7 @@ fn failed_start_restores_the_typed_prompt_for_a_retry() {
 
 #[test]
 fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
@@ -2655,7 +2686,7 @@ fn ctrl_n_with_text_stashes_the_draft_instead_of_dropping_it() {
 
 #[test]
 fn daemon_errors_land_in_chat_and_banners_expire_after_eight_seconds() {
-    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::CLAUDE);
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
@@ -2711,14 +2742,14 @@ fn daemon_errors_land_in_chat_and_banners_expire_after_eight_seconds() {
 fn parses_reload_command_and_rejects_extra_args() {
     let root = Path::new("/tmp/repo");
     assert_eq!(
-        parse_input_action("/reload", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/reload", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::Reload
     );
     assert_eq!(
-        parse_input_action("  /reload  ", None, root, CliKind::Claude),
+        parse_input_action("  /reload  ", None, root, ProviderId::CLAUDE),
         InputAction::Reload
     );
-    match parse_input_action("/reload now", Some("r1"), root, CliKind::Claude) {
+    match parse_input_action("/reload now", Some("r1"), root, ProviderId::CLAUDE) {
         InputAction::Notice(msg) => {
             assert!(msg.contains("usage: /reload"), "{msg}");
         }
@@ -2726,7 +2757,7 @@ fn parses_reload_command_and_rejects_extra_args() {
     }
     // A different command sharing the `/re` prefix must not become /reload.
     assert!(matches!(
-        parse_input_action("/replay", Some("r1"), root, CliKind::Claude),
+        parse_input_action("/replay", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::ShowReplay
     ));
 }
@@ -2780,7 +2811,7 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
     )
     .expect("write MCP server");
 
-    let mut state = AttachState::new(dir.clone(), CliKind::Claude);
+    let mut state = AttachState::new(dir.clone(), ProviderId::CLAUDE);
     state.skills = vec![dingo_core::skills::SkillSummary {
         name: "stale-skill".to_owned(),
         description: "old".to_owned(),
@@ -2788,7 +2819,7 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
     }];
     state.draft_entries.clear();
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
-    let action = parse_input_action("/reload", None, &dir, CliKind::Claude);
+    let action = parse_input_action("/reload", None, &dir, ProviderId::CLAUDE);
     execute_input_action(action, &mut state, &mut writer);
 
     let expected_roles = dingo_core::config::discover_roles(&dir).len();
@@ -2816,7 +2847,7 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
 
     // Invalid config surfaces an error instead of claiming reload success.
     fs::write(dingo_dir.join("config.toml"), "not = [valid toml").expect("write bad config");
-    let action = parse_input_action("/reload", None, &dir, CliKind::Claude);
+    let action = parse_input_action("/reload", None, &dir, ProviderId::CLAUDE);
     execute_input_action(action, &mut state, &mut writer);
     let banner = state.banner.clone().unwrap_or_default();
     assert!(banner.starts_with("Reload failed:"), "{banner}");
@@ -2827,7 +2858,7 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
 /// A window with `runs`, the first of them open, and the daemon's end of the connection.
 fn window(runs: Vec<RunRecord>) -> (AttachState, LocalStream, BufReader<LocalStream>) {
     let (mut writer, reader) = approval_pair();
-    let mut state = AttachState::new(PathBuf::from("/tmp/project"), CliKind::Claude);
+    let mut state = AttachState::new(PathBuf::from("/tmp/project"), ProviderId::CLAUDE);
     let snapshot = ServerMessage::Snapshot {
         runs,
         active_run_ids: Vec::new(),
@@ -3078,7 +3109,7 @@ fn started(run_id: &str, parent: Option<&str>) -> ServerMessage {
             run_id: run_id.to_owned(),
             parent_run_id: parent.map(str::to_owned),
             role_name: "alpha".to_owned(),
-            worker: CliKind::Claude,
+            worker: ProviderId::CLAUDE,
             reviewer: None,
             prompt: "New work".to_owned(),
             name: None,
@@ -3575,7 +3606,7 @@ fn a_draft_outlives_a_command_and_a_restart() {
     assert_eq!(state.input_buf.as_str(), "half a thought");
     state.persist_drafts();
 
-    let next = AttachState::new(PathBuf::from("/tmp/project"), CliKind::Claude);
+    let next = AttachState::new(PathBuf::from("/tmp/project"), ProviderId::CLAUDE);
     let mut next = next.with_data_dir(dir.clone());
     let snapshot = ServerMessage::Snapshot {
         runs: vec![run_with("r1", "Fix it", RunStatus::Completed)],

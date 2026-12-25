@@ -2,7 +2,9 @@
 // script that relies on executable script permissions and `read`/`case` builtins.
 #![cfg(unix)]
 
-use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CodexAdapter};
+use dingo_core::adapter::{
+    AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProgramAgent, ProviderId,
+};
 use dingo_core::permissions::ApprovalRequest;
 use dingo_core::tools::{enter_run_context, ToolRunContext};
 use std::fs;
@@ -112,7 +114,7 @@ fn run_mock_in(
     // Dingo's own data directory exists before any run.
     fs::create_dir_all(root.join("data")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    let adapter = CodexAdapter::with_binary(&binary)
+    let adapter = ProgramAgent::with_binary(ProviderId::CODEX, &binary)
         .with_model("test-model")
         .with_timeouts(Some(Duration::from_secs(8)), Some(Duration::from_secs(1)));
     let _guard = enter_run_context(ToolRunContext {

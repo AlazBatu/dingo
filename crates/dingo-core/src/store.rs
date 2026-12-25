@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::adapter::{AgentEvent, CliKind};
+use crate::adapter::{AgentEvent, ProviderId};
 use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
@@ -344,8 +344,8 @@ pub struct RunRecord {
     pub role_name: String,
     pub project_root: PathBuf,
     pub prompt: String,
-    pub worker: CliKind,
-    pub reviewer: Option<CliKind>,
+    pub worker: ProviderId,
+    pub reviewer: Option<ProviderId>,
     pub status: RunStatus,
     pub merge_policy: MergePolicy,
     pub input_tokens: u64,
@@ -635,7 +635,7 @@ pub struct RuntimeRequestRecord {
 /// Aggregated local token usage per backend CLI since a cutoff timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerUsageRollup {
-    pub worker: CliKind,
+    pub worker: ProviderId,
     pub runs: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -667,7 +667,7 @@ impl UsageScope {
 /// Local consumption totals for one backend CLI, including persisted tool-call counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRow {
-    pub worker: CliKind,
+    pub worker: ProviderId,
     pub runs: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -1263,7 +1263,7 @@ impl SqliteStore {
     pub fn switch_run_backend(
         &self,
         run_id: &str,
-        worker: CliKind,
+        worker: ProviderId,
         compacted_context: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock_conn()?;
@@ -1278,12 +1278,7 @@ impl SqliteStore {
                 updated_at_ms = ?4
             WHERE id = ?1
             "#,
-            params![
-                run_id,
-                worker.binary_name(),
-                compacted_context,
-                updated_at_ms
-            ],
+            params![run_id, worker.name(), compacted_context, updated_at_ms],
         )?;
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
@@ -2920,9 +2915,7 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (worker_str, runs_i64, input_i64, output_i64, cache_i64) = row?;
-            let Ok(worker) = CliKind::from_str(&worker_str) else {
-                continue;
-            };
+            let worker = ProviderId::stored(&worker_str);
             out.push(WorkerUsageRollup {
                 worker,
                 runs: usize::try_from(runs_i64).unwrap_or(0),
@@ -2986,9 +2979,7 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (worker_str, runs, input, output, cache_r, cache_w, tools) = row?;
-            let Ok(worker) = CliKind::from_str(&worker_str) else {
-                continue;
-            };
+            let worker = ProviderId::stored(&worker_str);
             out.push(UsageRow {
                 worker,
                 runs: usize::try_from(runs).unwrap_or(0),
@@ -3019,8 +3010,8 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             record.role_name,
             record.project_root.to_string_lossy().as_ref(),
             record.prompt,
-            record.worker.binary_name(),
-            record.reviewer.map(|r| r.binary_name()),
+            record.worker.name(),
+            record.reviewer.map(|r| r.name()),
             record.status.as_str(),
             record.merge_policy.as_str(),
             record.input_tokens as i64,
@@ -3375,7 +3366,7 @@ fn extract_event_search_content(event: &AgentEvent) -> String {
             model,
             session_id,
         } => {
-            let mut parts = vec![cli.binary_name().to_owned()];
+            let mut parts = vec![cli.name().to_owned()];
             if let Some(m) = model.as_deref().filter(|s| !s.trim().is_empty()) {
                 parts.push(m.to_owned());
             }
@@ -4554,15 +4545,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let base_branch: Option<String> = row.get(21)?;
     let name: Option<String> = row.get(22)?;
 
-    let worker = CliKind::from_str(&worker_str).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    let reviewer = reviewer_str
-        .map(|s| CliKind::from_str(&s))
-        .transpose()
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
-        })?;
+    let worker = ProviderId::stored(&worker_str);
+    let reviewer = reviewer_str.map(|name| ProviderId::stored(&name));
     let status = RunStatus::from_str(&status_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
     })?;
@@ -4884,8 +4868,8 @@ pub(crate) mod tests {
             role_name: "worker".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: format!("task {id}"),
-            worker: CliKind::OpenCode,
-            reviewer: Some(CliKind::Claude),
+            worker: ProviderId::OPENCODE,
+            reviewer: Some(ProviderId::CLAUDE),
             status: RunStatus::Queued,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -5409,7 +5393,7 @@ pub(crate) mod tests {
                 0,
                 "orchestrator",
                 &AgentEvent::Started {
-                    cli: CliKind::OpenCode,
+                    cli: ProviderId::OPENCODE,
                     model: None,
                     session_id: None,
                 },
@@ -5915,18 +5899,18 @@ pub(crate) mod tests {
     fn usage_rollup_counts_tools_by_scope() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let mut root = sample_run("root", 1_000);
-        root.worker = CliKind::Claude;
+        root.worker = ProviderId::CLAUDE;
         root.input_tokens = 100;
         root.output_tokens = 10;
         store.insert_run(&root).expect("insert root");
         let mut child = sample_run("child", 2_000);
         child.parent_run_id = Some("root".to_owned());
-        child.worker = CliKind::OpenCode;
+        child.worker = ProviderId::OPENCODE;
         child.input_tokens = 50;
         child.cache_read_tokens = 25;
         store.insert_run(&child).expect("insert child");
         let mut other = sample_run("other", 9_000);
-        other.worker = CliKind::Claude;
+        other.worker = ProviderId::CLAUDE;
         other.project_root = PathBuf::from("/tmp/elsewhere");
         other.input_tokens = 7;
         store.insert_run(&other).expect("insert other");
@@ -5944,7 +5928,7 @@ pub(crate) mod tests {
         assert_eq!(session.len(), 2);
         let claude = session
             .iter()
-            .find(|r| r.worker == CliKind::Claude)
+            .find(|r| r.worker == ProviderId::CLAUDE)
             .unwrap();
         assert_eq!(
             (claude.runs, claude.input_tokens, claude.tool_calls),
@@ -5952,7 +5936,7 @@ pub(crate) mod tests {
         );
         let oc = session
             .iter()
-            .find(|r| r.worker == CliKind::OpenCode)
+            .find(|r| r.worker == ProviderId::OPENCODE)
             .unwrap();
         assert_eq!((oc.cache_read_tokens, oc.tool_calls), (25, 2));
 
@@ -5994,21 +5978,21 @@ pub(crate) mod tests {
     fn aggregates_worker_usage_since_timestamp() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let mut r1 = sample_run("u1", 1_000);
-        r1.worker = CliKind::Antigravity;
+        r1.worker = ProviderId::ANTIGRAVITY;
         r1.input_tokens = 200;
         r1.output_tokens = 50;
         r1.cache_read_tokens = 1_000;
         store.insert_run(&r1).expect("insert r1");
 
         let mut r2 = sample_run("u2", 5_000);
-        r2.worker = CliKind::Antigravity;
+        r2.worker = ProviderId::ANTIGRAVITY;
         r2.input_tokens = 300;
         r2.output_tokens = 100;
         r2.cache_read_tokens = 2_000;
         store.insert_run(&r2).expect("insert r2");
 
         let mut r3 = sample_run("u3", 6_000);
-        r3.worker = CliKind::ClaudeOauth;
+        r3.worker = ProviderId::CLAUDE_OAUTH;
         r3.input_tokens = 400;
         r3.output_tokens = 80;
         store.insert_run(&r3).expect("insert r3");
@@ -6017,7 +6001,7 @@ pub(crate) mod tests {
         assert_eq!(rollups.len(), 2);
         let ag = rollups
             .iter()
-            .find(|r| r.worker == CliKind::Antigravity)
+            .find(|r| r.worker == ProviderId::ANTIGRAVITY)
             .expect("antigravity rollup");
         assert_eq!(ag.runs, 1);
         assert_eq!(ag.input_tokens, 300);
@@ -6975,9 +6959,9 @@ pub(crate) mod tests {
         {
             let store = SqliteStore::open(&path).unwrap();
             for (id, worker, session) in [
-                ("live", CliKind::OpenCode, Some("s")),
-                ("reset", CliKind::OpenCode, None),
-                ("codex", CliKind::Codex, Some("s")),
+                ("live", ProviderId::OPENCODE, Some("s")),
+                ("reset", ProviderId::OPENCODE, None),
+                ("codex", ProviderId::CODEX, Some("s")),
             ] {
                 let mut run = sample_run(id, 1);
                 run.role_name = "hunter".to_owned();

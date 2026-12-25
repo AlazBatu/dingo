@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::offline_opencode_stub;
-use dingo_core::adapter::{AdapterRequest, AgentEvent, CliAdapter, CliKind, OpenCodeAdapter};
+use dingo_core::adapter::{AdapterRequest, AgentEvent, CliAdapter, ProgramAgent, ProviderId};
 use dingo_core::engine::RunStatus;
 use dingo_core::store::{RunRecord, SqliteStore};
 use dingo_core::workspace::MergePolicy;
@@ -43,7 +43,7 @@ fn make_run(
         role_name: role.to_owned(),
         project_root,
         prompt: "delegate audit to child".to_owned(),
-        worker: CliKind::OpenCode,
+        worker: ProviderId::OPENCODE,
         reviewer: None,
         status: RunStatus::Running,
         merge_policy: MergePolicy::default(),
@@ -88,7 +88,7 @@ fn opencode_keeps_its_own_tools_and_a_dispatched_child_is_tracked() {
     std::env::set_var("DINGO_STUB_CFG_DUMP", &cfg_dump);
     std::env::set_var("DINGO_STUB_TEXT", "delegating via dingo dispatch --parent");
 
-    let adapter = OpenCodeAdapter::with_binary(fake_bin);
+    let adapter = ProgramAgent::with_binary(ProviderId::OPENCODE, fake_bin);
     let req = AdapterRequest {
         prompt: "Audit with a child subagent via dingo dispatch --parent".to_owned(),
         working_dir: tmp.0.clone(),

@@ -4,33 +4,13 @@ pub(crate) const TRACK_USAGE: &str = "usage: /track <sembol|hata>";
 pub(crate) const PACK_USAGE: &str = "usage: /pack <task>";
 pub(crate) const ADVISE_USAGE: &str = "usage: /advise [backend] <soru>";
 
-/// Deterministic, ordered catalogue of all known backends used to pick an
-/// adviser backend that differs from the active default worker.
-const ADVISER_BACKENDS: [CliKind; 12] = [
-    CliKind::Claude,
-    CliKind::OpenCode,
-    CliKind::ClaudeOauth,
-    CliKind::Antigravity,
-    CliKind::Agy,
-    CliKind::OpenAi,
-    CliKind::OpenRouter,
-    CliKind::DeepSeek,
-    CliKind::Ollama,
-    CliKind::Anthropic,
-    CliKind::Refuseless,
-    CliKind::Codex,
-];
-
 /// Picks a second-opinion backend that is never equal to `default_worker`.
 ///
-/// Walks the fixed [`ADVISER_BACKENDS`] order and returns the next variant,
-/// wrapping around so the result is stable and fully deterministic.
-pub(crate) fn pick_adviser_backend(default_worker: CliKind) -> CliKind {
-    let idx = ADVISER_BACKENDS
-        .iter()
-        .position(|k| *k == default_worker)
-        .unwrap_or(0);
-    ADVISER_BACKENDS[(idx + 1) % ADVISER_BACKENDS.len()]
+/// Takes the next one in the list of providers, so the result is stable.
+pub(crate) fn pick_adviser_backend(default_worker: ProviderId) -> ProviderId {
+    let all = dingo_core::providers::all();
+    let at = all.iter().position(|p| p.id == default_worker).unwrap_or(0);
+    all[(at + 1) % all.len()].id
 }
 
 /// Read-only bug/security scan prompt for `/hunt`.

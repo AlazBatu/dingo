@@ -1,8 +1,8 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
 use super::live::{allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces};
-use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
+use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
 use crate::permissions::unwrap_shell;
-use crate::provider_modes::Mode;
+use crate::providers::modes::Mode;
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -140,7 +140,7 @@ impl Turn {
                 }
                 self.thread = Some(thread.into());
                 emit(AgentEvent::Started {
-                    cli: CliKind::Codex,
+                    cli: ProviderId::CODEX,
                     model: result["model"]
                         .as_str()
                         .map(str::to_owned)
