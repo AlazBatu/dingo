@@ -2591,6 +2591,12 @@ fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
         "cargo" | "npm" | "yarn" | "pnpm" | "pip" | "pip3" | "poetry" | "twine" => {
             classify_package_manager(cmd)
         }
+        // They run what the project says, as `cargo test` and `npm test` do.
+        "python" | "python3" | "pytest" | "uv" | "ruff" | "node" | "npx" | "deno" | "bun"
+        | "tsc" | "jest" | "vitest" | "eslint" | "prettier" | "make" | "cmake" | "ctest"
+        | "ninja" | "go" | "gofmt" | "rustc" | "rustfmt" | "swift" | "swiftc" | "xcodebuild"
+        | "gradle" | "mvn" | "java" | "javac" | "ruby" | "rake" | "bundle" | "php" | "composer"
+        | "dotnet" | "clang" | "gcc" | "jq" => EffectClass::LocalWrite,
         "sed" => classify_sed(cmd),
         "find" => classify_find(cmd),
         "mv" | "cp" | "touch" | "mkdir" | "chmod" | "chown" | "ln" | "tee" | "install" => {

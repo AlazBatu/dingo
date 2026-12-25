@@ -3088,6 +3088,14 @@ fn api_steer(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         Some(serde_json::Value::Bool(wake)) => *wake,
         Some(_) => return (400, json_error("wake_on_restart must be a boolean")),
     };
+    // The user writes to a working agent. One that has just ended gets an ordinary message.
+    if val.get("only_while_working") == Some(&serde_json::Value::Bool(true)) {
+        let working =
+            resolve_run(data_dir, run_id).is_ok_and(|run| run.status == RunStatus::Running);
+        if !working {
+            return (200, r#"{"ok":true,"working":false}"#.to_owned());
+        }
+    }
     let message = match enqueue_message(
         data_dir,
         run_id,

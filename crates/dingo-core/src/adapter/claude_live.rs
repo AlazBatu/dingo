@@ -1,5 +1,5 @@
 //! One turn of Claude Code over its two-way JSON protocol, the one its own SDK uses.
-use super::kept::BY_ITSELF;
+use super::kept::message_beside;
 use super::live::{allowed, answers, as_base64, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser};
 use crate::provider_modes::Mode;
@@ -182,17 +182,19 @@ impl Dialog for Turn {
     }
 
     fn ask(&mut self, ask: Ask) {
-        let prompt = ask.prompt.replace(BY_ITSELF, "");
-        self.ask = Some(Ask {
-            prompt: prompt.trim().to_owned(),
-            ..ask
-        });
+        let prompt = message_beside(&ask.prompt);
+        self.ask = Some(Ask { prompt, ..ask });
         if self.began_by_itself() {
             // Claude is already at it. A message of the user has its turn after that.
             self.ask = self.ask.take().filter(|ask| !ask.prompt.is_empty());
         } else if self.input.is_some() {
             self.say();
         }
+    }
+
+    fn add(&mut self, text: &str) -> bool {
+        self.send(&json!({"type":"user","message":{"role":"user","content":text}}));
+        self.input.is_some()
     }
 
     fn close(&mut self) {

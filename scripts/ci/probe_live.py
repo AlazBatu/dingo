@@ -206,6 +206,45 @@ def goes_on_in_the_background(base: Path, dingo: Path, links: dict, cli: str, sh
     return cli, "background", checks, [], again
 
 
+def takes_a_message_while_it_works(base: Path, dingo: Path, links: dict, cli: str, show: bool):
+    """What the user writes while the agent works reaches it in the same turn, or right after it."""
+    model = type("M", (ModeModel,), {"script": [], "seen": [], "fetched": False})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    probe = Session(base, dingo, links, server.server_port, f"{cli}-steer")
+    probe.data.mkdir(exist_ok=True)
+    probe.write(probe.data / "provider-modes.json", {cli: "full" if cli != "opencode" else "auto"})
+    model.script = [shell(cli, "sleep 3; echo ONE"), shell(cli, "echo TWO")]
+    if cli == "codex":
+        model.script[0][1]["yield_time_ms"] = 6000
+    with probe.serving():
+        started = time.time()
+        turn = threading.Thread(target=probe.call, args=("dispatch", "Go", "--worker", cli, "--no-review", "--json", "--wait"))
+        turn.start()
+        while not (probe.data / "state.db").exists() or not any(k == "tool_call" for k, _ in events(probe)[0]):
+            time.sleep(0.2)
+            if time.time() - started > 20:
+                break
+        with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
+            run = conn.execute("select id from runs").fetchone()[0]
+        probe.call("steer", run, "ALSOTHIS", "--wake-on-restart")
+        turn.join()
+        seconds = time.time() - started
+        in_turn = any("ALSOTHIS" in request for request in model.seen)
+        time.sleep(4)
+    server.shutdown()
+    log = events(probe)[0]
+    if show:
+        print(cli, "steer", [(k, str(p)[:160]) for k, p in log])
+    checks = {
+        "hears it": any("ALSOTHIS" in request for request in model.seen),
+        "is in the chat once": sum("ALSOTHIS" in str(p) for k, p in log) == 1,
+    }
+    if cli != "agy":
+        checks["hears it in the same turn"] = in_turn
+    return cli, "steer", checks, [], seconds
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dingo", default="target/debug/dingo")
@@ -225,10 +264,12 @@ def main():
                 pool.submit(try_cli, base, Path(args.dingo).resolve(), links, cli, mode, args.show)
                 for cli in clis
                 for mode in args.mode or TRIED[cli]
-                if mode != "background"
+                if mode not in ("background", "steer")
             ]
             if not args.mode or "background" in args.mode:
                 jobs += [pool.submit(goes_on_in_the_background, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
+            if not args.mode or "steer" in args.mode:
+                jobs += [pool.submit(takes_a_message_while_it_works, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             for job in jobs:
                 cli, mode, checks, asked, seconds = job.result()
                 print(f"{cli} {mode}: {seconds:.1f} s, asked {len(asked)} times")

@@ -22,6 +22,23 @@ const BACKGROUND_FILE: &str = "background.json";
 /// The text of the message that starts a turn which the CLI has begun by itself.
 pub(crate) const BY_ITSELF: &str = "[background work] The agent goes on after its background work.";
 
+/// What `prompt` says besides [`BY_ITSELF`]. Empty when nothing but that woke the session.
+pub(super) fn message_beside(prompt: &str) -> String {
+    if !prompt.contains(BY_ITSELF) {
+        return prompt.to_owned();
+    }
+    let rest = prompt.replace(BY_ITSELF, "");
+    let says_something = rest.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty() && !line.starts_with(crate::engine::NOTICE_HEAD)
+    });
+    if says_something {
+        rest.trim().to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// A running CLI and what it writes.
 pub(super) struct Process {
     pub guard: ChildProcessGroupGuard,

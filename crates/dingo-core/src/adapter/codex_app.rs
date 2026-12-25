@@ -91,6 +91,10 @@ impl Turn {
         msg: &Value,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
+        // An answer to what the user added.
+        if msg["id"] == 4 {
+            return Ok(());
+        }
         if let Some(err) = msg["error"]["message"].as_str() {
             return Err(failure(err));
         }
@@ -160,6 +164,17 @@ impl Dialog for Turn {
             self.commands.clear();
             let _ = self.begin_turn();
         }
+    }
+
+    fn add(&mut self, text: &str) -> bool {
+        let Some(turn) = &self.turn else {
+            return false;
+        };
+        let _ = self.send(json!({"id":4,"method":"turn/steer","params":{
+            "threadId":self.thread,"expectedTurnId":turn,
+            "input":[{"type":"text","text":text}]
+        }}));
+        true
     }
 
     fn close(&mut self) {

@@ -173,6 +173,7 @@ login_calls, verify_calls = [], []
 update_calls = []
 onboarding_state = dict(complete=True, mode="basic")
 # What differs between a Mac and other computers.
+at_work = dict(hears=False)
 machine = dict(key_store="macOS Keychain", awake=True, terminal=True)
 update_state = dict(
     current="v0.1.0-dev", channel="dev", latest=None, update_available=False,
@@ -646,6 +647,9 @@ def respond(route):
             bid = payload.get("id")
             bots_state[:] = [b for b in bots_state if b["bot_id"] != bid]
             return route.fulfill(json=dict(revision=dict(bot_id=bid, status="deleted")))
+    if path.endswith("/steer") and not at_work["hears"]:
+        # The queue is for programs that take no message while they work.
+        return route.fulfill(json=dict(ok=True, working=False))
     if request.method == "POST":
         payload = request.post_data_json
         if path.endswith("/workflows/validate"):
@@ -1043,6 +1047,14 @@ def respond(route):
                                           for s in workflow["spec"]["steps"]])],
             workers=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
             key_store=machine["key_store"],
+            provider_modes=[
+                dict(provider="claude", mode="auto", modes=[
+                    dict(id="auto", label="Auto", about="Claude checks each step itself."),
+                    dict(id="full", label="Full access", about="Never asks.")]),
+                dict(provider="opencode", mode="auto", modes=[
+                    dict(id="auto", label="OpenCode's own rules", about="Asks what your settings say."),
+                    dict(id="ask", label="Ask for approval", about="Asks before it edits a file.")]),
+            ],
             role_routing=dict(
                 alpha=dict(worker="codex", model="gpt-6.3-astra"),
                 hunter=dict(worker="codex", model=None),
@@ -2943,6 +2955,12 @@ def check_settings_and_mcp(page):
     get("#settings-nav-general").click()
     expect(get("#settings-pane-general")).to_be_visible()
     expect(get("#perm-mode-select")).to_be_visible()
+    # Each program has its own modes, and says what the chosen one lets it do.
+    claude = get("#provider-modes .settings-row").first
+    expect(claude).to_contain_text("Claude checks each step itself.")
+    get("#provider-mode-claude").select_option("full")
+    expect(claude).to_contain_text("Never asks.")
+    assert last_post("/api/settings")[1] == dict(provider_mode=dict(provider="claude", mode="full"))
     expect(get("#accent-select")).to_be_visible()
     # Model, provider and effort have one home.
     expect(get("#settings-pane-general")).not_to_contain_text("Effort")
@@ -3588,6 +3606,19 @@ def check_decisions(page):
         decision(3, "question", dict(title="Which language?", recommended="en", reversible=True, options=[
             dict(id="en", label="English"), dict(id="tr", label="Turkish")]), "assumed"),
     ])
+    asked = dict(title="Which days?", recommended="", reversible=False, live=True, many=True, options=[
+        dict(id="o0", label="Monday"), dict(id="o1", label="Tuesday"), dict(id="o2", label="Friday")])
+    waiting_decisions.append(decision(9, "question", asked, "open"))
+    refresh(page)
+    page.click("#tab-waiting")
+    days = get('#waiting-list .decision[data-decision="9"]')
+    days.get_by_role("button", name="Send answer").click()
+    expect(days.get_by_role("status")).to_have_text("Choose an answer or add a note.")
+    for day in ("o0", "o1", "o2"):
+        days.locator(f'.choice[data-option="{day}"]').click()
+    waiting_decisions.pop()
+    days.get_by_role("button", name="Send answer").click()
+    assert last_post("/api/decisions/9")[1]["options"] == ["o0", "o1", "o2"]
     refresh(page)
     # What the agent already did does not count as waiting.
     expect(number).to_have_text(str(before + 1))
@@ -4899,6 +4930,23 @@ def test_workspace():
             expect(get("#composer-queue-list li:visible")).to_have_count(remaining)
         assert [p["prompt"] for _, p in posts] == ["third", "first"]
         assert posts[0][1]["message_id"] != posts[1][1]["message_id"]
+        runs[1]["status"] = "running"
+        refresh(page)
+        at_work["hears"] = True
+        page.fill("#main-input", "use tabs")
+        page.click("#main-send-btn")
+        expect(get("#main-input")).to_have_value("")
+        page.wait_for_timeout(200)
+        path, sent = last_post("/zephyr/steer")
+        assert sent["body"] == "use tabs" and sent["wake_on_restart"], sent
+        expect(get("#composer-queue")).to_be_hidden()
+        at_work["hears"] = False
+        status_state["background_runs"] = ["zephyr"]
+        refresh(page)
+        get("#background-stop").click()
+        expect(get("#background-work")).to_be_hidden()
+        last_post("/zephyr/cancel")
+        status_state["background_runs"] = []
         page.fill("#main-input", "unsent")
         page.click('[data-run-id="vega"]')
         page.reload()
