@@ -92,24 +92,73 @@ pub struct DiffReviewState {
     pub comments: BTreeMap<String, String>,
     /// What each decided or commented change looked like, under the key of the decision.
     #[serde(default)]
-    pub marks: BTreeMap<String, String>,
+    pub marks: BTreeMap<String, Mark>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
 
-/// What `file` changes, regardless of where the lines are now.
-fn mark_of<'a>(path: &str, hunks: impl IntoIterator<Item = &'a DiffHunk>) -> String {
-    let mut text = path.to_owned();
-    for line in hunks.into_iter().flat_map(|hunk| &hunk.lines) {
-        let sign = match line.kind {
-            DiffLineKind::Add => "\n+",
-            DiffLineKind::Delete => "\n-",
-            DiffLineKind::Context | DiffLineKind::Meta => continue,
-        };
-        text.push_str(sign);
-        text.push_str(&line.text);
+/// How to find a change again after the agent has worked on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    path: String,
+    /// Its added and deleted lines, each with its sign.
+    lines: Vec<String>,
+    /// Which one it is of several in the file that look the same.
+    nth: usize,
+    /// The mark is about the file as a whole.
+    whole_file: bool,
+}
+
+fn changed_lines<'a>(hunks: impl IntoIterator<Item = &'a DiffHunk>) -> Vec<String> {
+    hunks
+        .into_iter()
+        .flat_map(|hunk| &hunk.lines)
+        .filter_map(|line| match line.kind {
+            DiffLineKind::Add => Some(format!("+{}", line.text)),
+            DiffLineKind::Delete => Some(format!("-{}", line.text)),
+            DiffLineKind::Context | DiffLineKind::Meta => None,
+        })
+        .collect()
+}
+
+impl Mark {
+    /// The hunk that is this change and nothing else.
+    fn same<'a>(&self, files: &'a [DiffFile]) -> Option<&'a DiffHunk> {
+        (files.iter().filter(|file| file.path == self.path))
+            .flat_map(|file| &file.hunks)
+            .filter(|hunk| changed_lines([*hunk]) == self.lines)
+            .nth(self.nth)
     }
-    crate::trust::sha256_hex(text.as_bytes())
+
+    /// A hunk that still has this change in it, next to others, or in a file with a new name.
+    fn within<'a>(&self, files: &'a [DiffFile]) -> Option<&'a DiffHunk> {
+        let holds = |hunk: &DiffHunk, change: &[&String]| {
+            changed_lines([hunk])
+                .windows(change.len())
+                .any(|window| window.iter().eq(change.iter().copied()))
+        };
+        let all: Vec<&String> = self.lines.iter().collect();
+        let own = files.iter().filter(|file| file.path == self.path);
+        if let Some(hunk) = (own.clone().flat_map(|file| &file.hunks))
+            .rfind(|hunk| !all.is_empty() && holds(hunk, &all))
+        {
+            return Some(hunk);
+        }
+        // Git shows a renamed file as one that is gone and one that is new.
+        let gone = own
+            .clone()
+            .all(|file| file.status == DiffFileStatus::Deleted);
+        let added: Vec<&String> = all.into_iter().filter(|l| l.starts_with('+')).collect();
+        // A lone brace is in every new file.
+        let telling = |line: &&String| line.chars().filter(|c| c.is_alphanumeric()).count() >= 3;
+        if !gone || !added.iter().any(telling) {
+            return None;
+        }
+        (files.iter())
+            .filter(|file| file.status == DiffFileStatus::Added)
+            .flat_map(|file| &file.hunks)
+            .rfind(|hunk| holds(hunk, &added))
+    }
 }
 
 impl DiffReviewState {
@@ -129,14 +178,30 @@ impl DiffReviewState {
     pub fn mark(&mut self, files: &[DiffFile]) {
         self.marks.clear();
         for file in files {
-            self.marks
-                .insert(file.path.clone(), mark_of(&file.path, &file.hunks));
-            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+            self.marks.insert(
+                file.path.clone(),
+                Mark {
+                    path: file.path.clone(),
+                    lines: changed_lines(&file.hunks),
+                    nth: 0,
+                    whole_file: true,
+                },
+            );
+            let mut seen: BTreeMap<Vec<String>, usize> = BTreeMap::new();
             for hunk in &file.hunks {
-                let mark = mark_of(&file.path, [hunk]);
-                let nth = seen.entry(mark.clone()).or_default();
-                self.marks.insert(hunk.id.clone(), format!("{mark}#{nth}"));
-                *nth += 1;
+                let lines = changed_lines([hunk]);
+                let count = seen.entry(lines.clone()).or_default();
+                let nth = *count;
+                *count += 1;
+                self.marks.insert(
+                    hunk.id.clone(),
+                    Mark {
+                        path: file.path.clone(),
+                        lines,
+                        nth,
+                        whole_file: false,
+                    },
+                );
             }
         }
         let decided = |key: &String| {
@@ -148,47 +213,52 @@ impl DiffReviewState {
     }
 
     /// Moves each decision to where its change is in `files` now. A decision about a change that
-    /// the agent has since altered or taken back is over. Of several changes that look the same,
-    /// a rejection stays with one of them as long as there is one.
+    /// the agent has since altered or taken back is over. A rejection goes further than an
+    /// approval: it stays as long as the rejected lines are there, also next to new changes or
+    /// in a renamed file, and it wins over an approval in the same place.
     pub fn settle(&mut self, files: &[DiffFile]) {
         if self.marks.is_empty() {
             // Saved by a version that kept no marks: the positions are all there is.
             return;
         }
-        let mut now: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for file in files {
-            for hunk in &file.hunks {
-                now.entry(mark_of(&file.path, [hunk]))
-                    .or_default()
-                    .push(hunk.id.clone());
-            }
-        }
         let old = std::mem::replace(self, Self::new(self.run_id.clone()));
         self.updated_at_ms = old.updated_at_ms;
+        let mut rejected = Vec::new();
         for (key, mark) in &old.marks {
-            let rejected = old.hunk_decisions.get(key) == Some(&ReviewDecision::Rejected);
-            let new_key = match mark.split_once('#') {
-                Some((mark, nth)) => now.get(mark).and_then(|ids| {
-                    let nth: usize = nth.parse().ok()?;
-                    ids.get(nth).or_else(|| ids.last().filter(|_| rejected))
-                }),
-                None => files
-                    .iter()
-                    .find(|file| file.path == *key && mark_of(&file.path, &file.hunks) == *mark)
-                    .map(|file| &file.path),
-            };
-            let Some(new_key) = new_key else {
+            let comment = old.comments.get(key);
+            if mark.whole_file {
+                let same = files.iter().find(|file| {
+                    file.path == mark.path && changed_lines(&file.hunks) == mark.lines
+                });
+                let Some(file) = same else {
+                    continue;
+                };
+                if let Some(decision) = old.file_decisions.get(key) {
+                    self.file_decisions.insert(file.path.clone(), *decision);
+                }
+                if let Some(comment) = comment {
+                    self.comments.insert(file.path.clone(), comment.clone());
+                }
+                continue;
+            }
+            let decision = old.hunk_decisions.get(key).copied();
+            let mut hunk = mark.same(files);
+            if decision == Some(ReviewDecision::Rejected) {
+                hunk = hunk.or_else(|| mark.within(files));
+                rejected.extend(hunk.map(|hunk| hunk.id.clone()));
+            }
+            let Some(hunk) = hunk else {
                 continue;
             };
-            if let Some(decision) = old.file_decisions.get(key) {
-                self.file_decisions.insert(new_key.clone(), *decision);
+            if let Some(decision) = decision {
+                self.hunk_decisions.insert(hunk.id.clone(), decision);
             }
-            if let Some(decision) = old.hunk_decisions.get(key) {
-                self.hunk_decisions.insert(new_key.clone(), *decision);
+            if let Some(comment) = comment {
+                self.comments.insert(hunk.id.clone(), comment.clone());
             }
-            if let Some(comment) = old.comments.get(key) {
-                self.comments.insert(new_key.clone(), comment.clone());
-            }
+        }
+        for id in rejected {
+            self.hunk_decisions.insert(id, ReviewDecision::Rejected);
         }
         self.mark(files);
     }
@@ -938,6 +1008,37 @@ mod tests {
         second.mark(&twins);
         second.settle(&diff(&[(1, "one")]));
         assert_eq!(second.hunk_decisions["0:0"], ReviewDecision::Rejected);
+        // The agent takes one of two back: what is left may be the rejected one.
+        let many: Vec<(usize, &str)> = (0..11)
+            .map(|n| (n * 10 + 1, ["one", "x"][usize::from(n % 8 != 2)]))
+            .collect();
+        let files = diff(&many);
+        let mut state = DiffReviewState::new("r");
+        decide(&mut state, "0:2", ReviewDecision::Approved);
+        decide(&mut state, "0:10", ReviewDecision::Rejected);
+        state.mark(&files);
+        state.settle(&diff(&many[..10]));
+        assert_eq!(state.hunk_decisions["0:2"], ReviewDecision::Rejected);
+
+        // Rejected lines that now stand next to a new change, or in a renamed file.
+        let mut state = DiffReviewState::new("r");
+        decide(&mut state, "0:0", ReviewDecision::Rejected);
+        state.mark(&diff(&[(1, "bad")]));
+        let joined = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,4 @@\n-old\n+bad\n same\n-x\n+y\n+z\n";
+        let renamed = "diff --git a/b.rs b/b.rs\nnew file mode 100644\n--- /dev/null\n+++ b/b.rs\n@@ -0,0 +1,2 @@\n+bad\n+more\n";
+        let moved = format!("diff --git a/a.rs b/a.rs\ndeleted file mode 100644\n--- a/a.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n{renamed}");
+        let fixed = joined.replace("+bad", "+good");
+        for (text, stays) in [
+            (joined, true),
+            (renamed, true),
+            (&moved, true),
+            (&fixed, false),
+        ] {
+            let mut state = state.clone();
+            state.settle(&parse_unified_diff(text));
+            assert_eq!(state.hunk_decisions.len(), usize::from(stays), "{text}");
+        }
+
         let before = diff(&[(1, "one"), (20, "two")]);
 
         let mut whole = DiffReviewState::new("r");

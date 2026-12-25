@@ -1792,7 +1792,7 @@ def check_approval_badge(page):
     expect(badge).to_have_count(0)
     pending_approvals.append(dict(request_id="req-1", run_id="terra", tool_name="bash",
                                   summary="Allow this Codex command outside its sandbox once?",
-                                  input_preview='{"command":"docker ps","cwd":"/work/dingo"}'))
+                                  input_preview='{"command":"docker ps","cwd":"/work/other","reason":"See what runs","additionalPermissions":{"network":{"enabled":true}}}'))
     page.keyboard.press("r")
     # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
@@ -1800,6 +1800,9 @@ def check_approval_badge(page):
     expect(zephyr).to_have_attribute("data-pending-approvals", "1")
     expect(zephyr.locator(".session-approval-badge")).to_have_text("Needs you")
     expect(page.locator('.run-row[data-run-id="terra"]')).to_have_count(0)
+    # A command does different things in another folder, or with the network.
+    for said in ["docker ps", "Folder: /work/other", "Reason: See what runs", "Wants to use the network"]:
+        expect(page.locator("#approvals-bar .approval-item")).to_contain_text(said)
     pending_approvals.append(dict(request_id="req-2", run_id="atlas", tool_name="write",
                                   summary="edit file"))
     page.keyboard.press("r")

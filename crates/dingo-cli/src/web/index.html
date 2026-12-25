@@ -4341,16 +4341,23 @@
 
     /* A command reads as a command, not as the JSON that carried it. */
     function requestText(req) {
-      var why = String(req.summary || req.detail || ''), what = String(req.input_preview || '');
+      var why = String(req.summary || req.detail || ''), what = String(req.input_preview || ''), more = [];
       try {
         var input = JSON.parse(what);
         var command = input && (input.command || input.cmd || input.CommandLine);
         if (Array.isArray(command)) command = command.join(' ');
         if (command) what = String(command);
         else if (toolPath(input)) what = toolPath(input);
+        if (input.reason) more.push('Reason: ' + input.reason);
+        if (command && input.cwd) more.push('Folder: ' + input.cwd);
+        var net = input.networkApprovalContext, extra = input.additionalPermissions;
+        if (net) more.push('Network: ' + [net.protocol, net.host, net.port].filter(Boolean).join(' '));
+        if (extra && extra.network && extra.network.enabled) more.push('Wants to use the network');
+        var files = extra && (extra.fileSystem || extra.file_system);
+        if (files) more.push('Wants access to: ' + [].concat(files.write || [], files.read || []).join(', '));
       } catch (_) {}
-      if (!what) return { why: '', what: why };
-      return { why: why === what ? '' : why, what: what };
+      if (!what) return { why: '', what: why, more: more };
+      return { why: why === what ? '' : why, what: what, more: more };
     }
     /* Dingo remembers the answer to these for the project. */
     var LASTING_ASKS = { browser_server: 'start the dev server', browser_port: 'open a local port in its browser' };
@@ -4390,6 +4397,7 @@
         var ask = requestText(req);
         if (ask.why) txt.append(el('p', '', ask.why));
         if (ask.what) txt.append(el('pre', '', ask.what));
+        ask.more.forEach(function (line) { txt.append(el('small', '', line), document.createElement('br')); });
         row.appendChild(txt);
         function answer(ok) {
           acts.querySelectorAll('button').forEach(function (b) { b.disabled = true; });

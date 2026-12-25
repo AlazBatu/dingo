@@ -68,7 +68,9 @@ impl Turn {
     pub(super) fn initialize(&mut self, stdin: ChildStdin) -> Result<(), AdapterError> {
         self.stdin = Some(stdin);
         self.send(json!({"id":1,"method":"initialize","params":{
-            "clientInfo":{"name":"dingo","title":"Dingo","version":env!("CARGO_PKG_VERSION")}
+            "clientInfo":{"name":"dingo","title":"Dingo","version":env!("CARGO_PKG_VERSION")},
+            // Or Codex leaves out which limits a command asks to lift.
+            "capabilities":{"experimentalApi":true}
         }}))
     }
 
@@ -164,7 +166,9 @@ impl Turn {
                 "item/commandExecution/requestApproval" => {
                     waiting.store(true, Ordering::Release);
                     let item = p["itemId"].as_str().and_then(|id| self.commands.get(id));
-                    let accept = same_turn && approve_command(p, item, &self.cwd);
+                    // Codex's own subagents have threads of their own in this process.
+                    let ours = same_turn || (!same_thread && self.turn.is_some());
+                    let accept = ours && approve_command(p, item, &self.cwd);
                     waiting.store(false, Ordering::Release);
                     if is_run_cancelled() {
                         return Err(AdapterError::Cancelled);
@@ -318,6 +322,8 @@ fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
         tool_name: "bash".into(),
         summary: if host.is_some() {
             "Allow this Codex network request?"
+        } else if params["additionalPermissions"]["network"]["enabled"] == true {
+            "Allow this Codex command to use the network once?"
         } else {
             "Allow this Codex command outside its sandbox once?"
         }

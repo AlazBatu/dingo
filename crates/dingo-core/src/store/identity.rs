@@ -39,7 +39,7 @@ impl SqliteStore {
         }
         if !matches!(
             run.trigger.as_deref(),
-            Some("bot_chat" | "room" | "room_chat" | "routine" | "routine_chat")
+            Some("bot_chat" | "room" | "room_chat" | "routine" | "routine_chat" | "workflow")
         ) {
             run.trigger = Some("user".into());
         }

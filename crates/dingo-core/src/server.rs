@@ -1187,8 +1187,9 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
             record_expired_approval_event(&store, req);
         }
     }
-    let _ = store.recover_stale_runs();
-    crate::orphans::end_all(data_dir);
+    let last_daemon = crate::orphans::replace_daemon(data_dir);
+    let _ = store.recover_stale_runs(last_daemon);
+    crate::orphans::end_all(data_dir, last_daemon);
     resume_interrupted_runs(&store, data_dir, now_ms);
     crate::adapter::remove_old_instruction_files();
     crate::browser::end_all(data_dir);
@@ -3460,6 +3461,8 @@ fn spawn_workflow_run(
                     options.permission_policy.mode = PermissionMode::ReadOnly;
                     options.verify = Default::default();
                 }
+                // Its workflow starts it, so nothing else may let it go on.
+                options.actor.trigger = Some("workflow".to_owned());
                 options.cancel_flag = Some(Arc::clone(&cancel_flag));
                 execute_daemon_run_sync(
                     &thread_data_dir,
@@ -3842,6 +3845,8 @@ fn spawn_goal_run(
                 )?;
                 options.worker = resolved_worker;
                 options.verify = Default::default();
+                // Its workflow starts it, so nothing else may let it go on.
+                options.actor.trigger = Some("workflow".to_owned());
                 options.cancel_flag = Some(Arc::clone(&cancel_flag));
                 execute_daemon_run_sync(
                     &thread_data_dir,
@@ -6658,6 +6663,7 @@ mod tests {
         add("lead", &|_| {});
         add("child", &|run| run.parent_run_id = Some("lead".into()));
         add("room", &|run| run.trigger = Some("room".into()));
+        add("step", &|run| run.trigger = Some("workflow".into()));
         add("cancelled", &|run| run.status = RunStatus::Cancelled);
         add("just-stopped", &|_| {});
         store.note_cancel("just-stopped").unwrap();
@@ -6667,7 +6673,7 @@ mod tests {
         });
         let waiting = || crate::inbox::list_wake_on_restart_runs(&dir).unwrap();
 
-        store.recover_stale_runs().unwrap();
+        store.recover_stale_runs(None).unwrap();
         resume_interrupted_runs(&store, &dir, now_ms() + 2 * RESUME_WITHIN_MS);
         assert_eq!(waiting().len(), 0, "too long ago");
         resume_interrupted_runs(&store, &dir, now_ms());
