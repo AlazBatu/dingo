@@ -5020,6 +5020,13 @@ def test_workspace():
         second_file_head = get('.diff-file[data-path="docs/web-ui.md"] .diff-file-head')
         second_file_head.get_by_role("button", name="Reject").click()
         expect(get("#diff-review-summary")).to_contain_text("1 rejected")
+        # A rejection is of use only when the agent hears of it.
+        draft = get("#main-input").input_value()
+        get("#diff-review-summary").get_by_role("button", name="Ask for changes").click()
+        expect(get("#tab-chat")).to_have_attribute("aria-selected", "true")
+        expect(get("#main-input")).to_have_value(re.compile(r"I rejected these changes.*docs/web-ui\.md @@.*```diff\n[+-]", re.S))
+        get("#main-input").fill(draft)
+        page.click("#tab-diff")
         second_file_head.get_by_role("button", name="Approve").click()
         expect(get("#diff-review-summary")).to_contain_text("Ready to merge")
 

@@ -1869,7 +1869,11 @@ fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
                 .unwrap_or(0);
             emit(AgentEvent::ToolResult {
                 name: "bash".to_owned(),
-                output: out.to_owned(),
+                output: if out.is_empty() && item["status"] == "declined" {
+                    "permission denied".to_owned()
+                } else {
+                    out.to_owned()
+                },
                 is_error: exit != 0
                     || matches!(item["status"].as_str(), Some("failed" | "declined")),
             });

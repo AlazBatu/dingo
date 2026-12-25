@@ -4272,6 +4272,9 @@ fn execute_merge(
             message: format!("run '{}' has no isolated git worktree branch", run.id),
         };
     };
+    if let Some(message) = crate::diff_review::merge_objection(data_dir, &run) {
+        return ServerMessage::Error { message };
+    }
 
     if let Err(err) = merge_worktree_branch_with_options(
         &run.project_root,
@@ -4335,6 +4338,25 @@ pub fn merge_queued_runs<Guard>(
     mut on_outcome: impl FnMut(&Path, &MergeQueueOutcome),
 ) {
     for (project_root, group) in group_runs_by_project(runs) {
+        let (group, objected): (Vec<_>, Vec<_>) = group
+            .into_iter()
+            .map(|run| {
+                let objection = crate::diff_review::merge_objection(data_dir, &run);
+                (run, objection)
+            })
+            .partition(|(_, objection)| objection.is_none());
+        for (run, objection) in objected {
+            let outcome = MergeQueueOutcome {
+                run_id: run.id,
+                branch_name: run.branch_name.unwrap_or_default(),
+                status: MergeQueueStatus::Error(objection.unwrap_or_default()),
+            };
+            on_outcome(&project_root, &outcome);
+        }
+        let group: Vec<RunRecord> = group.into_iter().map(|(run, _)| run).collect();
+        if group.is_empty() {
+            continue;
+        }
         let held_back = |status: MergeQueueStatus| {
             group
                 .iter()

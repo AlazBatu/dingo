@@ -9706,6 +9706,29 @@
       return group;
     }
 
+    /* Puts what the user rejected in the message box, where they can add why. */
+    function askForChanges() {
+      var review = state.diffReview;
+      if (!review) return;
+      var parts = [];
+      review.files.forEach(function (f) {
+        (f.hunks || []).forEach(function (h) {
+          if (effectiveHunkDecision(review.state, f.path, h.id) !== 'rejected') return;
+          var changed = h.lines.filter(function (l) { return l.kind === 'add' || l.kind === 'delete'; });
+          var lines = changed.slice(0, 6).map(function (l) { return (l.kind === 'add' ? '+' : '-') + l.text; });
+          if (changed.length > lines.length) lines.push('… ' + (changed.length - lines.length) + ' more');
+          parts.push(f.path + ' ' + h.header.replace(/^(@@.*?@@).*$/, '$1') + '\n```diff\n' + lines.join('\n') + '\n```');
+        });
+      });
+      if (!parts.length) return;
+      setActiveTab('chat');
+      var inp = document.getElementById('main-input');
+      var text = 'I rejected these changes. Undo them or do them another way:\n\n' + parts.join('\n\n') + '\n\n';
+      inp.value = (inp.value.trim() ? inp.value.trimEnd() + '\n\n' : '') + text;
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.focus();
+    }
+
     function renderDiffReviewSummary(summary) {
       var bar = document.getElementById('diff-review-summary');
       if (!bar) return;
@@ -9722,6 +9745,13 @@
       var children = [counts];
       if (summary.ready_to_merge) {
         children.push(el('span', 'diff-ready-badge', 'Ready to merge'));
+      }
+      if (summary.rejected_hunks) {
+        var ask = el('button', 'chip-btn', 'Ask for changes');
+        ask.type = 'button';
+        ask.title = 'Write to the agent about what you rejected. These changes are not merged until then.';
+        ask.addEventListener('click', askForChanges);
+        children.push(ask);
       }
       bar.replaceChildren.apply(bar, children);
     }
@@ -9821,7 +9851,7 @@
           var fDec = effectiveFileDecision(rState, f);
           var fPill = fDec !== 'pending' ? el('span', 'diff-decision-pill ' + fDec, fDec) : null;
           var fButtons = makeDiffReviewButtons(fDec, function (decision) {
-            submitDiffReviewDecision({ file_path: f.path, decision: decision });
+            submitDiffReviewDecision(decision === fDec ? { file_path: f.path, clear: true } : { file_path: f.path, decision: decision });
           });
           var statText = f.status === 'binary' ? 'Binary' : ('+' + (f.additions || 0) + ' −' + (f.deletions || 0));
           box.appendChild(makeDiffFileHead(f.path, statText, !!state.diffCollapsed[f.path], fButtons, fPill));
@@ -9841,7 +9871,7 @@
               hLeft.appendChild(el('span', 'diff-decision-pill ' + hDec, hDec));
               hHead.appendChild(hLeft);
               hHead.appendChild(makeDiffReviewButtons(hDec, function (decision) {
-                submitDiffReviewDecision({ file_path: f.path, hunk_id: h.id, decision: decision });
+                submitDiffReviewDecision({ file_path: f.path, hunk_id: h.id, decision: decision === hDec ? 'pending' : decision });
               }));
               hBox.appendChild(hHead);
               (h.lines || []).forEach(function (line) {
