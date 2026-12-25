@@ -166,6 +166,9 @@ pub struct PermissionPolicy {
     /// although `allow` names `bash`. `ask` is then never looser than `auto`.
     #[serde(skip)]
     pub allow_skips_prompts: bool,
+    /// The user gave this agent full access: what would ask runs. What is denied stays denied.
+    #[serde(skip)]
+    pub never_asks: bool,
 }
 
 impl Default for PermissionPolicy {
@@ -179,6 +182,7 @@ impl Default for PermissionPolicy {
             enabled_tools: None,
             disabled_tools: Vec::new(),
             allow_skips_prompts: false,
+            never_asks: false,
         }
     }
 }
@@ -2631,8 +2635,8 @@ fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
         "mv" | "cp" | "touch" | "mkdir" | "chmod" | "chown" | "ln" | "tee" | "install" => {
             EffectClass::LocalWrite
         }
-        // `awk` can run `system()` and write files; `rg --pre` runs a preprocessor.
-        "awk" | "gawk" | "mawk" | "nawk" => EffectClass::Admin,
+        "awk" | "gawk" | "mawk" | "nawk" => classify_awk(cmd),
+        // `rg --pre` runs a preprocessor.
         "rg" if cmd.flags.iter().any(|f| f == "--pre") => EffectClass::Admin,
         "sort"
             if cmd
@@ -2650,10 +2654,16 @@ fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
         "hostname" | "date" if !cmd.positionals.is_empty() || !cmd.flags.is_empty() => {
             EffectClass::Admin
         }
+        "tree" if cmd.flags.iter().any(|f| f == "-o") => EffectClass::LocalWrite,
         "ls" | "dir" | "cat" | "head" | "tail" | "less" | "more" | "grep" | "rg" | "ag" | "pwd"
         | "wc" | "echo" | "printf" | "date" | "whoami" | "id" | "env" | "which" | "type"
         | "true" | "false" | "uname" | "hostname" | "sort" | "uniq" | "basename" | "dirname"
-        | "realpath" | "file" | "stat" | "du" | "df" | "cut" | "tr" => EffectClass::Read,
+        | "realpath" | "file" | "stat" | "du" | "df" | "cut" | "tr" | "sleep" | "test" | "["
+        | "cd" | "export" | "set" | "wait" | "exit" | "diff" | "cmp" | "comm" | "ps" | "lsof"
+        | "pgrep" | "uptime" | "seq" | "tree" | "nl" | "od" | "md5" | "md5sum" | "shasum"
+        | "sha256sum" | "column" | "paste" | "rev" | "tac" | "readlink" | "nproc" | "sw_vers" => {
+            EffectClass::Read
+        }
         _ => EffectClass::Admin,
     }
 }
@@ -2675,11 +2685,37 @@ fn classify_sed(cmd: &ParsedCommand) -> EffectClass {
                 && script
                     .chars()
                     .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p' | 'q' | ';' | ' '))
+                || is_plain_replacement(script)
         });
     if simple {
         EffectClass::Read
     } else {
         EffectClass::Admin
+    }
+}
+
+/// One `s/a/b/` whose flags neither write nor run anything.
+fn is_plain_replacement(script: &str) -> bool {
+    let mut chars = script.chars();
+    let (Some('s'), Some(mark)) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let rest = chars.as_str();
+    let one_line = !rest.contains(['\n', '\\']) && !mark.is_alphanumeric();
+    let parts: Vec<&str> = rest.split(mark).collect();
+    let harmless = |flags: &str| flags.chars().all(|c| matches!(c, 'g' | 'p' | 'i' | 'I'));
+    one_line && parts.len() == 3 && harmless(parts[2])
+}
+
+/// `awk` can run programs and write files, but only with these words in its script.
+fn classify_awk(cmd: &ParsedCommand) -> EffectClass {
+    const REACHES_OUT: [&str; 7] = ["system", "|", ">", "getline", "close", "@", "fflush"];
+    let script = cmd.positionals.first().map_or("", String::as_str);
+    let from_file = cmd.flags.iter().any(|f| !matches!(f.as_str(), "-F" | "-v"));
+    if script.is_empty() || from_file || REACHES_OUT.iter().any(|word| script.contains(word)) {
+        EffectClass::Admin
+    } else {
+        EffectClass::Read
     }
 }
 
@@ -3918,6 +3954,23 @@ mod tests {
 
     #[test]
     fn effect_class_classifies_shell_commands() {
+        for reads in [
+            "awk '{print $2}' a.txt",
+            "sed 's/a/b/g' a.txt",
+            "sleep 2 && ps aux | grep x",
+        ] {
+            assert_eq!(classify_shell_effect(reads), EffectClass::Read, "{reads}");
+        }
+        for unknown in [
+            "awk 'BEGIN{system(\"x\")}'",
+            "awk '{print > \"x\"}' a.txt",
+            "awk -f run.awk",
+            "sed 's/a/b/w out' a.txt",
+            "sed 's/a/b/e' a.txt",
+            "sed 's/a/b/;w out' a.txt",
+        ] {
+            assert_eq!(classify_shell_effect(unknown), EffectClass::Admin, "{unknown}");
+        }
         assert_eq!(classify_shell_effect("git status"), EffectClass::Read);
         assert_eq!(classify_shell_effect("git diff"), EffectClass::Read);
         assert_eq!(classify_shell_effect("ls -la"), EffectClass::Read);

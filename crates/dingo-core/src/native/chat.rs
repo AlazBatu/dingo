@@ -212,7 +212,7 @@ impl Talk for Chat {
             .enumerate()
         {
             // Some servers give no id, and the result has to name one.
-            if call["id"].as_str().is_none_or(str::is_empty) {
+            if call["id"].as_str().map_or(true, str::is_empty) {
                 call["id"] = json!(format!("call_{at}"));
             }
             let raw = match &call["function"]["arguments"] {

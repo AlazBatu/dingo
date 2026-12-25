@@ -527,3 +527,38 @@ fn a_saved_address_gets_its_own_model_and_no_key_of_openai() {
     assert!(!asked.to_ascii_lowercase().contains("authorization:"));
     assert_eq!(body(&asked)["model"], "vendor/code");
 }
+
+#[test]
+fn full_access_runs_what_auto_asks_about_and_still_not_what_is_denied() {
+    let call = |command: &str| {
+        let arguments = json!({ "command": command }).to_string();
+        json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c","function":{"name":"bash","arguments":arguments}}]}}]}).to_string()
+    };
+    let end = json!({"choices":[{"message":{"content":"Ok."}}]}).to_string();
+    let results = |mode: &str| {
+        let folder = Folder::new();
+        SqliteStore::open(&folder.0.join("state.db")).unwrap();
+        crate::providers::modes::save(&folder.0, "api", mode).unwrap();
+        let (address, asked) = server(vec![
+            (200, call("kill -l")),
+            (200, call("git push --force")),
+            (200, end.clone()),
+        ]);
+        let mut run = folder.run();
+        run.permission_policy.deny_bash = vec!["git push".to_owned()];
+        let _run = enter_run_context(run);
+        let mut failed = Vec::new();
+        folder
+            .agent(ProviderId::REFUSELESS, &address)
+            .run(&folder.ask("Go"), &mut |event| {
+                if let AgentEvent::ToolResult { is_error, .. } = event {
+                    failed.push(is_error);
+                }
+            })
+            .unwrap();
+        asked.join().unwrap();
+        failed
+    };
+    assert_eq!(results("auto"), [true, true]);
+    assert_eq!(results("full"), [false, true]);
+}
