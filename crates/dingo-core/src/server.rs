@@ -1193,6 +1193,8 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     resume_interrupted_runs(&store, data_dir, now_ms);
     crate::adapter::remove_old_instruction_files();
     crate::browser::end_all(data_dir);
+    // Dingo renewed the sign-in of Claude Code itself up to 0.2.0, and kept the result here.
+    let _ = fs::remove_file(data_dir.join("claude-oauth-token.json"));
     crate::rewind::settle_interrupted_undos(&store);
 
     let listener = LocalListener::bind(&sock_path)?;

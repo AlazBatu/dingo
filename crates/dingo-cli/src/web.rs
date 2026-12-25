@@ -2344,7 +2344,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
     let has_claude_creds = home
         .as_ref()
         .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file())
-        || dingo_core::providers::resolve_claude_tokens().is_ok();
+        || dingo_core::providers::claude_signed_in();
     let has_antigravity_creds = dingo_core::providers::resolve_antigravity_token().is_ok();
     let has_codex_auth_file = home
         .as_ref()

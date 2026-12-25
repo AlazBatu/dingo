@@ -33,8 +33,6 @@ const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.292 (external, sdk-cli)";
 const CLAUDE_BILLING_SYSTEM_BLOCK: &str =
     "x-anthropic-billing-header: cc_version=2.1.292.c59; cc_entrypoint=sdk-cli;";
 const CLAUDE_METADATA_USER_ID: &str = "{\"session_source\":\"sdk-cli\"}";
-const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CLAUDE_REFRESH_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const GOOGLE_REFRESH_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 /// Extra model round-trips allowed past the tool-call budget so the model can read the
@@ -75,6 +73,11 @@ pub enum ProviderError {
     #[error("no Claude Code OAuth credentials found (log in with `claude` first)")]
     ClaudeCredentialsMissing,
 
+    #[error(
+        "the Claude sign-in has expired. Claude Code renews it the next time it runs; if it does not, run `claude auth login`"
+    )]
+    ClaudeLoginExpired,
+
     #[error("cannot parse stored credentials: {0}")]
     CredentialParse(String),
 
@@ -95,8 +98,6 @@ pub enum ProviderError {
 pub struct StoredTokens {
     #[serde(default, alias = "accessToken")]
     access_token: String,
-    #[serde(default, alias = "refreshToken")]
-    refresh_token: String,
     #[serde(default, alias = "expiresAt")]
     expires_at_ms: i64,
 }
@@ -133,16 +134,6 @@ fn read_claude_credentials() -> Result<StoredTokens, ProviderError> {
     Ok(tokens)
 }
 
-fn claude_cache_path() -> Result<PathBuf, ProviderError> {
-    Ok(data_dir()?.join("claude-oauth-token.json"))
-}
-
-fn load_cached_tokens(path: &Path) -> Option<StoredTokens> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-static CLAUDE_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ANTIGRAVITY_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Atomically writes a secret token file with `0600` file permissions and `0700` parent dir.
@@ -181,13 +172,6 @@ pub(crate) fn write_secret_file_atomic(path: &Path, content: &str) -> std::io::R
     Ok(())
 }
 
-fn store_cached_tokens(path: &Path, tokens: &StoredTokens) -> Result<(), ProviderError> {
-    let serialized =
-        serde_json::to_string(tokens).map_err(|e| ProviderError::CredentialParse(e.to_string()))?;
-    write_secret_file_atomic(path, &serialized)?;
-    Ok(())
-}
-
 fn store_antigravity_cached(path: &Path, tokens: &AntigravityTokens) -> Result<(), ProviderError> {
     let serialized =
         serde_json::to_string(tokens).map_err(|e| ProviderError::CredentialParse(e.to_string()))?;
@@ -204,106 +188,23 @@ fn home_path(relative: &str) -> Result<PathBuf, ProviderError> {
     Ok(home.join(relative))
 }
 
-fn refresh_claude_tokens(tokens: &StoredTokens) -> Result<StoredTokens, ProviderError> {
-    let body = format!(
-        "grant_type=refresh_token&refresh_token={}&client_id={}",
-        tokens.refresh_token, CLAUDE_OAUTH_CLIENT_ID
-    );
-    let agent = http_agent(CLAUDE_REFRESH_URL, DEFAULT_HTTP_CONNECT_SECS, 30);
-    let response = agent
-        .post(CLAUDE_REFRESH_URL)
-        .set("content-type", "application/x-www-form-urlencoded")
-        .send_string(&body)
-        .map_err(|err| match err {
-            ureq::Error::Status(code, resp) => ProviderError::Api {
-                status: code,
-                body: resp.into_string().unwrap_or_default(),
-            },
-            other => ProviderError::Http(other.to_string()),
-        })?;
-    let payload: Value = response.into_json()?;
-    let access_token = payload
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let refresh_token = payload
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .unwrap_or(&tokens.refresh_token)
-        .to_owned();
-    let expires_in = payload
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if access_token.is_empty() {
-        return Err(ProviderError::CredentialParse(
-            "refresh response missing access_token".to_owned(),
-        ));
-    }
-    Ok(StoredTokens {
-        access_token,
-        refresh_token,
-        expires_at_ms: now_ms() + expires_in * 1000,
-    })
+/// Whether Claude Code holds a sign-in on this computer, expired or not: it renews its own.
+pub fn claude_signed_in() -> bool {
+    read_claude_credentials().is_ok()
 }
 
-fn pick_claude_tokens(
-    cached: Option<StoredTokens>,
-    keychain: Option<StoredTokens>,
-) -> Option<StoredTokens> {
-    match (cached, keychain) {
-        (Some(cache), Some(key)) => {
-            if key.refresh_token != cache.refresh_token || key.expires_at_ms >= cache.expires_at_ms
-            {
-                Some(key)
-            } else {
-                Some(cache)
-            }
-        }
-        (cache, key) => key.or(cache),
-    }
-}
-
-/// Resolves Claude Code subscription tokens, consulting keychain on every call and
-/// serializing refreshes with a lock + keychain retry on rotation races.
+/// The subscription token of Claude Code, as long as it is valid.
+///
+/// Only Claude Code renews it. A renewal replaces the refresh token, so a renewal by Dingo would
+/// sign Claude Code out.
 pub fn resolve_claude_tokens() -> Result<StoredTokens, ProviderError> {
-    let _lock = CLAUDE_REFRESH_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cache_path = claude_cache_path()?;
-    let cached = load_cached_tokens(&cache_path);
-    let keychain = read_claude_credentials().ok();
-    let mut tokens =
-        pick_claude_tokens(cached, keychain).ok_or(ProviderError::ClaudeCredentialsMissing)?;
+    unexpired(read_claude_credentials()?, now_ms())
+}
 
-    if tokens.expires_at_ms - now_ms() < TOKEN_EXPIRY_MARGIN_MS {
-        if tokens.refresh_token.is_empty() {
-            tokens = read_claude_credentials()?;
-        }
-        match refresh_claude_tokens(&tokens) {
-            Ok(refreshed) => {
-                tokens = refreshed;
-                store_cached_tokens(&cache_path, &tokens)?;
-            }
-            Err(refresh_err) => {
-                // Claude Code CLI may have rotated the refresh token in keychain.
-                let fresh_kc = read_claude_credentials().map_err(|_| refresh_err)?;
-                if fresh_kc.expires_at_ms - now_ms() >= TOKEN_EXPIRY_MARGIN_MS {
-                    tokens = fresh_kc;
-                } else if !fresh_kc.refresh_token.is_empty()
-                    && fresh_kc.refresh_token != tokens.refresh_token
-                {
-                    tokens = refresh_claude_tokens(&fresh_kc)?;
-                } else {
-                    return Err(ProviderError::CredentialParse(
-                        "Claude OAuth refresh failed; run `claude` to re-authenticate".to_owned(),
-                    ));
-                }
-                store_cached_tokens(&cache_path, &tokens)?;
-            }
-        }
+fn unexpired(tokens: StoredTokens, now_ms: i64) -> Result<StoredTokens, ProviderError> {
+    // A sign-in without a date is left for the API to judge.
+    if tokens.expires_at_ms > 0 && tokens.expires_at_ms <= now_ms {
+        return Err(ProviderError::ClaudeLoginExpired);
     }
     Ok(tokens)
 }
@@ -1836,34 +1737,20 @@ mod tests {
     }
 
     #[test]
-    fn claude_keychain_fresh_or_rotated_token_beats_cache() {
-        let cache = StoredTokens {
-            access_token: "cached".to_owned(),
-            refresh_token: "old-r".to_owned(),
-            expires_at_ms: 2_000,
+    fn an_expired_claude_sign_in_is_left_for_claude_code_to_renew() {
+        let sign_in = |expires_at: i64| -> StoredTokens {
+            serde_json::from_value(serde_json::json!({
+                "accessToken": "a", "refreshToken": "r", "expiresAt": expires_at
+            }))
+            .unwrap()
         };
-        let rotated = StoredTokens {
-            access_token: "rotated".to_owned(),
-            refresh_token: "new-r".to_owned(),
-            expires_at_ms: 1_000,
-        };
-        assert_eq!(
-            pick_claude_tokens(Some(cache.clone()), Some(rotated))
-                .unwrap()
-                .access_token,
-            "rotated"
-        );
-        let stale = StoredTokens {
-            access_token: "stale".to_owned(),
-            refresh_token: "old-r".to_owned(),
-            expires_at_ms: 1_000,
-        };
-        assert_eq!(
-            pick_claude_tokens(Some(cache), Some(stale))
-                .unwrap()
-                .access_token,
-            "cached"
-        );
+        assert_eq!(unexpired(sign_in(2_000), 1_999).unwrap().access_token, "a");
+        assert!(unexpired(sign_in(0), 1_999).is_ok());
+        let expired = unexpired(sign_in(2_000), 2_000).unwrap_err().to_string();
+        assert!(expired.contains("claude auth login"), "{expired}");
+        // Dingo does not even keep what a renewal needs.
+        let kept = serde_json::to_string(&sign_in(2_000)).unwrap();
+        assert!(!kept.contains("refresh"), "{kept}");
     }
 
     #[cfg(unix)]
@@ -1952,7 +1839,6 @@ mod tests {
         let oauth = value.get("claudeAiOauth").cloned().unwrap_or(value);
         let tokens: StoredTokens = serde_json::from_value(oauth).expect("map tokens");
         assert_eq!(tokens.access_token, "sk-ant-oat01-x");
-        assert_eq!(tokens.refresh_token, "sk-ant-ort01-y");
     }
 
     #[test]
@@ -1962,7 +1848,6 @@ mod tests {
         let adapter = ClaudeOauthAdapter::with_test_setup(
             StoredTokens {
                 access_token: "tok".to_owned(),
-                refresh_token: "rtok".to_owned(),
                 expires_at_ms: i64::MAX,
             },
             base_url,
@@ -2026,7 +1911,6 @@ mod tests {
         let adapter = ClaudeOauthAdapter::with_test_setup(
             StoredTokens {
                 access_token: "tok".to_owned(),
-                refresh_token: "rtok".to_owned(),
                 expires_at_ms: i64::MAX,
             },
             format!("http://127.0.0.1:{port}"),
@@ -2247,7 +2131,6 @@ mod tests {
         let adapter = ClaudeOauthAdapter::with_test_setup(
             StoredTokens {
                 access_token: "tok".to_owned(),
-                refresh_token: "rtok".to_owned(),
                 expires_at_ms: i64::MAX,
             },
             format!("http://127.0.0.1:{port}"),
@@ -2275,7 +2158,6 @@ mod tests {
         let refusal_adapter = ClaudeOauthAdapter::with_test_setup(
             StoredTokens {
                 access_token: "tok".to_owned(),
-                refresh_token: "rtok".to_owned(),
                 expires_at_ms: i64::MAX,
             },
             base_url,
@@ -2516,7 +2398,6 @@ mod tests {
         let adapter = ClaudeOauthAdapter::with_test_setup(
             StoredTokens {
                 access_token: "tok".to_owned(),
-                refresh_token: "rtok".to_owned(),
                 expires_at_ms: i64::MAX,
             },
             format!("http://127.0.0.1:{port}"),

@@ -553,7 +553,7 @@ fn probe_provider(def: &ProviderDef) -> ProviderStatus {
         }
         AuthMode::OAuth(_) => {
             let creds = match def.id {
-                "claude-oauth" => claude_credentials_present(),
+                "claude-oauth" => dingo_core::providers::claude_signed_in(),
                 "antigravity" => antigravity_credentials_present(),
                 _ => false,
             };
@@ -580,18 +580,6 @@ fn binary_exists(name: &str) -> bool {
 
 fn dingo_home() -> Option<PathBuf> {
     dingo_core::config::resolve_data_dir().ok()
-}
-
-fn home_path(relative: &str) -> Option<PathBuf> {
-    crate::home_dir().map(|home| home.join(relative))
-}
-
-/// Claude subscription credentials from the CLI keychain file or dingo's token cache.
-fn claude_credentials_present() -> bool {
-    home_path(".claude/.credentials.json").is_some_and(|p| p.is_file())
-        || dingo_home()
-            .map(|dir| dir.join("claude-oauth-token.json"))
-            .is_some_and(|p| p.is_file())
 }
 
 /// Antigravity bearer token from env or the dingo token cache.
