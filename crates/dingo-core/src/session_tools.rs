@@ -29,6 +29,15 @@ impl Drop for Registration {
     }
 }
 
+/// Lets a CLI that still has the tools of an earlier turn use them in the present one.
+pub(crate) fn pass_on(present: &Registration, earlier: &Registration) {
+    if let Ok(mut active) = sessions().lock() {
+        if let Some(session) = active.get(&present.0).cloned() {
+            active.insert(earlier.0.clone(), session);
+        }
+    }
+}
+
 pub(crate) fn register(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
     if ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly {
         return None;

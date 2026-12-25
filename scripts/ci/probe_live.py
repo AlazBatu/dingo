@@ -139,6 +139,73 @@ def try_cli(base: Path, dingo: Path, links: dict, cli: str, mode: str, show: boo
     return cli, mode, checks, [s for _, s in probe.asked], seconds
 
 
+def goes_on_in_the_background(base: Path, dingo: Path, links: dict, cli: str, show: bool):
+    """What an agent leaves running lives on after its answer, and the next message finds it."""
+    model = type("M", (ModeModel,), {"script": [], "seen": [], "fetched": False})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    probe = Session(base, dingo, links, server.server_port, f"{cli}-background")
+    probe.data.mkdir(exist_ok=True)
+    probe.write(probe.data / "provider-modes.json", {cli: "full" if cli != "opencode" else "auto"})
+    ticks = probe.root.resolve() / "ticks"
+    command = f"while true; do echo x >> {ticks}; sleep 0.3; done"
+    if cli == "claude":
+        model.script = [["Bash", {"command": command, "description": "d", "run_in_background": True}], ["Bash", {"command": "sleep 5; echo LATER", "description": "d", "run_in_background": True}]]
+    elif cli == "codex":
+        model.script = [["exec_command", {"cmd": command, "yield_time_ms": 500}]]
+    elif cli == "agy":
+        model.script = [["run_command", {"CommandLine": command, "IsDaemon": True, "WaitMsBeforeAsync": 500, "toolSummary": "d"}]]
+    else:
+        model.script = [[ "shell", {"command": work, "description": "d", "background": True}] for work in (command, "sleep 5; echo LATER")]
+    count = lambda: len(ticks.read_text()) if ticks.exists() else 0
+    with probe.serving():
+        probe.call("dispatch", "Start it", "--worker", cli, "--no-review", "--json", "--wait")
+        with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
+            run = conn.execute("select id from runs").fetchone()[0]
+        first = count()
+        time.sleep(1.5)
+        lives = count() > first
+        listed = probe.data / "background.json"
+        shown = listed.exists() and run in listed.read_text()
+        model.script, started = [], time.time()
+        with socket.socket(socket.AF_UNIX) as daemon:
+            daemon.connect(str(probe.data / "dingo.sock"))
+            daemon.sendall((json.dumps({"req_id": "1", "cmd": "follow", "run_id": run, "prompt": "AGAIN", "no_review": True}) + "\n").encode())
+            daemon.settimeout(15)
+            with contextlib.suppress(TimeoutError):
+                while b'"completed"' not in (heard := daemon.recv(65536)):
+                    pass
+        again = time.time() - started
+        asked = any("AGAIN" in request for request in model.seen)
+        time.sleep(1)
+        before = count()
+        time.sleep(1.2)
+        still = count() > before
+        time.sleep({"claude": 5, "opencode": 10}.get(cli, 0))
+        answers_later = [p for k, p in events(probe)[0] if k == "completed"]
+        with socket.socket(socket.AF_UNIX) as daemon:
+            daemon.connect(str(probe.data / "dingo.sock"))
+            daemon.sendall((json.dumps({"req_id": "2", "cmd": "cancel", "run_id": run}) + "\n").encode())
+            time.sleep(0.5)
+        time.sleep(1.5)
+        stopped = count()
+        time.sleep(1)
+        ended = count() == stopped
+    server.shutdown()
+    checks = {
+        "lives after the answer": lives,
+        "is shown": shown,
+        "hears the next message": asked,
+        "lives after the next answer": still,
+        "ends when the user stops it": ended,
+    }
+    if cli in ("claude", "opencode"):
+        checks["goes on by itself when it ends"] = len(answers_later) >= 3
+    if show:
+        print(cli, "background", [(k, str(p)[:200]) for k, p in events(probe)[0]])
+    return cli, "background", checks, [], again
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dingo", default="target/debug/dingo")
@@ -158,7 +225,10 @@ def main():
                 pool.submit(try_cli, base, Path(args.dingo).resolve(), links, cli, mode, args.show)
                 for cli in clis
                 for mode in args.mode or TRIED[cli]
+                if mode != "background"
             ]
+            if not args.mode or "background" in args.mode:
+                jobs += [pool.submit(goes_on_in_the_background, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             for job in jobs:
                 cli, mode, checks, asked, seconds = job.result()
                 print(f"{cli} {mode}: {seconds:.1f} s, asked {len(asked)} times")

@@ -1,5 +1,6 @@
 //! One turn of Claude Code over its two-way JSON protocol, the one its own SDK uses.
-use super::live::{allowed, answers, Call, Dialog, Input};
+use super::kept::BY_ITSELF;
+use super::live::{allowed, answers, as_base64, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser};
 use crate::provider_modes::Mode;
 use crate::tools::is_run_cancelled;
@@ -8,12 +9,19 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 pub(super) struct Turn {
-    pub cwd: PathBuf,
-    pub mode: Mode,
-    pub prompt: String,
-    pub pictures: Vec<(&'static str, String)>,
-    pub parser: ClaudeStreamParser,
-    pub input: Option<Input>,
+    cwd: PathBuf,
+    ask: Option<Ask>,
+    mode: Mode,
+    model: Option<String>,
+    parser: ClaudeStreamParser,
+    input: Option<Input>,
+    /// Text of the present message has reached the chat piece by piece already.
+    streamed: bool,
+    pieces: Pieces,
+    /// What Claude says still runs in the background.
+    background: bool,
+    /// The lines of a turn that Claude began by itself, when something in the background ended.
+    by_itself: Vec<String>,
 }
 
 /// The name of a mode on the command line of `claude`.
@@ -28,12 +36,81 @@ pub(super) const fn flag(mode: Mode) -> &'static str {
 }
 
 impl Turn {
-    fn send(&mut self, message: Value) -> Result<(), AdapterError> {
-        self.input
-            .as_mut()
-            .ok_or_else(|| classify_cli_failure("claude", None, "the connection is closed", None))?
-            .send(&message);
-        Ok(())
+    pub(super) fn new(cwd: PathBuf, mode: Mode, model: Option<String>) -> Self {
+        Self {
+            cwd,
+            ask: None,
+            mode,
+            model,
+            parser: ClaudeStreamParser::default(),
+            input: None,
+            streamed: false,
+            pieces: Pieces::default(),
+            background: false,
+            by_itself: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        if let Some(input) = &mut self.input {
+            input.send(message);
+        }
+    }
+
+    fn control(&mut self, request: Value) {
+        self.send(&json!({"type":"control_request","request_id":"dingo","request":request}));
+    }
+
+    fn say(&mut self) {
+        let Some(ask) = self.ask.take() else {
+            return;
+        };
+        if ask.mode != self.mode {
+            self.mode = ask.mode;
+            self.control(json!({"subtype":"set_permission_mode","mode":flag(ask.mode)}));
+        }
+        if ask.model != self.model {
+            self.control(json!({"subtype":"set_model","model":ask.model}));
+            self.model = ask.model;
+        }
+        let mut content = vec![json!({"type":"text","text":ask.prompt})];
+        for (kind, path) in ask.pictures {
+            if let Some(data) = as_base64(&path) {
+                let source = json!({"type":"base64","media_type":kind,"data":data});
+                content.push(json!({"type":"image","source":source}));
+            }
+        }
+        self.send(&json!({"type":"user","message":{"role":"user","content":content}}));
+    }
+
+    /// Text while Claude still writes it.
+    fn stream(&mut self, event: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+        match event["type"].as_str() {
+            Some("content_block_delta") => {
+                if let Some(text) = event["delta"]["text"].as_str() {
+                    self.streamed = true;
+                    self.pieces.add(text, false, emit);
+                }
+            }
+            // The count in the message itself is from its beginning.
+            Some("message_delta") => {
+                let written = event["usage"]["output_tokens"].as_u64();
+                if let (Some(written), Some(AgentEvent::Usage { output_tokens, .. })) =
+                    (written, &mut self.parser.pending_usage)
+                {
+                    *output_tokens = written.max(*output_tokens);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes what Claude says about its work in the background.
+    fn note(&mut self, message: &Value) {
+        if message["subtype"] == "background_tasks_changed" {
+            let tasks = message["tasks"].as_array();
+            self.background = tasks.is_some_and(|tasks| !tasks.is_empty());
+        }
     }
 
     fn decide(&self, request: &Value, waiting: &AtomicBool) -> Result<Value, String> {
@@ -99,13 +176,48 @@ fn in_dingos_terms(tool: &str, input: &Value) -> (String, Value) {
 impl Dialog for Turn {
     fn open(&mut self, input: Input) -> Result<(), AdapterError> {
         self.input = Some(input);
-        self.send(json!({"type":"control_request","request_id":"start","request":{"subtype":"initialize"}}))?;
-        let mut content = vec![json!({"type":"text","text":self.prompt})];
-        for (kind, data) in std::mem::take(&mut self.pictures) {
-            let source = json!({"type":"base64","media_type":kind,"data":data});
-            content.push(json!({"type":"image","source":source}));
+        self.control(json!({"subtype":"initialize"}));
+        self.say();
+        Ok(())
+    }
+
+    fn ask(&mut self, ask: Ask) {
+        let prompt = ask.prompt.replace(BY_ITSELF, "");
+        self.ask = Some(Ask {
+            prompt: prompt.trim().to_owned(),
+            ..ask
+        });
+        if self.began_by_itself() {
+            // Claude is already at it. A message of the user has its turn after that.
+            self.ask = self.ask.take().filter(|ask| !ask.prompt.is_empty());
+        } else if self.input.is_some() {
+            self.say();
         }
-        self.send(json!({"type":"user","message":{"role":"user","content":content}}))
+    }
+
+    fn close(&mut self) {
+        self.input = None;
+    }
+
+    fn between(&mut self, line: String) {
+        let message: Value = serde_json::from_str(&line).unwrap_or_default();
+        self.note(&message);
+        let begins = message["type"] == "system" && message["subtype"] == "init";
+        if begins || self.began_by_itself() {
+            self.by_itself.push(line);
+        }
+    }
+
+    fn began_by_itself(&self) -> bool {
+        !self.by_itself.is_empty()
+    }
+
+    fn waiting_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.by_itself)
+    }
+
+    fn has_work(&self) -> bool {
+        self.background
     }
 
     fn receive(
@@ -117,8 +229,10 @@ impl Dialog for Turn {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             return Ok(false);
         };
+        let of_a_subagent = message["parent_tool_use_id"].is_string();
         match message["type"].as_str() {
             Some("control_request") => {
+                self.pieces.flush(emit);
                 let request = &message["request"];
                 let id = &message["request_id"];
                 let response = if request["subtype"] == "can_use_tool" {
@@ -133,7 +247,7 @@ impl Dialog for Turn {
                 if is_run_cancelled() {
                     return Err(AdapterError::Cancelled);
                 }
-                self.send(json!({"type":"control_response","response":response}))?;
+                self.send(&json!({"type":"control_response","response":response}));
             }
             Some("control_response") => {
                 let response = &message["response"];
@@ -142,13 +256,18 @@ impl Dialog for Turn {
                     return Err(classify_cli_failure("claude", None, text, None));
                 }
             }
+            Some("stream_event") if !of_a_subagent => self.stream(&message["event"], emit),
             kind => {
+                self.note(&message);
+                self.pieces.flush(emit);
+                let streamed = std::mem::take(&mut self.streamed);
                 let mut failed = None;
-                // What Claude's own subagents write is not its answer, and fills their context.
-                let of_a_subagent = message["parent_tool_use_id"].is_string();
                 for mut event in self.parser.parse_line(line) {
                     match &mut event {
                         AgentEvent::Failed { message } => failed = Some(message.clone()),
+                        AgentEvent::TextDelta { .. } if streamed => continue,
+                        // What Claude's own subagents write is not its answer, and fills their
+                        // context.
                         AgentEvent::TextDelta { .. } | AgentEvent::Thinking { .. }
                             if of_a_subagent =>
                         {
@@ -163,13 +282,14 @@ impl Dialog for Turn {
                     for event in self.parser.flush() {
                         emit(event);
                     }
-                    self.input.take();
-                    return match failed {
-                        Some(message) => {
-                            Err(classify_cli_failure("claude", None, "", Some(&message)))
-                        }
-                        None => Ok(true),
-                    };
+                    if let Some(message) = failed {
+                        return Err(classify_cli_failure("claude", None, "", Some(&message)));
+                    }
+                    if self.ask.is_some() {
+                        self.say();
+                        return Ok(false);
+                    }
+                    return Ok(true);
                 }
             }
         }

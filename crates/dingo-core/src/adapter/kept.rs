@@ -1,0 +1,409 @@
+//! CLIs that stay open between the messages of a session, as they do in a terminal. A dev server or
+//! another command that an agent left running goes on, a turn that the CLI begins by itself when
+//! such work ends is shown, and the next message needs no new start.
+use super::live::Dialog;
+use super::AdapterError;
+use crate::process::{ChildProcessGroupGuard, DEFAULT_KILL_GRACE};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long a CLI without work stays open for the next message, and how many do.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+const MAX_IDLE: usize = 4;
+
+const BACKGROUND_FILE: &str = "background.json";
+
+/// The text of the message that starts a turn which the CLI has begun by itself.
+pub(crate) const BY_ITSELF: &str = "[background work] The agent goes on after its background work.";
+
+/// A running CLI and what it writes.
+pub(super) struct Process {
+    pub guard: ChildProcessGroupGuard,
+    pub pid: u32,
+    pub lines: Receiver<std::io::Result<String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    errors: Option<JoinHandle<()>>,
+    pub active_ms: Arc<AtomicU64>,
+    /// When the agent made its first call. Older programs belong to the CLI, such as its MCP
+    /// servers.
+    pub first_call: Option<Instant>,
+    /// What the agent started and left running, each with its start time: a later program may get
+    /// the number.
+    work: HashMap<u32, String>,
+    pub cwd: PathBuf,
+    _listed: Option<crate::orphans::Listed>,
+}
+
+impl Process {
+    pub(super) fn watch(
+        mut guard: ChildProcessGroupGuard,
+        cwd: PathBuf,
+    ) -> Result<Self, AdapterError> {
+        const MAX_STDERR_BYTES: usize = 256 * 1024;
+        let pid = guard.id().unwrap_or(0);
+        let missing = || AdapterError::Io(std::io::Error::other("the CLI has no output"));
+        let child = guard.child_mut().ok_or_else(missing)?;
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let mut stderr_pipe = child.stderr.take().ok_or_else(missing)?;
+        let active_ms = Arc::new(AtomicU64::new(super::now_epoch_ms()));
+        let (send, lines) = channel();
+        let active = Arc::clone(&active_ms);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                let line = match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) => break,
+                    Ok(_) => Ok(String::from_utf8_lossy(&raw).into_owned()),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => Err(err),
+                };
+                active.store(super::now_epoch_ms(), Ordering::Relaxed);
+                let failed = line.is_err();
+                if send.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let (kept, active) = (Arc::clone(&stderr), Arc::clone(&active_ms));
+        let errors = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        active.store(super::now_epoch_ms(), Ordering::Relaxed);
+                        let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+                        let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        let listed =
+            crate::tools::current_run_context().map(|ctx| crate::orphans::list(&ctx.data_dir, pid));
+        Ok(Self {
+            guard: guard.with_grace(DEFAULT_KILL_GRACE),
+            pid,
+            lines,
+            stderr,
+            errors: Some(errors),
+            active_ms,
+            first_call: None,
+            work: HashMap::new(),
+            cwd,
+            _listed: listed,
+        })
+    }
+
+    /// Everything the CLI wrote to stderr, once it has ended.
+    pub(super) fn stderr_text(&mut self) -> String {
+        if let Some(errors) = self.errors.take() {
+            let _ = errors.join();
+        }
+        let bytes = self.stderr.lock().unwrap_or_else(|p| p.into_inner());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Whether something that the agent started still runs.
+    fn has_work(&mut self) -> bool {
+        if let Some(first_call) = self.first_call {
+            // `ps` counts in seconds.
+            let newest = first_call.elapsed() + Duration::from_secs(1);
+            for (pid, age) in programs_below(self.pid) {
+                if age <= newest && !self.work.contains_key(&pid) {
+                    self.work.insert(pid, crate::process::started_at(pid));
+                }
+            }
+        }
+        self.work.retain(|pid, started| {
+            !started.is_empty() && crate::process::started_at(*pid) == *started
+        });
+        !self.work.is_empty()
+    }
+
+    /// Ends the CLI and what the agent started with it, also what has left its process group.
+    fn end(&mut self) {
+        self.has_work();
+        self.guard.terminate_and_wait();
+        self.has_work();
+        for pid in self.work.keys() {
+            crate::process::kill_process(*pid);
+        }
+    }
+}
+
+/// Every program that `root` started, itself or through others, with its age. Empty where `ps` is
+/// missing.
+fn programs_below(root: u32) -> Vec<(u32, Duration)> {
+    let mut found: Vec<(u32, Duration)> = Vec::new();
+    if !cfg!(unix) {
+        return found;
+    }
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-axo", "pid=,ppid=,etime=,stat=,command="]);
+    let Ok(output) = crate::process::command_output(ps) else {
+        return found;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let programs: Vec<(u32, u32, Duration, bool)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse().ok()?;
+            let parent = parts.next()?.parse().ok()?;
+            let age = age(parts.next()?)?;
+            let ended = parts.next()?.starts_with('Z');
+            // OpenCode runs its commands below a helper that stays.
+            let helper = parts
+                .next()
+                .is_some_and(|program| program.contains("/opencode-pty/"));
+            (!ended).then_some((pid, parent, age, helper))
+        })
+        .collect();
+    let mut open = vec![root];
+    while let Some(above) = open.pop() {
+        for (pid, _, age, helper) in programs.iter().filter(|program| program.1 == above) {
+            if !found.iter().any(|(known, _)| known == pid) {
+                open.push(*pid);
+                if !helper {
+                    found.push((*pid, *age));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reads `[[days-]hours:]minutes:seconds`.
+fn age(text: &str) -> Option<Duration> {
+    let (days, time) = text.split_once('-').unwrap_or(("0", text));
+    let mut seconds: u64 = 0;
+    for part in time.split(':') {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(Duration::from_secs(
+        days.parse::<u64>().ok()? * 86_400 + seconds,
+    ))
+}
+
+/// What has to live as long as the CLI does.
+#[derive(Default)]
+pub(super) struct Belongings {
+    /// The tools of Dingo that it can call.
+    pub tools: Option<crate::session_tools::Registration>,
+    pub file: Option<super::InstructionFile>,
+}
+
+struct Kept {
+    /// How it was started. A turn that would start it in another way needs a new one.
+    key: String,
+    data_dir: PathBuf,
+    /// `None` once a turn has taken it.
+    open: Option<Open>,
+    since: Instant,
+    has_work: bool,
+    /// The daemon knows that it began a turn by itself.
+    announced: bool,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some((process, dialog, _)) = &mut self.open {
+            dialog.close();
+            process.end();
+        }
+    }
+}
+
+fn all() -> MutexGuard<'static, HashMap<String, Kept>> {
+    static KEPT: OnceLock<Mutex<HashMap<String, Kept>>> = OnceLock::new();
+    KEPT.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+pub(super) type Open = (Process, Box<dyn Dialog + Send>, Belongings);
+
+/// The CLI this session left open, when it still runs and was started the way `key` says.
+pub(super) fn take(run_id: &str, key: &str) -> Option<Open> {
+    let mut kept = all().remove(run_id)?;
+    let (process, _, _) = kept.open.as_mut()?;
+    let ended = !matches!(process.guard.try_wait(), Ok(None));
+    if ended || kept.key != key {
+        return None;
+    }
+    kept.open.take()
+}
+
+pub(super) fn put(run_id: &str, data_dir: &Path, key: String, mut open: Open) {
+    static WATCH: Once = Once::new();
+    let has_work = open.1.has_work() || open.0.has_work();
+    let kept = Kept {
+        key,
+        data_dir: data_dir.to_path_buf(),
+        open: Some(open),
+        since: Instant::now(),
+        has_work,
+        announced: false,
+    };
+    let before = all().insert(run_id.to_owned(), kept);
+    drop(before);
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_millis(500));
+            look_after_all();
+            tell_who_works();
+        });
+    });
+}
+
+/// The sessions whose agent left something running, for other processes of Dingo.
+pub fn working_in_the_background(data_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(data_dir.join(BACKGROUND_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// A new daemon has ended what the last one left running.
+pub(crate) fn nobody_works(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(BACKGROUND_FILE));
+}
+
+fn tell_who_works() {
+    static TOLD: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
+    let kept = all();
+    let Some(data_dir) = kept.values().next().map(|one| one.data_dir.clone()) else {
+        drop(kept);
+        if let Some((data_dir, ids)) = TOLD.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            if !ids.is_empty() {
+                let _ = std::fs::remove_file(data_dir.join(BACKGROUND_FILE));
+            }
+        }
+        return;
+    };
+    let mut ids: Vec<String> = kept
+        .iter()
+        .filter(|(_, one)| one.has_work)
+        .map(|(id, _)| id.clone())
+        .collect();
+    drop(kept);
+    ids.sort();
+    let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
+    let news = Some((data_dir.clone(), ids.clone()));
+    if *told != news {
+        let raw = serde_json::to_vec(&ids).unwrap_or_default();
+        let _ = crate::trust::write_atomic(&data_dir.join(BACKGROUND_FILE), &raw);
+        *told = news;
+    }
+}
+
+type Wake = Box<dyn Fn(&str) + Send + Sync>;
+
+static WAKE: OnceLock<Wake> = OnceLock::new();
+
+/// Says how to start the turn of a session whose agent went on by itself.
+pub(crate) fn wake_with(wake: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(wake));
+}
+
+fn look_after_all() {
+    let mut ended = Vec::new();
+    let mut began = Vec::new();
+    let mut kept = all();
+    let mut idle: Vec<(Instant, String)> = Vec::new();
+    for (run_id, one) in &mut *kept {
+        let Some((process, dialog, _)) = &mut one.open else {
+            continue;
+        };
+        loop {
+            match process.lines.try_recv() {
+                Ok(Ok(line)) => dialog.between(line),
+                Err(TryRecvError::Empty) => break,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    ended.push(run_id.clone());
+                    break;
+                }
+            }
+        }
+        if dialog.began_by_itself() && !one.announced {
+            let id = format!("by-itself-{}", uuid::Uuid::new_v4());
+            let lane = crate::inbox::DeliveryLane::Steer;
+            let now = crate::clock::now_ms();
+            one.announced = crate::inbox::enqueue_message_with_status(
+                &one.data_dir,
+                run_id,
+                &id,
+                lane,
+                BY_ITSELF,
+                true,
+                now,
+            )
+            .is_ok();
+            began.push(run_id.clone());
+        }
+        let waits = dialog.began_by_itself();
+        if one.has_work && !waits && one.since.elapsed().as_secs() % 5 == 0 {
+            one.has_work = dialog.has_work() || process.has_work();
+            if !one.has_work {
+                one.since = Instant::now();
+            }
+        }
+        if !one.has_work && !waits {
+            idle.push((one.since, run_id.clone()));
+        }
+    }
+    idle.sort_by_key(|(since, _)| std::cmp::Reverse(*since));
+    let too_many = idle.iter().skip(MAX_IDLE);
+    let too_old = idle.iter().filter(|(since, _)| since.elapsed() > IDLE);
+    ended.extend(too_many.chain(too_old).map(|(_, id)| id.clone()));
+    let ended: Vec<Kept> = ended.iter().filter_map(|id| kept.remove(id)).collect();
+    drop(kept);
+    // Ending one can take a moment.
+    drop(ended);
+    if let Some(wake) = WAKE.get() {
+        began.iter().for_each(|run_id| wake(run_id));
+    }
+}
+
+/// Ends the CLI of a session, with everything it left running.
+pub fn end(run_id: &str) -> bool {
+    let kept = all().remove(run_id);
+    kept.is_some()
+}
+
+/// Ends every CLI that works in `folder`, before the folder goes away or its files move.
+pub(crate) fn end_in(folder: &Path) {
+    let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut kept = all();
+    let ids: Vec<String> = kept
+        .iter()
+        .filter(|(_, one)| {
+            let cwd = one
+                .open
+                .as_ref()
+                .map(|open| std::fs::canonicalize(&open.0.cwd));
+            cwd.is_some_and(|cwd| cwd.map_or(true, |cwd| cwd.starts_with(&folder)))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let ended: Vec<Kept> = ids.iter().filter_map(|id| kept.remove(id)).collect();
+    drop(kept);
+    drop(ended);
+}
+
+pub(crate) fn end_all() {
+    let kept = std::mem::take(&mut *all());
+    drop(kept);
+}

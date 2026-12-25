@@ -1,6 +1,7 @@
 //! One turn over the Agent Client Protocol, which OpenCode and agy speak.
 //! <https://agentclientprotocol.com>
-use super::live::{allowed, form, Call, Dialog, Input, Pieces};
+use super::kept::BY_ITSELF;
+use super::live::{allowed, as_base64, form, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
 use crate::mcp::{McpServerConfig, McpTransportKind};
 use crate::provider_modes::Mode;
@@ -9,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const INITIALIZE: u64 = 1;
 const SESSION: u64 = 2;
@@ -17,17 +19,12 @@ const OPTION: u64 = 4;
 const PROMPT: u64 = 5;
 
 pub(super) struct Turn {
-    pub cli: CliKind,
-    pub cwd: PathBuf,
-    pub mode: Mode,
-    /// The model as the CLI lists it, and how hard it should think.
-    pub model: Option<String>,
-    pub effort: Option<String>,
+    cli: CliKind,
+    cwd: PathBuf,
+    ask: Ask,
     pub resume: Option<String>,
     /// Goes in front of the first prompt of a session.
     pub instructions: Option<String>,
-    pub prompt: String,
-    pub pictures: Vec<(&'static str, String)>,
     pub servers: BTreeMap<String, McpServerConfig>,
     state: State,
 }
@@ -48,6 +45,10 @@ struct State {
     context: u64,
     /// The models, efforts and modes that the CLI listed last.
     offered: Value,
+    /// The lines of a turn that the CLI began by itself, when something in the background ended.
+    by_itself: Vec<String>,
+    /// The present turn is such a one.
+    unasked: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -90,17 +91,13 @@ impl Tokens {
 }
 
 impl Turn {
-    pub(super) fn new(cli: CliKind, cwd: PathBuf, mode: Mode, prompt: String) -> Self {
+    pub(super) fn new(cli: CliKind, cwd: PathBuf, ask: Ask) -> Self {
         Self {
             cli,
             cwd,
-            mode,
-            model: None,
-            effort: None,
+            ask,
             resume: None,
             instructions: None,
-            prompt,
-            pictures: Vec::new(),
             servers: BTreeMap::new(),
             state: State::default(),
         }
@@ -111,8 +108,9 @@ impl Turn {
     }
 
     fn send(&mut self, message: Value) -> Result<(), AdapterError> {
-        let closed = self.failure("the connection is closed");
-        self.state.input.as_mut().ok_or(closed)?.send(&message);
+        if let Some(input) = &mut self.state.input {
+            input.send(&message);
+        }
         Ok(())
     }
 
@@ -134,6 +132,20 @@ impl Turn {
             None => "session/new",
         };
         self.request(SESSION, method, params)
+    }
+
+    /// Lists what this message wants to be different from what the CLI has.
+    fn choose(&mut self) {
+        let mode = self.mode_id().map(str::to_owned);
+        let wanted = [
+            ("model", self.ask.model.clone()),
+            ("thought_level", self.ask.effort.clone()),
+            ("mode", mode),
+        ];
+        self.state.choices = wanted
+            .into_iter()
+            .filter_map(|(category, value)| Some((category, value?)))
+            .collect();
     }
 
     /// Asks for the next choice that the CLI offers and does not have yet, and then for the turn.
@@ -169,11 +181,11 @@ impl Turn {
                 return self.request(id, "session/set_config_option", params);
             }
         }
-        self.ask()
+        self.send_prompt()
     }
 
     fn mode_id(&self) -> Option<&'static str> {
-        match (self.cli, self.mode) {
+        match (self.cli, self.ask.mode) {
             (_, Mode::Plan) => Some("plan"),
             (CliKind::Agy, Mode::Auto | Mode::Edits) => Some("accept-edits"),
             (CliKind::Agy, _) => Some("default"),
@@ -181,14 +193,16 @@ impl Turn {
         }
     }
 
-    fn ask(&mut self) -> Result<(), AdapterError> {
+    fn send_prompt(&mut self) -> Result<(), AdapterError> {
         let text = match self.instructions.take().filter(|_| self.resume.is_none()) {
-            Some(instructions) => format!("{instructions}\n\n{}", self.prompt),
-            None => self.prompt.clone(),
+            Some(instructions) => format!("{instructions}\n\n{}", self.ask.prompt),
+            None => self.ask.prompt.clone(),
         };
         let mut prompt = vec![json!({"type":"text","text":text})];
-        for (kind, data) in std::mem::take(&mut self.pictures) {
-            prompt.push(json!({"type":"image","mimeType":kind,"data":data}));
+        for (kind, path) in &self.ask.pictures {
+            if let Some(data) = as_base64(path) {
+                prompt.push(json!({"type":"image","mimeType":kind,"data":data}));
+            }
         }
         self.state.asked = true;
         self.request(
@@ -228,19 +242,10 @@ impl Turn {
                     .or_else(|| self.resume.clone())
                     .ok_or_else(|| self.failure("the CLI named no session"))?;
                 self.state.session = Some(session.clone());
-                let mode = self.mode_id().map(str::to_owned);
-                let wanted = [
-                    ("model", self.model.clone()),
-                    ("thought_level", self.effort.clone()),
-                    ("mode", mode),
-                ];
-                self.state.choices = wanted
-                    .into_iter()
-                    .filter_map(|(category, value)| Some((category, value?)))
-                    .collect();
+                self.choose();
                 emit(AgentEvent::Started {
                     cli: self.cli,
-                    model: self.model.clone().or_else(|| current(result, "model")),
+                    model: self.ask.model.clone().or_else(|| current(result, "model")),
                     session_id: Some(session),
                 });
                 self.state.offered = result.clone();
@@ -256,7 +261,7 @@ impl Turn {
             Some(PROMPT) => {
                 self.state.pieces.flush(emit);
                 self.count_the_rest(&result["usage"], emit);
-                self.state.input.take();
+                self.state.asked = false;
                 return match result["stopReason"].as_str() {
                     Some("cancelled") => Err(AdapterError::Cancelled),
                     Some("refusal") => Err(self.failure("the model refused to answer")),
@@ -406,7 +411,7 @@ impl Turn {
         let answer = if raw["ServerName"] == super::DELEGATE_SESSION_SERVER {
             Ok(())
         } else {
-            allowed(call, self.mode, &self.cwd, waiting)
+            allowed(call, self.ask.mode, &self.cwd, waiting)
         };
         if is_run_cancelled() {
             return Err(AdapterError::Cancelled);
@@ -478,6 +483,55 @@ fn output(update: &Value) -> String {
 }
 
 impl Dialog for Turn {
+    fn between(&mut self, line: String) {
+        const WORKS: [&str; 3] = ["agent_message_chunk", "agent_thought_chunk", "tool_call"];
+        let message: Value = serde_json::from_str(&line).unwrap_or_default();
+        let params = &message["params"];
+        let ours = params["sessionId"].as_str() == self.state.session.as_deref();
+        let kind = params["update"]["sessionUpdate"].as_str();
+        let asks = message["id"].is_number() || message["id"].is_string();
+        if ours
+            && (asks || kind.is_some_and(|kind| WORKS.contains(&kind)) || self.began_by_itself())
+        {
+            self.state.by_itself.push(line);
+        }
+    }
+
+    fn began_by_itself(&self) -> bool {
+        !self.state.by_itself.is_empty()
+    }
+
+    fn waiting_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.by_itself)
+    }
+
+    fn ends_with_silence(&self) -> Option<Duration> {
+        self.state.unasked.then_some(Duration::from_secs(5))
+    }
+
+    fn ask(&mut self, ask: Ask) {
+        let prompt = ask.prompt.replace(BY_ITSELF, "").trim().to_owned();
+        self.state.unasked = prompt.is_empty() && self.state.session.is_some();
+        if self.state.unasked {
+            self.state.asked = true;
+            return;
+        }
+        self.ask = Ask { prompt, ..ask };
+        if self.state.session.is_some() {
+            self.state.counted = Tokens::default();
+            self.state.calls.clear();
+            // The session has the instructions.
+            self.instructions = None;
+            self.choose();
+            let offered = self.state.offered.clone();
+            let _ = self.next(&offered);
+        }
+    }
+
+    fn close(&mut self) {
+        self.state.input = None;
+    }
+
     fn open(&mut self, input: Input) -> Result<(), AdapterError> {
         self.state.input = Some(input);
         self.request(

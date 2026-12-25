@@ -160,6 +160,8 @@ class Probe:
         self.write(self.home / ".claude.json", {"projects": {str(self.repo): {"hasTrustDialogAccepted": True}}})
         self.write(self.home / ".claude/settings.json", {"permissions": {"allow": ["Skill"]}})
         self.write(self.home / ".gemini/antigravity-cli/settings.json", {"modelProvider": "gemini"})
+        # In its `auto` mode a model of Anthropic decides, which this script cannot play.
+        self.write(self.data / "provider-modes.json", {"claude": "edits"})
         self.git("init", "-q", "-b", "main")
         self.file("src/a.txt", "hi\n")
 

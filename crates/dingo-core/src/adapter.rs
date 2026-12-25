@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ use crate::provider_modes::Mode;
 mod acp;
 mod claude_live;
 mod codex_app;
+pub mod kept;
 mod live;
 
 /// Supported coding agent backends.
@@ -969,10 +971,13 @@ impl CliAdapter for ClaudeAdapter {
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
         let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
-        let delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
-            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
-            reg
-        });
+        let mut belongings = kept::Belongings::default();
+        let tools = delegate_session_server(&request.working_dir);
+        let has_tools = tools.is_some();
+        if let Some((registration, server)) = tools {
+            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
+            belongings.tools = registration;
+        }
         let context = crate::tools::current_run_context();
         let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
         let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
@@ -984,6 +989,7 @@ impl CliAdapter for ClaudeAdapter {
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
             .arg("--verbose")
+            .arg("--include-partial-messages")
             .args(["--permission-prompt-tool", "stdio"])
             .args(["--permission-mode", claude_live::flag(mode)])
             .arg("--strict-mcp-config")
@@ -1010,7 +1016,7 @@ impl CliAdapter for ClaudeAdapter {
             if let Some((flag, tools)) = claude_disallowed_tools_arg(ctx.actor.delegate_only) {
                 cmd.arg(flag).arg(tools);
             }
-            if delegate_session.is_some() {
+            if has_tools {
                 // Dingo's own gate checks each of these calls.
                 cmd.arg("--allowedTools")
                     .arg(format!("mcp__{DELEGATE_SESSION_SERVER}"));
@@ -1030,12 +1036,11 @@ impl CliAdapter for ClaudeAdapter {
 
         let instructions = instructions.join("\n\n");
         let instructions = instructions.trim();
-        let mut _instruction_file = None;
         if cfg!(windows) || instructions.len() > MAX_ARGUMENT_BYTES {
             if !instructions.is_empty() {
                 let file = InstructionFile::write(instructions)?;
                 cmd.arg("--append-system-prompt-file").arg(&file.0);
-                _instruction_file = Some(file);
+                belongings.file = Some(file);
             }
         } else if !instructions.is_empty() {
             cmd.arg("--append-system-prompt").arg(instructions);
@@ -1045,24 +1050,27 @@ impl CliAdapter for ClaudeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut turn = claude_live::Turn {
-            cwd: request.working_dir.clone(),
-            mode,
-            prompt: request.prompt.clone(),
+        let ask = live::Ask {
             pictures: live::pictures(&request.prompt, &readable),
-            parser: ClaudeStreamParser::default(),
-            input: None,
+            prompt: request.prompt.clone(),
+            mode,
+            model: self.model_override.clone(),
+            effort: None,
         };
-        run_cli_stream(
+        let turn = claude_live::Turn::new(request.working_dir.clone(), mode, ask.model.clone());
+        let limits = Limits {
+            wall: self.wall_timeout,
+            idle: self.idle_timeout,
+        };
+        converse(
             self.binary(),
             cmd,
-            None,
-            self.wall_timeout,
-            self.idle_timeout,
-            Stream::Dialog(&mut turn),
+            belongings,
+            Box::new(turn),
+            ask,
+            limits,
             on_event,
         )
-        .map(drop)
     }
 }
 
@@ -1175,10 +1183,11 @@ impl CliAdapter for OpenCodeAdapter {
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
         let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
-        let _delegate_session = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
-            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
-            reg
-        });
+        let mut belongings = kept::Belongings::default();
+        if let Some((registration, server)) = delegate_session_server(&request.working_dir) {
+            mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
+            belongings.tools = registration;
+        }
         let context = crate::tools::current_run_context();
         let mode = live::mode(CliKind::OpenCode);
         let held_back = held_back_for_run(CliKind::OpenCode, &request.working_dir);
@@ -1213,35 +1222,39 @@ impl CliAdapter for OpenCodeAdapter {
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let mut turn = acp::Turn::new(
-            CliKind::OpenCode,
-            request.working_dir.clone(),
+        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
+        let mut ask = live::Ask {
+            pictures: live::pictures(&request.prompt, &readable),
+            prompt: request.prompt.clone(),
             mode,
-            request.prompt.clone(),
-        );
+            model: None,
+            effort: None,
+        };
         if let Some(model) = &self.model_override {
             let resolution = self.resolve_model_arg(model);
             let (model, variant) = match resolution.model_arg.split_once('#') {
                 Some((model, variant)) => (model, Some(variant.to_owned())),
                 None => (resolution.model_arg.as_str(), None),
             };
-            turn.model = Some(model.to_owned());
-            turn.effort = variant;
+            ask.model = Some(model.to_owned());
+            ask.effort = variant;
         }
+        let mut turn = acp::Turn::new(CliKind::OpenCode, request.working_dir.clone(), ask.clone());
         turn.instructions = request.role_instructions.clone();
         turn.resume = session_to_resume(resume_session_id);
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        turn.pictures = live::pictures(&request.prompt, &readable);
-        run_cli_stream(
+        let limits = Limits {
+            wall: self.wall_timeout,
+            idle: self.idle_timeout,
+        };
+        converse(
             self.binary(),
             cmd,
-            None,
-            self.wall_timeout,
-            self.idle_timeout,
-            Stream::Dialog(&mut turn),
+            belongings,
+            Box::new(turn),
+            ask,
+            limits,
             on_event,
         )
-        .map(drop)
     }
 }
 
@@ -1345,38 +1358,41 @@ impl CliAdapter for AgyAdapter {
         let context = crate::tools::current_run_context();
         let mode = live::mode(CliKind::Agy);
         let mut servers = runnable_mcp_servers(&request.working_dir);
-        let _session_tools = delegate_session_server(&request.working_dir).map(|(reg, srv)| {
-            servers.insert(DELEGATE_SESSION_SERVER.to_owned(), srv);
-            reg
-        });
+        let mut belongings = kept::Belongings::default();
+        if let Some((registration, server)) = delegate_session_server(&request.working_dir) {
+            servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
+            belongings.tools = registration;
+        }
         let mut cmd = agent_command(self.binary())?;
         cmd.arg("acp")
             .current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut turn = acp::Turn::new(
-            CliKind::Agy,
-            request.working_dir.clone(),
+        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
+        let ask = live::Ask {
+            pictures: live::pictures(&request.prompt, &readable),
+            prompt: request.prompt.clone(),
             mode,
-            request.prompt.clone(),
-        );
-        turn.model = self.model_override.clone();
-        turn.effort = effort_cli_arg(self.effort).map(str::to_owned);
+            model: self.model_override.clone(),
+            effort: effort_cli_arg(self.effort).map(str::to_owned),
+        };
+        let mut turn = acp::Turn::new(CliKind::Agy, request.working_dir.clone(), ask.clone());
         turn.instructions = request.role_instructions.clone();
         turn.resume = session_to_resume(resume_session_id);
         turn.servers = servers;
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        turn.pictures = live::pictures(&request.prompt, &readable);
-        run_cli_stream(
+        let limits = Limits {
+            wall: self.wall_timeout,
+            idle: self.idle_timeout,
+        };
+        converse(
             self.binary(),
             cmd,
-            None,
-            self.wall_timeout,
-            self.idle_timeout,
-            Stream::Dialog(&mut turn),
+            belongings,
+            Box::new(turn),
+            ask,
+            limits,
             on_event,
         )
-        .map(drop)
     }
 }
 
@@ -1592,30 +1608,36 @@ impl CliAdapter for CodexAdapter {
                     prompt = format!("For delegation use the dingo_session MCP tools spawn_subagent and read_subagent instead of shell dispatch. For locked offline Cargo workspace tests needing TCP or sandbox support use project_tests. Report unavailable tools or denied permissions.\n\n{prompt}");
                 }
             }
-            let pictures = live::picture_files(&request.prompt, &attachment_folders(context));
-            let mut turn = codex_app::Turn::new(
-                self,
-                if cfg!(target_os = "macos") {
-                    &working_dir
-                } else {
-                    &request.working_dir
-                },
-                resume_session_id,
-                instructions,
+            let ask = live::Ask {
+                pictures: live::pictures(&request.prompt, &attachment_folders(context)),
                 prompt,
-                pictures.into_iter().map(|(_, path)| path).collect(),
                 mode,
-            );
-            return run_cli_stream(
+                model: self.model_override.clone(),
+                effort: self.effort.map(|effort| effort.as_str().to_owned()),
+            };
+            let folder = if cfg!(target_os = "macos") {
+                &working_dir
+            } else {
+                &request.working_dir
+            };
+            let turn = codex_app::Turn::new(folder, resume_session_id, instructions, ask.clone());
+            let belongings = kept::Belongings {
+                tools: scope,
+                file: None,
+            };
+            let limits = Limits {
+                wall: self.wall_timeout,
+                idle: self.idle_timeout,
+            };
+            return converse(
                 self.binary(),
                 cmd,
-                None,
-                self.wall_timeout,
-                self.idle_timeout,
-                Stream::Dialog(&mut turn),
+                belongings,
+                Box::new(turn),
+                ask,
+                limits,
                 on_event,
-            )
-            .map(drop);
+            );
         }
 
         // The read-only sandbox blocks `dingo dispatch` from the shell, so delegate-only
@@ -1759,6 +1781,14 @@ fn codex_reasoning_text(item: &Value) -> String {
         .join("\n\n")
 }
 
+fn codex_command(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+    let command = item["command"].as_str().unwrap_or_default();
+    emit(AgentEvent::ToolCall {
+        name: "bash".to_owned(),
+        input: serde_json::json!({ "command": command }),
+    });
+}
+
 fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
     match item.get("type").and_then(Value::as_str).unwrap_or("") {
         "agent_message" | "agentMessage" => {
@@ -1810,11 +1840,7 @@ fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
             }
         }
         "command_execution" | "commandExecution" => {
-            let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");
-            emit(AgentEvent::ToolCall {
-                name: "bash".to_owned(),
-                input: serde_json::json!({ "command": cmd }),
-            });
+            codex_command(item, emit);
             let out = item
                 .get("aggregated_output")
                 .or_else(|| item.get("aggregatedOutput"))
@@ -1942,8 +1968,6 @@ pub fn classify_cli_failure(
     }
 }
 
-const MAX_STDERR_BYTES: usize = 256 * 1024;
-
 /// Longest text that goes to a CLI as one argument. Windows holds 32,767 characters for the whole
 /// command line, in which every quote and some backslashes count twice. Linux holds 128 KiB for
 /// one argument.
@@ -2016,8 +2040,10 @@ where
         binary,
         cmd,
         Some(prompt.to_owned()),
-        wall_timeout,
-        idle_timeout,
+        Limits {
+            wall: wall_timeout,
+            idle: idle_timeout,
+        },
         Stream::Lines(&mut parse_line),
         on_event,
     )
@@ -2033,21 +2059,180 @@ enum Stream<'a> {
 /// stdin, which is then closed.
 fn run_cli_stream(
     binary: &str,
-    mut cmd: Command,
+    cmd: Command,
     input: Option<String>,
-    wall_timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
+    limits: Limits,
     mut stream: Stream<'_>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<String, AdapterError> {
-    let cancel_flag = crate::tools::current_run_context().and_then(|ctx| ctx.cancel_flag);
-    if cancel_flag
+    let takes_input = input.is_some() || matches!(stream, Stream::Dialog(_));
+    let mut process = start_cli(binary, cmd, matches!(stream, Stream::Lines(_)), takes_input)?;
+    let stdin = process.guard.child_mut().and_then(|c| c.stdin.take());
+    match (&mut stream, stdin, input) {
+        (Stream::Dialog(turn), Some(stdin), _) => turn.open(live::Input::new(stdin))?,
+        // On its own thread, since the CLI may write before it has read everything. A CLI that
+        // ends without reading breaks the pipe, and says itself why it ended.
+        (Stream::Lines(_), Some(mut stdin), Some(input)) => {
+            thread::spawn(move || stdin.write_all(input.as_bytes()));
+        }
+        _ => {}
+    }
+    let end = follow_turn(binary, &mut process, &mut stream, limits, on_event)?;
+    if end.completed {
+        if let Stream::Dialog(turn) = stream {
+            turn.close();
+        }
+        // Closing the input lets the CLI save its session before it ends.
+        let deadline = Instant::now() + DEFAULT_KILL_GRACE;
+        while process.guard.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        process.guard.terminate_and_wait();
+        return Ok(process.stderr_text());
+    }
+    let status = process.guard.wait()?;
+    let stderr = process.stderr_text();
+    if matches!(stream, Stream::Dialog(_)) {
+        return Err(ended_early(binary, status.code(), &stderr, end.failure));
+    }
+    if !status.success() {
+        let failure = end.failure.as_deref();
+        return Err(classify_cli_failure(
+            binary,
+            status.code(),
+            &stderr,
+            failure,
+        ));
+    }
+    Ok(stderr)
+}
+
+fn ended_early(
+    binary: &str,
+    code: Option<i32>,
+    stderr: &str,
+    failure: Option<String>,
+) -> AdapterError {
+    let said = format!("{binary} ended in the middle of its turn. {stderr}");
+    classify_cli_failure(binary, code, &said, failure.as_deref())
+}
+
+/// One turn of a CLI that stays open for the next message of the session. `cmd` starts it when it
+/// does not run yet, or was started in a way that no longer fits.
+fn converse(
+    binary: &str,
+    cmd: Command,
+    belongings: kept::Belongings,
+    mut dialog: Box<dyn live::Dialog + Send>,
+    ask: live::Ask,
+    limits: Limits,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<(), AdapterError> {
+    let context = crate::tools::current_run_context().filter(|ctx| ctx.approval_handler.is_some());
+    let scope = belongings.tools.as_ref().map(|tools| tools.0.clone());
+    let key = way_to_start(&cmd, scope.as_deref());
+    let before = context
         .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    {
+        .and_then(|ctx| kept::take(&ctx.run_id, &key));
+    let mut said = false;
+    if let Some((mut process, mut dialog, had)) = before {
+        if let (Some(old), Some(new)) = (&had.tools, &belongings.tools) {
+            crate::session_tools::pass_on(new, old);
+        }
+        dialog.ask(ask.clone());
+        let mut stream = Stream::Dialog(&mut *dialog);
+        let mut hear = |event| {
+            said = true;
+            on_event(event);
+        };
+        let end = follow_turn(binary, &mut process, &mut stream, limits, &mut hear);
+        match end {
+            Ok(end) if end.completed => {
+                if let Some(ctx) = &context {
+                    kept::put(&ctx.run_id, &ctx.data_dir, key, (process, dialog, had));
+                }
+                return Ok(());
+            }
+            // It ended since the last message. A new one takes up the session.
+            Ok(_) if !said => {}
+            Ok(end) => {
+                let stderr = process.stderr_text();
+                return Err(ended_early(binary, None, &stderr, end.failure));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    dialog.ask(ask);
+    let Some(ctx) = context else {
+        let stream = Stream::Dialog(&mut *dialog);
+        return run_cli_stream(binary, cmd, None, limits, stream, on_event).map(drop);
+    };
+    let mut process = start_cli(binary, cmd, false, true)?;
+    let stdin = process.guard.child_mut().and_then(|c| c.stdin.take());
+    let stdin = stdin.ok_or_else(|| std::io::Error::other("missing stdin"))?;
+    dialog.open(live::Input::new(stdin))?;
+    let mut stream = Stream::Dialog(&mut *dialog);
+    let end = follow_turn(binary, &mut process, &mut stream, limits, on_event)?;
+    if end.completed {
+        kept::put(
+            &ctx.run_id,
+            &ctx.data_dir,
+            key,
+            (process, dialog, belongings),
+        );
+        return Ok(());
+    }
+    let code = process.guard.wait()?.code();
+    let stderr = process.stderr_text();
+    Err(ended_early(binary, code, &stderr, end.failure))
+}
+
+/// How a CLI is started, without what an open conversation can change or already has.
+fn way_to_start(cmd: &Command, scope: Option<&str>) -> String {
+    const LATER: [&str; 5] = [
+        "--resume",
+        "--model",
+        "--permission-mode",
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+    ];
+    let mut words = vec![format!(
+        "{:?} {:?}",
+        cmd.get_program(),
+        cmd.get_current_dir()
+    )];
+    let mut args = cmd.get_args();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if LATER.contains(&arg.as_ref()) {
+            args.next();
+        } else {
+            words.push(scope.map_or_else(|| arg.to_string(), |scope| arg.replace(scope, "")));
+        }
+    }
+    words.extend(cmd.get_envs().map(|(name, value)| {
+        let value = value.unwrap_or_default().to_string_lossy().into_owned();
+        let value = scope.map_or_else(|| value.clone(), |scope| value.replace(scope, ""));
+        format!("{name:?}={value}")
+    }));
+    words.join("\n")
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    wall: Option<Duration>,
+    idle: Option<Duration>,
+}
+
+fn start_cli(
+    binary: &str,
+    mut cmd: Command,
+    asks_nobody: bool,
+    takes_input: bool,
+) -> Result<kept::Process, AdapterError> {
+    if crate::tools::is_run_cancelled() {
         return Err(AdapterError::Cancelled);
     }
-
     let workspace_root = cmd
         .get_current_dir()
         .map(std::path::Path::to_path_buf)
@@ -2060,112 +2245,71 @@ fn run_cli_stream(
             cmd.env("CARGO_TARGET_DIR", target);
         }
         // A dialog brings each question of the CLI to the user as it comes up.
-        if matches!(stream, Stream::Lines(_)) || ctx.approval_handler.is_none() {
+        if asks_nobody || ctx.approval_handler.is_none() {
             approve_cli(&ctx, binary, &workspace_root)?;
         }
     }
     cmd = crate::sandbox::sandbox_external_cli_command(cmd, binary, &workspace_root)
         .map_err(AdapterError::ExecutionFailed)?;
     configure_process_group(&mut cmd);
-
-    let wants_stdin = input.is_some() || matches!(stream, Stream::Dialog(_));
-    let child = crate::process::spawn_command(
-        cmd,
-        if wants_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        },
-        Stdio::piped(),
-        Stdio::piped(),
-    )
-    .map_err(|source| AdapterError::SpawnFailed {
+    let stdin = if takes_input {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let failed = |source| AdapterError::SpawnFailed {
         binary: binary.to_owned(),
         source,
-    })?;
+    };
+    let child = crate::process::spawn_command(cmd, stdin, Stdio::piped(), Stdio::piped())
+        .map_err(failed)?;
+    // The guard ends the whole process group on any early return.
+    let guard = ChildProcessGroupGuard::try_new(child).map_err(failed)?;
+    kept::Process::watch(guard, workspace_root)
+}
 
-    // Guard guarantees the child's entire process group is terminated and reaped on any early return.
-    let mut guard = ChildProcessGroupGuard::try_new(child)
-        .map_err(|source| AdapterError::SpawnFailed {
-            binary: binary.to_owned(),
-            source,
-        })?
-        .with_grace(DEFAULT_KILL_GRACE);
-    let pid = guard.id().unwrap_or(0);
-    let _listed =
-        crate::tools::current_run_context().map(|ctx| crate::orphans::list(&ctx.data_dir, pid));
+struct TurnEnd {
+    completed: bool,
+    /// What the CLI last said went wrong.
+    failure: Option<String>,
+}
 
-    let stdout = guard
-        .child_mut()
-        .and_then(|c| c.stdout.take())
-        .ok_or_else(|| {
-            AdapterError::Io(std::io::Error::other("child process missing stdout pipe"))
-        })?;
-    let mut stderr = guard
-        .child_mut()
-        .and_then(|c| c.stderr.take())
-        .ok_or_else(|| {
-            AdapterError::Io(std::io::Error::other("child process missing stderr pipe"))
-        })?;
-
-    if let Some(input) = input {
-        let stdin = guard.child_mut().and_then(|c| c.stdin.take());
-        // On its own thread, since the CLI may write before it has read everything. A CLI that
-        // ends without reading breaks the pipe, and says itself why it ended.
-        thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
-    }
-
-    let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
-    let stderr_activity = Arc::clone(&last_activity_ms);
-    let stderr_handle = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match stderr.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    stderr_activity.store(now_epoch_ms(), Ordering::Relaxed);
-                    if bytes.len() < MAX_STDERR_BYTES {
-                        let remaining = MAX_STDERR_BYTES - bytes.len();
-                        bytes.extend_from_slice(&chunk[..n.min(remaining)]);
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-
+/// Follows a CLI until its turn or the CLI itself ends, within the limits of the run.
+fn follow_turn(
+    binary: &str,
+    process: &mut kept::Process,
+    stream: &mut Stream<'_>,
+    limits: Limits,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<TurnEnd, AdapterError> {
+    let pid = process.pid;
+    let last_activity_ms = Arc::clone(&process.active_ms);
+    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
     let done = Arc::new(AtomicBool::new(false));
-    let _done_guard = DoneFlagGuard {
+    let done_guard = DoneFlagGuard {
         done: Arc::clone(&done),
     };
     let stop_reason: Arc<Mutex<Option<WatchdogStop>>> = Arc::new(Mutex::new(None));
-
     let pending_tools = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let awaiting_approval = Arc::new(AtomicBool::new(false));
     let watchdog = {
-        let run_id = crate::tools::current_run_context().map(|ctx| ctx.run_id);
-        let pending_tools = pending_tools.clone();
+        let context = crate::tools::current_run_context();
+        let cancel_flag = context.as_ref().and_then(|ctx| ctx.cancel_flag.clone());
+        let run_id = context.map(|ctx| ctx.run_id);
+        let pending_tools = Arc::clone(&pending_tools);
         let awaiting_approval = Arc::clone(&awaiting_approval);
-        let done = Arc::clone(&done);
-        let cancel_flag = cancel_flag.clone();
-        let last_activity_ms = Arc::clone(&last_activity_ms);
         let stop_reason = Arc::clone(&stop_reason);
         let mut last_check = Instant::now();
         let mut active_time = Duration::ZERO;
         thread::spawn(move || {
+            let stop = |why: WatchdogStop| {
+                *stop_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+                terminate_process_group(pid, DEFAULT_KILL_GRACE);
+            };
             while !done.load(Ordering::Acquire) {
-                if cancel_flag
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                {
-                    if let Ok(mut slot) = stop_reason.lock() {
-                        *slot = Some(WatchdogStop::Cancelled);
-                    }
-                    terminate_process_group(pid, DEFAULT_KILL_GRACE);
-                    return;
+                let cancelled = cancel_flag.as_ref();
+                if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return stop(WatchdogStop::Cancelled);
                 }
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_check);
@@ -2180,29 +2324,19 @@ fn run_cli_stream(
                     continue;
                 }
                 active_time += elapsed;
-                if let Some(wall) = wall_timeout {
-                    if active_time >= wall {
-                        if let Ok(mut slot) = stop_reason.lock() {
-                            *slot = Some(WatchdogStop::WallTimeout(wall.as_secs().max(1)));
-                        }
-                        terminate_process_group(pid, DEFAULT_KILL_GRACE);
-                        return;
-                    }
+                if let Some(wall) = limits.wall.filter(|wall| active_time >= *wall) {
+                    return stop(WatchdogStop::WallTimeout(wall.as_secs().max(1)));
                 }
                 // Long tools still count against the wall deadline, but silence while
                 // waiting for a tool result does not indicate a stalled model.
                 if pending_tools.load(Ordering::Relaxed) > 0 {
                     last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 }
-                if let Some(idle) = idle_timeout {
+                if let Some(idle) = limits.idle {
                     let last = last_activity_ms.load(Ordering::Relaxed);
                     let silent_ms = now_epoch_ms().saturating_sub(last);
                     if Duration::from_millis(silent_ms) >= idle {
-                        if let Ok(mut slot) = stop_reason.lock() {
-                            *slot = Some(WatchdogStop::IdleTimeout(idle.as_secs().max(1)));
-                        }
-                        terminate_process_group(pid, DEFAULT_KILL_GRACE);
-                        return;
+                        return stop(WatchdogStop::IdleTimeout(idle.as_secs().max(1)));
                     }
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -2210,148 +2344,96 @@ fn run_cli_stream(
         })
     };
 
-    if let Stream::Dialog(turn) = &mut stream {
-        let stdin = guard
-            .child_mut()
-            .and_then(|c| c.stdin.take())
-            .ok_or_else(|| std::io::Error::other("missing stdin"))?;
-        turn.open(live::Input::new(stdin))?;
+    let mut end = TurnEnd {
+        completed: false,
+        failure: None,
+    };
+    let mut read_err = None;
+    let mut waiting_lines = match stream {
+        Stream::Dialog(turn) => turn.waiting_lines(),
+        Stream::Lines(_) => Vec::new(),
     }
-    let mut completed = false;
-    let mut reader = BufReader::new(stdout);
-    let mut raw_line = Vec::new();
-    let mut read_err: Option<std::io::Error> = None;
-    let mut last_failed_event: Option<String> = None;
-
+    .into_iter();
     loop {
-        raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
-            Ok(0) => break,
-            Ok(_) => {
-                last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
-                let line = String::from_utf8_lossy(&raw_line);
-                let mut pass_on = |event: AgentEvent| {
-                    match &event {
-                        AgentEvent::ToolCall { .. } => {
-                            pending_tools.fetch_add(1, Ordering::Relaxed);
-                        }
-                        AgentEvent::ToolResult { .. } => {
-                            // Only this stream reader updates the counter.
-                            let count = pending_tools.load(Ordering::Relaxed);
-                            pending_tools.store(count.saturating_sub(1), Ordering::Relaxed);
-                        }
-                        AgentEvent::Failed { message } => {
-                            last_failed_event = Some(message.clone());
-                        }
-                        _ => {}
-                    }
-                    on_event(event);
-                };
-                match &mut stream {
-                    Stream::Lines(parse_line) => {
-                        parse_line(&line).into_iter().for_each(&mut pass_on);
-                    }
-                    Stream::Dialog(turn) => {
-                        if turn.receive(&line, &awaiting_approval, &mut pass_on)? {
-                            completed = true;
-                            break;
-                        }
-                    }
+        let silence = match stream {
+            Stream::Dialog(turn) => turn.ends_with_silence(),
+            Stream::Lines(_) => None,
+        };
+        let next = match (waiting_lines.next(), silence) {
+            (Some(line), _) => Some(Ok(line)),
+            (None, None) => process.lines.recv().ok(),
+            (None, Some(silence)) => match process.lines.recv_timeout(silence) {
+                Ok(line) => Some(line),
+                Err(RecvTimeoutError::Timeout) if pending_tools.load(Ordering::Relaxed) > 0 => {
+                    continue
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
+                Err(RecvTimeoutError::Timeout) => {
+                    end.completed = true;
+                    on_event(AgentEvent::Completed { summary: None });
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+        };
+        let line = match next {
+            Some(Ok(line)) => line,
+            Some(Err(err)) => {
                 read_err = Some(err);
                 break;
             }
+            None => break,
+        };
+        let mut pass_on = |event: AgentEvent| {
+            match &event {
+                AgentEvent::ToolCall { .. } => {
+                    pending_tools.fetch_add(1, Ordering::Relaxed);
+                }
+                AgentEvent::ToolResult { .. } => {
+                    // Only this reader updates the counter.
+                    let count = pending_tools.load(Ordering::Relaxed);
+                    pending_tools.store(count.saturating_sub(1), Ordering::Relaxed);
+                }
+                AgentEvent::Failed { message } => end.failure = Some(message.clone()),
+                _ => {}
+            }
+            if matches!(event, AgentEvent::ToolCall { .. }) {
+                process.first_call.get_or_insert_with(Instant::now);
+            }
+            on_event(event);
+        };
+        match stream {
+            Stream::Lines(parse_line) => parse_line(&line).into_iter().for_each(&mut pass_on),
+            Stream::Dialog(turn) => {
+                if turn.receive(&line, &awaiting_approval, &mut pass_on)? {
+                    end.completed = true;
+                    break;
+                }
+            }
         }
     }
-
-    if completed {
-        // Closing the input lets app-server flush its session before exit.
-        done.store(true, Ordering::Release);
-        let deadline = Instant::now() + DEFAULT_KILL_GRACE;
-        while guard.try_wait()?.is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        guard.terminate_and_wait();
-    }
-    let triggered_stop = stop_reason.lock().ok().and_then(|s| s.clone());
-    let status = if completed {
-        None
-    } else if triggered_stop.is_some() {
-        kill_process_group_immediate(pid);
-        guard.terminate_and_wait()
-    } else {
-        guard.wait().ok()
-    };
-
-    done.store(true, Ordering::Release);
+    drop(done_guard);
     let _ = watchdog.join();
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-
-    // Re-check stop reason after joining watchdog in case it fired concurrently with EOF.
-    let final_stop = stop_reason
-        .lock()
-        .ok()
-        .and_then(|s| s.clone())
-        .or(triggered_stop);
-
-    match final_stop {
-        Some(WatchdogStop::Cancelled) => return Err(AdapterError::Cancelled),
-        Some(WatchdogStop::WallTimeout(secs)) => {
-            return Err(AdapterError::TimedOut {
-                kind: format!("{binary} wall timeout"),
-                timeout_secs: secs,
-            });
-        }
-        Some(WatchdogStop::IdleTimeout(secs)) => {
-            return Err(AdapterError::TimedOut {
-                kind: format!("{binary} idle timeout"),
-                timeout_secs: secs,
-            });
-        }
-        None => {}
+    let stop = stop_reason.lock().ok().and_then(|mut stop| stop.take());
+    if let Some(stop) = stop {
+        kill_process_group_immediate(pid);
+        process.guard.terminate_and_wait();
+        let timed_out = |kind: &str, timeout_secs| AdapterError::TimedOut {
+            kind: format!("{binary} {kind} timeout"),
+            timeout_secs,
+        };
+        return Err(match stop {
+            WatchdogStop::Cancelled => AdapterError::Cancelled,
+            WatchdogStop::WallTimeout(secs) => timed_out("wall", secs),
+            WatchdogStop::IdleTimeout(secs) => timed_out("idle", secs),
+        });
     }
-
-    if cancel_flag
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Relaxed))
-    {
+    if crate::tools::is_run_cancelled() {
         return Err(AdapterError::Cancelled);
     }
-
-    if completed {
-        return Ok(stderr_text);
+    match read_err {
+        Some(err) => Err(AdapterError::Io(err)),
+        None => Ok(end),
     }
-    if let Some(err) = read_err {
-        return Err(AdapterError::Io(err));
-    }
-
-    let Some(status) = status else {
-        return Err(AdapterError::Io(std::io::Error::other(format!(
-            "failed to wait on '{binary}' child process"
-        ))));
-    };
-
-    if matches!(stream, Stream::Dialog(_)) {
-        return Err(classify_cli_failure(
-            binary,
-            status.code(),
-            &format!("{binary} ended in the middle of its turn. {stderr_text}"),
-            last_failed_event.as_deref(),
-        ));
-    }
-    if !status.success() {
-        return Err(classify_cli_failure(
-            binary,
-            status.code(),
-            &stderr_text,
-            last_failed_event.as_deref(),
-        ));
-    }
-
-    Ok(stderr_text)
 }
 
 /// Stateful stream parser for `claude -p --output-format stream-json --verbose`.

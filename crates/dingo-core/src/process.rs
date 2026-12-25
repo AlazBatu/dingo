@@ -149,6 +149,19 @@ pub fn terminate_process_group(pid: u32, grace: Duration) {
     }
 }
 
+/// Ends one process at once. Nothing on Windows, where a job ends everything below the CLI.
+pub(crate) fn kill_process(pid: u32) {
+    #[cfg(unix)]
+    if let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) {
+        // SAFETY: `kill` takes any number and touches no memory of this process.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Kills the entire process group/tree immediately.
 pub fn kill_process_group_immediate(pid: u32) {
     #[cfg(unix)]

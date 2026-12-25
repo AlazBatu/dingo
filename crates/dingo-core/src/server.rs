@@ -1195,6 +1195,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     crate::browser::end_all(data_dir);
     // Dingo renewed the sign-in of Claude Code itself up to 0.2.0, and kept the result here.
     let _ = fs::remove_file(data_dir.join("claude-oauth-token.json"));
+    crate::adapter::kept::nobody_works(data_dir);
     crate::rewind::settle_interrupted_undos(&store);
 
     let listener = LocalListener::bind(&sock_path)?;
@@ -1434,6 +1435,9 @@ fn serve_listener(
             }
         });
 
+        let (dir, by_itself) = (data_dir.clone(), Arc::clone(&broker));
+        crate::adapter::kept::wake_with(move |run_id| wake_or_warn(&dir, &by_itself, run_id));
+
         let wake_data_dir = data_dir.clone();
         let wake_broker = Arc::clone(&broker);
         thread::spawn(
@@ -1623,6 +1627,7 @@ fn handle_client(
                     thread::sleep(Duration::from_millis(20));
                     #[cfg(unix)]
                     let _ = fs::remove_file(socket_path(data_dir));
+                    crate::adapter::kept::end_all();
                     std::process::exit(0);
                 }
             }
@@ -1633,6 +1638,7 @@ fn handle_client(
                     thread::sleep(Duration::from_millis(20));
                     #[cfg(unix)]
                     let _ = fs::remove_file(socket_path(data_dir));
+                    crate::adapter::kept::end_all();
                     std::process::exit(0);
                 }
             }
@@ -4963,6 +4969,10 @@ fn execute_cancel(
         .ok()
         .and_then(|s| s.find_run_by_prefix(run_id).ok().flatten())
         .map(|r| r.id);
+    // Between two messages there is no run to stop, only what the agent left running.
+    let background = db_resolved
+        .as_deref()
+        .is_some_and(crate::adapter::kept::end);
 
     let b = broker
         .lock()
@@ -4999,6 +5009,9 @@ fn execute_cancel(
     };
 
     let Some(resolved_id) = resolved else {
+        if background {
+            return Ok(());
+        }
         return Err(format!("run '{run_id}' is not active"));
     };
 
@@ -5051,6 +5064,7 @@ fn execute_delete(
         ));
     }
 
+    crate::adapter::kept::end(&run.id);
     let _ = store.recover_unstarted_runs(crate::engine::DEFAULT_STALE_HEARTBEAT_MS);
     let is_shared = store
         .worktree_shared_for_delete(&run)

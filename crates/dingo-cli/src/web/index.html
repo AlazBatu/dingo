@@ -2058,6 +2058,10 @@
         </div>
         <div class="dock">
           <div id="approvals-bar" class="approvals-bar" role="region" aria-label="Pending approvals"></div>
+          <div id="background-work" class="composer-queue-head" role="status" hidden>
+            <span>Something the agent started still runs in the background.</span>
+            <button id="background-stop" class="quiet-btn" type="button">Stop it</button>
+          </div>
           <div class="composer-card">
             <div id="slash-popup" class="slash-popup" role="listbox" aria-label="Slash commands and skills"></div>
             <div id="slash-live" class="sr-only" aria-live="polite"></div>
@@ -4281,6 +4285,8 @@
         if (st.cwd) state.cwd = startFolder(st);
         var approvalsChanged = JSON.stringify(state.pendingApprovals) !== JSON.stringify(st.pending_approvals || []);
         state.pendingApprovals = st.pending_approvals || [];
+        state.backgroundRuns = st.background_runs || [];
+        renderBackgroundWork();
         var decisionsChanged = JSON.stringify(state.decisions) !== JSON.stringify(st.waiting_decisions || []);
         state.decisions = st.waiting_decisions || [];
         renderWaiting();
@@ -4718,6 +4724,7 @@
     }
 
     function renderRunDecisions() {
+      renderBackgroundWork();
       var host = document.getElementById('run-decisions');
       var mine = state.decisions.filter(function (d) { return d.run_id === state.selectedId; });
       host.hidden = !mine.length;
@@ -4732,6 +4739,16 @@
       });
       if (changed && !host.hidden && state.followLive && state.activeTab === 'chat') jumpToLatest();
     }
+
+    /* A dev server or another command that outlives the message it was started for. */
+    function renderBackgroundWork() {
+      document.getElementById('background-work').hidden = !(state.backgroundRuns || []).includes(state.selectedId);
+    }
+    document.getElementById('background-stop').addEventListener('click', function () {
+      apiPost('/api/runs/' + encodeURIComponent(state.selectedId) + '/cancel', {})
+        .then(function () { state.backgroundRuns = state.backgroundRuns.filter(function (id) { return id !== state.selectedId; }); renderBackgroundWork(); toast('Stopped', 'success'); })
+        .catch(function (e) { toast(e.message, 'error'); });
+    });
 
     /* Results that wait: a session that failed or can be merged, until it is opened. */
     var WAITING_DAYS = 7;

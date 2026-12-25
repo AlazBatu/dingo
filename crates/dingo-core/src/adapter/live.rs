@@ -12,9 +12,50 @@ use std::path::{Path, PathBuf};
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
+use std::time::Duration;
+
+/// One message to an agent, with the settings that a running conversation can still change.
+#[derive(Clone)]
+pub(super) struct Ask {
+    pub prompt: String,
+    pub pictures: Vec<(&'static str, PathBuf)>,
+    pub mode: Mode,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
 
 pub(super) trait Dialog {
+    /// Starts the conversation. [`Self::ask`] came before.
     fn open(&mut self, input: Input) -> Result<(), AdapterError>;
+
+    /// The next message. Goes out at once when the conversation is open.
+    fn ask(&mut self, ask: Ask);
+
+    /// Says goodbye, so that the CLI ends by itself.
+    fn close(&mut self);
+
+    /// A line that came while no message was open.
+    fn between(&mut self, _line: String) {}
+
+    /// Whether the CLI has begun a turn that nobody asked for. Its lines wait.
+    fn began_by_itself(&self) -> bool {
+        false
+    }
+
+    /// The lines of that turn so far.
+    fn waiting_lines(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// How long the CLI is silent at the end of a turn that it does not say has ended.
+    fn ends_with_silence(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether the CLI says that something still runs in the background.
+    fn has_work(&self) -> bool {
+        false
+    }
 
     /// Handles one line. `true` when the turn is over. `waiting` is set while the user has a
     /// question in front of them, which counts against no time limit.
@@ -141,20 +182,7 @@ fn refused(ctx: &ToolRunContext, name: &str, input: &Value, cwd: &Path) -> Optio
 }
 
 /// The pictures that `prompt` names as `[image: path]`, as long as they came with a message.
-pub(super) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, String)> {
-    picture_files(prompt, readable)
-        .into_iter()
-        .filter_map(|(kind, path)| {
-            let bytes = std::fs::read(path).ok()?;
-            Some((
-                kind,
-                base64::engine::general_purpose::STANDARD.encode(bytes),
-            ))
-        })
-        .collect()
-}
-
-pub(super) fn picture_files(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
+pub(super) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
     prompt
         .split("[image: ")
@@ -179,6 +207,11 @@ pub(super) fn picture_files(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static
             Some((kind, path))
         })
         .collect()
+}
+
+pub(super) fn as_base64(picture: &Path) -> Option<String> {
+    let bytes = std::fs::read(picture).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Text that arrives a few letters at a time, put together so that the chat does not store a row
@@ -308,8 +341,11 @@ mod tests {
         ]
         .join(" ");
         assert_eq!(
-            pictures(&prompt, &[mine]),
-            [("image/png", "Zm9v".to_owned())]
+            pictures(&prompt, std::slice::from_ref(&mine)),
+            [(
+                "image/png",
+                std::fs::canonicalize(mine.join("a.png")).unwrap()
+            )]
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
