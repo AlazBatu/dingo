@@ -1,5 +1,6 @@
 //! Stdio MCP client-facing endpoint. All authorization and execution remain in the daemon.
 use super::{next_req_id, parse_server_line, send_client_request, ClientRequest, ServerMessage};
+use dingo_core::session_tools::is_approval_scope;
 use dingo_core::transport::LocalStream;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
@@ -9,8 +10,10 @@ use std::time::Duration;
 fn call(socket: &Path, turn: &str, params: &Value) -> Result<String, String> {
     let mut stream =
         LocalStream::connect(socket).map_err(|e| format!("Dingo daemon unavailable: {e}"))?;
+    // The user may answer a permission question much later.
+    let timeout = (!is_approval_scope(turn)).then_some(Duration::from_secs(620));
     stream
-        .set_read_timeout(Some(Duration::from_secs(620)))
+        .set_read_timeout(timeout)
         .map_err(|e| e.to_string())?;
     let rid = next_req_id();
     send_client_request(
@@ -45,6 +48,8 @@ pub fn serve(socket: &Path, turn: &str, browser: bool) -> Result<(), String> {
         json!([])
     } else if turn.starts_with("board-") {
         Value::Array(dingo_core::session_tools::chat_schemas())
+    } else if is_approval_scope(turn) {
+        dingo_core::session_tools::approval_schemas()
     } else {
         dingo_core::session_tools::schemas()
     };

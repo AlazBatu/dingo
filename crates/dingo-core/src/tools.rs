@@ -635,6 +635,66 @@ fn clean_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether the agent of `ctx` may make this call: its authority, the policy of the run and, where
+/// that says so, the answer of the user. `Err` holds the reason for the model.
+pub(crate) fn check_call(
+    ctx: &ToolRunContext,
+    working_dir: &Path,
+    name: &str,
+    input: &Value,
+) -> Result<(), String> {
+    if let Some(reason) = actor_tool_denial(
+        &ctx.actor,
+        &ctx.permission_policy,
+        working_dir,
+        &control_paths(ctx),
+        name,
+        input,
+    ) {
+        return Err(reason);
+    }
+    if ctx.read_only
+        && !is_pure_read_only_tool(name)
+        && !(crate::store::board::TOOLS.contains(&name)
+            && ctx.permission_policy.allow.iter().any(|s| s == name))
+    {
+        return Err(format!("tool '{name}' is disabled in read-only plan mode"));
+    }
+    let summary =
+        match evaluate_permission_in_workspace(&ctx.permission_policy, working_dir, name, input) {
+            PermissionDecision::Allow => return Ok(()),
+            PermissionDecision::Deny(reason) => return Err(format!("permission denied: {reason}")),
+            PermissionDecision::Ask(_)
+                if ctx.permission_policy.mode == PermissionMode::Auto
+                    && name == "mcp_call_tool"
+                    && mcp_call_is_read_only(working_dir, input) =>
+            {
+                return Ok(())
+            }
+            PermissionDecision::Ask(summary) => summary,
+        };
+    let Some(handler) = &ctx.approval_handler else {
+        return Err(format!(
+            "permission approval required for '{name}': {summary}"
+        ));
+    };
+    if handler(ApprovalRequest {
+        request_id: Uuid::new_v4().to_string(),
+        run_id: ctx.run_id.clone(),
+        tool_name: name.to_owned(),
+        summary,
+        input_preview: preview_tool_input(input),
+        input_json: input.to_string(),
+    }) {
+        return Ok(());
+    }
+    // With broken settings Dingo answers for the user: no.
+    match crate::config::check_user_settings(crate::config::user_home_dir().as_deref()) {
+        Ok(()) => Err(format!("permission denied by user for '{name}'")),
+        Err(err) => Err(format!("permission denied for '{name}': {err}")),
+    }
+}
+
 /// Executes one tool call by name with the provider-agnostic `input` object.
 pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput {
     if is_run_cancelled() {
@@ -681,85 +741,11 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             };
         }
 
-        if let Some(reason) = actor_tool_denial(
-            &ctx.actor,
-            &ctx.permission_policy,
-            working_dir,
-            &control_paths(ctx),
-            name,
-            input,
-        ) {
+        if let Err(reason) = check_call(ctx, working_dir, name, input) {
             precheck_rejection = Some(ToolOutput {
                 output: clip_output(&reason),
                 is_error: true,
             });
-        } else if ctx.read_only
-            && !is_pure_read_only_tool(name)
-            && !(crate::store::board::TOOLS.contains(&name)
-                && ctx.permission_policy.allow.iter().any(|s| s == name))
-        {
-            precheck_rejection = Some(ToolOutput {
-                output: format!("tool '{name}' is disabled in read-only plan mode"),
-                is_error: true,
-            });
-        } else {
-            let mut decision =
-                evaluate_permission_in_workspace(&ctx.permission_policy, working_dir, name, input);
-            if matches!(decision, PermissionDecision::Ask(_))
-                && ctx.permission_policy.mode == PermissionMode::Auto
-                && name == "mcp_call_tool"
-                && mcp_call_is_read_only(working_dir, input)
-            {
-                decision = PermissionDecision::Allow;
-            }
-            match decision {
-                PermissionDecision::Allow => {}
-                PermissionDecision::Deny(reason) => {
-                    precheck_rejection = Some(ToolOutput {
-                        output: clip_output(&format!("permission denied: {reason}")),
-                        is_error: true,
-                    });
-                }
-                PermissionDecision::Ask(summary) => {
-                    let req = ApprovalRequest {
-                        request_id: Uuid::new_v4().to_string(),
-                        run_id: ctx.run_id.clone(),
-                        tool_name: name.to_owned(),
-                        summary: summary.clone(),
-                        input_preview: preview_tool_input(input),
-                        input_json: input.to_string(),
-                    };
-                    match &ctx.approval_handler {
-                        Some(handler) => {
-                            if !handler(req) {
-                                // With broken settings Dingo answers for the user: no.
-                                let settings = crate::config::check_user_settings(
-                                    crate::config::user_home_dir().as_deref(),
-                                );
-                                precheck_rejection = Some(ToolOutput {
-                                    output: match settings {
-                                        Ok(()) => {
-                                            format!("permission denied by user for '{name}'")
-                                        }
-                                        Err(err) => clip_output(&format!(
-                                            "permission denied for '{name}': {err}"
-                                        )),
-                                    },
-                                    is_error: true,
-                                });
-                            }
-                        }
-                        None => {
-                            precheck_rejection = Some(ToolOutput {
-                                output: clip_output(&format!(
-                                    "permission approval required for '{name}': {summary}"
-                                )),
-                                is_error: true,
-                            });
-                        }
-                    }
-                }
-            }
         }
     } else {
         // Even outside an active run context, enforce default deny rules (`deny_paths` and
@@ -1326,7 +1312,8 @@ fn tool_write(working_dir: &Path, input: &Value) -> Result<String, String> {
     let policy = active_permission_policy();
     check_denied_path(&policy, working_dir, path, &resolved)?;
     if let Some(ctx) = current_run_context() {
-        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved) {
+        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved, working_dir)
+        {
             return Err(format!(
                 "permission denied: actors without Admin cannot write to protected control path '{path}'"
             ));
@@ -1386,7 +1373,8 @@ fn tool_edit(working_dir: &Path, input: &Value) -> Result<String, String> {
     let policy = active_permission_policy();
     check_denied_path(&policy, working_dir, path, &resolved)?;
     if let Some(ctx) = current_run_context() {
-        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved) {
+        if !ctx.actor.has(Capability::Admin) && control_paths(&ctx).contains(&resolved, working_dir)
+        {
             return Err(format!(
                 "permission denied: actors without Admin cannot write to protected control path '{path}'"
             ));
