@@ -429,6 +429,8 @@ pub fn apply_run_child_env(
     cmd.env("DINGO_RUN_ID", run_id)
         .env("DINGO_DATA_DIR", data_dir)
         .env("PATH", path_with_shims(&dir, base_path));
+    // What an agent leaves in its copy is committed, and Python would leave its caches there.
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("DINGO_BIN", exe);
     }

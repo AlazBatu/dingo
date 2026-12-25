@@ -2217,6 +2217,26 @@ fn tool_start_session(input: &Value) -> Result<String, String> {
     )
 }
 
+/// A subagent does its own work. One that hands it to another of its role only adds a round, and
+/// the next one would do the same.
+pub(crate) fn refuse_to_pass_on(
+    store: &SqliteStore,
+    parent: &str,
+    role: &str,
+) -> Result<(), String> {
+    let Ok(Some(parent)) = store.get_run(parent) else {
+        return Ok(());
+    };
+    let same = crate::role_id_for_name(&parent.role_name) == crate::role_id_for_name(role);
+    if parent.parent_run_id.is_none() || !same {
+        return Ok(());
+    }
+    let role = crate::role_display_name(role);
+    Err(format!(
+        "you are {role} yourself, and this work was given to you: do it here"
+    ))
+}
+
 fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
     let prompt = get_str(input, "prompt")?.to_owned();
     let routing = ChosenRouting::from_input(input)?;
@@ -2256,6 +2276,11 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         None => resolve_data_dir().map_err(|e| e.to_string())?,
     };
 
+    if let Some(parent) = &parent_run_id {
+        if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
+            refuse_to_pass_on(&store, parent, &role_name)?;
+        }
+    }
     if is_daemon_running(&data_dir) {
         // The gate in front of this tool asked the user about the routing.
         let allowed = parent_run_id.clone().filter(|_| !routing.is_default());
@@ -5056,6 +5081,26 @@ mod tests {
             .expect("read run")
             .expect("queued child record exists");
         assert_eq!(record.parent_run_id.as_deref(), Some("actor-run"));
+    }
+
+    #[test]
+    fn a_subagent_does_not_hand_its_work_to_its_own_role() {
+        let dir = TempDirGuard::new("dingo-tools-pass-on");
+        let store = SqliteStore::open(&dir.0.join("state.db")).expect("open store");
+        let run = |id: &str, role: &str, parent: Option<&str>| {
+            let mut run = crate::store::tests::sample_run(id, 1);
+            run.role_name = role.to_owned();
+            run.parent_run_id = parent.map(str::to_owned);
+            store.insert_run(&run).expect("insert");
+        };
+        run("lead", "alpha", None);
+        run("child", "hunter", Some("lead"));
+        run("own", "hunter", None);
+        assert!(refuse_to_pass_on(&store, "child", "worker").is_err());
+        assert!(refuse_to_pass_on(&store, "child", "scout").is_ok());
+        assert!(refuse_to_pass_on(&store, "lead", "hunter").is_ok());
+        // The user talks to this one, and it may split its work.
+        assert!(refuse_to_pass_on(&store, "own", "hunter").is_ok());
     }
 
     #[test]
