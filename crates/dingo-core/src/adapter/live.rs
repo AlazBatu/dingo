@@ -37,6 +37,9 @@ pub(super) trait Dialog {
         false
     }
 
+    /// The session of the CLI, once it has named it.
+    fn session(&self) -> Option<&str>;
+
     /// Says goodbye, so that the CLI ends by itself.
     fn close(&mut self);
 
@@ -102,8 +105,6 @@ impl Input {
 
 pub(super) fn mode(cli: CliKind) -> Mode {
     match current_run_context() {
-        // A lead that only delegates reads and hands out work.
-        Some(ctx) if ctx.actor.delegate_only => Mode::Plan,
         Some(ctx) => crate::provider_modes::for_run(&ctx, cli),
         None => Mode::Ask,
     }
@@ -117,6 +118,8 @@ pub(super) struct Call<'a> {
     /// What the user reads.
     pub summary: String,
     pub shown: Value,
+    /// The CLI weighed the call by its own rules first, so what it asks about is for the user.
+    pub judged: bool,
 }
 
 /// Whether this call may run. The CLI has decided to ask, so the user decides, except where a rule
@@ -132,17 +135,20 @@ pub(super) fn allowed(
         return Err(reason);
     }
     let effect = crate::permissions::effect_class(call.name, &call.input, Some(cwd));
-    match mode {
-        Mode::Plan if effect == EffectClass::Read => return Ok(()),
-        Mode::Plan => return Err("This session may only read.".to_owned()),
-        Mode::Full => return Ok(()),
-        // The CLI has no judgment of its own here, so Dingo does not pass on what is harmless.
-        Mode::Auto | Mode::Edits
-            if matches!(effect, EffectClass::Read | EffectClass::LocalWrite) =>
-        {
-            return Ok(())
+    let listed =
+        || crate::permissions::matches_ask_rule(&ctx.permission_policy, call.name, &call.input);
+    let asks = match mode {
+        Mode::Plan if effect != EffectClass::Read => {
+            return Err("This session may only read.".to_owned())
         }
-        _ => {}
+        Mode::Full => false,
+        _ if call.judged || listed() => true,
+        Mode::Plan => false,
+        Mode::Ask => !crate::permissions::only_looks_around(call.name, &call.input, cwd),
+        Mode::Auto | Mode::Edits => !matches!(effect, EffectClass::Read | EffectClass::LocalWrite),
+    };
+    if !asks {
+        return Ok(());
     }
     let handler = ctx
         .approval_handler
@@ -163,6 +169,17 @@ pub(super) fn allowed(
     } else {
         Err("The user said no.".to_owned())
     }
+}
+
+/// The path of an edit that needs the most care, since only one is judged.
+pub(super) fn riskiest<'a>(paths: &[&'a str], cwd: &Path) -> Option<&'a str> {
+    let plain = |path: &&str| {
+        let input = json!({ "path": path });
+        crate::permissions::effect_class("edit", &input, Some(cwd)) == EffectClass::LocalWrite
+            && current_run_context().is_some_and(|ctx| refused(&ctx, "edit", &input, cwd).is_none())
+    };
+    let risky = paths.iter().find(|path| !plain(path));
+    risky.or(paths.first()).copied()
 }
 
 /// What no answer of the user can allow.
@@ -220,6 +237,22 @@ pub(super) fn as_base64(picture: &Path) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+/// Keeps what the user wrote for the next turn, when the CLI could not take it in this one.
+pub(super) fn later(text: &str) {
+    let Some(ctx) = current_run_context() else {
+        return;
+    };
+    let _ = crate::inbox::enqueue_message_with_status(
+        &ctx.data_dir,
+        &ctx.run_id,
+        &format!("unheard-{}", uuid::Uuid::new_v4()),
+        crate::inbox::DeliveryLane::Steer,
+        &format!("The user wrote while you were working:\n{text}"),
+        true,
+        crate::clock::now_ms(),
+    );
+}
+
 /// Text that arrives a few letters at a time, put together so that the chat does not store a row
 /// for each piece.
 #[derive(Default)]
@@ -264,12 +297,25 @@ pub(super) fn answers(questions: &Value, waiting: &AtomicBool) -> Result<Value, 
     answers.map(|answers| json!(answers))
 }
 
+const YES: &str = "Yes";
+const NO: &str = "No";
+
 /// Answers a form that an agent or one of its MCP servers put up. Each field becomes a question.
 pub(super) fn form(params: &Value, waiting: &AtomicBool) -> Value {
     const OWN_WORDS: &str = "_custom";
     let Some(fields) = params["requestedSchema"]["properties"].as_object() else {
         return json!({"action":"decline"});
     };
+    let message = params["message"].as_str().unwrap_or_default().trim();
+    if fields.is_empty() {
+        let question = json!([{"question":message,"options":[{"label":YES},{"label":NO}]}]);
+        let said = answers(&question, waiting).unwrap_or_default();
+        return if !message.is_empty() && said[message] == YES {
+            json!({"action":"accept","content":{}})
+        } else {
+            json!({"action":"decline"})
+        };
+    }
     // OpenCode has a second field for an answer in the user's own words.
     let own_words =
         |key: &str| Some(format!("{key}{OWN_WORDS}")).filter(|key| fields.contains_key(key));
@@ -281,7 +327,7 @@ pub(super) fn form(params: &Value, waiting: &AtomicBool) -> Value {
         }
         let many = field["type"] == "array";
         let list = if many { &field["items"] } else { field };
-        let options: Vec<Value> = ["oneOf", "anyOf", "enum"]
+        let mut options: Vec<Value> = ["oneOf", "anyOf", "enum"]
             .iter()
             .find_map(|kind| list[*kind].as_array())
             .into_iter()
@@ -291,12 +337,20 @@ pub(super) fn form(params: &Value, waiting: &AtomicBool) -> Value {
                 json!({"label":value,"description":choice["description"].as_str().unwrap_or_default()})
             })
             .collect();
+        if field["type"] == "boolean" {
+            options = vec![json!({ "label": YES }), json!({ "label": NO })];
+        }
         let text = ["description", "title"]
             .iter()
-            .find_map(|k| field[*k].as_str());
-        questions.push(
-            json!({"key":key,"question":text.unwrap_or(key),"options":options,"multiSelect":many}),
-        );
+            .find_map(|k| field[*k].as_str())
+            .unwrap_or(key);
+        // What the form is about belongs to its first question.
+        let text = if questions.is_empty() && !message.is_empty() && message != text {
+            format!("{message}\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        questions.push(json!({"key":key,"question":text,"options":options,"multiSelect":many}));
     }
     let Ok(said) = answers(&json!(questions), waiting) else {
         return json!({"action":"decline"});
@@ -309,11 +363,16 @@ pub(super) fn form(params: &Value, waiting: &AtomicBool) -> Value {
             .unwrap_or_default();
         let options = question["options"].as_array().into_iter().flatten();
         let labels: Vec<&str> = options.filter_map(|o| o["label"].as_str()).collect();
-        let value = if question["multiSelect"] == true {
-            json!(answer.split(", ").collect::<Vec<_>>())
-        } else {
-            json!(answer)
+        let value = match fields[key]["type"].as_str() {
+            Some("array") => json!(answer.split(", ").collect::<Vec<_>>()),
+            Some("boolean") => json!(answer == YES),
+            Some("integer") => json!(answer.trim().parse::<i64>().ok()),
+            Some("number") => json!(answer.trim().parse::<f64>().ok()),
+            _ => json!(answer),
         };
+        if value.is_null() {
+            return json!({"action":"decline"});
+        }
         match own_words(key) {
             Some(other) if !labels.contains(&answer) && question["multiSelect"] != true => {
                 content.insert(other, value);

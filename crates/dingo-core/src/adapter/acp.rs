@@ -1,7 +1,7 @@
 //! One turn over the Agent Client Protocol, which OpenCode and agy speak.
 //! <https://agentclientprotocol.com>
-use super::kept::message_beside;
-use super::live::{allowed, as_base64, form, Ask, Call, Dialog, Input, Pieces};
+use super::kept::{message_beside, WORK_IS_GONE};
+use super::live::{allowed, as_base64, form, later, riskiest, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
 use crate::mcp::{McpServerConfig, McpTransportKind};
 use crate::provider_modes::Mode;
@@ -19,6 +19,9 @@ const OPTION: u64 = 4;
 const PROMPT: u64 = 5;
 /// What the user wrote while the agent was working.
 const ADDED: u64 = 6;
+
+/// How often a turn goes on after a call that may not run.
+const MAX_REFUSALS: usize = 10;
 
 pub(super) struct Turn {
     cli: CliKind,
@@ -53,6 +56,11 @@ struct State {
     unasked: bool,
     /// The CLI takes another message while it works.
     steers: bool,
+    /// What the user wrote during the turn, until the CLI says that it took it.
+    added: VecDeque<String>,
+    /// Why the last call may not run. OpenCode ends its turn after a no.
+    refused: Option<String>,
+    refusals: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -193,7 +201,8 @@ impl Turn {
             (_, Mode::Plan) => Some("plan"),
             (CliKind::Agy, Mode::Auto | Mode::Edits) => Some("accept-edits"),
             (CliKind::Agy, _) => Some("default"),
-            _ => None,
+            // A session keeps the mode it had when it could only read.
+            _ => (current(&self.state.offered, "mode")? == "plan").then_some("build"),
         }
     }
 
@@ -208,6 +217,10 @@ impl Turn {
                 prompt.push(json!({"type":"image","mimeType":kind,"data":data}));
             }
         }
+        self.prompt(prompt)
+    }
+
+    fn prompt(&mut self, prompt: Vec<Value>) -> Result<(), AdapterError> {
         self.state.asked = true;
         self.request(
             PROMPT,
@@ -223,6 +236,10 @@ impl Turn {
     ) -> Result<bool, AdapterError> {
         let id = message["id"].as_u64();
         if id == Some(ADDED) {
+            let text = self.state.added.pop_front();
+            if let Some(text) = text.filter(|_| message["error"].is_object()) {
+                later(&text);
+            }
             return Ok(false);
         }
         if let Some(error) = message.get("error") {
@@ -252,13 +269,13 @@ impl Turn {
                     .or_else(|| self.resume.clone())
                     .ok_or_else(|| self.failure("the CLI named no session"))?;
                 self.state.session = Some(session.clone());
+                self.state.offered = result.clone();
                 self.choose();
                 emit(AgentEvent::Started {
                     cli: self.cli,
                     model: self.ask.model.clone().or_else(|| current(result, "model")),
                     session_id: Some(session),
                 });
-                self.state.offered = result.clone();
                 self.next(result)?;
             }
             Some(MODEL | OPTION) => {
@@ -272,9 +289,21 @@ impl Turn {
                 self.state.pieces.flush(emit);
                 self.count_the_rest(&result["usage"], emit);
                 self.state.asked = false;
-                return match result["stopReason"].as_str() {
-                    Some("cancelled") => Err(AdapterError::Cancelled),
-                    Some("refusal") => Err(self.failure("the model refused to answer")),
+                let refused = self.state.refused.take();
+                return match (result["stopReason"].as_str(), refused) {
+                    (Some("cancelled"), Some(why))
+                        if !is_run_cancelled() && self.state.refusals < MAX_REFUSALS =>
+                    {
+                        self.state.refusals += 1;
+                        self.state.counted = Tokens::default();
+                        let text = format!(
+                            "That call did not run: {why} Go on without it, or say what you need."
+                        );
+                        self.prompt(vec![json!({"type":"text","text":text})])?;
+                        Ok(false)
+                    }
+                    (Some("cancelled"), _) => Err(AdapterError::Cancelled),
+                    (Some("refusal"), _) => Err(self.failure("the model refused to answer")),
                     _ => {
                         emit(AgentEvent::Completed { summary: None });
                         Ok(true)
@@ -349,11 +378,10 @@ impl Turn {
         let Some(id) = update["toolCallId"].as_str() else {
             return;
         };
-        // agy reaches every MCP tool through one of its own.
         let raw = &update["rawInput"];
         let through = raw["ToolName"]
             .as_str()
-            .filter(|_| raw["ServerName"].is_string());
+            .filter(|_| self.reaches_mcp(update));
         let entry = self.state.calls.entry(id.to_owned()).or_insert_with(|| {
             let name = ["name", "kind", "title"]
                 .iter()
@@ -385,6 +413,13 @@ impl Turn {
         }
     }
 
+    /// agy reaches every MCP tool through one of its own.
+    fn reaches_mcp(&self, tool: &Value) -> bool {
+        self.cli == CliKind::Agy
+            && tool["kind"] != "execute"
+            && tool["rawInput"]["ServerName"].is_string()
+    }
+
     fn asks(
         &mut self,
         id: &Value,
@@ -395,10 +430,14 @@ impl Turn {
         self.state.pieces.flush(emit);
         let tool = &params["toolCall"];
         let raw = &tool["rawInput"];
+        // The model can add fields that the tool does not know.
         let command = ["command", "CommandLine", "cmd"]
             .iter()
-            .find_map(|key| raw[*key].as_str());
-        let path = tool["locations"][0]["path"].as_str();
+            .find_map(|key| raw[*key].as_str())
+            .filter(|_| tool["kind"] == "execute");
+        let locations = tool["locations"].as_array().into_iter().flatten();
+        let paths: Vec<&str> = locations.filter_map(|l| l["path"].as_str()).collect();
+        let path = riskiest(&paths, &self.cwd);
         let title = tool["title"].as_str().unwrap_or("a tool");
         let (name, input) = match (tool["kind"].as_str(), command) {
             (_, Some(command)) => ("bash", json!({"command":command})),
@@ -416,9 +455,12 @@ impl Turn {
             input,
             summary: format!("{name}: {title}"),
             shown: raw.clone(),
+            // OpenCode asks what its own settings say.
+            judged: self.cli == CliKind::OpenCode && self.ask.mode == Mode::Auto,
         };
         // Dingo checks the calls of its own tools itself.
-        let answer = if raw["ServerName"] == super::DELEGATE_SESSION_SERVER {
+        let own = self.reaches_mcp(tool) && raw["ServerName"] == super::DELEGATE_SESSION_SERVER;
+        let answer = if own {
             Ok(())
         } else {
             allowed(call, self.ask.mode, &self.cwd, waiting)
@@ -426,6 +468,7 @@ impl Turn {
         if is_run_cancelled() {
             return Err(AdapterError::Cancelled);
         }
+        self.state.refused = answer.as_ref().err().cloned();
         let wanted = if answer.is_ok() {
             "allow_once"
         } else {
@@ -521,11 +564,14 @@ impl Dialog for Turn {
 
     fn ask(&mut self, ask: Ask) {
         let prompt = message_beside(&ask.prompt);
-        self.state.unasked = prompt.is_empty() && self.state.session.is_some();
+        self.state.unasked = prompt.is_none() && self.began_by_itself();
+        self.state.refused = None;
+        self.state.refusals = 0;
         if self.state.unasked {
             self.state.asked = true;
             return;
         }
+        let prompt = prompt.unwrap_or_else(|| WORK_IS_GONE.to_owned());
         self.ask = Ask { prompt, ..ask };
         if self.state.session.is_some() {
             self.state.counted = Tokens::default();
@@ -544,8 +590,13 @@ impl Dialog for Turn {
             let prompt = json!([{"type":"text","text":text}]);
             let params = json!({"sessionId":self.state.session,"prompt":prompt});
             let _ = self.request(ADDED, "_session/steering", params);
+            self.state.added.push_back(text.to_owned());
         }
         can
+    }
+
+    fn session(&self) -> Option<&str> {
+        self.state.session.as_deref()
     }
 
     fn close(&mut self) {

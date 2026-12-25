@@ -731,6 +731,9 @@ pub fn alpha_delegate_only_for(role: &str, config: &ProjectConfig) -> bool {
     crate::role_id_for_name(role) == "alpha" && !config.defaults.alpha_solo
 }
 
+/// What stands around the context that Dingo adds to a message.
+pub(crate) const TURN_CONTEXT: (&str, &str) = ("<dingo-turn-context>", "</dingo-turn-context>");
+
 /// How the notices begin that a session gets without a message of the user.
 pub(crate) const NOTICE_HEAD: &str = "Subagent notification (at ";
 
@@ -1920,7 +1923,10 @@ fn run_execution_loop_inner(
                     ),
                 };
 
-                let review_res = ctx.run_agent("watchdog", reviewer, &review_req, None, None)?;
+                ctx.actor.reviews = true;
+                let review_res = ctx.run_agent("watchdog", reviewer, &review_req, None, None);
+                ctx.actor.reviews = false;
+                let review_res = review_res?;
 
                 if let Some(err_msg) = review_res.error {
                     let safe_err = crate::security::format_safe_provider_error(&err_msg);
@@ -2373,8 +2379,10 @@ fn build_turn_context_preamble_with_config(
         None
     } else {
         Some(format!(
-            "<dingo-turn-context>\n{}\n</dingo-turn-context>",
-            sections.join("\n\n")
+            "{}\n{}\n{}",
+            TURN_CONTEXT.0,
+            sections.join("\n\n"),
+            TURN_CONTEXT.1
         ))
     }
 }

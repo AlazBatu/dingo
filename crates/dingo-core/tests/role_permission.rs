@@ -74,10 +74,7 @@ impl Fixture {
     fn assert_worker_was_read_only(&self) {
         let args = fs::read_to_string(self.root.join("args.log")).expect("the worker ran");
         // OpenCode asks Dingo before each command, and Dingo lets only those pass that read.
-        assert!(
-            args.contains(r#""action":"shell","effect":"ask""#),
-            "{args}"
-        );
+        assert!(args.contains(r#""action":"*","effect":"ask""#), "{args}");
         assert!(!args.contains("--auto"), "worker arguments: {args}");
     }
 }

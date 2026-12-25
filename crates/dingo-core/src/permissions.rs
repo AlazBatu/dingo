@@ -672,17 +672,46 @@ fn allowed_in_auto(
     tool_name: &str,
     input: &Value,
 ) -> bool {
-    if tool_name == "bash" {
-        if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-            if match_bash_rules(&analyze_shell_command(cmd), &policy.ask_bash).is_some() {
-                return false;
-            }
+    !matches_ask_rule(policy, tool_name, input)
+        && matches!(
+            effect_class(tool_name, input, workspace_root),
+            EffectClass::Read | EffectClass::LocalWrite
+        )
+}
+
+/// Whether the user wants to be asked about this command, whatever else allows it.
+pub(crate) fn matches_ask_rule(policy: &PermissionPolicy, tool_name: &str, input: &Value) -> bool {
+    let command = input["command"].as_str().filter(|_| tool_name == "bash");
+    command.is_some_and(|command| {
+        match_bash_rules(&analyze_shell_command(command), &policy.ask_bash).is_some()
+    })
+}
+
+/// Whether this call reads files and nothing else, and a command only files of the workspace.
+pub(crate) fn only_looks_around(tool_name: &str, input: &Value, workspace_root: &Path) -> bool {
+    let stays = |command: &str| {
+        let analysis = analyze_shell_command(command);
+        let words = analysis.commands.iter().flat_map(|cmd| {
+            let files = cmd.redirections.iter().map(|(_, target)| target);
+            let files = files.filter(|target| !is_discard_target(target));
+            cmd.all_args.iter().chain(files)
+        });
+        // An option can hold a path as well.
+        words
+            .flat_map(|word| word.split('='))
+            .all(|word| word.is_empty() || !path_leaves_workspace(word, workspace_root))
+    };
+    effect_class(tool_name, input, Some(workspace_root)) == EffectClass::Read
+        && match tool_name {
+            "read" | "grep" | "glob" => true,
+            "bash" => input["command"].as_str().is_some_and(stays),
+            _ => false,
         }
-    }
-    matches!(
-        effect_class(tool_name, input, workspace_root),
-        EffectClass::Read | EffectClass::LocalWrite
-    )
+}
+
+/// Like [`write_target_leaves_workspace`], for a path that is only read: patterns are fine.
+fn path_leaves_workspace(word: &str, root: &Path) -> bool {
+    word.starts_with('~') || word.contains(['$', '`']) || path_escapes_workspace(word, root)
 }
 
 /// The script of `sh -c script`, the form in which Codex reports every command, else `command`.

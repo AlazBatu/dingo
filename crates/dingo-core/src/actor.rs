@@ -31,6 +31,8 @@ pub struct ActorContext {
     pub delegate_only: bool,
     /// Alpha at the top of a session, which looks after the other bots. Its subagents do not.
     pub lead: bool,
+    /// Judges the work of another agent in the same session, and must not share its conversation.
+    pub reviews: bool,
 }
 
 impl ActorContext {
@@ -46,6 +48,7 @@ impl ActorContext {
             capabilities: BTreeSet::from([Read, WriteWorkspace, RunBash, Spawn, Admin]),
             delegate_only: false,
             lead: false,
+            reviews: false,
         }
     }
 
@@ -66,6 +69,7 @@ impl ActorContext {
             ]),
             delegate_only: true,
             lead: true,
+            reviews: false,
         }
     }
 
@@ -107,6 +111,7 @@ impl ActorContext {
         } else if actor.delegate_only && crate::role_id_for_name(&run.role_name) == "alpha" {
             Self {
                 lead: true,
+                reviews: false,
                 ..Self::child_of(&actor)
             }
         } else {
@@ -125,6 +130,7 @@ impl ActorContext {
             if id == "alpha" && run.parent_run_id.is_none() {
                 actor = Self {
                     lead: true,
+                    reviews: false,
                     ..actor.delegate()
                 };
             }

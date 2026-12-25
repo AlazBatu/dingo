@@ -439,6 +439,7 @@ fn claude_run_settings(
     held_back: Option<&HeldBack>,
     working_dir: &std::path::Path,
     readable: &[PathBuf],
+    asks: &[&str],
 ) -> String {
     let mut settings = serde_json::json!({"showThinkingSummaries": true});
     let mut allow: Vec<String> = readable
@@ -454,6 +455,14 @@ fn claude_run_settings(
     }
     if !allow.is_empty() {
         permissions.insert("allow".to_owned(), allow.into());
+    }
+    if !asks.is_empty() {
+        let rules = permissions
+            .entry("ask")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(rules) = rules {
+            rules.extend(asks.iter().map(|tool| Value::from(*tool)));
+        }
     }
     if !permissions.is_empty() {
         settings["permissions"] = permissions.into();
@@ -985,6 +994,7 @@ impl CliAdapter for ClaudeAdapter {
         let held_back = held_back_for_run(CliKind::Claude, &request.working_dir);
         let mut cmd = agent_command(self.binary())?;
         let mode = live::mode(CliKind::Claude);
+        let session = session_to_resume(resume_session_id);
         cmd.arg("-p")
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
@@ -999,6 +1009,7 @@ impl CliAdapter for ClaudeAdapter {
                 held_back.as_ref(),
                 &request.working_dir,
                 &readable,
+                claude_live::always_asks(mode),
             ));
         if mode == Mode::Full {
             cmd.arg("--allow-dangerously-skip-permissions");
@@ -1035,8 +1046,8 @@ impl CliAdapter for ClaudeAdapter {
             cmd.arg("--effort").arg(level);
         }
 
-        if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--resume").arg(sid);
+        if let Some(session) = &session {
+            cmd.arg("--resume").arg(session);
         }
 
         let instructions = instructions.join("\n\n");
@@ -1068,7 +1079,8 @@ impl CliAdapter for ClaudeAdapter {
             idle: self.idle_timeout,
         };
         converse(
-            self.binary(),
+            (CliKind::Claude, self.binary()),
+            session.as_deref(),
             cmd,
             belongings,
             Box::new(turn),
@@ -1202,8 +1214,7 @@ impl CliAdapter for OpenCodeAdapter {
         });
         if matches!(mode, Mode::Plan | Mode::Ask) {
             // OpenCode asks about nothing by itself, and its plan agent runs any command.
-            let ask = |action| serde_json::json!({"action":action,"resource":"*","effect":"ask"});
-            rules.splice(0..0, ["edit", "shell", "bash", "webfetch"].map(ask));
+            rules.splice(0..0, opencode_asks_first());
         }
         // OpenCode puts each skill it may use into every request, with its full description.
         if let Some(ctx) = crate::tools::current_run_context() {
@@ -1246,13 +1257,15 @@ impl CliAdapter for OpenCodeAdapter {
         }
         let mut turn = acp::Turn::new(CliKind::OpenCode, request.working_dir.clone(), ask.clone());
         turn.instructions = request.role_instructions.clone();
-        turn.resume = session_to_resume(resume_session_id);
+        let session = session_to_resume(resume_session_id);
+        turn.resume.clone_from(&session);
         let limits = Limits {
             wall: self.wall_timeout,
             idle: self.idle_timeout,
         };
         converse(
-            self.binary(),
+            (CliKind::OpenCode, self.binary()),
+            session.as_deref(),
             cmd,
             belongings,
             Box::new(turn),
@@ -1261,6 +1274,25 @@ impl CliAdapter for OpenCodeAdapter {
             on_event,
         )
     }
+}
+
+/// Rules that make OpenCode ask about every tool, except those that only read or are Dingo's.
+fn opencode_asks_first() -> Vec<Value> {
+    const FREE: [&str; 10] = [
+        "read",
+        "glob",
+        "grep",
+        "list",
+        "lsp",
+        "skill",
+        "question",
+        "todowrite",
+        "todoread",
+        "dingo_session*",
+    ];
+    let rule = |action: &str, effect: &str| serde_json::json!({"action":action,"resource":"*","effect":effect});
+    let free = FREE.iter().map(|action| rule(action, "allow"));
+    std::iter::once(rule("*", "ask")).chain(free).collect()
 }
 
 fn session_to_resume(id: Option<&str>) -> Option<String> {
@@ -1383,14 +1415,16 @@ impl CliAdapter for AgyAdapter {
         };
         let mut turn = acp::Turn::new(CliKind::Agy, request.working_dir.clone(), ask.clone());
         turn.instructions = request.role_instructions.clone();
-        turn.resume = session_to_resume(resume_session_id);
+        let session = session_to_resume(resume_session_id);
+        turn.resume.clone_from(&session);
         turn.servers = servers;
         let limits = Limits {
             wall: self.wall_timeout,
             idle: self.idle_timeout,
         };
         converse(
-            self.binary(),
+            (CliKind::Agy, self.binary()),
+            session.as_deref(),
             cmd,
             belongings,
             Box::new(turn),
@@ -1635,7 +1669,8 @@ impl CliAdapter for CodexAdapter {
                 idle: self.idle_timeout,
             };
             return converse(
-                self.binary(),
+                (CliKind::Codex, self.binary()),
+                resume_session_id,
                 cmd,
                 belongings,
                 Box::new(turn),
@@ -2124,8 +2159,10 @@ fn ended_early(
 
 /// One turn of a CLI that stays open for the next message of the session. `cmd` starts it when it
 /// does not run yet, or was started in a way that no longer fits.
+#[allow(clippy::too_many_arguments)]
 fn converse(
-    binary: &str,
+    (cli, binary): (CliKind, &str),
+    conversation: Option<&str>,
     cmd: Command,
     belongings: kept::Belongings,
     mut dialog: Box<dyn live::Dialog + Send>,
@@ -2133,12 +2170,15 @@ fn converse(
     limits: Limits,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<(), AdapterError> {
-    let context = crate::tools::current_run_context().filter(|ctx| ctx.approval_handler.is_some());
+    // A reviewer judges with fresh eyes, once, and leaves the agent of the session alone.
+    let context = crate::tools::current_run_context()
+        .filter(|ctx| ctx.approval_handler.is_some() && !ctx.actor.reviews);
     let scope = belongings.tools.as_ref().map(|tools| tools.0.clone());
-    let key = way_to_start(&cmd, scope.as_deref());
+    let who = (cli, ask.mode);
+    let key = way_to_start(&cmd, scope.as_deref(), ask.mode);
     let before = context
         .as_ref()
-        .and_then(|ctx| kept::take(&ctx.run_id, &key));
+        .and_then(|ctx| kept::take(&ctx.run_id, &key, conversation));
     let mut said = false;
     if let Some((mut process, mut dialog, had)) = before {
         if let (Some(old), Some(new)) = (&had.tools, &belongings.tools) {
@@ -2154,7 +2194,7 @@ fn converse(
         match end {
             Ok(end) if end.completed => {
                 if let Some(ctx) = &context {
-                    kept::put(&ctx.run_id, &ctx.data_dir, key, (process, dialog, had));
+                    kept::put(&ctx.run_id, &ctx.data_dir, key, who, (process, dialog, had));
                 }
                 return Ok(());
             }
@@ -2183,6 +2223,7 @@ fn converse(
             &ctx.run_id,
             &ctx.data_dir,
             key,
+            who,
             (process, dialog, belongings),
         );
         return Ok(());
@@ -2193,7 +2234,7 @@ fn converse(
 }
 
 /// How a CLI is started, without what an open conversation can change or already has.
-fn way_to_start(cmd: &Command, scope: Option<&str>) -> String {
+fn way_to_start(cmd: &Command, scope: Option<&str>, mode: Mode) -> String {
     const LATER: [&str; 5] = [
         "--resume",
         "--model",
@@ -2201,10 +2242,18 @@ fn way_to_start(cmd: &Command, scope: Option<&str>) -> String {
         "--append-system-prompt",
         "--append-system-prompt-file",
     ];
+    // Some limits hold from the start of the program to its end.
+    let limits = match mode {
+        Mode::Plan => "reads",
+        Mode::Ask => "asks",
+        Mode::Edits | Mode::Auto => "works",
+        Mode::Full => "full",
+    };
     let mut words = vec![format!(
-        "{:?} {:?}",
+        "{:?} {:?} {limits} {:?}",
         cmd.get_program(),
-        cmd.get_current_dir()
+        cmd.get_current_dir(),
+        crate::sandbox::global_sandbox()
     )];
     let mut args = cmd.get_args();
     while let Some(arg) = args.next() {
@@ -3841,7 +3890,8 @@ mod tests {
         let claude = recorded_args(CliKind::Claude, None);
         let lines: Vec<&str> = claude.lines().collect();
         let at = lines.iter().position(|l| *l == "--settings").expect("flag");
-        assert_eq!(lines[at + 1], r#"{"showThinkingSummaries":true}"#);
+        let settings: Value = serde_json::from_str(lines[at + 1]).unwrap();
+        assert_eq!(settings["showThinkingSummaries"], true);
     }
 
     /// What a stub CLI got for `request`: its arguments, its stdin, and the instruction file.

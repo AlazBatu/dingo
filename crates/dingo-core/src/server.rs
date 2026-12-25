@@ -1876,6 +1876,11 @@ fn handle_client(
                     b.permission_mode_override = Some(mode);
                     b.broadcast(&ServerMessage::PermissionModeChanged { mode });
                 }
+                crate::adapter::kept::limit_to(match mode {
+                    PermissionMode::ReadOnly => crate::provider_modes::Mode::Plan,
+                    PermissionMode::Ask => crate::provider_modes::Mode::Ask,
+                    PermissionMode::Auto => crate::provider_modes::Mode::Full,
+                });
             }
             ClientRequest::SetRunModel {
                 run_id,

@@ -2,8 +2,9 @@
 //! another command that an agent left running goes on, a turn that the CLI begins by itself when
 //! such work ends is shown, and the next message needs no new start.
 use super::live::Dialog;
-use super::AdapterError;
+use super::{AdapterError, CliKind};
 use crate::process::{ChildProcessGroupGuard, DEFAULT_KILL_GRACE};
+use crate::provider_modes::Mode;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -22,21 +23,28 @@ const BACKGROUND_FILE: &str = "background.json";
 /// The text of the message that starts a turn which the CLI has begun by itself.
 pub(crate) const BY_ITSELF: &str = "[background work] The agent goes on after its background work.";
 
-/// What `prompt` says besides [`BY_ITSELF`]. Empty when nothing but that woke the session.
-pub(super) fn message_beside(prompt: &str) -> String {
+/// For a CLI that is no longer the one that went on by itself.
+pub(super) const WORK_IS_GONE: &str =
+    "Your work in the background has ended, or was ended with Dingo. Go on, or say how it stands.";
+
+/// What `prompt` says besides [`BY_ITSELF`]. `None` when nothing but that woke the session.
+pub(super) fn message_beside(prompt: &str) -> Option<String> {
+    use crate::engine::{ALPHA_DELEGATE_ONLY_LOCK, NOTICE_HEAD, TURN_CONTEXT};
     if !prompt.contains(BY_ITSELF) {
-        return prompt.to_owned();
+        return Some(prompt.to_owned());
     }
     let rest = prompt.replace(BY_ITSELF, "");
-    let says_something = rest.lines().any(|line| {
-        let line = line.trim();
-        !line.is_empty() && !line.starts_with(crate::engine::NOTICE_HEAD)
-    });
-    if says_something {
-        rest.trim().to_owned()
-    } else {
-        String::new()
-    }
+    let (open, close) = TURN_CONTEXT;
+    let said = match (rest.split_once(open), rest.split_once(close)) {
+        (Some((before, _)), Some((_, after))) => format!("{before}\n{after}"),
+        _ => rest.clone(),
+    };
+    said.lines()
+        .map(str::trim)
+        .any(|line| {
+            !line.is_empty() && line != ALPHA_DELEGATE_ONLY_LOCK && !line.starts_with(NOTICE_HEAD)
+        })
+        .then(|| rest.trim().to_owned())
 }
 
 /// A running CLI and what it writes.
@@ -51,8 +59,8 @@ pub(super) struct Process {
     /// servers.
     pub first_call: Option<Instant>,
     /// What the agent started and left running, each with its start time: a later program may get
-    /// the number.
-    work: HashMap<u32, String>,
+    /// the number. The next daemon ends them when this one cannot.
+    work: HashMap<u32, (String, Option<crate::orphans::Listed>)>,
     pub cwd: PathBuf,
     _listed: Option<crate::orphans::Listed>,
 }
@@ -133,27 +141,29 @@ impl Process {
     }
 
     /// Whether something that the agent started still runs.
-    fn has_work(&mut self) -> bool {
+    fn has_work(&mut self, data_dir: &Path) -> bool {
         if let Some(first_call) = self.first_call {
             // `ps` counts in seconds.
             let newest = first_call.elapsed() + Duration::from_secs(1);
             for (pid, age) in programs_below(self.pid) {
                 if age <= newest && !self.work.contains_key(&pid) {
-                    self.work.insert(pid, crate::process::started_at(pid));
+                    let listed = crate::orphans::list(data_dir, pid);
+                    let started = crate::process::started_at(pid);
+                    self.work.insert(pid, (started, Some(listed)));
                 }
             }
         }
-        self.work.retain(|pid, started| {
+        self.work.retain(|pid, (started, _)| {
             !started.is_empty() && crate::process::started_at(*pid) == *started
         });
         !self.work.is_empty()
     }
 
     /// Ends the CLI and what the agent started with it, also what has left its process group.
-    fn end(&mut self) {
-        self.has_work();
+    fn end(&mut self, data_dir: &Path) {
+        self.has_work(data_dir);
         self.guard.terminate_and_wait();
-        self.has_work();
+        self.has_work(data_dir);
         for pid in self.work.keys() {
             crate::process::kill_process(*pid);
         }
@@ -225,6 +235,9 @@ pub(super) struct Belongings {
 struct Kept {
     /// How it was started. A turn that would start it in another way needs a new one.
     key: String,
+    cli: CliKind,
+    /// What the agent may do, also when it goes on by itself.
+    mode: Mode,
     data_dir: PathBuf,
     /// `None` once a turn has taken it.
     open: Option<Open>,
@@ -238,7 +251,7 @@ impl Drop for Kept {
     fn drop(&mut self) {
         if let Some((process, dialog, _)) = &mut self.open {
             dialog.close();
-            process.end();
+            process.end(&self.data_dir);
         }
     }
 }
@@ -252,22 +265,57 @@ fn all() -> MutexGuard<'static, HashMap<String, Kept>> {
 
 pub(super) type Open = (Process, Box<dyn Dialog + Send>, Belongings);
 
-/// The CLI this session left open, when it still runs and was started the way `key` says.
-pub(super) fn take(run_id: &str, key: &str) -> Option<Open> {
+/// The CLI this session left open, when it still runs, was started the way `key` says and has the
+/// conversation that goes on. After an undo or a summary there is none.
+pub(super) fn take(run_id: &str, key: &str, conversation: Option<&str>) -> Option<Open> {
     let mut kept = all().remove(run_id)?;
-    let (process, _, _) = kept.open.as_mut()?;
+    let (process, dialog, _) = kept.open.as_mut()?;
     let ended = !matches!(process.guard.try_wait(), Ok(None));
-    if ended || kept.key != key {
+    let another = conversation.is_none() || dialog.session() != conversation;
+    if ended || another || kept.key != key {
         return None;
     }
     kept.open.take()
 }
 
-pub(super) fn put(run_id: &str, data_dir: &Path, key: String, mut open: Open) {
+/// What the user allows every agent at most since the daemon runs, when they changed it.
+static LIMIT: Mutex<Mode> = Mutex::new(Mode::Full);
+
+/// Agents that went on with more rights than this end.
+pub(crate) fn limit_to(mode: Mode) {
+    *LIMIT.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+    end_who_may_do_more();
+}
+
+fn end_who_may_do_more() {
+    let limit = *LIMIT.lock().unwrap_or_else(|p| p.into_inner());
+    let mut kept = all();
+    let ids: Vec<String> = kept
+        .iter()
+        .filter(|(_, one)| {
+            let chosen = crate::provider_modes::chosen(&one.data_dir, one.cli);
+            one.mode > chosen.map_or(limit, |chosen| chosen.min(limit))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let ended: Vec<Kept> = ids.iter().filter_map(|id| kept.remove(id)).collect();
+    drop(kept);
+    drop(ended);
+}
+
+pub(super) fn put(
+    run_id: &str,
+    data_dir: &Path,
+    key: String,
+    (cli, mode): (CliKind, Mode),
+    mut open: Open,
+) {
     static WATCH: Once = Once::new();
-    let has_work = open.1.has_work() || open.0.has_work();
+    let has_work = open.1.has_work() || open.0.has_work(data_dir);
     let kept = Kept {
         key,
+        cli,
+        mode,
         data_dir: data_dir.to_path_buf(),
         open: Some(open),
         since: Instant::now(),
@@ -279,6 +327,7 @@ pub(super) fn put(run_id: &str, data_dir: &Path, key: String, mut open: Open) {
     WATCH.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_millis(500));
+            end_who_may_do_more();
             look_after_all();
             tell_who_works();
         });
@@ -372,7 +421,7 @@ fn look_after_all() {
         }
         let waits = dialog.began_by_itself();
         if one.has_work && !waits && one.since.elapsed().as_secs() % 5 == 0 {
-            one.has_work = dialog.has_work() || process.has_work();
+            one.has_work = dialog.has_work() || process.has_work(&one.data_dir);
             if !one.has_work {
                 one.since = Instant::now();
             }
