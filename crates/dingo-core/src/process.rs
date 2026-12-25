@@ -91,15 +91,26 @@ pub fn configure_process_group(cmd: &mut Command) {
     }
 }
 
-/// When the process started, in the words of `ps`. Empty when there is none. With the number it
-/// names one process, since numbers are used again.
+/// When the process started, in the words of `ps`. Empty when there is none, or only a zombie:
+/// one that has ended and that its parent has not asked about. With the number it names one
+/// process, since numbers are used again.
 pub(crate) fn started_at(pid: u32) -> String {
     let ps = Command::new("ps")
         .env("LC_ALL", "C")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
         .output();
-    ps.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .unwrap_or_default()
+    let line = ps
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+    match line.split_once(char::is_whitespace) {
+        Some((state, started)) if !state.starts_with('Z') => started.trim().to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Like [`is_process_alive`], but not for a zombie.
+pub(crate) fn is_process_working(pid: u32) -> bool {
+    is_process_alive(pid) && (cfg!(not(unix)) || !started_at(pid).is_empty())
 }
 
 /// Sends a graceful termination request to the process tree, waits up to `grace`, then

@@ -2279,7 +2279,13 @@ fn build_workflow_step_run_options(
     };
 
     let options = RunOptions {
-        actor: crate::actor::ActorContext::for_parent_run(data_dir, step_parent.as_deref()),
+        actor: {
+            // The workflow starts its steps, so nothing else may let one go on.
+            let mut actor =
+                crate::actor::ActorContext::for_parent_run(data_dir, step_parent.as_deref());
+            actor.trigger = Some("workflow".to_owned());
+            actor
+        },
         project_root: project_root.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         parent_run_id: step_parent,

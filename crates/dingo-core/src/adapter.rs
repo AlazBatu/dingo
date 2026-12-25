@@ -1590,6 +1590,9 @@ fn codex_session_config(
     )
 }
 
+/// How Codex gets the network when a command needs it.
+const CODEX_NETWORK: &str = "Commands have no network. When one needs it, run it with `sandbox_permissions: \"with_additional_permissions\"` and `additional_permissions: {\"network\": {\"enabled\": true}}`: the user is asked. `require_escalated` only lifts the limits on files.";
+
 /// `codex exec` does not say which profile it uses, so this runs a command in it first.
 #[cfg(target_os = "macos")]
 fn check_codex_profile(
@@ -1663,16 +1666,22 @@ impl CliAdapter for CodexAdapter {
         cmd.current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Codex refuses a folder it reaches through a link.
+        let working_dir = std::fs::canonicalize(&request.working_dir)
+            .unwrap_or_else(|_| request.working_dir.clone());
         #[cfg(target_os = "macos")]
         if let Some(context) = &ctx {
+            cmd.current_dir(&working_dir);
             let may_write = !read_only && !delegate_only;
             let build_cache = crate::workspace::shared_cargo_target_dir(
                 &context.project_root,
                 &request.working_dir,
             );
-            for value in crate::sandbox::codex_profile(&context.data_dir, may_write, build_cache)
-                .map_err(AdapterError::ExecutionFailed)?
-            {
+            let profile = crate::sandbox::codex_profile(&context.data_dir, may_write, build_cache)
+                .map_err(AdapterError::ExecutionFailed)?;
+            let servers = crate::sandbox::codex_guarded_servers(&context.data_dir)
+                .map_err(AdapterError::ExecutionFailed)?;
+            for value in profile.into_iter().chain(servers) {
                 cmd.arg("-c").arg(value);
             }
         }
@@ -1694,6 +1703,11 @@ impl CliAdapter for CodexAdapter {
                 {
                     let exe = std::env::current_exe()?;
                     let socket = crate::server::socket_path(&context.data_dir);
+                    if cfg!(target_os = "macos") {
+                        // Otherwise a command gets no network, even when the user allows it.
+                        cmd.args(["-c", "features.exec_permission_approvals=true"]);
+                        prompt = format!("{CODEX_NETWORK}\n\n{prompt}");
+                    }
                     cmd.arg("app-server")
                         .args(["-c", "approvals_reviewer=\"user\""])
                         .arg("-c")
@@ -1708,7 +1722,11 @@ impl CliAdapter for CodexAdapter {
                     }
                     let mut turn = codex_app::Turn::new(
                         self,
-                        &request.working_dir,
+                        if cfg!(target_os = "macos") {
+                            &working_dir
+                        } else {
+                            &request.working_dir
+                        },
                         resume_session_id,
                         instructions,
                         prompt,
@@ -1742,7 +1760,10 @@ impl CliAdapter for CodexAdapter {
         if let Some(context) = &ctx {
             check_codex_profile(self.binary(), &context.data_dir, &request.working_dir)?;
         }
-        cmd.args(["exec", "--json"]);
+        // Nobody can answer a question here, so Codex refuses what it would ask about. The
+        // settings of the user may name a model to answer instead.
+        cmd.args(["-c", "approvals_reviewer=\"user\""])
+            .args(["exec", "--json"]);
         // This older setting would replace the profile from above.
         if !crate::sandbox::needs_database_guard() {
             cmd.arg("--sandbox").arg(if read_only || delegate_only {
@@ -1900,6 +1921,20 @@ fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
                     || result["is_error"] == true
                     || item["status"] == "failed",
             });
+        }
+        "file_change" | "fileChange" => {
+            let failed = matches!(item["status"].as_str(), Some("failed" | "declined"));
+            for change in item["changes"].as_array().into_iter().flatten() {
+                emit(AgentEvent::ToolCall {
+                    name: "edit".to_owned(),
+                    input: serde_json::json!({ "path": change["path"] }),
+                });
+                emit(AgentEvent::ToolResult {
+                    name: "edit".to_owned(),
+                    output: change["diff"].as_str().unwrap_or_default().to_owned(),
+                    is_error: failed,
+                });
+            }
         }
         "command_execution" | "commandExecution" => {
             let cmd = item.get("command").and_then(Value::as_str).unwrap_or("");

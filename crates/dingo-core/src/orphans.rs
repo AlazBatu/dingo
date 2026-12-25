@@ -25,14 +25,27 @@ fn entry(pid: u32) -> String {
     format!("{}\n{owner}\n{}", started(pid), started(owner))
 }
 
+/// Remembers this process as the daemon of the data directory. Returns the one before it. That
+/// one no longer serves anybody, even if it still takes a moment to end.
+pub(crate) fn replace_daemon(data_dir: &Path) -> Option<u32> {
+    let file = data_dir.join("daemon.pid");
+    let before = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    let _ = std::fs::write(&file, std::process::id().to_string());
+    before.filter(|pid| *pid != std::process::id())
+}
+
 /// Whether the Dingo that listed the process still runs, such as `dingo run` in a terminal.
-fn has_owner(mut entry: std::str::Lines) -> bool {
+fn has_owner(mut entry: std::str::Lines, last_daemon: Option<u32>) -> bool {
     let (Some(owner), Some(started)) = (entry.next(), entry.next()) else {
         return false;
     };
-    owner
-        .parse()
-        .is_ok_and(|owner| !started.is_empty() && crate::process::started_at(owner) == started)
+    owner.parse().is_ok_and(|owner| {
+        Some(owner) != last_daemon
+            && !started.is_empty()
+            && crate::process::started_at(owner) == started
+    })
 }
 
 /// Lists a process that leads its own group.
@@ -46,7 +59,7 @@ pub(crate) fn list(data_dir: &Path, pid: u32) -> Listed {
 }
 
 /// Ends what an earlier daemon of this data directory left behind.
-pub(crate) fn end_all(data_dir: &Path) {
+pub(crate) fn end_all(data_dir: &Path, last_daemon: Option<u32>) {
     for file in std::fs::read_dir(folder(data_dir))
         .into_iter()
         .flatten()
@@ -55,7 +68,7 @@ pub(crate) fn end_all(data_dir: &Path) {
         let text = std::fs::read_to_string(file.path()).unwrap_or_default();
         let mut lines = text.lines();
         let started = lines.next().unwrap_or_default();
-        if has_owner(lines) {
+        if has_owner(lines, last_daemon) {
             continue;
         }
         let pid = file.file_name().to_str().and_then(|name| name.parse().ok());
@@ -97,17 +110,37 @@ mod tests {
         write(&left, crate::process::started_at(left.id()));
         write(&reused, "another time".to_owned());
 
-        end_all(&data);
+        end_all(&data, None);
         assert!(!left.wait().unwrap().success());
         assert!(done.try_wait().unwrap().is_none());
         assert!(reused.try_wait().unwrap().is_none());
         assert!(owned.try_wait().unwrap().is_none(), "its Dingo still runs");
         assert_eq!(std::fs::read_dir(folder(&data)).unwrap().count(), 1);
 
-        for child in [&mut done, &mut reused, &mut owned] {
+        // The same entry, when its Dingo was the daemon before this one.
+        end_all(&data, Some(std::process::id()));
+        assert!(!owned.wait().unwrap().success());
+
+        for child in [&mut done, &mut reused] {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+        assert_eq!(replace_daemon(&data), None);
+        std::fs::write(data.join("daemon.pid"), "42").unwrap();
+        assert_eq!(replace_daemon(&data), Some(42));
+        assert_eq!(replace_daemon(&data), None, "itself");
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_has_ended_is_not_at_work_although_nobody_collected_it() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::process::is_process_working(child.id()) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(crate::process::is_process_working(std::process::id()));
+        child.wait().unwrap();
     }
 }

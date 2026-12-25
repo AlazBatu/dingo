@@ -2545,7 +2545,8 @@ impl SqliteStore {
     /// and clears unconfirmed (`accepted = 0`) follow receipts so a crash mid-dispatch never
     /// permanently locks out retries. A run that another living process works on, such as
     /// `dingo run` in a terminal, is not left over.
-    pub fn recover_stale_runs(&self) -> Result<usize, StoreError> {
+    /// `last_daemon` is the process of the daemon before this one, which may still be ending.
+    pub fn recover_stale_runs(&self, last_daemon: Option<u32>) -> Result<usize, StoreError> {
         let conn = self.lock_conn()?;
         let updated_at_ms = now_ms();
         let active: Vec<(String, Option<u32>, Option<i64>)> = conn
@@ -2558,7 +2559,9 @@ impl SqliteStore {
         let mut count = 0;
         for (id, pid, heartbeat) in active {
             let works_elsewhere = pid.is_some_and(|pid| {
-                pid != std::process::id() && crate::process::is_process_alive(pid)
+                pid != std::process::id()
+                    && Some(pid) != last_daemon
+                    && crate::process::is_process_working(pid)
             }) && heartbeat.is_some_and(|beat| {
                 updated_at_ms.saturating_sub(beat) < crate::engine::DEFAULT_STALE_HEARTBEAT_MS
             });
@@ -5296,7 +5299,7 @@ pub(crate) mod tests {
 
         // Simulate daemon crash leaving `two` at accepted=0: recover_stale_runs releases it
         // while preserving confirmed receipt `one`.
-        db.recover_stale_runs().unwrap();
+        db.recover_stale_runs(None).unwrap();
         assert_eq!(db.claim_follow("a", "two").unwrap(), None);
         assert_eq!(db.claim_follow("a", "one").unwrap(), Some(true));
     }
@@ -5775,7 +5778,7 @@ pub(crate) mod tests {
         r_done.status = RunStatus::Completed;
         store.insert_run(&r_done).expect("insert done");
 
-        let recovered = store.recover_stale_runs().expect("recover stale");
+        let recovered = store.recover_stale_runs(None).expect("recover stale");
         assert_eq!(recovered, 1);
 
         let after_stale = store.get_run("stale-run").unwrap().unwrap();

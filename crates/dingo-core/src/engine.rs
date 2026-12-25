@@ -1235,6 +1235,11 @@ impl<'a> RunContext<'a> {
                             (crate::role_id_for_name(role) != "alpha")
                                 .then(|| work.blocked())
                                 .flatten()
+                                // Part of a refused command may have run.
+                                .filter(|_| {
+                                    git_status_porcelain(&active_request.working_dir)
+                                        .map_or(true, |changes| changes.trim().is_empty())
+                                })
                         }),
                     });
                 };
@@ -1404,8 +1409,15 @@ impl WorkSeen {
         ];
         let tool = tool.to_ascii_lowercase();
         let tool = tool.rsplit("__").next().unwrap_or(&tool);
-        // A program that names one folder it may not open among many is no refusal.
-        let refused = is_error && output.len() < 500 && crate::permissions::is_refusal(output);
+        // A refused step says so and nothing else. A command that did part of its work, or a
+        // program that may not open one folder of many, has more to say.
+        let refused = is_error
+            && output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+                <= 1
+            && crate::permissions::is_refusal(output);
         if refused {
             self.refused += 1;
             if self.first_refusal.is_empty() {
@@ -4249,8 +4261,8 @@ mod tests {
         assert_eq!(seen(&[refused, ("bash", "test failed", true)]), None);
         // It read files and answered.
         assert_eq!(seen(&[refused, ("Read", "text", false)]), None);
-        let listing = format!("{}find: /x: Permission denied", "/a/file\n".repeat(100));
-        assert_eq!(seen(&[("bash", &listing, true)]), None);
+        let partly = "ls: closed: Operation not permitted\nsrc:\nmain.rs";
+        assert_eq!(seen(&[("bash", partly, true)]), None);
     }
 
     #[test]

@@ -2514,10 +2514,41 @@ pub fn classify_shell_effect(command: &str) -> EffectClass {
         return EffectClass::Admin;
     }
     let mut worst = EffectClass::Read;
+    // `DINGO_RUN_ID=; dingo dispatch …`: what comes before can change what it means.
+    let dispatches = analysis.commands.iter().any(|cmd| {
+        cmd.cmd == "dingo"
+            && matches!(
+                cmd.positionals.first().map(String::as_str),
+                Some("dispatch" | "run")
+            )
+    });
+    if dispatches && (analysis.commands.len() > 1 || has_unquoted_separator(command.trim())) {
+        worst = EffectClass::ExternalWrite;
+    }
     for cmd in &analysis.commands {
         worst = worst.max(classify_shell_command(cmd));
     }
     worst
+}
+
+/// Whether a `;` or a line break outside of quotes ends a command.
+fn has_unquoted_separator(command: &str) -> bool {
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ';' | '\n') => return true,
+            (None, _) => {}
+        }
+    }
+    false
 }
 
 fn classify_shell_command(cmd: &ParsedCommand) -> EffectClass {
@@ -2679,6 +2710,10 @@ fn classify_git(cmd: &ParsedCommand) -> EffectClass {
 fn delegates_plainly(cmd: &ParsedCommand) -> bool {
     let mut args = cmd.all_args.iter();
     while let Some(arg) = args.next() {
+        // What the shell puts there can be a flag too.
+        if arg.contains(['$', '`']) && !arg.contains("DINGO_RUN_ID") {
+            return false;
+        }
         let (flag, value) = match arg.split_once('=') {
             Some((flag, value)) => (flag, Some(value)),
             None => (arg.as_str(), None),
@@ -4590,7 +4625,7 @@ mod tests {
         let effect = classify_shell_effect;
         for plain in [
             "dingo dispatch --parent \"$DINGO_RUN_ID\" --role scout --wait 'use --model x'",
-            "dingo dispatch 'work'",
+            "dingo dispatch 'work; and more\nin a second line'",
         ] {
             assert_eq!(effect(plain), EffectClass::LocalWrite, "{plain}");
         }
@@ -4600,8 +4635,12 @@ mod tests {
             "dingo run work --effort high",
             "DINGO_RUN_ID= dingo dispatch work",
             "dingo dispatch --parent 11111111 work",
+            "DINGO_RUN_ID=; dingo dispatch work",
+            "DINGO_RUN_ID=\nM=--model=claude-sonnet-4-5\ndingo dispatch work $M --role alpha",
+            "export DINGO_RUN_ID= && dingo dispatch work",
+            "dingo dispatch work `echo --model=x`",
         ] {
-            assert_eq!(effect(asks), EffectClass::ExternalWrite, "{asks}");
+            assert!(effect(asks) >= EffectClass::ExternalWrite, "{asks}");
         }
     }
 

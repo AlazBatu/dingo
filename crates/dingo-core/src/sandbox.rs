@@ -813,6 +813,52 @@ pub(crate) fn codex_profile(
     ])
 }
 
+/// `-c` values that put the user's MCP servers for Codex behind the database guard. Codex starts
+/// them outside its sandbox, and a server that reads files for the model reads any file.
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_guarded_servers(data_dir: &Path) -> Result<Vec<String>, String> {
+    let home = crate::config::user_home_dir().unwrap_or_default();
+    let config = std::env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+        .join("config.toml");
+    let servers = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|mut table| table.remove("mcp_servers"));
+    let Some(toml::Value::Table(servers)) = servers else {
+        return Ok(Vec::new());
+    };
+    let mut guard = String::from("(version 1)\n(allow default)\n");
+    protect_database(&mut guard, data_dir)?;
+    let mut out = Vec::new();
+    for (name, server) in servers {
+        let Some(command) = server.get("command").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        if !(name.chars()).all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return Err(format!(
+                "Dingo cannot guard the MCP server '{name}' in Codex's config.toml. Use only letters, digits, - and _ in its name."
+            ));
+        }
+        let args = server.get("args").and_then(toml::Value::as_array);
+        let args: Vec<toml::Value> = ["-p", &guard, command]
+            .into_iter()
+            .map(toml::Value::from)
+            .chain(args.into_iter().flatten().cloned())
+            .collect();
+        out.push(format!(
+            "mcp_servers.{name}.command={}",
+            toml::Value::from(SANDBOX_EXEC)
+        ));
+        out.push(format!(
+            "mcp_servers.{name}.args={}",
+            toml::Value::Array(args)
+        ));
+    }
+    Ok(out)
+}
+
 /// Wraps an external CLI `Command` (such as `claude`, `opencode`, `agy`) in the OS sandbox
 /// (including mandatory macOS database isolation during runs, except around Codex, which gets
 /// [`codex_profile`]), preserving network access, working directory, environment
@@ -828,7 +874,11 @@ pub fn sandbox_external_cli_command(
         return Ok(cmd);
     }
     let own_profile = std::ffi::OsString::from(format!("default_permissions=\"{CODEX_PROFILE}\""));
-    if cfg!(target_os = "macos") && cmd.get_args().any(|arg| arg == own_profile) {
+    let mut first = cmd.get_args();
+    if cfg!(target_os = "macos")
+        && first.next().is_some_and(|arg| arg == "-c")
+        && first.next().is_some_and(|arg| arg == own_profile)
+    {
         return Ok(cmd);
     }
     ensure_sandbox_supported(cfg.mode)?;

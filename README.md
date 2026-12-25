@@ -250,7 +250,7 @@ With `sandbox = "workspace_write"` under `[defaults]`, shell commands and checks
 
 - **Allow more.** List folders in your own config, for example `sandbox_extra_writable = ["~/.cache/huggingface"]` under `[defaults]` in `~/.dingo/config.toml`. If a listed path is a link inside another writable folder, list the link's target instead.
 - **uv downloads twice.** `uvx` runs tools straight from uv's cache, so sandboxed commands use a separate one, `sandbox-cache/uv` in Dingo's data directory (`~/.local/share/dingo`). The first sandboxed install downloads packages you may already have, and the second cache takes disk space. You can delete it at any time.
-- **Codex on macOS uses its own sandbox.** macOS cannot start it inside Dingo's, so Dingo gives Codex the same limits as a permission profile, with its database closed as well. Commands have no network and cannot change `.git` or Codex's settings. When one needs more, Codex asks and you decide in Dingo. A command you allow then runs outside the sandbox. This needs a Codex with permission profiles: Dingo refuses an older one and says how to update it.
+- **Codex on macOS uses its own sandbox.** macOS cannot start it inside Dingo's, so Dingo gives Codex the same limits as a permission profile, with its database closed as well. Commands have no network and cannot change `.git` or Codex's settings. When one needs the network or another folder, Codex asks and you decide in Dingo. The database stays closed to a command you allow as well. MCP servers from your Codex settings run behind the same guard. This needs a Codex with permission profiles: Dingo refuses an older one and says how to update it.
 
 ### Exit codes
 

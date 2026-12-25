@@ -1531,9 +1531,12 @@ pub(crate) fn spawn_daemon(data_dir: &Path) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("failed to start dingo daemon: {e}"))?;
-    wait_for_daemon(&mut child, &log, DAEMON_START_LIMIT, || {
+    let up = wait_for_daemon(&mut child, &log, DAEMON_START_LIMIT, || {
         is_daemon_running(data_dir)
-    })
+    });
+    // Collected when it ends, or it stays in the list of processes as long as this one runs.
+    thread::spawn(move || child.wait());
+    up
 }
 
 /// Waits until `is_up`, or until `child` ends, whose last words are then in `log`.
