@@ -3969,7 +3969,11 @@ mod tests {
             "sed 's/a/b/e' a.txt",
             "sed 's/a/b/;w out' a.txt",
         ] {
-            assert_eq!(classify_shell_effect(unknown), EffectClass::Admin, "{unknown}");
+            assert_eq!(
+                classify_shell_effect(unknown),
+                EffectClass::Admin,
+                "{unknown}"
+            );
         }
         assert_eq!(classify_shell_effect("git status"), EffectClass::Read);
         assert_eq!(classify_shell_effect("git diff"), EffectClass::Read);

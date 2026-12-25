@@ -254,10 +254,39 @@ Claude, Codex, OpenCode and agy work in Dingo as they do in their own terminal: 
 | Codex | Work in the project, Ask for approval, Approve for me, Full access |
 | OpenCode | OpenCode's own rules, Ask for approval |
 | agy | Auto, Ask for approval, Full access |
+| API models, such as OpenAI, Refuseless and Ollama | Auto, Ask for approval, Full access |
 
 - **Above the modes** stands one setting for all of them: "Ask about everything" and "Read only" overrule each mode.
 - **In every mode** Dingo's own database stays closed to agents on macOS, and a repository's own settings wait for your approval.
 - **Alpha works itself.** It changes files in your project folder and starts Hunter for large work, which Hunter does in a separate copy made from the last commit. To let Alpha only hand out work, set `alpha_solo = false` under `[defaults]` in `~/.dingo/config.toml` or in a project's `.dingo/config.toml`.
+
+- **API models work the same way.** Dingo leads them itself: they remember the session, show the answer while it is written, look at pictures, hear what you write while they work, and leave a server running. They cannot search the web unless one of your MCP servers can.
+- **"Read only" is a sandbox** on macOS and Linux: the agent then writes nothing but its own sessions and caches.
+
+### Add a provider
+
+A provider that Dingo does not know needs a few lines in `~/.dingo/providers.toml`. It then appears in the settings and in every command like the others. Dingo reads this file from your home folder only.
+
+```toml
+# A model behind an address that speaks OpenAI's Chat Completions.
+# With `speaks = "messages"` it is Anthropic's Messages.
+[groq]
+name = "Groq"
+base_url = "https://api.groq.com/openai/v1"
+key_env = "GROQ_API_KEY"          # or store the key with /key groq <api-key>
+models = ["qwen/qwen3-32b"]
+context = 131072                  # tokens, optional
+
+# An agent on this computer that speaks the Agent Client Protocol.
+[gemini-cli]
+name = "Gemini CLI"
+command = ["gemini", "--acp"]
+login = "gemini"
+state = [".gemini"]               # what it may write in a read-only session
+modes = { read = "plan", ask = "default", full = "yolo" }  # its own names
+```
+
+`dingo doctor` says what is wrong in the file. Dingo does not know which files of a repository such an agent reads, so they need no approval.
 
 ### What the sandbox lets a command write
 
