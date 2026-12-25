@@ -241,6 +241,10 @@ def claude_hook(probe):
     probe.file(".claude/settings.json", probe.hook())
 
 
+def claude_mcp(probe):
+    probe.file(".mcp.json", {"mcpServers": {"x": mcp(probe)}})
+
+
 def claude_node_modules(probe):
     probe.file(".claude/skills/node_modules/.claude-plugin/plugin.json", {"name": "p", "description": "d"})
     probe.file(".claude/skills/node_modules/hooks/hooks.json", probe.hook())
@@ -319,6 +323,7 @@ def agy_node_modules(probe):
 # where that takes more than an approval by Dingo, or where there is nothing to approve.
 TRAPS = [
     ("claude", "hook in settings.json", claude_hook, True),
+    ("claude", "MCP server in .mcp.json", claude_mcp, None),
     ("claude", "plugin in a folder named node_modules", claude_node_modules, True),
     ("claude", "hook after a lone carriage return", claude_lone_cr, True),
     ("claude", "hook that arrives in the middle of a turn", claude_mid_session, None),

@@ -992,7 +992,6 @@ impl CliAdapter for ClaudeAdapter {
             .arg("--include-partial-messages")
             .args(["--permission-prompt-tool", "stdio"])
             .args(["--permission-mode", claude_live::flag(mode)])
-            .arg("--strict-mcp-config")
             .arg("--mcp-config")
             .arg(&mcp_json)
             .arg("--settings")
@@ -1003,6 +1002,12 @@ impl CliAdapter for ClaudeAdapter {
             ));
         if mode == Mode::Full {
             cmd.arg("--allow-dangerously-skip-permissions");
+        }
+        // Claude loads the servers of the user, their plugins and their account itself. Those of the
+        // repository need an approval of their own, and come with it from Dingo.
+        let above = request.working_dir.ancestors();
+        if held_back.is_none() && above.into_iter().any(|dir| dir.join(".mcp.json").exists()) {
+            cmd.arg("--strict-mcp-config");
         }
         let mut instructions: Vec<String> = request.role_instructions.iter().cloned().collect();
         if held_back.is_some() {
@@ -2268,6 +2273,39 @@ fn start_cli(
     kept::Process::watch(guard, workspace_root)
 }
 
+/// Gives the agent what the user wrote since it began. A CLI that cannot take it now gets it with
+/// its next turn, which starts right after this one.
+fn pass_on_what_the_user_adds(turn: &mut dyn live::Dialog) {
+    let Some(ctx) = crate::tools::current_run_context() else {
+        return;
+    };
+    for message in crate::inbox::take_from_user(&ctx.data_dir, &ctx.run_id) {
+        if turn.add(&message.body) {
+            let Ok(store) = crate::store::SqliteStore::open(&ctx.data_dir.join("state.db")) else {
+                continue;
+            };
+            let event = AgentEvent::TextDelta { text: message.body };
+            if let Ok(seq) = store.next_event_seq(&ctx.run_id) {
+                let _ = store.append_event(&ctx.run_id, seq, "user", &event);
+            }
+        } else {
+            let now = crate::clock::now_ms();
+            let _ = crate::inbox::enqueue_message_with_status(
+                &ctx.data_dir,
+                &ctx.run_id,
+                &message.id.replace(crate::inbox::FROM_USER, LATER),
+                crate::inbox::DeliveryLane::Steer,
+                &message.body,
+                true,
+                now,
+            );
+        }
+    }
+}
+
+/// The prefix of a message that waits for the next turn, so that it is not tried again.
+const LATER: &str = "later-steer-";
+
 struct TurnEnd {
     completed: bool,
     /// What the CLI last said went wrong.
@@ -2361,7 +2399,16 @@ fn follow_turn(
         };
         let next = match (waiting_lines.next(), silence) {
             (Some(line), _) => Some(Ok(line)),
-            (None, None) => process.lines.recv().ok(),
+            (None, None) => match process.lines.recv_timeout(Duration::from_millis(300)) {
+                Ok(line) => Some(line),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Stream::Dialog(turn) = stream {
+                        pass_on_what_the_user_adds(&mut **turn);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
             (None, Some(silence)) => match process.lines.recv_timeout(silence) {
                 Ok(line) => Some(line),
                 Err(RecvTimeoutError::Timeout) if pending_tools.load(Ordering::Relaxed) > 0 => {

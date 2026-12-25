@@ -3401,7 +3401,7 @@ fn handle_steer(
     wake_on_restart: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
-    let id = new_uuid_v4();
+    let id = format!("{}{}", dingo_core::inbox::FROM_USER, new_uuid_v4());
     let queued = enqueue_message(
         data_dir,
         run_id,

@@ -1,6 +1,6 @@
 //! One turn over the Agent Client Protocol, which OpenCode and agy speak.
 //! <https://agentclientprotocol.com>
-use super::kept::BY_ITSELF;
+use super::kept::message_beside;
 use super::live::{allowed, as_base64, form, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
 use crate::mcp::{McpServerConfig, McpTransportKind};
@@ -17,6 +17,8 @@ const SESSION: u64 = 2;
 const MODEL: u64 = 3;
 const OPTION: u64 = 4;
 const PROMPT: u64 = 5;
+/// What the user wrote while the agent was working.
+const ADDED: u64 = 6;
 
 pub(super) struct Turn {
     cli: CliKind,
@@ -49,6 +51,8 @@ struct State {
     by_itself: Vec<String>,
     /// The present turn is such a one.
     unasked: bool,
+    /// The CLI takes another message while it works.
+    steers: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -218,6 +222,9 @@ impl Turn {
         emit: &mut dyn FnMut(AgentEvent),
     ) -> Result<bool, AdapterError> {
         let id = message["id"].as_u64();
+        if id == Some(ADDED) {
+            return Ok(false);
+        }
         if let Some(error) = message.get("error") {
             let text = error["data"]["details"]
                 .as_str()
@@ -234,7 +241,10 @@ impl Turn {
         }
         let result = &message["result"];
         match id {
-            Some(INITIALIZE) => self.open_session()?,
+            Some(INITIALIZE) => {
+                self.state.steers = result["_meta"]["steering"]["supported"] == true;
+                self.open_session()?;
+            }
             Some(SESSION) => {
                 let session = result["sessionId"]
                     .as_str()
@@ -510,7 +520,7 @@ impl Dialog for Turn {
     }
 
     fn ask(&mut self, ask: Ask) {
-        let prompt = ask.prompt.replace(BY_ITSELF, "").trim().to_owned();
+        let prompt = message_beside(&ask.prompt);
         self.state.unasked = prompt.is_empty() && self.state.session.is_some();
         if self.state.unasked {
             self.state.asked = true;
@@ -526,6 +536,16 @@ impl Dialog for Turn {
             let offered = self.state.offered.clone();
             let _ = self.next(&offered);
         }
+    }
+
+    fn add(&mut self, text: &str) -> bool {
+        let can = self.state.steers && self.state.asked && !self.state.unasked;
+        if can {
+            let prompt = json!([{"type":"text","text":text}]);
+            let params = json!({"sessionId":self.state.session,"prompt":prompt});
+            let _ = self.request(ADDED, "_session/steering", params);
+        }
+        can
     }
 
     fn close(&mut self) {

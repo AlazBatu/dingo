@@ -3393,6 +3393,22 @@
       return item;
     }
 
+    /* These programs read a new message at their next step, as they do in a terminal. */
+    function takesMessagesWhileItWorks(id) {
+      var run = getRun(id);
+      return !!run && run.status === 'running' && ['claude', 'codex', 'opencode'].includes(run.worker) && !queueFor(id, false).length;
+    }
+    function addWhileItWorks(dest, text) {
+      function wait() {
+        enqueueMessage(dest, text, false);
+        renderQueue();
+        flushQueues();
+      }
+      apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + queueMessageId(), body: text, wake_on_restart: true, only_while_working: true })
+        .then(function (r) { return r.working === false ? wait() : pollRuns(); })
+        .catch(wait);
+    }
+
     function removeQueueItem(dest, id) {
       var q = queueFor(dest, false);
       for (var i = 0; i < q.length; i++) {
@@ -3662,7 +3678,7 @@
       paintSend(btn, busy, typed, 'Send message');
       paintStop(document.getElementById('main-stop-btn'), getRun(state.selectedId), state.events, busy, typed);
       var hint = document.getElementById('composer-hint');
-      if (hint) hint.textContent = busy ? 'Enter queues the message, Shift Enter adds a line' : 'Enter sends, Shift Enter adds a line';
+      if (hint) hint.textContent = busy && !takesMessagesWhileItWorks(state.selectedId) ? 'Enter queues the message, Shift Enter adds a line' : 'Enter sends, Shift Enter adds a line';
     }
     function paintSend(btn, busy, typed, sendLabel) {
       var mode = busy ? 'queue' : 'send';
@@ -14432,7 +14448,8 @@
       if (destination) {
         setFollowLive(true);
         clearActiveQuotes();
-        enqueueMessage(destination, text, noReview);
+        if (!noReview && takesMessagesWhileItWorks(destination)) addWhileItWorks(destination, text);
+        else enqueueMessage(destination, text, noReview);
         renderQueue();
         setComposerMode();
         flushQueues();

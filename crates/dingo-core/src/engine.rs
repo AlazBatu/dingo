@@ -731,6 +731,9 @@ pub fn alpha_delegate_only_for(role: &str, config: &ProjectConfig) -> bool {
     crate::role_id_for_name(role) == "alpha" && !config.defaults.alpha_solo
 }
 
+/// How the notices begin that a session gets without a message of the user.
+pub(crate) const NOTICE_HEAD: &str = "Subagent notification (at ";
+
 /// Prepends the fixed delegate-only lock once.
 pub fn alpha_lock_prompt(prompt: &str) -> String {
     if prompt.trim_start().starts_with(ALPHA_DELEGATE_ONLY_LOCK) {
@@ -3899,21 +3902,36 @@ pub fn continue_run(
             Vec::new()
         }
     };
+    // What the user wrote just before the last turn ended is a message like any other.
+    let (late, pending_notices): (Vec<_>, Vec<_>) = pending_notices
+        .into_iter()
+        .partition(|message| message.id.contains(crate::inbox::FROM_USER));
+    let mut user_follow_up = options.follow_up_prompt.clone();
+    for message in &late {
+        let event = AgentEvent::TextDelta {
+            text: message.body.clone(),
+        };
+        store.append_event(&run.id, seq, "user", &event)?;
+        seq += 1;
+        user_follow_up = format!("{user_follow_up}\n\n{}", message.body)
+            .trim()
+            .to_owned();
+    }
+    let user_follow_up = user_follow_up.as_str();
     let notice_text = pending_notices
         .iter()
         .map(|message| message.body.trim())
         .filter(|body| !body.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let user_follow_up = options.follow_up_prompt.as_str();
     let now_line = crate::clock::iso8601_at(crate::clock::now_ms());
     let prompt_body = if notice_text.is_empty() {
         format!("User follow-up (at {now_line}):\n{user_follow_up}")
     } else if user_follow_up.trim().is_empty() {
-        format!("Subagent notification (at {now_line}):\n{notice_text}")
+        format!("{NOTICE_HEAD}{now_line}):\n{notice_text}")
     } else {
         format!(
-            "Subagent notification (at {now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
+            "{NOTICE_HEAD}{now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
         )
     };
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {

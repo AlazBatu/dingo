@@ -187,6 +187,28 @@ pub fn enqueue_message_with_status(
     Ok((message, true))
 }
 
+/// How the ID of a message begins that the user wrote while the agent was working.
+pub const FROM_USER: &str = "steer-";
+
+/// Removes and returns what the user wrote to a working agent, oldest first.
+pub(crate) fn take_from_user(data_dir: &Path, run_id: &str) -> Vec<InboxMessage> {
+    let exists = inbox_path(data_dir, run_id).is_ok_and(|path| path.exists());
+    let wrote = |message: &InboxMessage| message.id.starts_with(FROM_USER);
+    if !exists || !load_inbox(data_dir, run_id).is_ok_and(|s| s.messages.iter().any(wrote)) {
+        return Vec::new();
+    }
+    let take = || -> io::Result<Vec<InboxMessage>> {
+        let _lock = lock_inbox(data_dir, run_id)?;
+        let mut state = load_inbox(data_dir, run_id)?;
+        let (mut taken, rest): (Vec<_>, Vec<_>) = state.messages.drain(..).partition(wrote);
+        state.messages = rest;
+        persist(data_dir, &state)?;
+        taken.sort_by_key(|message| message.enqueued_seq);
+        Ok(taken)
+    };
+    take().unwrap_or_default()
+}
+
 /// Removes and returns every pending `Steer` message, oldest first.
 ///
 /// `Queue` messages are left untouched. Nothing is written when there is no steer message, so an

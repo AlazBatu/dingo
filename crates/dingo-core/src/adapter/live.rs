@@ -31,6 +31,12 @@ pub(super) trait Dialog {
     /// The next message. Goes out at once when the conversation is open.
     fn ask(&mut self, ask: Ask);
 
+    /// Passes on what the user writes while the agent works. `false` when the CLI cannot take it
+    /// before its turn ends.
+    fn add(&mut self, _text: &str) -> bool {
+        false
+    }
+
     /// Says goodbye, so that the CLI ends by itself.
     fn close(&mut self);
 
