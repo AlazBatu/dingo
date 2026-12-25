@@ -14,8 +14,10 @@ use crate::credentials::{
     api_sessions_dir, load_api_session_history, save_api_session_history, truncate_tool_output,
     validate_session_id, MAX_TOOL_OUTPUT_BYTES,
 };
+use crate::permissions::PermissionMode;
+use crate::providers::modes::Mode;
 use crate::providers::{Provider, ProviderId, Wire};
-use crate::tools::{current_run_context, execute_tool, is_run_cancelled};
+use crate::tools::{current_run_context, enter_run_context, execute_tool, is_run_cancelled};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -279,6 +281,16 @@ impl CliAdapter for NativeAgent {
         let talk = &*talk;
         let mut session = Session::open(self, resume_session_id);
         let context = current_run_context();
+        let mode = context
+            .as_ref()
+            .map(|ctx| crate::providers::modes::for_run(ctx, self.provider.id));
+        let _rules = context.clone().zip(mode).map(|(mut ctx, mode)| {
+            ctx.permission_policy.never_asks = mode == Mode::Full;
+            if mode == Mode::Ask {
+                ctx.permission_policy.mode = PermissionMode::Ask;
+            }
+            enter_run_context(ctx)
+        });
         let readable = context
             .as_ref()
             .map(crate::adapter::attachment_folders)

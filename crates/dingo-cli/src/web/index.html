@@ -18462,7 +18462,7 @@
       var rows = (state.config && state.config.provider_modes) || [];
       document.getElementById('provider-modes').replaceChildren.apply(document.getElementById('provider-modes'), rows.map(function (p) {
         var row = el('div', 'settings-row'), text = el('div', 'settings-row-text'), control = el('div', 'settings-row-control');
-        var label = el('label', 'settings-row-title', providerShortName(p.provider)), select = el('select', 'toolbar-select');
+        var label = el('label', 'settings-row-title', p.label), select = el('select', 'toolbar-select');
         var about = el('span', 'settings-row-desc');
         select.id = 'provider-mode-' + p.provider;
         label.htmlFor = select.id;
@@ -18472,7 +18472,7 @@
         explain();
         select.addEventListener('change', function () {
           apiPost('/api/settings', { provider_mode: { provider: p.provider, mode: select.value } })
-            .then(function () { p.mode = select.value; explain(); toast(providerShortName(p.provider) + ': ' + select.selectedOptions[0].textContent, 'success'); })
+            .then(function () { p.mode = select.value; explain(); toast(p.label + ': ' + select.selectedOptions[0].textContent, 'success'); })
             .catch(function (e) { select.value = p.mode; toast(e.message, 'error'); });
         });
         text.append(label, about);

@@ -671,6 +671,7 @@ pub(crate) fn check_call(
             {
                 return Ok(())
             }
+            PermissionDecision::Ask(_) if ctx.permission_policy.never_asks => return Ok(()),
             PermissionDecision::Ask(summary) => summary,
         };
     let Some(handler) = &ctx.approval_handler else {

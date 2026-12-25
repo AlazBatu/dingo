@@ -1058,10 +1058,10 @@ def respond(route):
                     ("refuseless", "Refuseless", "REFUSELESS_API_KEY", None), ("ollama", "Ollama", None, None)]
             ],
             provider_modes=[
-                dict(provider="claude", mode="auto", modes=[
+                dict(provider="claude", label="Claude", mode="auto", modes=[
                     dict(id="auto", label="Auto", about="Claude checks each step itself."),
                     dict(id="full", label="Full access", about="Never asks.")]),
-                dict(provider="opencode", mode="auto", modes=[
+                dict(provider="opencode", label="OpenCode", mode="auto", modes=[
                     dict(id="auto", label="OpenCode's own rules", about="Asks what your settings say."),
                     dict(id="ask", label="Ask for approval", about="Asks before it edits a file.")]),
             ],

@@ -69,15 +69,34 @@ pub(super) const FULL: Offer = Offer::new(
     "Never asks. It can change any file and use the network.",
 );
 
-/// What the user can choose for `cli`, the default first. Empty for providers whose tools are
-/// Dingo's own.
-pub fn offers(cli: ProviderId) -> &'static [Offer] {
-    cli.provider()
-        .program()
-        .map_or(&[], |program| program.modes)
+/// For the agents that Dingo leads itself. They all have the same tools and one setting.
+const LED_BY_DINGO: &[Offer] = &[
+    Offer::new(
+        Mode::Auto,
+        "Auto",
+        "Edits files and runs everyday commands. Asks about the rest.",
+    ),
+    ASK,
+    FULL,
+];
+
+/// The name of that setting.
+const API: &str = "api";
+
+/// What the user can choose for `id`, the default first.
+fn offers(id: ProviderId) -> &'static [Offer] {
+    let program = id.provider().program();
+    program.map_or(LED_BY_DINGO, |program| program.modes)
 }
 
-/// The user's choices, by the name of the CLI.
+fn setting(id: ProviderId) -> &'static str {
+    match id.provider().program() {
+        Some(_) => id.name(),
+        None => API,
+    }
+}
+
+/// The user's choices, by the name of the program or [`API`].
 pub fn load(data_dir: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(data_dir.join(FILE))
         .ok()
@@ -86,7 +105,7 @@ pub fn load(data_dir: &Path) -> BTreeMap<String, String> {
 }
 
 pub(crate) fn chosen(data_dir: &Path, cli: ProviderId) -> Option<Mode> {
-    let choice = load(data_dir).remove(cli.name());
+    let choice = load(data_dir).remove(setting(cli));
     let offers = offers(cli);
     offers
         .iter()
@@ -95,32 +114,40 @@ pub(crate) fn chosen(data_dir: &Path, cli: ProviderId) -> Option<Mode> {
         .map(|offer| offer.id)
 }
 
-/// Saves the choice for one CLI. `Err` when it does not offer this.
-pub fn save(data_dir: &Path, cli: ProviderId, id: &str) -> io::Result<()> {
-    if !offers(cli).iter().any(|offer| offer.id.id() == id) {
+/// Every setting: its name, what people call it and what it offers.
+fn settings() -> Vec<(&'static str, &'static str, &'static [Offer])> {
+    super::programs()
+        .map(|(provider, program)| (provider.id.name(), provider.name, program.modes))
+        .chain([(API, "API models", LED_BY_DINGO)])
+        .collect()
+}
+
+/// Saves a choice of the user. `Err` when there is no such setting or it does not offer this.
+pub fn save(data_dir: &Path, name: &str, id: &str) -> io::Result<()> {
+    let offered = |offers: &[Offer]| offers.iter().any(|offer| offer.id.id() == id);
+    let known = settings().into_iter().find(|setting| setting.0 == name);
+    if !known.is_some_and(|(_, _, offers)| offered(offers)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{cli} has no permission mode '{id}'"),
+            format!("{name} has no permission mode '{id}'"),
         ));
     }
     let mut all = load(data_dir);
-    all.insert(cli.name().to_owned(), id.to_owned());
+    all.insert(name.to_owned(), id.to_owned());
     crate::trust::write_atomic(&data_dir.join(FILE), &serde_json::to_vec_pretty(&all)?)
 }
 
-/// Every CLI with its choices, for the settings screen.
+/// Every setting with its choices, for the settings screen.
 pub fn overview(data_dir: &Path) -> serde_json::Value {
-    let rows: Vec<serde_json::Value> = super::programs()
-        .map(|(provider, program)| {
-            serde_json::json!({
-                "provider": provider.id,
-                "label": provider.name,
-                "mode": chosen(data_dir, provider.id),
-                "modes": program.modes,
-            })
-        })
-        .collect();
-    rows.into()
+    let choices = load(data_dir);
+    let row = |(name, label, offers): (&str, &str, &[Offer])| {
+        let chosen = offers
+            .iter()
+            .find(|offer| choices.get(name).is_some_and(|id| id == offer.id.id()));
+        let chosen = chosen.or(offers.first()).map(|offer| offer.id);
+        serde_json::json!({"provider": name, "label": label, "mode": chosen, "modes": offers})
+    };
+    settings().into_iter().map(row).collect::<Vec<_>>().into()
 }
 
 /// Whether nothing may change through this run. A lead that only delegates reads and hands out
@@ -150,12 +177,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dingo-modes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Auto));
-        save(&dir, ProviderId::CLAUDE, "full").unwrap();
-        save(&dir, ProviderId::CODEX, "ask").unwrap();
+        save(&dir, "claude", "full").unwrap();
+        save(&dir, "codex", "ask").unwrap();
         assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Full));
         assert_eq!(chosen(&dir, ProviderId::CODEX), Some(Mode::Ask));
-        assert!(save(&dir, ProviderId::OPENCODE, "full").is_err());
-        assert!(save(&dir, ProviderId::OLLAMA, "auto").is_err());
+        assert!(save(&dir, "opencode", "full").is_err());
+        assert!(save(&dir, "nobody", "auto").is_err());
+        save(&dir, "api", "full").unwrap();
+        assert_eq!(chosen(&dir, ProviderId::REFUSELESS), Some(Mode::Full));
         std::fs::write(dir.join(FILE), r#"{"claude":"gone"}"#).unwrap();
         assert_eq!(chosen(&dir, ProviderId::CLAUDE), Some(Mode::Auto));
         std::fs::remove_dir_all(dir).unwrap();

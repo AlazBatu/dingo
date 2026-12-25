@@ -4847,13 +4847,11 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
     }
 
     if let Some(choice) = val.get("provider_mode") {
-        let cli = choice["provider"]
-            .as_str()
-            .and_then(|name| name.parse().ok());
-        let (Some(cli), Some(mode)) = (cli, choice["mode"].as_str()) else {
+        let (Some(name), Some(mode)) = (choice["provider"].as_str(), choice["mode"].as_str())
+        else {
             return (400, json_error("invalid provider_mode"));
         };
-        if let Err(err) = dingo_core::providers::modes::save(data_dir, cli, mode) {
+        if let Err(err) = dingo_core::providers::modes::save(data_dir, name, mode) {
             return (400, json_error(&err.to_string()));
         }
         applied.push("provider_mode");
