@@ -162,7 +162,9 @@ fn chat_tool(name: &str) -> Option<&'static str> {
 pub fn schemas() -> Value {
     let mut schemas = json!([
         {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately.",
-         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]}},"required":["prompt"],"additionalProperties":false}},
+         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]},"model":{"type":"string","description":tools::CHOSEN_MODEL},"effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":tools::CHOSEN_EFFORT}},"required":["prompt"],"additionalProperties":false}},
+        {"name":"start_session","description":"Start a new session of its own in this project, next to this one, when the user asks for one. It is not a subagent: the user follows it in the sidebar and you get no result. The user is asked before it starts.",
+         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The first message, complete in itself."},"model":{"type":"string","description":tools::CHOSEN_MODEL},"effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":tools::CHOSEN_EFFORT}},"required":["prompt"],"additionalProperties":false}},
         {"name":"wait_subagent","description":"Wait until a child subagent finishes and return its result, when `next` in the answer of spawn_subagent says so. On timed_out call it again.",
          "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"Child ID from spawn_subagent."},"timeout_secs":{"type":"integer","description":"Default 300, at most 600."}},"required":["run_id"],"additionalProperties":false}},
         {"name":"read_subagent","description":"List the current Dingo session's child subagents and their results.",
@@ -228,7 +230,7 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
         "spawn_subagent"
             if fields
                 .keys()
-                .all(|k| matches!(k.as_str(), "prompt" | "role")) =>
+                .all(|k| matches!(k.as_str(), "prompt" | "role" | "model" | "effort")) =>
         {
             let prompt = args["prompt"]
                 .as_str()
@@ -238,10 +240,26 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
             if !matches!(role.as_str(), "hunter" | "watchdog" | "scout") {
                 return Err("unsupported child role".into());
             }
-            Ok((
-                "spawn_subagent",
-                json!({"prompt":prompt,"role":role,"wait":false}),
-            ))
+            let mut input = json!({"prompt":prompt,"role":role,"wait":false});
+            for key in ["model", "effort"] {
+                if let Some(value) = args[key].as_str().filter(|v| !v.trim().is_empty()) {
+                    input[key] = json!(value);
+                }
+            }
+            Ok(("spawn_subagent", input))
+        }
+        "start_session"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "prompt" | "model" | "effort")) =>
+        {
+            if args["prompt"]
+                .as_str()
+                .map_or(true, |p| p.trim().is_empty())
+            {
+                return Err("missing prompt".into());
+            }
+            Ok(("start_session", args.clone()))
         }
         "wait_subagent"
             if fields
@@ -488,6 +506,9 @@ pub fn dispatch_call(
 ) -> Result<String, String> {
     let (tool, input) = operation(name, args)?;
     match tool {
+        "spawn_subagent" if input.get("model").or(input.get("effort")).is_some() => {
+            Err("choosing a model needs the Dingo daemon".into())
+        }
         "spawn_subagent" => {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["dispatch", "--parent", parent, "--role"])
@@ -653,6 +674,11 @@ mod tests {
         assert!(operation("project_tests", &json!({"command":"echo other"})).is_err());
         assert!(operation("read_subagent", &json!({"run_id":"other"})).is_err());
         assert!(operation("spawn_subagent", &json!({"prompt":"test","no_review":true})).is_err());
+        assert!(operation(
+            "spawn_subagent",
+            &json!({"prompt":"test","worker":"claude"})
+        )
+        .is_err());
         assert_eq!(
             operation("spawn_subagent", &json!({"prompt":"review"}))
                 .unwrap()
