@@ -108,7 +108,8 @@ impl Provider {
 }
 
 pub(crate) fn installed(binary: &str) -> bool {
-    crate::cli_shims::resolve_cli_binary(binary) != Path::new(binary)
+    let path = Path::new(binary);
+    crate::cli_shims::resolve_cli_binary(binary) != path || (path.is_absolute() && path.is_file())
 }
 
 fn answers(address: &str) -> bool {

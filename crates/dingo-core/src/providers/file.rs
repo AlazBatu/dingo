@@ -257,7 +257,9 @@ fn program(id: &str, command: &[String], entry: &Entry) -> Result<(Program, Sign
     offers.extend(names.edits.as_ref().map(|_| ACCEPT_EDITS));
     offers.push(FULL);
     let mut state: Vec<String> = entry.state.clone();
-    for name in [id, binary] {
+    let file_name = std::path::Path::new(binary).file_name();
+    let file_name = file_name.and_then(|name| name.to_str()).unwrap_or(id);
+    for name in [id, file_name] {
         state.push(format!(".{name}"));
         state.extend(
             [".config", ".cache", ".local/share", ".local/state"].map(|d| format!("{d}/{name}")),

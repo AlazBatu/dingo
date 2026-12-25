@@ -18,6 +18,8 @@ pub(super) struct Post {
 enum Part {
     /// One event of a streamed answer.
     Event(Value),
+    /// The provider said that the answer is complete.
+    Done,
     /// The answer at once, from a provider that does not stream.
     Whole(Value),
 }
@@ -59,6 +61,7 @@ pub(super) fn answer(
     let mut body = Value::Null;
     let mut pieces = Pieces::default();
     let mut streamed = false;
+    let mut done = false;
     let mut failure = None;
     loop {
         if is_run_cancelled() {
@@ -75,6 +78,7 @@ pub(super) fn answer(
                 talk.event(&mut body, &event, &mut pieces, emit);
             }
             Ok(Ok(Part::Whole(whole))) => body = whole,
+            Ok(Ok(Part::Done)) => done = true,
             Ok(Err(err)) => {
                 failure = Some(err);
                 break;
@@ -86,6 +90,12 @@ pub(super) fn answer(
     pieces.flush(emit);
     if let Some(err) = failure.or_else(|| said_error(provider, &body)) {
         return Err(err);
+    }
+    if streamed && !done && !talk.is_complete(&body) {
+        return Err(AdapterError::Transient(format!(
+            "{} ended its answer early",
+            provider.id
+        )));
     }
     talk.reply(body, streamed, emit)
 }
@@ -117,6 +127,7 @@ fn read(
             continue;
         };
         if data == "[DONE]" {
+            give(Part::Done);
             break;
         }
         if let Ok(event) = serde_json::from_str(data) {

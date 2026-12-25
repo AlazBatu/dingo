@@ -171,6 +171,10 @@ impl Talk for Chat {
         }
     }
 
+    fn is_complete(&self, body: &Value) -> bool {
+        body["choices"][0]["finish_reason"].is_string()
+    }
+
     fn reply(&self, body: Value, shown: bool, emit: &mut Emit) -> Result<Reply, AdapterError> {
         let count = |path: &str| body.pointer(path).and_then(Value::as_u64).unwrap_or(0);
         let sent = count("/usage/prompt_tokens");
@@ -208,6 +212,7 @@ impl Talk for Chat {
             });
         }
         let mut message = message.clone();
+        message["role"] = json!("assistant");
         let mut calls = Vec::new();
         for (at, call) in message["tool_calls"]
             .as_array_mut()
@@ -218,6 +223,13 @@ impl Talk for Chat {
             // Some servers give no id, and the result has to name one.
             if call["id"].as_str().map_or(true, str::is_empty) {
                 call["id"] = json!(format!("call_{at}"));
+            }
+            // Nor would the provider take a call without a name again.
+            if call["function"]["name"]
+                .as_str()
+                .map_or(true, str::is_empty)
+            {
+                call["function"]["name"] = json!("unnamed");
             }
             let raw = match &call["function"]["arguments"] {
                 Value::String(raw) if raw.trim().is_empty() => "{}".to_owned(),

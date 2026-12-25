@@ -1138,7 +1138,12 @@ fn tool_read(working_dir: &Path, input: &Value) -> Result<String, String> {
         .and_then(|v| usize::try_from(v).ok())
         .map(|v| v.max(1));
 
-    let resolved = resolve_path(working_dir, path)?;
+    let log =
+        current_run_context().and_then(|ctx| crate::adapter::kept::own_log(&ctx.run_id, path));
+    let resolved = match log {
+        Some(log) => log,
+        None => resolve_path(working_dir, path)?,
+    };
     let policy = active_permission_policy();
     check_denied_path(&policy, working_dir, path, &resolved)?;
 

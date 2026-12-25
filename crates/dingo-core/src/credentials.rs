@@ -618,10 +618,14 @@ pub fn split_gemini_parts(parts: &[Value]) -> (String, String) {
     (visible, thoughts)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ApiSessionHistory {
-    provider: String,
-    messages: Vec<Value>,
+/// The conversation of one session with an API, as its provider wants it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ApiSessionHistory {
+    pub provider: String,
+    pub messages: Vec<Value>,
+    /// The number of messages before the last turn, while that turn has not come to its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_since: Option<usize>,
 }
 
 pub(crate) fn validate_session_id(session_id: &str) -> Option<&str> {
@@ -649,43 +653,36 @@ pub(crate) fn api_sessions_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
     data_dir().ok().map(|d| d.join("api_sessions"))
 }
 
-/// Saves serialized API conversation history under `<sessions_dir>/<session_id>.json` with `0600` perms.
-pub fn save_api_session_history(
+/// Saves the conversation under `<sessions_dir>/<session_id>.json` with `0600` perms.
+pub(crate) fn save_api_session_history(
     sessions_dir: &Path,
     session_id: &str,
-    provider: &str,
-    messages: &[Value],
+    history: &ApiSessionHistory,
 ) -> Result<(), ProviderError> {
     let Some(valid_id) = validate_session_id(session_id) else {
         return Err(ProviderError::CredentialParse(format!(
             "invalid api session id '{session_id}'"
         )));
     };
-    let payload = ApiSessionHistory {
-        provider: provider.to_owned(),
-        messages: messages.to_vec(),
-    };
-    let json = serde_json::to_string(&payload)
+    let json = serde_json::to_string(history)
         .map_err(|e| ProviderError::CredentialParse(e.to_string()))?;
-    let path = sessions_dir.join(format!("{valid_id}.json"));
-    write_secret_file_atomic(&path, &json)?;
+    write_secret_file_atomic(&sessions_dir.join(format!("{valid_id}.json")), &json)?;
     Ok(())
 }
 
-/// Loads previously persisted API conversation history for `session_id` if provider matches.
-pub fn load_api_session_history(
+/// The saved conversation, when it was one with this provider.
+pub(crate) fn load_api_session_history(
     sessions_dir: &Path,
     session_id: &str,
-    expected_provider: &str,
-) -> Option<Vec<Value>> {
+    provider: &str,
+) -> Option<ApiSessionHistory> {
     let valid_id = validate_session_id(session_id)?;
-    let path = sessions_dir.join(format!("{valid_id}.json"));
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed: ApiSessionHistory = serde_json::from_str(&raw).ok()?;
-    if parsed.provider != expected_provider {
-        return None;
-    }
-    Some(parsed.messages)
+    let raw = fs::read_to_string(sessions_dir.join(format!("{valid_id}.json"))).ok()?;
+    let saved: ApiSessionHistory = serde_json::from_str(&raw).ok()?;
+    // Older versions saved both ways to Claude under one name.
+    let same =
+        saved.provider == provider || (provider == "anthropic" && saved.provider == "claude-oauth");
+    same.then_some(saved)
 }
 
 #[cfg(test)]

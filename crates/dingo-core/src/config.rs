@@ -791,6 +791,7 @@ impl std::str::FromStr for EffortLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RoleModelConfig {
+    #[serde(deserialize_with = "crate::providers::read_stored_choice")]
     pub worker: Option<ProviderId>,
     pub model: Option<String>,
     #[serde(default)]

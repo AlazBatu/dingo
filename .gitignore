@@ -10,3 +10,4 @@ __pycache__/
 
 # Local docs (not published)
 /docs/
+daemon.start.log

@@ -18,7 +18,8 @@ pub(super) struct Messages {
     /// `None` with the sign-in of Claude Code.
     key: Option<String>,
     headers: &'static [(&'static str, &'static str)],
-    token: String,
+    /// The sign-in to use in place of the one of Claude Code.
+    token: Option<String>,
     model: String,
     effort: Option<&'static str>,
 }
@@ -27,14 +28,6 @@ impl Messages {
     pub(super) fn new(agent: &NativeAgent) -> Result<Self, AdapterError> {
         let provider = agent.provider;
         let subscription = provider.id == ProviderId::CLAUDE_OAUTH;
-        let token = match &agent.route.key {
-            _ if !subscription => String::new(),
-            Some(token) => token.clone(),
-            None => resolve_claude_tokens()
-                .map_err(|e| agent.failure(&e.to_string()))?
-                .access_token()
-                .to_owned(),
-        };
         let from_env = std::env::var("DINGO_CLAUDE_MODEL").ok();
         let from_env = from_env
             .map(|model| model.trim().to_owned())
@@ -45,7 +38,7 @@ impl Messages {
             address: agent.address(),
             key: if subscription { None } else { agent.key()? },
             headers: provider.api().map_or(&[], |api| api.headers),
-            token,
+            token: agent.route.key.clone(),
             model: model.unwrap_or_else(|| provider.default_model.to_owned()),
             effort: crate::adapter::effort_cli_arg(agent.effort).filter(|_| provider.takes_effort),
         })
@@ -104,7 +97,19 @@ impl Talk for Messages {
             None => {
                 system.insert(0, claude_subscription_system());
                 body["metadata"] = json!({ "user_id": CLAUDE_METADATA_USER_ID });
-                headers.extend(claude_subscription_headers(&self.token));
+                // Claude Code can renew it while a long turn runs.
+                let token = match &self.token {
+                    Some(token) => token.clone(),
+                    None => resolve_claude_tokens()
+                        .map_err(|e| AdapterError::ProcessFailed {
+                            binary: ProviderId::CLAUDE_OAUTH.name().to_owned(),
+                            exit_code: None,
+                            stderr: e.to_string(),
+                        })?
+                        .access_token()
+                        .to_owned(),
+                };
+                headers.extend(claude_subscription_headers(&token));
                 format!("{}/v1/messages?beta=true", self.address)
             }
         };
@@ -155,6 +160,10 @@ impl Talk for Messages {
             }
             _ => {}
         }
+    }
+
+    fn is_complete(&self, body: &Value) -> bool {
+        body["stop_reason"].is_string()
     }
 
     fn reply(&self, body: Value, shown: bool, emit: &mut Emit) -> Result<Reply, AdapterError> {
@@ -228,8 +237,15 @@ impl Talk for Messages {
                 cumulative: false,
             });
         }
+        // The provider does not take a message back that ends before it says something.
+        let says = |block: &Value| {
+            !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
+        };
         Ok(Reply {
-            message: if blocks.is_empty() {
+            message: if !blocks.iter().any(says) {
                 Value::Null
             } else {
                 json!({"role":"assistant","content":blocks})

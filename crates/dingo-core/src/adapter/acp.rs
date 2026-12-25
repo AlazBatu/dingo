@@ -275,6 +275,8 @@ impl Turn {
                 // One that can do neither starts anew.
                 if std::mem::replace(&mut self.state.loads, true) {
                     self.resume = None;
+                    let text = "[This agent cannot take up an earlier session, so it starts without what was said before.]\n".to_owned();
+                    emit(AgentEvent::TextDelta { text });
                     self.open_session()?;
                     return Ok(false);
                 }

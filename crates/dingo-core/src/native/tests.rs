@@ -347,17 +347,18 @@ fn gemini_gets_its_parts_back_as_they_came() {
 }
 
 #[test]
-fn a_failure_that_passes_does_not_reach_the_user() {
+fn a_failure_that_passes_does_not_reach_the_user_once_work_is_done() {
     let folder = Folder::new();
     let fine = json!({"choices":[{"message":{"content":"Here."}}]}).to_string();
-    let (address, asked) = server(vec![(503, "busy".into()), (200, fine)]);
+    let call = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c","function":{"name":"list_dir","arguments":"{}"}}]}}]}).to_string();
+    let (address, asked) = server(vec![(200, call), (503, "busy".into()), (200, fine)]);
     let mut events = Vec::new();
     folder
         .agent(ProviderId::OPENAI, &address)
         .run(&folder.ask("Hi"), &mut |e| events.push(e))
         .unwrap();
     assert_eq!(texts(&events), "Here.");
-    assert_eq!(asked.join().unwrap().len(), 2);
+    assert_eq!(asked.join().unwrap().len(), 3);
 
     let (address, asked) = server(vec![(429, r#"{"error":"slow down"}"#.into())]);
     let err = folder
@@ -563,4 +564,108 @@ fn full_access_runs_what_auto_asks_about_and_still_not_what_is_denied() {
     };
     assert_eq!(results("auto"), [true, true]);
     assert_eq!(results("full"), [false, true]);
+}
+
+#[test]
+fn a_message_the_provider_refuses_does_not_spoil_the_session() {
+    let folder = Folder::new();
+    let fine = || json!({"choices":[{"message":{"content":"Yes."}}]}).to_string();
+    let refusal = r#"{"error":{"message":"not like this"}}"#;
+    let (address, asked) = server(vec![(200, fine()), (400, refusal.into()), (200, fine())]);
+    let agent = folder.agent(ProviderId::REFUSELESS, &address);
+    let mut events = Vec::new();
+    agent
+        .run(&folder.ask("One"), &mut |e| events.push(e))
+        .unwrap();
+    let id = session(&events);
+    agent
+        .run_with_session(&folder.ask("Bad"), Some(&id), &mut |_| {})
+        .unwrap_err();
+    agent
+        .run_with_session(&folder.ask("Two"), Some(&id), &mut |_| {})
+        .unwrap();
+    let last = body(&asked.join().unwrap()[2]);
+    assert!(!last.to_string().contains("Bad"));
+    assert_eq!(last["messages"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn an_answer_that_breaks_off_is_tried_again_where_the_turn_stood() {
+    let folder = Folder::new();
+    let call = json!({"choices":[{"message":{"content":"","tool_calls":[{"id":"c","function":{"name":"list_dir","arguments":"{}"}}]}}]}).to_string();
+    let half = json!({"choices":[{"delta":{"content":"The first half of the ans"}}]});
+    let (address, asked) = server(vec![
+        (200, call),
+        (200, format!("data: {half}\n\n")),
+        stream(&[json!({"choices":[{"delta":{"content":"Whole."}}]})]),
+    ]);
+    let agent = folder.agent(ProviderId::REFUSELESS, &address);
+    let mut events = Vec::new();
+    let err = agent
+        .run(&folder.ask("Go"), &mut |e| events.push(e))
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::Transient(_)), "{err:?}");
+    let id = session(&events);
+    // As the engine does.
+    agent
+        .run_with_session(&folder.ask("Go"), Some(&id), &mut |_| {})
+        .unwrap();
+    let last = body(&asked.join().unwrap()[2]);
+    let roles = last["messages"].as_array().unwrap().iter();
+    let roles: Vec<&str> = roles.map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+}
+
+#[test]
+fn after_a_stop_the_model_knows_what_ran() {
+    let folder = Folder::new();
+    let call = |id: &str, name: &str, arguments: Value| json!({"id":id,"function":{"name":name,"arguments":arguments.to_string()}});
+    let calls = json!({"choices":[{"message":{"content":"","tool_calls":[
+        call("a", "write", json!({"path":"new.txt","content":"x"})),
+        call("b", "bash", json!({"command":"sleep 30"})),
+        call("c", "write", json!({"path":"late.txt","content":"x"}))
+    ]}}]});
+    let fine = json!({"choices":[{"message":{"content":"Yes."}}]});
+    let (address, asked) = server(vec![(200, calls.to_string()), (200, fine.to_string())]);
+    let agent = folder.agent(ProviderId::REFUSELESS, &address);
+    let run = folder.run();
+    let stop = run.cancel_flag.clone().unwrap();
+    let mut events = Vec::new();
+    {
+        let _run = enter_run_context(run);
+        let err = agent.run(&folder.ask("Go"), &mut |event| {
+            if matches!(&event, AgentEvent::ToolCall { name, .. } if name == "bash") {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            events.push(event);
+        });
+        assert!(matches!(err, Err(AdapterError::Cancelled)), "{err:?}");
+    }
+    assert!(folder.0.join("new.txt").exists() && !folder.0.join("late.txt").exists());
+    agent
+        .run_with_session(&folder.ask("Go on"), Some(&session(&events)), &mut |_| {})
+        .unwrap();
+    let messages = body(&asked.join().unwrap()[1])["messages"].clone();
+    assert_eq!(messages[3]["tool_call_id"], "a");
+    assert_eq!(messages[5]["content"], "The user stopped before this ran.");
+    assert_eq!(messages[6]["content"], "Go on");
+}
+
+#[test]
+fn a_claude_that_only_thought_leaves_nothing_behind() {
+    let folder = Folder::new();
+    let cut = json!({"content":[{"type":"thinking","thinking":"Hm","signature":"s"}],"stop_reason":"max_tokens"});
+    let fine = json!({"content":[{"type":"text","text":"Yes."}],"stop_reason":"end_turn"});
+    let (address, asked) = server(vec![(200, cut.to_string()), (200, fine.to_string())]);
+    folder
+        .agent(ProviderId::ANTHROPIC, &address)
+        .run(&folder.ask("Go"), &mut |_| {})
+        .unwrap();
+    let messages = body(&asked.join().unwrap()[1])["messages"].clone();
+    let roles = messages.as_array().unwrap().iter();
+    assert!(roles.into_iter().all(|m| m["role"] == "user"), "{messages}");
 }

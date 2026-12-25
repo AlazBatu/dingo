@@ -5070,6 +5070,7 @@ fn execute_delete(
     }
 
     crate::adapter::kept::end(&run.id);
+    crate::adapter::kept::forget_logs(&run.id);
     let _ = store.recover_unstarted_runs(crate::engine::DEFAULT_STALE_HEARTBEAT_MS);
     let is_shared = store
         .worktree_shared_for_delete(&run)

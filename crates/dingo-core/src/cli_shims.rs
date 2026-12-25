@@ -16,9 +16,10 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The agents that must be started through `dingo dispatch` inside a run.
+/// The agents that must be started through `dingo dispatch` inside a run. Not those of the user:
+/// they can start through a program that others need too, such as `npx`.
 fn shimmed() -> impl Iterator<Item = &'static str> {
-    crate::providers::programs().map(|(_, program)| program.binary)
+    crate::providers::built_in_programs()
 }
 
 pub fn is_shimmed(name: &str) -> bool {
@@ -169,7 +170,8 @@ pub fn path_with_shims(shim_dir: &Path, current: Option<&OsStr>) -> OsString {
 /// Names that already contain a path separator, and names not found, are returned unchanged.
 pub fn resolve_cli_binary(name: &str) -> PathBuf {
     let found = resolve_cli_binary_in(name, std::env::var_os("PATH").as_deref());
-    if found != Path::new(name) || !is_shimmed(name) {
+    let is_agent = is_shimmed(name) || crate::providers::of_program(name).is_some();
+    if found != Path::new(name) || !is_agent || name.contains(['/', '\\']) {
         return found;
     }
     install_bin_dirs()
@@ -675,6 +677,12 @@ mod windows_shim_tests {
         assert!(script.contains("if not defined DINGO_REAL exit /b 9009"));
         // Uses the same shim name for lookup and no shell interpolation of arguments.
         assert!(script.contains("%DINGO_DIR%\\opencode.%%E"));
+    }
+
+    #[test]
+    fn only_the_agents_dingo_knows_are_kept_from_a_direct_start() {
+        let names: Vec<&str> = shimmed().collect();
+        assert_eq!(names, ["claude", "codex", "opencode", "agy"]);
     }
 
     #[cfg(windows)]
