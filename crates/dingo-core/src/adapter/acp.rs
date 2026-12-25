@@ -1,0 +1,530 @@
+//! One turn over the Agent Client Protocol, which OpenCode and agy speak.
+//! <https://agentclientprotocol.com>
+use super::live::{allowed, form, Call, Dialog, Input, Pieces};
+use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind};
+use crate::mcp::{McpServerConfig, McpTransportKind};
+use crate::provider_modes::Mode;
+use crate::tools::is_run_cancelled;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+const INITIALIZE: u64 = 1;
+const SESSION: u64 = 2;
+const MODEL: u64 = 3;
+const OPTION: u64 = 4;
+const PROMPT: u64 = 5;
+
+pub(super) struct Turn {
+    pub cli: CliKind,
+    pub cwd: PathBuf,
+    pub mode: Mode,
+    /// The model as the CLI lists it, and how hard it should think.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub resume: Option<String>,
+    /// Goes in front of the first prompt of a session.
+    pub instructions: Option<String>,
+    pub prompt: String,
+    pub pictures: Vec<(&'static str, String)>,
+    pub servers: BTreeMap<String, McpServerConfig>,
+    state: State,
+}
+
+#[derive(Default)]
+struct State {
+    input: Option<Input>,
+    session: Option<String>,
+    /// What is left to choose before the prompt, by the category of the CLI's option.
+    choices: VecDeque<(&'static str, String)>,
+    /// Calls that have started: the name, and whether the chat shows it already.
+    calls: HashMap<String, (String, bool)>,
+    pieces: Pieces,
+    /// The prompt is on its way. What comes earlier belongs to older turns.
+    asked: bool,
+    /// Tokens of the turn that an event has reported.
+    counted: Tokens,
+    context: u64,
+    /// The models, efforts and modes that the CLI listed last.
+    offered: Value,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Tokens {
+    input: u64,
+    output: u64,
+    read: u64,
+    written: u64,
+}
+
+impl Tokens {
+    fn of(usage: &Value) -> Self {
+        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+        Self {
+            input: count("inputTokens"),
+            output: count("outputTokens") + count("thoughtTokens"),
+            read: count("cachedReadTokens"),
+            written: count("cachedWriteTokens"),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(before.input),
+            output: self.output.saturating_sub(before.output),
+            read: self.read.saturating_sub(before.read),
+            written: self.written.saturating_sub(before.written),
+        }
+    }
+
+    fn event(self, cumulative: bool) -> Option<AgentEvent> {
+        (self.input + self.output + self.read + self.written > 0).then_some(AgentEvent::Usage {
+            input_tokens: self.input,
+            output_tokens: self.output,
+            cache_read_tokens: self.read,
+            cache_write_tokens: self.written,
+            cumulative,
+        })
+    }
+}
+
+impl Turn {
+    pub(super) fn new(cli: CliKind, cwd: PathBuf, mode: Mode, prompt: String) -> Self {
+        Self {
+            cli,
+            cwd,
+            mode,
+            model: None,
+            effort: None,
+            resume: None,
+            instructions: None,
+            prompt,
+            pictures: Vec::new(),
+            servers: BTreeMap::new(),
+            state: State::default(),
+        }
+    }
+
+    fn failure(&self, message: &str) -> AdapterError {
+        classify_cli_failure(self.cli.binary_name(), None, message, None)
+    }
+
+    fn send(&mut self, message: Value) -> Result<(), AdapterError> {
+        let closed = self.failure("the connection is closed");
+        self.state.input.as_mut().ok_or(closed)?.send(&message);
+        Ok(())
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Result<(), AdapterError> {
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+    }
+
+    fn listed_servers(&self) -> Vec<Value> {
+        self.servers.iter().filter_map(server).collect()
+    }
+
+    fn open_session(&mut self) -> Result<(), AdapterError> {
+        let mut params = json!({"cwd":self.cwd,"mcpServers":self.listed_servers()});
+        let method = match &self.resume {
+            Some(id) => {
+                params["sessionId"] = json!(id);
+                "session/resume"
+            }
+            None => "session/new",
+        };
+        self.request(SESSION, method, params)
+    }
+
+    /// Asks for the next choice that the CLI offers and does not have yet, and then for the turn.
+    /// `offered` is what it listed last: the efforts depend on the model.
+    fn next(&mut self, offered: &Value) -> Result<(), AdapterError> {
+        let session = self.state.session.clone();
+        while let Some((category, value)) = self.state.choices.pop_front() {
+            let listed = |list: &Value, key: &str| {
+                let entries = list.as_array().into_iter().flatten();
+                // Options can be in groups.
+                entries
+                    .flat_map(|e| {
+                        std::iter::once(e).chain(e["options"].as_array().into_iter().flatten())
+                    })
+                    .any(|entry| entry[key] == value.as_str())
+            };
+            if category == "model" && listed(&offered["models"]["availableModels"], "modelId") {
+                let params = json!({"sessionId":session,"modelId":value});
+                return self.request(MODEL, "session/set_model", params);
+            }
+            let options = offered["configOptions"].as_array();
+            let option = options
+                .into_iter()
+                .flatten()
+                .find(|option| option["category"] == category);
+            let Some(option) = option else { continue };
+            if option["currentValue"] == value.as_str() {
+                continue;
+            }
+            if category == "model" || listed(&option["options"], "value") {
+                let id = if category == "model" { MODEL } else { OPTION };
+                let params = json!({"sessionId":session,"configId":option["id"],"value":value});
+                return self.request(id, "session/set_config_option", params);
+            }
+        }
+        self.ask()
+    }
+
+    fn mode_id(&self) -> Option<&'static str> {
+        match (self.cli, self.mode) {
+            (_, Mode::Plan) => Some("plan"),
+            (CliKind::Agy, Mode::Auto | Mode::Edits) => Some("accept-edits"),
+            (CliKind::Agy, _) => Some("default"),
+            _ => None,
+        }
+    }
+
+    fn ask(&mut self) -> Result<(), AdapterError> {
+        let text = match self.instructions.take().filter(|_| self.resume.is_none()) {
+            Some(instructions) => format!("{instructions}\n\n{}", self.prompt),
+            None => self.prompt.clone(),
+        };
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        for (kind, data) in std::mem::take(&mut self.pictures) {
+            prompt.push(json!({"type":"image","mimeType":kind,"data":data}));
+        }
+        self.state.asked = true;
+        self.request(
+            PROMPT,
+            "session/prompt",
+            json!({"sessionId":self.state.session,"prompt":prompt}),
+        )
+    }
+
+    fn response(
+        &mut self,
+        message: &Value,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<bool, AdapterError> {
+        let id = message["id"].as_u64();
+        if let Some(error) = message.get("error") {
+            let text = error["data"]["details"]
+                .as_str()
+                .or_else(|| error["message"].as_str())
+                .unwrap_or("the request failed");
+            // An older CLI can only load a session, which repeats it first.
+            if id == Some(SESSION) && error["code"] == -32601 && self.resume.is_some() {
+                let servers = self.listed_servers();
+                let params = json!({"cwd":self.cwd,"mcpServers":servers,"sessionId":self.resume});
+                self.request(SESSION, "session/load", params)?;
+                return Ok(false);
+            }
+            return Err(self.failure(text));
+        }
+        let result = &message["result"];
+        match id {
+            Some(INITIALIZE) => self.open_session()?,
+            Some(SESSION) => {
+                let session = result["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| self.resume.clone())
+                    .ok_or_else(|| self.failure("the CLI named no session"))?;
+                self.state.session = Some(session.clone());
+                let mode = self.mode_id().map(str::to_owned);
+                let wanted = [
+                    ("model", self.model.clone()),
+                    ("thought_level", self.effort.clone()),
+                    ("mode", mode),
+                ];
+                self.state.choices = wanted
+                    .into_iter()
+                    .filter_map(|(category, value)| Some((category, value?)))
+                    .collect();
+                emit(AgentEvent::Started {
+                    cli: self.cli,
+                    model: self.model.clone().or_else(|| current(result, "model")),
+                    session_id: Some(session),
+                });
+                self.state.offered = result.clone();
+                self.next(result)?;
+            }
+            Some(MODEL | OPTION) => {
+                if result["configOptions"].is_array() {
+                    self.state.offered["configOptions"] = result["configOptions"].clone();
+                }
+                let offered = self.state.offered.clone();
+                self.next(&offered)?;
+            }
+            Some(PROMPT) => {
+                self.state.pieces.flush(emit);
+                self.count_the_rest(&result["usage"], emit);
+                self.state.input.take();
+                return match result["stopReason"].as_str() {
+                    Some("cancelled") => Err(AdapterError::Cancelled),
+                    Some("refusal") => Err(self.failure("the model refused to answer")),
+                    _ => {
+                        emit(AgentEvent::Completed { summary: None });
+                        Ok(true)
+                    }
+                };
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// The end of a turn has its total. The last request filled the context, and the rest comes
+    /// as a sum that says nothing about it.
+    fn count_the_rest(&mut self, usage: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+        let left = Tokens::of(usage).since(self.state.counted);
+        let last = Tokens {
+            read: left.read.min(self.state.context),
+            input: left.input.min(self.state.context.saturating_sub(left.read)),
+            output: 0,
+            written: 0,
+        };
+        let _ = left.since(last).event(true).map(&mut *emit);
+        let _ = last.event(false).map(emit);
+    }
+
+    fn update(&mut self, update: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                if let Some(text) = update["content"]["text"].as_str() {
+                    self.state
+                        .pieces
+                        .add(text, kind == "agent_thought_chunk", emit);
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                self.state.pieces.flush(emit);
+                self.tool(update, emit);
+            }
+            "plan" => {
+                self.state.pieces.flush(emit);
+                let todos: Vec<Value> = update["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|entry| json!({"content":entry["content"],"status":entry["status"]}))
+                    .collect();
+                let name = "todo_write".to_owned();
+                emit(AgentEvent::ToolCall {
+                    name: name.clone(),
+                    input: json!({"todos":todos}),
+                });
+                emit(AgentEvent::ToolResult {
+                    name,
+                    output: String::new(),
+                    is_error: false,
+                });
+            }
+            "usage_update" => {
+                self.state.context = update["used"].as_u64().unwrap_or(0);
+                let total = Tokens::of(&update["_meta"]["antigravity"]["turnUsage"]);
+                let _ = total.since(self.state.counted).event(false).map(emit);
+                if total.input + total.output > 0 {
+                    self.state.counted = total;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tool(&mut self, update: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+        let Some(id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        // agy reaches every MCP tool through one of its own.
+        let raw = &update["rawInput"];
+        let through = raw["ToolName"]
+            .as_str()
+            .filter(|_| raw["ServerName"].is_string());
+        let entry = self.state.calls.entry(id.to_owned()).or_insert_with(|| {
+            let name = ["name", "kind", "title"]
+                .iter()
+                .find_map(|key| update[*key].as_str());
+            (through.or(name).unwrap_or("tool").to_owned(), false)
+        });
+        let status = update["status"].as_str().unwrap_or_default();
+        let ended = matches!(status, "completed" | "failed");
+        // The first message often comes before the CLI knows the input.
+        if !entry.1 && (status != "pending" || ended) {
+            entry.1 = true;
+            emit(AgentEvent::ToolCall {
+                name: entry.0.clone(),
+                input: if through.is_some() {
+                    raw["Arguments"].clone()
+                } else {
+                    raw.clone()
+                },
+            });
+        }
+        if ended {
+            let name = entry.0.clone();
+            self.state.calls.remove(id);
+            emit(AgentEvent::ToolResult {
+                name,
+                output: output(update),
+                is_error: status == "failed",
+            });
+        }
+    }
+
+    fn asks(
+        &mut self,
+        id: &Value,
+        params: &Value,
+        waiting: &AtomicBool,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), AdapterError> {
+        self.state.pieces.flush(emit);
+        let tool = &params["toolCall"];
+        let raw = &tool["rawInput"];
+        let command = ["command", "CommandLine", "cmd"]
+            .iter()
+            .find_map(|key| raw[*key].as_str());
+        let path = tool["locations"][0]["path"].as_str();
+        let title = tool["title"].as_str().unwrap_or("a tool");
+        let (name, input) = match (tool["kind"].as_str(), command) {
+            (_, Some(command)) => ("bash", json!({"command":command})),
+            (Some("edit" | "delete" | "move"), _) => ("edit", json!({"path":path})),
+            (Some("read"), _) => ("read", json!({"path":path})),
+            (Some("search"), _) => ("grep", json!({"path":path})),
+            (Some("fetch"), _) => ("web_fetch", json!({"url":raw["url"]})),
+            _ => (
+                tool["name"].as_str().unwrap_or("external_tool"),
+                raw.clone(),
+            ),
+        };
+        let call = Call {
+            name,
+            input,
+            summary: format!("{name}: {title}"),
+            shown: raw.clone(),
+        };
+        // Dingo checks the calls of its own tools itself.
+        let answer = if raw["ServerName"] == super::DELEGATE_SESSION_SERVER {
+            Ok(())
+        } else {
+            allowed(call, self.mode, &self.cwd, waiting)
+        };
+        if is_run_cancelled() {
+            return Err(AdapterError::Cancelled);
+        }
+        let wanted = if answer.is_ok() {
+            "allow_once"
+        } else {
+            "reject_once"
+        };
+        let options = params["options"].as_array().into_iter().flatten();
+        let choice = options.clone().find(|o| o["kind"] == wanted).or_else(|| {
+            let prefix = if answer.is_ok() { "allow" } else { "reject" };
+            options
+                .clone()
+                .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(prefix)))
+        });
+        let outcome = match choice {
+            Some(option) => json!({"outcome":"selected","optionId":option["optionId"]}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
+    }
+}
+
+fn current(session: &Value, category: &str) -> Option<String> {
+    session["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["category"] == category)?["currentValue"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn server((name, config): (&String, &McpServerConfig)) -> Option<Value> {
+    let pairs = |map: &BTreeMap<String, String>| -> Vec<Value> {
+        map.iter()
+            .map(|(name, value)| json!({"name":name,"value":value}))
+            .collect()
+    };
+    Some(match config.resolved_transport().ok()? {
+        McpTransportKind::Stdio => json!({
+            "name":name,"command":config.command,"args":config.args,"env":pairs(&config.env)
+        }),
+        McpTransportKind::Http => json!({
+            "type":"http","name":name,"url":config.url,"headers":pairs(&config.headers)
+        }),
+        McpTransportKind::Sse => json!({
+            "type":"sse","name":name,"url":config.url,"headers":pairs(&config.headers)
+        }),
+    })
+}
+
+fn output(update: &Value) -> String {
+    let texts: Vec<&str> = update["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["content"]["text"].as_str())
+        .collect();
+    if !texts.is_empty() {
+        return texts.join("\n");
+    }
+    let raw = &update["rawOutput"];
+    raw.as_str()
+        .or_else(|| raw["output"].as_str())
+        .or_else(|| raw["error"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+impl Dialog for Turn {
+    fn open(&mut self, input: Input) -> Result<(), AdapterError> {
+        self.state.input = Some(input);
+        self.request(
+            INITIALIZE,
+            "initialize",
+            json!({
+                "protocolVersion":1,
+                "clientInfo":{"name":"dingo","title":"Dingo","version":env!("CARGO_PKG_VERSION")},
+                "clientCapabilities":{"elicitation":{"form":{}}}
+            }),
+        )
+    }
+
+    fn receive(
+        &mut self,
+        line: &str,
+        waiting: &AtomicBool,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<bool, AdapterError> {
+        // Some versions write a notice to stdout as well.
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return Ok(false);
+        };
+        let params = &message["params"];
+        match (message["method"].as_str(), message.get("id")) {
+            (None, _) => return self.response(&message, emit),
+            (Some("session/update"), None) => {
+                let ours = params["sessionId"].as_str() == self.state.session.as_deref();
+                if self.state.asked && ours {
+                    self.update(&params["update"], emit);
+                }
+            }
+            (Some("session/request_permission"), Some(id)) => {
+                self.asks(id, params, waiting, emit)?;
+            }
+            (Some("elicitation/create" | "session/elicitation"), Some(id)) => {
+                let result = form(params, waiting);
+                if is_run_cancelled() {
+                    return Err(AdapterError::Cancelled);
+                }
+                self.send(json!({"jsonrpc":"2.0","id":id,"result":result}))?;
+            }
+            (Some(_), Some(id)) => self.send(json!({
+                "jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}
+            }))?,
+            (Some(_), None) => {}
+        }
+        Ok(false)
+    }
+}

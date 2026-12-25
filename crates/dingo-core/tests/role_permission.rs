@@ -49,10 +49,9 @@ impl Fixture {
         fs::write(
             &stub,
             format!(
-                "#!/bin/sh\necho \"$@\" >> '{}'\n\
-                 echo '{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":\"done\"}}}}'\n\
-                 echo '{{\"type\":\"step_finish\",\"part\":{{\"reason\":\"stop\"}}}}'\n",
-                root.join("args.log").display()
+                "#!/bin/sh\nSTUB_LOG='{}'\necho \"$OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\n{}converse opencode\n",
+                root.join("args.log").display(),
+                include_str!("common/live_cli.sh")
             ),
         )
         .expect("write stub");
@@ -74,7 +73,11 @@ impl Fixture {
 
     fn assert_worker_was_read_only(&self) {
         let args = fs::read_to_string(self.root.join("args.log")).expect("the worker ran");
-        assert!(args.contains("--agent plan"), "worker arguments: {args}");
+        // OpenCode asks Dingo before each command, and Dingo lets only those pass that read.
+        assert!(
+            args.contains(r#""action":"shell","effect":"ask""#),
+            "{args}"
+        );
         assert!(!args.contains("--auto"), "worker arguments: {args}");
     }
 }
@@ -219,7 +222,7 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
     request(&stream, start("hunter"), run_completed);
     let args = fs::read_to_string(fixture.root.join("args.log")).expect("the worker ran");
     assert!(
-        args.contains("--auto"),
+        args.contains(r#"{"permission":{}}"#),
         "the override still applies: {args}"
     );
 }

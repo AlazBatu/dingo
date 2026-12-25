@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
 
 use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, CliKind};
 use dingo_core::engine::{continue_run, execute_run, ContinueOptions, RunOptions};
@@ -44,17 +43,6 @@ pub struct Project {
 
 impl Project {
     pub fn new() -> Self {
-        // Without Solo mode Alpha may not write at all.
-        static SOLO: Once = Once::new();
-        SOLO.call_once(|| {
-            let home = PathBuf::from(std::env::var_os("HOME").expect("isolated home"));
-            fs::create_dir_all(home.join(".dingo")).expect("create user config dir");
-            write(
-                &home,
-                ".dingo/config.toml",
-                "[defaults]\nalpha_solo = true\n",
-            );
-        });
         let root = std::env::temp_dir().join(format!("dingo-rewind-{}", uuid::Uuid::new_v4()));
         let (repo, data) = (root.join("repo"), root.join("data"));
         fs::create_dir_all(repo.join("packages/app")).expect("create repo");

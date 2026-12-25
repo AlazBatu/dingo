@@ -2201,17 +2201,18 @@
               </div>
               <div class="settings-row">
                 <div class="settings-row-text">
-                  <label class="settings-row-title" for="perm-mode-select">Permission mode</label>
-                  <span class="settings-row-desc">Applies to new turns in every session. Provider limits still apply.</span>
+                  <label class="settings-row-title" for="perm-mode-select">What agents may do</label>
+                  <span class="settings-row-desc">Applies to the next message in every session.</span>
                 </div>
                 <div class="settings-row-control">
-                  <select id="perm-mode-select" class="toolbar-select" title="Applies to new turns across all sessions. Provider restrictions still apply.">
-                    <option value="auto">Auto</option>
-                    <option value="ask">Ask first</option>
+                  <select id="perm-mode-select" class="toolbar-select">
+                    <option value="auto">As set below</option>
+                    <option value="ask">Ask about everything</option>
                     <option value="read-only">Read only</option>
                   </select>
                 </div>
               </div>
+              <div id="provider-modes"></div>
               <div class="settings-row">
                 <div class="settings-row-text"><span class="settings-row-title">Theme</span></div>
                 <div class="settings-row-control"><button id="theme-btn" class="btn-secondary" type="button" aria-label="Switch theme">Dark</button></div>
@@ -4236,6 +4237,7 @@
         state.config = cfg;
         if (cfg.cwd) state.cwd = startFolder(cfg);
         populateSoulSelect(cfg.souls || []);
+        renderProviderModes();
         var keyField = document.getElementById('endpoint-key-field');
         keyField.hidden = !keyStore();
         keyField.firstChild.textContent = 'API key (' + keyStore() + ')';
@@ -4558,7 +4560,7 @@
 
     function buildQuestion(d, where) {
       var q = d.body, assumed = d.status === 'assumed';
-      var draft = decisionDrafts[d.id] || (decisionDrafts[d.id] = { options: [q.recommended], both: false, note: '', parts: {}, part: null, writing: false });
+      var draft = decisionDrafts[d.id] || (decisionDrafts[d.id] = { options: q.recommended ? [q.recommended] : [], both: false, note: '', parts: {}, part: null, writing: false });
       var card = el('article', 'decision'), who = decisionOwner(d);
       card.dataset.decision = d.id;
       var recommended = q.options.find(function (o) { return o.id === q.recommended; });
@@ -4578,9 +4580,9 @@
       choices.setAttribute('aria-label', 'Options');
       q.options.forEach(function (o) {
         var b = plainButton('choice', '', function () {
-          if (!draft.both) draft.options = [o.id];
+          if (!draft.both && !q.many) draft.options = [o.id];
           else if (draft.options.includes(o.id)) draft.options = draft.options.filter(function (x) { return x !== o.id; });
-          else draft.options = draft.options.concat(o.id).slice(-2);
+          else draft.options = draft.options.concat(o.id).slice(q.many ? 0 : -2);
           sync();
         });
         b.dataset.option = o.id;
@@ -4607,6 +4609,7 @@
       var send = plainButton('btn-primary', '', function () {
         if (agrees()) return replyDecision(d, { action: 'accept' }, 'Kept', card);
         if (draft.both && draft.options.length < 2) { says.textContent = 'Choose a second way first.'; return; }
+        if (!draft.options.length && !draft.note.trim()) { says.textContent = 'Choose an answer or add a note.'; return; }
         replyDecision(d, { action: 'answer', options: draft.options, note: draft.note.trim(), parts: draft.parts }, 'Answer sent', card);
       });
       var both = plainButton('btn-secondary', 'Try two ways', function () {
@@ -4614,7 +4617,7 @@
         if (!draft.both) draft.options = [draft.options[0] || q.recommended];
         sync();
       });
-      both.hidden = !(d.owner && d.owner.can_try_both);
+      both.hidden = q.live || !(d.owner && d.owner.can_try_both);
       var write = plainButton('quiet-btn', 'Add a note', function () { draft.part = null; draft.writing = true; sync(); input.focus(); });
       acts.append(send, both, write, says);
       card.append(choices, outcomes, note, acts);
@@ -4637,7 +4640,7 @@
       }
       function sync() {
         choices.querySelectorAll('.choice').forEach(function (b) { b.setAttribute('aria-pressed', String(draft.options.includes(b.dataset.option))); });
-        var names = Object.keys(q.options[0].outcomes || {}), picked = chosen();
+        var names = Object.keys((q.options[0] || {}).outcomes || {}), picked = chosen();
         outcomes.hidden = !names.length || !picked.length;
         outcomes.style.gridTemplateColumns = 'repeat(auto-fit, minmax(150px, 1fr))';
         outcomes.replaceChildren.apply(outcomes, names.map(function (name) {
@@ -4656,6 +4659,7 @@
         if (diagram) diagram.show(shownParts(), draft.parts);
         foot();
       }
+      if (!q.options.length) draft.writing = true;
       sync();
       return card;
     }
@@ -18421,10 +18425,35 @@
       renderQueue();
     });
 
+    /* Each program judges its own calls. A row says what the chosen mode of one lets it do. */
+    function renderProviderModes() {
+      var rows = (state.config && state.config.provider_modes) || [];
+      document.getElementById('provider-modes').replaceChildren.apply(document.getElementById('provider-modes'), rows.map(function (p) {
+        var row = el('div', 'settings-row'), text = el('div', 'settings-row-text'), control = el('div', 'settings-row-control');
+        var label = el('label', 'settings-row-title', providerShortName(p.provider)), select = el('select', 'toolbar-select');
+        var about = el('span', 'settings-row-desc');
+        select.id = 'provider-mode-' + p.provider;
+        label.htmlFor = select.id;
+        p.modes.forEach(function (m) { select.append(new Option(m.label, m.id)); });
+        select.value = p.mode;
+        function explain() { about.textContent = p.modes.find(function (m) { return m.id === select.value; }).about; }
+        explain();
+        select.addEventListener('change', function () {
+          apiPost('/api/settings', { provider_mode: { provider: p.provider, mode: select.value } })
+            .then(function () { p.mode = select.value; explain(); toast(providerShortName(p.provider) + ': ' + select.selectedOptions[0].textContent, 'success'); })
+            .catch(function (e) { select.value = p.mode; toast(e.message, 'error'); });
+        });
+        text.append(label, about);
+        control.append(select);
+        row.append(text, control);
+        return row;
+      }));
+    }
+
     document.getElementById('perm-mode-select').addEventListener('change', function () {
       var mode = this.value;
       apiPost('/api/settings', { permission_mode: mode })
-        .then(function () { toast('Permission mode: ' + mode, 'success'); })
+        .then(function () { toast('Saved', 'success'); })
         .catch(function (e) { toast(e.message, 'error'); });
     });
 

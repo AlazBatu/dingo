@@ -29,6 +29,8 @@ pub struct ActorContext {
     pub trigger: Option<String>,
     pub capabilities: BTreeSet<Capability>,
     pub delegate_only: bool,
+    /// Alpha at the top of a session, which looks after the other bots. Its subagents do not.
+    pub lead: bool,
 }
 
 impl ActorContext {
@@ -43,6 +45,7 @@ impl ActorContext {
             trigger: None,
             capabilities: BTreeSet::from([Read, WriteWorkspace, RunBash, Spawn, Admin]),
             delegate_only: false,
+            lead: false,
         }
     }
 
@@ -62,6 +65,7 @@ impl ActorContext {
                 Capability::Spawn,
             ]),
             delegate_only: true,
+            lead: true,
         }
     }
 
@@ -87,6 +91,7 @@ impl ActorContext {
     pub fn child_of(parent: &Self) -> Self {
         let mut child = parent.clone();
         child.delegate_only = false;
+        child.lead = false;
         child.capabilities.remove(&Capability::Admin);
         if parent.delegate_only && parent.has(Capability::Spawn) {
             child.capabilities.insert(Capability::WriteWorkspace);
@@ -100,7 +105,10 @@ impl ActorContext {
         if delegate_only {
             actor.delegate()
         } else if actor.delegate_only && crate::role_id_for_name(&run.role_name) == "alpha" {
-            Self::child_of(&actor)
+            Self {
+                lead: true,
+                ..Self::child_of(&actor)
+            }
         } else {
             actor
         }
@@ -115,7 +123,10 @@ impl ActorContext {
             actor.bot_id = Some(id.clone());
             actor.capabilities.remove(&Capability::Admin);
             if id == "alpha" && run.parent_run_id.is_none() {
-                actor = actor.delegate();
+                actor = Self {
+                    lead: true,
+                    ..actor.delegate()
+                };
             }
         }
         if run.parent_run_id.is_some() {

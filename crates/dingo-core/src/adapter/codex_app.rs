@@ -1,24 +1,22 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
+use super::live::{allowed, answers, Call, Dialog, Input};
 use super::{classify_cli_failure, AdapterError, AgentEvent, CliKind, CodexAdapter};
-use crate::permissions::{
-    evaluate_permission_in_workspace, unwrap_shell, ApprovalRequest, PermissionDecision,
-    PermissionMode,
-};
-use crate::security::redact_secrets;
-use crate::tools::{current_run_context, is_run_cancelled};
+use crate::permissions::unwrap_shell;
+use crate::provider_modes::Mode;
+use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ChildStdin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 pub(super) struct Turn {
-    stdin: Option<ChildStdin>,
+    stdin: Option<Input>,
     cwd: PathBuf,
     /// Codex keeps these with the thread, also when it compacts it.
     instructions: Option<String>,
     prompt: String,
+    pictures: Vec<PathBuf>,
+    mode: Mode,
     model: Option<String>,
     effort: Option<String>,
     resume: Option<String>,
@@ -36,12 +34,16 @@ impl Turn {
         resume: Option<&str>,
         instructions: Option<&str>,
         prompt: String,
+        pictures: Vec<PathBuf>,
+        mode: Mode,
     ) -> Self {
         Self {
             stdin: None,
             cwd: cwd.into(),
             instructions: instructions.map(str::to_owned),
             prompt,
+            pictures,
+            mode,
             model: adapter.model_override.clone(),
             effort: adapter.effort.map(|e| e.as_str().into()),
             resume: resume
@@ -51,27 +53,32 @@ impl Turn {
             thread: None,
             turn: None,
             commands: HashMap::new(),
-            profile: crate::sandbox::needs_database_guard(),
+            profile: mode != Mode::Full && crate::sandbox::needs_database_guard(),
+        }
+    }
+
+    fn policy(&self) -> &'static str {
+        if self.mode == Mode::Full {
+            "never"
+        } else {
+            "on-request"
+        }
+    }
+
+    fn reviewer(&self) -> &'static str {
+        if self.mode == Mode::Auto {
+            "auto_review"
+        } else {
+            "user"
         }
     }
 
     fn send(&mut self, msg: Value) -> Result<(), AdapterError> {
-        let stdin = self
-            .stdin
+        self.stdin
             .as_mut()
-            .ok_or_else(|| failure("Codex input is closed"))?;
-        writeln!(stdin, "{msg}")?;
-        stdin.flush()?;
+            .ok_or_else(|| failure("Codex input is closed"))?
+            .send(&msg);
         Ok(())
-    }
-
-    pub(super) fn initialize(&mut self, stdin: ChildStdin) -> Result<(), AdapterError> {
-        self.stdin = Some(stdin);
-        self.send(json!({"id":1,"method":"initialize","params":{
-            "clientInfo":{"name":"dingo","title":"Dingo","version":env!("CARGO_PKG_VERSION")},
-            // Or Codex leaves out which limits a command asks to lift.
-            "capabilities":{"experimentalApi":true}
-        }}))
     }
 
     fn response(
@@ -86,15 +93,13 @@ impl Turn {
         match msg["id"].as_u64() {
             Some(1) => {
                 self.send(json!({"method":"initialized","params":{}}))?;
-                // Delegate-only Alpha never writes the workspace itself; anything beyond
-                // reads must come back through the approval gate.
-                let sandbox = if current_run_context().is_some_and(|c| c.actor.delegate_only) {
-                    "read-only"
-                } else {
-                    "workspace-write"
+                let sandbox = match self.mode {
+                    Mode::Plan | Mode::Ask => "read-only",
+                    Mode::Edits | Mode::Auto => "workspace-write",
+                    Mode::Full => "danger-full-access",
                 };
                 let mut params = json!({"cwd":self.cwd,
-                    "approvalPolicy":"on-request","model":self.model,
+                    "approvalPolicy":self.policy(),"approvalsReviewer":self.reviewer(),"model":self.model,
                     "developerInstructions":self.instructions});
                 // This older setting would replace the profile.
                 if !self.profile {
@@ -127,10 +132,14 @@ impl Turn {
                         .or_else(|| self.model.clone()),
                     session_id: self.thread.clone(),
                 });
+                let mut input = vec![json!({"type":"text","text":self.prompt})];
+                for path in &self.pictures {
+                    input.push(json!({"type":"localImage","path":path}));
+                }
                 self.send(json!({"id":3,"method":"turn/start","params":{
-                    "threadId":thread,"cwd":self.cwd,"approvalPolicy":"on-request",
-                    "model":self.model,"effort":self.effort,
-                    "input":[{"type":"text","text":self.prompt}]
+                    "threadId":thread,"cwd":self.cwd,"approvalPolicy":self.policy(),
+                    "approvalsReviewer":self.reviewer(),
+                    "model":self.model,"effort":self.effort,"input":input
                 }}))
             }
             Some(3) => {
@@ -144,8 +153,19 @@ impl Turn {
             _ => Err(failure("Unexpected Codex response id")),
         }
     }
+}
 
-    pub(super) fn receive(
+impl Dialog for Turn {
+    fn open(&mut self, stdin: Input) -> Result<(), AdapterError> {
+        self.stdin = Some(stdin);
+        self.send(json!({"id":1,"method":"initialize","params":{
+            "clientInfo":{"name":"dingo","title":"Dingo","version":env!("CARGO_PKG_VERSION")},
+            // Or Codex leaves out which limits a command asks to lift.
+            "capabilities":{"experimentalApi":true}
+        }}))
+    }
+
+    fn receive(
         &mut self,
         line: &str,
         waiting: &AtomicBool,
@@ -162,39 +182,76 @@ impl Turn {
         let same_turn =
             same_thread && self.turn.is_some() && p["turnId"].as_str() == self.turn.as_deref();
         if let Some(id) = msg.get("id") {
+            // Codex's own subagents have threads of their own in this process.
+            let ours = same_turn || (!same_thread && self.turn.is_some());
             let result = match method {
+                _ if !ours && method.starts_with("item/") => json!({"decision":"decline"}),
                 "item/commandExecution/requestApproval" => {
-                    waiting.store(true, Ordering::Release);
                     let item = p["itemId"].as_str().and_then(|id| self.commands.get(id));
-                    // Codex's own subagents have threads of their own in this process.
-                    let ours = same_turn || (!same_thread && self.turn.is_some());
-                    let accept = ours && approve_command(p, item, &self.cwd);
-                    waiting.store(false, Ordering::Release);
-                    if is_run_cancelled() {
-                        return Err(AdapterError::Cancelled);
-                    }
-                    json!({"decision":if accept {"accept"} else {"decline"}})
+                    let yes = self.approve_command(p, item, waiting);
+                    json!({"decision":if yes {"accept"} else {"decline"}})
                 }
-                "item/fileChange/requestApproval" => json!({"decision":"decline"}),
-                "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
-                "mcpServer/elicitation/request" => json!({"action":"decline","content":null}),
+                "item/fileChange/requestApproval" => {
+                    let item = p["itemId"].as_str().and_then(|id| self.commands.get(id));
+                    let yes = self.approve_edit(p, item, waiting);
+                    json!({"decision":if yes {"accept"} else {"decline"}})
+                }
+                "item/permissions/requestApproval" => {
+                    let wants = &p["permissions"];
+                    let summary = match (&wants["network"]["enabled"], &wants["fileSystem"]) {
+                        (Value::Bool(true), Value::Null) => {
+                            "Let Codex use the network in this turn?"
+                        }
+                        (Value::Bool(true), _) => {
+                            "Let Codex use the network and more folders in this turn?"
+                        }
+                        _ => "Let Codex use more folders in this turn?",
+                    };
+                    let call = Call {
+                        name: "codex_permissions",
+                        input: wants.clone(),
+                        summary: summary.to_owned(),
+                        shown: json!({"reason":p["reason"],"additionalPermissions":wants}),
+                    };
+                    let yes = allowed(call, self.mode, &self.cwd, waiting).is_ok();
+                    json!({"permissions":if yes {wants.clone()} else {json!({})},"scope":"turn"})
+                }
+                "item/tool/requestUserInput" => {
+                    let said = answers(&p["questions"], waiting).unwrap_or_default();
+                    let answers: serde_json::Map<String, Value> = p["questions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|q| {
+                            let answer = said[q["question"].as_str()?].as_str()?;
+                            Some((q["id"].as_str()?.to_owned(), json!({"answers":[answer]})))
+                        })
+                        .collect();
+                    json!({"answers":answers})
+                }
+                "mcpServer/elicitation/request" => super::live::form(p, waiting),
                 _ => {
                     self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported Codex request"}}))?;
                     return Ok(false);
                 }
             };
+            if is_run_cancelled() {
+                return Err(AdapterError::Cancelled);
+            }
             self.send(json!({"id":id,"result":result}))?;
             return Ok(false);
         }
 
         match method {
-            "item/started" if same_turn && p["item"]["type"] == "commandExecution" => {
+            "item/started" if same_turn => {
                 let item = &p["item"];
-                if let Some(id) = item["id"].as_str() {
-                    self.commands.insert(
-                        id.to_owned(),
-                        json!({"command":item["command"],"cwd":item["cwd"]}),
-                    );
+                if matches!(
+                    item["type"].as_str(),
+                    Some("commandExecution" | "fileChange")
+                ) {
+                    if let Some(id) = item["id"].as_str() {
+                        self.commands.insert(id.to_owned(), item.clone());
+                    }
                 }
             }
             "item/completed" if same_turn => {
@@ -249,86 +306,85 @@ fn failure(message: &str) -> AdapterError {
     classify_cli_failure("codex app-server", None, message, None)
 }
 
-fn approve_command(params: &Value, item: Option<&Value>, root: &Path) -> bool {
-    let Some(ctx) = current_run_context() else {
-        return false;
-    };
-    let Some(handler) = ctx.approval_handler.as_ref() else {
-        return false;
-    };
-    if is_run_cancelled() || ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly
-    {
-        return false;
-    }
-    // Never grant a session, prefix, or persistent network rule.
-    if let Some(choices) = params["availableDecisions"].as_array() {
-        if !choices.iter().any(|v| v == "accept") {
+impl Turn {
+    fn approve_command(&self, params: &Value, item: Option<&Value>, waiting: &AtomicBool) -> bool {
+        // A turn that may only read runs what it needs in its sandbox.
+        if self.mode == Mode::Plan {
             return false;
         }
-    }
-    // Codex can omit command and cwd when it has already sent item/started.
-    let field = |key: &str| {
-        params[key]
-            .as_str()
-            .or_else(|| item.and_then(|i| i[key].as_str()))
-    };
-    let command = field("command")
-        .filter(|s| !s.trim().is_empty())
-        .map(unwrap_shell);
-    let command = command.as_deref();
-    let network = &params["networkApprovalContext"];
-    let host = network["host"].as_str().filter(|s| !s.trim().is_empty());
-    if command.is_none() && host.is_none() {
-        return false;
-    }
-    let cwd = field("cwd").map(Path::new).unwrap_or(root);
-    let input = json!({"command":command,"path":cwd});
-    let control = crate::permissions::ControlPaths::new(
-        &ctx.data_dir,
-        &ctx.project_root,
-        crate::config::user_home_dir().as_deref(),
-    );
-    if crate::permissions::actor_tool_denial(
-        &ctx.actor,
-        &ctx.permission_policy,
-        root,
-        &control,
-        "bash",
-        &json!({"command": command.unwrap_or_default()}),
-    )
-    .is_some()
-    {
-        return false;
-    }
-    if matches!(
-        evaluate_permission_in_workspace(&ctx.permission_policy, root, "bash", &input),
-        PermissionDecision::Deny(_)
-    ) {
-        return false;
-    }
-    // Outside the sandbox nothing else keeps a command from the database.
-    if command.is_some_and(|command| command.contains("state.db")) {
-        return false;
-    }
-    let mut preview = json!({"command":command,"cwd":cwd});
-    for key in ["reason", "networkApprovalContext", "additionalPermissions"] {
-        if !params[key].is_null() {
-            preview[key] = params[key].clone();
+        // Never grant a session, prefix, or persistent network rule.
+        if let Some(choices) = params["availableDecisions"].as_array() {
+            if !choices.iter().any(|v| v == "accept") {
+                return false;
+            }
         }
-    }
-    handler(ApprovalRequest {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        run_id: ctx.run_id,
-        tool_name: "bash".into(),
-        summary: if host.is_some() {
+        // Codex can omit command and cwd when it has already sent item/started.
+        let field = |key: &str| {
+            params[key]
+                .as_str()
+                .or_else(|| item.and_then(|i| i[key].as_str()))
+        };
+        let command = field("command")
+            .filter(|s| !s.trim().is_empty())
+            .map(unwrap_shell);
+        let command = command.as_deref();
+        let network = &params["networkApprovalContext"];
+        let host = network["host"].as_str().filter(|s| !s.trim().is_empty());
+        if command.is_none() && host.is_none() {
+            return false;
+        }
+        // Outside the sandbox nothing else keeps a command from the database.
+        if command.is_some_and(|command| command.contains("state.db")) {
+            return false;
+        }
+        let cwd = field("cwd").map_or(self.cwd.as_path(), Path::new);
+        let mut shown = json!({"command":command,"cwd":cwd});
+        for key in ["reason", "networkApprovalContext", "additionalPermissions"] {
+            if !params[key].is_null() {
+                shown[key] = params[key].clone();
+            }
+        }
+        let summary = if host.is_some() {
             "Allow this Codex network request?"
         } else if params["additionalPermissions"]["network"]["enabled"] == true {
             "Allow this Codex command to use the network once?"
         } else {
             "Allow this Codex command outside its sandbox once?"
+        };
+        let call = Call {
+            name: "bash",
+            input: json!({"command":command,"path":cwd}),
+            summary: summary.to_owned(),
+            shown,
+        };
+        allowed(call, self.asking(), &self.cwd, waiting).is_ok()
+    }
+
+    fn approve_edit(&self, params: &Value, item: Option<&Value>, waiting: &AtomicBool) -> bool {
+        let changes = item.map(|item| &item["changes"]);
+        let paths: Vec<&str> = changes
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|change| change["path"].as_str())
+            .collect();
+        let Some(first) = paths.first() else {
+            return false;
+        };
+        let call = Call {
+            name: "edit",
+            input: json!({"path":first}),
+            summary: format!("edit: {}", paths.join(", ")),
+            shown: json!({"path":paths.join(", "),"reason":params["reason"]}),
+        };
+        allowed(call, self.asking(), &self.cwd, waiting).is_ok()
+    }
+
+    /// Codex runs what is harmless in its sandbox. What it asks about needs the user.
+    fn asking(&self) -> Mode {
+        match self.mode {
+            Mode::Edits | Mode::Auto => Mode::Ask,
+            mode => mode,
         }
-        .into(),
-        input_preview: redact_secrets(&preview.to_string()),
-        input_json: input.to_string(),
-    })
+    }
 }

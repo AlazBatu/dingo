@@ -2106,6 +2106,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         "skills": skills,
         "souls": souls,
         "permission_modes": ["auto", "ask", "read-only"],
+        "provider_modes": dingo_core::provider_modes::overview(data_dir),
         "effort_levels": ["low", "medium", "high", "xhigh"],
         "key_store": key_store(),
     })
@@ -4998,6 +4999,19 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
             return (500, json_error(&err));
         }
         applied.push("permission_mode");
+    }
+
+    if let Some(choice) = val.get("provider_mode") {
+        let cli = choice["provider"]
+            .as_str()
+            .and_then(|name| name.parse().ok());
+        let (Some(cli), Some(mode)) = (cli, choice["mode"].as_str()) else {
+            return (400, json_error("invalid provider_mode"));
+        };
+        if let Err(err) = dingo_core::provider_modes::save(data_dir, cli, mode) {
+            return (400, json_error(&err.to_string()));
+        }
+        applied.push("provider_mode");
     }
 
     if val.get("effort").is_some() {

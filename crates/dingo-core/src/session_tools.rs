@@ -49,75 +49,6 @@ pub(crate) fn register_browser(ctx: &ToolRunContext, cwd: &Path) -> Option<Regis
     register_scoped(ctx, cwd, "browser-")
 }
 
-/// Prefix of a scope that only answers the permission questions of an external CLI.
-const APPROVAL_SCOPE: &str = "approve-";
-
-/// Name of the one tool in that scope.
-pub const APPROVAL_TOOL: &str = "approve";
-
-/// For a CLI that asks somebody else before a call its own rules do not cover.
-pub(crate) fn register_approvals(ctx: &ToolRunContext, cwd: &Path) -> Option<Registration> {
-    ctx.approval_handler.as_ref()?;
-    if ctx.read_only || ctx.permission_policy.mode == PermissionMode::ReadOnly {
-        return None;
-    }
-    register_scoped(ctx, cwd, APPROVAL_SCOPE)
-}
-
-pub fn is_approval_scope(id: &str) -> bool {
-    id.starts_with(APPROVAL_SCOPE)
-}
-
-pub fn approval_schemas() -> Value {
-    json!([{"name":APPROVAL_TOOL,"description":"Answers permission questions of the CLI. Not for the model.",
-        "inputSchema":{"type":"object","properties":{"tool_name":{"type":"string"},"input":{"type":"object"}},"required":["tool_name","input"]}}])
-}
-
-/// What Dingo calls a call of Claude Code, so that one policy covers every agent. A tool Dingo
-/// does not know keeps its name and counts as one that always asks.
-fn from_claude(name: &str, input: &Value) -> (String, Value) {
-    let path = ["file_path", "notebook_path", "path"]
-        .iter()
-        .find_map(|key| input[*key].as_str());
-    let name = match name {
-        "Bash" => return ("bash".into(), json!({"command": input["command"]})),
-        "Read" | "NotebookRead" => "read",
-        "Grep" => "grep",
-        "Glob" | "LS" => "glob",
-        "Write" => "write",
-        "Edit" | "MultiEdit" | "NotebookEdit" => "edit",
-        "WebFetch" => return ("web_fetch".into(), json!({"url": input["url"]})),
-        _ => {
-            let Some((server, tool)) = name
-                .strip_prefix("mcp__")
-                .and_then(|rest| rest.split_once("__"))
-            else {
-                return (name.to_owned(), input.clone());
-            };
-            // The model has no use for the tool that answers for the user.
-            if server == "dingo_approval" {
-                return (name.to_owned(), input.clone());
-            }
-            let call = json!({"server": server, "tool": tool, "arguments": input});
-            return ("mcp_call_tool".into(), call);
-        }
-    };
-    let input = path.map_or_else(|| input.clone(), |path| json!({ "path": path }));
-    (name.to_owned(), input)
-}
-
-/// Answers in the form that `--permission-prompt-tool` of Claude Code expects.
-fn answer_approval(ctx: &ToolRunContext, cwd: &Path, args: &Value) -> Result<String, String> {
-    let asked = args["tool_name"].as_str().ok_or("missing tool_name")?;
-    let input = &args["input"];
-    let (name, checked) = from_claude(asked, input);
-    let answer = match tools::check_call(ctx, cwd, &name, &checked) {
-        Ok(()) => json!({"behavior": "allow", "updatedInput": input}),
-        Err(reason) => json!({"behavior": "deny", "message": reason}),
-    };
-    Ok(answer.to_string())
-}
-
 fn register_scoped(ctx: &ToolRunContext, cwd: &Path, prefix: &str) -> Option<Registration> {
     let id = format!("{prefix}{}", uuid::Uuid::new_v4());
     sessions().lock().ok()?.insert(
@@ -358,9 +289,7 @@ pub(crate) fn call(
         .cloned()
         .ok_or("Dingo turn has ended")?;
     let mut ctx = session.ctx.clone();
-    let approval = is_approval_scope(id);
-    if !approval
-        && ctx.max_tool_calls > 0
+    if ctx.max_tool_calls > 0
         && session
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -368,11 +297,7 @@ pub(crate) fn call(
     {
         return Err("Dingo tool budget exhausted".into());
     }
-    let (tool, input) = if approval {
-        (APPROVAL_TOOL, Value::Null)
-    } else {
-        operation(name, args)?
-    };
+    let (tool, input) = operation(name, args)?;
     let chat = chat_tool(tool).is_some();
     // These only write what the user is asked or told, so a planning agent may use them too.
     let decision = crate::store::decisions::TOOLS.contains(&tool);
@@ -403,9 +328,6 @@ pub(crate) fn call(
         {
             ctx.permission_policy.disabled_tools.push(disabled.clone());
         }
-    }
-    if approval {
-        return answer_approval(&ctx, &session.cwd, args);
     }
     if name == "project_tests" {
         if !session.cwd.join("Cargo.toml").is_file() {

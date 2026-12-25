@@ -50,7 +50,7 @@ ask '{"method":"item/commandExecution/requestApproval","id":20,"params":{"thread
 ask '{"method":"item/commandExecution/requestApproval","id":21,"params":{"threadId":"session-1","turnId":"wrong","itemId":"4","command":"docker ps"}}' '"id":21' '"decision":"decline"'
 ask '{"method":"item/commandExecution/requestApproval","id":22,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"5","networkApprovalContext":{"host":"localhost","protocol":"http","port":8080}}}' '"id":22' '"decision":"accept"'
 ask '{"method":"item/commandExecution/requestApproval","id":23,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"6","command":"docker ps","availableDecisions":["acceptForSession","decline"]}}' '"id":23' '"decision":"decline"'
-ask '{"method":"item/permissions/requestApproval","id":24,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"7","permissions":{"network":{"enabled":true}}}}' '"id":24' '"permissions":{}'
+ask '{"method":"item/permissions/requestApproval","id":24,"params":{"threadId":"session-1","turnId":"turn-1","itemId":"7","permissions":{"network":{"enabled":true}}}}' '"id":24' '"permissions":{"network":{"enabled":true}}'
 echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"session-1","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":20,"cachedInputTokens":5,"outputTokens":3}}}}'
 echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"2","type":"commandExecution","command":"curl http://localhost:8080","status":"declined"}}}'
 echo '{"method":"item/completed","params":{"threadId":"session-1","turnId":"turn-1","item":{"id":"out","type":"agentMessage","text":"done"}}}'
@@ -72,6 +72,10 @@ fn for_this_system(script: &str) -> String {
             r#"check "$msg" '"sandbox":"workspace-write"'"#,
             r#"check "$*" 'default_permissions="dingo-run"'; check "$*" ':workspace'
 case "$msg" in *'"sandbox"'*) echo "replaces the profile" >&2; exit 2 ;; esac"#,
+        )
+        .replace(
+            r#"check "$msg" '"sandbox":"read-only"'"#,
+            r#"check "$*" ':read-only'"#,
         )
         .replace(
             r#""model":"test-model"}}"#,
@@ -170,7 +174,7 @@ fn writable_codex_turn_round_trips_each_decision_on_start_and_resume() {
         })
         .unwrap();
         let list = approvals.lock().unwrap();
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 4);
         assert!(events.iter().any(|e| matches!(
             e,
             AgentEvent::Usage {
@@ -212,17 +216,27 @@ fn cancellation_while_awaiting_approval_ends_the_turn() {
 }
 
 #[test]
-fn read_only_turn_cannot_request_escalation() {
-    let script = r#"#!/bin/sh
-set -eu
-case "$*" in *exec\ --json\ --sandbox\ read-only*) ;; *) exit 2 ;; esac
-echo '{"type":"turn.completed"}'
-"#;
-    let events = run_mock(script, None, true, Arc::default(), |_| {
+fn a_read_only_turn_gets_no_more_than_reading() {
+    let script = SERVER
+        .replace("check \"$*\" \"mcp_servers.dingo_session\"\n", "")
+        .replace("workspace-write", "read-only")
+        .replace(
+            r#"'"id":"a"' '"decision":"accept"'"#,
+            r#"'"id":"a"' '"decision":"decline"'"#,
+        )
+        .replace(
+            r#"'"id":22' '"decision":"accept"'"#,
+            r#"'"id":22' '"decision":"decline"'"#,
+        )
+        .replace(
+            r#"'"id":24' '"permissions":{"network":{"enabled":true}}'"#,
+            r#"'"id":24' '"permissions":{}'"#,
+        )
+        .replace("docker ps", "make deploy");
+    run_mock(&script, None, true, Arc::default(), |_| {
         panic!("unexpected approval")
     })
     .unwrap();
-    assert!(matches!(events.as_slice(), [AgentEvent::Completed { .. }]));
 }
 
 #[test]
@@ -235,7 +249,10 @@ fn unexpected_eof_is_not_a_successful_turn() {
         |_| false,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("before turn/completed"), "{err}");
+    assert!(
+        err.to_string().contains("in the middle of its turn"),
+        "{err}"
+    );
 }
 
 /// An older Codex skips a profile it does not know, and its commands could reach the database.
@@ -247,8 +264,5 @@ fn a_codex_that_does_not_use_the_profile_does_not_start() {
         "test-model\",\"activePermissionProfile\":null}}",
     );
     let err = run_mock(&without, None, false, Arc::default(), |_| true).unwrap_err();
-    assert!(err.to_string().contains("Update it"), "{err}");
-    let old = "#!/bin/sh\necho \"unexpected argument '-P'\" >&2\nexit 2\n";
-    let err = run_mock(old, None, true, Arc::default(), |_| true).unwrap_err();
     assert!(err.to_string().contains("Update it"), "{err}");
 }

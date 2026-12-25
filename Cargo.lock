@@ -520,6 +520,7 @@ dependencies = [
 name = "dingo-core"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "globset",
  "ignore",
  "libc",

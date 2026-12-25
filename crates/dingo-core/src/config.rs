@@ -1399,9 +1399,8 @@ pub struct DefaultsConfig {
     pub sandbox_extra_writable: Vec<String>,
     #[serde(default)]
     pub sandbox_network: SandboxNetwork,
-    /// Explicit Solo escape hatch for Alpha: when true, the
-    /// delegate-only write lock is disabled and Alpha may edit files directly.
-    #[serde(default)]
+    /// Whether Alpha works itself too. When off it only hands out work and reads.
+    #[serde(default = "default_alpha_solo")]
     pub alpha_solo: bool,
 }
 
@@ -1424,9 +1423,13 @@ impl Default for DefaultsConfig {
             sandbox: SandboxMode::Off,
             sandbox_extra_writable: Vec::new(),
             sandbox_network: SandboxNetwork::default(),
-            alpha_solo: false,
+            alpha_solo: default_alpha_solo(),
         }
     }
+}
+
+const fn default_alpha_solo() -> bool {
+    true
 }
 
 impl DefaultsConfig {
@@ -1626,7 +1629,7 @@ impl Safety {
     /// - `sandbox`: the stricter mode wins (`off` < `workspace_write` < `read_only`).
     /// - `sandbox_network`: `deny` wins.
     /// - `sandbox_extra_writable`: may only drop the user's own entries, never add paths.
-    /// - `alpha_solo`: may turn Solo mode off, never on.
+    /// - `alpha_solo`: may switch off that Alpha works itself, never on.
     /// - `[hooks]` `post_edit`, `on_finish`, `diagnostics`: ignored, since they run commands.
     fn tighten(&mut self, layer: &SafetyLayer) {
         fn rank(mode: SandboxMode) -> u8 {
@@ -3151,7 +3154,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let data = TempDirGuard::new("dingo-cfg-data");
         write_config(
             &home.0,
-            "[defaults]\nsandbox = \"workspace_write\"\nsandbox_network = \"deny\"\nsandbox_extra_writable = [\"/user/cache\"]\n",
+            "[defaults]\nsandbox = \"workspace_write\"\nsandbox_network = \"deny\"\nsandbox_extra_writable = [\"/user/cache\"]\nalpha_solo = false\n",
         );
         write_config(
             &project.0,

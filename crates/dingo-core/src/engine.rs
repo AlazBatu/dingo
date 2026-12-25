@@ -726,25 +726,9 @@ pub(crate) fn is_direct_role(role: &str) -> bool {
 /// role boundary survives restarts and context compaction.
 pub const ALPHA_DELEGATE_ONLY_LOCK: &str = "Role: Alpha — delegate-only";
 
-/// Explicit Solo escape hatch via env (`DINGO_ALPHA_SOLO=1|true|yes|on`).
-pub fn alpha_solo_env_enabled(raw: Option<&str>) -> bool {
-    raw.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-/// Solo mode from project config or environment.
-pub fn alpha_solo_enabled(config: &ProjectConfig) -> bool {
-    config.defaults.alpha_solo
-        || alpha_solo_env_enabled(std::env::var("DINGO_ALPHA_SOLO").ok().as_deref())
-}
-
-/// Alpha runs are delegate-only unless Solo was explicitly enabled.
+/// Whether Alpha only hands out work in this project, because the user switched its own work off.
 pub fn alpha_delegate_only_for(role: &str, config: &ProjectConfig) -> bool {
-    crate::role_id_for_name(role) == "alpha" && !alpha_solo_enabled(config)
+    crate::role_id_for_name(role) == "alpha" && !config.defaults.alpha_solo
 }
 
 /// Prepends the fixed delegate-only lock once.
@@ -2077,11 +2061,18 @@ pub fn build_effective_role_instructions(
     )
 }
 
+/// How Alpha shares work when it may do some of it.
+const ALPHA_WORKS: &str = "- You have the full tools of your CLI. Do the work yourself when it takes a few steps: look things up, run commands, answer questions, change a few files, check the result. Do not start a subagent for such work.\n\
+- Start Hunter with `spawn_subagent` when the work is large, takes long, or splits into independent parts, so that the user can go on talking to you. When something you began turns out large, tell Hunter what you found and did, and let it finish. Do what the user says when they name who should do it.\n\
+- Hunter works in a copy made from the last commit. It does not see changes that are not committed, yours included. Finish what builds on those yourself.\n";
+
+const ALPHA_DELEGATES: &str = "- Delegate-only: the user switched off your own work in this project, so you cannot edit files. Answer questions yourself, and hand every change to one agent, or to several for independent parts.\n";
+
 /// What Alpha cannot find out by itself: which Dingo it runs in, and what its workers have that it
 /// has not. Without this it looks for the answer in source code, which may be of another version.
 fn about_this_dingo(data_dir: Option<&Path>) -> String {
     let browser = match data_dir.map(crate::browser::readiness) {
-        Some(crate::browser::Readiness::Ready) => "Browser testing is on. Hunter has a `browser` tool that opens pages of this project and pages on this computer (localhost), tries them out and shows the user pictures. You do not have it, so delegate such work to Hunter. It opens no sites on the internet: give the user a link to those.",
+        Some(crate::browser::Readiness::Ready) => "Browser testing is on. The `browser` tool opens pages of this project and pages on this computer (localhost), tries them out and shows the user pictures. It opens no sites on the internet: give the user a link to those.",
         Some(crate::browser::Readiness::Off) => "Browser testing is off, so no agent can open a page. When the user turns it on in Settings, agents open pages of this project and pages on this computer (localhost), but never sites on the internet: give the user a link to those.",
         _ => "This computer has no browser for agents, so no agent can open a page: give the user a link.",
     };
@@ -2107,20 +2098,29 @@ pub fn build_effective_role_instructions_with_data_dir(
     let canonical_role = crate::role_id_for_name(role_name);
     if canonical_role == "alpha" {
         let display = crate::role_display_name(&canonical_role);
+        let config = match data_dir {
+            Some(data_dir) => ProjectConfig::load_for_run(project_root, data_dir),
+            None => ProjectConfig::default(),
+        };
+        let own_work = if alpha_delegate_only_for(&canonical_role, &config) {
+            ALPHA_DELEGATES
+        } else {
+            ALPHA_WORKS
+        };
         out.push_str(&format!(
             "You are Dingo's Main {display} inside this repository.\n\
-             - Delegate-only lock: edit/write/patch and file-mutation tools are disabled by default; when shell is available you may use `git status` or `dingo` CLI commands, and inside external CLIs with `dingo_session` MCP the shell may be disabled. Use Solo mode only when the user explicitly asks for it (`[defaults].alpha_solo = true` in `.dingo/config.toml` or `DINGO_ALPHA_SOLO=1`).\n\
+{own_work}\
              - For questions, architecture discussion, or planning, answer directly in chat.\n\
              - **Persistent Bots vs Temporary Subagents:** Persistent bots (`Alpha`, `Hunter`, `Scout`, `Watchdog`, or custom bots) have durable profiles, instructions, skills, and memory — inspect or manage them with `list_bots`, `save_bot` and `delete_bot` (never claim you lack bot tools if they appear in your tool list). Temporary subagents are one-off task agents spawned under this session with `spawn_subagent`.\n\
              - Inspect active or past Dingo sessions and their logs safely via `list_runs`, `read_run_logs`, `memory_search`, `memory_get`, and `session_search` — never glob `$HOME`, `~/Library`, or `~/.local` to search for Dingo data.\n\
              - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `security`).\n\
              - Use `todo_write` / `todo_read` to track multi-step session checklists (`pending`, `in_progress`, `completed`).\n\
              - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline, and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
-             - Handle analysis and simple questions directly. Delegate implementation to one agent by default, using parallel agents only for independent work. Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n\
+             - Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n\
              - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--worker` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
              - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; pass `isolated: true` only for parallel competing experiments.\n\
-             - Always delegate subagents through `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID` (never an internal hidden CLI subagent/task tool) so Dingo tracks them live.\n\
+             - The user can follow the subagents you start with `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID`, and review what they change. A subagent tool of your own CLI is fine for looking something up.\n\
              - Always respond exclusively in the user's language (for example, pure Turkish when the user writes Turkish); never mix Chinese or other unrelated languages into replies.\n\
              - Pack terminology: always refer to the built-in Pack roles and bots solely by their Pack names (`Alpha`, `Hunter`, `Scout`, `Watchdog`).\n\
              - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat.\n\
@@ -3798,9 +3798,9 @@ pub fn continue_run(
         .transpose()?;
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
     // The first subagent creates the session's worktree, so a lead moves there with its next
-    // turn. It writes nothing itself, and Codex takes a thread along to another directory.
+    // turn. Codex takes a thread along to another directory.
     let moves_with_its_session = run.worker == CliKind::Codex
-        && alpha_delegate_only_for(&run.role_name, &config)
+        && crate::role_id_for_name(&run.role_name) == "alpha"
         && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
     if !moves_with_its_session {
         reset_session_when_exec_dir_changes(
@@ -6421,36 +6421,17 @@ mod tests {
         assert!(text.contains("Role routing is enforced for every delegation"));
         assert!(!text.contains("map it to `--worker`"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
-        assert!(text.contains("Delegate-only lock"));
-        assert!(text.contains("DINGO_ALPHA_SOLO=1"));
+        assert!(text.contains("Do the work yourself when it takes a few steps"));
     }
 
     #[test]
-    fn alpha_delegate_only_defaults_on_and_solo_escape_disables_it() {
-        let mut config = ProjectConfig::default();
-        assert!(!config.defaults.alpha_solo);
+    fn alpha_works_itself_unless_the_user_switched_that_off() {
+        let config = ProjectConfig::default();
+        assert!(!alpha_delegate_only_for("orchestrator", &config));
+        let toml = "[defaults]\nalpha_solo = false\n";
+        let config = ProjectConfig::from_toml_str(toml).expect("parse alpha_solo");
         assert!(alpha_delegate_only_for("orchestrator", &config));
         assert!(!alpha_delegate_only_for("worker", &config));
-        assert!(!alpha_delegate_only_for("planner", &config));
-
-        let toml = "[defaults]\nalpha_solo = true\n";
-        let parsed = ProjectConfig::from_toml_str(toml).expect("parse alpha_solo");
-        assert!(parsed.defaults.alpha_solo);
-        assert!(!alpha_delegate_only_for("orchestrator", &parsed));
-
-        config.defaults.alpha_solo = true;
-        assert!(!alpha_delegate_only_for("orchestrator", &config));
-    }
-
-    #[test]
-    fn alpha_solo_env_values_parse_explicitly() {
-        for value in ["1", "true", "TRUE", "yes", "on", " On "] {
-            assert!(alpha_solo_env_enabled(Some(value)), "{value}");
-        }
-        for value in ["", "0", "false", "no", "off", "maybe"] {
-            assert!(!alpha_solo_env_enabled(Some(value)), "{value}");
-        }
-        assert!(!alpha_solo_env_enabled(None));
     }
 
     #[test]
@@ -8252,6 +8233,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         fs::write(
             &bin,
             r#"#!/bin/sh
+read -r start; read -r prompt
 cat <<'EOF'
 {"type":"system","subtype":"init","model":"claude-opus-5-5","session_id":"s1"}
 {"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":""}],"usage":{"input_tokens":3,"cache_creation_input_tokens":20000,"cache_read_input_tokens":0,"output_tokens":100}}}

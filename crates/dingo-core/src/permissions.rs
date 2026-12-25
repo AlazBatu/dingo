@@ -705,7 +705,11 @@ pub(crate) fn unwrap_shell(command: &str) -> String {
 /// Computes the [`EffectClass`] for a tool invocation, applying the workspace-aware upgrade
 /// that turns a workspace file write into [`EffectClass::ExternalWrite`] when the target
 /// path escapes the workspace root.
-fn effect_class(tool_name: &str, input: &Value, workspace_root: Option<&Path>) -> EffectClass {
+pub(crate) fn effect_class(
+    tool_name: &str,
+    input: &Value,
+    workspace_root: Option<&Path>,
+) -> EffectClass {
     let mut effect = if tool_name == "bash" {
         match input.get("command").and_then(Value::as_str) {
             Some(command) => classify_shell_effect(command),
@@ -2483,7 +2487,9 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
         "read" | "grep" | "glob" | "repo_map" | "list_dir" | "load_skill" | "read_subagent"
         | "wait_subagent" | "read_board" | "list_bots" | "list_runs" | "read_run_logs"
         | "list_roles" | "list_workflows" | "todo_read" | "memory_search" | "memory_get"
-        | "session_search" | "diagnostics" | "web_fetch" | "mcp_list_tools" => EffectClass::Read,
+        | "session_search" | "diagnostics" | "web_fetch" | "web_search" | "mcp_list_tools" => {
+            EffectClass::Read
+        }
         // Workspace file writes (upgraded to ExternalWrite when outside the workspace).
         "write" | "edit" | "patch" | "multi_edit" | "apply_patch" => EffectClass::LocalWrite,
         // Opens only pages on this machine, in a profile of its own.
@@ -2880,8 +2886,8 @@ pub fn delegate_only_bash_check(
 
 fn delegate_deny_message(detail: &str) -> String {
     format!(
-        "{detail} is not allowed for Alpha in delegate-only mode; delegate it with 'dingo dispatch' \
-         or enable Solo mode ([defaults].alpha_solo = true / DINGO_ALPHA_SOLO=1)"
+        "{detail} is not allowed for Alpha in delegate-only mode; delegate it with 'dingo dispatch': \
+         the user switched off its own work here ([defaults].alpha_solo = false)"
     )
 }
 
@@ -3230,7 +3236,7 @@ pub fn actor_tool_denial(
     if is_file_mutation_tool_name(tool_name) {
         if actor.delegate_only || !actor.has(Capability::WriteWorkspace) {
             return Some(format!(
-                "tool '{tool_name}' is disabled for Alpha in delegate-only mode; delegate changes with spawn_subagent or dingo dispatch, or enable Solo mode ([defaults].alpha_solo = true / DINGO_ALPHA_SOLO=1)"
+                "tool '{tool_name}' is disabled for Alpha in delegate-only mode; delegate changes with spawn_subagent or dingo dispatch, the user switched off its own work here ([defaults].alpha_solo = false)"
             ));
         }
         if !actor.has(Capability::Admin) {
@@ -4338,7 +4344,7 @@ mod tests {
         // The actionable error names the escape hatches.
         let err = delegate_only_bash_check(&policy, &dir, "rm -rf ./target").unwrap_err();
         assert!(err.contains("dingo dispatch"), "{err}");
-        assert!(err.contains("Solo mode"), "{err}");
+        assert!(err.contains("alpha_solo"), "{err}");
     }
 
     #[test]
