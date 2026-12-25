@@ -4388,6 +4388,67 @@ def check_pack_menu(page):
     posts.clear()
 
 
+def check_claude_steps(page):
+    """A result ends its own step, a long row stays inside the chat, and a refusal is one step."""
+    get = page.locator
+    run = session("Vega-2", "Check the queue", "running")
+    saved_events = list(events)
+    at = NOW - 60000
+
+    def put(kind, ms, role="alpha", **fields):
+        events.append(dict(seq=len(events) + 1, role=role, event=dict(type=kind, **fields), created_at_ms=at + ms))
+
+    runs.append(run)
+    events.clear()
+    # Sessions up to 0.2.0 stored the ID of the call as the name of the result.
+    put("tool_call", 1000, name="Read", input=dict(file_path="/work/dingo/src/a.rs"))
+    put("tool_call", 1100, name="Grep", input=dict(pattern="queue"))
+    put("tool_result", 1500, name="toolu_01WPXRBJBJRpWS6UU7FfJLnR", output="ok", is_error=False)
+    put("tool_result", 1600, name="toolu_01SdA2usEMU1ZCavvGPTZixp", output="ok", is_error=False)
+    put("text_delta", 2000, text="I read the queue.")
+    # This turn was cut off in the middle of a step.
+    put("tool_call", 3000, name="Read", input=dict(file_path="/work/dingo/src/cut.rs"))
+    put("completed", 3100, summary="")
+    put("text_delta", 3200, role="user", text="Go on")
+    put("started", 3300, cli="claude", model="")
+    long_name = "mcp__plane__" + "retrieve_workitem_with_every_relation_" * 5
+    put("tool_call", 4000, name=long_name, input={})
+    put("tool_result", 4100, name=long_name, output="ok", is_error=False)
+    put("tool_call", 4200, name="Bash", input=dict(command="cat /etc/sudoers"))
+    put("tool_result", 4300, name="toolu_01TtEVn36A8r2ZhUoGepHN45", output="cat: /etc/sudoers: Permission denied", is_error=True)
+    put("text_delta", 5000, text="That file is closed, so I went on without it.")
+    try:
+        page.set_viewport_size(SMALLEST_WINDOW)
+        page.reload()
+        timeline = get("#timeline")
+        expect(timeline).to_contain_text("went on without it")
+        expect(timeline).not_to_contain_text("toolu_")
+        work = get("#timeline .activity")
+        expect(work.first.locator(".lbl").first).to_have_text("Explored 1 file, 1 search")
+        expect(get("#timeline :is(.activity, .step) > .row-head > .spin")).to_have_count(0)
+        assert get("#chat-scroll").evaluate("n => n.scrollWidth <= n.clientWidth"), "a long row widens the chat"
+        # The run went on, so there is no error card. The step says what happened.
+        expect(get("#timeline .err-card")).to_have_count(0)
+        last = work.last
+        expect(last.locator(".end").first).to_have_text("1 error")
+        # The buttons of the message below take the place of the count.
+        get("#timeline .msg-assistant").last.hover()
+        expect(last.locator(".end").first).to_be_hidden()
+        page.mouse.move(0, 0)
+        expect(last.locator(".end").first).to_be_visible()
+        last.locator(".row-head").first.click()
+        refused = last.locator(".step.err")
+        expect(refused).to_contain_text("Refused")
+        refused.locator(".row-head").click()
+        expect(refused).to_contain_text("Access was refused.")
+        expect(refused.locator(".io-pre.out")).to_contain_text("Permission denied")
+    finally:
+        runs.remove(run)
+        events[:] = saved_events
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.reload()
+
+
 def check_thinking_and_titles(page):
     """Thinking streams, folds to one line, and says so when a provider keeps it private."""
     get = page.locator
@@ -5021,6 +5082,7 @@ def test_workspace():
         check_onboarding_wizard(page)
         check_desktop_welcome_and_composer(page)
         check_first_run_with_little(page)
+        check_claude_steps(page)
         check_thinking_and_titles(page)
         assert not errors, errors
         browser.close()
