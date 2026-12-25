@@ -507,7 +507,8 @@ pub fn try_wrap_command_with_denied_exec(
 // must not inherit the daemon's access to SQLite. Keep the daemon itself outside
 // Seatbelt so its scoped session tools can still perform authorized operations.
 ///
-/// macOS cannot start a sandbox inside another one, so a CLI under this guard cannot use its own.
+/// macOS cannot start a sandbox inside another one. Codex starts one for every command, so it is
+/// not wrapped but gets the same limits as a profile of its own: [`codex_profile`].
 pub(crate) fn needs_database_guard() -> bool {
     cfg!(target_os = "macos") && crate::tools::current_run_context().is_some()
 }
@@ -728,28 +729,14 @@ pub fn landlock_writable_paths(
     paths
 }
 
-fn cli_name(binary: &str) -> String {
-    Path::new(binary)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(binary)
-        .to_ascii_lowercase()
-}
-
-fn is_codex(binary: &str) -> bool {
-    cli_name(binary) == "codex"
-}
-
 /// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
 /// need write access to when running inside an OS sandbox.
 pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
-    if is_codex(binary) {
-        return [codex_home(home), home.join(".config/codex")]
-            .into_iter()
-            .filter(|path| path.exists())
-            .collect();
-    }
-    let base = cli_name(binary);
+    let base = Path::new(binary)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(binary)
+        .to_ascii_lowercase();
     let rels: &[&str] = match base.as_str() {
         "claude" => &[".claude", ".claude.json", ".config/claude", ".cache/claude"],
         "opencode" => &[
@@ -763,6 +750,7 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
             ".cache/antigravity",
             "Library/Application Support/Antigravity",
         ],
+        "codex" => &[".codex", ".config/codex"],
         "gemini" => &[".gemini", ".config/gemini"],
         _ => &[],
     };
@@ -772,47 +760,62 @@ pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What makes Codex run commands, load instructions or trust a folder in later sessions. Codex
-/// keeps it next to the state it has to write, and its commands share its sandbox.
+/// Name of the permission profile that Dingo defines for Codex.
+pub(crate) const CODEX_PROFILE: &str = "dingo-run";
+
+/// The `-c` values that make Codex on macOS run its commands in a sandbox of its own that also
+/// keeps them away from Dingo's database. Without network, the profile closes Dingo's socket
+/// too, and like every profile of Codex it protects `.git` and Codex's settings.
 #[cfg(target_os = "macos")]
-fn codex_settings(home: &Path) -> Vec<PathBuf> {
-    let dir = codex_home(home);
-    [
-        "config.toml",
-        "AGENTS.md",
-        "AGENTS.override.md",
-        "hooks.json",
-        "prompts",
-        "rules",
-    ]
-    .iter()
-    .map(|name| dir.join(name))
-    .collect()
-}
-
-fn codex_home(home: &Path) -> PathBuf {
-    std::env::var_os("CODEX_HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| home.join(".codex"), PathBuf::from)
-}
-
-/// Installs, until the guard is dropped, the sandbox for a Codex that has to leave out its own:
-/// the one the user chose for Dingo, but never none.
-pub(crate) fn enter_codex_sandbox(data_dir: &Path, may_write: bool) -> SandboxGuard {
-    let mut cfg = global_sandbox();
-    if !may_write {
-        cfg.mode = SandboxMode::ReadOnly;
-    } else if cfg.mode == SandboxMode::Off {
-        cfg.mode = SandboxMode::WorkspaceWrite;
+pub(crate) fn codex_profile(
+    data_dir: &Path,
+    may_write: bool,
+    build_cache: Option<PathBuf>,
+) -> Result<[String; 2], String> {
+    let cfg = global_sandbox();
+    let may_write = may_write && cfg.mode != SandboxMode::ReadOnly;
+    let mut files = std::collections::BTreeMap::new();
+    if may_write {
         let home = crate::config::user_home_dir().unwrap_or_default();
-        cfg.extra_writable
-            .extend(extra_writable_paths(&home, data_dir, &[], cfg.mode));
+        let caches = extra_writable_paths(&home, data_dir, &[], SandboxMode::WorkspaceWrite);
+        let build_cache = build_cache.or_else(env_cargo_target_dir);
+        for path in cfg.extra_writable.iter().chain(&caches).chain(&build_cache) {
+            files.insert(canonicalize(path), "write");
+        }
     }
-    enter_sandbox(cfg.mode, cfg.extra_writable, cfg.network)
+    for path in database_files(data_dir)? {
+        files.insert(path, "deny");
+    }
+    let mut table = toml::Table::new();
+    for (path, access) in files {
+        let path = path
+            .to_str()
+            .ok_or("cannot name a path in the profile for Codex")?;
+        table.insert(path.to_owned(), access.into());
+    }
+    let mut network = toml::Table::new();
+    network.insert("enabled".to_owned(), false.into());
+    let mut profile = toml::Table::new();
+    let base = if may_write {
+        ":workspace"
+    } else {
+        ":read-only"
+    };
+    profile.insert("extends".to_owned(), base.into());
+    profile.insert("filesystem".to_owned(), table.into());
+    profile.insert("network".to_owned(), network.into());
+    Ok([
+        format!("default_permissions={}", toml::Value::from(CODEX_PROFILE)),
+        format!(
+            "permissions.{CODEX_PROFILE}={}",
+            toml::Value::Table(profile)
+        ),
+    ])
 }
 
 /// Wraps an external CLI `Command` (such as `claude`, `opencode`, `agy`) in the OS sandbox
-/// (including mandatory macOS database isolation during runs), preserving network access, working directory, environment
+/// (including mandatory macOS database isolation during runs, except around Codex, which gets
+/// [`codex_profile`]), preserving network access, working directory, environment
 /// variables, and stdio piping while confining filesystem writes to `workspace_root`,
 /// `extra_writable`, and the vendor CLI's own state directories.
 pub fn sandbox_external_cli_command(
@@ -824,40 +827,31 @@ pub fn sandbox_external_cli_command(
     if cfg.mode == SandboxMode::Off && !needs_database_guard() {
         return Ok(cmd);
     }
+    let own_profile = std::ffi::OsString::from(format!("default_permissions=\"{CODEX_PROFILE}\""));
+    if cfg!(target_os = "macos") && cmd.get_args().any(|arg| arg == own_profile) {
+        return Ok(cmd);
+    }
     ensure_sandbox_supported(cfg.mode)?;
 
-    let home = crate::config::user_home_dir();
-    let state = home
-        .as_deref()
-        .map(|home| cli_state_writable_paths(home, binary))
-        .unwrap_or_default();
-    let mut mode = cfg.mode;
     let mut writable = cfg.extra_writable.clone();
-    let mut root = workspace_root;
-    if mode == SandboxMode::ReadOnly {
-        // The CLI itself still has to keep its session.
-        writable.clear();
-        if let Some(first) = state.first() {
-            mode = SandboxMode::WorkspaceWrite;
-            root = first;
-        }
-    } else if let Some(target) = command_env_cargo_target_dir(&cmd) {
+    if let Some(target) = command_env_cargo_target_dir(&cmd) {
         if !writable.contains(&target) {
             writable.push(target);
         }
     }
-    writable.extend(state.iter().cloned());
+    if let Some(home) = crate::config::user_home_dir() {
+        writable.extend(cli_state_writable_paths(&home, binary));
+    }
 
     let program = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let (wrapped_prog, mut wrapped_args) = try_wrap_command_with_denied_exec(
-        mode,
+    let (wrapped_prog, wrapped_args) = try_wrap_command_with_denied_exec(
+        cfg.mode,
         SandboxNetwork::Allow,
-        root,
+        workspace_root,
         &writable,
         &program,
         &args,
@@ -865,15 +859,6 @@ pub fn sandbox_external_cli_command(
     )?;
 
     if wrapped_prog != program {
-        #[cfg(target_os = "macos")]
-        if let Some(home) = home.as_deref().filter(|_| is_codex(binary)) {
-            for path in codex_settings(home) {
-                wrapped_args[1].push_str(&format!(
-                    "(deny file-write* (subpath \"{}\"))\n",
-                    escape_path_str(&canonicalize(&path).to_string_lossy())
-                ));
-            }
-        }
         let mut rebuilt = std::process::Command::new(wrapped_prog);
         rebuilt.args(wrapped_args);
         if let Some(dir) = cmd.get_current_dir() {
@@ -898,7 +883,7 @@ pub fn sandbox_external_cli_command(
         cmd = rebuilt;
     }
 
-    apply_process_sandbox(&mut cmd, mode, root, &writable);
+    apply_process_sandbox(&mut cmd, cfg.mode, workspace_root, &writable);
     Ok(cmd)
 }
 
@@ -1127,6 +1112,43 @@ mod linux_landlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_gets_a_profile_that_closes_the_database_and_the_network() {
+        let data = std::env::temp_dir().join(format!("dingo-profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let extra = data.join("extra \"quoted\"");
+        std::fs::create_dir_all(&extra).unwrap();
+        let profile = |mode, may_write| {
+            let _sandbox = enter_sandbox(mode, vec![extra.clone()], SandboxNetwork::Allow);
+            let text = codex_profile(&data, may_write, Some(data.join("target")))
+                .unwrap()
+                .join("\n");
+            let parsed: toml::Table = text.parse().unwrap();
+            assert_eq!(parsed["default_permissions"].as_str(), Some(CODEX_PROFILE));
+            parsed["permissions"][CODEX_PROFILE].clone()
+        };
+        let extra = canonicalize(&extra).to_str().unwrap().to_owned();
+        let writes = profile(SandboxMode::Off, true);
+        assert_eq!(writes["extends"].as_str(), Some(":workspace"));
+        assert_eq!(writes["network"]["enabled"].as_bool(), Some(false));
+        assert_eq!(writes["filesystem"][&extra].as_str(), Some("write"));
+        let target = data.join("target").to_str().unwrap().to_owned();
+        assert_eq!(writes["filesystem"][&target].as_str(), Some("write"));
+        for reads in [
+            profile(SandboxMode::Off, false),
+            profile(SandboxMode::ReadOnly, true),
+        ] {
+            assert_eq!(reads["extends"].as_str(), Some(":read-only"));
+            assert!(reads["filesystem"].get(&extra).is_none());
+            for file in database_files(&data).unwrap() {
+                let file = file.to_str().unwrap();
+                assert_eq!(reads["filesystem"][file].as_str(), Some("deny"), "{file}");
+            }
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn off_profile_is_permissive() {

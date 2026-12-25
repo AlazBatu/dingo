@@ -2225,23 +2225,29 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
 
     if is_daemon_running(&data_dir) {
         // The gate in front of this tool asked the user about the routing.
-        if let Some(parent) = parent_run_id.as_ref().filter(|_| !routing.is_default()) {
+        let allowed = parent_run_id.clone().filter(|_| !routing.is_default());
+        if let Some(parent) = &allowed {
             ALLOWED_ROUTINGS
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push((parent.clone(), routing.clone()));
         }
-        return spawn_via_daemon(
+        let started = spawn_via_daemon(
             &data_dir,
             &project_root,
             parent_run_id,
             role_name,
             prompt,
-            routing,
+            routing.clone(),
             no_review,
             isolated,
             wait,
         );
+        if let (Some(parent), Err(_)) = (&allowed, &started) {
+            // The answer was for this start, not for a later one.
+            take_allowed_routing(parent, &routing);
+        }
+        return started;
     }
 
     let config =

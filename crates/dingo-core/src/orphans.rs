@@ -17,36 +17,54 @@ impl Drop for Listed {
     }
 }
 
+/// Names the process and the Dingo that started it, each with its start time: a later process
+/// may get the number.
+fn entry(pid: u32) -> String {
+    let owner = std::process::id();
+    let started = crate::process::started_at;
+    format!("{}\n{owner}\n{}", started(pid), started(owner))
+}
+
+/// Whether the Dingo that listed the process still runs, such as `dingo run` in a terminal.
+fn has_owner(mut entry: std::str::Lines) -> bool {
+    let (Some(owner), Some(started)) = (entry.next(), entry.next()) else {
+        return false;
+    };
+    owner
+        .parse()
+        .is_ok_and(|owner| !started.is_empty() && crate::process::started_at(owner) == started)
+}
+
 /// Lists a process that leads its own group.
 pub(crate) fn list(data_dir: &Path, pid: u32) -> Listed {
     let path = folder(data_dir).join(pid.to_string());
     let listed = cfg!(unix)
         && pid > 1
         && std::fs::create_dir_all(folder(data_dir)).is_ok()
-        && std::fs::write(&path, crate::process::started_at(pid)).is_ok();
+        && std::fs::write(&path, entry(pid)).is_ok();
     Listed(listed.then_some(path))
 }
 
-/// Ends what an earlier daemon of this data directory left behind. Call it only when no other
-/// daemon runs.
+/// Ends what an earlier daemon of this data directory left behind.
 pub(crate) fn end_all(data_dir: &Path) {
-    for entry in std::fs::read_dir(folder(data_dir))
+    for file in std::fs::read_dir(folder(data_dir))
         .into_iter()
         .flatten()
         .flatten()
     {
-        let pid = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok());
-        let started = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        let started = lines.next().unwrap_or_default();
+        if has_owner(lines) {
+            continue;
+        }
+        let pid = file.file_name().to_str().and_then(|name| name.parse().ok());
         if let Some(pid) = pid.filter(|pid| *pid > 1) {
-            // A later process may have got the number.
             if !started.is_empty() && crate::process::started_at(pid) == started {
                 crate::process::kill_process_group_immediate(pid);
             }
         }
-        let _ = std::fs::remove_file(entry.path());
+        let _ = std::fs::remove_file(file.path());
     }
 }
 
@@ -68,18 +86,25 @@ mod tests {
     fn ends_what_was_left_behind_and_nothing_else() {
         let data = std::env::temp_dir().join(format!("dingo-orphans-{}", uuid::Uuid::new_v4()));
         let (mut left, mut done, mut reused) = (sleeper(), sleeper(), sleeper());
-        // The daemon that listed it was killed, so nothing dropped the entry.
-        std::mem::forget(list(&data, left.id()));
+        let mut owned = sleeper();
+        let _owned = list(&data, owned.id());
         drop(list(&data, done.id()));
-        std::fs::write(folder(&data).join(reused.id().to_string()), "another time").unwrap();
+        // Daemons that were killed listed these two.
+        let write = |child: &Child, started: String| {
+            let text = format!("{started}\n1999999\nThu Jan  1 00:00:00 1970");
+            std::fs::write(folder(&data).join(child.id().to_string()), text).unwrap();
+        };
+        write(&left, crate::process::started_at(left.id()));
+        write(&reused, "another time".to_owned());
 
         end_all(&data);
         assert!(!left.wait().unwrap().success());
         assert!(done.try_wait().unwrap().is_none());
         assert!(reused.try_wait().unwrap().is_none());
-        assert_eq!(std::fs::read_dir(folder(&data)).unwrap().count(), 0);
+        assert!(owned.try_wait().unwrap().is_none(), "its Dingo still runs");
+        assert_eq!(std::fs::read_dir(folder(&data)).unwrap().count(), 1);
 
-        for child in [&mut done, &mut reused] {
+        for child in [&mut done, &mut reused, &mut owned] {
             child.kill().unwrap();
             child.wait().unwrap();
         }

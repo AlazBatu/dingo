@@ -1590,6 +1590,42 @@ fn codex_session_config(
     )
 }
 
+/// `codex exec` does not say which profile it uses, so this runs a command in it first.
+#[cfg(target_os = "macos")]
+fn check_codex_profile(
+    binary: &str,
+    data_dir: &std::path::Path,
+    working_dir: &std::path::Path,
+) -> Result<(), AdapterError> {
+    let mut cmd = agent_command(binary)?;
+    for value in crate::sandbox::codex_profile(data_dir, false, None)
+        .map_err(AdapterError::ExecutionFailed)?
+    {
+        cmd.arg("-c").arg(value);
+    }
+    let output = cmd
+        .args([
+            "sandbox",
+            "-P",
+            crate::sandbox::CODEX_PROFILE,
+            "/usr/bin/true",
+        ])
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| AdapterError::SpawnFailed {
+            binary: binary.to_owned(),
+            source,
+        })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(AdapterError::ExecutionFailed(
+            codex_app::OLD_CODEX.to_owned(),
+        ))
+    }
+}
+
 impl CliAdapter for CodexAdapter {
     fn kind(&self) -> CliKind {
         CliKind::Codex
@@ -1623,15 +1659,23 @@ impl CliAdapter for CodexAdapter {
             .is_some_and(|c| cli_mode(c) == PermissionMode::ReadOnly);
 
         let delegate_only = ctx.as_ref().is_some_and(|c| c.actor.delegate_only);
-        let confined = crate::sandbox::needs_database_guard();
-        let _sandbox = ctx.as_ref().filter(|_| confined).map(|c| {
-            crate::sandbox::enter_codex_sandbox(&c.data_dir, !read_only && !delegate_only)
-        });
-
         let mut cmd = agent_command(self.binary())?;
         cmd.current_dir(&request.working_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        if let Some(context) = &ctx {
+            let may_write = !read_only && !delegate_only;
+            let build_cache = crate::workspace::shared_cargo_target_dir(
+                &context.project_root,
+                &request.working_dir,
+            );
+            for value in crate::sandbox::codex_profile(&context.data_dir, may_write, build_cache)
+                .map_err(AdapterError::ExecutionFailed)?
+            {
+                cmd.arg("-c").arg(value);
+            }
+        }
         let held_back = held_back_for_run(CliKind::Codex, &request.working_dir);
         set_codex_trust(&mut cmd, &request.working_dir, held_back.is_none());
         if let Some(text) = held_back.and_then(|_| codex_overrides(&request.working_dir)) {
@@ -1694,13 +1738,19 @@ impl CliAdapter for CodexAdapter {
                 prompt = format!("For delegation use the {DELEGATE_SESSION_SERVER} MCP tools spawn_subagent and read_subagent; the shell is read-only.\n\n{prompt}");
                 registration
             });
-        cmd.args(["exec", "--json", "--sandbox"]).arg(if confined {
-            "danger-full-access"
-        } else if read_only || delegate_only {
-            "read-only"
-        } else {
-            "workspace-write"
-        });
+        #[cfg(target_os = "macos")]
+        if let Some(context) = &ctx {
+            check_codex_profile(self.binary(), &context.data_dir, &request.working_dir)?;
+        }
+        cmd.args(["exec", "--json"]);
+        // This older setting would replace the profile from above.
+        if !crate::sandbox::needs_database_guard() {
+            cmd.arg("--sandbox").arg(if read_only || delegate_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            });
+        }
         if let Some(effort) = self.effort {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort=\"{}\"", effort.as_str()));

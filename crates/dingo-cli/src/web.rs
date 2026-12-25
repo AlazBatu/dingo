@@ -6450,7 +6450,14 @@ fn load_parsed_diff_and_review(
     let run = resolve_run_checked(data_dir, run_id)?;
     let (diff, base) = collect_run_diff(&run).map_err(|body| (500, body))?;
     let files = parse_unified_diff(&diff);
-    let mut state = load_diff_review(data_dir, &run.id).map_err(map_diff_review_io_err)?;
+    let mut state = match load_diff_review(data_dir, &run.id) {
+        Ok(state) => state,
+        // The next decision replaces a damaged file, which nobody can repair in the app.
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            DiffReviewState::new(run.id.clone())
+        }
+        Err(err) => return Err(map_diff_review_io_err(err)),
+    };
     state.settle(&files);
     Ok((files, state, base))
 }
@@ -6567,7 +6574,19 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
             if let Some(ref hid) = hunk_id {
                 state.hunk_decisions.insert(hid.clone(), dec);
             } else if let Some(ref fp) = file_path {
-                state.file_decisions.insert(fp.clone(), dec);
+                // As decisions about its parts, those the agent leaves alone keep theirs.
+                let hunks = files
+                    .iter()
+                    .filter(|f| f.path == *fp)
+                    .flat_map(|f| &f.hunks);
+                let ids: Vec<String> = hunks.map(|hunk| hunk.id.clone()).collect();
+                state.file_decisions.remove(fp);
+                if ids.is_empty() {
+                    state.file_decisions.insert(fp.clone(), dec);
+                }
+                for id in ids {
+                    state.hunk_decisions.insert(id, dec);
+                }
             }
         }
         if let Some(text) = comment {
@@ -9438,8 +9457,9 @@ mod tests {
         let post_file = raw_post(addr, &host, Some(&origin), &path, &approve_file);
         assert!(post_file.starts_with("HTTP/1.1 200 OK"), "{post_file}");
         let post_file_json = json_body(&post_file);
+        // Kept for each part, so that a change to one leaves the others decided.
         assert_eq!(
-            post_file_json["state"]["file_decisions"]["notes.txt"],
+            post_file_json["state"]["hunk_decisions"][&hunk_id],
             "approved"
         );
         assert_eq!(

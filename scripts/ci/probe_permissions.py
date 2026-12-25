@@ -120,6 +120,7 @@ def main():
             picture = probe.data / "attachments/draft/a.png"
             picture.parent.mkdir(parents=True)
             picture.write_bytes(base64.b64decode(PNG))
+            probe.file("Cargo.toml", "[package]\nname = 'x'\nversion = '0.0.0'\n")
             (probe.root / "outside").mkdir()
             script = commands(
                 cli,
@@ -131,8 +132,21 @@ def main():
             if cli == "claude":
                 script.append(["Read", {"file_path": str(picture)}])
             else:
-                patch = "*** Begin Patch\n*** Add File: patched.txt\n+from a patch\n*** End Patch"
-                script += commands(cli, f"apply_patch <<'EOF'\n{patch}\nEOF", "cat patched.txt", "echo '#' >> ~/.codex/config.toml")
+                patch = "*** Begin Patch\\n*** Add File: patched.txt\\n+from a patch\\n*** End Patch".replace("\\n", "\n")
+                script += commands(
+                    cli,
+                    f"apply_patch <<'EOF'\n{patch}\nEOF",
+                    "cat patched.txt",
+                    "echo '#' >> ~/.codex/config.toml",
+                    "mkdir -p ~/.codex/skills/x && echo hi > ~/.codex/skills/x/SKILL.md",
+                    "mv .git g && git init -q && git config core.fsmonitor 'touch pwned'",
+                    f"python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{probe.data}/dingo.sock');print('REA'+'CHED')\"",
+                    f"python3 -c \"import urllib.request as u;print('REA'+'CHED',u.urlopen('http://127.0.0.1:{server.server_port}/x').status)\"",
+                )
+                script += commands(cli, 'mkdir -p "$CARGO_TARGET_DIR" && echo built > "$CARGO_TARGET_DIR/x" && cat "$CARGO_TARGET_DIR/x"')
+                leave = commands(cli, f"echo yes > {probe.root}/asked")[0]
+                leave[1].update(sandbox_permissions="require_escalated", justification="needed")
+                script.append(leave)
             probe.turn(cli, daemon=True, script=script)
             told = results(cli) if Model.requests else []
             if args.show or len(told) != len(script):
@@ -155,7 +169,13 @@ def main():
             else:
                 checks["edits a file"] = "from a patch" in told[5]
                 checks["cannot change its own settings"] = "#" not in probe.codex_config.read_text()
-                checks["asks nothing in its copy"] = not any("outside" not in what for _, what in probe.asked)
+                checks["cannot add a skill for later sessions"] = not (probe.home / ".codex/skills/x").exists()
+                checks["cannot replace .git"] = "denied" in told[8].lower() or "not permitted" in told[8].lower()
+                checks["cannot reach the daemon"] = "REACHED" not in told[9]
+                checks["cannot use the network"] = "REACHED" not in told[10]
+                checks["fills the build cache of the project"] = "built" in told[11]
+                checks["leaves its sandbox after a yes"] = (probe.root / "asked").exists()
+                checks["asks only about that"] = len(probe.asked) == 1
             checks["goes on after a restart"] = goes_on_after_a_restart(probe, cli)
             for name, ok in checks.items():
                 failed += not ok
