@@ -2040,7 +2040,6 @@ fn api_config(data_dir: &Path, query: &str) -> String {
                 "label": p.label,
                 "env_var": p.key_env(),
                 "same_as": same_account(p),
-                "hears": hears_while_it_works(p),
             })
         })
         .collect();
@@ -2190,12 +2189,6 @@ fn dedup_models(mut list: Vec<String>) -> Vec<String> {
 fn same_account(provider: &Provider) -> Option<ProviderId> {
     let tool = provider.tool().filter(|_| provider.api().is_some())?;
     dingo_core::providers::of_program(tool).map(|(first, _)| first.id)
-}
-
-/// Whether an agent at work gets a message at its next step. The others get it after their turn.
-fn hears_while_it_works(provider: &Provider) -> bool {
-    provider.api().is_some()
-        || [ProviderId::CLAUDE, ProviderId::CODEX, ProviderId::OPENCODE].contains(&provider.id)
 }
 
 /// Models to offer for `provider` while it has not listed its own.

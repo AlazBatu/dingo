@@ -858,6 +858,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "memory_delete" => tool_memory_delete(working_dir, input),
             "session_search" => tool_session_search(working_dir, input),
             "diagnostics" => tool_diagnostics(working_dir, input),
+            "web_search" => tool_web_search(input),
             "web_fetch" => tool_web_fetch(input),
             crate::browser::TOOL => ctx
                 .as_ref()
@@ -3530,6 +3531,73 @@ fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String>
     Ok(text)
 }
 
+/// Exa's public search, which takes no key and which OpenCode uses as well. It gets the query
+/// and nothing else.
+const SEARCH_ADDRESS: &str = "https://mcp.exa.ai/mcp";
+
+fn tool_web_search(input: &Value) -> Result<String, String> {
+    let query = get_str(input, "query")?.trim();
+    if query.is_empty() {
+        return Err("missing non-empty 'query'".to_owned());
+    }
+    let address = std::env::var("DINGO_SEARCH_URL").unwrap_or_else(|_| SEARCH_ADDRESS.to_owned());
+    search_at(
+        &address,
+        query,
+        input["limit"].as_u64().unwrap_or(5).clamp(1, 10),
+    )
+}
+
+fn search_at(address: &str, query: &str, limit: u64) -> Result<String, String> {
+    let time = Duration::from_secs(30);
+    let failed = |why: String| {
+        format!("the search did not work: {why}. Use web_fetch if you know an address.")
+    };
+    let arguments = json!({"query":query,"objective":query,"numResults":limit});
+    let answer = crate::http::agent_builder(address, time, time)
+        .timeout(time)
+        .build()
+        .post(address)
+        .set("accept", "application/json, text/event-stream")
+        .send_json(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"web_search_exa","arguments":arguments
+            }}),
+        )
+        .map_err(|err| match err {
+            ureq::Error::Status(429, _) => {
+                failed("too many searches, try again in a minute".into())
+            }
+            err => failed(err.to_string()),
+        })?;
+    let mut text = String::new();
+    answer
+        .into_reader()
+        .take(MAX_FETCH_BYTES as u64)
+        .read_to_string(&mut text)
+        .map_err(|err| failed(err.to_string()))?;
+    // It comes as JSON or as an event of a stream.
+    let line = text.lines().find_map(|line| line.strip_prefix("data:"));
+    let answer: Value = serde_json::from_str(line.unwrap_or(&text).trim())
+        .map_err(|_| failed("the answer cannot be read".into()))?;
+    let result = &answer["result"];
+    let found: Vec<&str> = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    let found = found.join("\n");
+    if result["isError"] == true || answer["error"].is_object() {
+        let why = answer["error"]["message"].as_str().unwrap_or(&found);
+        return Err(failed(why.chars().take(300).collect()));
+    }
+    if found.trim().is_empty() {
+        return Ok("Nothing found. Try other words.".to_owned());
+    }
+    Ok(found)
+}
+
 fn tool_web_fetch(input: &Value) -> Result<String, String> {
     let url = get_str(input, "url")?.trim();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -4413,6 +4481,18 @@ pub fn tool_schemas() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "web_search",
+            "description": "Search the web. Returns the best pages with their address, date and the passages that matter. Read a page in full with web_fetch.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "What to look for, as a sentence that describes the ideal page." },
+                    "limit": { "type": "integer", "description": "How many pages, at most 10 (default 5)." }
+                },
+                "required": ["query"],
+            }
+        }),
+        json!({
             "name": "web_fetch",
             "description": "Fetch an http:// or https:// URL and return readable plain text (HTML tags stripped).",
             "input_schema": {
@@ -5106,6 +5186,21 @@ mod tests {
             .expect("read run")
             .expect("queued child record exists");
         assert_eq!(record.parent_run_id.as_deref(), Some("actor-run"));
+    }
+
+    #[test]
+    fn a_search_returns_the_pages_and_says_when_it_fails() {
+        let page = json!({"result":{"content":[{"type":"text","text":"Title: Dingo\nURL: https://example.com"}]}});
+        let (address, asked) = crate::native::tests::answer_once(&format!("data: {page}\n\n"));
+        let found = search_at(&address, "wild dogs", 3).expect("a page");
+        assert!(found.contains("https://example.com"), "{found}");
+        let asked = asked.join().unwrap();
+        assert!(asked.contains(r#""query":"wild dogs""#), "{asked}");
+        let wrong = json!({"error":{"message":"no such tool"}}).to_string();
+        let (address, asked) = crate::native::tests::answer_once(&wrong);
+        let failed = search_at(&address, "x", 3).unwrap_err();
+        asked.join().unwrap();
+        assert!(failed.contains("no such tool"), "{failed}");
     }
 
     #[test]

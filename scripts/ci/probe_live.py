@@ -240,9 +240,45 @@ def takes_a_message_while_it_works(base: Path, dingo: Path, links: dict, cli: st
         "hears it": any("ALSOTHIS" in request for request in model.seen),
         "is in the chat once": sum("ALSOTHIS" in str(p) for k, p in log) == 1,
     }
-    if cli != "agy":
-        checks["hears it in the same turn"] = in_turn
+    checks["hears it in the same turn"] = in_turn
     return cli, "steer", checks, [], seconds
+
+
+def stops_what_was_detached(base: Path, dingo: Path, links: dict, cli: str, show: bool):
+    """A program that an agent started with nohup ends when the user stops the session."""
+    model = type("M", (ModeModel,), {"script": [], "seen": [], "fetched": False})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    probe = Session(base, dingo, links, server.server_port, f"{cli}-detached")
+    probe.data.mkdir(exist_ok=True)
+    probe.write(probe.data / "provider-modes.json", {cli: "full" if cli != "opencode" else "auto"})
+    ticks = {name: probe.root.resolve() / name for name in ("shell", "node")}
+    loop = f"while true; do echo x >> {ticks['shell']}; sleep 0.3; done"
+    other = f"setInterval(() => require('fs').appendFileSync('{ticks['node']}', 'x'), 300)"
+    model.script = [shell(cli, f"nohup sh -c '{loop}' >/dev/null 2>&1 &"), shell(cli, f'nohup node -e "{other}" >/dev/null 2>&1 &')]
+    count = lambda: [len(path.read_text()) if path.exists() else 0 for path in ticks.values()]
+    with probe.serving():
+        probe.call("dispatch", "Start it", "--worker", cli, "--no-review", "--json", "--wait")
+        with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
+            run = conn.execute("select id from runs").fetchone()[0]
+        time.sleep(1)
+        first = count()
+        time.sleep(1)
+        lives = [now > before for now, before in zip(count(), first)]
+        with socket.socket(socket.AF_UNIX) as daemon:
+            daemon.connect(str(probe.data / "dingo.sock"))
+            daemon.sendall((json.dumps({"req_id": "2", "cmd": "cancel", "run_id": run}) + "\n").encode())
+            time.sleep(0.5)
+        time.sleep(1.5)
+        stopped = count()
+        time.sleep(1)
+        ended = [now == before for now, before in zip(count(), stopped)]
+    server.shutdown()
+    subprocess.run(["pkill", "-f", str(probe.root.resolve())], check=False)
+    if show:
+        print(cli, "detached", "lives", lives, "ended", ended, [(k, str(p)[:160]) for k, p in events(probe)[0]])
+    checks = {f"stops the {name}": ok for name, was, ok in zip(ticks, lives, ended) if was}
+    return cli, "detached", checks, [], 0
 
 
 def main():
@@ -264,12 +300,14 @@ def main():
                 pool.submit(try_cli, base, Path(args.dingo).resolve(), links, cli, mode, args.show)
                 for cli in clis
                 for mode in args.mode or TRIED[cli]
-                if mode not in ("background", "steer")
+                if mode not in ("background", "steer", "detached")
             ]
             if not args.mode or "background" in args.mode:
                 jobs += [pool.submit(goes_on_in_the_background, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             if not args.mode or "steer" in args.mode:
                 jobs += [pool.submit(takes_a_message_while_it_works, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
+            if not args.mode or "detached" in args.mode:
+                jobs += [pool.submit(stops_what_was_detached, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             for job in jobs:
                 cli, mode, checks, asked, seconds = job.result()
                 print(f"{cli} {mode}: {seconds:.1f} s, asked {len(asked)} times")

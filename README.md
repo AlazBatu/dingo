@@ -260,7 +260,9 @@ Claude, Codex, OpenCode and agy work in Dingo as they do in their own terminal: 
 - **In every mode** Dingo's own database stays closed to agents on macOS, and a repository's own settings wait for your approval.
 - **Alpha works itself.** It changes files in your project folder and starts Hunter for large work, which Hunter does in a separate copy made from the last commit. To let Alpha only hand out work, set `alpha_solo = false` under `[defaults]` in `~/.dingo/config.toml` or in a project's `.dingo/config.toml`.
 
-- **API models work the same way.** Dingo leads them itself: they remember the session, show the answer while it is written, look at pictures, hear what you write while they work, and leave a server running. They cannot search the web unless one of your MCP servers can.
+- **API models work the same way.** Dingo leads them itself: they remember the session, show the answer while it is written, look at pictures, hear what you write while they work, and leave a server running. They search the web through Exa's public search, which gets the query and needs no key. To switch it off, add `web_search` to `disabled_tools` in `~/.dingo/permissions.toml`.
+- **Every agent hears you while it works,** after the step it is at.
+- **Stop ends everything** the session left running, also what an agent started with `nohup`.
 - **"Read only" is a sandbox** on macOS and Linux: the agent then writes nothing but its own sessions and caches.
 
 ### Add a provider

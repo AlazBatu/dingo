@@ -58,6 +58,10 @@ struct State {
     unasked: bool,
     /// The CLI takes another message while it works.
     steers: bool,
+    /// What the user wrote during the turn of a CLI that does not. Its turn is stopped after the
+    /// present step, and goes on with this.
+    said: Vec<String>,
+    stopping: bool,
     /// What the user wrote during the turn, until the CLI says that it took it.
     added: VecDeque<String>,
     /// Why the last call may not run. OpenCode ends its turn after a no.
@@ -321,6 +325,18 @@ impl Turn {
                 self.count_the_rest(&result["usage"], emit);
                 self.state.asked = false;
                 let refused = self.state.refused.take();
+                self.state.stopping = false;
+                let said = std::mem::take(&mut self.state.said);
+                if !said.is_empty() && !is_run_cancelled() {
+                    self.state.counted = Tokens::default();
+                    self.state.calls.clear();
+                    let text = format!(
+                        "The user wrote while you were working:\n{}\n\nGo on with your work, with this in mind.",
+                        said.join("\n\n")
+                    );
+                    self.prompt(vec![json!({"type":"text","text":text})])?;
+                    return Ok(false);
+                }
                 return match (result["stopReason"].as_str(), refused) {
                     (Some("cancelled"), Some(why))
                         if !is_run_cancelled() && self.state.refusals < MAX_REFUSALS =>
@@ -616,6 +632,8 @@ impl Dialog for Turn {
         self.state.unasked = prompt.is_none() && self.began_by_itself();
         self.state.refused = None;
         self.state.refusals = 0;
+        self.state.said.clear();
+        self.state.stopping = false;
         if self.state.unasked {
             self.state.asked = true;
             return;
@@ -634,8 +652,10 @@ impl Dialog for Turn {
     }
 
     fn add(&mut self, text: &str) -> bool {
-        let can = self.state.steers && self.state.asked && !self.state.unasked;
-        if can {
+        let can = self.state.asked && !self.state.unasked;
+        if can && !self.state.steers {
+            self.state.said.push(text.to_owned());
+        } else if can {
             let prompt = json!([{"type":"text","text":text}]);
             let params = json!({"sessionId":self.state.session,"prompt":prompt});
             let _ = self.request(ADDED, "_session/steering", params);
@@ -682,6 +702,18 @@ impl Dialog for Turn {
                 let ours = params["sessionId"].as_str() == self.state.session.as_deref();
                 if self.state.asked && ours {
                     self.update(&params["update"], emit);
+                    let step_ended = matches!(
+                        params["update"]["status"].as_str(),
+                        Some("completed" | "failed")
+                    ) && self.state.calls.is_empty();
+                    let waits = !self.state.said.is_empty() && !self.state.stopping;
+                    if step_ended && waits {
+                        self.state.stopping = true;
+                        let params = json!({"sessionId":self.state.session});
+                        self.send(
+                            json!({"jsonrpc":"2.0","method":"session/cancel","params":params}),
+                        )?;
+                    }
                 }
             }
             (Some("session/request_permission"), Some(id)) => {
