@@ -3381,7 +3381,7 @@ fn extract_event_search_content(event: &AgentEvent) -> String {
         AgentEvent::Thinking { .. } | AgentEvent::Usage { .. } => String::new(),
         AgentEvent::Completed { summary } => summary.clone().unwrap_or_default(),
         AgentEvent::Failed { message } => message.clone(),
-        AgentEvent::Notice { text } => text.clone(),
+        AgentEvent::Notice { text, .. } => text.clone(),
         AgentEvent::Unknown => String::new(),
     }
 }

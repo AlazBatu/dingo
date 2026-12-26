@@ -984,6 +984,7 @@ impl<'a> RunContext<'a> {
         tried_routes.insert((adapter.kind(), starting_model));
         tried_routes.insert((adapter.kind(), None));
         let mut announced_notices = HashSet::new();
+        let mut told = HashSet::new();
         match crate::disk::check(&[&request.working_dir, self.data_dir]) {
             crate::disk::Space::Enough => {}
             crate::disk::Space::Low(text) => {
@@ -1051,9 +1052,16 @@ impl<'a> RunContext<'a> {
                     &active_request,
                     current_resume.as_deref(),
                     &mut |event| {
-                        if let AgentEvent::Notice { text } = event {
-                            for text in unsaid_warnings(self.store, self.run_id, vec![text]) {
-                                self.emit_system_notice(text);
+                        if let AgentEvent::Notice { text, again } = event {
+                            let unsaid = if again {
+                                vec![warning(&text)]
+                            } else {
+                                unsaid_warnings(self.store, self.run_id, vec![text])
+                            };
+                            for text in unsaid {
+                                if told.insert(text.clone()) {
+                                    self.emit_system_notice(text);
+                                }
                             }
                             return;
                         }
@@ -5116,10 +5124,10 @@ mod tests {
                     model: Some("sonnet".to_owned()),
                     session_id: Some("sess-worker-1".to_owned()),
                 });
-                // Said on both turns, and in the chat once.
-                on_event(AgentEvent::Notice {
-                    text: "The service is slow.".to_owned(),
-                });
+                for (text, again) in [("Slow.", true), ("Slow.", true), ("Old.", false)] {
+                    let text = text.to_owned();
+                    on_event(AgentEvent::Notice { text, again });
+                }
                 on_event(AgentEvent::TextDelta {
                     text: "Follow-up ok".to_owned(),
                 });
@@ -5205,12 +5213,14 @@ mod tests {
 
         let events = store.list_events(&first.id).expect("list events");
         // The first one says that this folder has no repository, and is not repeated.
-        assert_eq!(events.len(), 9);
-        let warnings: Vec<usize> = (0..9).filter(|at| events[*at].is_warning()).collect();
-        assert_eq!(warnings, [0, 2]);
-        assert_eq!(events[5].role, "user");
+        assert_eq!(events.len(), 11);
+        let warnings: Vec<usize> = (0..11).filter(|at| events[*at].is_warning()).collect();
+        // Both turns say what can happen again, each of them once.
+        assert_eq!(warnings, [0, 2, 3, 8]);
+        assert_eq!(events[2].event, events[8].event);
+        assert_eq!(events[6].role, "user");
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, (0..9).collect::<Vec<i64>>());
+        assert_eq!(seqs, (0..11).collect::<Vec<i64>>());
     }
 
     #[test]

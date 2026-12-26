@@ -105,6 +105,8 @@ pub enum AgentEvent {
     /// engine stores it as a warning, so no stored event has this type.
     Notice {
         text: String,
+        /// It can happen again, so each turn says it. Other notices come once in a chat.
+        again: bool,
     },
     /// Fallback for event types written by a newer schema version. Never
     /// emitted by adapters; lets old readers load newer rows without failing.
@@ -1444,6 +1446,7 @@ fn follow_turn(
                 Err(RecvTimeoutError::Timeout) => {
                     if let Stream::Dialog(turn) = stream {
                         pass_on_what_the_user_adds(&mut **turn);
+                        turn.quiet(on_event);
                     }
                     continue;
                 }
