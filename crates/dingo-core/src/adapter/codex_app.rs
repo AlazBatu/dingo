@@ -1,5 +1,7 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
-use super::live::{allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces};
+use super::live::{
+    allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces, STILL_WORKS,
+};
 use super::{classify_cli_failure, codex_items, AdapterError, AgentEvent, ProviderId};
 use crate::permissions::unwrap_shell;
 use crate::providers::modes::Mode;
@@ -8,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+/// What the chat calls the start of a subagent.
+const SPAWN: &str = "spawn_agent";
 
 pub(super) struct Turn {
     stdin: Option<Input>,
@@ -21,7 +26,9 @@ pub(super) struct Turn {
     commands: HashMap<String, Value>,
     /// The steps whose start is in the chat.
     shown: HashSet<String>,
-    /// The last thing that each of Codex's own subagents said, by its thread.
+    /// Codex's own subagents by their threads, and what came of those that are done.
+    subagents: VecDeque<(String, Option<(String, bool)>)>,
+    /// The last thing that each of them said.
     answers: HashMap<String, String>,
     pieces: Pieces,
     /// The message that has reached the chat piece by piece already.
@@ -54,6 +61,7 @@ impl Turn {
             commands: HashMap::new(),
             shown: HashSet::new(),
             answers: HashMap::new(),
+            subagents: VecDeque::new(),
             pieces: Pieces::default(),
             streamed: None,
             added: VecDeque::new(),
@@ -169,20 +177,42 @@ impl Turn {
 
     /// Codex tells of its own subagents in their life, not as one call.
     fn subagent(&mut self, item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
-        const NAME: &str = "spawn_agent";
         let thread = item["agentThreadId"].as_str().unwrap_or_default();
         let kind = item["kind"].as_str().unwrap_or_default();
         match kind {
-            "started" => emit(AgentEvent::ToolCall {
-                name: NAME.to_owned(),
-                input: json!({"agent":item["agentPath"],"model":item["model"]}),
-            }),
-            "completed" | "interrupted" => emit(AgentEvent::ToolResult {
-                name: NAME.to_owned(),
-                output: self.answers.remove(thread).unwrap_or_default(),
-                is_error: kind == "interrupted",
-            }),
+            "started" => {
+                self.subagents.push_back((thread.to_owned(), None));
+                emit(AgentEvent::ToolCall {
+                    name: SPAWN.to_owned(),
+                    input: json!({"agent":item["agentPath"],"model":item["model"]}),
+                });
+            }
+            "completed" | "interrupted" => {
+                let answer = self.answers.remove(thread).unwrap_or_default();
+                let mut open = self.subagents.iter_mut();
+                if let Some((_, result)) = open.find(|(id, done)| id == thread && done.is_none()) {
+                    *result = Some((answer, kind == "interrupted"));
+                }
+                self.show_subagents(false, emit);
+            }
             _ => {}
+        }
+    }
+
+    /// The chat gives a result to the oldest open call of its tool, so they come in that order.
+    fn show_subagents(&mut self, at_the_end: bool, emit: &mut dyn FnMut(AgentEvent)) {
+        while self
+            .subagents
+            .front()
+            .is_some_and(|(_, done)| at_the_end || done.is_some())
+        {
+            let done = self.subagents.pop_front().and_then(|(_, done)| done);
+            let (output, is_error) = done.unwrap_or_else(|| (STILL_WORKS.to_owned(), false));
+            emit(AgentEvent::ToolResult {
+                name: SPAWN.to_owned(),
+                output,
+                is_error,
+            });
         }
     }
 }
@@ -194,6 +224,7 @@ impl Dialog for Turn {
             self.turn = None;
             self.commands.clear();
             self.shown.clear();
+            self.subagents.clear();
             let _ = self.begin_turn();
         }
     }
@@ -383,7 +414,10 @@ impl Dialog for Turn {
                     && p["turn"]["id"].as_str() == self.turn.as_deref() =>
             {
                 match p["turn"]["status"].as_str() {
-                    Some("completed") => emit(AgentEvent::Completed { summary: None }),
+                    Some("completed") => {
+                        self.show_subagents(true, emit);
+                        emit(AgentEvent::Completed { summary: None });
+                    }
                     Some("interrupted") => return Err(AdapterError::Cancelled),
                     _ => {
                         return Err(failure(
