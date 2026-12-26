@@ -554,7 +554,8 @@ pub fn test_project_server(
     client.list_tools_with_options(Some(timeout), None)
 }
 
-/// Serializes discovered MCP servers into Claude Code's `--mcp-config` JSON payload.
+/// Serializes discovered MCP servers into the JSON that Claude Code's `--mcp-config` reads. It can
+/// hold keys, so it goes into a private file and never into the arguments.
 pub fn to_claude_mcp_config_json(servers: &BTreeMap<String, McpServerConfig>) -> String {
     let mut map = serde_json::Map::new();
     for (name, cfg) in servers {

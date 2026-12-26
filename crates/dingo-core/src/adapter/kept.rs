@@ -293,7 +293,7 @@ fn age(text: &str) -> Option<Duration> {
 pub(super) struct Belongings {
     /// The tools of Dingo that it can call.
     pub tools: Option<crate::session_tools::Registration>,
-    pub file: Option<super::InstructionFile>,
+    pub files: Vec<super::InstructionFile>,
 }
 
 struct Kept {

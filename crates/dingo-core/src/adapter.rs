@@ -1012,7 +1012,7 @@ fn remove_instruction_files(dir: &std::path::Path, older_than: Duration) {
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(INSTRUCTION_FILE_PREFIX) && name.ends_with(".md"));
+            .is_some_and(|name| name.starts_with(INSTRUCTION_FILE_PREFIX));
         let age = entry
             .metadata()
             .and_then(|meta| meta.modified())
@@ -1024,12 +1024,13 @@ fn remove_instruction_files(dir: &std::path::Path, older_than: Duration) {
     }
 }
 
-/// Instructions for a CLI that reads them from a file. The file is deleted after the turn.
+/// Instructions or settings for a CLI that reads them from a file. Only the user can read it, and
+/// it is deleted with the CLI.
 struct InstructionFile(PathBuf);
 
 impl InstructionFile {
-    fn write(text: &str) -> std::io::Result<Self> {
-        let name = format!("{INSTRUCTION_FILE_PREFIX}{}.md", uuid::Uuid::new_v4());
+    fn write(text: &str, ending: &str) -> std::io::Result<Self> {
+        let name = format!("{INSTRUCTION_FILE_PREFIX}{}.{ending}", uuid::Uuid::new_v4());
         let path = std::env::temp_dir().join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1246,6 +1247,11 @@ fn way_to_start(cmd: &Command, scope: Option<&str>, mode: Mode) -> String {
         let arg = arg.to_string_lossy();
         if LATER.contains(&arg.as_ref()) {
             args.next();
+        } else if arg == "--mcp-config" {
+            // Each start has a file of its own. What counts is which servers are in it.
+            let servers = args.next().map(std::fs::read_to_string);
+            let servers = servers.and_then(Result::ok).unwrap_or_default();
+            words.push(scope.map_or_else(|| servers.clone(), |scope| servers.replace(scope, "")));
         } else {
             words.push(scope.map_or_else(|| arg.to_string(), |scope| arg.replace(scope, "")));
         }
@@ -2904,7 +2910,9 @@ mod tests {
              acp*) STUB_LOG=stdin; converse acp ;;\n\
              *) cat > stdin ;;\nesac\n\
              while [ $# -gt 0 ]; do\n\
-             [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > file\nshift\ndone\n";
+             [ \"$1\" = --append-system-prompt-file ] && cat \"$2\" > file\n\
+             [ \"$1\" = --mcp-config ] && { echo; cat \"$2\"; echo; ls -l \"$2\"; } > servers\n\
+             shift\ndone\ncat servers >> args 2>/dev/null\n:\n";
         let script = script.replacen(
             "#!/bin/sh\n",
             concat!("#!/bin/sh\n", include_str!("../tests/common/live_cli.sh")),
@@ -2959,6 +2967,40 @@ mod tests {
             assert!(stdin.contains(&as_json), "{kind} got {} bytes", stdin.len());
             assert!(!args.iter().any(|arg| arg.contains("first line")), "{kind}");
         }
+    }
+
+    /// Every program of the user can list the arguments, and the servers can hold keys.
+    #[cfg(unix)]
+    #[test]
+    fn the_servers_reach_claude_in_a_private_file_that_is_deleted() {
+        let request = AdapterRequest {
+            prompt: "hi".to_owned(),
+            working_dir: PathBuf::new(),
+            role_instructions: None,
+        };
+        let (lines, _, _) = received(ProviderId::CLAUDE, &request);
+        let end = lines.iter().rposition(|line| line.is_empty()).unwrap();
+        let (args, file) = lines.split_at(end);
+        assert!(!args.iter().any(|a| a.contains("mcpServers")), "{args:?}");
+        let servers: Value = serde_json::from_str(&file[1]).expect("servers as JSON");
+        assert!(servers["mcpServers"].is_object());
+        let listing = file.last().unwrap();
+        assert!(listing.starts_with("-rw-------"), "{listing}");
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        assert!(!std::path::Path::new(&args[at + 1]).exists());
+    }
+
+    #[test]
+    fn a_cli_is_started_again_only_when_its_servers_change() {
+        let way = |servers: &str| {
+            let file = InstructionFile::write(servers, "json").unwrap();
+            let mut cmd = Command::new("claude");
+            cmd.arg("--mcp-config").arg(&file.0).arg("--verbose");
+            way_to_start(&cmd, Some("turn-1"), Mode::Ask)
+        };
+        assert_eq!(way("{\"a\":\"turn-1\"}"), way("{\"a\":\"turn-1\"}"));
+        assert_ne!(way("{\"a\":1}"), way("{\"a\":2}"));
+        assert!(way("{\"a\":1}").contains("--verbose"));
     }
 
     #[cfg(unix)]

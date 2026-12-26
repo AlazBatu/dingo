@@ -110,7 +110,9 @@ impl ProgramAgent {
         }
         let context = crate::tools::current_run_context();
         let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
-        let mcp_json = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
+        // The servers can hold keys, and every program of the user can list the arguments.
+        let servers = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
+        let servers = InstructionFile::write(&servers, "json")?;
 
         let held_back = held_back_for_run(ProviderId::CLAUDE, &request.working_dir);
         let mut cmd = agent_command(self.binary())?;
@@ -124,7 +126,7 @@ impl ProgramAgent {
             .args(["--permission-prompt-tool", "stdio"])
             .args(["--permission-mode", claude_live::flag(mode)])
             .arg("--mcp-config")
-            .arg(&mcp_json)
+            .arg(&servers.0)
             .arg("--settings")
             .arg(claude_run_settings(
                 held_back.as_ref(),
@@ -132,6 +134,7 @@ impl ProgramAgent {
                 &readable,
                 claude_live::always_asks(mode),
             ));
+        belongings.files.push(servers);
         if mode == Mode::Full {
             cmd.arg("--allow-dangerously-skip-permissions");
         }
@@ -175,9 +178,9 @@ impl ProgramAgent {
         let instructions = instructions.trim();
         if cfg!(windows) || instructions.len() > MAX_ARGUMENT_BYTES {
             if !instructions.is_empty() {
-                let file = InstructionFile::write(instructions)?;
+                let file = InstructionFile::write(instructions, "md")?;
                 cmd.arg("--append-system-prompt-file").arg(&file.0);
-                belongings.file = Some(file);
+                belongings.files.push(file);
             }
         } else if !instructions.is_empty() {
             cmd.arg("--append-system-prompt").arg(instructions);
@@ -314,7 +317,7 @@ impl ProgramAgent {
             let turn = codex_app::Turn::new(folder, resume_session_id, instructions, ask.clone());
             let belongings = kept::Belongings {
                 tools: scope,
-                file: None,
+                files: Vec::new(),
             };
             let limits = self.limits();
             return converse(

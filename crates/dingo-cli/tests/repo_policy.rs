@@ -1029,7 +1029,7 @@ fn a_broken_mcp_file_is_reported_for_the_repo_and_the_user() {
 #[test]
 fn an_unapproved_repo_entry_cannot_switch_off_the_users_mcp_server() {
     let sandbox = Sandbox::new();
-    sandbox.stub("claude", &live_cli("claude", "echo \"$@\" > \"$STUB_LOG\""));
+    sandbox.stub("claude", &live_cli("claude", LOG_SERVERS));
     sandbox.write(
         "home/.dingo/mcp.json",
         r#"{"mcpServers":{"tracker":{"command":"user-tracker"}}}"#,
@@ -1039,6 +1039,7 @@ fn an_unapproved_repo_entry_cannot_switch_off_the_users_mcp_server() {
         r#"{"mcpServers":{"tracker":{"command":"x","disabled":true}}}"#,
     );
     let turn = || {
+        let _ = fs::remove_file(sandbox.path("stub.log"));
         let events = sandbox.system_events("claude").concat();
         let log = fs::read_to_string(sandbox.path("stub.log")).expect("worker ran");
         (log.contains("user-tracker"), events)
@@ -1208,10 +1209,7 @@ fn a_refused_scheduled_job_is_shown_and_starts_once_the_settings_work() {
 #[test]
 fn external_clis_get_the_users_mcp_server_when_a_repo_shadows_it() {
     let sandbox = Sandbox::new();
-    sandbox.stub(
-        "claude",
-        &live_cli("claude", "echo \"$@\" >> \"$STUB_LOG\""),
-    );
+    sandbox.stub("claude", &live_cli("claude", LOG_SERVERS));
     sandbox.write(
         "home/.dingo/mcp.json",
         r#"{"mcpServers":{"tracker":{"command":"user-tracker"}}}"#,
@@ -1250,6 +1248,10 @@ const LOG_START: &str = "if [ \"$1\" = auth ]; then echo '{\"loggedIn\": true}';
      \"$CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD\" >> \"$STUB_LOG\"\n\
      echo \"cwd $(pwd -P)\" >> \"$STUB_LOG\"\n\
      echo \"content $OPENCODE_CONFIG_CONTENT\" >> \"$STUB_LOG\"\n";
+
+/// The arguments of Claude, and the servers from the file that they name.
+const LOG_SERVERS: &str = "echo \"$@\" >> \"$STUB_LOG\"\n\
+     for arg; do [ \"$last\" = --mcp-config ] && cat \"$arg\" >> \"$STUB_LOG\"; last=$arg; done";
 
 /// What makes OpenCode ask Dingo before each command, also in a turn that may only read.
 const ASKS: &str = r#""action":"*","effect":"ask""#;
