@@ -102,7 +102,7 @@ fn chat_tool(name: &str) -> Option<&'static str> {
 pub fn schemas() -> Value {
     let mut schemas = json!([
         {"name":"spawn_subagent","description":"Delegate a task to a temporary tracked Dingo child subagent (NOT a persistent bot). Returns the child ID immediately.",
-         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]},"model":{"type":"string","description":tools::CHOSEN_MODEL},"effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":tools::CHOSEN_EFFORT}},"required":["prompt"],"additionalProperties":false}},
+         "inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"role":{"type":"string","enum":["Hunter","Scout","Watchdog"]},"model":{"type":"string","description":tools::CHOSEN_MODEL},"effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":tools::CHOSEN_EFFORT},"isolated":{"type":"boolean","description":"Give the child a worktree and branch of its own, so that it runs at the same time as the other children that write. Without it they share one worktree and write one after another. Default false."}},"required":["prompt"],"additionalProperties":false}},
         {"name":"start_session","description":"Start a new session of its own in this project, next to this one, when the user asks for one. It is not a subagent: the user follows it in the sidebar and you get no result. The user is asked before it starts.",
          "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"The first message, complete in itself."},"model":{"type":"string","description":tools::CHOSEN_MODEL},"effort":{"type":"string","enum":["low","medium","high","xhigh"],"description":tools::CHOSEN_EFFORT}},"required":["prompt"],"additionalProperties":false}},
         {"name":"wait_subagent","description":"Wait until a child subagent finishes and return its result, when `next` in the answer of spawn_subagent says so. On timed_out call it again.",
@@ -168,9 +168,12 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
         crate::browser::TOOL => Ok((crate::browser::TOOL, args.clone())),
         "create_routine" => Ok(("create_routine", args.clone())),
         "spawn_subagent"
-            if fields
-                .keys()
-                .all(|k| matches!(k.as_str(), "prompt" | "role" | "model" | "effort")) =>
+            if fields.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "prompt" | "role" | "model" | "effort" | "isolated"
+                )
+            }) =>
         {
             let prompt = args["prompt"]
                 .as_str()
@@ -185,6 +188,10 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
                 if let Some(value) = args[key].as_str().filter(|v| !v.trim().is_empty()) {
                     input[key] = json!(value);
                 }
+            }
+            if let Some(value) = args.get("isolated") {
+                input["isolated"] =
+                    json!(value.as_bool().ok_or("isolated must be true or false")?);
             }
             Ok(("spawn_subagent", input))
         }
@@ -440,6 +447,9 @@ pub fn dispatch_call(
         "spawn_subagent" if input.get("model").or(input.get("effort")).is_some() => {
             Err("choosing a model needs the Dingo daemon".into())
         }
+        "spawn_subagent" if input["isolated"] == true => {
+            Err("a worktree of its own needs the Dingo daemon".into())
+        }
         "spawn_subagent" => {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(["dispatch", "--parent", parent, "--role"])
@@ -610,6 +620,17 @@ mod tests {
             &json!({"prompt":"test","worker":"claude"})
         )
         .is_err());
+        let isolated = |value: Value| {
+            operation("spawn_subagent", &json!({"prompt":"work","isolated":value}))
+                .map(|(_, input)| input["isolated"].clone())
+        };
+        assert_eq!(isolated(json!(true)), Ok(json!(true)));
+        assert_eq!(isolated(json!(false)), Ok(json!(false)));
+        assert!(isolated(json!("yes")).is_err());
+        assert_eq!(
+            schemas()[0]["inputSchema"]["properties"]["isolated"]["type"],
+            "boolean"
+        );
         assert_eq!(
             operation("spawn_subagent", &json!({"prompt":"review"}))
                 .unwrap()
