@@ -8182,7 +8182,9 @@
       var list = activeBots();
       if (run && (run.parent_run_id || run.trigger === 'subagent')) {
         var subRoleId = packRoleId((run && run.role) || 'Hunter');
-        var bySubRole = list.find(function (b) { return b.profile && b.profile.role === subRoleId; });
+        /* Other bots can have the role too, but the agent is the pack's own. */
+        var bySubRole = list.find(function (b) { return packRoleId(b.bot_id) === subRoleId; }) ||
+          list.find(function (b) { return b.profile && b.profile.role === subRoleId; });
         if (bySubRole) return bySubRole;
       }
       if (run && run.bot_id) {
