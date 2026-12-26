@@ -1,11 +1,11 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
 use super::live::{allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces};
-use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
+use super::{classify_cli_failure, codex_items, AdapterError, AgentEvent, ProviderId};
 use crate::permissions::unwrap_shell;
 use crate::providers::modes::Mode;
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -19,6 +19,10 @@ pub(super) struct Turn {
     thread: Option<String>,
     turn: Option<String>,
     commands: HashMap<String, Value>,
+    /// The steps whose start is in the chat.
+    shown: HashSet<String>,
+    /// The last thing that each of Codex's own subagents said, by its thread.
+    answers: HashMap<String, String>,
     pieces: Pieces,
     /// The message that has reached the chat piece by piece already.
     streamed: Option<String>,
@@ -48,6 +52,8 @@ impl Turn {
             thread: None,
             turn: None,
             commands: HashMap::new(),
+            shown: HashSet::new(),
+            answers: HashMap::new(),
             pieces: Pieces::default(),
             streamed: None,
             added: VecDeque::new(),
@@ -160,6 +166,25 @@ impl Turn {
             _ => Err(failure("Unexpected Codex response id")),
         }
     }
+
+    /// Codex tells of its own subagents in their life, not as one call.
+    fn subagent(&mut self, item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
+        const NAME: &str = "spawn_agent";
+        let thread = item["agentThreadId"].as_str().unwrap_or_default();
+        let kind = item["kind"].as_str().unwrap_or_default();
+        match kind {
+            "started" => emit(AgentEvent::ToolCall {
+                name: NAME.to_owned(),
+                input: json!({"agent":item["agentPath"],"model":item["model"]}),
+            }),
+            "completed" | "interrupted" => emit(AgentEvent::ToolResult {
+                name: NAME.to_owned(),
+                output: self.answers.remove(thread).unwrap_or_default(),
+                is_error: kind == "interrupted",
+            }),
+            _ => {}
+        }
+    }
 }
 
 impl Dialog for Turn {
@@ -168,6 +193,7 @@ impl Dialog for Turn {
         if self.thread.is_some() {
             self.turn = None;
             self.commands.clear();
+            self.shown.clear();
             let _ = self.begin_turn();
         }
     }
@@ -290,18 +316,18 @@ impl Dialog for Turn {
         match method {
             "item/started" if same_turn => {
                 let item = &p["item"];
-                if matches!(
-                    item["type"].as_str(),
-                    Some("commandExecution" | "fileChange")
-                ) {
-                    if let Some(id) = item["id"].as_str() {
-                        self.commands.insert(id.to_owned(), item.clone());
-                    }
-                    // The user sees a command while it runs.
-                    if item["type"] == "commandExecution" {
-                        self.pieces.flush(emit);
-                        super::codex_command(item, emit);
-                    }
+                let id = item["id"].as_str().unwrap_or_default();
+                let kind = codex_items::kind(item);
+                if matches!(kind.as_str(), "command_execution" | "file_change") {
+                    self.commands.insert(id.to_owned(), item.clone());
+                }
+                // The user sees a step while it runs. What a search looks for comes at its end.
+                if let Some((name, input)) =
+                    codex_items::call(item).filter(|_| kind != "web_search")
+                {
+                    self.pieces.flush(emit);
+                    self.shown.insert(id.to_owned());
+                    emit(AgentEvent::ToolCall { name, input });
                 }
             }
             "item/agentMessage/delta" if same_turn => {
@@ -314,14 +340,28 @@ impl Dialog for Turn {
                 let item = &p["item"];
                 let id = item["id"].as_str().unwrap_or_default();
                 self.pieces.flush(emit);
-                let shown =
-                    self.commands.remove(id).is_some() && item["type"] == "commandExecution";
+                self.commands.remove(id);
+                let shown = self.shown.remove(id);
                 let streamed = self.streamed.take().is_some_and(|streamed| streamed == id);
-                super::codex_item(item, &mut |event| match event {
+                if codex_items::kind(item) == "sub_agent_activity" {
+                    self.subagent(item, emit);
+                }
+                codex_items::finished(item, &mut |event| match event {
                     AgentEvent::ToolCall { .. } if shown => {}
                     AgentEvent::TextDelta { .. } if streamed => {}
                     event => emit(event),
                 });
+            }
+            "item/completed" if !same_thread && p["item"]["type"] == "agentMessage" => {
+                if let (Some(thread), Some(text)) =
+                    (p["threadId"].as_str(), p["item"]["text"].as_str())
+                {
+                    self.answers.insert(thread.to_owned(), text.to_owned());
+                }
+            }
+            "turn/plan/updated" if same_turn => {
+                self.pieces.flush(emit);
+                codex_items::plan(&p["plan"], emit);
             }
             "thread/tokenUsage/updated" if same_turn => {
                 let usage = &p["tokenUsage"]["last"];

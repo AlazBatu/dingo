@@ -232,6 +232,32 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
         .collect()
 }
 
+/// Shows the list of steps an agent keeps for itself.
+pub(super) fn todo_list(todos: Vec<Value>, emit: &mut dyn FnMut(AgentEvent)) {
+    let name = "todo_write".to_owned();
+    emit(AgentEvent::ToolCall {
+        name: name.clone(),
+        input: json!({ "todos": todos }),
+    });
+    emit(AgentEvent::ToolResult {
+        name,
+        output: String::new(),
+        is_error: false,
+    });
+}
+
+/// Copies a picture that an agent made to the other pictures of its run. The page shows only
+/// those, and deleting the run deletes them.
+pub(super) fn keep_picture(made: &Path) -> Option<PathBuf> {
+    let run = crate::tools::current_run_context()?;
+    let kind = made.extension()?.to_str()?.to_ascii_lowercase();
+    let folder = run.data_dir.join("attachments").join(&run.run_id);
+    let kept = folder.join(format!("made-{}.{kind}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&folder).ok()?;
+    std::fs::copy(made, &kept).ok()?;
+    Some(kept)
+}
+
 pub(crate) fn as_base64(picture: &Path) -> Option<String> {
     let bytes = std::fs::read(picture).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
