@@ -243,7 +243,7 @@ pub(crate) fn push_agent_event(entries: &mut Vec<ChatEntry>, role: &str, event: 
             let label = dingo_core::role_display_name(role);
             entries.push(problem(format!("{label} stopped: {message}")));
         }
-        AgentEvent::Unknown => {}
+        AgentEvent::Notice { .. } | AgentEvent::Unknown => {}
     }
 }
 

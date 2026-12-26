@@ -101,6 +101,11 @@ pub enum AgentEvent {
     Failed {
         message: String,
     },
+    /// What the CLI tells the user beside its answer, such as that it waits for the service. The
+    /// engine stores it as a warning, so no stored event has this type.
+    Notice {
+        text: String,
+    },
     /// Fallback for event types written by a newer schema version. Never
     /// emitted by adapters; lets old readers load newer rows without failing.
     #[serde(other)]
@@ -119,6 +124,7 @@ impl AgentEvent {
             Self::Usage { .. } => "usage",
             Self::Completed { .. } => "completed",
             Self::Failed { .. } => "failed",
+            Self::Notice { .. } => "notice",
             Self::Unknown => "unknown",
         }
     }

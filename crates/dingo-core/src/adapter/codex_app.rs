@@ -26,6 +26,8 @@ pub(super) struct Turn {
     commands: HashMap<String, Value>,
     /// The steps whose start is in the chat.
     shown: HashSet<String>,
+    /// How often Codex tried its service again in this turn.
+    retries: usize,
     /// Codex's own subagents by their threads, and what came of those that are done.
     subagents: VecDeque<(String, Option<(String, bool)>)>,
     /// The last thing that each of them said.
@@ -61,6 +63,7 @@ impl Turn {
             commands: HashMap::new(),
             shown: HashSet::new(),
             answers: HashMap::new(),
+            retries: 0,
             subagents: VecDeque::new(),
             pieces: Pieces::default(),
             streamed: None,
@@ -225,6 +228,7 @@ impl Dialog for Turn {
             self.commands.clear();
             self.shown.clear();
             self.subagents.clear();
+            self.retries = 0;
             let _ = self.begin_turn();
         }
     }
@@ -388,6 +392,32 @@ impl Dialog for Turn {
                     (p["threadId"].as_str(), p["item"]["text"].as_str())
                 {
                     self.answers.insert(thread.to_owned(), text.to_owned());
+                }
+            }
+            // Codex tries again by itself. The first time is often enough.
+            "error" if same_turn && p["willRetry"] == true => {
+                self.retries += 1;
+                if self.retries == 2 {
+                    let text =
+                        "Codex cannot reach its service. It keeps trying, and goes on by itself.";
+                    emit(AgentEvent::Notice {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            "warning" | "guardianWarning" if same_thread || p["threadId"].is_null() => {
+                if let Some(text) = p["message"].as_str() {
+                    self.pieces.flush(emit);
+                    emit(AgentEvent::Notice {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            "model/rerouted" if same_turn => {
+                if let (Some(from), Some(to)) = (p["fromModel"].as_str(), p["toModel"].as_str()) {
+                    emit(AgentEvent::Notice {
+                        text: format!("Codex answers with {to} instead of {from}."),
+                    });
                 }
             }
             "turn/plan/updated" if same_turn => {

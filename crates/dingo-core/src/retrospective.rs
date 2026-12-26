@@ -142,6 +142,7 @@ pub fn generate_retrospective(run: &RunRecord, events: &[StoredEvent]) -> Retros
             AgentEvent::Started { .. }
             | AgentEvent::Thinking { .. }
             | AgentEvent::Usage { .. }
+            | AgentEvent::Notice { .. }
             | AgentEvent::Unknown => {}
         }
     }

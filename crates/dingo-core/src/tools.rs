@@ -3016,6 +3016,7 @@ fn tool_read_run_logs(input: &Value) -> Result<String, String> {
                     output_tokens,
                     ..
                 } => ("usage", format!("in={input_tokens} out={output_tokens}")),
+                AgentEvent::Notice { text } => ("notice", text.clone()),
                 AgentEvent::Thinking { .. } | AgentEvent::Unknown => ("unknown", String::new()),
             };
             json!({ "seq": ev.seq, "role": crate::role_display_name(&ev.role), "kind": kind, "text": text })

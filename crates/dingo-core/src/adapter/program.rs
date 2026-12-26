@@ -274,6 +274,8 @@ impl ProgramAgent {
             if cfg!(target_os = "macos") && mode != Mode::Full {
                 // Otherwise a command gets no network, even when the user allows it.
                 cmd.args(["-c", "features.exec_permission_approvals=true"]);
+                // Codex would warn about it in every session, and the user did not turn it on.
+                cmd.args(["-c", "suppress_unstable_features_warning=true"]);
                 prompt = format!("{CODEX_NETWORK}\n\n{prompt}");
             }
             cmd.arg("app-server");

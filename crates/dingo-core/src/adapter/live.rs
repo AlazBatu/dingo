@@ -232,6 +232,13 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
         .collect()
 }
 
+/// Tells the user that the CLI made room in its context, since it can forget details.
+pub(super) fn shortened(who: &str) -> AgentEvent {
+    AgentEvent::Notice {
+        text: format!("The conversation became long, so {who} shortened what it remembers of it."),
+    }
+}
+
 /// The result of a subagent that works on when its lead has ended the answer.
 pub(super) const STILL_WORKS: &str = "Still at work when this answer ended.";
 
