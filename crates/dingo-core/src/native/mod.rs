@@ -7,7 +7,7 @@ mod cloud_code;
 mod messages;
 mod stream;
 
-use crate::adapter::live::{as_base64, pictures, Pieces};
+use crate::adapter::live::{as_base64, pictures, pictures_anywhere, Pieces};
 use crate::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter};
 use crate::config::{EffortLevel, TimeoutsConfig};
 use crate::credentials::{
@@ -451,7 +451,7 @@ fn run_tools(folder: &Path, calls: &[Call], emit: &mut Emit) -> Results {
                 // Only what the tool itself says, not a file that says the same.
                 let is_picture = result.output.starts_with("[image: ");
                 if call.name == "read" && !result.is_error && is_picture {
-                    seen.extend(pictures(&result.output, &[PathBuf::from("/")]));
+                    seen.extend(pictures_anywhere(&result.output));
                 }
                 (result.output, result.is_error)
             }

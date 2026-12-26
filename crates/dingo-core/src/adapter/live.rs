@@ -212,17 +212,22 @@ fn refused(ctx: &ToolRunContext, name: &str, input: &Value, cwd: &Path) -> Optio
 
 /// The pictures that `prompt` names as `[image: path]`, as long as they came with a message.
 pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str, PathBuf)> {
+    let readable = readable.iter().filter_map(|dir| dir.canonicalize().ok());
+    let readable: Vec<PathBuf> = readable.collect();
+    let mut found = pictures_anywhere(prompt);
+    found.retain(|(_, path)| readable.iter().any(|dir| path.starts_with(dir)));
+    found
+}
+
+/// The pictures that `text` names, wherever they are. Only for the output of a tool that may read
+/// them. There is no folder that holds them all: on Windows each drive has a root of its own.
+pub(crate) fn pictures_anywhere(text: &str) -> Vec<(&'static str, PathBuf)> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
-    prompt
-        .split("[image: ")
+    text.split("[image: ")
         .skip(1)
         .filter_map(|rest| rest.split_once(']'))
         .filter_map(|(path, _)| {
             let path = std::fs::canonicalize(path.trim()).ok()?;
-            let ours = readable
-                .iter()
-                .filter_map(|dir| std::fs::canonicalize(dir).ok())
-                .any(|dir| path.starts_with(dir));
             let kind = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
                 "png" => "image/png",
                 "jpg" | "jpeg" => "image/jpeg",
@@ -230,7 +235,7 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
                 "webp" => "image/webp",
                 _ => return None,
             };
-            if !ours || std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
+            if std::fs::metadata(&path).ok()?.len() > MAX_BYTES {
                 return None;
             }
             Some((kind, path))
