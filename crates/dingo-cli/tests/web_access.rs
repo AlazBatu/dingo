@@ -111,6 +111,11 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // The daemon that the server started has a process group of its own.
+        let pid = fs::read_to_string(self.0.join("data/daemon.pid"));
+        if let Some(pid) = pid.ok().and_then(|pid| pid.trim().parse().ok()) {
+            unsafe { kill(pid, 9) };
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
