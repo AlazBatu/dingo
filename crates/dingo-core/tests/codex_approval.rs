@@ -39,6 +39,8 @@ check "$msg" '"model":"test-model"'
 check "$msg" 'test prompt'
 case "$msg" in *"test rules"*) echo "instructions sent twice" >&2; exit 2 ;; esac
 echo '{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}'
+IFS= read -r msg; check "$msg" '"method":"skills/list"'
+echo '{"id":5,"error":{"code":-32601,"message":"an older Codex does not know it"}}'
 ask() {
     printf '%s\n' "$1"
     IFS= read -r reply

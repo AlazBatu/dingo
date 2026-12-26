@@ -1,8 +1,10 @@
 //! One stdio app-server per writable daemon turn. Codex owns command execution.
 use super::live::{
-    allowed, answers, later, riskiest, Ask, Call, Dialog, Input, Pieces, STILL_WORKS,
+    allowed, answers, later, listed_commands, riskiest, Ask, Call, Dialog, Input, Pieces,
+    STILL_WORKS,
 };
 use super::{classify_cli_failure, codex_items, AdapterError, AgentEvent, ProviderId};
+use crate::agent_commands::{remember, AgentCommand};
 use crate::permissions::unwrap_shell;
 use crate::providers::modes::Mode;
 use crate::tools::is_run_cancelled;
@@ -13,6 +15,17 @@ use std::sync::atomic::AtomicBool;
 
 /// What the chat calls the start of a subagent.
 const SPAWN: &str = "spawn_agent";
+/// The id of the request for the skills. The turn does not wait for the answer.
+const SKILLS: u64 = 5;
+
+/// Codex has this in its own terminal, and takes it as a request of its own.
+fn review() -> AgentCommand {
+    AgentCommand {
+        name: "review".to_owned(),
+        description: "Review the uncommitted changes, or what you name".to_owned(),
+        path: None,
+    }
+}
 
 pub(super) struct Turn {
     stdin: Option<Input>,
@@ -89,6 +102,21 @@ impl Turn {
 
     fn begin_turn(&mut self) -> Result<(), AdapterError> {
         let mut input = vec![json!({"type":"text","text":self.ask.prompt})];
+        match &self.ask.command {
+            Some((AgentCommand { name, path, .. }, _)) if path.is_some() => {
+                input.insert(0, json!({"type":"skill","name":name,"path":path}));
+            }
+            Some((_, wish)) => {
+                let target = if wish.is_empty() {
+                    json!({"type":"uncommittedChanges"})
+                } else {
+                    json!({"type":"custom","instructions":wish})
+                };
+                let params = json!({"threadId":self.thread,"delivery":"inline","target":target});
+                return self.send(json!({"id":3,"method":"review/start","params":params}));
+            }
+            None => {}
+        }
         for (_, path) in &self.ask.pictures {
             input.push(json!({"type":"localImage","path":path}));
         }
@@ -115,6 +143,17 @@ impl Turn {
         if msg["id"] == 4 {
             if let Some(text) = self.added.pop_front().filter(|_| msg["error"].is_object()) {
                 later(&text);
+            }
+            return Ok(());
+        }
+        if msg["id"] == SKILLS {
+            let folders = msg["result"]["data"].as_array().into_iter().flatten();
+            let skills = folders.filter_map(|folder| folder["skills"].as_array());
+            let skills = skills.flatten().filter(|skill| skill["enabled"] != false);
+            let mut commands = vec![review()];
+            commands.extend(listed_commands(skills));
+            if msg["error"].is_null() {
+                remember(ProviderId::CODEX, commands);
             }
             return Ok(());
         }
@@ -172,7 +211,8 @@ impl Turn {
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| failure("Missing Codex turn id"))?;
                 self.turn = Some(id.into());
-                Ok(())
+                let params = json!({"cwds":[self.cwd]});
+                self.send(json!({"id":SKILLS,"method":"skills/list","params":params}))
             }
             _ => Err(failure("Unexpected Codex response id")),
         }

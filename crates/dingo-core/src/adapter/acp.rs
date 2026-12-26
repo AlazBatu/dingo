@@ -3,8 +3,9 @@
 use super::agy_log::AgyLog;
 use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, as_base64, form, later, riskiest, Ask, Call, Dialog, Input, Pieces};
-use super::live::{keeps_trying, shortened};
+use super::live::{keeps_trying, listed_commands, shortened};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
+use crate::agent_commands::remember;
 use crate::mcp::{McpServerConfig, McpTransportKind};
 use crate::providers::modes::Mode;
 use crate::providers::{Acp, Provider};
@@ -237,12 +238,33 @@ impl Turn {
         (now == *reading).then_some(other)
     }
 
-    fn send_prompt(&mut self) -> Result<(), AdapterError> {
-        let text = match self.instructions.take().filter(|_| self.resume.is_none()) {
-            Some(instructions) => format!("{instructions}\n\n{}", self.ask.prompt),
-            None => self.ask.prompt.clone(),
+    fn remember_commands(&self, listed: &[Value]) {
+        let id = self.provider.id;
+        // OpenCode lists its commands up to `compact`, and then its skills. It says that a command
+        // is done when it has only begun, and never shows the answer.
+        let commands = listed.iter().position(|one| one["name"] == "compact");
+        let first = match commands {
+            Some(at) if id == ProviderId::OPENCODE => at,
+            None if id == ProviderId::OPENCODE => listed.len(),
+            _ => 0,
         };
-        let mut prompt = vec![json!({"type":"text","text":text})];
+        remember(id, listed_commands(&listed[first..]));
+    }
+
+    fn send_prompt(&mut self) -> Result<(), AdapterError> {
+        let instructions = self.instructions.take().filter(|_| self.resume.is_none());
+        let mut prompt = match instructions {
+            // OpenCode knows a command only at the beginning of what is not for the model alone.
+            Some(instructions) if self.ask.command.is_some() => vec![
+                json!({"type":"text","text":instructions,"annotations":{"audience":["assistant"]}}),
+                json!({"type":"text","text":self.ask.prompt}),
+            ],
+            Some(instructions) => {
+                let text = format!("{instructions}\n\n{}", self.ask.prompt);
+                vec![json!({"type":"text","text":text})]
+            }
+            None => vec![json!({"type":"text","text":self.ask.prompt})],
+        };
         for (kind, path) in &self.ask.pictures {
             if let Some(data) = as_base64(path) {
                 prompt.push(json!({"type":"image","mimeType":kind,"data":data}));
@@ -759,6 +781,9 @@ impl Dialog for Turn {
             (None, _) => return self.response(&message, emit),
             (Some("session/update"), None) => {
                 let ours = params["sessionId"].as_str() == self.state.session.as_deref();
+                if let Some(listed) = params["update"]["availableCommands"].as_array() {
+                    self.remember_commands(listed);
+                }
                 if self.state.asked && ours {
                     self.update(&params["update"], emit);
                     let step_ended = matches!(
@@ -826,6 +851,7 @@ mod tests {
             mode: Mode::Auto,
             model: None,
             effort: None,
+            command: None,
         };
         let mut turn = Turn::new(provider, acp, PathBuf::new(), ask);
         let mut said = |meta: Value| {

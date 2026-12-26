@@ -2,6 +2,7 @@
 
 pub mod actor;
 pub mod adapter;
+pub mod agent_commands;
 pub mod antigravity_client;
 pub mod bots;
 pub mod browser;

@@ -1461,6 +1461,8 @@ struct LoopParams<'a> {
     /// User-turn body without the dynamic `<dingo-turn-context>` preamble. The preamble is
     /// rebuilt before every attempt so the current time never goes stale.
     turn_body: &'a str,
+    /// The message of the user alone, when the agent gets nothing else beside it.
+    said: Option<&'a str>,
     /// Run creation timestamp (ms since epoch) used to report elapsed time to the model.
     run_started_ms: i64,
     exec_dir: &'a Path,
@@ -1700,6 +1702,14 @@ fn run_execution_loop_inner(
             && crate::role_id_for_name(params.primary_role) == "alpha"
         {
             worker_prompt = alpha_lock_prompt(&worker_prompt);
+        }
+        // A CLI knows its command only when nothing stands before it.
+        let command = params.said.filter(|text| {
+            let cli = worker_adapter.kind();
+            crate::agent_commands::called(ctx.data_dir, ctx.project_root, cli, text).is_some()
+        });
+        if let Some(command) = command.filter(|_| feedback.is_none()) {
+            worker_prompt = command.trim().to_owned();
         }
         let fallback_full_prompt = feedback
             .as_deref()
@@ -3385,6 +3395,7 @@ pub fn execute_queued_run_with_routing(
             primary_role: &options.role_name,
             raw_task_prompt: &options.prompt,
             turn_body: &options.prompt,
+            said: Some(&options.prompt),
             run_started_ms: created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),
@@ -3957,6 +3968,8 @@ pub fn continue_run(
             "{NOTICE_HEAD}{now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
         )
     };
+    let has_digest = run.session_id.is_none() && run.compacted_context.is_some();
+    let only_the_message = late.is_empty() && notice_text.is_empty() && !has_digest;
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
         (true, Some(digest)) if !digest.trim().is_empty() => format!(
             "Compacted context from earlier turns:\n{}\n\n{}",
@@ -4061,6 +4074,7 @@ pub fn continue_run(
             primary_role: &run.role_name,
             raw_task_prompt: &effective_prompt,
             turn_body: &effective_prompt,
+            said: only_the_message.then_some(user_follow_up),
             run_started_ms: run.created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),

@@ -13840,6 +13840,27 @@
       { cmd: '/help', insert: '/help', desc: 'Show available slash commands' }
     ];
     /* Only a Mac can be kept awake, so other systems do not offer the command. */
+    /* What each agent listed as its own commands and skills, by agent. */
+    var agentCommandLists = { project: null, at: 0, byAgent: {} };
+    function loadAgentCommands() {
+      var project = getProjectRoot();
+      if (agentCommandLists.project === project && Date.now() - agentCommandLists.at < 10000) return;
+      agentCommandLists = { project: project, at: Date.now(), byAgent: agentCommandLists.project === project ? agentCommandLists.byAgent : {} };
+      apiGet('/api/agent-commands?project_root=' + encodeURIComponent(project)).then(function (lists) {
+        if (agentCommandLists.project !== project) return;
+        agentCommandLists.byAgent = lists;
+        updateSlashPopup();
+      }).catch(function () { agentCommandLists.at = 0; });
+    }
+    /* Those of the agent that gets the message. Where Dingo has the same name, its own command runs. */
+    function agentCommands() {
+      var run = getRun(state.selectedId);
+      var worker = (!run && state.draftRoute && state.draftRoute.worker) || currentRouteForRole((run && run.role) || 'alpha').worker;
+      var own = SLASH_COMMANDS.map(function (c) { return c.cmd; });
+      return (agentCommandLists.byAgent[worker] || []).map(function (c) {
+        return { cmd: '/' + c.name, insert: '/' + c.name + ' ', desc: providerShortName(worker) + ': ' + c.description };
+      }).filter(function (c) { return own.indexOf(c.cmd) < 0; });
+    }
     function slashCommands() {
       return SLASH_COMMANDS.filter(function (c) { return c.cmd !== '/caffeinate' || state.canStayAwake; });
     }
@@ -14043,10 +14064,12 @@
       }
 
       if (raw.indexOf(' ') >= 0) return { title: '', items: [] };
+      loadAgentCommands();
       var query = raw.toLowerCase();
-      var matches = slashCommands().filter(function (c) {
-        return c.cmd.indexOf(query) >= 0;
-      }).slice(0, 12).map(function (c) {
+      function hits(list) {
+        return list.filter(function (c) { return c.cmd.toLowerCase().indexOf(query) >= 0; }).slice(0, 12);
+      }
+      var matches = hits(slashCommands()).concat(hits(agentCommands())).map(function (c) {
         return { label: c.cmd, insert: c.insert, desc: c.desc };
       });
       return { title: 'Slash Commands (Tab / Enter / ↑↓ / Esc)', items: matches };
@@ -14416,7 +14439,7 @@
               .catch(function (e) { recoverDraft(); toast(e.message, 'error'); });
             return;
           }
-        } else {
+        } else if (!agentCommands().some(function (c) { return c.cmd === parts[0]; })) {
           slashNotice('Unknown Command', 'Unknown command `' + cmd + '`. Type `/help` to list available commands.', true);
           return;
         }
@@ -14430,7 +14453,9 @@
       var noReview = planMode;
       var draft = state.draftRoute || {};
 
-      var activeSoul = resolveActiveSoul(rawText);
+      /* An agent knows its command only when nothing stands before it. */
+      var forAgent = text[0] === '/';
+      var activeSoul = forAgent ? null : resolveActiveSoul(rawText);
       if (activeSoul && activeSoul.soul && activeSoul.soul.instructions) {
         text = '[SOUL: ' + (activeSoul.soul.label || activeSoul.soul.name) + ' (' + activeSoul.soul.name + ')]\n'
           + activeSoul.soul.instructions + '\n[/SOUL]\n\n' + text;
@@ -14451,7 +14476,7 @@
       if (destination) {
         setFollowLive(true);
         clearActiveQuotes();
-        if (!noReview && takesMessagesWhileItWorks(destination)) addWhileItWorks(destination, text);
+        if (!noReview && !forAgent && takesMessagesWhileItWorks(destination)) addWhileItWorks(destination, text);
         else enqueueMessage(destination, text, noReview);
         renderQueue();
         setComposerMode();
