@@ -232,6 +232,9 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
         .collect()
 }
 
+/// The result of a subagent that works on when its lead has ended the answer.
+pub(super) const STILL_WORKS: &str = "Still at work when this answer ended.";
+
 /// Shows the list of steps an agent keeps for itself.
 pub(super) fn todo_list(todos: Vec<Value>, emit: &mut dyn FnMut(AgentEvent)) {
     let name = "todo_write".to_owned();

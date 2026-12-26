@@ -1,5 +1,6 @@
 //! One turn over the Agent Client Protocol, which OpenCode and agy speak.
 //! <https://agentclientprotocol.com>
+use super::agy_log::AgyLog;
 use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, as_base64, form, later, riskiest, Ask, Call, Dialog, Input, Pieces};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
@@ -69,6 +70,8 @@ struct State {
     refusals: usize,
     /// The CLI cannot resume a session, only load it.
     loads: bool,
+    /// Where agy keeps what its tools gave.
+    log: Option<AgyLog>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -303,6 +306,9 @@ impl Turn {
                     .map(str::to_owned)
                     .or_else(|| self.resume.clone())
                     .ok_or_else(|| self.failure("the CLI named no session"))?;
+                if self.provider.id == ProviderId::AGY {
+                    self.state.log = AgyLog::of(&session);
+                }
                 self.state.session = Some(session.clone());
                 self.state.offered = result.clone();
                 self.choose();
@@ -352,6 +358,7 @@ impl Turn {
                     (Some("cancelled"), _) => Err(AdapterError::Cancelled),
                     (Some("refusal"), _) => Err(self.failure("the model refused to answer")),
                     _ => {
+                        self.subagents(true, emit);
                         emit(AgentEvent::Completed { summary: None });
                         Ok(true)
                     }
@@ -401,6 +408,7 @@ impl Turn {
                 super::live::todo_list(todos, emit);
             }
             "usage_update" => {
+                self.subagents(false, emit);
                 self.state.context = update["used"].as_u64().unwrap_or(0);
                 let total = Tokens::of(&update["_meta"]["antigravity"]["turnUsage"]);
                 let _ = total.since(self.state.counted).event(false).map(emit);
@@ -443,10 +451,32 @@ impl Turn {
         if ended {
             let name = entry.0.clone();
             self.state.calls.remove(id);
+            let mut output = output(update);
+            if let Some(log) = self.state.log.as_mut().filter(|_| output.is_empty()) {
+                let tool = update["name"].as_str().unwrap_or(&name);
+                match log.result(&name, tool, raw) {
+                    Some(found) => output = found,
+                    // In the chat the call goes on until its subagents answer.
+                    None => return,
+                }
+            }
             emit(AgentEvent::ToolResult {
                 name,
-                output: output(update),
+                output,
                 is_error: status == "failed",
+            });
+        }
+    }
+
+    /// Shows what the subagents of agy answered since the last time.
+    fn subagents(&mut self, at_the_end: bool, emit: &mut dyn FnMut(AgentEvent)) {
+        let log = self.state.log.as_mut();
+        for (name, output) in log.map_or_else(Vec::new, |log| log.answered(at_the_end)) {
+            self.state.pieces.flush(emit);
+            emit(AgentEvent::ToolResult {
+                name,
+                output,
+                is_error: false,
             });
         }
     }
@@ -634,6 +664,9 @@ impl Dialog for Turn {
         if self.state.session.is_some() {
             self.state.counted = Tokens::default();
             self.state.calls.clear();
+            if let Some(log) = &mut self.state.log {
+                log.forget();
+            }
             // The session has the instructions.
             self.instructions = None;
             self.choose();

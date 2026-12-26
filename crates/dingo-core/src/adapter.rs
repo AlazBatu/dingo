@@ -24,6 +24,7 @@ use crate::process::{
 use crate::providers::modes::Mode;
 
 mod acp;
+mod agy_log;
 mod claude_live;
 mod codex_app;
 mod codex_items;

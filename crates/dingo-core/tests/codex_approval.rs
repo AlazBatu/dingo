@@ -280,10 +280,15 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
     };
     let item = |method: &str, item: &str| line(method, "session-1", &format!(r#""item":{item}"#));
     let tool = r#"{"id":"m","type":"mcpToolCall","server":"docs","tool":"find","arguments":{"q":"a"},"result":{"content":[{"type":"text","text":"found"}]}}"#;
-    let agent = |kind: &str| {
-        format!(
-            r#"{{"id":"{kind}","type":"subAgentActivity","kind":"{kind}","agentThreadId":"t2","agentPath":"/root/ping","model":null}}"#
-        )
+    let agent = |method: &str, thread: &str, kind: &str| {
+        let life = format!(
+            r#"{{"id":"{thread}-{kind}","type":"subAgentActivity","kind":"{kind}","agentThreadId":"{thread}","agentPath":"/root/{thread}","model":null}}"#
+        );
+        item(method, &life)
+    };
+    let says = |thread: &str, text: &str| {
+        let message = format!(r#""item":{{"id":"x","type":"agentMessage","text":"{text}"}}"#);
+        line("item/completed", thread, &message)
     };
     let steps = [
         line(
@@ -292,15 +297,15 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
             r#""plan":[{"step":"Look","status":"inProgress"}]"#,
         ),
         item("item/started", tool),
-        item("item/started", &agent("started")),
-        item("item/completed", &agent("started")),
+        agent("item/started", "ping", "started"),
+        agent("item/completed", "ping", "started"),
+        agent("item/completed", "pong", "started"),
+        agent("item/completed", "slow", "started"),
         item("item/completed", tool),
-        line(
-            "item/completed",
-            "t2",
-            r#""item":{"id":"x","type":"agentMessage","text":"PING"}"#,
-        ),
-        item("item/completed", &agent("completed")),
+        says("pong", "PONG"),
+        agent("item/completed", "pong", "completed"),
+        says("ping", "PING"),
+        agent("item/completed", "ping", "completed"),
     ];
     let script = SERVER.replace(END, &format!("{}\n{END}", steps.join("\n")));
     let asked = std::sync::atomic::AtomicUsize::new(0);
@@ -324,8 +329,12 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
             "todo_write: ",
             "mcp__docs__find starts",
             "spawn_agent starts",
+            "spawn_agent starts",
+            "spawn_agent starts",
             "mcp__docs__find: found",
             "spawn_agent: PING",
+            "spawn_agent: PONG",
+            "spawn_agent: Still at work when this answer ended.",
         ]
     );
 }
