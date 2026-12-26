@@ -1,6 +1,7 @@
 //! What the CLIs that keep a conversation open over stdin and stdout have in common: a question of
 //! the CLI reaches the user, and the turn goes on with the answer.
 use super::{AdapterError, AgentEvent, ProviderId};
+use crate::agent_commands::AgentCommand;
 use crate::permissions::{ApprovalRequest, EffectClass, PermissionDecision};
 use crate::providers::modes::Mode;
 use crate::security::redact_secrets;
@@ -22,6 +23,8 @@ pub(super) struct Ask {
     pub mode: Mode,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The command of the CLI that the prompt calls, and what comes after its name.
+    pub command: Option<(AgentCommand, String)>,
 }
 
 pub(super) trait Dialog {
@@ -231,6 +234,23 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
                 return None;
             }
             Some((kind, path))
+        })
+        .collect()
+}
+
+/// What a CLI lists as its commands.
+pub(super) fn listed_commands<'a>(
+    listed: impl IntoIterator<Item = &'a Value>,
+) -> Vec<AgentCommand> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    listed
+        .into_iter()
+        .filter_map(|command| {
+            Some(AgentCommand {
+                name: text(&command["name"])?,
+                description: text(&command["description"]).unwrap_or_default(),
+                path: text(&command["path"]),
+            })
         })
         .collect()
 }

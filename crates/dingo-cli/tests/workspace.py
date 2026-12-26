@@ -988,6 +988,9 @@ def respond(route):
         data = skills_state
     elif path.endswith("/files"):
         data = dict(files=["crates/dingo-cli/src/web.rs", "crates/dingo-core/src/hooks.rs", "docs/backlog.md"])
+    elif path.endswith("/agent-commands"):
+        commands = [dict(name="Fruit", description="Says a fruit"), dict(name="compact", description="Of the agent")]
+        data = {agent: commands for agent in ("claude", "codex", "opencode")}
     elif path.endswith("/endpoints"):
         data = dict(profiles=[])
     elif path.endswith("/quota"):
@@ -2247,6 +2250,26 @@ def check_truncated_events_banner(page):
     events_truncated["on"] = False
     page.reload()
     expect(page.locator("#events-truncated-banner")).to_have_count(0)
+
+
+def check_commands_of_the_agent(page):
+    get = page.locator
+    posts.clear()
+    inp = get("#main-input")
+    inp.fill("/fru")
+    expect(get("#slash-popup")).to_contain_text(re.compile("(Claude|Codex|OpenCode): Says a fruit"))
+    inp.press("Tab")
+    expect(inp).to_have_value("/Fruit ")
+    inp.fill("/compact")
+    expect(get("#slash-popup .slash-item")).to_have_count(1)
+    inp.fill("/unknown now")
+    inp.press("Enter")
+    expect(inp).to_have_value("/unknown now")
+    assert not any(p.endswith("/api/runs") for p, _ in posts), posts
+    inp.fill("/Fruit apple")
+    with page.expect_response(lambda r: r.url.endswith("/api/runs") and r.request.method == "POST"):
+        inp.press("Enter")
+    assert last_post("/api/runs")[1]["prompt"] == "/Fruit apple"
 
 
 def check_learn_command(page):
@@ -5142,6 +5165,8 @@ def test_workspace():
         page.reload()
         expect(get("#welcome-view")).to_be_visible()
         check_prompt_history(page)
+        check_commands_of_the_agent(page)
+        page.goto("http://localhost/")
         check_learn_command(page)
         check_reload_command(page)
         check_skill_candidate_card(page)

@@ -1,7 +1,8 @@
 //! One turn of Claude Code over its two-way JSON protocol, the one its own SDK uses.
 use super::kept::{message_beside, WORK_IS_GONE};
-use super::live::{allowed, answers, as_base64, Ask, Call, Dialog, Input, Pieces};
-use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser};
+use super::live::{allowed, answers, as_base64, listed_commands, Ask, Call, Dialog, Input, Pieces};
+use super::{classify_cli_failure, AdapterError, AgentEvent, ClaudeStreamParser, ProviderId};
+use crate::agent_commands::remember;
 use crate::providers::modes::Mode;
 use crate::tools::is_run_cancelled;
 use serde_json::{json, Value};
@@ -319,6 +320,9 @@ impl Dialog for Turn {
                 if response["subtype"] == "error" {
                     let text = response["error"].as_str().unwrap_or("claude did not start");
                     return Err(classify_cli_failure("claude", None, text, None));
+                }
+                if let Some(listed) = response["response"]["commands"].as_array() {
+                    remember(ProviderId::CLAUDE, listed_commands(listed));
                 }
             }
             Some("stream_event") if !of_a_subagent => self.stream(&message["event"], emit),

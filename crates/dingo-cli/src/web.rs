@@ -912,6 +912,12 @@ fn handle_connection(
             );
             respond_json(&mut stream, status, &body);
         }
+        ("GET", Route::AgentCommands) => {
+            let project_root = query_param(&request.query, "project_root");
+            let project_root = project_root.map_or_else(current_cwd, PathBuf::from);
+            let known = dingo_core::agent_commands::known(data_dir, &project_root);
+            respond_json(&mut stream, 200, &serde_json::json!(known).to_string());
+        }
         ("GET", Route::Skills) => {
             respond_json(&mut stream, 200, &api_list_skills(data_dir, &request.query));
         }
@@ -1364,6 +1370,7 @@ enum Route {
     MemoryDelete(i64),
     Keys,
     Files,
+    AgentCommands,
     Reload,
     Skills,
     Endpoints,
@@ -1428,6 +1435,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/memory", |_| Some(Route::Memory)),
     ("/api/keys", |_| Some(Route::Keys)),
     ("/api/files", |_| Some(Route::Files)),
+    ("/api/agent-commands", |_| Some(Route::AgentCommands)),
     ("/api/reload", |_| Some(Route::Reload)),
     ("/api/skills", |_| Some(Route::Skills)),
     ("/api/endpoints", |_| Some(Route::Endpoints)),
@@ -6861,6 +6869,7 @@ mod tests {
             assert!(matches!(route(invalid), Route::NotFound));
         }
         assert!(matches!(route("/api/skills"), Route::Skills));
+        assert!(matches!(route("/api/agent-commands"), Route::AgentCommands));
         assert!(matches!(route("/api/skills/delete"), Route::SkillsDelete));
         assert!(matches!(
             route("/api/skills/recommend"),

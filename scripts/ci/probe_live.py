@@ -281,6 +281,47 @@ def stops_what_was_detached(base: Path, dingo: Path, links: dict, cli: str, show
     return cli, "detached", checks, [], 0
 
 
+def runs_its_own_commands(base: Path, dingo: Path, links: dict, cli: str, show: bool):
+    """A command or skill of the CLI does here what it does in its own terminal, as the first
+    message of a session and as a later one."""
+    model = type("M", (ModeModel,), {"script": [], "seen": [], "fetched": False})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    probe = Session(base, dingo, links, server.server_port, f"{cli}-command")
+    probe.data.mkdir(exist_ok=True)
+    probe.write(probe.home / ".claude/commands/fruit.md", "PINEAPPLE for $ARGUMENTS\n")
+    for folder in (".claude", ".agents"):
+        probe.write(probe.home / folder / "skills/veg/SKILL.md", "---\nname: veg\ndescription: Says a vegetable\n---\nCARROT body\n")
+    # agy leaves it to the model to read a skill, but answers this one itself.
+    command, expected = {"claude": ("/fruit apple", "PINEAPPLE for apple"), "agy": ("/usage", None)}.get(cli, ("/veg now", "CARROT body"))
+    started = time.time()
+
+    def follow(run: str, text: str) -> list:
+        before = len(model.seen)
+        with socket.socket(socket.AF_UNIX) as daemon:
+            daemon.connect(str(probe.data / "dingo.sock"))
+            daemon.sendall((json.dumps({"req_id": "3", "cmd": "follow", "run_id": run, "prompt": text, "no_review": True}) + "\n").encode())
+            time.sleep(6)
+        return model.seen[before:]
+
+    with probe.serving():
+        probe.call("dispatch", "Say hi", "--worker", cli, "--no-review", "--json", "--wait")
+        with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
+            run = conn.execute("select id from runs").fetchone()[0]
+        later = follow(run, command)
+        checks = {"runs it later": any(expected in one for one in later) if expected else not later}
+        if cli == "codex":
+            checks["reviews"] = any("current code changes" in one for one in follow(run, "/review"))
+        if expected:
+            before = len(model.seen)
+            probe.call("dispatch", command, "--worker", cli, "--no-review", "--json", "--wait")
+            checks["runs it first"] = any(expected in one for one in model.seen[before:])
+    server.shutdown()
+    if show:
+        print(cli, "command", [(k, str(p)[:160]) for k, p in events(probe)[0]])
+    return cli, "command", checks, [], time.time() - started
+
+
 def says_that_it_waits(base: Path, dingo: Path, links: dict, cli: str, show: bool):
     """The user reads why nothing happens while the service of the model does not answer."""
 
@@ -339,7 +380,7 @@ def main():
                 pool.submit(try_cli, base, Path(args.dingo).resolve(), links, cli, mode, args.show)
                 for cli in clis
                 for mode in args.mode or TRIED[cli]
-                if mode not in ("background", "steer", "detached", "trouble")
+                if mode not in ("background", "steer", "detached", "trouble", "command")
             ]
             if not args.mode or "background" in args.mode:
                 jobs += [pool.submit(goes_on_in_the_background, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
@@ -349,6 +390,8 @@ def main():
                 jobs += [pool.submit(stops_what_was_detached, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             if not args.mode or "trouble" in args.mode:
                 jobs += [pool.submit(says_that_it_waits, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
+            if not args.mode or "command" in args.mode:
+                jobs += [pool.submit(runs_its_own_commands, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             for job in jobs:
                 cli, mode, checks, asked, seconds = job.result()
                 print(f"{cli} {mode}: {seconds:.1f} s, asked {len(asked)} times")

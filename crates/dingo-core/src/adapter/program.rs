@@ -1,5 +1,6 @@
 //! The agents that are programs of their own, whichever protocol they speak.
 use super::*;
+use crate::agent_commands::AgentCommand;
 use crate::providers::{Acp, Program, Protocol, Provider};
 
 /// Runs the turns of one program.
@@ -192,6 +193,7 @@ impl ProgramAgent {
             mode,
             model: self.model_override.clone(),
             effort: None,
+            command: None,
         };
         let turn = claude_live::Turn::new(request.working_dir.clone(), mode, ask.model.clone());
         let limits = self.limits();
@@ -213,7 +215,13 @@ impl ProgramAgent {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
-        let mut prompt = request.prompt.clone();
+        let command = called(ProviderId::CODEX, &request.prompt);
+        let mut prompt = match &command {
+            Some((AgentCommand { name, path, .. }, rest)) if path.is_some() => {
+                format!("${name} {rest}")
+            }
+            _ => request.prompt.clone(),
+        };
         let resume_session_id = resume_session_id.map(str::trim).filter(|s| !s.is_empty());
         let instructions = request
             .role_instructions
@@ -296,6 +304,7 @@ impl ProgramAgent {
                 mode,
                 model: self.model_override.clone(),
                 effort: self.effort.map(|effort| effort.as_str().to_owned()),
+                command,
             };
             let folder = if cfg!(target_os = "macos") {
                 &working_dir
@@ -426,6 +435,7 @@ impl ProgramAgent {
             mode,
             model: self.model_override.clone(),
             effort: effort.map(str::to_owned),
+            command: called(id, &request.prompt),
         };
         if id == ProviderId::OPENCODE {
             self.set_up_opencode(&mut cmd, &mut ask, &servers, held_back.as_ref());
@@ -497,6 +507,12 @@ impl ProgramAgent {
             ask.effort = variant;
         }
     }
+}
+
+/// The command of `cli` that this message of the user calls.
+fn called(cli: ProviderId, prompt: &str) -> Option<(AgentCommand, String)> {
+    let run = crate::tools::current_run_context()?;
+    crate::agent_commands::called(&run.data_dir, &run.project_root, cli, prompt)
 }
 
 impl CliAdapter for ProgramAgent {
