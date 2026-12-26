@@ -693,6 +693,9 @@ def respond(route):
         if path.endswith("/api/looking"):  # sent whenever the window comes to the front
             return route.fulfill(json=dict(ok=True))
         posts.append((path, payload))
+        if answered := re.search(r"/api/decisions/(\d+)$", path):
+            # The page asks for the list again at any moment, so it loses a decision only now.
+            waiting_decisions[:] = [one for one in waiting_decisions if one["id"] != int(answered[1])]
         if path.endswith("/api/onboarding"):
             onboarding_state["complete"] = bool((payload or {}).get("complete"))
             onboarding_state["mode"] = (payload or {}).get("mode") or "basic"
@@ -3649,7 +3652,6 @@ def check_decisions(page):
     expect(days.get_by_role("status")).to_have_text("Choose an answer or add a note.")
     for day in ("o0", "o1", "o2"):
         days.locator(f'.choice[data-option="{day}"]').click()
-    waiting_decisions.pop()
     days.get_by_role("button", name="Send answer").click()
     assert last_post("/api/decisions/9")[1]["options"] == ["o0", "o1", "o2"]
     refresh(page)
@@ -3676,7 +3678,6 @@ def check_decisions(page):
     card.get_by_role("button", name="Send answer").click()
     expect(card.get_by_role("status")).to_have_text("Choose a second way first.")
     card.locator('.choice[data-option="worker"]').click()
-    waiting_decisions.pop(0)
     card.get_by_role("button", name="Send answer").click()
     expect(card).to_have_count(0)
     assert last_post("/api/decisions/1")[1] == dict(
@@ -3692,7 +3693,6 @@ def check_decisions(page):
     expect(made.locator("input")).to_have_value("Use A5")
     expect(made.locator("input")).to_be_focused()
     waiting_decisions.pop()
-    waiting_decisions.pop(0)
     made.get_by_role("button", name="Do this instead: Use Letter").click()
     expect(made).to_have_count(0)
     assert last_post("/api/decisions/2")[1] == dict(action="answer", note="Use Letter")
@@ -3700,7 +3700,6 @@ def check_decisions(page):
     late = get('#waiting-list .decision[data-decision="3"]')
     expect(late.get_by_role("button", name="Keep it")).to_be_visible()
     late.locator('.choice[data-option="tr"]').click()
-    waiting_decisions.clear()
     late.get_by_role("button", name="Change it").click()
     expect(late).to_have_count(0)
     # A result leaves the list for good once it was looked at.

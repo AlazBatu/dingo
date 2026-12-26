@@ -571,6 +571,7 @@ fn protect_database(profile: &mut String, data_dir: &Path) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 const SETTINGS_OF_THE_USER: [&str; 4] = [
     "provider-modes.json",
     "permission-rules.json",
