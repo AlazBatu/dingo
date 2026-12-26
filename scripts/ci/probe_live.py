@@ -285,7 +285,8 @@ def says_that_it_waits(base: Path, dingo: Path, links: dict, cli: str, show: boo
     """The user reads why nothing happens while the service of the model does not answer."""
 
     class Overloaded(ModeModel):
-        script, seen, fetched, left = [], [], False, 14 if cli == "codex" else 4
+        # agy also asks for a title, which fails as often.
+        script, seen, fetched, left = [], [], False, {"codex": 14, "agy": 6}.get(cli, 4)
 
         def do_POST(self):
             cls = type(self)
@@ -315,9 +316,7 @@ def says_that_it_waits(base: Path, dingo: Path, links: dict, cli: str, show: boo
         print(cli, "trouble", runs, [(k, str(p)[:260]) for k, p in log])
     warnings = [p["text"] for k, p in log if k == "text_delta" and p["text"].startswith("[warning] ")]
     checks = {"gets through": bool(runs) and runs[0][0] == "completed"}
-    # OpenCode and agy tell nothing of it over ACP.
-    if cli in ("claude", "codex"):
-        checks["says so once"] = sum("by itself" in text for text in warnings) == 1
+    checks["says so once"] = sum("by itself" in text for text in warnings) == 1
     return cli, "trouble", checks, [], seconds
 
 

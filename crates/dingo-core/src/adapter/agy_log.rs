@@ -1,7 +1,8 @@
-//! What agy's tools gave. agy says over ACP that a search or a subagent is done, and nothing of what
-//! came of it. Its log of the conversation has that.
+//! What agy does not say over ACP: what a search or a subagent gave, that its service does not answer
+//! and that it shortened the conversation. Its log of the conversation has that.
 
-use super::live::STILL_WORKS;
+use super::live::{keeps_trying, shortened, STILL_WORKS};
+use super::AgentEvent;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 /// A long conversation has a long log, and a result is near its end.
 const TAIL: u64 = 2 * 1024 * 1024;
+const AGY: &str = "Antigravity";
 /// agy writes a result shortly after it says that the call is done.
 const PATIENCE: Duration = Duration::from_millis(600);
 
@@ -19,6 +21,8 @@ pub(super) struct AgyLog {
     from: Option<u64>,
     taken: HashSet<u64>,
     subagents: Vec<Subagent>,
+    /// The length of the log and its last step when [`Self::news`] last read it.
+    read: (u64, Option<u64>),
 }
 
 /// A call that started subagents, and has its result when they answered.
@@ -48,8 +52,10 @@ impl AgyLog {
             from: None,
             taken: HashSet::new(),
             subagents: Vec::new(),
+            read: (0, None),
         };
         log.from = log.steps().last().and_then(number);
+        log.read.1 = log.from;
         log
     }
 
@@ -114,6 +120,26 @@ impl AgyLog {
         None
     }
 
+    /// What the user should know since the last time. Reads the log only when it has grown.
+    pub(super) fn news(&mut self) -> Vec<AgentEvent> {
+        let length = std::fs::metadata(&self.file).map_or(0, |file| file.len());
+        if length == self.read.0 {
+            return Vec::new();
+        }
+        let mut steps = self.steps();
+        steps.retain(|step| number(step) > self.read.1);
+        let last = steps.last();
+        self.read = (length, last.and_then(number).or(self.read.1));
+        let made_room = steps.iter().any(|step| step["type"] == "CHECKPOINT");
+        // agy often gets through at once, and nobody has to know.
+        let refused = last.filter(|step| failed_attempts(step) > 1).map(|step| {
+            let status = step["error_code"].as_u64().filter(|code| *code >= 400);
+            keeps_trying(AGY, status, step["error"].as_str().unwrap_or_default())
+        });
+        let made_room = made_room.then(|| shortened(AGY));
+        made_room.into_iter().chain(refused).collect()
+    }
+
     /// Forgets the subagents of a turn that did not come to its end.
     pub(super) fn forget(&mut self) {
         self.subagents.clear();
@@ -148,6 +174,16 @@ impl AgyLog {
         }
         done
     }
+}
+
+/// How often in a row the service failed, when `step` says that it did.
+fn failed_attempts(step: &Value) -> u64 {
+    let error = step["error"].as_str().unwrap_or_default();
+    let count = error.strip_prefix("API error (attempt ");
+    let count = count.and_then(|rest| rest.split(')').next()?.parse().ok());
+    count
+        .filter(|_| step["type"] == "ERROR_MESSAGE")
+        .unwrap_or(0)
 }
 
 fn number(step: &Value) -> Option<u64> {
@@ -276,6 +312,38 @@ mod tests {
             [pair("a", STILL_WORKS), pair("b", "PONG\nand more")]
         );
         assert!(log.answered(true).is_empty());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_user_hears_that_agy_waits_or_shortened_the_conversation() {
+        let file = log_file();
+        let failed = |step: u64, attempt: u64, code: u64, why: &str| {
+            let error = format!("API error (attempt {attempt}): {why}");
+            json!({"step_index":step,"type":"ERROR_MESSAGE","error":error,"error_code":code})
+        };
+        let mut steps = vec![failed(1, 3, 503, "old"), json!({"step_index":2})];
+        write(&file, &steps);
+        let mut log = AgyLog::at(&file);
+        let mut news = |step: Value| {
+            steps.push(step);
+            write(&file, &steps);
+            let texts = log.news().into_iter().map(|event| match event {
+                AgentEvent::Notice { text, .. } => text,
+                other => format!("{other:?}"),
+            });
+            texts.collect::<Vec<_>>().join("|")
+        };
+        assert_eq!(news(failed(3, 1, 503, "Overloaded")), "");
+        assert_eq!(
+            news(failed(4, 2, 503, "Error 503")),
+            "The service of Antigravity is overloaded. Antigravity keeps trying, and goes on by itself."
+        );
+        // 2 is a code of agy, and no status of a service.
+        assert!(news(failed(5, 3, 2, "request failed")).contains("does not answer"));
+        assert_eq!(news(json!({"step_index":6,"type":"PLANNER_RESPONSE"})), "");
+        assert!(news(json!({"step_index":7,"type":"CHECKPOINT"})).contains("shortened"));
+        assert!(log.news().is_empty());
         std::fs::remove_file(file).unwrap();
     }
 

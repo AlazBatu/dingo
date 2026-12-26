@@ -321,7 +321,7 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
         .filter_map(|event| match event {
             AgentEvent::ToolCall { name, .. } => Some(format!("{name} starts")),
             AgentEvent::ToolResult { name, output, .. } => Some(format!("{name}: {output}")),
-            AgentEvent::TextDelta { text } | AgentEvent::Notice { text } => Some(text.clone()),
+            AgentEvent::TextDelta { text } | AgentEvent::Notice { text, .. } => Some(text.clone()),
             _ => None,
         })
         .skip_while(|step| step != "done")

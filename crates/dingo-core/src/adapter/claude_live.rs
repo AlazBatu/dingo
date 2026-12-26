@@ -189,13 +189,14 @@ fn notice(message: &Value) -> Option<AgentEvent> {
     const SHORT: u64 = 2;
     let text = match message["subtype"].as_str()? {
         "api_retry" if message["attempt"].as_u64() == Some(SHORT) => {
-            let trouble = match (message["error"].as_str(), message["error_status"].as_u64()) {
-                (Some("overloaded"), _) => "is overloaded".to_owned(),
-                (Some("rate_limit"), _) => "takes no more requests for the moment".to_owned(),
-                (_, Some(status)) => format!("answers with error {status}"),
-                _ => "does not answer".to_owned(),
+            let said = message["error"].as_str().unwrap_or_default();
+            let status = message["error_status"].as_u64();
+            let status = if said == "rate_limit" {
+                Some(429)
+            } else {
+                status
             };
-            format!("The service of Claude {trouble}. Claude keeps trying, and goes on by itself.")
+            return Some(super::live::keeps_trying("Claude", status, said));
         }
         "compact_boundary" => return Some(super::live::shortened("Claude")),
         "model_refusal_fallback" => format!(
@@ -205,7 +206,7 @@ fn notice(message: &Value) -> Option<AgentEvent> {
         ),
         _ => return None,
     };
-    Some(AgentEvent::Notice { text })
+    Some(AgentEvent::Notice { text, again: true })
 }
 
 /// What Dingo calls a call of Claude Code, so that the rules of a project apply to every agent.
@@ -371,7 +372,7 @@ mod notice_tests {
     #[test]
     fn what_claudes_terminal_says_beside_the_answer_is_a_notice() {
         let text = |message: Value| match notice(&message) {
-            Some(AgentEvent::Notice { text }) => text,
+            Some(AgentEvent::Notice { text, .. }) => text,
             other => format!("{other:?}"),
         };
         let retry = |attempt: u64, error: &str, status: Value| json!({"subtype":"api_retry","attempt":attempt,"error":error,"error_status":status});

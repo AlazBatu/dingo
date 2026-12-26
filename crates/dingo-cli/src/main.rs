@@ -2288,7 +2288,7 @@ fn print_event(role: &str, event: &AgentEvent) {
         AgentEvent::Failed { message } => {
             eprintln!("[{role}:failed] {message}");
         }
-        AgentEvent::Notice { text } => {
+        AgentEvent::Notice { text, .. } => {
             eprintln!("[{role}:notice] {text}");
         }
         AgentEvent::Unknown => {

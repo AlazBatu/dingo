@@ -262,7 +262,7 @@ impl NativeAgent {
                     "{} does not answer for the moment. Dingo tries again by itself.",
                     self.provider.label
                 );
-                emit(AgentEvent::Notice { text });
+                emit(AgentEvent::Notice { text, again: true });
             }
             stream::sleep(wait)?;
         }

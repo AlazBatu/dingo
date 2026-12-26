@@ -402,6 +402,7 @@ impl Dialog for Turn {
                         "Codex cannot reach its service. It keeps trying, and goes on by itself.";
                     emit(AgentEvent::Notice {
                         text: text.to_owned(),
+                        again: true,
                     });
                 }
             }
@@ -410,6 +411,7 @@ impl Dialog for Turn {
                     self.pieces.flush(emit);
                     emit(AgentEvent::Notice {
                         text: text.to_owned(),
+                        again: false,
                     });
                 }
             }
@@ -417,6 +419,7 @@ impl Dialog for Turn {
                 if let (Some(from), Some(to)) = (p["fromModel"].as_str(), p["toModel"].as_str()) {
                     emit(AgentEvent::Notice {
                         text: format!("Codex answers with {to} instead of {from}."),
+                        again: true,
                     });
                 }
             }

@@ -61,6 +61,9 @@ pub(super) trait Dialog {
         None
     }
 
+    /// Nothing came for a moment, which can have a reason that the CLI writes elsewhere.
+    fn quiet(&mut self, _emit: &mut dyn FnMut(AgentEvent)) {}
+
     /// Whether the CLI says that something still runs in the background.
     fn has_work(&self) -> bool {
         false
@@ -236,6 +239,23 @@ pub(crate) fn pictures(prompt: &str, readable: &[PathBuf]) -> Vec<(&'static str,
 pub(super) fn shortened(who: &str) -> AgentEvent {
     AgentEvent::Notice {
         text: format!("The conversation became long, so {who} shortened what it remembers of it."),
+        again: true,
+    }
+}
+
+/// Tells the user why nothing happens while the CLI asks its service again. `said` is the error in
+/// the words of the CLI.
+pub(super) fn keeps_trying(who: &str, status: Option<u64>, said: &str) -> AgentEvent {
+    let trouble = match status {
+        _ if said.to_lowercase().contains("overloaded") => "is overloaded".to_owned(),
+        Some(503 | 529) => "is overloaded".to_owned(),
+        Some(429) => "takes no more requests for the moment".to_owned(),
+        Some(status) => format!("answers with error {status}"),
+        None => "does not answer".to_owned(),
+    };
+    AgentEvent::Notice {
+        text: format!("The service of {who} {trouble}. {who} keeps trying, and goes on by itself."),
+        again: true,
     }
 }
 

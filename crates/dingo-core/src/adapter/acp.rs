@@ -3,6 +3,7 @@
 use super::agy_log::AgyLog;
 use super::kept::{message_beside, WORK_IS_GONE};
 use super::live::{allowed, as_base64, form, later, riskiest, Ask, Call, Dialog, Input, Pieces};
+use super::live::{keeps_trying, shortened};
 use super::{classify_cli_failure, AdapterError, AgentEvent, ProviderId};
 use crate::mcp::{McpServerConfig, McpTransportKind};
 use crate::providers::modes::Mode;
@@ -407,7 +408,22 @@ impl Turn {
                     .collect();
                 super::live::todo_list(todos, emit);
             }
+            "session_info_update" => {
+                let retry = &update["_meta"]["opencode/retry"];
+                if keeps_the_user_waiting(retry) {
+                    let error = &retry["error"];
+                    let said = error["message"].as_str().unwrap_or_default();
+                    let status = error["status"].as_u64();
+                    self.state.pieces.flush(emit);
+                    emit(keeps_trying(self.provider.name, status, said));
+                }
+                if update["_meta"]["opencode/compaction"]["status"] == "completed" {
+                    self.state.pieces.flush(emit);
+                    emit(shortened(self.provider.name));
+                }
+            }
             "usage_update" => {
+                self.quiet(emit);
                 self.subagents(false, emit);
                 self.state.context = update["used"].as_u64().unwrap_or(0);
                 let total = Tokens::of(&update["_meta"]["antigravity"]["turnUsage"]);
@@ -556,6 +572,17 @@ impl Turn {
     }
 }
 
+/// Whether OpenCode was refused twice, or waits long after the first time. It mostly gets through
+/// at once, and nobody has to know. `attempt` is the one to come.
+fn keeps_the_user_waiting(retry: &Value) -> bool {
+    const LONG_MS: i64 = 10_000;
+    let soon = crate::clock::format_iso8601(crate::clock::now_ms() + LONG_MS, 0);
+    let at = retry["nextRetryAt"].as_str().unwrap_or_default();
+    // Both times are UTC, and the same up to the seconds when written.
+    let waits_long = at.get(..19).is_some_and(|at| at > &soon[..19]);
+    retry["attempt"].as_u64().is_some_and(|attempt| attempt > 2) || waits_long
+}
+
 /// The option of the session for this category, such as its model.
 fn option<'a>(session: &'a Value, category: &str) -> Option<&'a Value> {
     let options = session["configOptions"].as_array()?;
@@ -688,6 +715,14 @@ impl Dialog for Turn {
         can
     }
 
+    fn quiet(&mut self, emit: &mut dyn FnMut(AgentEvent)) {
+        let news = self.state.log.as_mut().map(AgyLog::news);
+        for event in news.into_iter().flatten() {
+            self.state.pieces.flush(emit);
+            emit(event);
+        }
+    }
+
     fn session(&self) -> Option<&str> {
         self.state.session.as_deref()
     }
@@ -756,5 +791,62 @@ impl Dialog for Turn {
             (Some(_), None) => {}
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_wait_for_the_service_is_not_worth_a_word() {
+        let at = |ms: i64| {
+            let time = crate::clock::format_iso8601(crate::clock::now_ms() + ms, 0);
+            time.replace("+00:00", ".173Z")
+        };
+        let waits = |attempt: u64, ms: i64| {
+            keeps_the_user_waiting(&json!({"attempt":attempt,"nextRetryAt":at(ms)}))
+        };
+        assert!(!waits(2, 2_000));
+        assert!(waits(2, 60_000));
+        assert!(waits(3, 2_000));
+        assert!(!keeps_the_user_waiting(&Value::Null));
+    }
+
+    #[test]
+    fn what_opencode_says_beside_the_answer_is_a_notice() {
+        let provider = ProviderId::OPENCODE.provider();
+        let program = provider.program().expect("OpenCode is a program");
+        let crate::providers::Protocol::Acp(acp) = &program.speaks else {
+            panic!("OpenCode speaks ACP");
+        };
+        let ask = Ask {
+            prompt: String::new(),
+            pictures: Vec::new(),
+            mode: Mode::Auto,
+            model: None,
+            effort: None,
+        };
+        let mut turn = Turn::new(provider, acp, PathBuf::new(), ask);
+        let mut said = |meta: Value| {
+            let mut texts = Vec::new();
+            let update = json!({"sessionUpdate":"session_info_update","_meta":meta});
+            turn.update(&update, &mut |event| match event {
+                AgentEvent::Notice { text, again: true } => texts.push(text),
+                other => panic!("{other:?}"),
+            });
+            texts.join("|")
+        };
+        let error = json!({"type":"provider.internal","message":"Slow down","status":429});
+        assert_eq!(
+            said(json!({"opencode/retry":{"attempt":3,"error":error}})),
+            "The service of OpenCode takes no more requests for the moment. OpenCode keeps trying, and goes on by itself."
+        );
+        assert_eq!(said(json!({"opencode/retry":null})), "");
+        assert_eq!(
+            said(json!({"opencode/compaction":{"status":"started"}})),
+            ""
+        );
+        assert!(said(json!({"opencode/compaction":{"status":"completed"}})).contains("shortened"));
     }
 }
