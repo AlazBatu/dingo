@@ -268,3 +268,64 @@ fn a_codex_that_does_not_use_the_profile_does_not_start() {
     let err = run_mock(&without, None, false, Arc::default(), |_| true).unwrap_err();
     assert!(err.to_string().contains("Update it"), "{err}");
 }
+
+/// Codex shows its own subagents, tools and plan in its CLI, so the chat has them too.
+#[test]
+fn what_codex_does_beside_commands_is_in_the_chat() {
+    const END: &str = r#"echo '{"method":"turn/completed","params""#;
+    let line = |method: &str, thread: &str, rest: &str| {
+        format!(
+            r#"echo '{{"method":"{method}","params":{{"threadId":"{thread}","turnId":"turn-1",{rest}}}}}'"#
+        )
+    };
+    let item = |method: &str, item: &str| line(method, "session-1", &format!(r#""item":{item}"#));
+    let tool = r#"{"id":"m","type":"mcpToolCall","server":"docs","tool":"find","arguments":{"q":"a"},"result":{"content":[{"type":"text","text":"found"}]}}"#;
+    let agent = |kind: &str| {
+        format!(
+            r#"{{"id":"{kind}","type":"subAgentActivity","kind":"{kind}","agentThreadId":"t2","agentPath":"/root/ping","model":null}}"#
+        )
+    };
+    let steps = [
+        line(
+            "turn/plan/updated",
+            "session-1",
+            r#""plan":[{"step":"Look","status":"inProgress"}]"#,
+        ),
+        item("item/started", tool),
+        item("item/started", &agent("started")),
+        item("item/completed", &agent("started")),
+        item("item/completed", tool),
+        line(
+            "item/completed",
+            "t2",
+            r#""item":{"id":"x","type":"agentMessage","text":"PING"}"#,
+        ),
+        item("item/completed", &agent("completed")),
+    ];
+    let script = SERVER.replace(END, &format!("{}\n{END}", steps.join("\n")));
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let answer = move |_| asked.fetch_add(1, Ordering::Relaxed) != 1;
+    let events = run_mock(&script, None, false, Arc::default(), answer).unwrap();
+    let seen: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCall { name, .. } => Some(format!("{name} starts")),
+            AgentEvent::ToolResult { name, output, .. } => Some(format!("{name}: {output}")),
+            AgentEvent::TextDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .skip_while(|step| step != "done")
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "done",
+            "todo_write starts",
+            "todo_write: ",
+            "mcp__docs__find starts",
+            "spawn_agent starts",
+            "mcp__docs__find: found",
+            "spawn_agent: PING",
+        ]
+    );
+}

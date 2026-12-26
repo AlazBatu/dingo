@@ -2614,11 +2614,11 @@
        and the open side agent are read from their own events; for the rest the
        status is all we have. */
     var TOOL_KINDS = {
-      read: 'read', read_file: 'read', view: 'read', cat: 'read', open_file: 'read',
+      read: 'read', read_file: 'read', view: 'read', cat: 'read', open_file: 'read', view_image: 'read',
       grep: 'search', glob: 'search', search: 'search', find: 'search', list: 'search', ls: 'search', list_dir: 'search', codebase_search: 'search', session_search: 'search', grep_search: 'search',
       edit: 'edit', write: 'edit', write_file: 'edit', edit_file: 'edit', multi_edit: 'edit', multiedit: 'edit', apply_patch: 'edit', patch: 'edit', str_replace: 'edit', notebookedit: 'edit',
       shell: 'run', bash: 'run', run_command: 'run', execute: 'run', exec: 'run', exec_command: 'run', project_tests: 'run',
-      webfetch: 'web', web_fetch: 'web', websearch: 'web', web_search: 'web', fetch: 'web',
+      webfetch: 'web', web_fetch: 'web', websearch: 'web', web_search: 'web', search_web: 'web', fetch: 'web',
       browser: 'browse', browser_navigate: 'browse', browser_click: 'browse', browser_type: 'browse', browser_snapshot: 'browse',
       spawn_subagent: 'spawn', wait_subagent: 'wait', read_subagent: 'wait', read_run_logs: 'wait',
       mcp_list_tools: 'lookup', find_tools: 'lookup'
@@ -7515,8 +7515,9 @@
 
     function formatToolPreview(name, input) {
       if (!input || typeof input !== 'object') return '';
-      var candidate = input.command || input.path || input.file_path || input.pattern || input.query || input.prompt || input.description || '';
+      var candidate = input.command || input.path || input.file_path || input.pattern || input.query || input.prompt || input.description || input.agent || '';
       if (candidate) return String(candidate).replace(/\s+/g, ' ').slice(0, 84);
+      if (!Object.keys(input).length) return '';
       try { return JSON.stringify(input).slice(0, 84); } catch (e) { return ''; }
     }
 
@@ -7704,14 +7705,14 @@
     }
     function stepPicture(t) {
       /* By file name: not every agent names the tool in its result. */
-      var shot = !t.isError && /^\[image:\s*([^\]\n]+[\\/]browser-[0-9a-f]+\.png)\]/.exec(t.output || '');
+      var shot = !t.isError && /^\[image:\s*([^\]\n]+[\\/](?:browser|made)-[0-9a-f]+\.(?:png|jpe?g))\]/.exec(t.output || '');
       return shot && attachmentPreviewUrl(shot[1].trim());
     }
     function fillStep(box, t) {
       var shot = stepPicture(t);
       if (shot) {
         var picture = el('img', 'browser-picture');
-        picture.alt = 'Screenshot the agent took';
+        picture.alt = t.toolKind === 'browse' ? 'Screenshot the agent took' : 'Picture the agent made';
         setApiImage(picture, shot);
         box.append(picture);
         return;
@@ -17837,7 +17838,7 @@
               status: String((s && s.status) || 'pending').toLowerCase()
             };
           }).filter(function (s) { return !!s.title; });
-        } else if (name === 'todo_write' && Array.isArray(input.todos)) {
+        } else if ((name === 'todo_write' || name === 'todowrite') && Array.isArray(input.todos)) {
           steps = input.todos.map(function (s) {
             return {
               title: String((s && (s.content || s.title)) || '').trim(),

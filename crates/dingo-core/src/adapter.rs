@@ -26,6 +26,7 @@ use crate::providers::modes::Mode;
 mod acp;
 mod claude_live;
 mod codex_app;
+mod codex_items;
 pub mod kept;
 pub(crate) mod live;
 mod program;
@@ -851,7 +852,7 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
             });
         }
         "item.completed" => {
-            codex_item(&val["item"], &mut |ev| events.push(ev));
+            codex_items::finished(&val["item"], &mut |ev| events.push(ev));
         }
         "turn.completed" => {
             if let Some(usage) = val.get("usage") {
@@ -880,108 +881,6 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
         _ => {}
     }
     events
-}
-
-/// `codex exec` puts the summary in `text`, app-server in `summary` as strings or
-/// `summary_text` parts. Encrypted reasoning has neither.
-fn codex_reasoning_text(item: &Value) -> String {
-    if let Some(text) = item["text"].as_str() {
-        return text.trim().to_owned();
-    }
-    item["summary"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-fn codex_command(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
-    let command = item["command"].as_str().unwrap_or_default();
-    emit(AgentEvent::ToolCall {
-        name: "bash".to_owned(),
-        input: serde_json::json!({ "command": command }),
-    });
-}
-
-fn codex_item(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
-    match item.get("type").and_then(Value::as_str).unwrap_or("") {
-        "agent_message" | "agentMessage" => {
-            if let Some(text) = item
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                emit(AgentEvent::TextDelta {
-                    text: text.to_owned(),
-                });
-            }
-        }
-        "reasoning" => emit(AgentEvent::Thinking {
-            text: codex_reasoning_text(item),
-        }),
-        "mcp_tool_call" | "mcpToolCall" if item["server"] == "dingo_session" => {
-            let name = item["tool"].as_str().unwrap_or("dingo_session").to_owned();
-            emit(AgentEvent::ToolCall {
-                name: name.clone(),
-                input: item["arguments"].clone(),
-            });
-            let result = &item["result"];
-            let error = item["error"]["message"].as_str();
-            let output = error
-                .or_else(|| result["content"][0]["text"].as_str())
-                .unwrap_or_default();
-            emit(AgentEvent::ToolResult {
-                name,
-                output: output.to_owned(),
-                is_error: error.is_some()
-                    || result["isError"] == true
-                    || result["is_error"] == true
-                    || item["status"] == "failed",
-            });
-        }
-        "file_change" | "fileChange" => {
-            let failed = matches!(item["status"].as_str(), Some("failed" | "declined"));
-            for change in item["changes"].as_array().into_iter().flatten() {
-                emit(AgentEvent::ToolCall {
-                    name: "edit".to_owned(),
-                    input: serde_json::json!({ "path": change["path"] }),
-                });
-                emit(AgentEvent::ToolResult {
-                    name: "edit".to_owned(),
-                    output: change["diff"].as_str().unwrap_or_default().to_owned(),
-                    is_error: failed,
-                });
-            }
-        }
-        "command_execution" | "commandExecution" => {
-            codex_command(item, emit);
-            let out = item
-                .get("aggregated_output")
-                .or_else(|| item.get("aggregatedOutput"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let exit = item
-                .get("exit_code")
-                .or_else(|| item.get("exitCode"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            emit(AgentEvent::ToolResult {
-                name: "bash".to_owned(),
-                output: if out.is_empty() && item["status"] == "declined" {
-                    "permission denied".to_owned()
-                } else {
-                    out.to_owned()
-                },
-                is_error: exit != 0
-                    || matches!(item["status"].as_str(), Some("failed" | "declined")),
-            });
-        }
-        _ => {}
-    }
 }
 
 fn now_epoch_ms() -> u64 {

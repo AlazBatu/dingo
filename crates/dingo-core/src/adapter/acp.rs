@@ -398,16 +398,7 @@ impl Turn {
                     .flatten()
                     .map(|entry| json!({"content":entry["content"],"status":entry["status"]}))
                     .collect();
-                let name = "todo_write".to_owned();
-                emit(AgentEvent::ToolCall {
-                    name: name.clone(),
-                    input: json!({"todos":todos}),
-                });
-                emit(AgentEvent::ToolResult {
-                    name,
-                    output: String::new(),
-                    is_error: false,
-                });
+                super::live::todo_list(todos, emit);
             }
             "usage_update" => {
                 self.state.context = update["used"].as_u64().unwrap_or(0);
