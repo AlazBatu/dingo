@@ -183,6 +183,31 @@ impl Turn {
     }
 }
 
+/// What Claude's own terminal shows beside the answer.
+fn notice(message: &Value) -> Option<AgentEvent> {
+    // Claude often gets through at once, and nobody has to know.
+    const SHORT: u64 = 2;
+    let text = match message["subtype"].as_str()? {
+        "api_retry" if message["attempt"].as_u64() == Some(SHORT) => {
+            let trouble = match (message["error"].as_str(), message["error_status"].as_u64()) {
+                (Some("overloaded"), _) => "is overloaded".to_owned(),
+                (Some("rate_limit"), _) => "takes no more requests for the moment".to_owned(),
+                (_, Some(status)) => format!("answers with error {status}"),
+                _ => "does not answer".to_owned(),
+            };
+            format!("The service of Claude {trouble}. Claude keeps trying, and goes on by itself.")
+        }
+        "compact_boundary" => return Some(super::live::shortened("Claude")),
+        "model_refusal_fallback" => format!(
+            "{} refused to answer, so {} goes on.",
+            message["original_model"].as_str()?,
+            message["fallback_model"].as_str()?
+        ),
+        _ => return None,
+    };
+    Some(AgentEvent::Notice { text })
+}
+
 /// What Dingo calls a call of Claude Code, so that the rules of a project apply to every agent.
 fn in_dingos_terms(tool: &str, input: &Value) -> (String, Value) {
     let path = ["file_path", "notebook_path", "path"]
@@ -299,6 +324,9 @@ impl Dialog for Turn {
             kind => {
                 self.note(&message);
                 self.pieces.flush(emit);
+                if kind == Some("system") && !of_a_subagent {
+                    notice(&message).into_iter().for_each(&mut *emit);
+                }
                 let streamed = std::mem::take(&mut self.streamed);
                 let mut failed = None;
                 for mut event in self.parser.parse_line(line) {
@@ -333,5 +361,32 @@ impl Dialog for Turn {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn what_claudes_terminal_says_beside_the_answer_is_a_notice() {
+        let text = |message: Value| match notice(&message) {
+            Some(AgentEvent::Notice { text }) => text,
+            other => format!("{other:?}"),
+        };
+        let retry = |attempt: u64, error: &str, status: Value| json!({"subtype":"api_retry","attempt":attempt,"error":error,"error_status":status});
+        assert_eq!(text(retry(1, "overloaded", json!(529))), "None");
+        assert_eq!(
+            text(retry(2, "overloaded", json!(529))),
+            "The service of Claude is overloaded. Claude keeps trying, and goes on by itself."
+        );
+        assert!(text(retry(2, "unknown", Value::Null)).contains("does not answer"));
+        assert!(text(retry(2, "server_error", json!(500))).contains("error 500"));
+        assert_eq!(text(retry(3, "overloaded", json!(529))), "None");
+        assert!(text(json!({"subtype":"compact_boundary"})).contains("Claude shortened"));
+        let refused =
+            json!({"subtype":"model_refusal_fallback","original_model":"a","fallback_model":"b"});
+        assert_eq!(text(refused), "a refused to answer, so b goes on.");
+        assert_eq!(text(json!({"subtype":"init"})), "None");
     }
 }

@@ -1051,6 +1051,12 @@ impl<'a> RunContext<'a> {
                     &active_request,
                     current_resume.as_deref(),
                     &mut |event| {
+                        if let AgentEvent::Notice { text } = event {
+                            for text in unsaid_warnings(self.store, self.run_id, vec![text]) {
+                                self.emit_system_notice(text);
+                            }
+                            return;
+                        }
                         match &event {
                             // One "thought, not shared" marker per stretch of thinking.
                             AgentEvent::Thinking { text } => {
@@ -1151,6 +1157,7 @@ impl<'a> RunContext<'a> {
                                 } => work.note(name, output, *is_error),
                                 AgentEvent::Thinking { .. }
                                 | AgentEvent::ToolCall { .. }
+                                | AgentEvent::Notice { .. }
                                 | AgentEvent::Unknown => {}
                             }
                         }
@@ -5109,6 +5116,10 @@ mod tests {
                     model: Some("sonnet".to_owned()),
                     session_id: Some("sess-worker-1".to_owned()),
                 });
+                // Said on both turns, and in the chat once.
+                on_event(AgentEvent::Notice {
+                    text: "The service is slow.".to_owned(),
+                });
                 on_event(AgentEvent::TextDelta {
                     text: "Follow-up ok".to_owned(),
                 });
@@ -5194,11 +5205,12 @@ mod tests {
 
         let events = store.list_events(&first.id).expect("list events");
         // The first one says that this folder has no repository, and is not repeated.
-        assert_eq!(events.len(), 8);
-        assert!(events[0].is_warning() && !events[1..].iter().any(StoredEvent::is_warning));
-        assert_eq!(events[4].role, "user");
+        assert_eq!(events.len(), 9);
+        let warnings: Vec<usize> = (0..9).filter(|at| events[*at].is_warning()).collect();
+        assert_eq!(warnings, [0, 2]);
+        assert_eq!(events[5].role, "user");
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(seqs, (0..9).collect::<Vec<i64>>());
     }
 
     #[test]

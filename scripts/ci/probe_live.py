@@ -281,6 +281,46 @@ def stops_what_was_detached(base: Path, dingo: Path, links: dict, cli: str, show
     return cli, "detached", checks, [], 0
 
 
+def says_that_it_waits(base: Path, dingo: Path, links: dict, cli: str, show: bool):
+    """The user reads why nothing happens while the service of the model does not answer."""
+
+    class Overloaded(ModeModel):
+        script, seen, fetched, left = [], [], False, 14 if cli == "codex" else 4
+
+        def do_POST(self):
+            cls = type(self)
+            if cls.left and "count_tokens" not in self.path:
+                cls.left -= 1
+                self.rfile.read(int(self.headers.get("content-length", 0)))
+                body = b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded","code":503}}'
+                self.send_response(503)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                super().do_POST()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Overloaded)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    probe = Session(base, dingo, links, server.server_port, f"{cli}-trouble")
+    probe.data.mkdir(exist_ok=True)
+    started = time.time()
+    with probe.serving():
+        probe.call("dispatch", "Say hi", "--worker", cli, "--no-review", "--json", "--wait")
+    seconds = time.time() - started
+    server.shutdown()
+    log, runs = events(probe)
+    if show:
+        print(cli, "trouble", runs, [(k, str(p)[:260]) for k, p in log])
+    warnings = [p["text"] for k, p in log if k == "text_delta" and p["text"].startswith("[warning] ")]
+    checks = {"gets through": bool(runs) and runs[0][0] == "completed"}
+    # OpenCode and agy tell nothing of it over ACP.
+    if cli in ("claude", "codex"):
+        checks["says so once"] = sum("by itself" in text for text in warnings) == 1
+    return cli, "trouble", checks, [], seconds
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dingo", default="target/debug/dingo")
@@ -300,7 +340,7 @@ def main():
                 pool.submit(try_cli, base, Path(args.dingo).resolve(), links, cli, mode, args.show)
                 for cli in clis
                 for mode in args.mode or TRIED[cli]
-                if mode not in ("background", "steer", "detached")
+                if mode not in ("background", "steer", "detached", "trouble")
             ]
             if not args.mode or "background" in args.mode:
                 jobs += [pool.submit(goes_on_in_the_background, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
@@ -308,6 +348,8 @@ def main():
                 jobs += [pool.submit(takes_a_message_while_it_works, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             if not args.mode or "detached" in args.mode:
                 jobs += [pool.submit(stops_what_was_detached, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
+            if not args.mode or "trouble" in args.mode:
+                jobs += [pool.submit(says_that_it_waits, base, Path(args.dingo).resolve(), links, cli, args.show) for cli in clis]
             for job in jobs:
                 cli, mode, checks, asked, seconds = job.result()
                 print(f"{cli} {mode}: {seconds:.1f} s, asked {len(asked)} times")

@@ -257,6 +257,13 @@ impl NativeAgent {
                 return Err(err);
             }
             retries += 1;
+            if wait >= Duration::from_secs(4) {
+                let text = format!(
+                    "{} does not answer for the moment. Dingo tries again by itself.",
+                    self.provider.label
+                );
+                emit(AgentEvent::Notice { text });
+            }
             stream::sleep(wait)?;
         }
     }

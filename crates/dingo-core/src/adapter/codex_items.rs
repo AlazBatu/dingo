@@ -188,6 +188,7 @@ pub(super) fn finished(item: &Value, emit: &mut dyn FnMut(AgentEvent)) {
         "reasoning" => emit(AgentEvent::Thinking {
             text: reasoning_text(item),
         }),
+        "context_compaction" => emit(super::live::shortened("Codex")),
         "file_change" => {
             let is_error = matches!(item["status"].as_str(), Some("failed" | "declined"));
             for change in item["changes"].as_array().into_iter().flatten() {

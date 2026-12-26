@@ -2288,6 +2288,9 @@ fn print_event(role: &str, event: &AgentEvent) {
         AgentEvent::Failed { message } => {
             eprintln!("[{role}:failed] {message}");
         }
+        AgentEvent::Notice { text } => {
+            eprintln!("[{role}:notice] {text}");
+        }
         AgentEvent::Unknown => {
             eprintln!("[{role}:unknown] event from a newer schema version skipped");
         }

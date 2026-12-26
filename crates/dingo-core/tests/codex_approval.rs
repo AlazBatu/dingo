@@ -290,12 +290,17 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
         let message = format!(r#""item":{{"id":"x","type":"agentMessage","text":"{text}"}}"#);
         line("item/completed", thread, &message)
     };
+    let retry = r#""willRetry":true,"error":{"message":"Reconnecting"}"#;
     let steps = [
         line(
             "turn/plan/updated",
             "session-1",
             r#""plan":[{"step":"Look","status":"inProgress"}]"#,
         ),
+        line("error", "session-1", retry),
+        line("error", "session-1", retry),
+        line("error", "session-1", retry),
+        item("item/completed", r#"{"id":"c","type":"contextCompaction"}"#),
         item("item/started", tool),
         agent("item/started", "ping", "started"),
         agent("item/completed", "ping", "started"),
@@ -316,7 +321,7 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
         .filter_map(|event| match event {
             AgentEvent::ToolCall { name, .. } => Some(format!("{name} starts")),
             AgentEvent::ToolResult { name, output, .. } => Some(format!("{name}: {output}")),
-            AgentEvent::TextDelta { text } => Some(text.clone()),
+            AgentEvent::TextDelta { text } | AgentEvent::Notice { text } => Some(text.clone()),
             _ => None,
         })
         .skip_while(|step| step != "done")
@@ -327,6 +332,8 @@ fn what_codex_does_beside_commands_is_in_the_chat() {
             "done",
             "todo_write starts",
             "todo_write: ",
+            "Codex cannot reach its service. It keeps trying, and goes on by itself.",
+            "The conversation became long, so Codex shortened what it remembers of it.",
             "mcp__docs__find starts",
             "spawn_agent starts",
             "spawn_agent starts",

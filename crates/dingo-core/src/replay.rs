@@ -95,6 +95,7 @@ fn summarize_event(event: &AgentEvent) -> String {
             .map(|s| format!("completed: {}", clip_one_line(s, 140)))
             .unwrap_or_else(|| "completed".to_owned()),
         AgentEvent::Failed { message } => format!("failed: {}", clip_one_line(message, 160)),
+        AgentEvent::Notice { text } => format!("notice: {}", clip_one_line(text, 160)),
         AgentEvent::Unknown => "unknown event (newer schema)".to_owned(),
     }
 }
