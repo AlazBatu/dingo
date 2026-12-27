@@ -159,11 +159,12 @@ fn a_killed_run_loses_no_pseudonym_that_is_in_a_file() {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        while desk.files("masked").len() < count {
+        while desk.files("masked").len() < count && child.try_wait().unwrap().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let _ = child.kill();
         child.wait().unwrap();
+        assert!(desk.files("masked").len() >= count);
         desk.unmask();
         for file in desk.files("back") {
             assert_eq!(

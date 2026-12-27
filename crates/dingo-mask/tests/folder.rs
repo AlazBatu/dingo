@@ -155,6 +155,22 @@ fn pseudonyms_stay_the_same_across_runs_and_capitals() {
 }
 
 #[test]
+fn rows_above_the_header_are_hidden() {
+    let rules = RULES.replace("decimal", "header_row = 3\ndecimal");
+    let desk = Desk::new(&rules);
+    let table = "Hazırlayan Hasan;250\n;Gizli Gül\nAdet;Not\n3;tamam\n";
+    desk.write("real/a.csv", table);
+    let said = desk.mask();
+    assert!(said.contains("a.csv: the rows above the header"), "{said}");
+    assert!(!said.contains("column"), "{said}");
+    let masked = desk.text("masked/a.csv");
+    assert!(masked.ends_with("\nAdet;Not\n3;tamam\n"), "{masked}");
+    assert_eq!(holds(masked.as_bytes(), &["Hasan", "250", "Gül"]), None);
+    desk.unmask();
+    assert_eq!(desk.text("back/a.csv"), table);
+}
+
+#[test]
 fn a_cell_to_multiply_that_is_no_number_is_hidden() {
     let desk = Desk::new(RULES);
     let table = "Tutar;Maaş\n12 TL;yok\n;\n007;5\n12,50;\n";

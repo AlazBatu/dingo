@@ -663,6 +663,33 @@ fn what_cannot_be_masked_is_refused() {
 }
 
 #[test]
+fn rows_above_the_header_have_no_rule() {
+    let desk = Desk::new(&RULES.replace("[file.columns]", "header_row = 2\n[file.columns]"));
+    let mut parts = workbook();
+    let cell = |place: &str, text: &str| {
+        format!("<c r=\"{place}\" t=\"inlineStr\"><is><t>{text}</t></is></c>")
+    };
+    let above = cell("A1", "Hazırlayan Hasan") + "<c r=\"B1\"><v>7654.25</v></c>";
+    let below = "<c r=\"A3\"><v>8</v></c>".to_owned() + &cell("B3", "tamam");
+    let sheet = "xl/worksheets/sheet1.xml";
+    parts.insert(
+        sheet.into(),
+        format!(
+            "<worksheet {MAIN}><sheetData><row r=\"1\">{above}</row><row r=\"2\">{}{}</row>\
+             <row r=\"3\">{below}</row></sheetData></worksheet>",
+            cell("A2", "Adet"),
+            cell("B2", "Not")
+        ),
+    );
+    desk.write("real/a.xlsx", pack(&parts));
+    let said = desk.mask();
+    assert!(said.contains("Satış, the rows above the header"), "{said}");
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    assert_eq!(holds(masked[sheet].as_bytes(), &["Hasan", "7654.25"]), None);
+    assert!(masked[sheet].contains(&below), "{}", masked[sheet]);
+}
+
+#[test]
 fn small_things_that_real_workbooks_have() {
     let desk = Desk::new(RULES);
     let mut parts = workbook();
