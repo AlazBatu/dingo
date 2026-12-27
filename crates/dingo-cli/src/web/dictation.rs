@@ -4,10 +4,8 @@ use std::sync::Mutex;
 
 static BUSY: Mutex<()> = Mutex::new(());
 
-const HELPERS: [(&str, &str); 2] = [
-    ("tinyasr", "dictation-tinyasr"),
-    ("whisperkit", "dictation"),
-];
+/// The program that turns speech into text.
+pub(super) const HELPER: &str = "dictation-tinyasr";
 
 /// The helper that ships next to Dingo in the desktop app. A command line install has none.
 pub(super) fn helper_path(file_name: &str) -> Option<PathBuf> {
@@ -19,7 +17,7 @@ pub(super) fn helper_path(file_name: &str) -> Option<PathBuf> {
 
 /// Whether this install can turn speech into text once a language is downloaded.
 pub(super) fn bundled() -> bool {
-    HELPERS.iter().any(|(_, bin)| helper_path(bin).is_some())
+    helper_path(HELPER).is_some()
 }
 
 pub(super) fn helper_command(file_name: &str) -> Option<Command> {
@@ -38,8 +36,9 @@ fn command_with_models(helper: PathBuf) -> Command {
     command
 }
 
-fn check_helper(file_name: &str) -> bool {
-    helper_command(file_name).is_some_and(|mut cmd| {
+/// Whether a language is downloaded, so that dictation can start.
+pub(super) fn ready() -> bool {
+    helper_command(HELPER).is_some_and(|mut cmd| {
         cmd.arg("--check")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -48,15 +47,7 @@ fn check_helper(file_name: &str) -> bool {
     })
 }
 
-pub(super) fn engine() -> Option<&'static str> {
-    HELPERS
-        .into_iter()
-        .find(|(_, bin)| check_helper(bin))
-        .map(|(name, _)| name)
-}
-
 // Mono signed 16-bit PCM at 16 kHz. Never write recordings or transcripts to disk.
-// Tries TinyASR directly (avoiding a redundant `--check` spawn) and falls back to WhisperKit on exit 3.
 pub(super) fn transcribe(audio: &[u8]) -> (u16, String) {
     if !(3200..=960000).contains(&audio.len()) || audio.len() % 2 != 0 {
         return (400, json_error("Record between 0.1 and 30 seconds"));
@@ -64,53 +55,41 @@ pub(super) fn transcribe(audio: &[u8]) -> (u16, String) {
     let Ok(_guard) = BUSY.try_lock() else {
         return (409, json_error("Local dictation is busy"));
     };
+    let Some(mut command) = helper_command(HELPER) else {
+        return (503, json_error("Local dictation is unavailable"));
+    };
+    if let Some(keywords) = super::voice_packs::keywords_env_value(&[]) {
+        command.env("DINGO_VOICE_KEYWORDS", keywords);
+    }
     let failed = || (503, json_error("Local transcription failed. Try again."));
-    let mut saw_missing_model = false;
-
-    let keywords = super::voice_packs::keywords_env_value(&[]);
-    for (engine_name, bin) in HELPERS {
-        let Some(mut command) = helper_command(bin) else {
-            continue;
-        };
-        if let Some(kw) = keywords.as_deref() {
-            command.env("DINGO_VOICE_KEYWORDS", kw);
+    let Ok(mut child) = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
+        return failed();
+    };
+    let sent = child
+        .stdin
+        .take()
+        .is_some_and(|mut pipe| pipe.write_all(audio).is_ok());
+    let Ok(output) = child.wait_with_output() else {
+        return failed();
+    };
+    match output.status.code() {
+        Some(0) if sent => {}
+        Some(3) => {
+            let message = "No speech language is downloaded. Add one in Settings, Voice.";
+            return (503, json_error(message));
         }
-        let Ok(mut child) = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else {
-            continue;
-        };
-        let sent = child
-            .stdin
-            .take()
-            .is_some_and(|mut pipe| pipe.write_all(audio).is_ok());
-        let Ok(output) = child.wait_with_output() else {
-            return failed();
-        };
-        match output.status.code() {
-            Some(0) if sent => {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                    if let Some(text) = value["text"].as_str().filter(|t| !t.trim().is_empty()) {
-                        let mut body = serde_json::json!({"text": text, "engine": engine_name});
-                        if let Some(lang) = value["lang"].as_str() {
-                            body["lang"] = serde_json::Value::String(lang.to_owned());
-                        }
-                        return (200, body.to_string());
-                    }
-                }
-                return failed();
-            }
-            Some(3) => {
-                saw_missing_model = true;
-                continue;
-            }
-            Some(4) => return (400, json_error("No speech detected")),
-            _ => return failed(),
-        }
+        Some(4) => return (400, json_error("No speech detected")),
+        _ => return failed(),
     }
-    if saw_missing_model {
-        (503, json_error("Local speech model not found"))
-    } else {
-        (503, json_error("Local dictation is unavailable"))
+    let said = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_default();
+    let Some(text) = said["text"].as_str().filter(|t| !t.trim().is_empty()) else {
+        return failed();
+    };
+    let mut body = serde_json::json!({ "text": text });
+    if let Some(lang) = said["lang"].as_str() {
+        body["lang"] = lang.into();
     }
+    (200, body.to_string())
 }
 
 /// Longer than a recording can be. After that the sound comes back by itself, in case the page that
@@ -231,17 +210,11 @@ fn rejects_invalid_pcm_before_launch() {
 /// Without this the helper finds no language on Windows, neither for dictation nor for meetings.
 #[test]
 fn tells_the_helper_where_the_languages_are() {
-    let command = command_with_models(PathBuf::from("dictation-tinyasr"));
+    let command = command_with_models(PathBuf::from(HELPER));
     let folder = command
         .get_envs()
         .find(|(name, _)| *name == "DINGO_TINYASR_DIR")
         .and_then(|(_, value)| value.map(PathBuf::from))
         .or_else(|| std::env::var_os("DINGO_TINYASR_DIR").map(PathBuf::from));
     assert!(folder.is_some_and(|path| path.ends_with("tinyasr")));
-}
-
-#[test]
-fn prefers_tinyasr_over_whisperkit() {
-    assert_eq!(HELPERS[0], ("tinyasr", "dictation-tinyasr"));
-    assert_eq!(HELPERS[1], ("whisperkit", "dictation"));
 }

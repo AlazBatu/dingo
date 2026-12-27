@@ -2976,7 +2976,7 @@ def check_settings_and_mcp(page):
 
     page.route("**/api/voice-packs", without_speech_engine)
     get("#settings-voice-host").get_by_role("button", name="Refresh").click()
-    expect(get("#settings-voice-host")).to_contain_text("Dictation needs the Dingo desktop app.")
+    expect(get("#settings-voice-host")).to_contain_text("Dictation needs the Dingo app for macOS or Windows.")
     expect(get("#settings-voice-host")).to_contain_text("Read replies aloud")
     expect(get("#settings-voice-host")).not_to_contain_text("meeting")
     expect(get("#voice-add-lang-btn")).to_have_count(0)
@@ -4284,7 +4284,7 @@ def check_live_words(page, target, box, mic):
 
     def voice(route):
         if route.request.method == "GET":
-            return route.fulfill(json={"available": True})
+            return route.fulfill(json={"available": True, "ready": True})
         return route.fulfill(**final[0])
 
     def ended(count=1):
@@ -4378,7 +4378,7 @@ def check_live_words(page, target, box, mic):
 
 
 def check_dictation_draft(page, port):
-    recordings, quiet = [], []
+    recordings, quiet, ready = [], [], [False]
     # While this is a list, the computer takes its time to turn the sound off.
     slow = None
 
@@ -4399,7 +4399,7 @@ def check_dictation_draft(page, port):
         request = route.request
         assert request.headers.get("x-dingo-editor") == ACCESS_KEY
         if request.method == "GET":
-            return route.fulfill(json={"available": True, "can_quiet": True})
+            return route.fulfill(json={"available": True, "ready": ready[0], "can_quiet": True})
         recordings.append(request.post_data_buffer)
         return route.fulfill(json={"text": "Hello Alpha"})
 
@@ -4428,6 +4428,17 @@ def check_dictation_draft(page, port):
     box = page.locator("#main-input")
     mic = page.locator("#dictate-btn")
     status = page.locator("#dictate-status")
+
+    # Without a language the button leads to the place where one is downloaded.
+    expect(mic).to_have_attribute("aria-label", "Set up dictation")
+    mic.click()
+    expect(page.locator("#settings-pane-voice")).to_be_visible()
+    assert page.evaluate("window.testTrack") is None, "the microphone was opened"
+    page.keyboard.press("Escape")
+    expect(page.locator("#settings-page")).to_be_hidden()
+    # The next press finds the language that has arrived meanwhile.
+    ready[0] = True
+
     box.fill("Draft")
     mic.click()
     expect(mic).to_have_attribute("aria-pressed", "true")
@@ -4611,7 +4622,7 @@ def check_dictation_draft(page, port):
         "**/api/dictation",
         lambda route: route.fulfill(
             json=(
-                {"available": True, "engine": "tinyasr"}
+                {"available": True, "ready": True}
                 if route.request.method == "GET"
                 else {"text": "Merhaba Alfa, et hunter'a sor bakalım"}
             )
@@ -4628,7 +4639,7 @@ def check_dictation_draft(page, port):
         "**/api/dictation",
         lambda route: route.fulfill(
             json=(
-                {"available": True, "engine": "tinyasr"}
+                {"available": True, "ready": True}
                 if route.request.method == "GET"
                 else {"text": "Herkes baksın şuna"}
             )

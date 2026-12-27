@@ -62,7 +62,7 @@ COVERED_BY = [
     (["crates/dingo-core/src/trust.rs", "crates/dingo-core/src/cli_settings.rs", "crates/dingo-core/src/cli_settings", "crates/dingo-core/src/skipped.rs"], "README.md, What a trust approval covers"),
     (["crates/dingo-core/src/rewind.rs", "crates/dingo-core/src/rewind"], "README.md, What an undo changes"),
     (["crates/dingo-core/src/sandbox.rs"], "README.md, What the sandbox lets a command write"),
-    (["crates/dingo-cli/src/web/voice_packs.rs", "crates/dingo-cli/src/web/meetings.rs", "crates/dingo-cli/src/web/tts.rs", "desktop/tinyasr-helper", "desktop/voice"], "README.md, Private On-Device Voice & Meetings; THIRD_PARTY_NOTICES.md"),
+    (["crates/dingo-cli/src/web/voice_packs.rs", "crates/dingo-cli/src/web/meetings.rs", "crates/dingo-cli/src/web/tts.rs", "desktop/tinyasr-helper"], "README.md, Private On-Device Voice & Meetings; THIRD_PARTY_NOTICES.md"),
     (["crates/dingo-core/src/adapter.rs", "crates/dingo-core/src/providers.rs"], "README.md, Supported Backends"),
     (["crates/dingo-cli/src/main.rs"], "README.md, commands and exit codes"),
     (["website/install.sh", "website/install.ps1"], "README.md, Install; website/README.md; the install box in website/index.html"),

@@ -172,7 +172,7 @@ pub(super) fn piece(query: &str, sound: &[u8]) -> String {
 }
 
 fn stream_command(lang: Option<String>) -> Option<Command> {
-    let mut command = dictation::helper_command("dictation-tinyasr")?;
+    let mut command = dictation::helper_command(dictation::HELPER)?;
     let lang = lang
         .filter(|code| voice_packs::is_known_stt_lang(code))
         .unwrap_or_else(voice_packs::detected_system_language);
