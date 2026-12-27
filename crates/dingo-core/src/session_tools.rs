@@ -1144,7 +1144,9 @@ mod tests {
             assert!(err.contains("denied by user"), "{mode}: {err}");
         }
         // `allow` in the user's own `ask` policy means: do not ask me about bash.
-        answer(PermissionMode::Ask, true).expect("runs without asking");
+        // The tests run, and fail because of the manifest.
+        let ran = answer(PermissionMode::Ask, true).unwrap_err();
+        assert!(ran.contains("[exit "), "{ran}");
         let _ = std::fs::remove_dir_all(&cwd);
     }
 }

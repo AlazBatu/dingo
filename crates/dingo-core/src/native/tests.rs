@@ -550,17 +550,18 @@ fn full_access_runs_what_auto_asks_about_and_still_not_what_is_denied() {
         let mut run = folder.run();
         run.permission_policy.deny_bash = vec!["git push".to_owned()];
         let _run = enter_run_context(run);
-        let mut failed = Vec::new();
+        let mut refused = Vec::new();
         folder
             .agent(ProviderId::REFUSELESS, &address)
             .run(&folder.ask("Go"), &mut |event| {
-                if let AgentEvent::ToolResult { is_error, .. } = event {
-                    failed.push(is_error);
+                if let AgentEvent::ToolResult { output, .. } = event {
+                    // What the command itself says depends on the machine.
+                    refused.push(output.starts_with("permission "));
                 }
             })
             .unwrap();
         asked.join().unwrap();
-        failed
+        refused
     };
     assert_eq!(results("auto"), [true, true]);
     assert_eq!(results("full"), [false, true]);
