@@ -1249,6 +1249,12 @@ def respond(route):
     route.fulfill(json=data)
 
 
+def forget_requests():
+    """At the end of a test, because the next one counts its own requests."""
+    for log in (posts, patches, uploads, update_calls):
+        log.clear()
+
+
 def refresh(page):
     """The R shortcut and the service menu both end here; it works from any page."""
     page.evaluate("document.getElementById('refresh-btn').click()")
@@ -1819,6 +1825,8 @@ def check_approval_badge(page):
                                   summary="Allow this Codex command outside its sandbox once?",
                                   input_preview='{"command":"docker ps","cwd":"/work/other","reason":"See what runs","additionalPermissions":{"network":{"enabled":true}}}'))
     page.keyboard.press("r")
+    # The list is drawn again with the news, and a click in that moment is lost.
+    expect(badge).to_have_count(1)
     # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
     zephyr.locator(".twist-btn").click()
@@ -2820,6 +2828,8 @@ def check_edit_message(browser):
     page.route("**/*", intercept)
     page.goto(PRIVATE_LINK)
     get = page.locator
+    # A session that opens brings its own draft, so it has to be there first.
+    expect(get(".run-title")).to_have_text("Zephyr")
     get("#main-input").fill("Unrelated draft")
     get("#timeline .edit-text").nth(1).click()
     editor = get("#message-edit-input")
@@ -3411,6 +3421,12 @@ def check_first_run_with_little(page):
 
 def check_desktop_welcome_and_composer(page):
     get = page.locator
+
+    def choose_project():
+        # The last picker fades out for a moment, and its field would take the text.
+        expect(get("#welcome-project")).to_have_count(0)
+        page.click("#welcome-project-btn")
+
     page.fill("#main-input", "")
     assert page.eval_on_selector("#welcome-view", "el => getComputedStyle(el).display") != "none"
     expect(get("#welcome-view")).to_be_visible()
@@ -3419,12 +3435,12 @@ def check_desktop_welcome_and_composer(page):
     expect(get("#welcome-view [data-welcome-scenario]")).to_have_count(3)
     # The project is picked by name; a folder path that is new works too.
     expect(get("#welcome-project-name")).to_have_text("infra")
-    page.click("#welcome-project-btn")
+    choose_project()
     page.fill("#welcome-project", r"C:\Users\Ayşe Nur\shop")
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("shop")
     expect(get("#welcome-project")).to_have_count(0)
-    page.click("#welcome-project-btn")
+    choose_project()
     expect(get("#welcome-project")).to_be_focused()
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
@@ -3437,7 +3453,7 @@ def check_desktop_welcome_and_composer(page):
     shop = "/Users/pat/Desktop/shop front"
     for path, name in ((None, "dingo"), (shop, "shop front")):
         chosen["path"] = path
-        page.click("#welcome-project-btn")
+        choose_project()
         if window:
             with page.expect_response("**/api/projects/pick") as asked:
                 page.click("#welcome-project-pick")
@@ -3449,12 +3465,12 @@ def check_desktop_welcome_and_composer(page):
                 page.press("#welcome-project", "Enter")
         expect(get("#welcome-project-name")).to_have_text(name)
         page.keyboard.press("Escape")
-    page.click("#welcome-project-btn")
+    choose_project()
     folder = get(".pop:not(.bye) .opt", has_text=shop)
     expect(folder).to_have_count(1)
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
-    page.click("#welcome-project-btn")
+    choose_project()
     expect(folder).to_be_visible()
     page.keyboard.press("Escape")
     # The home folder is no project: the first message asks for a folder and waits for it.
@@ -3480,7 +3496,7 @@ def check_desktop_welcome_and_composer(page):
     assert started.value.post_data_json["project_root"] == shop
     # Somebody who wants the home folder can still choose it.
     page.evaluate("localStorage.removeItem('dingo.folders')")
-    page.click("#welcome-project-btn")
+    choose_project()
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("dingo")
@@ -3694,6 +3710,9 @@ def check_decisions(page):
     made.get_by_role("button", name="Do this instead: Use Letter").click()
     expect(made).to_have_count(0)
     assert last_post("/api/decisions/2")[1] == dict(action="answer", note="Use Letter")
+    # The page has to know that number 4 is gone: a list that changes folds an opened question.
+    refresh(page)
+    expect(get('#waiting-list .waiting-row[data-decision="4"]')).to_have_count(0)
     get("#waiting-list").get_by_role("button", name="Look again").click()
     late = get('#waiting-list .decision[data-decision="3"]')
     expect(late.get_by_role("button", name="Keep it")).to_be_visible()
@@ -5868,15 +5887,13 @@ Keep everything else in these files as it is, then check the result."""], follow
         browser.close()
     diff_review_files[:] = was
     runs[1].update(status=status, updated_at_ms=updated)
-    # The next test counts its own requests.
-    for log in (posts, patches, update_calls):
-        log.clear()
+    forget_requests()
     assert not problems, problems
 
 
 def test_chat_stays_at_the_end():
     """Whoever reads the end of a chat stays there, whoever has scrolled up is not moved."""
-    was, status = list(events), runs[1]["status"]
+    was, saved = list(events), [dict(r) for r in runs]
     problems, more = [], []
     where = """id => { const s = document.getElementById(id);
         return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
@@ -6002,7 +6019,8 @@ def test_chat_stays_at_the_end():
         assert max(gaps) <= 1, f"side agent: {gaps}"
         browser.close()
     events[:] = was
-    runs[1]["status"] = status
+    runs[:] = saved
+    forget_requests()
     assert not problems, problems
 
 
@@ -6136,7 +6154,7 @@ def test_sent_message_has_its_place_at_once():
         expect(page.locator("#timeline")).to_be_hidden()
         browser.close()
     runs[:] = saved
-    posts.clear()
+    forget_requests()
     assert not problems, problems
 
 
@@ -6226,7 +6244,7 @@ def test_sent_message_travels_from_the_box():
         expect(sent).to_be_in_viewport(ratio=1)
         browser.close()
     runs[:] = saved
-    posts.clear()
+    forget_requests()
     assert not problems, problems
 
 
