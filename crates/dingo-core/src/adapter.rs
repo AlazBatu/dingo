@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::build_dirs::BuildDirs;
 use crate::cli_settings::{codex_overrides, held_back_for_run, HeldBack};
 use crate::clock::awake_ms;
 use crate::config::{EffortLevel, TimeoutsConfig};
@@ -834,7 +835,7 @@ fn check_codex_profile(
     working_dir: &std::path::Path,
 ) -> Result<(), AdapterError> {
     let mut cmd = agent_command(binary)?;
-    for value in crate::sandbox::codex_profile(data_dir, working_dir, false, None)
+    for value in crate::sandbox::codex_profile(data_dir, working_dir, false, &BuildDirs::default())
         .map_err(AdapterError::ExecutionFailed)?
     {
         cmd.arg("-c").arg(value);
@@ -1320,11 +1321,7 @@ fn start_cli(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     if let Some(ctx) = crate::tools::current_run_context() {
-        if let Some(target) =
-            crate::workspace::shared_cargo_target_dir(&ctx.project_root, &workspace_root)
-        {
-            cmd.env("CARGO_TARGET_DIR", target);
-        }
+        BuildDirs::of(&ctx.project_root, &workspace_root).set_on(&mut cmd);
         // A dialog brings each question of the CLI to the user as it comes up.
         if asks_nobody || ctx.approval_handler.is_none() {
             approve_cli(&ctx, binary, &workspace_root)?;

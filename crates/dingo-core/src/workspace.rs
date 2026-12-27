@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::build_dirs::BuildDirs;
 use crate::process::{run_command_capture, RunCommandOptions};
 
 /// Determines whether a verified run requires explicit merge approval.
@@ -379,6 +380,7 @@ pub fn create_worktree(
         return Err(err);
     }
     let _ = crate::git::settle(&worktree_path);
+    crate::build_dirs::prepare(&worktree_path);
 
     Ok(WorktreeHandle {
         repo_root: repo.repo_root.clone(),
@@ -865,9 +867,8 @@ fn merge_locked(
                 );
                 return Ok(());
             }
-            let wt_str = wt_path.to_string_lossy().into_owned();
-            run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
         }
+        remove_worktree_folder(repo_root, wt_path)?;
     }
 
     let ref_name = format!("refs/heads/{branch_name}");
@@ -1369,6 +1370,16 @@ pub fn sweep_decision(
     SweepDecision::Removable
 }
 
+/// Removes the folder of a worktree, if it is still there, and what was built for it elsewhere.
+fn remove_worktree_folder(repo_root: &Path, worktree_path: &Path) -> Result<(), WorkspaceError> {
+    if worktree_path.exists() {
+        let folder = worktree_path.to_string_lossy();
+        run_git(repo_root, &["worktree", "remove", "--force", &folder])?;
+    }
+    crate::build_dirs::remove(worktree_path);
+    Ok(())
+}
+
 /// Removes a worktree and force-deletes its temporary branch if present.
 pub fn remove_worktree(
     repo_root: &Path,
@@ -1377,9 +1388,8 @@ pub fn remove_worktree(
 ) -> Result<(), WorkspaceError> {
     if worktree_path.exists() {
         crate::adapter::kept::end_in(worktree_path);
-        let wt_str = worktree_path.to_string_lossy().into_owned();
-        run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
     }
+    remove_worktree_folder(repo_root, worktree_path)?;
 
     let ref_name = format!("refs/heads/{branch_name}");
     if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_ok() {
@@ -1387,27 +1397,6 @@ pub fn remove_worktree(
     }
 
     Ok(())
-}
-
-/// Returns the shared Cargo target directory for a worktree checkout of a Rust project.
-///
-/// Worktrees otherwise create a separate multi-gigabyte `target/` directory each. Returning
-/// `Some(project_root/target)` lets every worktree reuse the main checkout's build cache.
-/// Returns `None` when:
-/// - the user already set `CARGO_TARGET_DIR` (respecting their override),
-/// - `exec_dir` is the project root itself (not a worktree),
-/// - `project_root` has no `Cargo.toml` (not a Rust project).
-pub fn shared_cargo_target_dir(project_root: &Path, exec_dir: &Path) -> Option<PathBuf> {
-    if std::env::var_os("CARGO_TARGET_DIR").is_some_and(|value| !value.is_empty()) {
-        return None;
-    }
-    if exec_dir == project_root {
-        return None;
-    }
-    if !project_root.join("Cargo.toml").is_file() {
-        return None;
-    }
-    Some(project_root.join("target"))
 }
 
 /// Default wall-clock timeout for deterministic verification commands.
@@ -1424,8 +1413,7 @@ pub fn run_verification_commands_with_options(
     run_verification_commands_with_options_in_project(dir, dir, commands, timeout, cancel_flag)
 }
 
-/// Like [`run_verification_commands_with_options`], but resolves the shared Cargo target dir
-/// from `project_root` while running commands inside `dir` (typically a worktree).
+/// Like [`run_verification_commands_with_options`], but in `dir`, a worktree of `project_root`.
 pub fn run_verification_commands_with_options_in_project(
     dir: &Path,
     project_root: &Path,
@@ -1433,7 +1421,7 @@ pub fn run_verification_commands_with_options_in_project(
     timeout: Duration,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> Vec<VerificationResult> {
-    let shared_target = shared_cargo_target_dir(project_root, dir);
+    let build_dirs = BuildDirs::of(project_root, dir);
     let mut results = Vec::with_capacity(commands.len());
     let opts = RunCommandOptions {
         wall_timeout: Some(timeout),
@@ -1456,11 +1444,7 @@ pub fn run_verification_commands_with_options_in_project(
 
         let sandbox_cfg = crate::sandbox::global_sandbox();
         let mut extra_writable = sandbox_cfg.extra_writable.clone();
-        if let Some(target) = &shared_target {
-            if !extra_writable.contains(target) {
-                extra_writable.push(target.clone());
-            }
-        }
+        build_dirs.allow_in(&mut extra_writable);
         let (shell_program, shell_command_args) = crate::process::shell_program_and_args(command);
         let (shell, shell_args) = match crate::sandbox::wrap_shell_command(
             sandbox_cfg.mode,
@@ -1486,9 +1470,7 @@ pub fn run_verification_commands_with_options_in_project(
 
         let mut cmd = crate::process::command_from_shell_parts(&shell, &shell_args);
         cmd.current_dir(dir);
-        if let Some(target) = &shared_target {
-            cmd.env("CARGO_TARGET_DIR", target);
-        }
+        build_dirs.set_on(&mut cmd);
         crate::sandbox::apply_process_sandbox(&mut cmd, sandbox_cfg.mode, dir, &extra_writable);
 
         match run_command_capture(cmd, &opts, cancel_flag) {
@@ -1583,92 +1565,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    struct CargoTargetEnvGuard {
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl CargoTargetEnvGuard {
-        fn set(value: Option<&str>) -> Self {
-            let previous = env::var_os("CARGO_TARGET_DIR");
-            match value {
-                Some(val) => env::set_var("CARGO_TARGET_DIR", val),
-                None => env::remove_var("CARGO_TARGET_DIR"),
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for CargoTargetEnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(val) => env::set_var("CARGO_TARGET_DIR", val),
-                None => env::remove_var("CARGO_TARGET_DIR"),
-            }
-        }
-    }
-
-    #[test]
-    fn shared_cargo_target_dir_uses_project_target_for_rust_worktree() {
-        let _lock = crate::CARGO_TARGET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _env = CargoTargetEnvGuard::set(None);
-        let project = TempDirGuard::new("dingo-shared-target-project");
-        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
-            .expect("write Cargo.toml");
-        let worktree = project.0.join("worktree");
-        fs::create_dir_all(&worktree).expect("create worktree");
-
-        assert_eq!(
-            shared_cargo_target_dir(&project.0, &worktree),
-            Some(project.0.join("target"))
-        );
-    }
-
-    #[test]
-    fn shared_cargo_target_dir_none_for_project_root() {
-        let _lock = crate::CARGO_TARGET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _env = CargoTargetEnvGuard::set(None);
-        let project = TempDirGuard::new("dingo-shared-target-root");
-        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
-            .expect("write Cargo.toml");
-
-        assert_eq!(shared_cargo_target_dir(&project.0, &project.0), None);
-    }
-
-    #[test]
-    fn shared_cargo_target_dir_none_for_non_rust_project() {
-        let _lock = crate::CARGO_TARGET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _env = CargoTargetEnvGuard::set(None);
-        let project = TempDirGuard::new("dingo-shared-target-nonrust");
-        let worktree = TempDirGuard::new("dingo-shared-target-nonrust-wt");
-
-        assert_eq!(shared_cargo_target_dir(&project.0, &worktree.0), None);
-    }
-
-    #[test]
-    fn shared_cargo_target_dir_respects_existing_env_override() {
-        let _lock = crate::CARGO_TARGET_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _env = CargoTargetEnvGuard::set(Some("/custom/cargo-target"));
-        let project = TempDirGuard::new("dingo-shared-target-env");
-        fs::write(project.0.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
-            .expect("write Cargo.toml");
-        let worktree = project.0.join("worktree");
-        fs::create_dir_all(&worktree).expect("create worktree");
-
-        assert_eq!(shared_cargo_target_dir(&project.0, &worktree), None);
-        assert_eq!(
-            env::var("CARGO_TARGET_DIR").as_deref(),
-            Ok("/custom/cargo-target")
-        );
     }
 
     #[test]
