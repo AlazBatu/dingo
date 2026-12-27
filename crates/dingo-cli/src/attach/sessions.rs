@@ -181,7 +181,7 @@ pub fn fts_session_hits(data_dir: Option<&Path>, query: &str) -> HashSet<String>
 }
 
 /// Whether `run` matches every whitespace-separated term of `query` (case-insensitive) in its
-/// name, id, role, worker, status, branch, prompt or summary. An empty query matches everything.
+/// name, id, role, agent, status, branch, prompt or summary. An empty query matches everything.
 pub fn run_matches_query(run: &RunRecord, query: &str) -> bool {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if terms.is_empty() {
@@ -193,7 +193,7 @@ pub fn run_matches_query(run: &RunRecord, query: &str) -> bool {
         run.id,
         run.role_name,
         dingo_core::role_display_name(&run.role_name),
-        run.worker,
+        run.provider,
         run.status.as_str(),
         run.branch_name.as_deref().unwrap_or(""),
         run.prompt,

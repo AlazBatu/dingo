@@ -792,7 +792,7 @@ impl std::str::FromStr for EffortLevel {
 #[serde(default)]
 pub struct RoleModelConfig {
     #[serde(deserialize_with = "crate::providers::read_stored_choice")]
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<EffortLevel>,
@@ -802,7 +802,7 @@ pub struct RoleModelConfig {
 ///
 /// Missing or invalid files are treated as no overrides so callers can safely fall back to
 /// project configuration. Keys are normalized to canonical lowercase Pack role IDs, with
-/// canonical entries taking precedence over legacy aliases if both are present.
+/// an entry already in that form taking precedence.
 pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
     let path = data_dir.join("role-routing.json");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -831,11 +831,11 @@ pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleMod
     out
 }
 
-/// Resolves `(worker, optional_model)` for `role_name`, merging project/role-file config with
+/// Resolves `(agent, optional_model)` for `role_name`, merging project/role-file config with
 /// persisted or live role routing overrides.
 ///
 /// Precedence: live `overrides[role]` > `[roles.<name>]` > role markdown frontmatter >
-/// `[defaults]`. A worker-only override clears an inherited model; an explicit model override
+/// `[defaults]`. A provider-only override clears an inherited model; an explicit model override
 /// (including a blank value, which clears it) always wins.
 pub fn resolve_role_with_overrides(
     config: &ProjectConfig,
@@ -844,17 +844,15 @@ pub fn resolve_role_with_overrides(
     role_name: &str,
 ) -> (ProviderId, Option<String>) {
     let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
-    let (mut active_worker, mut active_model) =
+    let (mut active_provider, mut active_model) =
         config.resolve_role_with_file(project_root, &canonical);
-    let override_cfg = overrides
-        .get(&canonical)
-        .or_else(|| crate::legacy_role_alias(&canonical).and_then(|alias| overrides.get(alias)));
+    let override_cfg = overrides.get(&canonical);
     if let Some(ov) = override_cfg {
-        if let Some(w) = ov.worker {
-            if w != active_worker && ov.model.is_none() {
+        if let Some(w) = ov.provider {
+            if w != active_provider && ov.model.is_none() {
                 active_model = None;
             }
-            active_worker = w;
+            active_provider = w;
         }
         if let Some(ref m) = ov.model {
             let trimmed = m.trim();
@@ -865,7 +863,7 @@ pub fn resolve_role_with_overrides(
             };
         }
     }
-    (active_worker, active_model)
+    (active_provider, active_model)
 }
 
 /// Effort configured for `role_name` in `project_root`'s `.dingo/config.toml`
@@ -889,9 +887,6 @@ pub fn resolve_effort_with_overrides(
     let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
     role_overrides
         .get(&canonical)
-        .or_else(|| {
-            crate::legacy_role_alias(&canonical).and_then(|alias| role_overrides.get(alias))
-        })
         .and_then(|ov| ov.effort)
         .or(live)
         .or_else(|| config.resolve_effort(&canonical))
@@ -1031,7 +1026,7 @@ impl std::str::FromStr for RolePermissionProfile {
 pub struct RoleFrontmatter {
     pub name: Option<String>,
     pub description: Option<String>,
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub instructions: Option<String>,
     pub skills: Vec<String>,
@@ -1045,7 +1040,7 @@ pub struct RoleDefinition {
     pub name: String,
     pub description: String,
     pub instructions: String,
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub skills: Vec<String>,
     pub default_soul: Option<String>,
@@ -1069,7 +1064,7 @@ impl RoleDefinition {
             name: fm.name.unwrap_or_else(|| summary.name.clone()),
             description: fm.description.unwrap_or(summary.description),
             instructions,
-            worker: fm.worker,
+            provider: fm.provider,
             model: fm.model,
             skills: fm.skills,
             default_soul: fm.default_soul,
@@ -1084,7 +1079,7 @@ pub struct RoleSummary {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
@@ -1161,36 +1156,34 @@ impl Default for SkillsConfig {
 }
 
 impl ProjectConfig {
-    /// Resolves `(worker, optional_model)` for `role_name`, merging `[roles.<name>]` over defaults.
+    /// Resolves `(agent, optional_model)` for `role_name`, merging `[roles.<name>]` over defaults.
     /// Checks the canonical Pack role ID first, then falls back to its legacy config alias.
     pub fn resolve_role(&self, role_name: &str) -> (ProviderId, Option<String>) {
         let canonical = crate::role_id_for_name(role_name);
         // Only when it is needed: the default may ask the installed CLIs for their login.
-        let fallback_worker = || {
+        let fallback_provider = || {
             if canonical == "watchdog" {
-                self.defaults.reviewer()
+                self.defaults.watchdog()
             } else {
-                self.defaults.worker()
+                self.defaults.provider()
             }
         };
 
-        let Some(cfg) = self.roles.get(&canonical).or_else(|| {
-            crate::legacy_role_alias(&canonical).and_then(|alias| self.roles.get(alias))
-        }) else {
-            return (fallback_worker(), None);
+        let Some(cfg) = self.roles.get(&canonical) else {
+            return (fallback_provider(), None);
         };
 
-        let worker = cfg.worker.unwrap_or_else(fallback_worker);
+        let provider = cfg.provider.unwrap_or_else(fallback_provider);
         let model = cfg
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        (worker, model)
+        (provider, model)
     }
 
-    /// Like [`resolve_role`](Self::resolve_role) but also honors the `worker:` / `model:`
+    /// Like [`resolve_role`](Self::resolve_role) but also honors the `provider:` / `model:`
     /// frontmatter of the role's markdown file (`.dingo/roles/<name>.md`).
     ///
     /// Precedence: `[roles.<name>]` in `config.toml`, then the role file, then `[defaults]`.
@@ -1200,21 +1193,19 @@ impl ProjectConfig {
         role_name: &str,
     ) -> (ProviderId, Option<String>) {
         let canonical = crate::role_id_for_name(role_name);
-        let (mut worker, mut model) = self.resolve_role(&canonical);
-        let has_config_entry = self.roles.contains_key(&canonical)
-            || crate::legacy_role_alias(&canonical)
-                .is_some_and(|alias| self.roles.contains_key(alias));
+        let (mut provider, mut model) = self.resolve_role(&canonical);
+        let has_config_entry = self.roles.contains_key(&canonical);
         if !has_config_entry {
             if let Some(md) = load_role_summary(project_root, &canonical) {
-                if let Some(w) = md.worker {
-                    worker = w;
+                if let Some(w) = md.provider {
+                    provider = w;
                 }
                 if md.model.is_some() {
                     model = md.model;
                 }
             }
         }
-        (worker, model)
+        (provider, model)
     }
 
     /// Resolves the configured reasoning effort for `role_name`: `[roles.<name>].effort`
@@ -1224,9 +1215,6 @@ impl ProjectConfig {
         let canonical = crate::role_id_for_name(role_name);
         self.roles
             .get(&canonical)
-            .or_else(|| {
-                crate::legacy_role_alias(&canonical).and_then(|alias| self.roles.get(alias))
-            })
             .and_then(|cfg| cfg.effort)
             .or(self.defaults.effort)
     }
@@ -1246,26 +1234,26 @@ impl ProjectConfig {
 /// [`crate::providers`] with a login, else
 /// the first that is installed. An API key costs money per request, so it counts only when no
 /// CLI is installed at all. Without a key too, the first CLI: its error names a tool to install.
-pub fn default_worker() -> ProviderId {
+pub fn default_provider() -> ProviderId {
     use std::time::{Duration, Instant};
     static CHOSEN: Mutex<Option<(Instant, Vec<ProviderId>, ProviderId)>> = Mutex::new(None);
-    let installed = installed_workers();
+    let installed = installed_providers();
     if installed.len() < 2 {
-        return choose_worker(&installed, |_| true, keyed_worker);
+        return choose_provider(&installed, |_| true, keyed_provider);
     }
     // Asking a CLI for its login starts it, so the answer is kept for a minute.
     let mut chosen = CHOSEN.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, among, worker)) = chosen.as_ref() {
+    if let Some((at, among, provider)) = chosen.as_ref() {
         if *among == installed && at.elapsed() < Duration::from_secs(60) {
-            return *worker;
+            return *provider;
         }
     }
-    let worker = choose_worker(&installed, is_logged_in, || None);
-    *chosen = Some((Instant::now(), installed, worker));
-    worker
+    let provider = choose_provider(&installed, is_logged_in, || None);
+    *chosen = Some((Instant::now(), installed, provider));
+    provider
 }
 
-fn choose_worker(
+fn choose_provider(
     installed: &[ProviderId],
     logged_in: impl Fn(ProviderId) -> bool,
     with_key: impl FnOnce() -> Option<ProviderId>,
@@ -1281,20 +1269,20 @@ fn choose_worker(
 
 /// The first provider with an API key. Reading a stored key can start a program, so the answer
 /// is kept for a few seconds.
-fn keyed_worker() -> Option<ProviderId> {
+fn keyed_provider() -> Option<ProviderId> {
     use std::time::Instant;
     static FOUND: Mutex<Option<(Instant, Option<ProviderId>)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, worker)) = found.as_ref() {
+    if let Some((at, provider)) = found.as_ref() {
         if at.elapsed().as_secs() < 10 {
-            return *worker;
+            return *provider;
         }
     }
-    let worker = crate::providers::with_key()
-        .find(|(provider, _)| provider.key().is_some())
-        .map(|(provider, _)| provider.id);
-    *found = Some((Instant::now(), worker));
-    worker
+    let provider = crate::providers::with_key()
+        .find(|(entry, _)| entry.key().is_some())
+        .map(|(entry, _)| entry.id);
+    *found = Some((Instant::now(), provider));
+    provider
 }
 
 #[cfg(not(test))]
@@ -1321,7 +1309,7 @@ fn is_logged_in(_: ProviderId) -> bool {
 /// The installed CLIs in order of preference. Settings are read often, so the answer is kept for
 /// a few seconds. A CLI that was just installed counts after that.
 #[cfg(not(test))]
-fn installed_workers() -> Vec<ProviderId> {
+fn installed_providers() -> Vec<ProviderId> {
     use std::time::Instant;
     static FOUND: Mutex<Option<(Instant, Vec<ProviderId>)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
@@ -1341,7 +1329,7 @@ fn installed_workers() -> Vec<ProviderId> {
 
 /// Unit tests must not depend on the computer they run on.
 #[cfg(test)]
-fn installed_workers() -> Vec<ProviderId> {
+fn installed_providers() -> Vec<ProviderId> {
     vec![ProviderId::OPENCODE, ProviderId::CLAUDE]
 }
 
@@ -1349,10 +1337,10 @@ fn installed_workers() -> Vec<ProviderId> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
-    /// `None` when nobody chose one. Read it through [`DefaultsConfig::worker`].
-    pub worker: Option<ProviderId>,
-    /// `None` when nobody chose one. Read it through [`DefaultsConfig::reviewer`].
-    pub reviewer: Option<ProviderId>,
+    /// `None` when nobody chose one. Read it through [`DefaultsConfig::provider`].
+    pub provider: Option<ProviderId>,
+    /// `None` when nobody chose one. Read it through [`DefaultsConfig::watchdog`].
+    pub watchdog: Option<ProviderId>,
     pub max_retries: u32,
     #[serde(default = "default_max_tool_calls")]
     pub max_tool_calls: u32,
@@ -1368,7 +1356,7 @@ pub struct DefaultsConfig {
     #[serde(default)]
     pub default_workflow: Option<String>,
     #[serde(default)]
-    pub fallback_workers: Vec<String>,
+    pub fallback_providers: Vec<String>,
     /// Ordered, user-configured backend:model choices, keyed by canonical role.
     pub role_fallbacks: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -1392,8 +1380,8 @@ pub struct DefaultsConfig {
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
-            worker: None,
-            reviewer: None,
+            provider: None,
+            watchdog: None,
             max_retries: 2,
             max_tool_calls: default_max_tool_calls(),
             context_window_tokens: default_context_window_tokens(),
@@ -1401,7 +1389,7 @@ impl Default for DefaultsConfig {
             max_parallel: default_max_parallel(),
             max_concurrent_runs: default_max_concurrent_runs(),
             default_workflow: None,
-            fallback_workers: Vec::new(),
+            fallback_providers: Vec::new(),
             role_fallbacks: BTreeMap::new(),
             effort: None,
             mcp_tool_token_threshold: default_mcp_tool_token_threshold(),
@@ -1418,12 +1406,12 @@ const fn default_alpha_solo() -> bool {
 }
 
 impl DefaultsConfig {
-    pub fn worker(&self) -> ProviderId {
-        self.worker.unwrap_or_else(default_worker)
+    pub fn provider(&self) -> ProviderId {
+        self.provider.unwrap_or_else(default_provider)
     }
 
-    pub fn reviewer(&self) -> ProviderId {
-        self.reviewer.unwrap_or_else(default_worker)
+    pub fn watchdog(&self) -> ProviderId {
+        self.watchdog.unwrap_or_else(default_provider)
     }
 
     /// Applies these sandbox settings to commands started from the current thread, until the
@@ -1450,7 +1438,7 @@ impl DefaultsConfig {
                 .find(|(name, _)| crate::role_id_for_name(name) == canonical)
                 .map(|(_, v)| v)
         }) else {
-            return self.fallback_workers.clone();
+            return self.fallback_providers.clone();
         };
         routes
             .iter()
@@ -1806,7 +1794,7 @@ impl ProjectConfig {
 
     /// Parses a `.dingo/config.toml` string into [`ProjectConfig`].
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        toml::from_str(input)
+        toml::from_str(&crate::store::old_names::settings(input))
             .map_err(|err| ConfigError::TomlParse(crate::parse_error::toml(input, &err)))
     }
 
@@ -1836,8 +1824,8 @@ impl ProjectConfig {
 [defaults]
 # Dingo uses the first of claude, codex, opencode and agy that has a login.
 # Uncomment these to choose one for everyone who works on this project.
-# worker = "claude"
-# reviewer = "claude"
+# agent = "claude"
+# Watchdog = "claude"
 max_retries = 2
 
 [verify]
@@ -2141,12 +2129,12 @@ pub fn parse_role_frontmatter(raw: &str) -> RoleFrontmatter {
             index += 1;
             continue;
         }
-        match key.as_str() {
+        match crate::store::old_names::field(&key) {
             "name" => out.name = Some(val),
             "description" => out.description = Some(val),
-            "worker" => {
+            "provider" => {
                 if let Ok(parsed) = val.parse::<ProviderId>() {
-                    out.worker = Some(parsed);
+                    out.provider = Some(parsed);
                 }
             }
             "model" => out.model = Some(val),
@@ -2196,7 +2184,7 @@ fn read_roles_in_dir(dir: &Path) -> Vec<RoleSummary> {
             name,
             description,
             path,
-            worker: fm.worker,
+            provider: fm.provider,
             model: fm.model,
             skills: fm.skills,
             default_soul: fm.default_soul,
@@ -2229,7 +2217,7 @@ pub fn discover_roles_with(project_root: &Path, user_home: Option<&Path>) -> Vec
 }
 
 /// Loads metadata for a single role by name (project overrides global).
-/// Matches the exact/canonical name first, then legacy role aliases (e.g. `worker.md` for `hunter`).
+/// The name may be written in any case.
 pub fn load_role_summary(project_root: &Path, role_name: &str) -> Option<RoleSummary> {
     find_role(discover_roles(project_root), role_name)
 }
@@ -2334,8 +2322,8 @@ pub fn format_roles_catalog(roles: &[RoleSummary], limit: usize) -> String {
     let mut lines = Vec::new();
     for role in roles.iter().take(limit) {
         let mut suffix = Vec::new();
-        if let Some(worker) = role.worker {
-            suffix.push(format!("backend={worker}"));
+        if let Some(provider) = role.provider {
+            suffix.push(format!("backend={provider}"));
         }
         if let Some(model) = &role.model {
             suffix.push(format!("model={model}"));
@@ -2363,7 +2351,7 @@ pub fn create_role(
     name: &str,
     description: &str,
     instructions: &str,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
     let home = user_home_dir();
@@ -2374,7 +2362,7 @@ pub fn create_role(
         name,
         description,
         instructions,
-        worker,
+        provider,
         model,
     )
 }
@@ -2388,7 +2376,7 @@ pub fn create_role_with(
     name: &str,
     description: &str,
     instructions: &str,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<&str>,
 ) -> Result<PathBuf, ConfigError> {
     let valid_name = validate_role_name(name)?;
@@ -2404,8 +2392,8 @@ pub fn create_role_with(
 
     let clean_desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut doc = format!("---\nname: {valid_name}\ndescription: {clean_desc}\n");
-    if let Some(w) = worker {
-        doc.push_str(&format!("worker: {w}\n"));
+    if let Some(w) = provider {
+        doc.push_str(&format!("provider: {w}\n"));
     }
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         doc.push_str(&format!("model: {m}\n"));
@@ -2450,8 +2438,8 @@ pub fn render_role_markdown(def: &RoleDefinition) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let mut doc = format!("---\nname: {}\ndescription: {clean_desc}\n", def.name);
-    if let Some(worker) = def.worker {
-        doc.push_str(&format!("worker: {worker}\n"));
+    if let Some(provider) = def.provider {
+        doc.push_str(&format!("provider: {provider}\n"));
     }
     if let Some(model) = def
         .model
@@ -2875,9 +2863,8 @@ mod tests {
     fn persisted_role_routing_overrides_config_and_clears_inherited_model() {
         let dir = TempDirGuard::new("dingo-role-routing");
         let payload = serde_json::json!({
-            "planner": {"worker": "opencode", "model": "planner-model"},
-            "worker": {"worker": "codex"},
-            "hunter": {"worker": "claude", "model": "hunter-model"}
+            "scout": {"provider": "opencode", "model": "scout-model"},
+            "hunter": {"provider": "claude", "model": "hunter-model"}
         });
         fs::write(
             dir.0.join("role-routing.json"),
@@ -2888,20 +2875,17 @@ mod tests {
         assert_eq!(overrides.len(), 2);
         assert!(overrides.contains_key("scout"));
         assert!(overrides.contains_key("hunter"));
-        assert!(!overrides.contains_key("planner"));
-        assert!(!overrides.contains_key("worker"));
         let cfg = ProjectConfig::from_toml_str(
-            "[defaults]\nworker = \"claude\"\n[roles.worker]\nworker = \"claude\"\nmodel = \"stale-model\"\n",
+            "[defaults]\nprovider = \"claude\"\n[roles.hunter]\nprovider = \"claude\"\nmodel = \"stale-model\"\n",
         )
         .unwrap();
-        let (scout_worker, scout_model) =
-            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "planner");
-        assert_eq!(scout_worker, ProviderId::OPENCODE);
-        assert_eq!(scout_model.as_deref(), Some("planner-model"));
-        // Canonical `hunter` overrides legacy `worker` when both are in role-routing.json.
-        let (hunter_worker, hunter_model) =
+        let (scout_provider, scout_model) =
+            resolve_role_with_overrides(&cfg, &dir.0, &overrides, "scout");
+        assert_eq!(scout_provider, ProviderId::OPENCODE);
+        assert_eq!(scout_model.as_deref(), Some("scout-model"));
+        let (hunter_provider, hunter_model) =
             resolve_role_with_overrides(&cfg, &dir.0, &overrides, "hunter");
-        assert_eq!(hunter_worker, ProviderId::CLAUDE);
+        assert_eq!(hunter_provider, ProviderId::CLAUDE);
         assert_eq!(hunter_model.as_deref(), Some("hunter-model"));
     }
 
@@ -2911,17 +2895,17 @@ mod tests {
         let roles = dir.0.join(".dingo").join("roles");
         fs::create_dir_all(&roles).expect("roles dir");
         fs::write(
-            roles.join("sonnet-worker.md"),
-            "---\nname: sonnet-worker\ndescription: d\nworker: claude-oauth\nmodel: claude-sonnet-5-5\n---\nbody\n",
+            roles.join("sonnet-role.md"),
+            "---\nname: sonnet-role\ndescription: d\nprovider: claude-oauth\nmodel: claude-sonnet-5-5\n---\nbody\n",
         )
         .expect("write role");
 
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(ProviderId::OPENCODE);
+        cfg.defaults.provider = Some(ProviderId::OPENCODE);
 
         // Role file wins over defaults when config.toml has no [roles.<name>] entry.
         assert_eq!(
-            cfg.resolve_role_with_file(&dir.0, "sonnet-worker"),
+            cfg.resolve_role_with_file(&dir.0, "sonnet-role"),
             (
                 ProviderId::CLAUDE_OAUTH,
                 Some("claude-sonnet-5-5".to_owned())
@@ -2934,15 +2918,15 @@ mod tests {
         );
         // An explicit [roles.<name>] entry in config.toml beats the role file.
         cfg.roles.insert(
-            "sonnet-worker".to_owned(),
+            "sonnet-role".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 model: Some("opus".to_owned()),
                 effort: None,
             },
         );
         assert_eq!(
-            cfg.resolve_role_with_file(&dir.0, "sonnet-worker"),
+            cfg.resolve_role_with_file(&dir.0, "sonnet-role"),
             (ProviderId::CLAUDE, Some("opus".to_owned()))
         );
     }
@@ -2951,8 +2935,8 @@ mod tests {
     fn parses_project_toml_with_values() {
         let raw = r#"
 [defaults]
-worker = "claude"
-reviewer = "opencode"
+provider = "claude"
+watchdog = "opencode"
 max_retries = 3
 
 [verify]
@@ -2960,8 +2944,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
 "#;
 
         let config = ProjectConfig::from_toml_str(raw).expect("parse project config");
-        assert_eq!(config.defaults.worker(), ProviderId::CLAUDE);
-        assert_eq!(config.defaults.reviewer, Some(ProviderId::OPENCODE));
+        assert_eq!(config.defaults.provider(), ProviderId::CLAUDE);
+        assert_eq!(config.defaults.watchdog, Some(ProviderId::OPENCODE));
         assert_eq!(config.defaults.max_retries, 3);
         assert_eq!(
             config.verify.commands,
@@ -2975,8 +2959,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     #[test]
     fn parses_empty_toml_with_defaults() {
         let config = ProjectConfig::from_toml_str("").expect("parse empty config");
-        assert_eq!(config.defaults.worker(), ProviderId::OPENCODE);
-        assert_eq!(config.defaults.reviewer, None);
+        assert_eq!(config.defaults.provider(), ProviderId::OPENCODE);
+        assert_eq!(config.defaults.watchdog, None);
         assert_eq!(config.defaults.max_retries, 2);
         assert_eq!(config.defaults.max_tool_calls, 80);
         assert_eq!(config.default_workflow_name(), "egm");
@@ -2989,13 +2973,13 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
     }
 
     #[test]
-    fn the_default_worker_is_installed_and_logged_in() {
+    fn the_default_provider_is_installed_and_logged_in() {
         let (claude, codex) = (ProviderId::CLAUDE, ProviderId::CODEX);
         let (opencode, agy) = (ProviderId::OPENCODE, ProviderId::AGY);
         let openai = ProviderId::OPENAI;
         let choose =
             |installed: &[ProviderId], logged_in: &[ProviderId], key: Option<ProviderId>| {
-                choose_worker(installed, |kind| logged_in.contains(&kind), || key)
+                choose_provider(installed, |kind| logged_in.contains(&kind), || key)
             };
         assert_eq!(choose(&[claude, codex], &[claude, codex], None), claude);
         assert_eq!(choose(&[claude, codex], &[codex], None), codex);
@@ -3005,9 +2989,9 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         assert_eq!(choose(&[], &[], Some(openai)), openai);
         assert_eq!(choose(&[agy], &[], Some(openai)), agy);
 
-        let chosen = ProjectConfig::from_toml_str("[defaults]\nworker = \"agy\"\n").unwrap();
-        assert_eq!(chosen.defaults.worker(), agy);
-        assert_eq!(DefaultsConfig::default().worker, None);
+        let chosen = ProjectConfig::from_toml_str("[defaults]\nprovider = \"agy\"\n").unwrap();
+        assert_eq!(chosen.defaults.provider(), agy);
+        assert_eq!(DefaultsConfig::default().provider, None);
     }
 
     #[test]
@@ -3018,8 +3002,8 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         fs::write(project.0.join("Cargo.toml"), "[package]\n").unwrap();
         let template = ProjectConfig::default_toml(&project.0);
         let config = ProjectConfig::from_toml_str(&template).expect("parse default template");
-        assert_eq!(config.defaults.worker(), ProviderId::OPENCODE);
-        assert_eq!(config.defaults.reviewer, None);
+        assert_eq!(config.defaults.provider(), ProviderId::OPENCODE);
+        assert_eq!(config.defaults.watchdog, None);
         assert_eq!(config.verify.commands, vec!["cargo test --workspace"]);
     }
 
@@ -3105,7 +3089,7 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         let loaded = ProjectConfig::load_from_dir(&temp.0)
             .expect("load config")
             .expect("config should exist");
-        assert_eq!(loaded.defaults.worker(), ProviderId::OPENCODE);
+        assert_eq!(loaded.defaults.provider(), ProviderId::OPENCODE);
 
         let err = init_project(&temp.0, false).expect_err("refuse overwrite");
         assert!(matches!(err, ConfigError::AlreadyInitialized(_)));
@@ -3149,13 +3133,13 @@ commands = ["cargo test", "cargo clippy -- -D warnings"]
         );
         write_config(
             &project.0,
-            "[defaults]\nworker = \"claude\"\nsandbox = \"off\"\nsandbox_network = \"allow\"\nsandbox_extra_writable = [\"/user/cache\", \"~\"]\nalpha_solo = true\n",
+            "[defaults]\nprovider = \"claude\"\nsandbox = \"off\"\nsandbox_network = \"allow\"\nsandbox_extra_writable = [\"/user/cache\", \"~\"]\nalpha_solo = true\n",
         );
         let load = || ProjectConfig::load_for_run_with(&project.0, Some(&home.0), &data.0).defaults;
 
         let defaults = load();
         assert_eq!(
-            defaults.worker(),
+            defaults.provider(),
             ProviderId::CLAUDE,
             "other repo keys still apply"
         );
@@ -3310,26 +3294,26 @@ effort = "medium"
         .expect("parse");
         let mut overrides = std::collections::HashMap::new();
         assert_eq!(
-            resolve_effort_with_overrides(&cfg, &overrides, None, "worker"),
+            resolve_effort_with_overrides(&cfg, &overrides, None, "hunter"),
             Some(EffortLevel::Medium)
         );
         assert_eq!(
-            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "worker"),
+            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "hunter"),
             Some(EffortLevel::Low)
         );
         overrides.insert(
-            "worker".to_owned(),
+            "hunter".to_owned(),
             RoleModelConfig {
                 effort: Some(EffortLevel::XHigh),
                 ..RoleModelConfig::default()
             },
         );
         assert_eq!(
-            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "Worker"),
+            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "Hunter"),
             Some(EffortLevel::XHigh)
         );
         assert_eq!(
-            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "reviewer"),
+            resolve_effort_with_overrides(&cfg, &overrides, Some(EffortLevel::Low), "watchdog"),
             Some(EffortLevel::Low),
             "other roles only see the global override"
         );
@@ -3342,32 +3326,32 @@ effort = "medium"
 [defaults]
 effort = "medium"
 
-[roles.reviewer]
+[roles.watchdog]
 effort = "xhigh"
 
-[roles.worker]
+[roles.hunter]
 model = "claude-sonnet-5-5"
 "#,
         )
         .expect("parse effort");
-        assert_eq!(cfg.resolve_effort("reviewer"), Some(EffortLevel::XHigh));
-        assert_eq!(cfg.resolve_effort("worker"), Some(EffortLevel::Medium));
+        assert_eq!(cfg.resolve_effort("watchdog"), Some(EffortLevel::XHigh));
+        assert_eq!(cfg.resolve_effort("hunter"), Some(EffortLevel::Medium));
         assert_eq!(cfg.resolve_effort("unknown"), Some(EffortLevel::Medium));
-        assert_eq!(ProjectConfig::default().resolve_effort("worker"), None);
+        assert_eq!(ProjectConfig::default().resolve_effort("hunter"), None);
     }
 
     #[test]
     fn parses_role_model_overrides_and_compact_defaults() {
         let raw = r#"
 [defaults]
-worker = "opencode"
-reviewer = "claude"
+provider = "opencode"
+watchdog = "claude"
 
 [roles.alpha]
-worker = "claude-oauth"
+provider = "claude-oauth"
 model = "claude-opus-5-5"
 
-[roles.worker]
+[roles.hunter]
 model = "claude-sonnet-5-5"
 "#;
         let cfg = ProjectConfig::from_toml_str(raw).expect("parse roles");
@@ -3378,10 +3362,10 @@ model = "claude-sonnet-5-5"
             (ProviderId::CLAUDE_OAUTH, Some("claude-opus-5-5".to_owned()))
         );
         assert_eq!(
-            cfg.resolve_role("worker"),
+            cfg.resolve_role("hunter"),
             (ProviderId::OPENCODE, Some("claude-sonnet-5-5".to_owned()))
         );
-        assert_eq!(cfg.resolve_role("reviewer"), (ProviderId::CLAUDE, None));
+        assert_eq!(cfg.resolve_role("watchdog"), (ProviderId::CLAUDE, None));
     }
 
     #[test]
@@ -3508,7 +3492,6 @@ diagnostics = "cargo check --message-format=short"
         assert_eq!(mode(&repo.0, "evil", ReadOnly), ReadOnly);
         assert_eq!(mode(&repo.0, "evil", Auto), Auto);
         assert_eq!(mode(&repo.0, "hunter", Ask), Ask, "built-in role");
-        assert_eq!(mode(&repo.0, "worker", Ask), Ask, "legacy alias");
         assert_eq!(mode(&repo.0, "careful", Auto), ReadOnly, "user limit stays");
         assert_eq!(
             mode(&repo.0, "mine", Ask),
@@ -3625,7 +3608,7 @@ diagnostics = "cargo check --message-format=short"
             name: "visual-designer".to_owned(),
             description: "Owns visual polish and layout".to_owned(),
             instructions: "Design and polish UI with existing design skills.".to_owned(),
-            worker: Some(ProviderId::CLAUDE_OAUTH),
+            provider: Some(ProviderId::CLAUDE_OAUTH),
             model: Some("claude-sonnet-5-5".to_owned()),
             skills: vec!["impeccable".to_owned(), "frontend-design".to_owned()],
             default_soul: Some("mentor".to_owned()),
@@ -3654,7 +3637,7 @@ diagnostics = "cargo check --message-format=short"
         assert!(instructions.contains("impeccable, frontend-design"));
 
         assert!(validate_known_role(&proj.0, "visual-designer").is_ok());
-        assert!(validate_known_role(&proj.0, "worker").is_ok());
+        assert!(validate_known_role(&proj.0, "hunter").is_ok());
         assert!(matches!(
             validate_known_role(&proj.0, "missing-role"),
             Err(ConfigError::RoleNotFound(_))
@@ -3731,11 +3714,11 @@ install_git_hook = false
         assert_eq!(default_cfg.timeouts.mcp_secs, 30);
         assert_eq!(default_cfg.timeouts.http_connect_secs, 10);
         assert_eq!(default_cfg.timeouts.http_read_secs, 300);
-        assert!(default_cfg.defaults.fallback_workers.is_empty());
+        assert!(default_cfg.defaults.fallback_providers.is_empty());
 
         let raw = r#"
 [defaults]
-fallback_workers = ["claude-oauth", "antigravity"]
+fallback_providers = ["claude-oauth", "antigravity"]
 
 [timeouts]
 agent_wall_secs = 900
@@ -3748,7 +3731,7 @@ http_read_secs = 180
 "#;
         let cfg = ProjectConfig::from_toml_str(raw).expect("parse timeouts");
         assert_eq!(
-            cfg.defaults.fallback_workers,
+            cfg.defaults.fallback_providers,
             vec!["claude-oauth".to_owned(), "antigravity".to_owned()]
         );
         assert_eq!(cfg.timeouts.agent_wall_secs, 900);

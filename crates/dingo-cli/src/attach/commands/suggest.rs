@@ -87,7 +87,7 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/permissions ",
         "What agents may do without asking",
     ),
-    ("/reviewer", "/reviewer ", "Turn the review on or off"),
+    ("/watchdog", "/watchdog ", "Turn the review on or off"),
     ("/tools", "/tools ", "Choose the tools agents may use"),
     ("/login", "/login", "Sign in and API keys"),
     ("/key", "/key ", "Save or remove an API key"),
@@ -195,7 +195,7 @@ fn suggest_models_for_backend(
         .collect()
 }
 
-/// Computes live autocomplete suggestions for `/` commands, `/worker`, and `/model`.
+/// Computes live autocomplete suggestions for `/` commands, `/provider`, and `/model`.
 #[cfg(test)]
 pub fn compute_slash_suggestions(input: &str) -> Vec<SlashSuggestion> {
     compute_slash_suggestions_with_quota(input, None)
@@ -295,8 +295,12 @@ pub fn compute_input_suggestions(
 
     // `/model` and `/alpha` open their backend list right away, without a trailing space.
     // `/key` without a trailing space executes ShowApiKeys on Enter; `/key ` lists providers.
-    if input == "/model" || input == "/alpha" || input == "/worker" {
-        let normalized = if input == "/worker" { "/alpha" } else { input };
+    if input == "/model" || input == "/alpha" || input == "/provider" {
+        let normalized = if input == "/provider" {
+            "/alpha"
+        } else {
+            input
+        };
         return compute_input_suggestions(&format!("{normalized} "), quota, skills);
     }
 

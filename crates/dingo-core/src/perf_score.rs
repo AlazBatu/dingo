@@ -1,6 +1,6 @@
 //! Pure, deterministic agent performance scoring across historical orchestration runs.
 //!
-//! Aggregates [`RunRecord`] slices into per-(task_kind, worker, model) and per-(worker, model)
+//! Aggregates [`RunRecord`] slices into per-(task_kind, agent, model) and per-(agent, model)
 //! performance entries, computing success/failure/cancellation rates, mean and median duration,
 //! token usage, USD cost estimates from [`crate::cost`], and a weighted 0–100 composite score.
 
@@ -32,7 +32,7 @@ const ALL_TASK_KINDS_LABEL: &str = "all";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentPerfEntry {
     pub key: String,
-    pub worker: String,
+    pub provider: String,
     pub model: String,
     pub task_kind: String,
     pub total_runs: usize,
@@ -69,24 +69,24 @@ fn build_perf_report_with_home(home: Option<&Path>, runs: &[RunRecord]) -> Agent
     let mut by_agent_acc: BTreeMap<String, GroupAccumulator> = BTreeMap::new();
 
     for run in runs {
-        let (worker, model) = resolve_worker_and_model(run);
+        let (provider, model) = resolve_provider_and_model(run);
         let task_kind: TaskKind = classify_task_kind(&run.prompt);
         let duration_ms = run.updated_at_ms.saturating_sub(run.created_at_ms).max(0) as u64;
         let tokens = total_run_tokens(run);
         let estimated_usd = estimate_run_cost_with_home(home, run).estimated_usd;
 
         let task_label = task_kind.as_str();
-        let task_agent_key = format!("{task_label}:{worker}:{model}");
+        let task_agent_key = format!("{task_label}:{provider}:{model}");
         by_task_and_agent_acc
             .entry(task_agent_key.clone())
-            .or_insert_with(|| GroupAccumulator::new(task_agent_key, &worker, &model, task_label))
+            .or_insert_with(|| GroupAccumulator::new(task_agent_key, &provider, &model, task_label))
             .record(run.status, duration_ms, tokens, estimated_usd);
 
-        let agent_key = format!("{worker}:{model}");
+        let agent_key = format!("{provider}:{model}");
         by_agent_acc
             .entry(agent_key.clone())
             .or_insert_with(|| {
-                GroupAccumulator::new(agent_key, &worker, &model, ALL_TASK_KINDS_LABEL)
+                GroupAccumulator::new(agent_key, &provider, &model, ALL_TASK_KINDS_LABEL)
             })
             .record(run.status, duration_ms, tokens, estimated_usd);
     }
@@ -112,7 +112,7 @@ fn build_perf_report_with_home(home: Option<&Path>, runs: &[RunRecord]) -> Agent
 
 struct GroupAccumulator {
     key: String,
-    worker: String,
+    provider: String,
     model: String,
     task_kind: String,
     total_runs: usize,
@@ -126,10 +126,10 @@ struct GroupAccumulator {
 }
 
 impl GroupAccumulator {
-    fn new(key: String, worker: &str, model: &str, task_kind: &str) -> Self {
+    fn new(key: String, provider: &str, model: &str, task_kind: &str) -> Self {
         Self {
             key,
-            worker: worker.to_owned(),
+            provider: provider.to_owned(),
             model: model.to_owned(),
             task_kind: task_kind.to_owned(),
             total_runs: 0,
@@ -174,7 +174,7 @@ impl GroupAccumulator {
 
         AgentPerfEntry {
             key: self.key,
-            worker: self.worker,
+            provider: self.provider,
             model: self.model,
             task_kind: self.task_kind,
             total_runs: self.total_runs,
@@ -191,12 +191,12 @@ impl GroupAccumulator {
     }
 }
 
-fn resolve_worker_and_model(run: &RunRecord) -> (String, String) {
-    let worker = run
+fn resolve_provider_and_model(run: &RunRecord) -> (String, String) {
+    let provider = run
         .routing
         .as_ref()
-        .and_then(|r| r.worker)
-        .unwrap_or(run.worker)
+        .and_then(|r| r.provider)
+        .unwrap_or(run.provider)
         .name()
         .to_owned();
     let model = run
@@ -207,7 +207,7 @@ fn resolve_worker_and_model(run: &RunRecord) -> (String, String) {
         .filter(|m| !m.is_empty())
         .unwrap_or(FALLBACK_MODEL)
         .to_owned();
-    (worker, model)
+    (provider, model)
 }
 
 fn total_run_tokens(run: &RunRecord) -> u64 {
@@ -269,7 +269,7 @@ mod tests {
     fn make_run(
         id: &str,
         prompt: &str,
-        worker: ProviderId,
+        provider: ProviderId,
         model: Option<&str>,
         status: RunStatus,
         created_at_ms: i64,
@@ -283,17 +283,17 @@ mod tests {
             project_id: None,
             trigger: None,
             routing: model.map(|m| RoleModelConfig {
-                worker: Some(worker),
+                provider: Some(provider),
                 model: Some(m.to_owned()),
                 effort: None,
             }),
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: prompt.to_owned(),
-            worker,
-            reviewer: None,
+            provider,
+            watchdog: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens,
@@ -590,7 +590,7 @@ mod tests {
                 2_000,
                 1_000,
             ),
-            // Same stats, 2 runs (should tie on composite_score? No, different worker/model -> tie-test below)
+            // Same stats, 2 runs (should tie on composite_score? No, different agent/model -> tie-test below)
             // Failed expensive slow -> lowest score
             make_run(
                 "b1",

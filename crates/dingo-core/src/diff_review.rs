@@ -70,7 +70,7 @@ pub struct DiffFile {
     pub hunks: Vec<DiffHunk>,
 }
 
-/// Reviewer decision for a file or hunk.
+/// Watchdog decision for a file or hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDecision {

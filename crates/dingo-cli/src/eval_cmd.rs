@@ -22,8 +22,8 @@ pub(crate) enum EvalAction {
         suite: PathBuf,
         /// Backend override (`claude`, `opencode`, `claude-oauth`, `antigravity`, `agy`).
         #[arg(long)]
-        worker: Option<ProviderId>,
-        /// Optional model override for the worker.
+        provider: Option<ProviderId>,
+        /// Optional model override for the provider.
         #[arg(long)]
         model: Option<String>,
         /// Emit a machine-readable JSON report.
@@ -57,10 +57,10 @@ pub(crate) fn handle_eval(
     match action {
         EvalAction::Run {
             suite,
-            worker,
+            provider,
             model,
             json,
-        } => eval_run(cwd, data_dir, &suite, worker, model.as_deref(), json),
+        } => eval_run(cwd, data_dir, &suite, provider, model.as_deref(), json),
         EvalAction::Check {
             run_id,
             expect_status,
@@ -82,7 +82,7 @@ fn eval_run(
     cwd: &Path,
     data_dir: &Path,
     suite_path: &Path,
-    worker_override: Option<ProviderId>,
+    provider_override: Option<ProviderId>,
     model_override: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
@@ -91,15 +91,21 @@ fn eval_run(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let (default_worker, default_model) = config.resolve_role_with_file(cwd, "hunter");
+    let (default_provider, default_model) = config.resolve_role_with_file(cwd, "hunter");
     let default_effort = config.resolve_effort("hunter");
-    let worker_kind = worker_override.unwrap_or(default_worker);
+    let provider_kind = provider_override.unwrap_or(default_provider);
     let effective_model = model_override.or(default_model.as_deref());
-    let adapter = adapter_for_with_model_effort(worker_kind, effective_model, default_effort);
+    let adapter = adapter_for_with_model_effort(provider_kind, effective_model, default_effort);
     let store = open_store(data_dir)?;
 
-    let report =
-        run_suite_with_adapter(&store, adapter.as_ref(), worker_kind, cwd, data_dir, &suite)?;
+    let report = run_suite_with_adapter(
+        &store,
+        adapter.as_ref(),
+        provider_kind,
+        cwd,
+        data_dir,
+        &suite,
+    )?;
 
     if json {
         println!(

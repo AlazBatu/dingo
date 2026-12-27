@@ -54,13 +54,13 @@ fn parse_input_routes_commands_and_follow_ups() {
     );
     assert!(
         parse_input_action(
-            "/model worker claude claude-opus-5-5",
+            "/model hunter claude claude-opus-5-5",
             Some("r1"),
             root,
             ProviderId::OPENCODE
         ) == InputAction::SetRoleModel {
             role: "hunter".to_owned(),
-            worker: Some(ProviderId::CLAUDE),
+            provider: Some(ProviderId::CLAUDE),
             model: Some("claude-opus-5-5".to_owned()),
         }
     );
@@ -79,7 +79,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             ),
             InputAction::SetRoleModel {
                 role: expected.to_owned(),
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 model: Some("claude-opus-5-5".to_owned()),
             },
             "{alias} must resolve to {expected}"
@@ -93,7 +93,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             ProviderId::OPENCODE
         ),
         InputAction::Compare {
-            workers: vec![ProviderId::CLAUDE, ProviderId::OPENCODE],
+            providers: vec![ProviderId::CLAUDE, ProviderId::OPENCODE],
             prompt: "fix bug".to_owned(),
         }
     );
@@ -103,18 +103,18 @@ fn parse_input_routes_commands_and_follow_ups() {
     );
     assert_eq!(
         parse_input_action("/alpha claude", Some("r1"), root, ProviderId::OPENCODE),
-        InputAction::SetWorker(ProviderId::CLAUDE)
+        InputAction::SetProvider(ProviderId::CLAUDE)
     );
     assert_eq!(
-        parse_input_action("/worker claude", Some("r1"), root, ProviderId::OPENCODE),
-        InputAction::SetWorker(ProviderId::CLAUDE)
+        parse_input_action("/provider claude", Some("r1"), root, ProviderId::OPENCODE),
+        InputAction::SetProvider(ProviderId::CLAUDE)
     );
     assert_eq!(
         parse_input_action("/new add tests", Some("r1"), root, ProviderId::OPENCODE),
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "add tests".to_owned(),
-            worker: ProviderId::OPENCODE,
+            provider: ProviderId::OPENCODE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -131,7 +131,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "build helper".to_owned(),
-            worker: ProviderId::OPENCODE,
+            provider: ProviderId::OPENCODE,
             role_name: "hunter".to_owned(),
         }
     );
@@ -146,7 +146,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "refine button".to_owned(),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             role_name: "designer".to_owned(),
         }
     );
@@ -161,7 +161,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "build helper".to_owned(),
-            worker: ProviderId::OPENCODE,
+            provider: ProviderId::OPENCODE,
             role_name: "hunter".to_owned(),
         }
     );
@@ -176,7 +176,7 @@ fn parse_input_routes_commands_and_follow_ups() {
             parent_run_id: Some("r1".to_owned()),
             project_root: root.to_path_buf(),
             prompt: "plan helper".to_owned(),
-            worker: ProviderId::OPENCODE,
+            provider: ProviderId::OPENCODE,
             role_name: "scout".to_owned(),
         }
     );
@@ -224,7 +224,7 @@ fn parse_input_routes_commands_and_follow_ups() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "first task".to_owned(),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -253,21 +253,21 @@ fn consecutive_text_deltas_merge_into_single_flowing_entry() {
     let mut entries = Vec::new();
     push_agent_event(
         &mut entries,
-        "worker",
+        "hunter",
         &AgentEvent::TextDelta {
             text: "Hello ".to_owned(),
         },
     );
     push_agent_event(
         &mut entries,
-        "worker",
+        "hunter",
         &AgentEvent::TextDelta {
             text: "world!\nSecond line.".to_owned(),
         },
     );
     push_agent_event(
         &mut entries,
-        "worker",
+        "hunter",
         &AgentEvent::Completed {
             summary: Some("Hello world!\nSecond line.".to_owned()),
         },
@@ -277,7 +277,7 @@ fn consecutive_text_deltas_merge_into_single_flowing_entry() {
     assert_eq!(
         entries[0],
         ChatEntry::AgentText {
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             text: "Hello world!\nSecond line.".to_owned(),
         }
     );
@@ -291,7 +291,7 @@ fn parses_plan_and_cancel_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: "design auth".to_owned(),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -804,7 +804,7 @@ fn parses_short_model_and_gemini_alias() {
         ),
         InputAction::SetRoleModel {
             role: "alpha".to_owned(),
-            worker: Some(ProviderId::ANTIGRAVITY),
+            provider: Some(ProviderId::ANTIGRAVITY),
             model: Some("gemini-3.8-flash-tiered".to_owned()),
         }
     );
@@ -812,20 +812,20 @@ fn parses_short_model_and_gemini_alias() {
         parse_input_action("/model gemini", Some("r1"), root, ProviderId::CLAUDE),
         InputAction::SetRoleModel {
             role: "alpha".to_owned(),
-            worker: Some(ProviderId::ANTIGRAVITY),
+            provider: Some(ProviderId::ANTIGRAVITY),
             model: None,
         }
     );
     assert_eq!(
         parse_input_action(
-            "/model worker gemini gemini-3-pro-high",
+            "/model hunter gemini gemini-3-pro-high",
             Some("r1"),
             root,
             ProviderId::CLAUDE
         ),
         InputAction::SetRoleModel {
             role: "hunter".to_owned(),
-            worker: Some(ProviderId::ANTIGRAVITY),
+            provider: Some(ProviderId::ANTIGRAVITY),
             model: Some("gemini-3-pro-high".to_owned()),
         }
     );
@@ -861,7 +861,7 @@ fn new_session_draft_waits_and_shows_target_model() {
 }
 
 #[test]
-fn bare_model_and_worker_open_backend_list_and_enter_accepts() {
+fn bare_model_and_provider_open_backend_list_and_enter_accepts() {
     let model = compute_slash_suggestions("/model");
     assert!(model.iter().any(|s| s.insert_text == "/model agy "));
     let alpha = compute_slash_suggestions("/alpha");
@@ -917,10 +917,10 @@ fn computes_live_slash_and_model_autocomplete_suggestions() {
         .any(|s| s.label == "gemini-3.8-flash-tiered"
             && s.insert_text == "/model antigravity gemini-3.8-flash-tiered"));
 
-    let role_models = compute_slash_suggestions("/model worker gemini ");
+    let role_models = compute_slash_suggestions("/model hunter gemini ");
     assert!(role_models
         .iter()
-        .any(|s| s.insert_text == "/model worker gemini gemini-3-pro-high"));
+        .any(|s| s.insert_text == "/model hunter gemini gemini-3-pro-high"));
 
     let alpha_match = compute_slash_suggestions("/alpha refu");
     assert_eq!(alpha_match.len(), 1);
@@ -1122,11 +1122,11 @@ fn test_run_record(id: &str) -> RunRecord {
         trigger: None,
         id: id.to_owned(),
         parent_run_id: None,
-        role_name: "worker".to_owned(),
+        role_name: "hunter".to_owned(),
         project_root: PathBuf::from("/tmp/repo"),
         prompt: "do a thing".to_owned(),
-        worker: ProviderId::CLAUDE,
-        reviewer: None,
+        provider: ProviderId::CLAUDE,
+        watchdog: None,
         status: RunStatus::Running,
         merge_policy: dingo_core::workspace::MergePolicy::default(),
         input_tokens: 0,
@@ -1359,10 +1359,10 @@ fn approval_resolved_and_cancelled_events_prune_the_queue_by_id() {
 #[test]
 fn splits_chained_slash_commands_only() {
     assert_eq!(
-        split_chained_commands("/model agy gemini-4-neon-high; /worker claude"),
+        split_chained_commands("/model agy gemini-4-neon-high; /provider claude"),
         vec![
             "/model agy gemini-4-neon-high".to_owned(),
-            "/worker claude".to_owned()
+            "/provider claude".to_owned()
         ]
     );
     assert_eq!(
@@ -1374,8 +1374,8 @@ fn splits_chained_slash_commands_only() {
         vec!["/new read /etc/hosts".to_owned()]
     );
     assert_eq!(
-        split_chained_commands("/worker claude; fix the bug"),
-        vec!["/worker claude".to_owned(), "fix the bug".to_owned()]
+        split_chained_commands("/provider claude; fix the bug"),
+        vec!["/provider claude".to_owned(), "fix the bug".to_owned()]
     );
     assert_eq!(
         split_chained_commands("/goal \"a;b\"; /todos"),
@@ -1405,11 +1405,11 @@ fn parses_copy_commands_and_extracts_borderless_transcript() {
     let entries = vec![
         ChatEntry::User("merhaba".to_owned()),
         ChatEntry::AgentText {
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             text: "ilk yanıt".to_owned(),
         },
         ChatEntry::AgentText {
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             text: "son yanıt".to_owned(),
         },
     ];
@@ -1424,8 +1424,8 @@ fn parses_copy_commands_and_extracts_borderless_transcript() {
 #[test]
 fn session_search_matches_display_role_names() {
     let mut run = test_run_record("r1");
-    run.role_name = "worker".to_owned();
-    assert!(run_matches_query(&run, "worker"));
+    run.role_name = "hunter".to_owned();
+    assert!(run_matches_query(&run, "hunter"));
     assert!(run_matches_query(&run, "Hunter"));
     assert!(run_matches_query(&run, "hunter"));
 }
@@ -1437,7 +1437,7 @@ fn role_change_banners_use_display_names() {
     state.apply_server_message(
         ServerMessage::RoleModelChanged {
             role: "alpha".to_owned(),
-            worker: Some(ProviderId::CODEX),
+            provider: Some(ProviderId::CODEX),
             model: Some("gpt-6".to_owned()),
         },
         &mut writer,
@@ -1449,7 +1449,7 @@ fn role_change_banners_use_display_names() {
     state.apply_server_message(
         ServerMessage::EffortChanged {
             effort: Some(dingo_core::config::EffortLevel::High),
-            role: Some("reviewer".to_owned()),
+            role: Some("watchdog".to_owned()),
         },
         &mut writer,
     );
@@ -1636,7 +1636,7 @@ fn computes_live_skill_suggestions_for_slash_and_dollar_tokens() {
     let skills = vec![
         dingo_core::skills::SkillSummary {
             name: "apple-design".to_owned(),
-            description: "Apple HIG design reviewer".to_owned(),
+            description: "Apple HIG design watchdog".to_owned(),
             path: PathBuf::from("/tmp/apple-design/SKILL.md"),
         },
         dingo_core::skills::SkillSummary {
@@ -1693,7 +1693,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(None),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1704,7 +1704,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(Some("src/lib.rs")),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1715,7 +1715,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: hunt_prompt(None),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1727,7 +1727,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: sniff_prompt(),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1747,7 +1747,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: track_prompt("spawn_reader"),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -1767,7 +1767,7 @@ fn parses_hunt_sniff_track_pack_slash_commands() {
         InputAction::Start {
             project_root: root.to_path_buf(),
             prompt: pack_prompt("implement auth"),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -1806,7 +1806,7 @@ fn parses_advise_backend_selection_and_usage() {
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("how do I fix this?"),
-            worker: ProviderId::CLAUDE,
+            provider: ProviderId::CLAUDE,
         }
     );
     // "gemini" is an alias for ProviderId::ANTIGRAVITY.
@@ -1820,7 +1820,7 @@ fn parses_advise_backend_selection_and_usage() {
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("review this design"),
-            worker: ProviderId::ANTIGRAVITY,
+            provider: ProviderId::ANTIGRAVITY,
         }
     );
     // No explicit backend: a deterministic non-default backend is chosen.
@@ -1834,7 +1834,7 @@ fn parses_advise_backend_selection_and_usage() {
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("is this correct?"),
-            worker: pick_adviser_backend(ProviderId::CLAUDE),
+            provider: pick_adviser_backend(ProviderId::CLAUDE),
         }
     );
     // The /get-advise alias routes identically.
@@ -1848,7 +1848,7 @@ fn parses_advise_backend_selection_and_usage() {
         InputAction::Advise {
             project_root: root.to_path_buf(),
             prompt: advise_prompt("why so slow?"),
-            worker: ProviderId::OPENCODE,
+            provider: ProviderId::OPENCODE,
         }
     );
 }
@@ -1901,7 +1901,7 @@ fn persisted_user_follow_up_events_replay_as_you_entries() {
     let mut entries = vec![ChatEntry::User("first prompt".to_owned())];
     push_agent_event(
         &mut entries,
-        "worker",
+        "hunter",
         &AgentEvent::TextDelta {
             text: "answer one".to_owned(),
         },
@@ -1915,7 +1915,7 @@ fn persisted_user_follow_up_events_replay_as_you_entries() {
     );
     push_agent_event(
         &mut entries,
-        "worker",
+        "hunter",
         &AgentEvent::TextDelta {
             text: "answer two".to_owned(),
         },
@@ -1987,7 +1987,7 @@ fn seed_run_with_event(
         .append_event(
             &run.id,
             0,
-            "worker",
+            "hunter",
             &AgentEvent::TextDelta {
                 text: event_text.to_owned(),
             },
@@ -2058,7 +2058,7 @@ fn session_search_fts_hits_refresh_on_query_change_and_clear() {
         .append_event(
             &miss.id,
             1,
-            "worker",
+            "hunter",
             &AgentEvent::TextDelta {
                 text: "hyperdrive appears late".to_owned(),
             },
@@ -2350,7 +2350,7 @@ fn model_and_effort_target_only_the_open_session() {
         assert_eq!(v["run_id"], "pinned");
     }
     assert!(state.role_models.is_empty());
-    assert_eq!(state.default_worker, ProviderId::OPENCODE);
+    assert_eq!(state.default_provider, ProviderId::OPENCODE);
 }
 
 #[test]
@@ -2786,7 +2786,7 @@ fn reload_command_refreshes_roles_skills_and_mcp_servers() {
     fs::create_dir_all(dingo_dir.join("roles")).expect("create roles dir");
     fs::write(
         dingo_dir.join("config.toml"),
-        "[defaults]\nworker = \"opencode\"\n",
+        "[defaults]\nprovider = \"opencode\"\n",
     )
     .expect("write config");
     fs::write(
@@ -3109,8 +3109,8 @@ fn started(run_id: &str, parent: Option<&str>) -> ServerMessage {
             run_id: run_id.to_owned(),
             parent_run_id: parent.map(str::to_owned),
             role_name: "alpha".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             prompt: "New work".to_owned(),
             name: None,
             exec_dir: None,
@@ -3340,7 +3340,7 @@ fn a_click_opens_the_row_under_the_pointer() {
 fn dragging_selects_the_words_without_the_lane_and_follows_the_scroll() {
     let (mut state, mut writer, _reader) =
         window(vec![run_with("r1", "Fix it", RunStatus::Completed)]);
-    let text = "The worker took a job off the queue before it sent it. ".repeat(3);
+    let text = "The provider took a job off the queue before it sent it. ".repeat(3);
     let entries = state.buffers.entry("r1".to_owned()).or_default();
     entries.push(ChatEntry::AgentText {
         role: "alpha".to_owned(),
@@ -3353,7 +3353,7 @@ fn dragging_selects_the_words_without_the_lane_and_follows_the_scroll() {
     let row_of = |shown: &str, what: &str| {
         shown.lines().position(|line| line.contains(what)).unwrap() as u16
     };
-    let (from, to) = (row_of(&shown, "The worker"), row_of(&shown, "Last words"));
+    let (from, to) = (row_of(&shown, "The provider"), row_of(&shown, "Last words"));
     // The drag starts on the lane, left of the text.
     mouse(&mut state, &mut writer, DOWN, 1, from);
     mouse(&mut state, &mut writer, DRAG, 59, to);

@@ -26,7 +26,7 @@ pub struct ReplayTimeline {
     pub run_id: String,
     pub callsign: String,
     pub role_name: String,
-    pub worker: String,
+    pub provider: String,
     pub status: String,
     pub project_root: String,
     pub prompt: String,
@@ -169,7 +169,7 @@ pub fn build_replay_timeline(
         callsign: run.display_name(),
         run_id: run.id,
         role_name: run.role_name,
-        worker: run.worker.to_string(),
+        provider: run.provider.to_string(),
         status: run.status.as_str().to_owned(),
         project_root: run.project_root.display().to_string(),
         prompt: run.prompt,
@@ -201,7 +201,7 @@ pub fn format_replay_terminal(t: &ReplayTimeline) -> String {
         t.callsign,
         &t.run_id[..t.run_id.len().min(8)],
         crate::role_display_name(&t.role_name),
-        t.worker,
+        t.provider,
         t.status
     );
     let _ = writeln!(
@@ -244,7 +244,7 @@ pub fn format_replay_markdown(t: &ReplayTimeline) -> String {
         out,
         "- **Role / Backend:** `{}` / `{}`",
         crate::role_display_name(&t.role_name),
-        t.worker
+        t.provider
     );
     let _ = writeln!(out, "- **Status:** `{}`", t.status);
     let _ = writeln!(out, "- **Project:** `{}`", t.project_root);
@@ -302,7 +302,7 @@ pub struct ShareGptTrajectory {
     pub id: String,
     pub callsign: String,
     pub role: String,
-    pub worker: String,
+    pub provider: String,
     pub status: String,
     pub conversations: Vec<ShareGptTurn>,
 }
@@ -407,7 +407,7 @@ pub fn build_sharegpt_trajectory(
         id: run.id.clone(),
         callsign: run.display_name(),
         role: run.role_name,
-        worker: run.worker.to_string(),
+        provider: run.provider.to_string(),
         status: run.status.as_str().to_owned(),
         conversations,
     })
@@ -441,8 +441,8 @@ mod tests {
             role_name: "alpha".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "Add doctor command".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 1000,
@@ -517,11 +517,11 @@ mod tests {
             trigger: None,
             id: "sgpt-run-1".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "Inspect README".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 100,
@@ -545,7 +545,7 @@ mod tests {
             .append_event(
                 &run.id,
                 0,
-                "worker",
+                "hunter",
                 &AgentEvent::TextDelta {
                     text: "Reading file.".to_owned(),
                 },
@@ -555,7 +555,7 @@ mod tests {
             .append_event(
                 &run.id,
                 1,
-                "worker",
+                "hunter",
                 &AgentEvent::ToolCall {
                     name: "read".to_owned(),
                     input: serde_json::json!({"path": "README.md"}),
@@ -566,7 +566,7 @@ mod tests {
             .append_event(
                 &run.id,
                 2,
-                "worker",
+                "hunter",
                 &AgentEvent::ToolResult {
                     name: "read".to_owned(),
                     output: "# Hello".to_owned(),
@@ -578,7 +578,7 @@ mod tests {
             .append_event(
                 &run.id,
                 3,
-                "worker",
+                "hunter",
                 &AgentEvent::Completed {
                     summary: Some("README looks fine.".to_owned()),
                 },

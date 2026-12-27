@@ -55,9 +55,9 @@ def check_visible_role_names(page):
 def session(name, prompt, status="completed", parent=None, project="dingo"):
     return dict(
         id=name.lower(), name=name, generated_name=False, prompt=prompt, project_root="/work/" + project,
-        status=status, worker="codex", role="hunter" if parent else "alpha",
+        status=status, provider="codex", role="hunter" if parent else "alpha",
         parent_run_id=parent, branch="dingo/" + name.lower(), base_branch="main",
-        routing=dict(worker="codex", model="gpt-6.3-astra", effort="high"),
+        routing=dict(provider="codex", model="gpt-6.3-astra", effort="high"),
         created_at_ms=NOW-480000, updated_at_ms=NOW-60000,
         tokens={"in": 17328, "out": 2403}, context=dict(used=54400, window=272000), cost_usd=1.42,
     )
@@ -345,9 +345,9 @@ def validate_workflow_spec(spec):
 retrospective_saved = []
 template = dict(name="sample", description="Plan then build", steps=[
     dict(id="plan", role="scout", prompt_template="Plan {task}", depends_on=[],
-         worker=None, no_review=True, isolated=False),
-    dict(id="build", role="worker", prompt_template="Use {dep.plan}", depends_on=["plan"],
-         worker="codex", no_review=False, isolated=True),
+         provider=None, no_review=True, isolated=False),
+    dict(id="build", role="hunter", prompt_template="Use {dep.plan}", depends_on=["plan"],
+         provider="codex", no_review=False, isolated=True),
 ])
 workflow = dict(source="built-in", revision="initial", spec=template, versions=[])
 skills_state = dict(
@@ -659,8 +659,8 @@ def respond(route):
                 dict(
                     step_id=step["id"],
                     role=step["role"],
-                    requested_worker="codex",
-                    worker="codex",
+                    requested_provider="codex",
+                    provider="codex",
                     model=None,
                     available=True,
                     action="run",
@@ -810,8 +810,8 @@ def respond(route):
                 runs[1]["routing"]["effort"] = payload["effort"]
             if rm.get("role") in (None, "alpha"):
                 runs[1]["routing"]["model"] = rm.get("model")
-                if rm.get("worker"):
-                    runs[1]["routing"]["worker"] = rm.get("worker")
+                if rm.get("provider"):
+                    runs[1]["routing"]["provider"] = rm.get("provider")
         if path.endswith("/skills"):
             pinned = payload.get("pinned") or []
             disabled = payload.get("disabled") or []
@@ -1044,7 +1044,7 @@ def respond(route):
             workflows=[dict(name="sample", description=workflow["spec"]["description"],
                             dependencies=[dict(id=s["id"], role=s["role"], needs=s["depends_on"])
                                           for s in workflow["spec"]["steps"]])],
-            workers=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
+            provider_ids=["codex", "claude", "opencode", "ollama", "anthropic", "openai", "antigravity"],
             key_store=machine["key_store"],
             provider_names=[
                 dict(id=id, name=name, label=name, env_var=env, same_as=twin)
@@ -1065,11 +1065,11 @@ def respond(route):
                     dict(id="ask", label="Ask for approval", about="Asks before it edits a file.")]),
             ],
             role_routing=dict(
-                alpha=dict(worker="codex", model="gpt-6.3-astra"),
-                hunter=dict(worker="codex", model=None),
-                watchdog=dict(worker="claude", model=None),
-                scout=dict(worker="codex", model=None),
-                learner=dict(worker="codex", model=None),
+                alpha=dict(provider="codex", model="gpt-6.3-astra"),
+                hunter=dict(provider="codex", model=None),
+                watchdog=dict(provider="claude", model=None),
+                scout=dict(provider="codex", model=None),
+                learner=dict(provider="codex", model=None),
             ),
             souls=[
                 dict(name="deepdiver", label="Deepdiver", tagline="Root-cause investigation",
@@ -1135,18 +1135,18 @@ def respond(route):
                 created_at_ms=NOW - 8_000,
                 finished_at_ms=None if retried else NOW - 2_000,
                 steps=[
-                    dict(step_id="plan", role="planner", depends_on=[], wave=0, ord=0,
+                    dict(step_id="plan", role="scout", depends_on=[], wave=0, ord=0,
                          status="completed", run_id="terra",
                          queued_at_ms=NOW - 8_000, started_at_ms=NOW - 7_800, finished_at_ms=NOW - 6_000,
                          wait_ms=200, run_ms=1_800, error=None),
-                    dict(step_id="audit", role="worker", depends_on=["plan"], wave=1, ord=1,
+                    dict(step_id="audit", role="hunter", depends_on=["plan"], wave=1, ord=1,
                          status="running" if retried else "failed",
                          run_id="aegis" if not retried else "atlas",
                          queued_at_ms=NOW - 5_800, started_at_ms=NOW - 5_600,
                          finished_at_ms=None if retried else NOW - 2_500,
                          wait_ms=200, run_ms=0 if retried else 3_100,
                          error=None if retried else "provider session expired"),
-                    dict(step_id="merge", role="worker", depends_on=["audit"], wave=2, ord=2,
+                    dict(step_id="merge", role="hunter", depends_on=["audit"], wave=2, ord=2,
                          status="pending" if retried else "skipped", run_id=None,
                          queued_at_ms=NOW - 8_000, started_at_ms=None, finished_at_ms=None,
                          wait_ms=0, run_ms=0, error=None),
@@ -1161,19 +1161,19 @@ def respond(route):
                 created_at_ms=NOW - 10_000,
                 finished_at_ms=None,
                 steps=[
-                    dict(step_id="plan", role="planner", depends_on=[], wave=0, ord=0,
+                    dict(step_id="plan", role="scout", depends_on=[], wave=0, ord=0,
                          status="completed", run_id="terra",
                          queued_at_ms=NOW - 10_000, started_at_ms=NOW - 9_800, finished_at_ms=NOW - 7_800,
                          wait_ms=200, run_ms=2_000, error=None),
-                    dict(step_id="audit_a", role="reviewer", depends_on=["plan"], wave=1, ord=1,
+                    dict(step_id="audit_a", role="watchdog", depends_on=["plan"], wave=1, ord=1,
                          status="completed", run_id="aegis",
                          queued_at_ms=NOW - 10_000, started_at_ms=NOW - 7_600, finished_at_ms=NOW - 4_600,
                          wait_ms=2_400, run_ms=3_000, error=None),
-                    dict(step_id="audit_b", role="reviewer", depends_on=["plan"], wave=1, ord=2,
+                    dict(step_id="audit_b", role="watchdog", depends_on=["plan"], wave=1, ord=2,
                          status="running", run_id="atlas",
                          queued_at_ms=NOW - 10_000, started_at_ms=NOW - 7_500, finished_at_ms=None,
                          wait_ms=2_500, run_ms=7_500, error=None),
-                    dict(step_id="merge", role="worker", depends_on=["audit_a", "audit_b"], wave=2, ord=3,
+                    dict(step_id="merge", role="hunter", depends_on=["audit_a", "audit_b"], wave=2, ord=3,
                          status="pending", run_id=None,
                          queued_at_ms=NOW - 10_000, started_at_ms=None, finished_at_ms=None,
                          wait_ms=10_000, run_ms=0, error=None),
@@ -1219,11 +1219,11 @@ def respond(route):
             by_agent=[
                 dict(key="alpha", label="alpha", runs=1, input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, total_tokens=44_000, estimated_usd=0.95),
             ],
-            by_worker=[
+            by_provider=[
                 dict(key="codex", label="codex", runs=2 if is_proj else 5, input_tokens=45_000, output_tokens=12_000, cache_read_tokens=8_000, cache_write_tokens=1_500, total_tokens=66_500, estimated_usd=1.42 if is_proj else 3.85),
             ],
             top_runs=[
-                dict(run_id="zephyr", display_name="Zephyr", project_root="/work/dingo", worker="codex", model="gpt-6.3-astra", role_name="alpha", input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, estimated_usd=0.95, pricing_source="model_match"),
+                dict(run_id="zephyr", display_name="Zephyr", project_root="/work/dingo", provider="codex", model="gpt-6.3-astra", role_name="alpha", input_tokens=30_000, output_tokens=8_000, cache_read_tokens=5_000, cache_write_tokens=1_000, estimated_usd=0.95, pricing_source="model_match"),
             ],
         )
     elif path.endswith("/performance"):
@@ -1231,10 +1231,10 @@ def respond(route):
         data = dict(
             total_runs=2 if is_proj else 5,
             by_task_and_agent=[
-                dict(key="bugfix:codex:gpt-6.3-astra", worker="codex", model="gpt-6.3-astra", task_kind="bugfix", total_runs=2 if is_proj else 4, succeeded_runs=2 if is_proj else 3, failed_runs=0 if is_proj else 1, cancelled_runs=0, success_rate=1.0 if is_proj else 0.75, avg_duration_ms=14_000, median_duration_ms=12_500, avg_tokens=18_500, avg_estimated_usd=0.71, composite_score=91.4 if is_proj else 78.2),
+                dict(key="bugfix:codex:gpt-6.3-astra", provider="codex", model="gpt-6.3-astra", task_kind="bugfix", total_runs=2 if is_proj else 4, succeeded_runs=2 if is_proj else 3, failed_runs=0 if is_proj else 1, cancelled_runs=0, success_rate=1.0 if is_proj else 0.75, avg_duration_ms=14_000, median_duration_ms=12_500, avg_tokens=18_500, avg_estimated_usd=0.71, composite_score=91.4 if is_proj else 78.2),
             ],
             by_agent=[
-                dict(key="codex:gpt-6.3-astra", worker="codex", model="gpt-6.3-astra", task_kind="all", total_runs=2 if is_proj else 5, succeeded_runs=2 if is_proj else 4, failed_runs=0 if is_proj else 1, cancelled_runs=0, success_rate=1.0 if is_proj else 0.8, avg_duration_ms=15_000, median_duration_ms=13_000, avg_tokens=20_000, avg_estimated_usd=0.75, composite_score=90.0 if is_proj else 82.0),
+                dict(key="codex:gpt-6.3-astra", provider="codex", model="gpt-6.3-astra", task_kind="all", total_runs=2 if is_proj else 5, succeeded_runs=2 if is_proj else 4, failed_runs=0 if is_proj else 1, cancelled_runs=0, success_rate=1.0 if is_proj else 0.8, avg_duration_ms=15_000, median_duration_ms=13_000, avg_tokens=20_000, avg_estimated_usd=0.75, composite_score=90.0 if is_proj else 82.0),
             ],
         )
     elif path.endswith("/diff"):
@@ -1398,12 +1398,12 @@ def check_workflow(page):
     page.get_by_test_id("workflow-visual-graph").locator('[data-wf-graph-step="plan"]').click()
     page.get_by_label("Workflow description").fill("Release checklist")
     page.get_by_label("Step 1 ID").fill("prepare")
-    page.get_by_label("Step 1 role").fill("reviewer")
+    page.get_by_label("Step 1 role").fill("watchdog")
     expect(page.locator(".wf-role-hint").first).to_have_text("Shows as Watchdog")
     # A custom role keeps its own name in the editor instead of becoming a built-in label.
-    page.get_by_label("Step 1 role").fill("sonnet-worker")
+    page.get_by_label("Step 1 role").fill("sonnet-role")
     expect(page.locator(".wf-role-hint").first).to_have_text("")
-    page.get_by_label("Step 1 role").fill("reviewer")
+    page.get_by_label("Step 1 role").fill("watchdog")
     expect(page.locator('#wf-role-options option[value="Alpha"]')).to_have_count(1)
     expect(page.locator('#wf-role-options option[value="orchestrator"]')).to_have_count(0)
     expect(page.get_by_label("Step 2 prompt template")).to_have_value("Use {dep.prepare}")
@@ -1422,7 +1422,7 @@ def check_workflow(page):
     steps = saved["spec"]["steps"]
     assert steps[0]["role"] == "watchdog"
     assert steps[1]["depends_on"] == ["prepare"] and steps[1]["isolated"]
-    assert steps[1]["worker"] == "codex" and not steps[1]["no_review"]
+    assert steps[1]["provider"] == "codex" and not steps[1]["no_review"]
     assert steps[2]["depends_on"] == ["prepare", "build"]
     assert steps[2]["role"] == "alpha"
     expect(page.get_by_label("Step 3 role")).to_have_value("Alpha")
@@ -1488,14 +1488,14 @@ def check_workflow_preflight_and_retry(page):
             "step 'review': claude is unavailable (logged out); no configured fallback backend is available, step will be skipped",
         ],
         seats=[
-            dict(step_id="plan", role="planner", requested_worker="codex", worker="codex",
+            dict(step_id="plan", role="scout", requested_provider="codex", provider="codex",
                  model=None, available=True, action="run", substituted_from=None,
                  blocked_by=[], warning=None),
-            dict(step_id="build", role="worker", requested_worker="codex", worker="claude",
+            dict(step_id="build", role="hunter", requested_provider="codex", provider="claude",
                  model="claude-sonnet-5-5", available=True, action="substitute",
                  substituted_from="codex", blocked_by=[],
                  warning="step 'build': codex is unavailable (not logged in); substituting fallback backend claude"),
-            dict(step_id="review", role="reviewer", requested_worker="claude", worker="claude",
+            dict(step_id="review", role="watchdog", requested_provider="claude", provider="claude",
                  model=None, available=False, action="skip", substituted_from=None,
                  blocked_by=[], warning="step 'review': claude is unavailable (logged out); no configured fallback backend is available, step will be skipped"),
         ],
@@ -1597,7 +1597,7 @@ def check_workflow_retry_session_switch(browser):
         finished_at_ms=None,
         steps=[
             dict(
-                step_id="vega_step", role="worker", depends_on=[], wave=0, ord=0,
+                step_id="vega_step", role="hunter", depends_on=[], wave=0, ord=0,
                 status="running", run_id=None,
                 queued_at_ms=NOW - 5_000, started_at_ms=NOW - 4_000, finished_at_ms=None,
                 wait_ms=1_000, run_ms=0, error=None,
@@ -1709,7 +1709,7 @@ def check_workflow_graph_resilience(page):
              error=None, started=True):
         return dict(
             step_id=step_id,
-            role="worker",
+            role="hunter",
             depends_on=depends_on,
             wave=wave,
             ord=ord_,
@@ -1728,7 +1728,7 @@ def check_workflow_graph_resilience(page):
         # A failed workflow record must not lock the graph onto its old DAG; the
         # live Atlas/Terra subagent tree stays visible by default.
         failed_wf = workflow("wf-old", "mirage", "failed", NOW - 5_000, [
-            step("old_plan", [], 0, 0, "failed", 1_000, run_id="aegis", error="reviewer rejected the patch"),
+            step("old_plan", [], 0, 0, "failed", 1_000, run_id="aegis", error="watchdog rejected the patch"),
             step("old_merge", ["old_plan"], 1, 1, "skipped", 0, started=False),
         ])
         payload["body"] = {"workflow": failed_wf}
@@ -1744,7 +1744,7 @@ def check_workflow_graph_resilience(page):
         page.click("#map-source-workflow")
         expect(get("#map-source-workflow")).to_have_attribute("aria-pressed", "true")
         expect(get("#map-workflow-select")).to_be_visible()
-        expect(get('.map-node[data-wf-step="old_plan"]')).to_contain_text("reviewer rejected the patch")
+        expect(get('.map-node[data-wf-step="old_plan"]')).to_contain_text("watchdog rejected the patch")
         expect(get('.map-node[data-wf-step="old_plan"] .wf-timing-pill.is-run')).to_contain_text("run 1s")
         expect(get('.map-node[data-wf-step="old_merge"] .wf-timing-pill.is-run')).to_have_text("run —")
         page.click("#map-source-agents")
@@ -3179,8 +3179,8 @@ def check_learning_settings(page):
     expect(get("#settings-pane-learning")).to_be_visible()
     expect(get("#settings-nav-learning")).to_have_attribute("aria-selected", "true")
     expect(get("#settings-pane-learning")).to_contain_text("Skill learning")
-    expect(get("#learning-worker-select")).to_be_visible()
-    expect(get("#learning-worker-select")).to_have_value("codex")
+    expect(get("#learning-provider-select")).to_be_visible()
+    expect(get("#learning-provider-select")).to_have_value("codex")
     expect(get("#learning-model-select")).to_be_visible()
     expect(get("#learning-model-select option[value='']")).to_have_text("Use default model")
     expect(get("#learning-model-select")).to_have_value("")
@@ -3190,7 +3190,7 @@ def check_learning_settings(page):
         get("#learning-save-btn").click()
     expect(get("#toast-host")).to_contain_text("Learning model updated")
     payload = last_post("/api/settings")[1]
-    assert payload == {"role_model": {"role": "learner", "worker": "codex", "model": None}}, payload
+    assert payload == {"role_model": {"role": "learner", "provider": "codex", "model": None}}, payload
 
     get("#learning-model-select").select_option("gpt-6.3-astra")
     with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
@@ -3198,17 +3198,17 @@ def check_learning_settings(page):
     expect(get("#toast-host")).to_contain_text("Learning model updated")
     payload = last_post("/api/settings")[1]
     assert payload == {
-        "role_model": {"role": "learner", "worker": "codex", "model": "gpt-6.3-astra"}
+        "role_model": {"role": "learner", "provider": "codex", "model": "gpt-6.3-astra"}
     }, payload
 
-    get("#learning-worker-select").select_option("")
+    get("#learning-provider-select").select_option("")
     expect(get("#learning-model-input")).to_be_visible()
     with page.expect_response(lambda r: r.url.endswith("/api/settings") and r.request.method == "POST"):
         get("#learning-save-btn").click()
     expect(get("#toast-host")).to_contain_text("Learning model updated")
     payload = last_post("/api/settings")[1]
     assert payload["role_model"] == {
-        "role": "learner", "worker": "codex", "model": None
+        "role": "learner", "provider": "codex", "model": None
     }, payload
 
     page.keyboard.press("Escape")
@@ -3276,7 +3276,7 @@ def check_onboarding_wizard(page):
     pack_roles = {
         body["role_model"]["role"]
         for url, body in posts
-        if url.endswith("/api/settings") and (body.get("role_model") or {}).get("worker") == "claude"
+        if url.endswith("/api/settings") and (body.get("role_model") or {}).get("provider") == "claude"
     }
     assert pack_roles == {"alpha", "hunter", "scout", "watchdog"}, pack_roles
 
@@ -3492,7 +3492,7 @@ def check_desktop_welcome_and_composer(page):
     with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
         page.press("#main-input", "Enter")
     body = started.value.post_data_json
-    assert (body["worker"], body["model"], body["effort"], body["no_review"]) == (
+    assert (body["provider"], body["model"], body["effort"], body["no_review"]) == (
         "claude", "claude-opus-5-6", "high", False), body
     # A suggestion fills the composer and focuses it for immediate editing/send.
     get('[data-welcome-scenario="0"]').click()
@@ -3608,14 +3608,14 @@ def check_maintenance_scope(page):
 
 
 QUESTION = dict(
-    title="Where should files be converted?", recommended="worker", reversible=False,
+    title="Where should files be converted?", recommended="provider", reversible=False,
     options=[
-        dict(id="worker", label="In its own process", outcomes={"If a file is damaged": "Only the preview closes"},
+        dict(id="provider", label="In its own process", outcomes={"If a file is damaged": "Only the preview closes"},
              parts=dict(d="reads the file", w="converts here", p="shows it")),
         dict(id="inside", label="Inside Dingo", outcomes={"If a file is damaged": "Dingo may stop"},
              parts=dict(d="converts here", p="shows it")),
     ],
-    diagram=dict(parts=[dict(id="d", label="Dingo"), dict(id="w", label="Worker"), dict(id="p", label="Preview")],
+    diagram=dict(parts=[dict(id="d", label="Dingo"), dict(id="w", label="Provider"), dict(id="p", label="Preview")],
                  links=[{"from": "d", "to": "w"}, {"from": "w", "to": "p"}, {"from": "d", "to": "p"}]),
 )
 
@@ -3654,7 +3654,7 @@ def check_decisions(page):
     card = get('#waiting-list .decision[data-decision="1"]')
     part = lambda id: card.locator(f'.part[data-part="{id}"]')
     expect(part("w")).to_have_class(re.compile(r"\bon\b"))
-    # The link past the worker has its own way, so no line crosses a part.
+    # The link past the agent has its own way, so no line crosses a part.
     boxes = {id: part(id).bounding_box() for id in "dwp"}
     assert boxes["w"]["y"] > boxes["d"]["y"] + boxes["d"]["height"], boxes
     card.locator('.choice[data-option="inside"]').click()
@@ -3670,11 +3670,11 @@ def check_decisions(page):
     card.get_by_role("button", name="Try two ways").click()
     card.get_by_role("button", name="Send answer").click()
     expect(card.get_by_role("status")).to_have_text("Choose a second way first.")
-    card.locator('.choice[data-option="worker"]').click()
+    card.locator('.choice[data-option="provider"]').click()
     card.get_by_role("button", name="Send answer").click()
     expect(card).to_have_count(0)
     assert last_post("/api/decisions/1")[1] == dict(
-        action="answer", options=["inside", "worker"], note="", parts=dict(d="Keep it small"))
+        action="answer", options=["inside", "provider"], note="", parts=dict(d="Keep it small"))
     expect(number).to_have_text(str(before) if before else "")
     made = get('#waiting-list .waiting-row[data-decision="2"]')
     # Another assumption arrives while the user is typing a correction.
@@ -3790,7 +3790,7 @@ def check_past_decisions(page):
 
 
 def check_change_kinds(page):
-    """A branch is sorted by what a reviewer has to look at first."""
+    """A branch is sorted by what a watchdog has to look at first."""
     was = list(diff_review_files)
     names = ["README.md", "src/app.ts", "src/app.test.ts", "db/migrations/001_users.sql", "package.json",
              ".github/workflows/ci.yml", "AGENTS.md", "config/app.toml", "web/dist/app.min.js"]
@@ -4423,7 +4423,7 @@ def check_pack_menu(page):
     page.click('.pop [data-provider="opencode"]')
     expect(hunter.locator('[data-cell="provider"]')).to_contain_text("OpenCode")
     saved = last_post("/api/settings")[1]
-    assert saved["role_model"] == {"role": "hunter", "worker": "opencode", "model": None}, saved
+    assert saved["role_model"] == {"role": "hunter", "provider": "opencode", "model": None}, saved
     assert "run_id" not in saved, saved
     # The model cell stays inside that provider.
     hunter.locator('[data-cell="model"]').click()

@@ -175,7 +175,7 @@ pub struct Job {
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
-    pub worker: Option<String>,
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,13 +207,14 @@ pub fn load_approved_jobs(project_root: &Path, data_dir: &Path) -> Result<Vec<Jo
 }
 
 fn parse_jobs(raw: &str, project_root: &Path) -> Result<Vec<Job>, String> {
-    let parsed: SchedulesFile = toml::from_str(raw).map_err(|e| {
-        format!(
-            "invalid {}: {}",
-            project_root.join(".dingo/schedules.toml").display(),
-            crate::parse_error::toml(raw, &e)
-        )
-    })?;
+    let parsed: SchedulesFile =
+        toml::from_str(&crate::store::old_names::settings(raw)).map_err(|e| {
+            format!(
+                "invalid {}: {}",
+                project_root.join(".dingo/schedules.toml").display(),
+                crate::parse_error::toml(raw, &e)
+            )
+        })?;
     Ok(parsed.job)
 }
 
@@ -624,16 +625,16 @@ mod tests {
 name = "nightly"
 cron = "0 2 * * *"
 prompt = "run nightly cleanup"
-role = "worker"
-worker = "claude"
+role = "hunter"
+provider = "claude"
 "#;
         fs::write(dingo_dir.join("schedules.toml"), raw).expect("write schedules");
         let jobs = load_jobs(&dir).expect("load jobs");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].name, "nightly");
         assert_eq!(jobs[0].cron, "0 2 * * *");
-        assert_eq!(jobs[0].role.as_deref(), Some("worker"));
-        assert_eq!(jobs[0].worker.as_deref(), Some("claude"));
+        assert_eq!(jobs[0].role.as_deref(), Some("hunter"));
+        assert_eq!(jobs[0].provider.as_deref(), Some("claude"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -644,7 +645,7 @@ worker = "claude"
             cron: "0 * * * *".to_owned(),
             prompt: "tick".to_owned(),
             role: None,
-            worker: None,
+            provider: None,
         };
         // Window [100, 3600]: next top-of-hour after 100 is 3600 (inclusive).
         assert_eq!(next_due(&job, 100, 3600), Some(3600));

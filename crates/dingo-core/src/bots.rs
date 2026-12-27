@@ -24,7 +24,7 @@ pub enum EditDecision {
 /// * Alpha may freely edit *other* bots (that is its job), but editing its
 ///   own prompt / permission / approval-mode requires a human, and it may never edit its own
 ///   config.
-/// * Anyone else (worker children, non-Alpha bots, Admin-less users) is denied.
+/// * Anyone else (agent children, non-Alpha bots, Admin-less users) is denied.
 pub fn authorize_bot_edit(
     actor: &ActorContext,
     target_bot_id: &str,

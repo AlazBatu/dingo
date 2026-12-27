@@ -27,7 +27,7 @@ Dingo's own Rust crates (`crates/dingo-core`, `crates/dingo-cli`) and desktop sh
 
 - **License:** Apache-2.0 ([vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser))
 - **Integration:** Not part of Dingo's download. When the user turns on browser testing, Dingo downloads the release binary (pinned version, verified by SHA-256) into its data folder and runs it as a separate program.
-## File preview (`dingo preview-worker`)
+## File preview (`dingo preview-helper`)
 
 Linked into the `dingo` binary and run in a process of its own. They read local files and make no network requests.
 

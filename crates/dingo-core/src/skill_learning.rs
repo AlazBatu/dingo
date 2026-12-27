@@ -1260,11 +1260,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: format!("Implement feature {id}"),
-            worker: crate::adapter::ProviderId::OPENCODE,
-            reviewer: None,
+            provider: crate::adapter::ProviderId::OPENCODE,
+            watchdog: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -1765,7 +1765,7 @@ mod tests {
             .append_event(
                 "run-1",
                 1,
-                "worker",
+                "hunter",
                 &AgentEvent::ToolCall {
                     name: "edit".to_owned(),
                     input: serde_json::json!({"path": "src/lib.rs"}),

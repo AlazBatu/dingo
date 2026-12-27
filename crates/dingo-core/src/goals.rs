@@ -33,7 +33,7 @@ pub struct GoalOptions {
     pub max_iterations: u32,
     pub max_no_progress: u32,
     pub role: String,
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -47,7 +47,7 @@ impl Default for GoalOptions {
             max_iterations: 8,
             max_no_progress: 2,
             role: "hunter".to_owned(),
-            worker: None,
+            provider: None,
             model: None,
         }
     }
@@ -131,12 +131,12 @@ fn resolve_role_with_override(
     ov: &RoleModelConfig,
     role_name: &str,
 ) -> (ProviderId, Option<String>) {
-    let (mut active_worker, mut active_model) = config.resolve_role(role_name);
-    if let Some(w) = ov.worker {
-        if w != active_worker && ov.model.is_none() {
+    let (mut active_provider, mut active_model) = config.resolve_role(role_name);
+    if let Some(w) = ov.provider {
+        if w != active_provider && ov.model.is_none() {
             active_model = None;
         }
-        active_worker = w;
+        active_provider = w;
     }
     if let Some(ref m) = ov.model {
         let trimmed = m.trim();
@@ -146,31 +146,29 @@ fn resolve_role_with_override(
             Some(trimmed.to_owned())
         };
     }
-    (active_worker, active_model)
+    (active_provider, active_model)
 }
 
-/// Resolves the worker/model for a `/goal` loop, inheriting from the active parent session when present.
+/// Resolves the agent/model for a `/goal` loop, inheriting from the active parent session when present.
 pub fn resolve_goal_backend(
     config: &ProjectConfig,
     role_overrides: &HashMap<String, RoleModelConfig>,
     parent_run: Option<&RunRecord>,
     goal_role: &str,
-    explicit_worker: Option<ProviderId>,
+    explicit_provider: Option<ProviderId>,
     explicit_model: Option<&str>,
 ) -> (ProviderId, Option<String>) {
-    let (mut active_worker, mut active_model) = if let Some(parent) = parent_run {
-        let (cfg_worker, cfg_model) = config.resolve_role(&parent.role_name);
-        let mut w = parent.worker;
-        let mut m = if cfg_worker == parent.worker {
+    let (mut active_provider, mut active_model) = if let Some(parent) = parent_run {
+        let (cfg_provider, cfg_model) = config.resolve_role(&parent.role_name);
+        let mut w = parent.provider;
+        let mut m = if cfg_provider == parent.provider {
             cfg_model
         } else {
             None
         };
         let parent_canonical = crate::role_id_for_name(&parent.role_name).to_ascii_lowercase();
-        if let Some(ov) = role_overrides.get(&parent_canonical).or_else(|| {
-            crate::legacy_role_alias(&parent_canonical).and_then(|alias| role_overrides.get(alias))
-        }) {
-            if let Some(ov_w) = ov.worker {
+        if let Some(ov) = role_overrides.get(&parent_canonical) {
+            if let Some(ov_w) = ov.provider {
                 if ov_w != w && ov.model.is_none() {
                     m = None;
                 }
@@ -186,12 +184,8 @@ pub fn resolve_goal_backend(
             }
         }
         (w, m)
-    } else if let Some(ov) = role_overrides
-        .get(&crate::role_id_for_name(goal_role).to_ascii_lowercase())
-        .or_else(|| {
-            let c = crate::role_id_for_name(goal_role).to_ascii_lowercase();
-            crate::legacy_role_alias(&c).and_then(|alias| role_overrides.get(alias))
-        })
+    } else if let Some(ov) =
+        role_overrides.get(&crate::role_id_for_name(goal_role).to_ascii_lowercase())
     {
         resolve_role_with_override(config, ov, goal_role)
     } else if let Some(ov) = role_overrides.get("alpha") {
@@ -201,16 +195,16 @@ pub fn resolve_goal_backend(
     };
 
     let explicit_model_clean = explicit_model.map(str::trim).filter(|m| !m.is_empty());
-    if let Some(w) = explicit_worker {
-        if w != active_worker && explicit_model_clean.is_none() {
+    if let Some(w) = explicit_provider {
+        if w != active_provider && explicit_model_clean.is_none() {
             active_model = None;
         }
-        active_worker = w;
+        active_provider = w;
     }
     if let Some(m) = explicit_model_clean {
         active_model = Some(m.to_owned());
     }
-    (active_worker, active_model)
+    (active_provider, active_model)
 }
 
 fn clip_summary(text: &str, max_chars: usize) -> String {
@@ -848,22 +842,22 @@ pub fn execute_goal_direct_cancellable(
     };
 
     let empty_overrides = HashMap::new();
-    let (mut active_worker, mut active_model) = resolve_goal_backend(
+    let (mut active_provider, mut active_model) = resolve_goal_backend(
         &config,
         &empty_overrides,
         parent_run.as_ref(),
         &options.role,
-        options.worker,
+        options.provider,
         options.model.as_deref(),
     );
     if parent_run.is_none()
-        && options.worker.is_none()
+        && options.provider.is_none()
         && options.model.is_none()
         && !config.roles.contains_key(&options.role)
     {
         if let Some(ref md) = load_role_summary(project_root, &options.role) {
-            if let Some(w) = md.worker {
-                active_worker = w;
+            if let Some(w) = md.provider {
+                active_provider = w;
             }
             if md.model.is_some() {
                 active_model = md.model.clone();
@@ -887,21 +881,21 @@ pub fn execute_goal_direct_cancellable(
                 parent_run_id: iter_parent,
                 role_name: options.role.clone(),
                 prompt,
-                worker: active_worker,
-                reviewer: None,
+                provider: active_provider,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: config.defaults.max_retries,
                 max_tool_calls: config.defaults.max_tool_calls,
                 verify: Default::default(),
                 role_instructions: load_run_role_instructions(project_root, &options.role),
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: runner_cancel.clone(),
                 permission_policy: policy.clone(),
                 approval_handler: None,
             };
             let adapter = adapter_for_with_model_effort(
-                run_opts.worker,
+                run_opts.provider,
                 active_model.as_deref(),
                 effort_for_role(&run_opts.project_root, &run_opts.role_name),
             );
@@ -962,11 +956,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(str::to_owned),
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "iter".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -1019,7 +1013,7 @@ mod tests {
             max_iterations: 5,
             max_no_progress: 2,
             role: "hunter".to_owned(),
-            worker: None,
+            provider: None,
             ..GoalOptions::default()
         };
 
@@ -1360,19 +1354,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_goal_backend_inherits_active_session_worker_and_model() {
+    fn resolve_goal_backend_inherits_active_session_provider_and_model() {
         let dir = TempDirGuard::new("dingo-goal-backend");
         let db_path = dir.0.join("state.db");
         let store = SqliteStore::open(&db_path).expect("open db");
         let mut parent = insert_dummy_run(&store, "parent-orch", None);
         parent.role_name = "alpha".to_owned();
-        parent.worker = ProviderId::OPENCODE;
+        parent.provider = ProviderId::OPENCODE;
 
         let mut config = ProjectConfig::default();
         config.roles.insert(
-            "worker".to_owned(),
+            "hunter".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 model: Some("sonnet".to_owned()),
                 effort: None,
             },
@@ -1380,7 +1374,7 @@ mod tests {
         config.roles.insert(
             "alpha".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::OPENCODE),
+                provider: Some(ProviderId::OPENCODE),
                 model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
                 effort: None,
             },
@@ -1388,7 +1382,7 @@ mod tests {
 
         let overrides = HashMap::new();
         assert_eq!(
-            resolve_goal_backend(&config, &overrides, Some(&parent), "worker", None, None),
+            resolve_goal_backend(&config, &overrides, Some(&parent), "hunter", None, None),
             (
                 ProviderId::OPENCODE,
                 Some("opencode-go/deepseek-v4.1-flash".to_owned())
@@ -1399,7 +1393,7 @@ mod tests {
         live_overrides.insert(
             "alpha".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::AGY),
+                provider: Some(ProviderId::AGY),
                 model: Some("gemini-4-neon-high".to_owned()),
                 effort: None,
             },
@@ -1409,7 +1403,7 @@ mod tests {
                 &config,
                 &live_overrides,
                 Some(&parent),
-                "worker",
+                "hunter",
                 None,
                 None
             ),
@@ -1421,7 +1415,7 @@ mod tests {
                 &config,
                 &live_overrides,
                 Some(&parent),
-                "worker",
+                "hunter",
                 Some(ProviderId::CLAUDE),
                 None
             ),
@@ -1429,7 +1423,7 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_goal_backend(&config, &live_overrides, None, "worker", None, None),
+            resolve_goal_backend(&config, &live_overrides, None, "hunter", None, None),
             (ProviderId::AGY, Some("gemini-4-neon-high".to_owned()))
         );
     }

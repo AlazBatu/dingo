@@ -209,7 +209,7 @@ pub fn capture_run_handoff(
         "Status: {} | Role: {} | Backend: {}",
         run.status.as_str(),
         crate::role_display_name(&run.role_name),
-        run.worker
+        run.provider
     );
     let _ = writeln!(
         body,
@@ -506,8 +506,8 @@ mod tests {
             role_name: "alpha".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "Implement OAuth device flow and add tests".to_owned(),
-            worker: ProviderId::CLAUDE_OAUTH,
-            reviewer: None,
+            provider: ProviderId::CLAUDE_OAUTH,
+            watchdog: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -640,7 +640,7 @@ mod tests {
             .append_event(
                 &run.id,
                 1,
-                "worker",
+                "hunter",
                 &AgentEvent::ToolCall {
                     name: "edit".to_owned(),
                     input: serde_json::json!({"file_path": "src/auth.rs"}),

@@ -52,24 +52,24 @@ pub(crate) fn execute_input_action(
     if !state.new_session_draft {
         if let Some(run) = state.selected_run() {
             let run_id = run.id.clone();
-            let current_worker = run.worker;
+            let current_provider = run.provider;
             let request = match &action {
                 InputAction::SetRoleModel {
                     role,
-                    worker,
+                    provider,
                     model,
                 } if dingo_core::role_id_for_name(role)
                     == dingo_core::role_id_for_name(&run.role_name) =>
                 {
                     Some(ClientRequest::SetRunModel {
                         run_id,
-                        worker: worker.unwrap_or(current_worker),
+                        provider: provider.unwrap_or(current_provider),
                         model: model.clone(),
                     })
                 }
-                InputAction::SetWorker(worker) => Some(ClientRequest::SetRunModel {
+                InputAction::SetProvider(provider) => Some(ClientRequest::SetRunModel {
                     run_id,
-                    worker: *worker,
+                    provider: *provider,
                     model: None,
                 }),
                 InputAction::SetEffort { effort, role }
@@ -381,25 +381,25 @@ pub(crate) fn execute_input_action(
                 state.banner = Some(format!("Retrying {}...", run.display_name()));
             }
         }
-        InputAction::SetReviewer {
+        InputAction::SetWatchdog {
             enabled,
-            worker,
+            provider,
             model,
         } => {
-            if state.send_or_warn(writer, &ClientRequest::SetReviewerEnabled { enabled }) {
-                if enabled && (worker.is_some() || model.is_some()) {
+            if state.send_or_warn(writer, &ClientRequest::SetWatchdogEnabled { enabled }) {
+                if enabled && (provider.is_some() || model.is_some()) {
                     let _ = state.send_or_warn(
                         writer,
                         &ClientRequest::SetRoleModel {
                             role: "watchdog".to_owned(),
-                            worker,
+                            provider,
                             model: model.clone(),
                         },
                     );
                 }
                 state.banner = Some(if !enabled {
                     "Watchdog disabled for daemon runs".to_owned()
-                } else if let Some(w) = worker {
+                } else if let Some(w) = provider {
                     match model {
                         Some(m) => format!("Watchdog enabled: {w} / {m}"),
                         None => format!("Watchdog enabled: {w}"),
@@ -441,16 +441,16 @@ pub(crate) fn execute_input_action(
         InputAction::Notice(msg) => {
             state.banner = Some(msg);
         }
-        InputAction::SetWorker(kind) => {
-            state.default_worker = kind;
-            state.worker_override = Some(kind);
+        InputAction::SetProvider(kind) => {
+            state.default_provider = kind;
+            state.provider_override = Some(kind);
             state.role_models.remove("alpha");
             state.banner = Some(format!("Default backend set to {kind}"));
         }
         InputAction::Start {
             project_root,
             prompt,
-            worker,
+            provider,
             parent_run_id,
             role_name,
             no_review,
@@ -460,22 +460,22 @@ pub(crate) fn execute_input_action(
             } else {
                 role_name
             };
-            let effective_worker = if state
+            let effective_provider = if state
                 .role_models
                 .contains_key(&role_name.to_ascii_lowercase())
             {
                 None
             } else {
-                state.worker_override
+                state.provider_override
             };
-            let shown_worker = effective_worker
+            let shown_provider = effective_provider
                 .or_else(|| {
                     state
                         .role_models
                         .get(&role_name.to_ascii_lowercase())
                         .and_then(|(w, _)| *w)
                 })
-                .unwrap_or(worker);
+                .unwrap_or(provider);
             let (expanded_prompt, attached) = expand_prompt_references(&project_root, &prompt);
             if state.send_or_warn(
                 writer,
@@ -484,8 +484,8 @@ pub(crate) fn execute_input_action(
                     trigger: None,
                     project_root,
                     prompt: expanded_prompt,
-                    worker: effective_worker,
-                    reviewer: None,
+                    provider: effective_provider,
+                    watchdog: None,
                     no_review,
                     auto_merge: false,
                     parent_run_id,
@@ -502,9 +502,9 @@ pub(crate) fn execute_input_action(
                 state.new_session_draft = false;
                 state.draft_entries.clear();
                 state.banner = Some(if attached.is_empty() {
-                    format!("Starting with {shown_worker}")
+                    format!("Starting with {shown_provider}")
                 } else {
-                    format!("Starting with {shown_worker} and {}", attached.join(", "))
+                    format!("Starting with {shown_provider} and {}", attached.join(", "))
                 });
             } else {
                 state.prompt_send_failed = true;
@@ -514,25 +514,25 @@ pub(crate) fn execute_input_action(
             parent_run_id,
             project_root,
             prompt,
-            worker,
+            provider,
             role_name,
         } => {
-            let effective_worker = if state
+            let effective_provider = if state
                 .role_models
                 .contains_key(&role_name.to_ascii_lowercase())
             {
                 None
             } else {
-                state.worker_override
+                state.provider_override
             };
-            let shown_worker = effective_worker
+            let shown_provider = effective_provider
                 .or_else(|| {
                     state
                         .role_models
                         .get(&role_name.to_ascii_lowercase())
                         .and_then(|(w, _)| *w)
                 })
-                .unwrap_or(worker);
+                .unwrap_or(provider);
             let (expanded_prompt, attached) = expand_prompt_references(&project_root, &prompt);
             if state.send_or_warn(
                 writer,
@@ -541,8 +541,8 @@ pub(crate) fn execute_input_action(
                     trigger: None,
                     project_root,
                     prompt: expanded_prompt,
-                    worker: effective_worker,
-                    reviewer: None,
+                    provider: effective_provider,
+                    watchdog: None,
                     no_review: false,
                     auto_merge: false,
                     parent_run_id: parent_run_id.clone(),
@@ -557,11 +557,11 @@ pub(crate) fn execute_input_action(
                 let role_display = dingo_core::role_display_name(&role_name);
                 if attached.is_empty() {
                     state.banner = Some(format!(
-                        "Spawned {role_display} under {via} ({shown_worker})"
+                        "Spawned {role_display} under {via} ({shown_provider})"
                     ));
                 } else {
                     state.banner = Some(format!(
-                        "Spawned {role_display} under {via} ({shown_worker}) · attached {}",
+                        "Spawned {role_display} under {via} ({shown_provider}) · attached {}",
                         attached.join(", ")
                     ));
                 }
@@ -714,7 +714,7 @@ pub(crate) fn execute_input_action(
                     allow_no_verify,
                     max_iterations,
                     parent_run_id,
-                    worker: state.worker_override,
+                    provider: state.provider_override,
                     model: None,
                 },
             ) {
@@ -993,10 +993,10 @@ pub(crate) fn execute_input_action(
                         return false;
                     }
                 }
-                let effective_worker = if state.role_models.contains_key("alpha") {
+                let effective_provider = if state.role_models.contains_key("alpha") {
                     None
                 } else {
-                    state.worker_override
+                    state.provider_override
                 };
                 if state.send_or_warn(
                     writer,
@@ -1005,8 +1005,8 @@ pub(crate) fn execute_input_action(
                         trigger: None,
                         project_root: state.project_root.clone(),
                         prompt: expanded_prompt,
-                        worker: effective_worker,
-                        reviewer: None,
+                        provider: effective_provider,
+                        watchdog: None,
                         no_review: true,
                         auto_merge: false,
                         parent_run_id: None,
@@ -1046,28 +1046,28 @@ pub(crate) fn execute_input_action(
         }
         InputAction::SetRoleModel {
             role,
-            worker,
+            provider,
             model,
         } => {
             if state.send_or_warn(
                 writer,
                 &ClientRequest::SetRoleModel {
                     role: role.clone(),
-                    worker,
+                    provider,
                     model: model.clone(),
                 },
             ) {
                 let role_key = dingo_core::role_id_for_name(&role).to_ascii_lowercase();
                 state
                     .role_models
-                    .insert(role_key.clone(), (worker, model.clone()));
+                    .insert(role_key.clone(), (provider, model.clone()));
                 if role_key == "alpha" {
-                    if let Some(w) = worker {
-                        state.default_worker = w;
-                        state.worker_override = None;
+                    if let Some(w) = provider {
+                        state.default_provider = w;
+                        state.provider_override = None;
                     }
                 }
-                let w_lbl = worker
+                let w_lbl = provider
                     .map(|k| k.to_string())
                     .unwrap_or_else(|| "default".to_owned());
                 let m_lbl = model.as_deref().unwrap_or("auto");
@@ -1088,12 +1088,12 @@ pub(crate) fn execute_input_action(
                 state.question_pick = 0;
             }
         }
-        InputAction::Compare { workers, prompt } => {
+        InputAction::Compare { providers, prompt } => {
             let parent_id = state.selected_run_id();
             let (expanded_prompt, _) = expand_prompt_references(&state.project_root, &prompt);
-            let count = workers.len();
+            let count = providers.len();
             let mut failed = false;
-            for w in workers {
+            for w in providers {
                 if !state.send_or_warn(
                     writer,
                     &ClientRequest::Start {
@@ -1101,8 +1101,8 @@ pub(crate) fn execute_input_action(
                         trigger: None,
                         project_root: state.project_root.clone(),
                         prompt: expanded_prompt.clone(),
-                        worker: Some(w),
-                        reviewer: None,
+                        provider: Some(w),
+                        watchdog: None,
                         no_review: false,
                         auto_merge: false,
                         parent_run_id: parent_id.clone(),
@@ -1124,7 +1124,7 @@ pub(crate) fn execute_input_action(
         InputAction::Advise {
             project_root,
             prompt,
-            worker,
+            provider,
         } => {
             let (expanded_prompt, _) = expand_at_file_references(&project_root, &prompt);
             if state.send_or_warn(
@@ -1134,8 +1134,8 @@ pub(crate) fn execute_input_action(
                     trigger: None,
                     project_root,
                     prompt: expanded_prompt,
-                    worker: Some(worker),
-                    reviewer: None,
+                    provider: Some(provider),
+                    watchdog: None,
                     no_review: true,
                     auto_merge: false,
                     parent_run_id: None,
@@ -1146,7 +1146,7 @@ pub(crate) fn execute_input_action(
                     soul: None,
                 },
             ) {
-                state.banner = Some(format!("Asking adviser ({worker})..."));
+                state.banner = Some(format!("Asking adviser ({provider})..."));
             }
         }
         InputAction::ListMcp => {

@@ -86,7 +86,7 @@ def goes_on_after_a_restart(probe: Session, cli: str) -> bool:
     """Ends the daemon in the middle of a command, and starts it again."""
     Model.script, Model.between, Model.requests = commands(cli, "sleep 20"), None, []
     with probe.serving() as server:
-        probe.call("dispatch", "Long work", "--worker", cli, "--no-review", "--json")
+        probe.call("dispatch", "Long work", "--provider", cli, "--no-review", "--json")
         time.sleep(4)
         server.kill()
     Model.script = []

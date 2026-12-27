@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn classifies_debug_prompts_in_turkish_and_english() {
         assert_eq!(
-            classify_task_kind("Tests are failing with a panic in the worker loop"),
+            classify_task_kind("Tests are failing with a panic in the provider loop"),
             TaskKind::Debug
         );
         assert_eq!(

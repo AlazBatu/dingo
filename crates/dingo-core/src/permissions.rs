@@ -1013,7 +1013,7 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
             format!("{server}.{tool}")
         }
         "spawn_subagent" | "start_session" => {
-            let chosen: Vec<&str> = ["worker", "model", "effort"]
+            let chosen: Vec<&str> = ["provider", "model", "effort"]
                 .iter()
                 .filter_map(|key| input[*key].as_str())
                 .collect();
@@ -2523,7 +2523,7 @@ fn find_denied_bash_path_arg<'a>(
 pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
     // The routing of the roles is the user's, and so is the bill.
     if tool_name == "spawn_subagent"
-        && ["worker", "model", "effort"]
+        && ["provider", "model", "effort"]
             .iter()
             .any(|key| !input[*key].is_null())
     {
@@ -2817,7 +2817,7 @@ fn delegates_plainly(cmd: &ParsedCommand) -> bool {
             None => (arg.as_str(), None),
         };
         match flag {
-            "--worker" | "--model" | "--effort" => return false,
+            "--provider" | "--model" | "--effort" => return false,
             "--parent" => {
                 let value = value.or_else(|| args.next().map(String::as_str));
                 if !matches!(value, Some("$DINGO_RUN_ID" | "${DINGO_RUN_ID}")) {
@@ -3019,7 +3019,7 @@ fn delegate_dingo_command_allowed(cmd: &ParsedCommand) -> bool {
             .any(|arg| {
                 matches!(
                     arg.split('=').next(),
-                    Some("--worker" | "--model" | "--effort")
+                    Some("--provider" | "--model" | "--effort")
                 )
             }),
         Some("status" | "logs") => true,
@@ -4631,20 +4631,24 @@ mod tests {
         let root = Path::new("/work/proj");
         let control = ControlPaths::new(Path::new("/data/dingo"), root, None);
         let alpha = ActorContext::alpha();
-        let worker = ActorContext::child_of(&alpha);
+        let provider = ActorContext::child_of(&alpha);
         let user = ActorContext::user();
         let write_cfg = json!({ "path": ".dingo/config.toml", "content": "x" });
         let write_src = json!({ "path": "src/lib.rs", "content": "x" });
 
         assert!(actor_tool_denial(&alpha, &policy, root, &control, "write", &write_src).is_some());
-        assert!(actor_tool_denial(&worker, &policy, root, &control, "write", &write_cfg).is_some());
-        assert!(actor_tool_denial(&worker, &policy, root, &control, "write", &write_src).is_none());
+        assert!(
+            actor_tool_denial(&provider, &policy, root, &control, "write", &write_cfg).is_some()
+        );
+        assert!(
+            actor_tool_denial(&provider, &policy, root, &control, "write", &write_src).is_none()
+        );
         assert!(actor_tool_denial(&user, &policy, root, &control, "write", &write_cfg).is_none());
 
         for tool in ["create_role", "learn_skill"] {
             assert!(actor_tool_denial(&alpha, &policy, root, &control, tool, &json!({})).is_some());
             assert!(
-                actor_tool_denial(&worker, &policy, root, &control, tool, &json!({})).is_some()
+                actor_tool_denial(&provider, &policy, root, &control, tool, &json!({})).is_some()
             );
             assert!(actor_tool_denial(&user, &policy, root, &control, tool, &json!({})).is_none());
         }
@@ -4676,7 +4680,8 @@ mod tests {
             actor_tool_denial(&alpha, &policy, root, &control, "bash", &bash("touch a")).is_some()
         );
         assert!(
-            actor_tool_denial(&worker, &policy, root, &control, "bash", &bash("touch a")).is_none()
+            actor_tool_denial(&provider, &policy, root, &control, "bash", &bash("touch a"))
+                .is_none()
         );
 
         // Non-Admin actors cannot reach control paths through bash either.
@@ -4695,19 +4700,19 @@ mod tests {
             "tee /data/dingo/inbox/r.json",
         ] {
             assert!(
-                gate(&worker, escalate).is_some(),
-                "worker must be denied: {escalate}"
+                gate(&provider, escalate).is_some(),
+                "provider must be denied: {escalate}"
             );
             assert!(
                 gate(&user, escalate).is_none(),
                 "user passes the actor gate: {escalate}"
             );
         }
-        assert!(gate(&worker, "cat .dingo/config.toml").is_none());
-        assert!(gate(&worker, "cargo build").is_none());
+        assert!(gate(&provider, "cat .dingo/config.toml").is_none());
+        assert!(gate(&provider, "cargo build").is_none());
         let wf = json!({});
         assert!(
-            actor_tool_denial(&worker, &policy, root, &control, "create_workflow", &wf).is_some()
+            actor_tool_denial(&provider, &policy, root, &control, "create_workflow", &wf).is_some()
         );
         assert!(
             actor_tool_denial(&user, &policy, root, &control, "create_workflow", &wf).is_none()
@@ -4720,16 +4725,16 @@ mod tests {
         let data = Path::new("/data/dingo");
         let project = Path::new("/work/proj");
         let control = ControlPaths::new(data, project, Some(Path::new("/home/u")));
-        let worker = ActorContext::child_of(&ActorContext::alpha());
+        let provider = ActorContext::child_of(&ActorContext::alpha());
         for root in ["worktrees/98f3f5da", "bots/helper/workspace"] {
             let root = data.join(root);
             let bash = |cmd: &str| {
                 let input = json!({ "command": cmd });
-                actor_tool_denial(&worker, &policy, &root, &control, "bash", &input)
+                actor_tool_denial(&provider, &policy, &root, &control, "bash", &input)
             };
             let write = |path: &str| {
                 let input = json!({ "path": path, "content": "x" });
-                actor_tool_denial(&worker, &policy, &root, &control, "write", &input)
+                actor_tool_denial(&provider, &policy, &root, &control, "write", &input)
             };
             for cmd in [
                 "/bin/zsh -lc 'git worktree list'",
@@ -4765,7 +4770,7 @@ mod tests {
         for root in ["worktrees", "bots/helper", ""] {
             let root = data.join(root);
             assert!(
-                actor_tool_denial(&worker, &policy, &root, &control, "bash", &input).is_some(),
+                actor_tool_denial(&provider, &policy, &root, &control, "bash", &input).is_some(),
                 "{root:?}"
             );
         }
@@ -4782,7 +4787,7 @@ mod tests {
         }
         for asks in [
             "dingo dispatch work --model claude-opus-5-6",
-            "dingo dispatch work --worker=claude",
+            "dingo dispatch work --provider=claude",
             "dingo run work --effort high",
             "DINGO_RUN_ID= dingo dispatch work",
             "dingo dispatch --parent 11111111 work",
@@ -4836,7 +4841,7 @@ mod tests {
         let policy = PermissionPolicy::default();
         let root = Path::new("/work/proj");
         let control = ControlPaths::new(Path::new("/data/dingo"), root, None);
-        let worker = ActorContext::child_of(&ActorContext::alpha());
+        let provider = ActorContext::child_of(&ActorContext::alpha());
         for escalate in [
             "git diff --output=.dingo/config.toml",
             "sort -o .dingo/config.toml a",
@@ -4846,7 +4851,7 @@ mod tests {
         ] {
             assert!(
                 actor_tool_denial(
-                    &worker,
+                    &provider,
                     &policy,
                     root,
                     &control,

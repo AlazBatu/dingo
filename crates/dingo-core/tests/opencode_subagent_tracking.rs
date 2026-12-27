@@ -43,8 +43,8 @@ fn make_run(
         role_name: role.to_owned(),
         project_root,
         prompt: "delegate audit to child".to_owned(),
-        worker: ProviderId::OPENCODE,
-        reviewer: None,
+        provider: ProviderId::OPENCODE,
+        watchdog: None,
         status: RunStatus::Running,
         merge_policy: MergePolicy::default(),
         input_tokens: 0,
@@ -119,7 +119,7 @@ fn opencode_keeps_its_own_tools_and_a_dispatched_child_is_tracked() {
         .insert_run(&make_run(
             child_id,
             "Audit-Child",
-            "worker",
+            "hunter",
             Some(parent_id),
             tmp.0.clone(),
         ))

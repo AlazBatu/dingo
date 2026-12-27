@@ -215,10 +215,10 @@ fn assert_ok(response: &str) {
 }
 
 /// Makes the server start its daemon, then ends only the server and checks that
-/// nothing it started, daemon or worker CLI, still holds the port.
+/// nothing it started, daemon or agent CLI, still holds the port.
 ///
-/// macOS 26 and older cannot hide the port from a worker CLI that starts during
-/// Reload, and the server then says so. Such a worker may keep the port until it
+/// macOS 26 and older cannot hide the port from an agent CLI that starts during
+/// Reload, and the server then says so. Such an agent may keep the port until it
 /// ends, but the daemon, which starts later and stays, may not.
 fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16, hidden: bool) {
     let no_such_routine = r#"{"action":"delete","id":"missing"}"#;
@@ -230,7 +230,7 @@ fn assert_children_do_not_hold_the_port(server: &mut Server, port: u16, hidden: 
     let mut log = std::io::stderr();
     writeln!(log, "during Reload the port was {case} children").unwrap();
     // A busy system can take a moment to free the port of a process that just ended.
-    // The daemon and the stand-in worker CLI both live longer than this.
+    // The daemon and the stand-in agent CLI both live longer than this.
     let patience = if hidden {
         Duration::from_secs(2)
     } else {
@@ -400,7 +400,7 @@ fn a_daemon_that_hangs_neither_slows_reload_nor_gives_the_port_away() {
 #[test]
 fn a_reloaded_server_does_not_pass_its_port_to_a_child() {
     let scratch = Scratch::new();
-    // Every start asks the installed worker CLIs what they offer. Reloading right
+    // Every start asks the installed agent CLIs what they offer. Reloading right
     // away starts this one while the process is being replaced.
     install_script(
         &scratch.0.join("bin/opencode"),

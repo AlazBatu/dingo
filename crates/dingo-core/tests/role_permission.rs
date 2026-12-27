@@ -42,7 +42,7 @@ impl Fixture {
         }
         fs::write(
             root.join("repo/.dingo/roles/auditor.md"),
-            "---\nname: auditor\ndescription: Audits\nworker: opencode\npermission: read-only\n---\n\nAudit.\n",
+            "---\nname: auditor\ndescription: Audits\nprovider: opencode\npermission: read-only\n---\n\nAudit.\n",
         )
         .expect("write role");
         let stub = root.join("bin/opencode");
@@ -71,11 +71,11 @@ impl Fixture {
         self.root.join("data")
     }
 
-    fn assert_worker_was_read_only(&self) {
-        let args = fs::read_to_string(self.root.join("args.log")).expect("the worker ran");
+    fn assert_provider_was_read_only(&self) {
+        let args = fs::read_to_string(self.root.join("args.log")).expect("the provider ran");
         // OpenCode asks Dingo before each command, and Dingo lets only those pass that read.
         assert!(args.contains(r#""action":"*","effect":"ask""#), "{args}");
-        assert!(!args.contains("--auto"), "worker arguments: {args}");
+        assert!(!args.contains("--auto"), "provider arguments: {args}");
     }
 }
 
@@ -97,8 +97,8 @@ fn completed_auditor_run(repo: &Path) -> RunRecord {
         role_name: "auditor".to_owned(),
         project_root: repo.to_path_buf(),
         prompt: "audit".to_owned(),
-        worker: ProviderId::OPENCODE,
-        reviewer: None,
+        provider: ProviderId::OPENCODE,
+        watchdog: None,
         status: RunStatus::Completed,
         merge_policy: MergePolicy::ManualApproval,
         input_tokens: 0,
@@ -183,7 +183,7 @@ fn follow_up_turn_keeps_the_role_read_only() {
     let fixture = Fixture::new();
     let stream = connect_to_daemon(&fixture);
     request(&stream, follow_up(), run_completed);
-    fixture.assert_worker_was_read_only();
+    fixture.assert_provider_was_read_only();
 }
 
 #[test]
@@ -199,8 +199,8 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
         trigger: None,
         project_root: fixture.repo(),
         prompt: "audit".to_owned(),
-        worker: Some(ProviderId::OPENCODE),
-        reviewer: None,
+        provider: Some(ProviderId::OPENCODE),
+        watchdog: None,
         no_review: true,
         auto_merge: false,
         parent_run_id: None,
@@ -212,12 +212,12 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
     };
 
     request(&stream, start("auditor"), run_completed);
-    fixture.assert_worker_was_read_only();
+    fixture.assert_provider_was_read_only();
     request(&stream, follow_up(), run_completed);
-    fixture.assert_worker_was_read_only();
+    fixture.assert_provider_was_read_only();
 
     request(&stream, start("hunter"), run_completed);
-    let args = fs::read_to_string(fixture.root.join("args.log")).expect("the worker ran");
+    let args = fs::read_to_string(fixture.root.join("args.log")).expect("the provider ran");
     assert!(
         args.contains(r#"{"permission":{}}"#),
         "the override still applies: {args}"
@@ -233,5 +233,5 @@ fn spawned_subagent_without_a_daemon_keeps_the_role_read_only() {
         &serde_json::json!({ "prompt": "audit", "role": "auditor", "no_review": true }),
     );
     assert!(!out.is_error, "{}", out.output);
-    fixture.assert_worker_was_read_only();
+    fixture.assert_provider_was_read_only();
 }

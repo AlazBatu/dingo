@@ -190,10 +190,10 @@ fn options(
         project_root: repo.0.clone(),
         data_dir: data.0.clone(),
         parent_run_id: None,
-        role_name: "worker".to_owned(),
+        role_name: "hunter".to_owned(),
         prompt: "do the thing".to_owned(),
-        worker: ProviderId::OPENCODE,
-        reviewer: None,
+        provider: ProviderId::OPENCODE,
+        watchdog: None,
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: isolated,
         max_retries: 0,
@@ -204,7 +204,7 @@ fn options(
             .collect::<Vec<_>>()
             .into(),
         role_instructions: None,
-        reviewer_instructions: None,
+        watchdog_instructions: None,
         cancel_flag: cancel,
         permission_policy: PermissionPolicy::default(),
         approval_handler: None,
@@ -216,11 +216,11 @@ fn success_path_reaches_ready_for_merge_with_passing_verification() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let provider = Scripted::new(Some(("feature.txt", "hello\n")));
 
     let record = execute_run(
         &store,
-        &worker,
+        &provider,
         None,
         // Single cross-platform git commands avoid Unix-only `test`/`true` shell builtins.
         &options(
@@ -260,11 +260,11 @@ fn success_path_without_isolation_completes() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(None);
+    let provider = Scripted::new(None);
 
     let record = execute_run(
         &store,
-        &worker,
+        &provider,
         None,
         &options(
             &repo,
@@ -288,11 +288,11 @@ fn failing_verification_marks_run_failed_and_persists_result() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(None);
+    let provider = Scripted::new(None);
 
     let record = execute_run(
         &store,
-        &worker,
+        &provider,
         None,
         &options(
             &repo,
@@ -306,7 +306,7 @@ fn failing_verification_marks_run_failed_and_persists_result() {
     .expect("execute run");
 
     assert_eq!(record.status, RunStatus::Failed);
-    assert_eq!(*worker.calls.borrow(), 1);
+    assert_eq!(*provider.calls.borrow(), 1);
     let verifications = store.list_verifications(&record.id).expect("verifications");
     assert_eq!(verifications.len(), 1);
     assert!(!verifications[0].passed);
@@ -321,12 +321,12 @@ fn cancelled_run_ends_cancelled_and_skips_verification() {
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
     let flag = Arc::new(AtomicBool::new(false));
-    let mut worker = Scripted::new(None);
-    worker.cancel = Some(Arc::clone(&flag));
+    let mut provider = Scripted::new(None);
+    provider.cancel = Some(Arc::clone(&flag));
 
     let record = execute_run(
         &store,
-        &worker,
+        &provider,
         None,
         &options(
             &repo,
@@ -355,17 +355,17 @@ fn backend_switch_compacts_context_and_clears_session_id() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-switch-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let old_worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let old_provider = Scripted::new(Some(("feature.txt", "hello\n")));
 
     let record = execute_run(
         &store,
-        &old_worker,
+        &old_provider,
         None,
         &options(&repo, &data, &[], false, None),
         &mut |_| {},
     )
     .expect("initial run");
-    assert_eq!(record.worker, ProviderId::OPENCODE);
+    assert_eq!(record.provider, ProviderId::OPENCODE);
 
     // Session id issued by the old backend's CLI: must never reach the new backend.
     store
@@ -377,30 +377,30 @@ fn backend_switch_compacts_context_and_clears_session_id() {
     assert!(switched);
 
     let after_switch = store.get_run(&record.id).expect("get").expect("exists");
-    assert_eq!(after_switch.worker, ProviderId::CLAUDE_OAUTH);
+    assert_eq!(after_switch.provider, ProviderId::CLAUDE_OAUTH);
     assert_eq!(after_switch.session_id, None);
     let digest = after_switch.compacted_context.expect("compacted context");
     assert!(digest.contains("do the thing"), "digest: {digest}");
     assert!(digest.contains("scripted done"), "digest: {digest}");
 
     // Continue with the new backend: no stale session, digest prepended to the prompt.
-    let new_worker = Recording::new(ProviderId::CLAUDE_OAUTH);
+    let new_provider = Recording::new(ProviderId::CLAUDE_OAUTH);
     let continued = continue_run(
         &store,
         &record.id,
-        &new_worker,
+        &new_provider,
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
             follow_up_prompt: "continue please".to_owned(),
-            reviewer: None,
+            watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
@@ -413,9 +413,9 @@ fn backend_switch_compacts_context_and_clears_session_id() {
         continued.status,
         RunStatus::Failed | RunStatus::Cancelled
     ));
-    assert_eq!(continued.worker, ProviderId::CLAUDE_OAUTH);
-    assert_eq!(*new_worker.resumed.borrow(), vec![None]);
-    let prompt = new_worker.prompts.borrow()[0].clone();
+    assert_eq!(continued.provider, ProviderId::CLAUDE_OAUTH);
+    assert_eq!(*new_provider.resumed.borrow(), vec![None]);
+    let prompt = new_provider.prompts.borrow()[0].clone();
     assert!(
         prompt.contains("Compacted context from earlier turns"),
         "prompt: {prompt}"
@@ -431,7 +431,7 @@ fn backend_switch_compacts_context_and_clears_session_id() {
     assert!(!switched_again);
     let unchanged = store.get_run(&record.id).expect("get").expect("exists");
     assert_eq!(unchanged.session_id.as_deref(), Some("claude-session-1"));
-    assert_eq!(unchanged.worker, ProviderId::CLAUDE_OAUTH);
+    assert_eq!(unchanged.provider, ProviderId::CLAUDE_OAUTH);
     assert_eq!(
         unchanged.compacted_context.as_deref(),
         Some(digest.as_str())
@@ -443,12 +443,12 @@ fn run_started_progress_reports_exec_dir_and_worktree_path() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(None);
+    let provider = Scripted::new(None);
 
     let mut events = Vec::new();
     let record = execute_run(
         &store,
-        &worker,
+        &provider,
         None,
         &options(&repo, &data, &[], true, None),
         &mut |p| events.push(p),
@@ -472,7 +472,7 @@ fn run_started_progress_reports_exec_dir_and_worktree_path() {
     let mut direct_opts = options(&repo, &data, &[], false, None);
     direct_opts.role_name = "alpha".to_owned();
     let mut direct_events = Vec::new();
-    execute_run(&store, &worker, None, &direct_opts, &mut |p| {
+    execute_run(&store, &provider, None, &direct_opts, &mut |p| {
         direct_events.push(p)
     })
     .expect("execute direct run");
@@ -491,15 +491,15 @@ fn run_started_progress_reports_exec_dir_and_worktree_path() {
 }
 
 #[test]
-fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
+fn worktree_less_provider_polluting_project_root_fails_instead_of_completing() {
     let repo = init_repo();
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let initial_worker = Scripted::new(None);
+    let initial_provider = Scripted::new(None);
 
     let record = execute_run(
         &store,
-        &initial_worker,
+        &initial_provider,
         None,
         &options(&repo, &data, &[], true, None),
         &mut |_| {},
@@ -511,23 +511,23 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
     fs::remove_dir_all(&wt_path).expect("remove worktree");
 
     // Clean worktree-less continuation still succeeds.
-    let clean_worker = Scripted::new(None);
+    let clean_provider = Scripted::new(None);
     let clean_res = continue_run(
         &store,
         &record.id,
-        &clean_worker,
+        &clean_provider,
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
             follow_up_prompt: "inspect only".to_owned(),
-            reviewer: None,
+            watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
@@ -538,23 +538,23 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
     assert_eq!(clean_res.status, RunStatus::Completed);
 
     // Dirtying project_root without a worktree must fail instead of Completing / ReadyForMerge.
-    let polluting_worker = Scripted::new(Some(("stray.txt", "oops\n")));
+    let polluting_provider = Scripted::new(Some(("stray.txt", "oops\n")));
     let dirty_res = continue_run(
         &store,
         &record.id,
-        &polluting_worker,
+        &polluting_provider,
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
             follow_up_prompt: "write stray file".to_owned(),
-            reviewer: None,
+            watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
@@ -572,14 +572,14 @@ fn worktree_less_worker_polluting_project_root_fails_instead_of_completing() {
     );
 }
 
-/// Runs a worker that writes a file in a folder without a commit, then a follow-up. Returns
+/// Runs an agent that writes a file in a folder without a commit, then a follow-up. Returns
 /// what the run says about the missing worktree.
 fn notices_without_a_worktree(repo: &TempDir) -> Vec<String> {
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let provider = Scripted::new(Some(("feature.txt", "hello\n")));
     let options = options(repo, &data, &[], false, None);
-    let record = execute_run(&store, &worker, None, &options, &mut |_| {}).expect("run");
+    let record = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("run");
     assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
     assert_eq!(record.worktree_path, None);
     assert!(repo.0.join("feature.txt").exists());
@@ -587,20 +587,20 @@ fn notices_without_a_worktree(repo: &TempDir) -> Vec<String> {
     let follow_up = ContinueOptions {
         data_dir: data.0.clone(),
         follow_up_prompt: "more".to_owned(),
-        reviewer: None,
+        watchdog: None,
         max_retries: 0,
         max_tool_calls: 80,
         context_window_tokens: 200_000,
         auto_compact_threshold_pct: 80,
         verify: Default::default(),
         role_instructions: None,
-        reviewer_instructions: None,
+        watchdog_instructions: None,
         cancel_flag: None,
         permission_policy: PermissionPolicy::default(),
         approval_handler: None,
     };
-    let worker = Scripted::new(Some(("second.txt", "hello\n")));
-    let record = continue_run(&store, &record.id, &worker, None, &follow_up, &mut |_| {});
+    let provider = Scripted::new(Some(("second.txt", "hello\n")));
+    let record = continue_run(&store, &record.id, &provider, None, &follow_up, &mut |_| {});
     let record = record.expect("follow-up");
     assert_eq!(record.status, RunStatus::Completed, "{:?}", record.error);
 
@@ -631,10 +631,10 @@ fn a_run_that_asked_for_a_worktree_does_not_start_without_one() {
     let folder = TempDir::new("dingo-e2e-plain");
     let data = TempDir::new("dingo-e2e-data");
     let store = SqliteStore::open_in_memory().expect("store");
-    let worker = Scripted::new(Some(("feature.txt", "hello\n")));
+    let provider = Scripted::new(Some(("feature.txt", "hello\n")));
     let options = options(&folder, &data, &[], true, None);
-    let err = execute_run(&store, &worker, None, &options, &mut |_| {}).expect_err("no worktree");
+    let err = execute_run(&store, &provider, None, &options, &mut |_| {}).expect_err("no worktree");
     assert!(err.to_string().contains("not a Git repository"), "{err}");
-    assert_eq!(*worker.calls.borrow(), 0);
+    assert_eq!(*provider.calls.borrow(), 0);
     assert!(!folder.0.join("feature.txt").exists());
 }

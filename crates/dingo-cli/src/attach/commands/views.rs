@@ -100,7 +100,7 @@ pub(crate) fn context_inputs(state: &AttachState, run: &RunRecord) -> ContextInp
         .get(&run.role_name)
         .and_then(|(_, model)| model.clone())
         .or_else(|| run.routing.as_ref().and_then(|r| r.model.clone()))
-        .or_else(|| resolve_provider_default_model(run.worker));
+        .or_else(|| resolve_provider_default_model(run.provider));
     let window_tokens = match model.as_deref() {
         Some(m) => resolve_context_window_for_model(m, state.context_window_tokens),
         None => state.context_window_tokens,
@@ -293,7 +293,7 @@ pub(crate) fn format_usage_lines(scope: UsageScope, rows: &[UsageRow]) -> Vec<St
             .map_or_else(|| "-".to_owned(), |p| format!("{p}%"))
     };
     let mut total = UsageRow {
-        worker: rows[0].worker,
+        provider: rows[0].provider,
         runs: 0,
         input_tokens: 0,
         output_tokens: 0,
@@ -304,7 +304,7 @@ pub(crate) fn format_usage_lines(scope: UsageScope, rows: &[UsageRow]) -> Vec<St
     for r in rows {
         lines.push(format!(
             "  {:<14} {:>5} {:>9} {:>9} {:>7} {:>6}",
-            r.worker.to_string(),
+            r.provider.to_string(),
             r.runs,
             fmt_tokens(r.input_tokens),
             fmt_tokens(r.output_tokens),
@@ -410,11 +410,11 @@ mod tests {
         let entries = vec![
             ChatEntry::User("abcd".to_owned()),
             ChatEntry::AgentText {
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 text: "efgh".to_owned(),
             },
             ChatEntry::Tool(Step {
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 tool: String::new(),
                 kind: StepKind::Other,
                 label: "xyz".to_owned(),
@@ -430,7 +430,7 @@ mod tests {
     fn usage_table_shows_backends_totals_and_cache_ratio() {
         let rows = vec![
             UsageRow {
-                worker: ProviderId::CLAUDE,
+                provider: ProviderId::CLAUDE,
                 runs: 2,
                 input_tokens: 1_000,
                 output_tokens: 200,
@@ -439,7 +439,7 @@ mod tests {
                 tool_calls: 12,
             },
             UsageRow {
-                worker: ProviderId::OPENCODE,
+                provider: ProviderId::OPENCODE,
                 runs: 1,
                 input_tokens: 500,
                 output_tokens: 50,

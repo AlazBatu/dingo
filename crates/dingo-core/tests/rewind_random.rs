@@ -277,7 +277,7 @@ impl Case<'_> {
                 self.project.follow_up(run, prompt, work);
             }
             None => {
-                let role = if is_child { "worker" } else { "alpha" };
+                let role = if is_child { "hunter" } else { "alpha" };
                 // Children of one session share a worktree.
                 let parent = self.sessions.iter().find(|s| !s.is_child);
                 let parent = parent.map(|s| s.run.id.clone());

@@ -215,11 +215,12 @@ pub fn revert_workflow(
     }
 
     let raw = fs::read_to_string(&version_path)?;
-    let restored = toml::from_str::<WorkflowSpec>(&raw).map_err(|err| {
-        EditError::Conflict(format!(
-            "stored workflow version '{version}' is invalid: {err}"
-        ))
-    })?;
+    let restored = toml::from_str::<WorkflowSpec>(&crate::store::old_names::settings(&raw))
+        .map_err(|err| {
+            EditError::Conflict(format!(
+                "stored workflow version '{version}' is invalid: {err}"
+            ))
+        })?;
     validate_workflow(&restored).map_err(|err| {
         EditError::Conflict(format!(
             "stored workflow version '{version}' is invalid: {err}"
@@ -446,12 +447,14 @@ fn inspect_project_target(
     }
 
     let raw = fs::read_to_string(path)?;
-    let spec = toml::from_str::<WorkflowSpec>(&raw).map_err(|err| {
-        EditError::Conflict(format!(
-            "refusing to overwrite invalid workflow '{}': {err}",
-            path.display()
-        ))
-    })?;
+    let spec = toml::from_str::<WorkflowSpec>(&crate::store::old_names::settings(&raw)).map_err(
+        |err| {
+            EditError::Conflict(format!(
+                "refusing to overwrite invalid workflow '{}': {err}",
+                path.display()
+            ))
+        },
+    )?;
     validate_workflow(&spec).map_err(|err| {
         EditError::Conflict(format!(
             "refusing to overwrite invalid workflow '{}': {err}",
@@ -535,7 +538,8 @@ fn list_versions(dir: &Path) -> Result<Vec<WorkflowVersion>, EditError> {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(spec) = toml::from_str::<WorkflowSpec>(&raw) else {
+        let Ok(spec) = toml::from_str::<WorkflowSpec>(&crate::store::old_names::settings(&raw))
+        else {
             continue;
         };
         if validate_workflow(&spec).is_err() {
@@ -716,10 +720,10 @@ mod tests {
     fn step(id: &str) -> WorkflowStep {
         WorkflowStep {
             id: id.to_owned(),
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             prompt_template: format!("Do {id}: {{task}}"),
             depends_on: Vec::new(),
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: false,
         }

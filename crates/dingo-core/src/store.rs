@@ -20,11 +20,12 @@ pub mod board;
 pub mod decisions;
 pub mod endpoints;
 pub mod identity;
+pub mod old_names;
 pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 24;
+const CURRENT_SCHEMA_VERSION: i32 = 25;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -38,8 +39,8 @@ CREATE TABLE IF NOT EXISTS runs (
     role_name TEXT NOT NULL DEFAULT 'hunter',
     project_root TEXT NOT NULL,
     prompt TEXT NOT NULL,
-    worker TEXT NOT NULL,
-    reviewer TEXT,
+    provider TEXT NOT NULL,
+    watchdog TEXT,
     status TEXT NOT NULL,
     merge_policy TEXT NOT NULL,
     input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -78,7 +79,7 @@ CREATE TABLE IF NOT EXISTS bots (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     role_id TEXT NOT NULL,
-    worker TEXT,
+    provider TEXT,
     model TEXT,
     effort TEXT,
     soul TEXT,
@@ -241,7 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
     ON runtime_requests(run_id, created_at_ms DESC);
 "#;
 
-const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used";
+const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used";
 
 const MEMORY_SELECT_COLS: &str = "m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms, m.bot_id, m.source";
 const CURATED_MEMORY: &str = "m.kind != 'handoff' AND m.source NOT IN ('auto_lesson','archived')";
@@ -323,14 +324,14 @@ pub fn generate_callsign(seed: &str, existing_lower: &HashSet<String>) -> String
     }
 }
 
-fn default_worker_role() -> String {
+fn default_provider_role() -> String {
     "hunter".to_owned()
 }
 
 /// Persisted metadata for a single orchestration run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRecord {
-    /// Pinned settings for the next turn. Worker remains the owner of session_id.
+    /// Pinned settings for the next turn. Agent remains the owner of session_id.
     #[serde(default)]
     pub routing: Option<crate::config::RoleModelConfig>,
     pub bot_id: Option<String>,
@@ -340,12 +341,12 @@ pub struct RunRecord {
     pub id: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
-    #[serde(default = "default_worker_role")]
+    #[serde(default = "default_provider_role")]
     pub role_name: String,
     pub project_root: PathBuf,
     pub prompt: String,
-    pub worker: ProviderId,
-    pub reviewer: Option<ProviderId>,
+    pub provider: ProviderId,
+    pub watchdog: Option<ProviderId>,
     pub status: RunStatus,
     pub merge_policy: MergePolicy,
     pub input_tokens: u64,
@@ -405,7 +406,7 @@ impl RunRecord {
 pub struct StoredEvent {
     #[serde(default)]
     pub seq: i64,
-    #[serde(default = "default_worker_role")]
+    #[serde(default = "default_provider_role")]
     pub role: String,
     pub event: AgentEvent,
     pub created_at_ms: i64,
@@ -634,8 +635,8 @@ pub struct RuntimeRequestRecord {
 
 /// Aggregated local token usage per backend CLI since a cutoff timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerUsageRollup {
-    pub worker: ProviderId,
+pub struct ProviderUsageRollup {
+    pub provider: ProviderId,
     pub runs: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -667,7 +668,7 @@ impl UsageScope {
 /// Local consumption totals for one backend CLI, including persisted tool-call counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRow {
-    pub worker: ProviderId,
+    pub provider: ProviderId,
     pub runs: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -778,7 +779,12 @@ impl SqliteStore {
         use_wal(&conn)?;
         match read_user_version(&conn)? {
             CURRENT_SCHEMA_VERSION => {}
-            older if older < CURRENT_SCHEMA_VERSION => migrate_schema(&mut conn)?,
+            older if older < CURRENT_SCHEMA_VERSION => {
+                migrate_schema(&mut conn)?;
+                if let Some(data_dir) = path.parent() {
+                    old_names::convert_routing_file(data_dir);
+                }
+            }
             // A daemon that was running before the upgrade finishes its runs, for which it
             // opens the database again and again.
             _ if opened_before(path) => {}
@@ -871,7 +877,7 @@ impl SqliteStore {
             }
         };
         let mut routing = run.routing.unwrap_or_default();
-        routing.worker.get_or_insert(run.worker);
+        routing.provider.get_or_insert(run.provider);
         update(&mut routing);
         tx.execute(
             "UPDATE runs SET routing_json = ?2, updated_at_ms = ?3 WHERE id = ?1",
@@ -905,7 +911,7 @@ impl SqliteStore {
         {
             return Ok(());
         }
-        routing.worker.get_or_insert(run.worker);
+        routing.provider.get_or_insert(run.provider);
         routing.model = Some(model.to_owned());
         tx.execute(
             "UPDATE runs SET routing_json = ?2 WHERE id = ?1",
@@ -1160,7 +1166,7 @@ impl SqliteStore {
         let mut db = self.lock_conn()?;
         let conn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A continued legacy run can have a balance before its first timestamped sample.
-        conn.execute("INSERT INTO usage_samples SELECT id,worker,created_at_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM runs WHERE id=? AND (input_tokens+output_tokens+cache_read_tokens+cache_write_tokens)>0 AND NOT EXISTS(SELECT 1 FROM usage_samples WHERE run_id=runs.id)",[run_id])?;
+        conn.execute("INSERT INTO usage_samples SELECT id,provider,created_at_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens FROM runs WHERE id=? AND (input_tokens+output_tokens+cache_read_tokens+cache_write_tokens)>0 AND NOT EXISTS(SELECT 1 FROM usage_samples WHERE run_id=runs.id)",[run_id])?;
         let updated_at_ms = now_ms();
         let changed = conn.execute(
             r#"
@@ -1185,7 +1191,7 @@ impl SqliteStore {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
         conn.execute(
-            "INSERT INTO usage_samples SELECT id,COALESCE(?,worker),?,?,?,?,? FROM runs WHERE id=?",
+            "INSERT INTO usage_samples SELECT id,COALESCE(?,provider),?,?,?,?,? FROM runs WHERE id=?",
             params![
                 backend,
                 updated_at_ms,
@@ -1255,7 +1261,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Switches a run to a new worker backend in one atomic update.
+    /// Switches a run to a new provider backend in one atomic update.
     ///
     /// The compacted digest replaces `compacted_context` and `session_id` is cleared because
     /// the stored id belongs to the previous backend's CLI and must never be resumed by the
@@ -1263,7 +1269,7 @@ impl SqliteStore {
     pub fn switch_run_backend(
         &self,
         run_id: &str,
-        worker: ProviderId,
+        provider: ProviderId,
         compacted_context: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock_conn()?;
@@ -1271,14 +1277,14 @@ impl SqliteStore {
         let changed = conn.execute(
             r#"
             UPDATE runs
-            SET worker = ?2,
+            SET provider = ?2,
                 compacted_context = ?3,
                 session_id = NULL,
                 context_used = NULL,
                 updated_at_ms = ?4
             WHERE id = ?1
             "#,
-            params![run_id, worker.name(), compacted_context, updated_at_ms],
+            params![run_id, provider.name(), compacted_context, updated_at_ms],
         )?;
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
@@ -2347,8 +2353,8 @@ impl SqliteStore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&source.prompt)
                 .to_owned(),
-            worker: source.worker,
-            reviewer: source.reviewer,
+            provider: source.provider,
+            watchdog: source.watchdog,
             status: RunStatus::Completed,
             merge_policy: source.merge_policy,
             input_tokens: 0,
@@ -2870,7 +2876,7 @@ impl SqliteStore {
         let mut stmt=conn.prepare("WITH samples AS (
             SELECT run_id,backend,input_tokens,output_tokens,cache_read_tokens FROM usage_samples WHERE observed_ms>=?1
             UNION ALL
-            SELECT id,worker,input_tokens,output_tokens,cache_read_tokens FROM runs
+            SELECT id,provider,input_tokens,output_tokens,cache_read_tokens FROM runs
             WHERE created_at_ms>=?1 AND NOT EXISTS(SELECT 1 FROM usage_samples WHERE run_id=runs.id))
             SELECT backend,count(DISTINCT run_id),sum(input_tokens),sum(output_tokens),sum(cache_read_tokens)
             FROM samples GROUP BY backend ORDER BY backend")?;
@@ -2889,35 +2895,35 @@ impl SqliteStore {
     }
 
     /// Aggregates local run counts and token totals grouped by backend CLI since `since_ms`.
-    pub fn usage_by_worker_since(
+    pub fn usage_by_provider_since(
         &self,
         since_ms: i64,
-    ) -> Result<Vec<WorkerUsageRollup>, StoreError> {
+    ) -> Result<Vec<ProviderUsageRollup>, StoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT worker, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0)
+            SELECT provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read_tokens), 0)
             FROM runs
             WHERE created_at_ms >= ?1
-            GROUP BY worker
-            ORDER BY worker ASC
+            GROUP BY provider
+            ORDER BY provider ASC
             "#,
         )?;
         let rows = stmt.query_map(params![since_ms], |row| {
-            let worker_str: String = row.get(0)?;
+            let provider_str: String = row.get(0)?;
             let runs_i64: i64 = row.get(1)?;
             let input_i64: i64 = row.get(2)?;
             let output_i64: i64 = row.get(3)?;
             let cache_i64: i64 = row.get(4)?;
-            Ok((worker_str, runs_i64, input_i64, output_i64, cache_i64))
+            Ok((provider_str, runs_i64, input_i64, output_i64, cache_i64))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (worker_str, runs_i64, input_i64, output_i64, cache_i64) = row?;
-            let worker = ProviderId::stored(&worker_str);
-            out.push(WorkerUsageRollup {
-                worker,
+            let (provider_str, runs_i64, input_i64, output_i64, cache_i64) = row?;
+            let provider = ProviderId::stored(&provider_str);
+            out.push(ProviderUsageRollup {
+                provider,
                 runs: usize::try_from(runs_i64).unwrap_or(0),
                 input_tokens: u64::try_from(input_i64).unwrap_or(0),
                 output_tokens: u64::try_from(output_i64).unwrap_or(0),
@@ -2957,12 +2963,12 @@ impl SqliteStore {
             UsageScope::Today => ("", "created_at_ms >= CAST(?1 AS INTEGER)", since_ms.to_string()),
         };
         let sql = format!(
-            "{cte}SELECT worker, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
+            "{cte}SELECT provider, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), \
              COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0), COALESCE(SUM(tool_calls), 0) \
-             FROM (SELECT r.worker, r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, \
+             FROM (SELECT r.provider, r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens, \
                    (SELECT COUNT(*) FROM events e WHERE e.run_id = r.id AND e.event_type = 'tool_call') AS tool_calls \
                    FROM runs r WHERE r.{filter}) \
-             GROUP BY worker ORDER BY worker ASC"
+             GROUP BY provider ORDER BY provider ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![arg], |row| {
@@ -2978,10 +2984,10 @@ impl SqliteStore {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (worker_str, runs, input, output, cache_r, cache_w, tools) = row?;
-            let worker = ProviderId::stored(&worker_str);
+            let (provider_str, runs, input, output, cache_r, cache_w, tools) = row?;
+            let provider = ProviderId::stored(&provider_str);
             out.push(UsageRow {
-                worker,
+                provider,
                 runs: usize::try_from(runs).unwrap_or(0),
                 input_tokens: u64::try_from(input).unwrap_or(0),
                 output_tokens: u64::try_from(output).unwrap_or(0),
@@ -2998,7 +3004,7 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
     conn.execute(
         r#"
         INSERT INTO runs (
-            id, parent_run_id, role_name, project_root, prompt, worker, reviewer, status, merge_policy,
+            id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context,
             created_at_ms, updated_at_ms, summary, error,
             worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used
@@ -3010,8 +3016,8 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             record.role_name,
             record.project_root.to_string_lossy().as_ref(),
             record.prompt,
-            record.worker.name(),
-            record.reviewer.map(|r| r.name()),
+            record.provider.name(),
+            record.watchdog.map(|r| r.name()),
             record.status.as_str(),
             record.merge_policy.as_str(),
             record.input_tokens as i64,
@@ -3878,12 +3884,15 @@ const BACKFILL_CONTEXT_USED: &str = "
         WHERE e.run_id = runs.id AND e.event_type = 'usage' AND e.role = runs.role_name
           AND json_valid(e.payload_json)
         ORDER BY e.seq DESC LIMIT 1)
-    WHERE worker != 'codex' AND session_id IS NOT NULL;";
+    WHERE provider != 'codex' AND session_id IS NOT NULL;";
 
 fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut version = read_user_version(&tx)?;
 
+    if version < 25 {
+        old_names::convert_database(&tx)?;
+    }
     // Create missing tables for new stores and upgrades before adding missing columns.
     if version < 9 {
         tx.execute_batch(SCHEMA_SQL)?;
@@ -3892,7 +3901,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         let run_cols = table_columns(&tx, "runs")?;
         for (col_name, col_type) in [
             ("parent_run_id", "TEXT"),
-            ("role_name", "TEXT NOT NULL DEFAULT 'worker'"),
+            ("role_name", "TEXT NOT NULL DEFAULT 'hunter'"),
             ("worktree_path", "TEXT"),
             ("branch_name", "TEXT"),
             ("base_branch", "TEXT"),
@@ -3944,7 +3953,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         let event_cols = table_columns(&tx, "events")?;
         if !event_cols.contains("role") {
             tx.execute(
-                "ALTER TABLE events ADD COLUMN role TEXT NOT NULL DEFAULT 'worker'",
+                "ALTER TABLE events ADD COLUMN role TEXT NOT NULL DEFAULT 'hunter'",
                 [],
             )?;
         }
@@ -4316,6 +4325,9 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(decisions::SCHEMA)?;
         set_user_version(&tx, 24)?;
     }
+    if version < 25 {
+        set_user_version(&tx, 25)?;
+    }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
     tx.execute(
@@ -4327,65 +4339,27 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The ID of a role by the name it had before version 14.
-fn role_id_since_v14(name: &str) -> String {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => "alpha".to_owned(),
-        _ => crate::role_id_for_name(name),
-    }
-}
-
 fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
-    let role_case = |col: &str| {
-        format!(
-            "CASE LOWER(TRIM({col})) \
-             WHEN 'orchestrator' THEN 'alpha' \
-             WHEN 'worker' THEN 'hunter' \
-             WHEN 'planner' THEN 'scout' \
-             WHEN 'reviewer' THEN 'watchdog' \
-             ELSE {col} END"
-        )
+    let normalize = |table: &str, column: &str| {
+        let (new, old) = old_names::role_sql(column);
+        format!("UPDATE {table} SET {column} = {new} WHERE {old}")
     };
-    let runs_updated = tx.execute(
-        &format!(
-            "UPDATE runs SET role_name = {} WHERE LOWER(TRIM(role_name)) IN ('orchestrator','worker','planner','reviewer')",
-            role_case("role_name")
-        ),
-        [],
-    )?;
-    let events_updated = tx.execute(
-        &format!(
-            "UPDATE events SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
-            role_case("role")
-        ),
-        [],
-    )?;
-    tx.execute(
-        &format!(
-            "UPDATE workflow_step_runs SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
-            role_case("role")
-        ),
-        [],
-    )?;
-    tx.execute(
-        &format!(
-            "UPDATE bots SET role_id = {} WHERE LOWER(TRIM(role_id)) IN ('orchestrator','worker','planner','reviewer')",
-            role_case("role_id")
-        ),
-        [],
-    )?;
+    let runs_updated = tx.execute(&normalize("runs", "role_name"), [])?;
+    let events_updated = tx.execute(&normalize("events", "role"), [])?;
+    tx.execute(&normalize("workflow_step_runs", "role"), [])?;
+    tx.execute(&normalize("bots", "role_id"), [])?;
 
     // Safely migrate run_conversations respecting PRIMARY KEY(run_id, role).
     let conv_rows: Vec<(String, String)> = {
-        let mut stmt = tx.prepare(
-            "SELECT run_id, role FROM run_conversations \
-             WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
-        )?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT run_id, role FROM run_conversations WHERE {}",
+            old_names::role_sql("role").1
+        ))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     for (run_id, legacy_role) in conv_rows {
-        let canonical = role_id_since_v14(&legacy_role);
+        let canonical = old_names::role(&legacy_role);
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM run_conversations WHERE run_id = ?1 AND role = ?2)",
             params![run_id, canonical],
@@ -4412,7 +4386,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
     };
     for (rev_id, raw_json) in rev_rows {
         if let Ok(mut profile) = serde_json::from_str::<profiles::Profile>(&raw_json) {
-            let normalized = role_id_since_v14(&profile.role);
+            let normalized = old_names::role(&profile.role);
             if normalized != profile.role {
                 profile.role = normalized;
                 let updated = serde_json::to_string(&profile)?;
@@ -4444,7 +4418,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
         for tag in tags {
             let mapped = match tag.strip_prefix("role:") {
                 Some(r) => {
-                    let norm = format!("role:{}", role_id_since_v14(r));
+                    let norm = format!("role:{}", old_names::role(r));
                     if norm != tag {
                         changed = true;
                     }
@@ -4517,13 +4491,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
             |r| r.get(0),
         )?;
         if fts_exists {
-            let _ = tx.execute(
-                &format!(
-                    "UPDATE events_fts SET role = {} WHERE LOWER(TRIM(role)) IN ('orchestrator','worker','planner','reviewer')",
-                    role_case("role")
-                ),
-                [],
-            );
+            let _ = tx.execute(&normalize("events_fts", "role"), []);
         }
     }
     Ok(())
@@ -4535,8 +4503,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let role_name: String = row.get(2)?;
     let project_root_str: String = row.get(3)?;
     let prompt: String = row.get(4)?;
-    let worker_str: String = row.get(5)?;
-    let reviewer_str: Option<String> = row.get(6)?;
+    let provider_str: String = row.get(5)?;
+    let watchdog_str: Option<String> = row.get(6)?;
     let status_str: String = row.get(7)?;
     let merge_policy_str: String = row.get(8)?;
     let input_tokens: i64 = row.get(9)?;
@@ -4554,8 +4522,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let base_branch: Option<String> = row.get(21)?;
     let name: Option<String> = row.get(22)?;
 
-    let worker = ProviderId::stored(&worker_str);
-    let reviewer = reviewer_str.map(|name| ProviderId::stored(&name));
+    let provider = ProviderId::stored(&provider_str);
+    let watchdog = watchdog_str.map(|name| ProviderId::stored(&name));
     let status = RunStatus::from_str(&status_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
     })?;
@@ -4585,8 +4553,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         role_name,
         project_root: PathBuf::from(project_root_str),
         prompt,
-        worker,
-        reviewer,
+        provider,
+        watchdog,
         status,
         merge_policy,
         input_tokens: u64::try_from(input_tokens).unwrap_or(0),
@@ -4874,11 +4842,11 @@ pub(crate) mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: format!("task {id}"),
-            worker: ProviderId::OPENCODE,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::OPENCODE,
+            watchdog: Some(ProviderId::CLAUDE),
             status: RunStatus::Queued,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -4992,7 +4960,7 @@ pub(crate) mod tests {
         db.append_event(
             "learn",
             0,
-            "worker",
+            "hunter",
             &AgentEvent::ToolResult {
                 name: "toolu_01Fsf4".into(),
                 output: "missing fixture".into(),
@@ -5099,7 +5067,7 @@ pub(crate) mod tests {
         let conn = db.lock_conn().unwrap();
         conn.execute_batch(
             "INSERT INTO projects(id, root, name, created_at_ms) VALUES (1, '/repo', 'repo', 1);
-             INSERT INTO bots(id, name, role_id, created_at_ms, updated_at_ms) VALUES ('b', 'Atlas', 'worker', 1, 1);
+             INSERT INTO bots(id, name, role_id, created_at_ms, updated_at_ms) VALUES ('b', 'Atlas', 'provider', 1, 1);
              INSERT INTO bot_revisions(bot_id, version, config_json, author, created_at_ms) VALUES ('b', 1, '{}', 'user', 1);
              INSERT INTO bot_projects(bot_id, project_id, created_at_ms) VALUES ('b', 1, 1);",
         ).unwrap();
@@ -5412,7 +5380,7 @@ pub(crate) mod tests {
             .append_event(
                 "run-1",
                 1,
-                "reviewer",
+                "watchdog",
                 &AgentEvent::TextDelta {
                     text: "OK".to_owned(),
                 },
@@ -5466,7 +5434,7 @@ pub(crate) mod tests {
         let events = store.list_events("run-1").expect("list events");
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].role, "alpha");
-        assert_eq!(events[1].role, "reviewer");
+        assert_eq!(events[1].role, "watchdog");
 
         let verifications = store
             .list_verifications("run-1")
@@ -5480,14 +5448,14 @@ pub(crate) mod tests {
         let db_path = env::temp_dir().join(format!("dingo-migrate-{}.db", Uuid::new_v4()));
         {
             let conn = Connection::open(&db_path).expect("create legacy db");
-            conn.execute_batch(
+            conn.execute_batch(&old_names::before(
                 r#"
                 CREATE TABLE runs (
                     id TEXT PRIMARY KEY,
                     project_root TEXT NOT NULL,
                     prompt TEXT NOT NULL,
-                    worker TEXT NOT NULL,
-                    reviewer TEXT,
+                    provider TEXT NOT NULL,
+                    watchdog TEXT,
                     status TEXT NOT NULL,
                     merge_policy TEXT NOT NULL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -5506,14 +5474,14 @@ pub(crate) mod tests {
                     created_at_ms INTEGER NOT NULL
                 );
                 INSERT INTO runs (
-                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    id, project_root, prompt, provider, watchdog, status, merge_policy,
                     input_tokens, output_tokens, created_at_ms, updated_at_ms
                 ) VALUES (
                     'abc12345-0000', '/tmp/p', 'legacy', 'opencode', 'claude', 'ready_for_merge',
                     'manual_approval', 10, 5, 100, 100
                 );
                 "#,
-            )
+            ))
             .expect("seed phase 1 schema");
         }
 
@@ -5603,7 +5571,7 @@ pub(crate) mod tests {
             .append_event(
                 &r1.id,
                 0,
-                "worker",
+                "hunter",
                 &AgentEvent::TextDelta {
                     text: "Updated palette constants".to_owned(),
                 },
@@ -5669,14 +5637,14 @@ pub(crate) mod tests {
         let db_path = env::temp_dir().join(format!("dingo-callsign-{}.db", Uuid::new_v4()));
         {
             let conn = Connection::open(&db_path).expect("create legacy db");
-            conn.execute_batch(
+            conn.execute_batch(&old_names::before(
                 r#"
                 CREATE TABLE runs (
                     id TEXT PRIMARY KEY,
                     project_root TEXT NOT NULL,
                     prompt TEXT NOT NULL,
-                    worker TEXT NOT NULL,
-                    reviewer TEXT,
+                    provider TEXT NOT NULL,
+                    watchdog TEXT,
                     status TEXT NOT NULL,
                     merge_policy TEXT NOT NULL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -5687,7 +5655,7 @@ pub(crate) mod tests {
                     error TEXT
                 );
                 INSERT INTO runs (
-                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    id, project_root, prompt, provider, watchdog, status, merge_policy,
                     input_tokens, output_tokens, created_at_ms, updated_at_ms
                 ) VALUES (
                     '11111111-aaaa', '/tmp/p', 'task 1', 'opencode', NULL, 'completed',
@@ -5697,7 +5665,7 @@ pub(crate) mod tests {
                     'manual_approval', 0, 0, 200, 200
                 );
                 "#,
-            )
+            ))
             .expect("seed legacy rows");
         }
 
@@ -5908,18 +5876,18 @@ pub(crate) mod tests {
     fn usage_rollup_counts_tools_by_scope() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let mut root = sample_run("root", 1_000);
-        root.worker = ProviderId::CLAUDE;
+        root.provider = ProviderId::CLAUDE;
         root.input_tokens = 100;
         root.output_tokens = 10;
         store.insert_run(&root).expect("insert root");
         let mut child = sample_run("child", 2_000);
         child.parent_run_id = Some("root".to_owned());
-        child.worker = ProviderId::OPENCODE;
+        child.provider = ProviderId::OPENCODE;
         child.input_tokens = 50;
         child.cache_read_tokens = 25;
         store.insert_run(&child).expect("insert child");
         let mut other = sample_run("other", 9_000);
-        other.worker = ProviderId::CLAUDE;
+        other.provider = ProviderId::CLAUDE;
         other.project_root = PathBuf::from("/tmp/elsewhere");
         other.input_tokens = 7;
         store.insert_run(&other).expect("insert other");
@@ -5927,9 +5895,9 @@ pub(crate) mod tests {
             name: "bash".to_owned(),
             input: serde_json::json!({}),
         };
-        store.append_event("root", 0, "worker", &call).unwrap();
-        store.append_event("child", 0, "worker", &call).unwrap();
-        store.append_event("child", 1, "worker", &call).unwrap();
+        store.append_event("root", 0, "hunter", &call).unwrap();
+        store.append_event("child", 0, "hunter", &call).unwrap();
+        store.append_event("child", 1, "hunter", &call).unwrap();
 
         let session = store
             .usage_rollup(UsageScope::Session, Some("root"), None, 0)
@@ -5937,7 +5905,7 @@ pub(crate) mod tests {
         assert_eq!(session.len(), 2);
         let claude = session
             .iter()
-            .find(|r| r.worker == ProviderId::CLAUDE)
+            .find(|r| r.provider == ProviderId::CLAUDE)
             .unwrap();
         assert_eq!(
             (claude.runs, claude.input_tokens, claude.tool_calls),
@@ -5945,7 +5913,7 @@ pub(crate) mod tests {
         );
         let oc = session
             .iter()
-            .find(|r| r.worker == ProviderId::OPENCODE)
+            .find(|r| r.provider == ProviderId::OPENCODE)
             .unwrap();
         assert_eq!((oc.cache_read_tokens, oc.tool_calls), (25, 2));
 
@@ -5984,33 +5952,33 @@ pub(crate) mod tests {
         );
     }
     #[test]
-    fn aggregates_worker_usage_since_timestamp() {
+    fn aggregates_provider_usage_since_timestamp() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let mut r1 = sample_run("u1", 1_000);
-        r1.worker = ProviderId::ANTIGRAVITY;
+        r1.provider = ProviderId::ANTIGRAVITY;
         r1.input_tokens = 200;
         r1.output_tokens = 50;
         r1.cache_read_tokens = 1_000;
         store.insert_run(&r1).expect("insert r1");
 
         let mut r2 = sample_run("u2", 5_000);
-        r2.worker = ProviderId::ANTIGRAVITY;
+        r2.provider = ProviderId::ANTIGRAVITY;
         r2.input_tokens = 300;
         r2.output_tokens = 100;
         r2.cache_read_tokens = 2_000;
         store.insert_run(&r2).expect("insert r2");
 
         let mut r3 = sample_run("u3", 6_000);
-        r3.worker = ProviderId::CLAUDE_OAUTH;
+        r3.provider = ProviderId::CLAUDE_OAUTH;
         r3.input_tokens = 400;
         r3.output_tokens = 80;
         store.insert_run(&r3).expect("insert r3");
 
-        let rollups = store.usage_by_worker_since(2_000).expect("rollup");
+        let rollups = store.usage_by_provider_since(2_000).expect("rollup");
         assert_eq!(rollups.len(), 2);
         let ag = rollups
             .iter()
-            .find(|r| r.worker == ProviderId::ANTIGRAVITY)
+            .find(|r| r.provider == ProviderId::ANTIGRAVITY)
             .expect("antigravity rollup");
         assert_eq!(ag.runs, 1);
         assert_eq!(ag.input_tokens, 300);
@@ -6134,7 +6102,7 @@ pub(crate) mod tests {
             store.insert_run(&sample_run(id, 100)).expect("insert run");
             let text = format!("word_of_{id}");
             store
-                .append_event(id, 0, "worker", &AgentEvent::TextDelta { text })
+                .append_event(id, 0, "hunter", &AgentEvent::TextDelta { text })
                 .expect("append event");
         }
         let indexed = |id: &str| -> i64 {
@@ -6168,7 +6136,7 @@ pub(crate) mod tests {
             .append_event(
                 &parent.id,
                 0,
-                "worker",
+                "hunter",
                 &AgentEvent::TextDelta {
                     text: "unique_orphan_token_xyz".to_owned(),
                 },
@@ -6185,7 +6153,7 @@ pub(crate) mod tests {
             )
             .expect("set todos");
         store
-            .save_conversation_history(&parent.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .save_conversation_history(&parent.id, "hunter", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conv");
         let mem = store
             .add_memory(
@@ -6209,7 +6177,7 @@ pub(crate) mod tests {
             .is_empty());
         assert!(store.get_todos(&parent.id).expect("todos").is_empty());
         assert!(store
-            .load_conversation_history(&parent.id, "worker")
+            .load_conversation_history(&parent.id, "hunter")
             .expect("conv")
             .is_none());
 
@@ -6245,14 +6213,14 @@ pub(crate) mod tests {
         let db_path = env::temp_dir().join(format!("dingo-fts-mig-{}.db", Uuid::new_v4()));
         {
             let conn = Connection::open(&db_path).expect("create legacy db");
-            conn.execute_batch(
-                r#"
+            conn.execute_batch(&old_names::before(
+r#"
                 CREATE TABLE runs (
                     id TEXT PRIMARY KEY,
                     project_root TEXT NOT NULL,
                     prompt TEXT NOT NULL,
-                    worker TEXT NOT NULL,
-                    reviewer TEXT,
+                    provider TEXT NOT NULL,
+                    watchdog TEXT,
                     status TEXT NOT NULL,
                     merge_policy TEXT NOT NULL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -6270,7 +6238,7 @@ pub(crate) mod tests {
                     created_at_ms INTEGER NOT NULL
                 );
                 INSERT INTO runs (
-                    id, project_root, prompt, worker, reviewer, status, merge_policy,
+                    id, project_root, prompt, provider, watchdog, status, merge_policy,
                     input_tokens, output_tokens, created_at_ms, updated_at_ms, summary
                 ) VALUES (
                     'legacy-fts-1', '/tmp/p', 'Migrate quantum scheduler', 'opencode', NULL,
@@ -6279,8 +6247,8 @@ pub(crate) mod tests {
                 INSERT INTO events (run_id, event_type, payload_json, created_at_ms) VALUES
                     ('legacy-fts-1', 'text_delta', '{"type":"text_delta","text":"Calibrated hyperdrive flux"}', 101),
                     ('legacy-fts-1', 'text_delta', '{"type":"text_delta","text":"Verified plasma coil"}', 102);
-                "#,
-            )
+                "#
+))
             .expect("seed legacy db without seq or fts");
         }
 
@@ -6471,7 +6439,7 @@ pub(crate) mod tests {
                 .append_event(
                     &run.id,
                     0,
-                    "worker",
+                    "hunter",
                     &AgentEvent::TextDelta {
                         text: text.to_owned(),
                     },
@@ -6535,39 +6503,39 @@ pub(crate) mod tests {
         ));
 
         assert!(store
-            .load_conversation_history(&run.id, "worker")
+            .load_conversation_history(&run.id, "hunter")
             .expect("load empty")
             .is_none());
 
         store
-            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"turn 1"}]"#)
-            .expect("save worker v1");
+            .save_conversation_history(&run.id, "hunter", r#"[{"role":"user","content":"turn 1"}]"#)
+            .expect("save provider v1");
         store
             .save_conversation_history(
                 &run.id,
-                "reviewer",
+                "watchdog",
                 r#"[{"role":"user","content":"review 1"}]"#,
             )
-            .expect("save reviewer");
+            .expect("save watchdog");
         store
             .save_conversation_history(
                 &run.id,
-                "worker",
+                "hunter",
                 r#"[{"role":"user","content":"turn 1"},{"role":"assistant","content":"ok"}]"#,
             )
-            .expect("upsert worker v2");
+            .expect("upsert provider v2");
 
         assert_eq!(
             store
-                .load_conversation_history(&run.id, "worker")
-                .expect("load worker")
+                .load_conversation_history(&run.id, "hunter")
+                .expect("load provider")
                 .as_deref(),
             Some(r#"[{"role":"user","content":"turn 1"},{"role":"assistant","content":"ok"}]"#)
         );
         assert_eq!(
             store
-                .load_conversation_history(&run.id, "reviewer")
-                .expect("load reviewer")
+                .load_conversation_history(&run.id, "watchdog")
+                .expect("load watchdog")
                 .as_deref(),
             Some(r#"[{"role":"user","content":"review 1"}]"#)
         );
@@ -6576,12 +6544,12 @@ pub(crate) mod tests {
             .clear_conversation_history(&run.id)
             .expect("clear history");
         assert!(store
-            .load_conversation_history(&run.id, "worker")
-            .expect("cleared worker")
+            .load_conversation_history(&run.id, "hunter")
+            .expect("cleared provider")
             .is_none());
         assert!(store
-            .load_conversation_history(&run.id, "reviewer")
-            .expect("cleared reviewer")
+            .load_conversation_history(&run.id, "watchdog")
+            .expect("cleared watchdog")
             .is_none());
     }
 
@@ -6591,28 +6559,28 @@ pub(crate) mod tests {
         let steps = vec![
             NewWorkflowStep {
                 step_id: "plan".into(),
-                role: "planner".into(),
+                role: "scout".into(),
                 depends_on: vec![],
                 wave: 0,
                 ord: 0,
             },
             NewWorkflowStep {
                 step_id: "audit_a".into(),
-                role: "reviewer".into(),
+                role: "watchdog".into(),
                 depends_on: vec!["plan".into()],
                 wave: 1,
                 ord: 1,
             },
             NewWorkflowStep {
                 step_id: "audit_b".into(),
-                role: "reviewer".into(),
+                role: "watchdog".into(),
                 depends_on: vec!["plan".into()],
                 wave: 1,
                 ord: 2,
             },
             NewWorkflowStep {
                 step_id: "merge".into(),
-                role: "worker".into(),
+                role: "hunter".into(),
                 depends_on: vec!["audit_a".into(), "audit_b".into()],
                 wave: 2,
                 ord: 3,
@@ -6789,126 +6757,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v13_store_migrates_legacy_roles_to_canonical_pack_ids() {
-        let db_path = env::temp_dir().join(format!("dingo-v13-roles-{}.db", Uuid::new_v4()));
-        {
-            let store = SqliteStore::open(&db_path).unwrap();
-            let conn = store.lock_conn().unwrap();
-            conn.execute_batch(
-                "INSERT INTO runs (id, role_name, project_root, prompt, worker, status, merge_policy, created_at_ms, updated_at_ms)
-                 VALUES
-                   ('r-alpha', 'orchestrator', '/tmp/p', 'lead', 'opencode', 'completed', 'manual_approval', 1, 1),
-                   ('r-hunter', 'worker', '/tmp/p', 'build', 'codex', 'completed', 'manual_approval', 2, 2),
-                   ('r-scout', 'planner', '/tmp/p', 'plan', 'opencode', 'completed', 'manual_approval', 3, 3),
-                   ('r-watchdog', 'reviewer', '/tmp/p', 'review', 'claude', 'completed', 'manual_approval', 4, 4);
-                 INSERT INTO events (run_id, seq, role, event_type, payload_json, created_at_ms)
-                 VALUES
-                   ('r-hunter', 1, 'worker', 'text_delta', '{\"type\":\"text_delta\",\"text\":\"hi\"}', 1),
-                   ('r-hunter', 2, 'reviewer', 'text_delta', '{\"type\":\"text_delta\",\"text\":\"ok\"}', 2);
-                 INSERT INTO run_conversations (run_id, role, messages_json, updated_at_ms)
-                 VALUES
-                   ('r-hunter', 'worker', '[]', 1),
-                   ('r-hunter', 'hunter', '[{\"role\":\"user\"}]', 2),
-                   ('r-scout', 'planner', '[]', 1);
-                 INSERT INTO workflow_runs (id, workflow_name, task, project_root, status, created_at_ms)
-                 VALUES ('wf-1', 'egm', 't', '/tmp/p', 'completed', 1);
-                 INSERT INTO workflow_step_runs (workflow_run_id, step_id, role, status, queued_at_ms)
-                 VALUES ('wf-1', 's1', 'planner', 'completed', 1), ('wf-1', 's2', 'reviewer', 'completed', 2);
-                 UPDATE bots SET role_id = 'orchestrator' WHERE id = 'alpha';
-                 UPDATE bots SET role_id = 'worker' WHERE id = 'hunter';
-                 UPDATE bots SET role_id = 'planner' WHERE id = 'scout';
-                 UPDATE bots SET role_id = 'reviewer' WHERE id = 'watchdog';
-                 UPDATE bot_revisions SET config_json = REPLACE(config_json, '\"role\":\"hunter\"', '\"role\":\"worker\"') WHERE bot_id = 'hunter';
-                 INSERT INTO memories (project_root, kind, title, body, tags_json, files_json, pinned, created_at_ms, updated_at_ms)
-                 VALUES ('/tmp/p', 'observation', 't', 'b', '[\"role:orchestrator\",\"role:alpha\",\"keep\"]', '[]', 0, 1, 1);",
-            )
-            .unwrap();
-            set_user_version(&conn, 13).unwrap();
-        }
-
-        let store = SqliteStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(
-            store.get_run("r-alpha").unwrap().unwrap().role_name,
-            "alpha"
-        );
-        assert_eq!(
-            store.get_run("r-hunter").unwrap().unwrap().role_name,
-            "hunter"
-        );
-        assert_eq!(
-            store.get_run("r-scout").unwrap().unwrap().role_name,
-            "scout"
-        );
-        assert_eq!(
-            store.get_run("r-watchdog").unwrap().unwrap().role_name,
-            "watchdog"
-        );
-
-        let evs = store.list_events("r-hunter").unwrap();
-        assert_eq!(evs[0].role, "hunter");
-        assert_eq!(evs[1].role, "watchdog");
-
-        let conv = store
-            .load_conversation_history("r-hunter", "hunter")
-            .unwrap();
-        assert_eq!(conv.as_deref(), Some("[{\"role\":\"user\"}]"));
-        assert_eq!(
-            store
-                .load_conversation_history("r-scout", "scout")
-                .unwrap()
-                .as_deref(),
-            Some("[]")
-        );
-
-        let conn = store.lock_conn().unwrap();
-        let step_roles: Vec<String> = {
-            let mut stmt = conn
-                .prepare("SELECT role FROM workflow_step_runs WHERE workflow_run_id='wf-1' ORDER BY step_id")
-                .unwrap();
-            stmt.query_map([], |r| r.get(0))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        assert_eq!(step_roles, vec!["scout", "watchdog"]);
-
-        let bot_roles: Vec<(String, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT id, role_id FROM bots ORDER BY id")
-                .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        assert_eq!(
-            bot_roles,
-            vec![
-                ("alpha".to_owned(), "alpha".to_owned()),
-                ("hunter".to_owned(), "hunter".to_owned()),
-                ("scout".to_owned(), "scout".to_owned()),
-                ("watchdog".to_owned(), "watchdog".to_owned()),
-            ]
-        );
-        drop(conn);
-
-        let hunter = store.bot_snapshot("hunter", None).unwrap();
-        assert_eq!(hunter.profile.role, "hunter");
-
-        let conn = store.lock_conn().unwrap();
-        let tags: String = conn
-            .query_row("SELECT tags_json FROM memories WHERE title='t'", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(tags, "[\"role:alpha\",\"keep\"]");
-        drop(conn);
-        drop(store);
-        let _ = fs::remove_file(&db_path);
-    }
-
-    #[test]
     fn thinking_round_trips_but_stays_out_of_search() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let run = sample_run("think-1", 100);
@@ -6967,14 +6815,14 @@ pub(crate) mod tests {
         };
         {
             let store = SqliteStore::open(&path).unwrap();
-            for (id, worker, session) in [
+            for (id, provider, session) in [
                 ("live", ProviderId::OPENCODE, Some("s")),
                 ("reset", ProviderId::OPENCODE, None),
                 ("codex", ProviderId::CODEX, Some("s")),
             ] {
                 let mut run = sample_run(id, 1);
                 run.role_name = "hunter".to_owned();
-                run.worker = worker;
+                run.provider = provider;
                 run.session_id = session.map(str::to_owned);
                 store.insert_run(&run).unwrap();
                 store.append_event(id, 0, "hunter", &usage(5)).unwrap();

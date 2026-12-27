@@ -104,7 +104,7 @@ impl SqliteStore {
         })
         .collect()
     }
-    // A user intervention invalidates the previous worker's next write, including late votes.
+    // A user intervention invalidates the previous agent's next write, including late votes.
     pub fn save_room(&self, room: &mut Room) -> Result<(), String> {
         let old = room.revision;
         room.revision += 1;

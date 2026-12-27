@@ -110,7 +110,7 @@ fn job_json(job: &Job, now: i64, refused: Option<&RefusedJob>) -> serde_json::Va
         "cron": job.cron,
         "prompt": job.prompt,
         "role": job.role,
-        "worker": job.worker,
+        "provider": job.provider,
         "next_run_utc": next,
         "refused": refused.map(|refused| serde_json::json!({
             "due": refused.due,
@@ -144,8 +144,8 @@ fn schedule_run_due(cwd: &Path, data_dir: &Path) -> Result<ExitCode, String> {
 }
 
 fn dispatch_job(cwd: &Path, data_dir: &Path, job: &Job) -> Result<(), String> {
-    let worker = job
-        .worker
+    let provider = job
+        .provider
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -158,7 +158,7 @@ fn dispatch_job(cwd: &Path, data_dir: &Path, job: &Job) -> Result<(), String> {
         data_dir,
         job.prompt.clone(),
         None,
-        worker,
+        provider,
         None,
         job.role.clone(),
         false,
@@ -183,13 +183,13 @@ mod tests {
             name: "hourly".to_owned(),
             cron: "0 * * * *".to_owned(),
             prompt: "tick".to_owned(),
-            role: Some("worker".to_owned()),
-            worker: Some("claude".to_owned()),
+            role: Some("hunter".to_owned()),
+            provider: Some("claude".to_owned()),
         };
         let value = job_json(&job, 100, None);
         assert_eq!(value["name"], "hourly");
         assert_eq!(value["cron"], "0 * * * *");
-        assert_eq!(value["worker"], "claude");
+        assert_eq!(value["provider"], "claude");
         // Next top-of-hour after second 100 is 3600.
         assert_eq!(value["next_run_utc"], "1970-01-01 01:00:00 UTC");
     }

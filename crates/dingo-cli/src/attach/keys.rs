@@ -691,7 +691,7 @@ fn submit(
             segment,
             selected.as_deref(),
             &state.project_root,
-            state.default_worker,
+            state.default_provider,
         );
         let stop = matches!(action, InputAction::Notice(_));
         state.prompt_send_failed = false;

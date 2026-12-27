@@ -791,19 +791,19 @@ fn setting_rows(
             .group("Safety")
             .open(Open::Permissions),
         PageRow::new(
-            "reviewer",
+            "watchdog",
             "Review by Watchdog",
-            "/reviewer on, off or a model",
+            "/watchdog on, off or a model",
         )
         .group("Safety")
-        .open(command("/reviewer ")),
+        .open(command("/watchdog ")),
     ];
     for role in ["alpha", "hunter", "scout", "watchdog"] {
         let route = &config["role_routing"][role];
-        let worker = string(route, "worker");
+        let provider = string(route, "provider");
         let model = string(route, "model");
         let effort = string(route, "effort");
-        let mut note = if model.is_empty() { worker } else { model };
+        let mut note = if model.is_empty() { provider } else { model };
         if !effort.is_empty() {
             note.push_str(&format!(", {effort}"));
         }

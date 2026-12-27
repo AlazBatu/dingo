@@ -1,4 +1,4 @@
-//! Tests that need the user's own settings or worker CLIs. Both come from the process
+//! Tests that need the user's own settings or agent CLIs. Both come from the process
 //! environment, so such a test runs again in a child process with a home of its own.
 
 use std::path::PathBuf;

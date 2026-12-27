@@ -97,8 +97,8 @@ pub struct SuiteReport {
 pub fn load_suite(path: &Path) -> Result<EvalSuite, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("cannot read eval suite {}: {e}", path.display()))?;
-    let suite: EvalSuite =
-        toml::from_str(&raw).map_err(|e| format!("invalid eval suite {}: {e}", path.display()))?;
+    let suite: EvalSuite = toml::from_str(&crate::store::old_names::settings(&raw))
+        .map_err(|e| format!("invalid eval suite {}: {e}", path.display()))?;
     if suite.cases.is_empty() {
         return Err(format!(
             "eval suite '{}' has no [[case]] entries",
@@ -264,7 +264,7 @@ impl CliAdapter for PromptStabilityProbeAdapter<'_> {
 pub fn run_suite_with_adapter(
     store: &SqliteStore,
     adapter: &dyn CliAdapter,
-    worker_kind: ProviderId,
+    provider_kind: ProviderId,
     project_root: &Path,
     data_dir: &Path,
     suite: &EvalSuite,
@@ -279,8 +279,8 @@ pub fn run_suite_with_adapter(
             parent_run_id: None,
             role_name: case.role.clone(),
             prompt: case.prompt.clone(),
-            worker: worker_kind,
-            reviewer: None,
+            provider: provider_kind,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: case.isolated,
             max_retries: 0,
@@ -290,7 +290,7 @@ pub fn run_suite_with_adapter(
                 .unwrap_or(80),
             verify: case.verify.clone().into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: load_role_permission_policy(project_root, data_dir, &case.role),
             approval_handler: None,
@@ -472,7 +472,7 @@ max_tokens = 10
         let case = EvalCase {
             name: "stable-prompt".to_owned(),
             prompt: "noop".to_owned(),
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             verify: Vec::new(),
             expect_status: Some("completed_or_ready".to_owned()),
             max_tool_calls: None,

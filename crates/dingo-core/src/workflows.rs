@@ -52,7 +52,7 @@ pub struct WorkflowStep {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     #[serde(default = "default_true")]
     pub no_review: bool,
     #[serde(default)]
@@ -114,8 +114,8 @@ pub enum WorkflowSeatAction {
 pub struct WorkflowSeatPreview {
     pub step_id: String,
     pub role: String,
-    pub requested_worker: ProviderId,
-    pub worker: ProviderId,
+    pub requested_provider: ProviderId,
+    pub provider: ProviderId,
     #[serde(default)]
     pub model: Option<String>,
     pub available: bool,
@@ -157,14 +157,13 @@ impl WorkflowPreflight {
     }
 
     pub(crate) fn configured_policy(&self, config: &ProjectConfig) -> WorkflowExecutionPolicy {
-        let mut policy = self.execution_policy(config.defaults.fallback_workers.clone());
+        let mut policy = self.execution_policy(config.defaults.fallback_providers.clone());
         for seat in &self.seats {
             let mut routes = config.defaults.approved_fallbacks(&seat.role);
             if seat.action == WorkflowSeatAction::Substitute {
-                if let Some(idx) = routes
-                    .iter()
-                    .position(|r| parse_worker_spec(r) == Some((seat.worker, seat.model.clone())))
-                {
+                if let Some(idx) = routes.iter().position(|r| {
+                    parse_provider_spec(r) == Some((seat.provider, seat.model.clone()))
+                }) {
                     routes.drain(..=idx);
                 }
             }
@@ -174,9 +173,9 @@ impl WorkflowPreflight {
     }
 
     /// Builds the execution policy applied by the workflow scheduler.
-    pub fn execution_policy(&self, fallback_workers: Vec<String>) -> WorkflowExecutionPolicy {
+    pub fn execution_policy(&self, fallback_providers: Vec<String>) -> WorkflowExecutionPolicy {
         let mut policy = WorkflowExecutionPolicy {
-            fallback_workers,
+            fallback_providers,
             ..WorkflowExecutionPolicy::default()
         };
         for seat in &self.seats {
@@ -190,8 +189,8 @@ impl WorkflowPreflight {
                 }
                 WorkflowSeatAction::Run | WorkflowSeatAction::Substitute => {
                     policy
-                        .step_workers
-                        .insert(seat.step_id.clone(), seat.worker);
+                        .step_providers
+                        .insert(seat.step_id.clone(), seat.provider);
                     policy
                         .step_models
                         .insert(seat.step_id.clone(), seat.model.clone());
@@ -202,15 +201,15 @@ impl WorkflowPreflight {
     }
 }
 
-/// Execution-time policy derived from preflight and `fallback_workers`.
+/// Execution-time policy derived from preflight and `fallback_providers`.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowExecutionPolicy {
-    /// Ordered fallback workers tried when a step fails with an auth/expired-provider error.
-    pub fallback_workers: Vec<String>,
+    /// Ordered fallback agents tried when a step fails with an auth/expired-provider error.
+    pub fallback_providers: Vec<String>,
     pub step_fallbacks: HashMap<String, Vec<String>>,
-    /// Effective worker per step (from routing and preflight substitutions).
-    pub step_workers: HashMap<String, ProviderId>,
-    /// Effective model per step (including explicit `worker:model` fallback entries).
+    /// Effective agent per step (from routing and preflight substitutions).
+    pub step_providers: HashMap<String, ProviderId>,
+    /// Effective model per step (including explicit `provider:model` fallback entries).
     pub step_models: HashMap<String, Option<String>>,
     /// Steps skipped before execution, mapped to their reason.
     pub skip_steps: HashMap<String, String>,
@@ -223,7 +222,7 @@ impl WorkflowExecutionPolicy {
     fn fallbacks(&self, step: &WorkflowStep) -> &[String] {
         self.step_fallbacks
             .get(&step.id)
-            .unwrap_or(&self.fallback_workers)
+            .unwrap_or(&self.fallback_providers)
     }
 }
 
@@ -283,7 +282,7 @@ fn council() -> WorkflowSpec {
                 "Propose an independent solution emphasizing {focus}. Include evidence, tradeoffs and tests. Do not edit files. Task: {{task}}"
             ),
             depends_on: vec![],
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: true,
         });
@@ -300,7 +299,7 @@ fn council() -> WorkflowSpec {
                 .filter(|(peer, _)| *peer != id)
                 .map(|(peer, _)| peer.to_string())
                 .collect(),
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: true,
         });
@@ -310,7 +309,7 @@ fn council() -> WorkflowSpec {
         role: "scout".into(),
         prompt_template: "Summarize peer scores per candidate and flag missing votes. Recommend one proposal, explain disagreements and integrate useful alternatives. Do not edit files. Task: {task}\n{prev_outputs}".into(),
         depends_on: steps.iter().map(|s| s.id.clone()).collect(),
-        worker: None,
+        provider: None,
         no_review: true,
         isolated: true,
     });
@@ -321,7 +320,7 @@ fn council() -> WorkflowSpec {
     }
 }
 
-/// Parallel read-only specialist reviewers feeding one consolidated verdict.
+/// Parallel read-only specialist Watchdogs feeding one consolidated verdict.
 fn review_panel() -> WorkflowSpec {
     let lenses = [
         (
@@ -346,7 +345,7 @@ fn review_panel() -> WorkflowSpec {
                 "Perform a focused read-only code review strictly through the lens of {focus}. Report only concrete file:line findings with severity and minimal fix. Do not edit files.\n\nReview target:\n{{task}}"
             ),
             depends_on: Vec::new(),
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: false,
         })
@@ -356,7 +355,7 @@ fn review_panel() -> WorkflowSpec {
         role: "watchdog".into(),
         prompt_template: "Synthesize the three specialist reviews below. Deduplicate overlapping findings, rank blocking issues first, and drop weak nitpicks. Do not edit files.\n\nReview target:\n{task}\n\n{prev_outputs}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".into(),
         depends_on: lenses.iter().map(|(id, _)| (*id).into()).collect(),
-        worker: None,
+        provider: None,
         no_review: true,
         isolated: false,
     });
@@ -367,7 +366,7 @@ fn review_panel() -> WorkflowSpec {
     }
 }
 
-/// Three isolated worker candidates compete in parallel worktrees, then a read-only judge picks the winner.
+/// Three isolated agent candidates compete in parallel worktrees, then a read-only judge picks the winner.
 fn best_of_n() -> WorkflowSpec {
     let candidates = [
         ("cand_a", "minimal diff and simplicity"),
@@ -383,7 +382,7 @@ fn best_of_n() -> WorkflowSpec {
                 "Implement the requested change independently in your isolated worktree, prioritizing {focus}. Run the relevant tests and report exact verification results.\n\nTask:\n{{task}}"
             ),
             depends_on: Vec::new(),
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: true,
         })
@@ -393,7 +392,7 @@ fn best_of_n() -> WorkflowSpec {
         role: "watchdog".into(),
         prompt_template: "Compare the three isolated candidate implementations below using their diffs, verification results, and adherence to the task. Pick the single best candidate branch to merge, explain why it beats the other two, and note any follow-up fixes needed. Do not edit files.\n\nTask:\n{task}\n\n{prev_outputs}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".into(),
         depends_on: candidates.iter().map(|(id, _)| (*id).into()).collect(),
-        worker: None,
+        provider: None,
         no_review: true,
         isolated: false,
     });
@@ -404,35 +403,35 @@ fn best_of_n() -> WorkflowSpec {
     }
 }
 
-/// Parses one `fallback_workers` entry (`"worker"` or `"worker:model"`).
-fn parse_worker_spec(raw: &str) -> Option<(ProviderId, Option<String>)> {
+/// Parses one `fallback_providers` entry (`"agent"` or `"provider:model"`).
+fn parse_provider_spec(raw: &str) -> Option<(ProviderId, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let (worker, model) = match trimmed.split_once(':') {
+    let (provider, model) = match trimmed.split_once(':') {
         Some((w, m)) => {
             let m = m.trim();
             (w.trim(), (!m.is_empty()).then(|| m.to_owned()))
         }
         None => (trimmed, None),
     };
-    let kind = worker.parse::<ProviderId>().ok()?;
+    let kind = provider.parse::<ProviderId>().ok()?;
     Some((kind, model))
 }
 
 /// Distributes `council` seats (`a`/`b`/`c` and `vote_a`/`vote_b`/`vote_c`) across distinct
-/// configured backends when the step has no explicit `worker` override, honoring role routing
+/// configured backends when the step has no explicit `provider` override, honoring role routing
 /// overrides (for example persisted `role-routing.json` entries) and role markdown files.
-pub fn resolve_council_step_worker_with_routing(
+pub fn resolve_council_step_provider_with_routing(
     spec_name: &str,
     step: &WorkflowStep,
     config: &ProjectConfig,
     project_root: &Path,
     role_overrides: &HashMap<String, RoleModelConfig>,
 ) -> Option<ProviderId> {
-    if step.worker.is_some() {
-        return step.worker;
+    if step.provider.is_some() {
+        return step.provider;
     }
     if spec_name != "council" {
         return None;
@@ -450,8 +449,8 @@ pub fn resolve_council_step_worker_with_routing(
         }
     };
     push_unique(resolve_role_with_overrides(config, project_root, role_overrides, "scout").0);
-    push_unique(config.defaults.worker());
-    push_unique(config.defaults.reviewer());
+    push_unique(config.defaults.provider());
+    push_unique(config.defaults.watchdog());
     let mut role_names: std::collections::BTreeSet<String> = config.roles.keys().cloned().collect();
     role_names.extend(role_overrides.keys().map(|k| k.to_ascii_lowercase()));
     for name in role_names {
@@ -464,12 +463,12 @@ pub fn resolve_council_step_worker_with_routing(
 }
 
 /// Backwards-compatible council resolver for callers without project/override context.
-pub fn resolve_council_step_worker(
+pub fn resolve_council_step_provider(
     spec_name: &str,
     step: &WorkflowStep,
     config: &ProjectConfig,
 ) -> Option<ProviderId> {
-    resolve_council_step_worker_with_routing(
+    resolve_council_step_provider_with_routing(
         spec_name,
         step,
         config,
@@ -478,24 +477,24 @@ pub fn resolve_council_step_worker(
     )
 }
 
-/// Resolves the effective `(worker, model)` for any workflow step, applying council seat
+/// Resolves the effective `(agent, model)` for any workflow step, applying council seat
 /// distribution and role routing overrides.
-pub fn resolve_workflow_step_worker(
+pub fn resolve_workflow_step_provider(
     spec_name: &str,
     step: &WorkflowStep,
     config: &ProjectConfig,
     project_root: &Path,
     role_overrides: &HashMap<String, RoleModelConfig>,
 ) -> (ProviderId, Option<String>) {
-    let (role_worker, role_model) =
+    let (role_provider, role_model) =
         resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
-    if let Some(explicit) = step.worker {
+    if let Some(explicit) = step.provider {
         return (
             explicit,
-            (explicit == role_worker).then_some(role_model).flatten(),
+            (explicit == role_provider).then_some(role_model).flatten(),
         );
     }
-    if let Some(seat_worker) = resolve_council_step_worker_with_routing(
+    if let Some(seat_provider) = resolve_council_step_provider_with_routing(
         spec_name,
         step,
         config,
@@ -503,15 +502,17 @@ pub fn resolve_workflow_step_worker(
         role_overrides,
     ) {
         return (
-            seat_worker,
-            (seat_worker == role_worker).then_some(role_model).flatten(),
+            seat_provider,
+            (seat_provider == role_provider)
+                .then_some(role_model)
+                .flatten(),
         );
     }
-    (role_worker, role_model)
+    (role_provider, role_model)
 }
 
 /// Plans seats for `spec` using live provider availability: unavailable providers are substituted
-/// with an available configured fallback worker, or skipped (with dependents blocked).
+/// with an available configured fallback agent, or skipped (with dependents blocked).
 pub fn preflight_workflow<F>(
     config: &ProjectConfig,
     project_root: &Path,
@@ -581,15 +582,15 @@ fn preflight_with_routes(
     let mut seats: Vec<WorkflowSeatPreview> = Vec::with_capacity(spec.steps.len());
     let mut warnings: Vec<String> = Vec::new();
     for step in &spec.steps {
-        let (requested_worker, requested_model) =
-            resolve_workflow_step_worker(&spec.name, step, config, project_root, role_overrides);
-        let state = probe_cached(requested_worker, requested_model.as_deref());
+        let (requested_provider, requested_model) =
+            resolve_workflow_step_provider(&spec.name, step, config, project_root, role_overrides);
+        let state = probe_cached(requested_provider, requested_model.as_deref());
         if state.available {
             seats.push(WorkflowSeatPreview {
                 step_id: step.id.clone(),
                 role: step.role.clone(),
-                requested_worker,
-                worker: requested_worker,
+                requested_provider,
+                provider: requested_provider,
                 model: requested_model,
                 available: true,
                 action: WorkflowSeatAction::Run,
@@ -602,10 +603,10 @@ fn preflight_with_routes(
 
         let mut replacement: Option<(ProviderId, Option<String>)> = None;
         for raw in &config.defaults.approved_fallbacks(&step.role) {
-            let Some((kind, explicit_model)) = parse_worker_spec(raw) else {
+            let Some((kind, explicit_model)) = parse_provider_spec(raw) else {
                 continue;
             };
-            if kind == requested_worker && explicit_model == requested_model {
+            if kind == requested_provider && explicit_model == requested_model {
                 continue;
             }
             if probe_cached(kind, explicit_model.as_deref()).available {
@@ -618,35 +619,35 @@ fn preflight_with_routes(
             Some(hint) => format!("{} ({hint})", state.status),
             None => state.status.clone(),
         };
-        if let Some((fallback_worker, fallback_model)) = replacement {
+        if let Some((fallback_provider, fallback_model)) = replacement {
             let warning = format!(
                 "step '{}': {} is unavailable — {detail}; substituting fallback backend {}",
-                step.id, requested_worker, fallback_worker
+                step.id, requested_provider, fallback_provider
             );
             warnings.push(warning.clone());
             seats.push(WorkflowSeatPreview {
                 step_id: step.id.clone(),
                 role: step.role.clone(),
-                requested_worker,
-                worker: fallback_worker,
+                requested_provider,
+                provider: fallback_provider,
                 model: fallback_model,
                 available: true,
                 action: WorkflowSeatAction::Substitute,
-                substituted_from: Some(requested_worker),
+                substituted_from: Some(requested_provider),
                 blocked_by: Vec::new(),
                 warning: Some(warning),
             });
         } else {
             let warning = format!(
                 "step '{}': {} is unavailable — {detail}; no configured fallback backend is available, step will be skipped",
-                step.id, requested_worker
+                step.id, requested_provider
             );
             warnings.push(warning.clone());
             seats.push(WorkflowSeatPreview {
                 step_id: step.id.clone(),
                 role: step.role.clone(),
-                requested_worker,
-                worker: requested_worker,
+                requested_provider,
+                provider: requested_provider,
                 model: requested_model,
                 available: false,
                 action: WorkflowSeatAction::Skip,
@@ -742,7 +743,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "scout".to_owned(),
                     prompt_template: "Acting as the Elephant architect, explore the codebase in read-only mode and produce a rigorous technical specification and concrete step-by-step plan (files, symbols, edge cases, verification) for:\n{task}".to_owned(),
                     depends_on: Vec::new(),
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -751,7 +752,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "watchdog".to_owned(),
                     prompt_template: "Acting as a fresh stateless Goldfish auditor with no conversation bias, stress-test this specification against the repository files for unstated assumptions, missing edge cases, or over-engineering.\n\nOriginal request: {task}\n\nSpecification:\n{dep.spec}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["spec".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -760,7 +761,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "hunter".to_owned(),
                     prompt_template: "Implement the requested task cleanly inside this session's worktree and verify all changes.\n\nOriginal request: {task}\n\nSpecification:\n{dep.spec}\n\nGoldfish audit notes:\n{dep.goldfish_review}".to_owned(),
                     depends_on: vec!["spec".to_owned(), "goldfish_review".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -769,7 +770,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "watchdog".to_owned(),
                     prompt_template: "Perform a fresh final code & regression review of the implemented changes before the user merges the session branch.\n\nOriginal request: {task}\n\nImplementation report:\n{dep.implement}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["implement".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -784,7 +785,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "scout".to_owned(),
                     prompt_template: "Create an actionable implementation plan (exact files, symbols, tests) for:\n{task}".to_owned(),
                     depends_on: Vec::new(),
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -793,7 +794,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "hunter".to_owned(),
                     prompt_template: "Execute this plan and verify with tests.\n\nTask: {task}\n\nPlan:\n{dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -802,7 +803,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     role: "watchdog".to_owned(),
                     prompt_template: "Review the diff and test output for regressions.\n\nTask: {task}\n\nBuild summary:\n{dep.build}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["build".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -968,7 +969,8 @@ fn collect_workflows_from_dir(
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(spec) = toml::from_str::<WorkflowSpec>(&raw) else {
+        let Ok(spec) = toml::from_str::<WorkflowSpec>(&crate::store::old_names::settings(&raw))
+        else {
             continue;
         };
         if validate_workflow(&spec).is_err() {
@@ -1114,7 +1116,7 @@ pub fn is_review_step(step: &WorkflowStep) -> bool {
     crate::role_id_for_name(&step.role) == "watchdog"
 }
 
-/// Parses a reviewer step's verdict, handling `VERDICT: APPROVE` / `APPROVED` and `VERDICT: REJECT` / `REJECTED`.
+/// Parses a Watchdog step's verdict, handling `VERDICT: APPROVE` / `APPROVED` and `VERDICT: REJECT` / `REJECTED`.
 pub fn parse_workflow_review_verdict(output: &str) -> ReviewVerdict {
     for raw_line in output.lines().rev() {
         let cleaned = raw_line
@@ -1516,12 +1518,12 @@ fn auth_failure_text(record: &RunRecord) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn next_auth_fallback_worker(
-    fallback_workers: &[String],
+fn next_auth_fallback_provider(
+    fallback_providers: &[String],
     attempted: &HashSet<(ProviderId, Option<String>)>,
 ) -> Option<(ProviderId, Option<String>)> {
-    for raw in fallback_workers {
-        let Some((kind, model)) = parse_worker_spec(raw) else {
+    for raw in fallback_providers {
+        let Some((kind, model)) = parse_provider_spec(raw) else {
             continue;
         };
         if !attempted.contains(&(kind, model.clone())) {
@@ -1536,14 +1538,14 @@ fn run_step_with_auth_fallback_model<F>(
     model: Option<String>,
     prompt: &str,
     parent: Option<String>,
-    fallback_workers: &[String],
+    fallback_providers: &[String],
     runner: &F,
 ) -> Result<RunRecord, String>
 where
     F: Fn(&WorkflowStep, Option<&str>, String, Option<String>) -> Result<RunRecord, String> + Sync,
 {
     let mut attempted = HashSet::new();
-    if let Some(kind) = step.worker {
+    if let Some(kind) = step.provider {
         attempted.insert((kind, model.clone()));
     }
     let mut active_step = step.clone();
@@ -1559,10 +1561,10 @@ where
             Ok(record) => {
                 if auth_failure_text(&record).is_some() {
                     if let Some((next, next_model)) =
-                        next_auth_fallback_worker(fallback_workers, &attempted)
+                        next_auth_fallback_provider(fallback_providers, &attempted)
                     {
                         attempted.insert((next, next_model.clone()));
-                        active_step.worker = Some(next);
+                        active_step.provider = Some(next);
                         active_model = next_model;
                         continue;
                     }
@@ -1572,10 +1574,10 @@ where
             Err(err) => {
                 if is_auth_failure_message(&err) {
                     if let Some((next, next_model)) =
-                        next_auth_fallback_worker(fallback_workers, &attempted)
+                        next_auth_fallback_provider(fallback_providers, &attempted)
                     {
                         attempted.insert((next, next_model.clone()));
-                        active_step.worker = Some(next);
+                        active_step.provider = Some(next);
                         active_model = next_model;
                         continue;
                     }
@@ -1590,7 +1592,7 @@ where
 ///
 /// Independent steps continue when a seat fails; only transitive dependents of failed or
 /// preflight-skipped steps are skipped. Failed steps with auth/expired-provider errors are
-/// retried on configured `fallback_workers` before failing.
+/// retried on configured `fallback_providers` before failing.
 pub fn execute_workflow_with_policy<F, H>(
     spec: &WorkflowSpec,
     task: &str,
@@ -1699,8 +1701,8 @@ where
             }
 
             let mut effective_step = step.clone();
-            if let Some(worker) = policy.step_workers.get(&step.id) {
-                effective_step.worker = Some(*worker);
+            if let Some(provider) = policy.step_providers.get(&step.id) {
+                effective_step.provider = Some(*provider);
             }
             if is_parallel_wave {
                 effective_step.isolated = true;
@@ -1957,13 +1959,13 @@ fn build_workflow_step_run_options(
     step_parent: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> (RunOptions, Option<String>, Option<Box<dyn CliAdapter>>) {
-    let (mut active_worker, mut active_model) =
+    let (mut active_provider, mut active_model) =
         resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
-    if let Some(override_w) = step.worker {
-        if override_w != active_worker {
+    if let Some(override_w) = step.provider {
+        if override_w != active_provider {
             active_model = None;
         }
-        active_worker = override_w;
+        active_provider = override_w;
     }
     if let Some(model) = model_override {
         let trimmed = model.trim();
@@ -1981,14 +1983,14 @@ fn build_workflow_step_run_options(
         step_policy.mode = PermissionMode::ReadOnly;
     }
 
-    let (rev_worker, rev_model) =
+    let (rev_provider, rev_model) =
         resolve_role_with_overrides(config, project_root, role_overrides, "watchdog");
     let skip_nested_review = review_step || step.no_review;
-    let reviewer_adapter = if skip_nested_review {
+    let watchdog_adapter = if skip_nested_review {
         None
     } else {
         Some(adapter_for_with_model_effort(
-            rev_worker,
+            rev_provider,
             rev_model.as_deref(),
             config.resolve_effort("watchdog"),
         ))
@@ -2007,11 +2009,11 @@ fn build_workflow_step_run_options(
         parent_run_id: step_parent,
         role_name: crate::role_id_for_name(&step.role),
         prompt,
-        worker: active_worker,
-        reviewer: if skip_nested_review {
+        provider: active_provider,
+        watchdog: if skip_nested_review {
             None
         } else {
-            Some(rev_worker)
+            Some(rev_provider)
         },
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: step.isolated,
@@ -2027,13 +2029,13 @@ fn build_workflow_step_run_options(
             config.verify.clone()
         },
         role_instructions: load_run_role_instructions(project_root, &step.role),
-        reviewer_instructions: load_role_instructions(project_root, "watchdog"),
+        watchdog_instructions: load_role_instructions(project_root, "watchdog"),
         cancel_flag,
         permission_policy: step_policy,
         approval_handler: None,
     };
 
-    (options, active_model, reviewer_adapter)
+    (options, active_model, watchdog_adapter)
 }
 
 /// Executes a workflow DAG directly in-process against `data_dir/state.db` (non-daemon path).
@@ -2100,9 +2102,9 @@ pub fn execute_workflow_direct_cancellable(
         &|step, model, prompt, step_parent| {
             let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
             let mut effective_step = step.clone();
-            if effective_step.worker.is_none() {
-                effective_step.worker = Some(
-                    resolve_workflow_step_worker(
+            if effective_step.provider.is_none() {
+                effective_step.provider = Some(
+                    resolve_workflow_step_provider(
                         &spec.name,
                         step,
                         &config,
@@ -2112,7 +2114,7 @@ pub fn execute_workflow_direct_cancellable(
                     .0,
                 );
             }
-            let (mut options, active_model, reviewer_adapter) = build_workflow_step_run_options(
+            let (mut options, active_model, watchdog_adapter) = build_workflow_step_run_options(
                 project_root,
                 data_dir,
                 &config,
@@ -2128,15 +2130,15 @@ pub fn execute_workflow_direct_cancellable(
                 options.permission_policy.mode = PermissionMode::ReadOnly;
                 options.verify = Default::default();
             }
-            let worker_adapter = adapter_for_with_model_effort(
-                options.worker,
+            let provider_adapter = adapter_for_with_model_effort(
+                options.provider,
                 active_model.as_deref(),
                 effort_for_role(&options.project_root, &options.role_name),
             );
             execute_run(
                 &store,
-                worker_adapter.as_ref(),
-                reviewer_adapter.as_deref(),
+                provider_adapter.as_ref(),
+                watchdog_adapter.as_deref(),
                 &options,
                 &mut |_| {},
             )
@@ -2380,14 +2382,14 @@ pub fn retry_workflow_step_with_runner<F>(
     completed_outputs: &HashMap<String, String>,
     completed_run_ids: &HashMap<String, String>,
     step_id: &str,
-    fallback_workers: &[String],
+    fallback_providers: &[String],
     runner: &F,
 ) -> Result<WorkflowRunResult, WorkflowError>
 where
     F: Fn(&WorkflowStep, String, Option<String>) -> Result<RunRecord, String> + Sync,
 {
     let policy = WorkflowExecutionPolicy {
-        fallback_workers: fallback_workers.to_vec(),
+        fallback_providers: fallback_providers.to_vec(),
         ..WorkflowExecutionPolicy::default()
     };
     retry_workflow_step_with_policy(
@@ -2467,8 +2469,8 @@ where
         )));
     }
     let mut effective_step = step;
-    if let Some(worker) = policy.step_workers.get(step_id) {
-        effective_step.worker = Some(*worker);
+    if let Some(provider) = policy.step_providers.get(step_id) {
+        effective_step.provider = Some(*provider);
     }
     let step_model = policy.step_models.get(step_id).cloned().unwrap_or(None);
     let deps: Vec<(String, String)> = effective_step
@@ -2673,9 +2675,9 @@ pub fn execute_retry_workflow_step_direct(
         &|step, model, prompt, step_parent| {
             let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
             let mut effective_step = step.clone();
-            if effective_step.worker.is_none() {
-                effective_step.worker = Some(
-                    resolve_workflow_step_worker(
+            if effective_step.provider.is_none() {
+                effective_step.provider = Some(
+                    resolve_workflow_step_provider(
                         &spec.name,
                         step,
                         &config,
@@ -2685,7 +2687,7 @@ pub fn execute_retry_workflow_step_direct(
                     .0,
                 );
             }
-            let (mut options, active_model, reviewer_adapter) = build_workflow_step_run_options(
+            let (mut options, active_model, watchdog_adapter) = build_workflow_step_run_options(
                 &ctx.project_root,
                 data_dir,
                 &config,
@@ -2701,15 +2703,15 @@ pub fn execute_retry_workflow_step_direct(
                 options.permission_policy.mode = PermissionMode::ReadOnly;
                 options.verify = Default::default();
             }
-            let worker_adapter = adapter_for_with_model_effort(
-                options.worker,
+            let provider_adapter = adapter_for_with_model_effort(
+                options.provider,
                 active_model.as_deref(),
                 effort_for_role(&options.project_root, &options.role_name),
             );
             execute_run(
                 &store,
-                worker_adapter.as_ref(),
-                reviewer_adapter.as_deref(),
+                provider_adapter.as_ref(),
+                watchdog_adapter.as_deref(),
                 &options,
                 &mut |_| {},
             )
@@ -2811,35 +2813,35 @@ mod tests {
         let pb_waves = topological_waves(&pb.steps).expect("plan-build waves");
         assert_eq!(pb_waves.len(), 3);
 
-        // Parallel fan-out wave check (two goldfish reviewers in wave 2).
+        // Parallel fan-out wave check (two goldfish Watchdogs in wave 2).
         let fanout = WorkflowSpec {
             name: "parallel-egm".to_owned(),
-            description: "Two parallel reviewers".to_owned(),
+            description: "Two parallel watchdogs".to_owned(),
             steps: vec![
                 WorkflowStep {
                     id: "spec".to_owned(),
                     role: "scout".to_owned(),
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "sec_audit".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "{dep.spec}".to_owned(),
                     depends_on: vec!["spec".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "edge_audit".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "{dep.spec}".to_owned(),
                     depends_on: vec!["spec".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2848,7 +2850,7 @@ mod tests {
                     role: "hunter".to_owned(),
                     prompt_template: "{prev_outputs}".to_owned(),
                     depends_on: vec!["sec_audit".to_owned(), "edge_audit".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2867,19 +2869,19 @@ mod tests {
             steps: vec![
                 WorkflowStep {
                     id: "a".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "a".to_owned(),
                     depends_on: vec!["b".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "b".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "b".to_owned(),
                     depends_on: vec!["a".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2895,10 +2897,10 @@ mod tests {
             description: "bad".to_owned(),
             steps: vec![WorkflowStep {
                 id: "a".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "a".to_owned(),
                 depends_on: vec!["nope".to_owned()],
-                worker: None,
+                provider: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -2919,10 +2921,10 @@ mod tests {
             description: "Global EGM override".to_owned(),
             steps: vec![WorkflowStep {
                 id: "only".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: None,
+                provider: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -2987,8 +2989,8 @@ mod tests {
             role_name: step.role.clone(),
             project_root: PathBuf::from("/tmp/p"),
             prompt,
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -3060,25 +3062,25 @@ mod tests {
                     role: "scout".to_owned(),
                     prompt_template: "Plan: {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "rev_a".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "Audit A on {dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "rev_b".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "Audit B on {dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3087,7 +3089,7 @@ mod tests {
                     role: "hunter".to_owned(),
                     prompt_template: "Build with {dep.rev_a} + {dep.rev_b}".to_owned(),
                     depends_on: vec!["rev_a".to_owned(), "rev_b".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3148,19 +3150,19 @@ mod tests {
             steps: vec![
                 WorkflowStep {
                     id: "first".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "First {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "second".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "Second {dep.first}".to_owned(),
                     depends_on: vec!["first".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3194,32 +3196,32 @@ mod tests {
     fn multi_dependency_preserves_chain_and_injects_isolated_branch_context() {
         let spec = WorkflowSpec {
             name: "multi-dep-branches".to_owned(),
-            description: "Two parallel workers then merge step".to_owned(),
+            description: "Two parallel providers then merge step".to_owned(),
             steps: vec![
                 WorkflowStep {
                     id: "w1".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "Part 1: {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "w2".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "Part 2: {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "merge".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "Combine {dep.w1} and {dep.w2}".to_owned(),
                     depends_on: vec!["w1".to_owned(), "w2".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3259,28 +3261,28 @@ mod tests {
             steps: vec![
                 WorkflowStep {
                     id: "ok_step".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "ok {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "boom_step".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "boom {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "after".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "after {prev_outputs}".to_owned(),
                     depends_on: vec!["ok_step".to_owned(), "boom_step".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3292,19 +3294,19 @@ mod tests {
 
         let err = execute_workflow_with_runner(&spec, "test", None, &|step, prompt, parent| {
             if step.id == "boom_step" {
-                panic!("simulated worker crash");
+                panic!("simulated provider crash");
             }
             if step.id == "after" {
                 after_flag.store(true, Ordering::Relaxed);
             }
             Ok(dummy_record(step, prompt, parent, "ok".to_owned()))
         })
-        .expect_err("panicking worker thread must convert to WorkflowError::StepFailed");
+        .expect_err("panicking provider thread must convert to WorkflowError::StepFailed");
 
         match err {
             WorkflowError::StepFailed { step, message } => {
                 assert_eq!(step, "boom_step");
-                assert!(message.contains("simulated worker crash"));
+                assert!(message.contains("simulated provider crash"));
             }
             other => panic!("expected StepFailed, got {other:?}"),
         }
@@ -3339,19 +3341,19 @@ mod tests {
             steps: vec![
                 WorkflowStep {
                     id: "audit".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "Review {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "deploy".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "Deploy {dep.audit}".to_owned(),
                     depends_on: vec!["audit".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3396,27 +3398,27 @@ mod tests {
             .contains("fix lock order"));
         assert!(
             !deploy_ran.load(Ordering::Relaxed),
-            "downstream deploy step must not execute after reviewer rejection"
+            "downstream deploy step must not execute after watchdog rejection"
         );
     }
 
     #[test]
-    fn reviewer_step_run_options_enforce_read_only_and_skip_verify() {
-        let dir = TempDirGuard::new("dingo-wf-reviewer-opts");
+    fn watchdog_step_run_options_enforce_read_only_and_skip_verify() {
+        let dir = TempDirGuard::new("dingo-wf-watchdog-opts");
         let mut config = ProjectConfig::default();
         config.verify.commands = vec!["cargo test".to_owned()];
         config.defaults.max_retries = 3;
-        config.defaults.reviewer = Some(ProviderId::CLAUDE);
+        config.defaults.watchdog = Some(ProviderId::CLAUDE);
 
         let policy = PermissionPolicy::default();
         assert_eq!(policy.mode, PermissionMode::Auto);
 
-        let reviewer_step = WorkflowStep {
+        let watchdog_step = WorkflowStep {
             id: "audit".to_owned(),
-            role: "reviewer".to_owned(),
+            role: "watchdog".to_owned(),
             prompt_template: "Audit {task}".to_owned(),
             depends_on: vec![],
-            worker: None,
+            provider: None,
             no_review: false,
             isolated: false,
         };
@@ -3426,7 +3428,7 @@ mod tests {
             &config,
             &HashMap::new(),
             &policy,
-            &reviewer_step,
+            &watchdog_step,
             None,
             "Audit".to_owned(),
             None,
@@ -3434,34 +3436,34 @@ mod tests {
         );
         assert_eq!(rev_opts.permission_policy.mode, PermissionMode::ReadOnly);
         assert!(rev_opts.verify.commands.is_empty());
-        assert!(rev_opts.reviewer.is_none());
+        assert!(rev_opts.watchdog.is_none());
         assert!(rev_adapter.is_none());
         assert_eq!(rev_opts.max_retries, 0);
 
-        let worker_step = WorkflowStep {
+        let provider_step = WorkflowStep {
             id: "build".to_owned(),
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             prompt_template: "Build {task}".to_owned(),
             depends_on: vec![],
-            worker: None,
+            provider: None,
             no_review: true,
             isolated: false,
         };
-        let (worker_opts, _, _) = build_workflow_step_run_options(
+        let (provider_opts, _, _) = build_workflow_step_run_options(
             &dir.0,
             &dir.0,
             &config,
             &HashMap::new(),
             &policy,
-            &worker_step,
+            &provider_step,
             None,
             "Build".to_owned(),
             None,
             None,
         );
-        assert_eq!(worker_opts.permission_policy.mode, PermissionMode::Auto);
-        assert_eq!(worker_opts.verify.commands, vec!["cargo test".to_owned()]);
-        assert_eq!(worker_opts.max_retries, 3);
+        assert_eq!(provider_opts.permission_policy.mode, PermissionMode::Auto);
+        assert_eq!(provider_opts.verify.commands, vec!["cargo test".to_owned()]);
+        assert_eq!(provider_opts.max_retries, 3);
     }
 
     #[test]
@@ -3566,30 +3568,30 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(ProviderId::CODEX);
-        cfg.defaults.reviewer = Some(ProviderId::CLAUDE);
-        cfg.defaults.fallback_workers = vec!["agy".to_owned()];
+        cfg.defaults.provider = Some(ProviderId::CODEX);
+        cfg.defaults.watchdog = Some(ProviderId::CLAUDE);
+        cfg.defaults.fallback_providers = vec!["agy".to_owned()];
         cfg.roles.insert(
-            "planner".into(),
+            "scout".into(),
             RoleModelConfig {
-                worker: Some(ProviderId::OPENCODE),
+                provider: Some(ProviderId::OPENCODE),
                 ..Default::default()
             },
         );
 
-        let a = resolve_council_step_worker("council", &council.steps[0], &cfg);
-        let b = resolve_council_step_worker("council", &council.steps[1], &cfg);
-        let c = resolve_council_step_worker("council", &council.steps[2], &cfg);
+        let a = resolve_council_step_provider("council", &council.steps[0], &cfg);
+        let b = resolve_council_step_provider("council", &council.steps[1], &cfg);
+        let c = resolve_council_step_provider("council", &council.steps[2], &cfg);
         assert!(![a, b, c].contains(&Some(ProviderId::AGY)));
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
 
-        // Explicit worker override on a step is always respected.
+        // Explicit agent override on a step is always respected.
         let mut pinned = council.steps[1].clone();
-        pinned.worker = Some(ProviderId::AGY);
+        pinned.provider = Some(ProviderId::AGY);
         assert_eq!(
-            resolve_council_step_worker("council", &pinned, &cfg),
+            resolve_council_step_provider("council", &pinned, &cfg),
             Some(ProviderId::AGY)
         );
     }
@@ -3601,42 +3603,42 @@ mod tests {
             .find(|w| w.name == "council")
             .expect("council");
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(ProviderId::CLAUDE);
-        cfg.defaults.reviewer = Some(ProviderId::CLAUDE);
+        cfg.defaults.provider = Some(ProviderId::CLAUDE);
+        cfg.defaults.watchdog = Some(ProviderId::CLAUDE);
 
         let mut overrides = HashMap::new();
         overrides.insert(
-            "planner".to_owned(),
+            "scout".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::OPENCODE),
-                model: Some("planner-model".to_owned()),
+                provider: Some(ProviderId::OPENCODE),
+                model: Some("scout-model".to_owned()),
                 effort: None,
             },
         );
         overrides.insert(
-            "worker".to_owned(),
+            "hunter".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::CODEX),
-                model: Some("worker-model".to_owned()),
+                provider: Some(ProviderId::CODEX),
+                model: Some("hunter-model".to_owned()),
                 effort: None,
             },
         );
 
-        let a = resolve_council_step_worker_with_routing(
+        let a = resolve_council_step_provider_with_routing(
             "council",
             &council.steps[0],
             &cfg,
             Path::new("."),
             &overrides,
         );
-        let b = resolve_council_step_worker_with_routing(
+        let b = resolve_council_step_provider_with_routing(
             "council",
             &council.steps[1],
             &cfg,
             Path::new("."),
             &overrides,
         );
-        let c = resolve_council_step_worker_with_routing(
+        let c = resolve_council_step_provider_with_routing(
             "council",
             &council.steps[2],
             &cfg,
@@ -3647,14 +3649,14 @@ mod tests {
         assert_eq!(b, Some(ProviderId::CLAUDE));
         assert_eq!(c, Some(ProviderId::CODEX));
 
-        let (worker, model) = resolve_workflow_step_worker(
+        let (provider, model) = resolve_workflow_step_provider(
             "egm",
             &WorkflowStep {
                 id: "implement".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: None,
+                provider: None,
                 no_review: true,
                 isolated: false,
             },
@@ -3662,8 +3664,8 @@ mod tests {
             Path::new("."),
             &overrides,
         );
-        assert_eq!(worker, ProviderId::CODEX);
-        assert_eq!(model.as_deref(), Some("worker-model"));
+        assert_eq!(provider, ProviderId::CODEX);
+        assert_eq!(model.as_deref(), Some("hunter-model"));
     }
 
     #[test]
@@ -3673,10 +3675,10 @@ mod tests {
             description: String::new(),
             steps: vec![WorkflowStep {
                 id: "code".into(),
-                role: "worker".into(),
+                role: "hunter".into(),
                 prompt_template: "{task}".into(),
                 depends_on: vec![],
-                worker: None,
+                provider: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -3684,16 +3686,16 @@ mod tests {
         let mut cfg = ProjectConfig::from_toml_str(
             r#"
             [defaults]
-            fallback_workers = ["claude"]
+            fallback_providers = ["claude"]
             [defaults.role_fallbacks]
             Hunter = ["openai:@local/backup", "openai:@second/last"]
         "#,
         )
         .unwrap();
         let overrides = HashMap::from([(
-            "worker".into(),
+            "hunter".into(),
             RoleModelConfig {
-                worker: Some(ProviderId::OPENAI),
+                provider: Some(ProviderId::OPENAI),
                 model: Some("@absent/one".into()),
                 effort: None,
             },
@@ -3717,23 +3719,23 @@ mod tests {
     }
 
     #[test]
-    fn preflight_substitutes_unavailable_provider_with_fallback_worker() {
+    fn preflight_substitutes_unavailable_provider_with_fallback_provider() {
         let spec = WorkflowSpec {
             name: "preflight-substitute".to_owned(),
             description: "single".to_owned(),
             steps: vec![WorkflowStep {
                 id: "plan".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: None,
+                provider: None,
                 no_review: true,
                 isolated: false,
             }],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(ProviderId::CLAUDE);
-        cfg.defaults.fallback_workers = vec!["opencode:fallback-model".to_owned()];
+        cfg.defaults.provider = Some(ProviderId::CLAUDE);
+        cfg.defaults.fallback_providers = vec!["opencode:fallback-model".to_owned()];
         let probe = |kind: ProviderId| match kind {
             ProviderId::CLAUDE => ProviderAuthState::unavailable(
                 ProviderId::CLAUDE,
@@ -3750,8 +3752,8 @@ mod tests {
         assert!(preflight.runnable);
         assert_eq!(preflight.warnings.len(), 1);
         let seat = preflight.seat("plan").expect("seat");
-        assert_eq!(seat.requested_worker, ProviderId::CLAUDE);
-        assert_eq!(seat.worker, ProviderId::OPENCODE);
+        assert_eq!(seat.requested_provider, ProviderId::CLAUDE);
+        assert_eq!(seat.provider, ProviderId::OPENCODE);
         assert_eq!(seat.model.as_deref(), Some("fallback-model"));
         assert_eq!(seat.action, WorkflowSeatAction::Substitute);
         assert_eq!(seat.substituted_from, Some(ProviderId::CLAUDE));
@@ -3760,8 +3762,11 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("loggedIn:false"));
-        let policy = preflight.execution_policy(cfg.defaults.fallback_workers.clone());
-        assert_eq!(policy.step_workers.get("plan"), Some(&ProviderId::OPENCODE));
+        let policy = preflight.execution_policy(cfg.defaults.fallback_providers.clone());
+        assert_eq!(
+            policy.step_providers.get("plan"),
+            Some(&ProviderId::OPENCODE)
+        );
         assert_eq!(
             policy.step_models.get("plan"),
             Some(&Some("fallback-model".to_owned()))
@@ -3779,7 +3784,7 @@ mod tests {
                     role: "claude_role".to_owned(),
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3788,7 +3793,7 @@ mod tests {
                     role: "opencode_role".to_owned(),
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3797,18 +3802,18 @@ mod tests {
                     role: "opencode_role".to_owned(),
                     prompt_template: "{dep.a}".to_owned(),
                     depends_on: vec!["a".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
             ],
         };
         let mut cfg = ProjectConfig::default();
-        cfg.defaults.worker = Some(ProviderId::OPENCODE);
+        cfg.defaults.provider = Some(ProviderId::OPENCODE);
         cfg.roles.insert(
             "claude_role".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 model: None,
                 effort: None,
             },
@@ -3816,7 +3821,7 @@ mod tests {
         cfg.roles.insert(
             "opencode_role".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::OPENCODE),
+                provider: Some(ProviderId::OPENCODE),
                 model: None,
                 effort: None,
             },
@@ -3845,11 +3850,11 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("blocked by skipped dependency"));
-        let policy = preflight.execution_policy(cfg.defaults.fallback_workers.clone());
+        let policy = preflight.execution_policy(cfg.defaults.fallback_providers.clone());
         assert!(policy.skip_steps.contains_key("a"));
         assert!(policy.skip_steps.contains_key("c"));
         assert!(!policy.skip_steps.contains_key("b"));
-        assert_eq!(policy.step_workers.get("b"), Some(&ProviderId::OPENCODE));
+        assert_eq!(policy.step_providers.get("b"), Some(&ProviderId::OPENCODE));
     }
 
     #[test]
@@ -3909,7 +3914,7 @@ mod tests {
                 let mut record = dummy_record(step, prompt, parent, format!("out-{}", step.id));
                 if step.id == "a" {
                     record.status = RunStatus::Failed;
-                    record.error = Some("planner failed".to_owned());
+                    record.error = Some("scout failed".to_owned());
                 }
                 Ok(record)
             },
@@ -3973,16 +3978,16 @@ mod tests {
     }
 
     #[test]
-    fn auth_failure_falls_back_to_configured_fallback_workers() {
+    fn auth_failure_falls_back_to_configured_fallback_providers() {
         let spec = WorkflowSpec {
             name: "auth-fallback".to_owned(),
             description: "auth fallback".to_owned(),
             steps: vec![WorkflowStep {
                 id: "plan".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 no_review: true,
                 isolated: false,
             }],
@@ -3994,13 +3999,13 @@ mod tests {
             None,
             None,
             &WorkflowExecutionPolicy {
-                fallback_workers: vec!["opencode".to_owned(), "codex".to_owned()],
+                fallback_providers: vec!["opencode".to_owned(), "codex".to_owned()],
                 ..WorkflowExecutionPolicy::default()
             },
             &|step, prompt, parent| {
-                calls.lock().unwrap().push(step.worker);
+                calls.lock().unwrap().push(step.provider);
                 let mut record = dummy_record(step, prompt, parent, "done".to_owned());
-                if step.worker == Some(ProviderId::CLAUDE) {
+                if step.provider == Some(ProviderId::CLAUDE) {
                     record.status = RunStatus::Failed;
                     record.summary = None;
                     record.error = Some("HTTP 401 Unauthorized: OAuth token expired".to_owned());
@@ -4030,7 +4035,7 @@ mod tests {
                     role: "scout".to_owned(),
                     prompt_template: "plan {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4039,16 +4044,16 @@ mod tests {
                     role: "hunter".to_owned(),
                     prompt_template: "build {dep.plan} {task}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "independent".to_owned(),
-                    role: "reviewer".to_owned(),
+                    role: "watchdog".to_owned(),
                     prompt_template: "audit {task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4110,7 +4115,7 @@ mod tests {
             );
         }
         for normal in [
-            "planner failed",
+            "scout failed",
             "verification failed: cargo test exited 1",
             "review rejected: missing null check",
         ] {
@@ -4131,19 +4136,19 @@ mod tests {
             steps: vec![
                 WorkflowStep {
                     id: "first".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
                 WorkflowStep {
                     id: "second".to_owned(),
-                    role: "worker".to_owned(),
+                    role: "hunter".to_owned(),
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
-                    worker: None,
+                    provider: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4215,16 +4220,16 @@ mod tests {
     }
 
     #[test]
-    fn auth_fallback_uses_explicit_model_from_fallback_worker_spec() {
+    fn auth_fallback_uses_explicit_model_from_fallback_provider_spec() {
         let spec = WorkflowSpec {
             name: "auth-fallback-model".to_owned(),
             description: "auth fallback model".to_owned(),
             steps: vec![WorkflowStep {
                 id: "plan".to_owned(),
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 no_review: true,
                 isolated: false,
             }],
@@ -4236,16 +4241,16 @@ mod tests {
             None,
             None,
             &WorkflowExecutionPolicy {
-                fallback_workers: vec!["opencode:fallback-model".to_owned()],
+                fallback_providers: vec!["opencode:fallback-model".to_owned()],
                 ..WorkflowExecutionPolicy::default()
             },
             &|step, model, prompt, parent| {
                 calls
                     .lock()
                     .unwrap()
-                    .push((step.worker, model.map(str::to_owned)));
+                    .push((step.provider, model.map(str::to_owned)));
                 let mut record = dummy_record(step, prompt, parent, "done".to_owned());
-                if step.worker == Some(ProviderId::CLAUDE) {
+                if step.provider == Some(ProviderId::CLAUDE) {
                     record.status = RunStatus::Failed;
                     record.summary = None;
                     record.error = Some("authentication_error: OAuth token has expired".to_owned());

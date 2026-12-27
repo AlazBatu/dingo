@@ -1,9 +1,9 @@
 //! Shows a file a session made or used, without the program that belongs to it.
 //!
 //! A damaged document can crash or stall its reader. So every document is converted by a
-//! short-lived `dingo preview-worker` process: at worst the preview fails, never Dingo.
+//! short-lived `dingo preview-helper` process: at worst the preview fails, never Dingo.
+mod helper;
 mod numfmt;
-mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -16,15 +16,15 @@ use dingo_core::process::{run_command_capture, RunCommandOptions};
 use dingo_core::store::{RunRecord, SqliteStore, StoredEvent};
 use serde_json::{json, Value};
 
-pub use worker::{limit_memory, run as run_worker};
+pub use helper::{limit_memory, run as run_helper};
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_WORKER_OUTPUT: usize = 48 * 1024 * 1024;
-const WORKER_TIME: Duration = Duration::from_secs(20);
+const MAX_HELPER_OUTPUT: usize = 48 * 1024 * 1024;
+const HELPER_TIME: Duration = Duration::from_secs(20);
 /// Megabytes a document may take while it is read.
-pub const WORKER_MEMORY_MB: u64 = 1024;
+pub const HELPER_MEMORY_MB: u64 = 1024;
 const MAX_LISTED_FILES: usize = 200;
 
 /// How a file is shown, told by its extension.
@@ -34,7 +34,7 @@ pub enum Kind {
     Media(&'static str),
     /// Read as text. The name says how the page lays it out.
     Text(&'static str),
-    /// Converted by the worker.
+    /// Converted by the helper.
     Document(&'static str),
 }
 
@@ -363,13 +363,13 @@ pub fn show(path: &Path, part: usize, from: usize) -> Result<Value, String> {
 
 fn convert(format: &str, path: &Path, part: usize, from: usize) -> Result<Value, String> {
     let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    cmd.arg("preview-worker")
+    cmd.arg("preview-helper")
         .args(["--part", &part.to_string(), "--from", &from.to_string()])
         .arg(format)
         .arg(path);
     let options = RunCommandOptions {
-        wall_timeout: Some(WORKER_TIME),
-        max_output_bytes: MAX_WORKER_OUTPUT,
+        wall_timeout: Some(HELPER_TIME),
+        max_output_bytes: MAX_HELPER_OUTPUT,
         ..Default::default()
     };
     let out = run_command_capture(cmd, &options, None).map_err(|e| e.to_string())?;
@@ -379,7 +379,7 @@ fn convert(format: &str, path: &Path, part: usize, from: usize) -> Result<Value,
     if out.stdout_truncated {
         return Err("This file has too much content to show.".into());
     }
-    if out.exit_code == Some(worker::OUT_OF_MEMORY) {
+    if out.exit_code == Some(helper::OUT_OF_MEMORY) {
         return Err("This file needs too much memory to show.".into());
     }
     if !out.success() {

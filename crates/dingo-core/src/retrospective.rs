@@ -472,7 +472,7 @@ fn build_summary(
     if is_succeeded && issues.is_empty() {
         let base = format!(
             "Run {display_name} ({}, {}) completed cleanly with zero errors or repeated tool calls.",
-            role, run.worker
+            role, run.provider
         );
         return match best_summary {
             Some(s) => clip_text(&format!("{base} Outcome: {s}"), MAX_SUMMARY_CHARS),
@@ -489,7 +489,7 @@ fn build_summary(
         let raw = format!(
             "Run {display_name} ({}, {}) succeeded after resolving {} issue(s) ({} tool failure(s), {} retry loop(s)).",
             role,
-            run.worker,
+            run.provider,
             issues.len(),
             failure_count,
             retry_count
@@ -502,7 +502,7 @@ fn build_summary(
     let raw = format!(
         "Run {display_name} ({}, {}) ended with status '{}' and {} issue(s). Root cause: {cause}",
         role,
-        run.worker,
+        run.provider,
         run.status.as_str(),
         issues.len()
     );
@@ -674,7 +674,7 @@ fn build_suggested_tags(
     if !role.is_empty() {
         tags.insert(format!("role:{role}"));
     }
-    tags.insert(format!("worker:{}", run.worker.name()));
+    tags.insert(format!("provider:{}", run.provider.name()));
 
     if is_succeeded && !issues.is_empty() {
         tags.insert("recovered".to_owned());
@@ -787,11 +787,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/dingo-repo"),
             prompt: "Implement retrospective analyzer".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 1200,
@@ -815,7 +815,7 @@ mod tests {
     fn ev(seq: i64, event: AgentEvent) -> StoredEvent {
         StoredEvent {
             seq,
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             event,
             created_at_ms: 1_000 + seq * 100,
         }

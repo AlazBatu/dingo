@@ -352,7 +352,7 @@ pub fn run_doctor(project_root: &Path, data_dir: &Path, daemon_is_older: bool) -
             status: DoctorStatus::Ok,
             detail: format!(
                 "backend={}, verify_commands={}, auto_compact={}%",
-                cfg.defaults.worker(),
+                cfg.defaults.provider(),
                 cfg.verify.commands.len(),
                 cfg.defaults.auto_compact_threshold_pct
             ),
