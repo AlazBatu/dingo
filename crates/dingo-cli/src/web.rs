@@ -689,8 +689,15 @@ fn handle_connection(
             respond_json(
                 &mut stream,
                 200,
-                &serde_json::json!({"available": engine.is_some(), "engine": engine}).to_string(),
+                &serde_json::json!({"available": engine.is_some(), "engine": engine, "can_quiet": dictation::CAN_QUIET}).to_string(),
             );
+        }
+        ("POST", Route::DictationQuiet) => {
+            let on = serde_json::from_str::<serde_json::Value>(&request.body)
+                .is_ok_and(|body| body["on"] == true);
+            let quiet = dictation::set_quiet(on);
+            let body = serde_json::json!({ "quiet": quiet }).to_string();
+            respond_json(&mut stream, 200, &body);
         }
         ("POST", Route::Dictation) => {
             let (status, body) = dictation::transcribe(&request.body_bytes);
@@ -1343,6 +1350,7 @@ enum Route {
     Attachments(String),
     MicScript,
     Dictation,
+    DictationQuiet,
     Tts,
     VoicePacks,
     VoicePackInstall,
@@ -1486,6 +1494,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
         Some(Route::WorkflowRetryStep)
     }),
     ("/api/dictation", |_| Some(Route::Dictation)),
+    ("/api/dictation/quiet", |_| Some(Route::DictationQuiet)),
     ("/api/tts", |_| Some(Route::Tts)),
     ("/api/voice-packs", |_| Some(Route::VoicePacks)),
     ("/api/voice-packs/install", |_| {
