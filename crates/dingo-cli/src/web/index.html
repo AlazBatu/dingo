@@ -4921,7 +4921,7 @@
     function buildResultRow(run) {
       var failed = run.status === 'failed';
       var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
-      text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? 'The agent stopped with an error.' : 'The work is done and can be merged.'),
+      text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? endReason(run) || 'The agent stopped with an error.' : 'The work is done and can be merged.'),
         el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms || run.created_at_ms)));
       acts.append(plainButton('btn-secondary', failed ? 'Open' : 'Review changes', function () {
         markResultSeen(run);
@@ -9038,9 +9038,23 @@
       spawn_agent: 1, dispatch_agent: 1, launch_agent: 1
     };
 
+    /* Why a run broke off, in one sentence. Empty when only the text of an error is known. */
+    function endReason(run) {
+      var end = run && run.end;
+      return end && (end.stopped_by !== 'unknown' || end.exit_code !== null || end.signal !== null || !end.last_error) ? end.reason : '';
+    }
+    function endDetails(end) {
+      var by = { user: 'you', alpha: 'Alpha', time_limit: 'the time limit', daemon_shutdown: 'Dingo, when it closed' };
+      return [['Ended', new Date(end.at_ms).toLocaleString()], ['Stopped by', by[end.stopped_by] || 'not known'],
+        ['Exit code', end.exit_code], ['Signal', end.signal], ['Last error', end.last_error]]
+        .filter(function (line) { return line[1] !== null; })
+        .map(function (line) { return line.join(': '); }).join('\n');
+    }
+
     /* Recovery-first error card: name the failing option, say whether work started,
        keep the raw diagnostics collapsed and copyable. */
-    function buildErrorBlock(text, when, started) {
+    function buildErrorBlock(text, when, started, run) {
+      var end = run && run.end, reason = endReason(run);
       var raw = String(text === undefined || text === null ? '' : text).trim() || 'Run failed';
       if (/^(?:interrupted|cancelled|canceled|run\s+(?:interrupted|cancelled|canceled))(?:\s*\(.*\))?\.?$/i.test(raw)) {
         var notice = el('div', 'tl-meta tl-interrupted');
@@ -9053,9 +9067,11 @@
       var option = first.match(/(?:unknown option|unexpected argument|unrecognized option)\s+['"]?(--[\w-]+)/i);
       var advice = /rate.limit|too many requests|\b429\b/i.test(first) ? 'Request limit reached. Wait before retrying or choose another model.'
         : /permission denied|operation not permitted/i.test(first) ? 'Access blocked. Check the project permissions before retrying.'
-        : /crash recovery|no longer alive/i.test(first) ? 'The agent stopped unexpectedly. Check its last steps before you continue.'
+        : !end && /crash recovery|no longer alive/i.test(first) ? 'The agent stopped unexpectedly. Check its last steps before you continue.'
         : /connection refused|broken pipe|timed out/i.test(first) ? 'Connection interrupted. Check the latest messages before retrying.'
         : '';
+      if (reason && (end.stopped_by !== 'unknown' || !advice)) advice = reason;
+      if (end) raw = [text && raw, endDetails(end)].filter(Boolean).join('\n\n');
       var wrap = el('div', 'msg msg-error');
       var meta = el('div', 'msg-meta');
       meta.appendChild(el('span', 'who', 'Error'));
@@ -9330,6 +9346,15 @@
       placeAgents(Infinity);
       /* A run that is no longer active has no tool still running. */
       if (!runActive) openTools.forEach(function (t) { t.done = true; });
+      /* Why the last turn broke off belongs to its error. When Dingo closed, there is none. */
+      if (cur && cur.end && cur.status === 'cancelled') {
+        items.push({ kind: 'status', role: 'system', text: cur.end.reason, seq: 'end' });
+      } else if (cur && cur.end && cur.status === 'failed') {
+        var broke = null;
+        items.forEach(function (item) { broke = item.role === 'user' ? null : item.kind === 'error' ? item : broke; });
+        if (!broke) items.push(broke = { kind: 'error', role: 'system', text: '', created_at_ms: cur.end.at_ms, seq: 'end' });
+        broke.run = cur;
+      }
 
       if (main) {
         state.messages = items.filter(function (entry) { return entry.kind === 'text'; });
@@ -9491,7 +9516,7 @@
         if (filter === 'errors' && !isErr) return;
         if (isErr) {
           var started = sawActivity;
-          inTurn('', 'e' + b.seq, { key: 'e' + b.seq, sig: b.text.length + ':' + started, build: function () { return buildErrorBlock(b.text, b.created_at_ms, started); } });
+          inTurn('', 'e' + b.seq, { key: 'e' + b.seq, sig: b.text.length + ':' + started + ':' + !!b.run, build: function () { return buildErrorBlock(b.text, b.created_at_ms, started, b.run); } });
           return;
         }
         if (b.role === 'user') {

@@ -913,6 +913,11 @@ impl<'a> RunContext<'a> {
         if to.is_terminal() || to == RunStatus::ReadyForMerge {
             self.close_turn(to);
         }
+        // Goals and workflows raise the flag for a run without naming it.
+        if to == RunStatus::Cancelled && self.is_cancelled() {
+            let by = crate::store::ends::StoppedBy::User;
+            let _ = self.store.note_stopped_by(self.run_id, by);
+        }
         // Checked against the persisted status so a stale in-memory `from` can never overwrite
         // a status written elsewhere.
         self.store
@@ -923,6 +928,26 @@ impl<'a> RunContext<'a> {
             max_attempts: self.max_attempts,
         });
         Ok(to)
+    }
+
+    /// Records how the agent ended, for the status that follows.
+    fn note_end(&self, err: &AdapterError, cli: ProviderId, shown: &str) {
+        let (code, signal) = match err {
+            // The agents behind an API have the status of an answer in this place.
+            AdapterError::ProcessFailed {
+                exit_code, signal, ..
+            } if cli.provider().program().is_some() => (*exit_code, *signal),
+            _ => (None, None),
+        };
+        let said = match err {
+            AdapterError::ProcessFailed { stderr, .. } if !stderr.trim().is_empty() => stderr,
+            _ => shown,
+        };
+        let _ = self.store.note_end(self.run_id, code, signal, said);
+        if matches!(err, AdapterError::TimedOut { .. }) {
+            let by = crate::store::ends::StoppedBy::TimeLimit;
+            let _ = self.store.note_stopped_by(self.run_id, by);
+        }
     }
 
     /// Runs the `on_finish` hooks and ends the record of the turn, once.
@@ -1377,6 +1402,7 @@ impl<'a> RunContext<'a> {
                     });
                     message
                 };
+                self.note_end(&err, current_kind, &msg);
                 return Ok(AgentPhaseResult {
                     output_text,
                     summary: final_summary,
@@ -3144,6 +3170,7 @@ pub fn create_queued_run(
         session_id: None,
         compacted_context: None,
         context_used: None,
+        end: None,
         created_at_ms,
         updated_at_ms: created_at_ms,
         summary: None,
@@ -4371,6 +4398,7 @@ mod tests {
                     session_id: None,
                     compacted_context: None,
                     context_used: None,
+                    end: None,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
                     summary: None,
@@ -6140,6 +6168,7 @@ mod tests {
             Err(AdapterError::ProcessFailed {
                 binary: "api".to_owned(),
                 exit_code: Some(400),
+                signal: None,
                 stderr: "bad schema".to_owned(),
             })
         }
@@ -6567,6 +6596,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -7255,6 +7285,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 session_id: None,
                 compacted_context: None,
                 context_used: None,
+                end: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
@@ -7695,6 +7726,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             session_id: Some("sess-1".to_owned()),
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -7953,6 +7985,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 session_id: None,
                 compacted_context: None,
                 context_used: None,
+                end: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,

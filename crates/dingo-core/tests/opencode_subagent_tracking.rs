@@ -54,6 +54,7 @@ fn make_run(
         session_id: None,
         compacted_context: None,
         context_used: None,
+        end: None,
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_000_000,
         summary: None,

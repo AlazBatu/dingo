@@ -303,6 +303,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms,
             updated_at_ms,
             summary: None,

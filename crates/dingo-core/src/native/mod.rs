@@ -192,6 +192,7 @@ impl NativeAgent {
         AdapterError::ProcessFailed {
             binary: self.provider.id.name().to_owned(),
             exit_code: None,
+            signal: None,
             stderr: message.to_owned(),
         }
     }
