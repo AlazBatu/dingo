@@ -155,6 +155,17 @@ impl RunStatus {
         }
     }
 
+    /// Whether the run still works on its task or goes on with it later, so that its session and
+    /// its folder have to stay.
+    pub const fn is_unfinished(self) -> bool {
+        match self {
+            Self::Queued | Self::Running | Self::Verifying | Self::Reviewing | Self::Waiting => {
+                true
+            }
+            Self::ReadyForMerge | Self::Completed | Self::Failed | Self::Cancelled => false,
+        }
+    }
+
     /// Returns `true` if the run has reached a terminal state.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
@@ -456,6 +467,12 @@ pub enum EngineError {
 
     #[error("this run asked for a worktree of its own, which needs Git: {}, or start the run without one", .0.explain())]
     NoWorktree(NoRepo),
+
+    #[error(
+        "this run cannot go on by itself, since it no longer has the folder it worked in: {}",
+        .0.display()
+    )]
+    FolderGone(PathBuf),
 
     #[error("invalid run status transition from {from:?} to {to:?}")]
     InvalidTransition { from: RunStatus, to: RunStatus },
@@ -3938,6 +3955,17 @@ pub fn continue_run(
         .map(|h| crate::workspace::lock_writer(&h.worktree_path))
         .transpose()?;
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
+    // The user has not asked for this turn, so it must not move to the user's own files. A lead can
+    // still move from there to the worktree of its session.
+    if run.status == RunStatus::Waiting && options.follow_up_prompt.trim().is_empty() {
+        if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
+            !previous.is_dir()
+                || (same_exec_dir(&exec_dir, &run.project_root)
+                    && !same_exec_dir(previous, &run.project_root))
+        }) {
+            return Err(EngineError::FolderGone(previous.to_path_buf()));
+        }
+    }
     // The first subagent creates the session's worktree, so a lead moves there with its next
     // turn. Codex takes a thread along to another directory.
     let moves_with_its_session = run.provider == ProviderId::CODEX

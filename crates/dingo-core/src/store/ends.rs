@@ -295,6 +295,17 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Whether a run other than its owner waits to go on in this worktree. One at work holds the
+    /// lock of the worktree instead.
+    pub(crate) fn waits_in_worktree(&self, owner: &str, folder: &Path) -> Result<bool, StoreError> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs
+             WHERE id <> ?1 AND last_exec_dir = ?2 AND status = 'waiting')",
+            params![owner, folder.to_string_lossy()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The runs whose time to go on has come.
     pub(crate) fn runs_to_resume(&self, now: i64) -> Result<Vec<RunRecord>, StoreError> {
         let conn = self.lock_conn()?;

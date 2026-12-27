@@ -4139,10 +4139,7 @@ fn plan_worktree_sweep(
     use dingo_core::workspace::{sweep_decision, SweepDecision};
     let mut items = Vec::new();
     for run in runs {
-        if matches!(
-            run.status,
-            RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
-        ) {
+        if run.status.is_unfinished() {
             continue;
         }
         let (Some(wt), Some(branch)) = (run.worktree_path.as_ref(), run.branch_name.as_ref())
@@ -7458,6 +7455,26 @@ mod tests {
         store
             .transition_run_status("child", RunStatus::Cancelled, None, None)
             .expect("finish child");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("second gc");
+        assert!(!root.join("wt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_keeps_the_worktree_of_a_run_that_waits() {
+        let root = env::temp_dir().join(format!("dg-gc-wait-{}", uuid::Uuid::new_v4()));
+        let (store, mut owner) = sweepable_worktree(&root);
+        owner.status = RunStatus::Waiting;
+        owner.waits_until_ms = Some(i64::MAX);
+        store.insert_run(&owner).expect("insert owner");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("gc");
+        assert!(root.join("wt").exists(), "it goes on in there");
+        let kept = store.get_run("owner").expect("get").expect("kept");
+        assert_eq!(kept.worktree_path, owner.worktree_path);
+
+        store
+            .transition_run_status("owner", RunStatus::Cancelled, None, None)
+            .expect("stop");
         let _ = handle_gc(&root.join("data"), 0, true, true).expect("second gc");
         assert!(!root.join("wt").exists());
         let _ = fs::remove_dir_all(&root);
