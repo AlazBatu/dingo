@@ -13,7 +13,7 @@ pub fn agent_builder(url: &str, connect: Duration, read: Duration) -> ureq::Agen
     builder_with(url, connect, read, |name| std::env::var(name).ok())
 }
 
-fn builder_with(
+pub(crate) fn builder_with(
     url: &str,
     connect: Duration,
     read: Duration,

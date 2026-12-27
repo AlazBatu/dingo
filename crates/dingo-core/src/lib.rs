@@ -73,6 +73,7 @@ pub mod transport;
 pub mod trust;
 mod turn_context;
 pub mod version;
+mod web_fetch;
 pub mod workflows;
 pub mod workspace;
 mod worktree_setup;
