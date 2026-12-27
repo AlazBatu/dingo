@@ -6756,14 +6756,14 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         );
         assert!(!saved.is_error, "{}", saved.output);
         let saved_val: Value = serde_json::from_str(&saved.output).expect("json");
-        assert_eq!(saved_val["source"], "human");
+        assert_eq!(saved_val["source"], "agent");
         assert_eq!(saved_val.get("bot_id"), Some(&Value::Null));
         let id = saved_val["id"].as_i64().expect("numeric id");
 
         let searched = execute_tool(&dir.0, "memory_search", &json!({ "query": "oauth" }));
         assert!(!searched.is_error, "{}", searched.output);
         let search: Value = serde_json::from_str(&searched.output).unwrap();
-        assert_eq!(search["entries"][0]["source"], "human");
+        assert_eq!(search["entries"][0]["source"], "agent");
         assert_eq!(search["entries"][0].get("bot_id"), Some(&Value::Null));
         assert_eq!(
             search["entries"][0]["title"],

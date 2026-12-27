@@ -2686,6 +2686,7 @@ impl SqliteStore {
         tags: &[String],
         files: &[String],
     ) -> Result<MemoryEntry, StoreError> {
+        let (title, body) = (&without_secrets(title), &without_secrets(body));
         let conn = self.lock_conn()?;
         let project_key = canonical_project_key(project_root);
         let existing_id: Option<i64> = conn
@@ -2866,6 +2867,7 @@ impl SqliteStore {
         files: &[String],
         pinned: bool,
     ) -> Result<Option<MemoryEntry>, StoreError> {
+        let (title, body) = (&without_secrets(title), &without_secrets(body));
         let conn = self.lock_conn()?;
         let tags_json = serde_json::to_string(tags)?;
         let files_json = serde_json::to_string(files)?;
@@ -3236,6 +3238,11 @@ fn list_events_conn(conn: &Connection, run_id: &str) -> Result<Vec<StoredEvent>,
     Ok(events)
 }
 
+/// A note as it is kept. Every later session reads it, so a key must not get into it.
+fn without_secrets(text: &str) -> String {
+    crate::security::redact_secrets(text.trim())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_memory_conn(
     conn: &Connection,
@@ -3249,6 +3256,7 @@ fn add_memory_conn(
     files: &[String],
     pinned: bool,
 ) -> Result<MemoryEntry, StoreError> {
+    let (title, body) = (&without_secrets(title), &without_secrets(body));
     let project_key = canonical_project_key(project_root);
     let tags_json = serde_json::to_string(tags)?;
     let files_json = serde_json::to_string(files)?;
@@ -5921,6 +5929,54 @@ pub(crate) mod tests {
 
         let after_done = store.get_run("done-run").unwrap().unwrap();
         assert_eq!(after_done.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn no_way_to_write_a_note_keeps_a_key() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let root = Path::new("/tmp/keys");
+        let key = "ghp_abcdefghij0123456789";
+        let (title, body) = (format!("Deploy {key}"), format!("Use {key} to push"));
+        let kind = MemoryKind::Gotcha;
+        let run = sample_run("run-keys", 1);
+        store.insert_run(&run).unwrap();
+
+        let added = store.add_memory(root, None, kind, &title, &body, &[], &[], false);
+        let id = added.unwrap().id;
+        store
+            .update_memory(id, kind, &title, &body, &[], &[], false)
+            .unwrap();
+        store
+            .add_captured_memory(&run, kind, &title, &body, &[])
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .upsert_run_handoff(root, &run.id, &title, &body, &[], &[])
+                .unwrap();
+        }
+        for by in [None, Some(run.id.as_str())] {
+            let note = scoped::Note {
+                kind,
+                title: &title,
+                body: &body,
+                tags: &[],
+                files: &[],
+                pinned: by.is_some(),
+            };
+            let saved = store
+                .write_note(root, None, by, scoped::Scope::Project, note, 0, None)
+                .unwrap();
+            assert!(!saved.body.contains(key));
+        }
+        let conn = store.lock_conn().unwrap();
+        for table in ["memories", "memories_fts"] {
+            let sql = format!("SELECT count(*), sum(instr(title || body, ?1)) FROM {table}");
+            let (rows, kept): (i64, i64) = conn
+                .query_row(&sql, [key], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            assert!(rows >= 3, "{table}: {rows}");
+            assert_eq!(kept, 0, "{table}");
+        }
     }
 
     #[test]

@@ -100,6 +100,14 @@ impl SqliteStore {
     ) -> Result<MemoryEntry, StoreError> {
         let invalid = StoreError::InvalidData;
         crate::memory::validate_memory_write(note.title, note.body).map_err(invalid)?;
+        let (title, body) = (&without_secrets(note.title), &without_secrets(note.body));
+        let note = Note {
+            title,
+            body,
+            ..note
+        };
+        // People write their notes without a run.
+        let source = if run.is_some() { "agent" } else { "human" };
         let owner = match scope {
             Scope::Bot | Scope::BotProject => {
                 Some(bot.ok_or_else(|| invalid("missing bot identity".into()))?)
@@ -131,7 +139,7 @@ impl SqliteStore {
         }
         let id = if let Some(id) = id {
             if replace.is_some() {
-                tx.execute("UPDATE memories SET kind=?,title=?,body=?,tags_json=?,files_json=?,pinned=?,updated_at_ms=?,source='human' WHERE id=?",params![note.kind.as_str(),note.title.trim(),note.body.trim(),serde_json::to_string(note.tags)?,serde_json::to_string(note.files)?,note.pinned,now_ms(),id])?;
+                tx.execute("UPDATE memories SET kind=?,title=?,body=?,tags_json=?,files_json=?,pinned=?,updated_at_ms=?,source=? WHERE id=?",params![note.kind.as_str(),note.title.trim(),note.body.trim(),serde_json::to_string(note.tags)?,serde_json::to_string(note.files)?,note.pinned,now_ms(),source,id])?;
                 sync_memory_fts(&tx, id, note.title, note.body, note.tags, note.files);
             }
             id
@@ -140,7 +148,7 @@ impl SqliteStore {
                 &tx,
                 root,
                 run,
-                "human",
+                source,
                 note.kind,
                 note.title,
                 note.body,
