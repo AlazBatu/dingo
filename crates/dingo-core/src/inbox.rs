@@ -294,6 +294,17 @@ pub fn disarm_wake_on_restart(data_dir: &Path, run_id: &str) -> io::Result<usize
     Ok(disarmed)
 }
 
+/// Takes back a message that the run has not read yet.
+pub(crate) fn withdraw(data_dir: &Path, run_id: &str, id: &str) -> io::Result<()> {
+    if !inbox_path(data_dir, run_id)?.exists() {
+        return Ok(());
+    }
+    let _lock = lock_inbox(data_dir, run_id)?;
+    let mut state = load_inbox(data_dir, run_id)?;
+    state.messages.retain(|message| message.id != id);
+    persist(data_dir, &state)
+}
+
 /// Removes pending `child-completed-<id>` steer notices for children already inspected
 /// via `read_subagent`, recording delivery receipts so duplicate notices are never re-queued.
 pub fn acknowledge_child_completions(

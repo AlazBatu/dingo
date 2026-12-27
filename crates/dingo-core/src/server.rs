@@ -34,7 +34,7 @@ use crate::permissions::{
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::skill_learning::run_due_idle_explore;
-use crate::store::ends::{StoppedBy, MAX_RESUMES};
+use crate::store::ends::{StoppedBy, MAX_RESUMES, RESUMED};
 use crate::store::{
     now_ms, CheckpointRecord, MemoryEntry, MemoryKind, ResponseCapability, RunRecord,
     RuntimeRequestRecord, RuntimeRequestStatus, SqliteStore, StoreError, StoredEvent, TodoItem,
@@ -2758,7 +2758,6 @@ fn is_wakeable_parent_status(status: RunStatus) -> bool {
 /// Prefix of the inbox message that tells a session it was cut off.
 const INTERRUPTED: &str = "interrupted-";
 /// The message that lets a waiting run go on.
-const RESUMED: &str = "resumed";
 /// What a session reads that was cut off.
 const GO_ON: &str = "You were cut off while you were working, and go on now. The last step may be done, half done or not started: look before you repeat anything that has an effect outside this workspace. Then go on with the task.";
 /// How the note about it starts in the chat.
@@ -2928,7 +2927,8 @@ fn resume_message(store: &SqliteStore, run: &RunRecord) -> String {
     }
     // A service that refused the last message may not have kept it.
     if knows_nothing || run.error.is_some() {
-        let events = store.list_events(&run.id).unwrap_or_default();
+        let (_, events) =
+            crate::engine::active_transcript(store.list_events(&run.id).unwrap_or_default());
         let last = events.iter().rev().find_map(|event| match &event.event {
             AgentEvent::TextDelta { text } if event.role == "user" => Some(text),
             _ => None,
@@ -7216,6 +7216,32 @@ mod tests {
 
     /// The files of the user are not the copy that the run worked in.
     #[test]
+    fn an_undone_message_does_not_come_back_when_the_limit_resets() {
+        let (dir, store) = cut_off_pair();
+        let text = "delete the old reports".to_owned();
+        store
+            .append_event("lead", 1, "user", &AgentEvent::TextDelta { text })
+            .unwrap();
+        assert!(store.wait_until("lead", 1, Some("limit")).unwrap());
+        // The daemon was full when its time came, so the message to go on is still there.
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let full = |_: &str| Err("daemon at capacity (4/4)".to_owned());
+        resume_waiting_runs_with(&dir, &broker, now_ms(), full).unwrap();
+        let waiting = |id: &str| crate::inbox::load_inbox(&dir, id).unwrap().messages;
+        assert!(waiting("lead")[0].body.contains("delete the old reports"));
+
+        let lead = store.get_run("lead").unwrap().unwrap();
+        let last = store.list_events("lead").unwrap().last().unwrap().seq;
+        crate::rewind::rewind_message(&store, &lead, last, last, None).unwrap();
+        assert_eq!(status_of(&store, "lead"), RunStatus::Cancelled);
+        assert!(store.runs_to_resume(i64::MAX).unwrap().is_empty());
+        assert!(waiting("lead").is_empty(), "{:?}", waiting("lead"));
+        let lead = store.get_run("lead").unwrap().unwrap();
+        assert!(!resume_message(&store, &lead).contains("delete the old reports"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_waiting_run_never_goes_on_in_another_folder() {
         for is_there in [false, true] {
             let (dir, store) = cut_off_pair();
@@ -7246,8 +7272,12 @@ mod tests {
             let error = child.error.unwrap();
             assert!(error.contains("folder"), "{error}");
             assert_eq!(child.session_id.as_deref(), Some("session-child"));
-            let told = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
-            assert!(told.iter().any(|m| m.body.contains(&error)), "{told:?}");
+            // The notice follows the status.
+            let told = || crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+            while !told().iter().any(|m| m.body.contains(&error)) {
+                assert!(Instant::now() < deadline, "{:?}", told());
+                thread::sleep(Duration::from_millis(20));
+            }
             let _ = fs::remove_dir_all(&dir);
         }
     }
@@ -8429,6 +8459,8 @@ mod tests {
         assert!(!pack.stopped("child"));
         let answer = stop("child").expect("stop");
         assert!(pack.stopped("child"));
+        let end = pack.store.get_run("child").unwrap().unwrap().end.unwrap();
+        assert_eq!(end.stopped_by, StoppedBy::Alpha);
         assert!(answer.contains("cancelled"), "{answer}");
         // Its own end may come after the answer.
         thread::sleep(Duration::from_millis(100));

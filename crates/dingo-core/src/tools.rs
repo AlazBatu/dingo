@@ -2620,15 +2620,7 @@ fn spawn_via_daemon_now(
                 let matches = child_id.as_deref() == Some(run.id.as_str())
                     || (child_id.is_none() && run.parent_run_id == parent_run_id);
                 if matches {
-                    return Ok(json!({
-                        "child_run_id": run.id,
-                        "status": run.status.as_str(),
-                        "shared_worktree": !isolated && run.branch_name.is_none(),
-                        "branch": run.branch_name,
-                        "summary": run.summary,
-                        "error": run.error,
-                    })
-                    .to_string());
+                    return Ok(subagent_result(&run, isolated).to_string());
                 }
             }
             ServerMessage::Error { message } if env.req_id.as_deref() == Some(req_id.as_str()) => {
@@ -2639,6 +2631,25 @@ fn spawn_via_daemon_now(
     }
 
     Err("daemon closed connection before subagent finished".to_owned())
+}
+
+const GOES_ON: &str = "It goes on by itself at `waits_until`. Do not wait for it and do not start its work again: end your turn, and you are told when it is done.";
+
+/// What the lead gets when its subagent has ended or waits for a usage limit.
+fn subagent_result(run: &RunRecord, isolated: bool) -> Value {
+    let mut result = json!({
+        "child_run_id": run.id,
+        "status": run.status.as_str(),
+        "shared_worktree": !isolated && run.branch_name.is_none(),
+        "branch": run.branch_name,
+        "summary": run.summary,
+        "error": run.error,
+    });
+    if run.status == crate::engine::RunStatus::Waiting {
+        result["waits_until"] = json!(run.waits_until_ms.map(crate::clock::iso8601_at));
+        result["next"] = json!(GOES_ON);
+    }
+    result
 }
 
 fn resolve_data_dir_for_tool() -> Result<PathBuf, String> {
@@ -2798,6 +2809,12 @@ fn tool_stop_subagent(input: &Value) -> Result<String, String> {
     let stop = ClientRequest::Cancel {
         run_id: run.id.clone(),
     };
+    // The first one who says it counts, and the daemon takes every request for the user's.
+    let alpha = crate::store::ends::StoppedBy::Alpha;
+    let noted = store.stop_waiting(&run.id, alpha);
+    noted
+        .and_then(|_| store.note_stopped_by(&run.id, alpha))
+        .map_err(|e| e.to_string())?;
     let asked = tell_daemon(&ctx.data_dir, stop);
     let mut now = present()?;
     if !ended(&now) {
@@ -3242,7 +3259,7 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
         if is_far {
             return serde_json::to_string_pretty(&json!({
                 "waits": true,
-                "next": "It goes on by itself at `waits_until`. Do not wait for it and do not start its work again: end your turn, and you are told when it is done.",
+                "next": GOES_ON,
                 "run": format_run_inspection(&run),
             }))
             .map_err(|e| e.to_string());
@@ -7931,6 +7948,18 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         let empty = b"<html><script>render()</script><div id=root></div></html>";
         assert!(fetched_text(empty, "text/html", 0).contains("JavaScript"));
         assert_eq!(fetched_text(b"{}", "application/json", 0), "{}");
+    }
+
+    #[test]
+    fn a_lead_hears_that_a_waiting_subagent_goes_on_by_itself() {
+        let mut run = crate::store::tests::sample_run("child", 1);
+        run.status = RunStatus::Completed;
+        assert!(subagent_result(&run, false)["next"].is_null());
+        run.status = RunStatus::Waiting;
+        run.waits_until_ms = Some(1_800_000_000_000);
+        let result = subagent_result(&run, false);
+        assert!(result["waits_until"].as_str().unwrap().starts_with("2027"));
+        assert!(result["next"].as_str().unwrap().contains("do not start"));
     }
 
     #[test]
