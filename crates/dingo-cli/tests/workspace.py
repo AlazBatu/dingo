@@ -4488,6 +4488,9 @@ def check_claude_steps(page):
     put("tool_result", 4100, name=long_name, output="ok", is_error=False)
     put("tool_call", 4200, name="Bash", input=dict(command="cat /etc/sudoers"))
     put("tool_result", 4300, name="toolu_01TtEVn36A8r2ZhUoGepHN45", output="cat: /etc/sudoers: Permission denied", is_error=True)
+    # A helper of the CLI itself is a step like any other, with what it was for.
+    put("tool_call", 4400, name="Agent", input=dict(subagent_type="web-fetch", description="Check the key parsing", prompt="Fetch the page"))
+    put("tool_result", 4500, name="Agent", output="Found it.", is_error=False)
     put("text_delta", 5000, text="That file is closed, so I went on without it.")
     try:
         page.set_viewport_size(SMALLEST_WINDOW)
@@ -4499,6 +4502,13 @@ def check_claude_steps(page):
         expect(work.first.locator(".lbl").first).to_have_text("Explored 1 file, 1 search")
         expect(get("#timeline :is(.activity, .step) > .row-head > .spin")).to_have_count(0)
         assert get("#chat-scroll").evaluate("n => n.scrollWidth <= n.clientWidth"), "a long row widens the chat"
+        expect(work.last.locator(".lbl").first).to_contain_text("asked 1 helper")
+        work.last.locator(".row-head").first.click()
+        helper = work.last.locator('[data-tool="Agent"]')
+        expect(helper).to_contain_text("Asked a helper")
+        expect(helper).to_contain_text("Check the key parsing")
+        work.last.locator(".row-head").first.click()
+        expect(get("#timeline .agent-notice")).to_have_count(0)
         # The run went on, so there is no error card. The step says what happened.
         expect(get("#timeline .err-card")).to_have_count(0)
         last = work.last

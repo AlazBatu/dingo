@@ -2632,6 +2632,8 @@
       webfetch: 'web', web_fetch: 'web', websearch: 'web', web_search: 'web', search_web: 'web', fetch: 'web',
       browser: 'browse', browser_navigate: 'browse', browser_click: 'browse', browser_type: 'browse', browser_snapshot: 'browse',
       spawn_subagent: 'spawn', run_workflow: 'spawn', wait_subagent: 'wait', read_subagent: 'wait', read_run_logs: 'wait',
+      /* What a CLI starts by itself to look something up. Dingo gets only the answer. */
+      agent: 'helper', task: 'helper', subagent: 'helper', spawn_agent: 'helper',
       mcp_list_tools: 'lookup', find_tools: 'lookup', list_workflows: 'lookup'
     };
     function toolKind(name) { return TOOL_KINDS[String(name || '').toLowerCase().replace(/^mcp__.*__/, '')] || 'other'; }
@@ -2661,10 +2663,10 @@
       if (calls.length) return calls.map(function (c) { return c.title; }).join(', ');
       return String(name || 'tool').replace(/^mcp__(.+?)__(.+)$/, '$1 $2');
     }
-    var KIND_MOOD = { lookup: 'read', read: 'read', search: 'read', web: 'read', edit: 'type', run: 'run', browse: 'run', spawn: 'run', wait: 'run', other: 'run' };
-    var KIND_NOW = { lookup: 'Looking up tools', read: 'Reading', search: 'Searching', web: 'Reading the web', edit: 'Editing', run: 'Running', browse: 'Browsing', spawn: 'Delegating', wait: 'Waiting for the pack', other: 'Using' };
+    var KIND_MOOD = { lookup: 'read', read: 'read', search: 'read', web: 'read', edit: 'type', run: 'run', browse: 'run', spawn: 'run', helper: 'run', wait: 'run', other: 'run' };
+    var KIND_NOW = { lookup: 'Looking up tools', read: 'Reading', search: 'Searching', web: 'Reading the web', edit: 'Editing', run: 'Running', browse: 'Browsing', spawn: 'Delegating', helper: 'Asking a helper', wait: 'Waiting for the pack', other: 'Using' };
     /* One word, for the narrow places. */
-    var KIND_SIGN = Object.assign({}, KIND_NOW, { web: 'Reading', wait: 'Waiting', lookup: 'Searching', other: 'Working' });
+    var KIND_SIGN = Object.assign({}, KIND_NOW, { web: 'Reading', helper: 'Working', wait: 'Waiting', lookup: 'Searching', other: 'Working' });
     function lastSign(events) {
       var open = null;
       for (var i = events.length - 1; i >= 0; i--) {
@@ -7661,8 +7663,8 @@
     /* -------------------------------------------------------------------
        Transcript rows. Every row is one line: icon, what happened, detail.
        ------------------------------------------------------------------- */
-    var KIND_ICON = { lookup: 'search', read: 'file', search: 'search', web: 'globe', edit: 'pencil', run: 'terminal', browse: 'globe', spawn: 'flow', wait: 'flow', other: 'flow' };
-    var KIND_DONE = { lookup: 'Looked up tools', read: 'Read', search: 'Searched', web: 'Read', edit: 'Edited', run: 'Ran', browse: 'Browser', spawn: 'Delegated', wait: 'Checked on the pack', other: 'Used' };
+    var KIND_ICON = { lookup: 'search', read: 'file', search: 'search', web: 'globe', edit: 'pencil', run: 'terminal', browse: 'globe', helper: 'flow', spawn: 'flow', wait: 'flow', other: 'flow' };
+    var KIND_DONE = { lookup: 'Looked up tools', read: 'Read', search: 'Searched', web: 'Read', edit: 'Edited', run: 'Ran', browse: 'Browser', helper: 'Asked a helper', spawn: 'Delegated', wait: 'Checked on the pack', other: 'Used' };
     function toolPath(input) {
       return input && (input.path || input.filePath || input.file_path || input.Path || input.file || '');
     }
@@ -7676,6 +7678,7 @@
       if (!input || typeof input !== 'object') return '';
       if (kind === 'run') return String(input.command || input.CommandLine || input.cmd || input.code || '').replace(/^cd \S+\s*&&\s*/, '').replace(/\s+/g, ' ').trim();
       if (kind === 'search') return String(input.pattern || input.query || shortPath(toolPath(input)) || '');
+      if (kind === 'helper') return String(input.description || input.prompt || input.message || '').split('\n')[0].slice(0, 160);
       if (kind === 'web') return String(input.url || input.query || '');
       if (kind === 'wait') {
         var waited = getRun(input.run_id || input.id);
@@ -7776,7 +7779,7 @@
       var row = foldRow('step' + (t.isError ? ' err' : '') + (!t.done ? ' pending' : ''), keyPrefix + 's' + t.seq, {
         icon: t.isError ? 'close' : KIND_ICON[kind], busy: !t.done, err: t.isError,
         label: isRefused(t) ? 'Refused' : t.done ? KIND_DONE[kind] : KIND_NOW[kind],
-        sub: target, mono: kind !== 'web' && kind !== 'other' && kind !== 'lookup', end: end
+        sub: target, mono: kind !== 'web' && kind !== 'helper' && kind !== 'other' && kind !== 'lookup', end: end
       }, function (box) { fillStep(box, t); }, !!stepPicture(t));
       row.dataset.tool = t.name;
       return row;
@@ -7819,7 +7822,7 @@
     function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
     /* "Explored 4 files, 2 searches, ran 1 command" */
     function describeWork(tools) {
-      var files = new Set(), edited = new Set(), n = { lookup: 0, search: 0, run: 0, web: 0, browse: 0, wait: 0, spawn: 0 }, others = [], thoughts = 0;
+      var files = new Set(), edited = new Set(), n = { lookup: 0, search: 0, run: 0, web: 0, browse: 0, wait: 0, spawn: 0, helper: 0 }, others = [], thoughts = 0;
       tools.forEach(function (t) {
         if (t.kind === 'thinking') { thoughts++; return; }
         if (t.toolKind === 'read') files.add(toolPath(t.raw) || t.seq);
@@ -7835,6 +7838,7 @@
       if (n.web) parts.push('read ' + plural(n.web, 'web page'));
       if (n.browse) parts.push('used the browser');
       if (n.spawn) parts.push('started ' + plural(n.spawn, 'agent'));
+      if (n.helper) parts.push('asked ' + plural(n.helper, 'helper'));
       if (others.length) parts.push('used ' + (others.length > 2 ? plural(others.length, 'tool') : others.join(' and ')));
       if (n.wait && !parts.length) parts.push('checked on the pack');
       if (n.lookup && !parts.length) parts.push('looked up tools');
@@ -9127,12 +9131,6 @@
       return '';
     }
 
-    /* Tools that start a subagent inside an external CLI; Dingo cannot see those runs. */
-    var EXTERNAL_SPAWN_TOOLS = {
-      task: 1, agent: 1, subagent: 1, task_agent: 1,
-      spawn_agent: 1, dispatch_agent: 1, launch_agent: 1
-    };
-
     /* Why a run broke off, in one sentence. Empty when only the text of an error is known. */
     function endReason(run) {
       var end = run && run.end;
@@ -9221,26 +9219,6 @@
       return new RegExp('(^|' + before + ')' + escaped + '(?!' + word + ')', hexOnly ? 'i' : '').test(body);
     }
 
-    /* An external CLI spawned a subagent Dingo never saw: say so instead of leaving a silent gap. */
-    function buildUntrackedSpawnNotice(toolName) {
-      var box = el('div', 'agent-notice');
-      box.appendChild(el('strong', '', 'Subagent not tracked'));
-      box.appendChild(document.createTextNode(
-        '“' + toolName + '” ran inside the external CLI, so its task never reached Dingo ' +
-        'and the Agent Map cannot show it. Spawn the next one through Dingo to follow it live.'
-      ));
-      var btn = el('button', 'action-btn primary', 'Spawn via Dingo');
-      btn.type = 'button';
-      btn.addEventListener('click', function () {
-        var inp = document.getElementById('main-input');
-        inp.value = '/spawn ';
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      });
-      box.appendChild(btn);
-      return box;
-    }
-
     /* Polling must not rebuild an unchanged transcript: text selection and focus stay put. */
     function transcriptSignature(container, events, filter, cur, children) {
       var last = events.length ? (events[events.length - 1].seq || events.length) : 0;
@@ -9326,7 +9304,6 @@
       var items = [];
       var openTools = [];
       var lastModel = '';
-      var externalSpawnTool = '';
       var firstAt = events.length ? events[0].created_at_ms || 0 : 0;
       var waiting = childRuns.filter(function (r) { return !(main && state.eventsTruncated && r.created_at_ms < firstAt); })
         .sort(function (a, b) { return a.created_at_ms - b.created_at_ms; });
@@ -9407,9 +9384,6 @@
             startedAt: at,
             seq: ev.seq
           };
-          if (!externalSpawnTool && EXTERNAL_SPAWN_TOOLS[String(t.name).toLowerCase()]) {
-            externalSpawnTool = t.name;
-          }
           /* The agent rows say it better than the call that started them. */
           if (!(t.toolKind === 'spawn' && childRuns.length)) items.push(t);
           openTools.push(t);
@@ -9646,10 +9620,6 @@
           return msg;
         } }, b.created_at_ms);
       });
-
-      if (externalSpawnTool && filter === 'all' && !childRuns.length) {
-        inTurn('', 'untracked', { key: 'untracked', sig: externalSpawnTool, build: function () { return buildUntrackedSpawnNotice(externalSpawnTool); } });
-      }
 
       if (runActive && filter === 'all') {
         var lastBlock = blocks.length ? blocks[blocks.length - 1] : null;
