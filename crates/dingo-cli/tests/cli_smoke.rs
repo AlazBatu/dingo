@@ -571,3 +571,9 @@ fn a_sheet_with_only_colors_is_not_empty() {
     assert_eq!(drawing["rows"][3][3]["bg"], "#16a34a");
     assert_eq!(sheet("1")["rows"].as_array().unwrap().len(), 0);
 }
+
+/// Set in `.cargo/config.toml` for every test. A session that fails in a test is no news.
+#[test]
+fn tests_show_nothing_on_the_screen_of_the_user() {
+    assert!(std::env::var_os("DINGO_TEST_NO_GUI").is_some());
+}
