@@ -18,6 +18,7 @@ mod leak;
 mod number;
 mod pseudonym;
 mod rules;
+pub mod suspects;
 mod turn;
 mod vault;
 mod xlsx;
