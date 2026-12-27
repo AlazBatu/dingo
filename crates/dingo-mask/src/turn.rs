@@ -156,9 +156,9 @@ impl<'a> Masker<'a> {
             let (value, label, _) = &self.named[*at];
             let short = self.short.get(&named_key(value, label));
             self.near.file.extend(match short {
-                Some(Who::Known(at, _)) => Some(*at),
-                Some(_) => None,
-                None => self.vault.known(value, label),
+                Some(Who::Known(at, _)) => vec![*at],
+                Some(_) => Vec::new(),
+                None => self.vault.everybody(value, label),
             });
         }
     }
@@ -199,19 +199,33 @@ impl<'a> Masker<'a> {
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
             self.vault.learn(&value, label, false, form);
         }
+        self.vault.learn_several();
+        // Whose the short forms are is asked anew each time: somebody else can have come since.
+        let cells = self.vault.take_cells();
+        let cells = cells
+            .iter()
+            .map(|(cell, label)| (cell, label, Form::Unknown));
+        short.extend(cells);
         self.finder = self.vault.finder(&self.shown);
-        let mut unknown = Vec::new();
+        let is_final = short.is_empty();
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
         for (value, label, form) in short {
             match &self.finder.find(value, &Near::default())[..] {
                 [one] if one.range == (0..value.len()) && one.who != Who::New => {
                     self.short.insert(named_key(value, label), one.who);
+                    known.push((value, label, one.who));
                 }
                 _ => unknown.push((value, label, form)),
             }
         }
         for (value, label, form) in unknown {
-            let at = self.vault.learn(value, label, true, form);
-            self.vault.add_to(&mut self.finder, at);
+            self.vault.learn(value, label, true, form);
+        }
+        for (value, label, who) in known {
+            self.vault.learn_short(value, label, who);
+        }
+        if !is_final {
+            self.finder = self.vault.finder(&self.shown);
         }
         self.named = named;
         self.learning = false;
@@ -418,7 +432,7 @@ impl Turn for Masker<'_> {
         self.near.row.clear();
         for (rule, value) in cells {
             if let Rule::Kind(label) = rule {
-                self.near.row.extend(self.vault.known(value, label));
+                self.near.row.extend(self.vault.everybody(value, label));
             }
         }
     }
