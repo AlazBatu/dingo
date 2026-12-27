@@ -3761,9 +3761,18 @@ impl SqliteStore {
         &self,
         run_id: &str,
     ) -> Result<Option<WorkflowRunSnapshot>, StoreError> {
+        Ok(self.workflow_runs_for_session(run_id, 1)?.pop())
+    }
+
+    /// The workflow executions of a session, newest first and at most `limit`.
+    pub fn workflow_runs_for_session(
+        &self,
+        run_id: &str,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRunSnapshot>, StoreError> {
         let conn = self.lock_conn()?;
-        let wf_id: Option<String> = conn
-            .query_row(
+        let ids = conn
+            .prepare(
                 r#"
                 SELECT w.id
                 FROM workflow_runs w
@@ -3773,16 +3782,22 @@ impl SqliteStore {
                        WHERE s.workflow_run_id = w.id AND s.run_id = ?1
                    )
                 ORDER BY w.created_at_ms DESC
-                LIMIT 1
+                LIMIT ?2
                 "#,
-                params![run_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(wf_id) = wf_id else {
-            return Ok(None);
-        };
-        let (workflow_name, task, project_root_str, parent_run_id, status, created_at_ms, finished_at_ms): (
+            )?
+            .query_map(params![run_id, limit], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.into_iter()
+            .map(|id| workflow_run_snapshot(&conn, id))
+            .collect()
+    }
+}
+
+fn workflow_run_snapshot(
+    conn: &Connection,
+    wf_id: String,
+) -> Result<WorkflowRunSnapshot, StoreError> {
+    let (workflow_name, task, project_root_str, parent_run_id, status, created_at_ms, finished_at_ms): (
             String,
             String,
             String,
@@ -3809,50 +3824,49 @@ impl SqliteStore {
                 ))
             },
         )?;
-        let mut stmt = conn.prepare(
-            r#"
+    let mut stmt = conn.prepare(
+        r#"
             SELECT step_id, role, depends_on_json, wave, ord, status, run_id,
                    queued_at_ms, started_at_ms, finished_at_ms, error
             FROM workflow_step_runs
             WHERE workflow_run_id = ?1
             ORDER BY wave ASC, ord ASC, step_id ASC
             "#,
-        )?;
-        let rows = stmt.query_map(params![wf_id], |row| {
-            let deps_json: String = row.get(2)?;
-            let depends_on: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
-            let wave_i64: i64 = row.get(3)?;
-            let ord_i64: i64 = row.get(4)?;
-            Ok(WorkflowStepSnapshot {
-                step_id: row.get(0)?,
-                role: row.get(1)?,
-                depends_on,
-                wave: usize::try_from(wave_i64.max(0)).unwrap_or(0),
-                ord: usize::try_from(ord_i64.max(0)).unwrap_or(0),
-                status: row.get(5)?,
-                run_id: row.get(6)?,
-                queued_at_ms: row.get(7)?,
-                started_at_ms: row.get(8)?,
-                finished_at_ms: row.get(9)?,
-                error: row.get(10)?,
-            })
-        })?;
-        let mut steps = Vec::new();
-        for row in rows {
-            steps.push(row?);
-        }
-        Ok(Some(WorkflowRunSnapshot {
-            id: wf_id,
-            workflow_name,
-            task,
-            project_root: PathBuf::from(project_root_str),
-            parent_run_id,
-            status,
-            created_at_ms,
-            finished_at_ms,
-            steps,
-        }))
+    )?;
+    let rows = stmt.query_map(params![wf_id], |row| {
+        let deps_json: String = row.get(2)?;
+        let depends_on: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
+        let wave_i64: i64 = row.get(3)?;
+        let ord_i64: i64 = row.get(4)?;
+        Ok(WorkflowStepSnapshot {
+            step_id: row.get(0)?,
+            role: row.get(1)?,
+            depends_on,
+            wave: usize::try_from(wave_i64.max(0)).unwrap_or(0),
+            ord: usize::try_from(ord_i64.max(0)).unwrap_or(0),
+            status: row.get(5)?,
+            run_id: row.get(6)?,
+            queued_at_ms: row.get(7)?,
+            started_at_ms: row.get(8)?,
+            finished_at_ms: row.get(9)?,
+            error: row.get(10)?,
+        })
+    })?;
+    let mut steps = Vec::new();
+    for row in rows {
+        steps.push(row?);
     }
+    Ok(WorkflowRunSnapshot {
+        id: wf_id,
+        workflow_name,
+        task,
+        project_root: PathBuf::from(project_root_str),
+        parent_run_id,
+        status,
+        created_at_ms,
+        finished_at_ms,
+        steps,
+    })
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StoreError> {

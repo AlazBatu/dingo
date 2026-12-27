@@ -4670,8 +4670,21 @@ def check_thinking_and_titles(page):
         card.locator(".crew-row").click()
         expect(get("#subagent-timeline .tl-meta").first).to_have_text("Step “vote a” of the council workflow")
         page.click("#close-right-btn")
+        # The map opens on this workflow, though a newer one runs and other agents work.
+        def flow(key, name, step, at):
+            return dict(id=key, workflow_name=name, task="", status="running", created_at_ms=at, finished_at_ms=None,
+                        steps=[dict(step_id=step, role="scout", depends_on=[], wave=0, ord=0, status="running", run_id=None,
+                                    queued_at_ms=at, started_at_ms=at, finished_at_ms=None, wait_ms=0, run_ms=1000, error=None)])
+        flows = [flow("wf-2", "review-panel", "security", NOW), flow("wf-1", "council", "vote_a", NOW - 9000)]
+        flow_url = f'**/api/runs/{run["id"]}/workflow'
+        page.route(flow_url, lambda r: r.fulfill(json=dict(workflow=flows[0], workflows=flows)))
         card.get_by_role("button", name="Show on the map").click()
         expect(get("#tab-map")).to_have_attribute("aria-selected", "true")
+        expect(get("#map-source-workflow")).to_have_attribute("aria-pressed", "true")
+        expect(get('.map-node[data-wf-step="vote_a"]')).to_be_visible()
+        expect(get("#map-workflow-select")).to_have_value("wf-1")
+        expect(get("#map-workflow-select option")).to_have_count(2)
+        page.unroute(flow_url)
         page.click("#tab-chat")
         helper["status"] = "completed"
         helper["workflow"] = dict(seat, status="completed")
