@@ -1,7 +1,7 @@
 //! Canonical user-facing and internal role IDs for Dingo's built-in roles.
 //!
 //! Built-in roles use Pack IDs (`alpha`, `hunter`, `scout`, `watchdog`) everywhere.
-//! Legacy names (`orchestrator`, `worker`, `planner`, `reviewer`) are accepted only
+//! Legacy names (`worker`, `planner`, `reviewer`) are accepted only
 //! as read/input aliases and normalized through [`role_id_for_name`] and [`role_display_name`].
 
 /// Returns the display name for `role_id`.
@@ -12,7 +12,7 @@
 pub fn role_display_name(role_id: &str) -> String {
     let trimmed = role_id.trim();
     let canonical = match trimmed.to_ascii_lowercase().as_str() {
-        "alpha" | "orchestrator" => "Alpha",
+        "alpha" => "Alpha",
         "scout" | "planner" => "Scout",
         "hunter" | "worker" => "Hunter",
         "watchdog" | "reviewer" => "Watchdog",
@@ -26,7 +26,7 @@ pub fn role_display_name(role_id: &str) -> String {
 pub fn role_id_for_name(role_name: &str) -> String {
     let trimmed = role_name.trim();
     match trimmed.to_ascii_lowercase().as_str() {
-        "alpha" | "orchestrator" => "alpha".to_owned(),
+        "alpha" => "alpha".to_owned(),
         "hunter" | "worker" => "hunter".to_owned(),
         "scout" | "planner" => "scout".to_owned(),
         "watchdog" | "reviewer" => "watchdog".to_owned(),
@@ -38,7 +38,6 @@ pub fn role_id_for_name(role_name: &str) -> String {
 /// older user-authored config files (`.dingo/config.toml` or `.dingo/roles/*.md`).
 pub fn legacy_role_alias(role_id: &str) -> Option<&'static str> {
     match role_id.trim().to_ascii_lowercase().as_str() {
-        "alpha" => Some("orchestrator"),
         "hunter" => Some("worker"),
         "scout" => Some("planner"),
         "watchdog" => Some("reviewer"),
@@ -79,7 +78,6 @@ mod tests {
         assert_eq!(role_display_name("scout"), "Scout");
         assert_eq!(role_display_name("hunter"), "Hunter");
         assert_eq!(role_display_name("watchdog"), "Watchdog");
-        assert_eq!(role_display_name("orchestrator"), "Alpha");
         assert_eq!(role_display_name("planner"), "Scout");
         assert_eq!(role_display_name("worker"), "Hunter");
         assert_eq!(role_display_name("reviewer"), "Watchdog");
@@ -87,7 +85,7 @@ mod tests {
 
     #[test]
     fn builtin_matching_is_case_insensitive_and_trims() {
-        assert_eq!(role_display_name("ORCHESTRATOR"), "Alpha");
+        assert_eq!(role_display_name("ALPHA"), "Alpha");
         assert_eq!(role_display_name("  Worker "), "Hunter");
         assert_eq!(role_display_name("Planner"), "Scout");
         assert_eq!(role_display_name("Reviewer"), "Watchdog");
@@ -100,7 +98,6 @@ mod tests {
         assert_eq!(role_id_for_name("Hunter"), "hunter");
         assert_eq!(role_id_for_name(" Scout "), "scout");
         assert_eq!(role_id_for_name("WATCHDOG"), "watchdog");
-        assert_eq!(role_id_for_name("orchestrator"), "alpha");
         assert_eq!(role_id_for_name("worker"), "hunter");
         assert_eq!(role_id_for_name("planner"), "scout");
         assert_eq!(role_id_for_name("reviewer"), "watchdog");
@@ -109,7 +106,7 @@ mod tests {
 
     #[test]
     fn returns_legacy_aliases_for_canonical_ids() {
-        assert_eq!(legacy_role_alias("alpha"), Some("orchestrator"));
+        assert_eq!(legacy_role_alias("alpha"), None);
         assert_eq!(legacy_role_alias("hunter"), Some("worker"));
         assert_eq!(legacy_role_alias("scout"), Some("planner"));
         assert_eq!(legacy_role_alias("watchdog"), Some("reviewer"));

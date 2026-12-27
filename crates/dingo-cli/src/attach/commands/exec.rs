@@ -445,7 +445,6 @@ pub(crate) fn execute_input_action(
             state.default_worker = kind;
             state.worker_override = Some(kind);
             state.role_models.remove("alpha");
-            state.role_models.remove("orchestrator");
             state.banner = Some(format!("Default backend set to {kind}"));
         }
         InputAction::Start {
@@ -994,9 +993,7 @@ pub(crate) fn execute_input_action(
                         return false;
                     }
                 }
-                let effective_worker = if state.role_models.contains_key("alpha")
-                    || state.role_models.contains_key("orchestrator")
-                {
+                let effective_worker = if state.role_models.contains_key("alpha") {
                     None
                 } else {
                     state.worker_override

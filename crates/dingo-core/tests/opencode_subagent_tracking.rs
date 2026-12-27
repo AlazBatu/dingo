@@ -76,7 +76,7 @@ fn opencode_keeps_its_own_tools_and_a_dispatched_child_is_tracked() {
         .insert_run(&make_run(
             parent_id,
             "Zephyr-OC",
-            "orchestrator",
+            "alpha",
             None,
             tmp.0.clone(),
         ))

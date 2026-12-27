@@ -548,7 +548,6 @@ fn user_facing_role_labels_use_pack_display_names() {
         "hunter: 'Hunter'",
         "scout: 'Scout'",
         "watchdog: 'Watchdog'",
-        "orchestrator: 'Alpha'",
         "worker: 'Hunter'",
         "planner: 'Scout'",
         "reviewer: 'Watchdog'",

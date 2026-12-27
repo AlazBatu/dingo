@@ -848,7 +848,7 @@ fn new_session_draft_waits_and_shows_target_model() {
     assert_eq!(state.new_session_target_label(), "opencode");
 
     state.role_models.insert(
-        "orchestrator".to_owned(),
+        "alpha".to_owned(),
         (Some(ProviderId::AGY), Some("gemini-4-neon-high".to_owned())),
     );
     assert_eq!(state.new_session_target_label(), "agy/gemini-4-neon-high");
@@ -1290,19 +1290,19 @@ fn failed_model_change_keeps_routing_and_reports_the_broken_connection() {
     state.runs = vec![test_run_record("r1")];
     state.selected_idx = 0;
     state.role_models.insert(
-        "orchestrator".to_owned(),
+        "alpha".to_owned(),
         (Some(ProviderId::OPENCODE), Some("old-model".to_owned())),
     );
     let (mut writer, peer) = LocalStream::pair().expect("unix stream pair");
     drop(peer);
 
-    for ch in "/model orchestrator claude new-model".chars() {
+    for ch in "/model alpha claude new-model".chars() {
         press(&mut state, &mut writer, KeyCode::Char(ch));
     }
     press(&mut state, &mut writer, KeyCode::Enter);
 
     assert_eq!(
-        state.role_models.get("orchestrator"),
+        state.role_models.get("alpha"),
         Some(&(Some(ProviderId::OPENCODE), Some("old-model".to_owned()))),
         "a rejected model change must not be applied locally"
     );
@@ -1436,7 +1436,7 @@ fn role_change_banners_use_display_names() {
     let (mut writer, _peer) = LocalStream::pair().expect("unix stream pair");
     state.apply_server_message(
         ServerMessage::RoleModelChanged {
-            role: "orchestrator".to_owned(),
+            role: "alpha".to_owned(),
             worker: Some(ProviderId::CODEX),
             model: Some("gpt-6".to_owned()),
         },
@@ -2329,7 +2329,7 @@ fn model_and_effort_target_only_the_open_session() {
     use std::io::{BufRead, BufReader};
     let mut state = AttachState::new(PathBuf::from("/tmp/repo"), ProviderId::OPENCODE);
     let mut run = test_run_record("pinned");
-    run.role_name = "orchestrator".to_owned();
+    run.role_name = "alpha".to_owned();
     state.runs.push(run);
     let (mut writer, reader) = LocalStream::pair().unwrap();
     let mut lines = BufReader::new(reader).lines();

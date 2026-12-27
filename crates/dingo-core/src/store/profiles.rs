@@ -554,7 +554,7 @@ mod tests {
             .unwrap();
             let virgin_alpha = Profile {
                 name: "Alpha".into(),
-                role: "orchestrator".into(),
+                role: "alpha".into(),
                 avatar: String::new(),
                 color: String::new(),
                 instructions: String::new(),

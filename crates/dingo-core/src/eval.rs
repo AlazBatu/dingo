@@ -449,8 +449,7 @@ max_tokens = 10
         let store = SqliteStore::open_in_memory().expect("store");
 
         let fp_before = system_prompt_fingerprint(
-            crate::engine::build_effective_role_instructions(&repo, "orchestrator", None)
-                .as_deref(),
+            crate::engine::build_effective_role_instructions(&repo, "alpha", None).as_deref(),
         );
         store
             .add_memory(
@@ -465,8 +464,7 @@ max_tokens = 10
             )
             .expect("add memory");
         let fp_after = system_prompt_fingerprint(
-            crate::engine::build_effective_role_instructions(&repo, "orchestrator", None)
-                .as_deref(),
+            crate::engine::build_effective_role_instructions(&repo, "alpha", None).as_deref(),
         );
         assert_eq!(fp_before, fp_after);
 

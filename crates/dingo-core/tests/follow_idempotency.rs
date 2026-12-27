@@ -135,7 +135,7 @@ fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatu
         trigger: None,
         id: id.to_owned(),
         parent_run_id: None,
-        role_name: "orchestrator".to_owned(),
+        role_name: "alpha".to_owned(),
         project_root: project_root.to_path_buf(),
         prompt: "initial prompt".to_owned(),
         worker: ProviderId::OPENCODE,

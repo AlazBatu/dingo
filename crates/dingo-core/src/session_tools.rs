@@ -805,7 +805,7 @@ mod tests {
             trigger: Some("bot_chat".into()),
             id: "alpha-parent".into(),
             parent_run_id: None,
-            role_name: "orchestrator".into(),
+            role_name: "alpha".into(),
             project_root: dir.clone(),
             prompt: "check bots".into(),
             worker: crate::adapter::ProviderId::OPENCODE,

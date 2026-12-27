@@ -2166,7 +2166,7 @@ pub fn build_effective_role_instructions_with_data_dir(
             "You are Dingo's Read-Only Architect/{display} inside this repository.\n\
              - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
              - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n\
-             - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`orchestrator`, `worker`, `planner`, `reviewer`) in replies.\n"
+             - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`worker`, `planner`, `reviewer`) in replies.\n"
         ));
     } else {
         out.push_str(
@@ -5417,7 +5417,7 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_mode_skips_worktree_and_links_parent() {
+    fn alpha_mode_skips_worktree_and_links_parent() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let repo_dir = TempDirGuard::new("dingo-orch-repo");
         let data_dir = TempDirGuard::new("dingo-orch-data");
@@ -5438,7 +5438,7 @@ mod tests {
             ],
         );
 
-        let orchestrator = ScriptedAdapter::new(
+        let alpha = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Let me plan this.".to_owned(),
@@ -5454,14 +5454,14 @@ mod tests {
 
         let orch_run = execute_run(
             &store,
-            &orchestrator,
+            &alpha,
             Some(&child_worker),
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Discuss architecture".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: Some(ProviderId::OPENCODE),
@@ -5478,14 +5478,14 @@ mod tests {
             },
             &mut |_| {},
         )
-        .expect("orchestrator run");
+        .expect("alpha run");
 
-        assert_eq!(orch_run.role_name, "orchestrator");
+        assert_eq!(orch_run.role_name, "alpha");
         assert!(orch_run.worktree_path.is_none());
         assert_eq!(orch_run.status, RunStatus::Completed);
 
         let events = store.list_events(&orch_run.id).expect("events");
-        assert_eq!(events[0].role, "orchestrator");
+        assert_eq!(events[0].role, "alpha");
 
         let child_run = execute_run(
             &store,
@@ -5662,7 +5662,7 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Plan the work".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: None,
@@ -5884,7 +5884,7 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Initial".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: None,
@@ -5995,7 +5995,7 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Build auth".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: None,
@@ -6283,7 +6283,7 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Explore repo".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: None,
@@ -6471,10 +6471,10 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_instructions_route_model_requests_through_dispatch() {
+    fn alpha_instructions_route_model_requests_through_dispatch() {
         let dir = TempDirGuard::new("dingo-eng-dispatch");
-        let text = build_effective_role_instructions(&dir.0, "orchestrator", None)
-            .expect("orchestrator instructions");
+        let text =
+            build_effective_role_instructions(&dir.0, "alpha", None).expect("alpha instructions");
         assert!(text.contains("You are Dingo's Main Alpha"));
         crate::role_names::assert_alpha_label(&text);
         crate::role_names::assert_alpha_label(ALPHA_DELEGATE_ONLY_LOCK);
@@ -6489,10 +6489,10 @@ mod tests {
     #[test]
     fn alpha_works_itself_unless_the_user_switched_that_off() {
         let config = ProjectConfig::default();
-        assert!(!alpha_delegate_only_for("orchestrator", &config));
+        assert!(!alpha_delegate_only_for("alpha", &config));
         let toml = "[defaults]\nalpha_solo = false\n";
         let config = ProjectConfig::from_toml_str(toml).expect("parse alpha_solo");
-        assert!(alpha_delegate_only_for("orchestrator", &config));
+        assert!(alpha_delegate_only_for("alpha", &config));
         assert!(!alpha_delegate_only_for("worker", &config));
     }
 
@@ -6524,8 +6524,7 @@ mod tests {
         )
         .expect("create designer role");
 
-        let built =
-            build_effective_role_instructions(&dir.0, "orchestrator", None).expect("instructions");
+        let built = build_effective_role_instructions(&dir.0, "alpha", None).expect("instructions");
         assert!(built.contains("list_roles"));
         assert!(built.contains("create_role"));
         assert!(built.contains("create_workflow"));
@@ -6775,7 +6774,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     project_root: project_dir.0.clone(),
                     data_dir: data_dir.0.clone(),
                     parent_run_id: None,
-                    role_name: "orchestrator".to_owned(),
+                    role_name: "alpha".to_owned(),
                     prompt: "Say hi".to_owned(),
                     worker: ProviderId::OPENCODE,
                     reviewer: None,
@@ -6811,7 +6810,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         .expect("approve project config");
         let run = run_once();
         let marker = fs::read_to_string(&marker_path).expect("finish marker created");
-        assert_eq!(marker, format!("orchestrator:{}", run.id));
+        assert_eq!(marker, format!("alpha:{}", run.id));
     }
 
     #[test]
@@ -7084,7 +7083,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         )
         .unwrap();
         let routes = cfg.defaults.approved_fallbacks("worker");
-        assert!(cfg.defaults.approved_fallbacks("orchestrator").is_empty());
+        assert!(cfg.defaults.approved_fallbacks("alpha").is_empty());
         let mut tried = HashSet::from([(ProviderId::OPENAI, Some("@local/primary".to_owned()))]);
         let backup = next_approved_route(&routes, &tried, None).unwrap();
         assert_eq!(
@@ -7482,7 +7481,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 project_root: project_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Turn one question".to_owned(),
                 worker: ProviderId::CLAUDE,
                 reviewer: None,
@@ -7903,7 +7902,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "orchestrator".to_owned(),
+                role_name: "alpha".to_owned(),
                 prompt: "Check PID".to_owned(),
                 worker: ProviderId::OPENCODE,
                 reviewer: None,
