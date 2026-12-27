@@ -25,6 +25,7 @@ pub mod download;
 pub mod engine;
 pub mod eval;
 pub mod features;
+pub mod git;
 pub mod goals;
 pub mod hooks;
 pub mod http;

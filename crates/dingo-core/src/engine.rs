@@ -3229,13 +3229,9 @@ fn missing_worktree(
 }
 
 /// Returns `git status --porcelain` output for `dir`, or `None` if `dir` is not a git repo.
-fn git_status_porcelain(dir: &Path) -> Option<String> {
-    let out = crate::workspace::git_command()
-        .ok()?
-        .args(["status", "--porcelain"])
-        .current_dir(dir)
-        .output()
-        .ok()?;
+pub(crate) fn git_status_porcelain(dir: &Path) -> Option<String> {
+    let status = ["status", "--porcelain"];
+    let out = crate::git::command(dir, &status).ok()?.output().ok()?;
     if !out.status.success() {
         return None;
     }

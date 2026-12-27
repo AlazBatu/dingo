@@ -32,6 +32,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub use changes::Writes;
+pub(crate) use git::to_path;
 
 use crate::adapter::AgentEvent;
 use crate::engine::{active_transcript, user_message, EngineError};

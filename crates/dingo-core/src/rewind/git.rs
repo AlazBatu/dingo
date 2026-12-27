@@ -52,11 +52,7 @@ impl<'a> Git<'a> {
     }
 
     fn command(&self, args: &[&str]) -> io::Result<Command> {
-        let mut command = crate::workspace::git_command()?;
-        command.args(args).current_dir(self.dir);
-        if let Some(index) = self.index {
-            command.env("GIT_INDEX_FILE", index);
-        }
+        let mut command = crate::git::command_on_index(self.dir, self.index, args)?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -456,7 +452,7 @@ pub(super) fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|(at, _)| &path[..at])
 }
 
-pub(super) fn to_path(path: &[u8]) -> PathBuf {
+pub(crate) fn to_path(path: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

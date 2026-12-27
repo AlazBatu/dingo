@@ -3307,12 +3307,8 @@ fn api_list_files(query: &str) -> String {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(200)
         .clamp(1, 500);
-    let out = dingo_core::workspace::git_command().and_then(|mut git| {
-        git.arg("-C")
-            .arg(&project_root)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-            .output()
-    });
+    let list = ["ls-files", "--cached", "--others", "--exclude-standard"];
+    let out = dingo_core::git::command(&project_root, &list).and_then(|mut git| git.output());
     let files: Vec<String> = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .lines()
