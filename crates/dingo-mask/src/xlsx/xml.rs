@@ -19,10 +19,15 @@ pub struct Attr {
 }
 
 pub enum Kind {
-    Open { empty: bool, attrs: Vec<Attr> },
+    Open {
+        empty: bool,
+        attrs: Vec<Attr>,
+    },
     Close,
     Text,
-    Other,
+    /// Also an instruction to a program.
+    Comment,
+    Declaration,
 }
 
 pub struct Token {
@@ -73,7 +78,8 @@ impl<'a> Xml<'a> {
                 Event::CData(_) | Event::DocType(_) => {
                     return Err(Refusal::new("a part of it has XML of a rare kind"));
                 }
-                Event::Comment(_) | Event::Decl(_) | Event::PI(_) => (Kind::Other, start..start),
+                Event::Comment(_) | Event::PI(_) => (Kind::Comment, start..start),
+                Event::Decl(_) => (Kind::Declaration, start..start),
             };
             tokens.push(Token { kind, range, name });
             start = end;
@@ -147,18 +153,19 @@ impl<'a> Xml<'a> {
         (0..self.tokens.len()).filter(move |index| self.is_open(*index, name))
     }
 
-    /// The text directly in the element at `at`, still escaped. An element that is empty or has
-    /// other elements in it has none.
-    pub fn inner(&self, at: usize) -> Option<Range<usize>> {
-        let text = self.tokens.get(at + 1)?;
-        let closed = matches!(self.tokens.get(at + 2)?.kind, Kind::Close);
-        let opened = matches!(self.tokens[at].kind, Kind::Open { empty: false, .. });
-        (opened && closed && matches!(text.kind, Kind::Text)).then(|| text.range.clone())
+    /// The text in the element at `at`, still escaped, or nothing when it is empty. Text between
+    /// other elements is refused, so that no piece of it is overlooked.
+    pub fn inner(&self, at: usize) -> Result<Option<Range<usize>>, Refusal> {
+        match &self.tokens[at + 1..self.close(at).max(at + 1)] {
+            [] => Ok(None),
+            [only] if matches!(only.kind, Kind::Text) => Ok(Some(only.range.clone())),
+            _ => Err(Refusal::new("a text in it is built in an unknown way")),
+        }
     }
 
     /// Like [`Xml::inner`], readable, and empty when there is none.
     pub fn inner_text(&self, at: usize) -> Result<Cow<'a, str>, Refusal> {
-        self.inner(at)
+        self.inner(at)?
             .map_or(Ok(Cow::Borrowed("")), |range| self.decoded(&range))
     }
 
@@ -285,7 +292,7 @@ mod tests {
         assert_eq!(xml.inner_text(d).unwrap(), "e");
         assert_eq!(xml.name(xml.close(a)), "a");
         let mut edits = Edits::default();
-        edits.text(xml.inner(d).unwrap(), "<&'\n");
+        edits.text(xml.inner(d).unwrap().unwrap(), "<&'\n");
         edits.attr(&xml, &xml.attrs(a)[0], "\"'\n");
         let new = edits.apply(text).unwrap().unwrap();
         let wanted = text.replace(">e<", ">&lt;&amp;'\n<");

@@ -81,7 +81,9 @@ impl<'a, 'r> Book<'a, 'r> {
             }
         }
         for at in xml.all("v") {
-            let Some(range) = xml.inner(at) else { continue };
+            let Some(range) = xml.inner(at)? else {
+                continue;
+            };
             let text = xml.decoded(&range)?;
             let cell = if is_number(&text, Style::Xml) {
                 Cell::Number(&text)

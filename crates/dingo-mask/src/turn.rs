@@ -205,6 +205,9 @@ impl Turn for Masker<'_> {
                 (text, style, Form::Unknown)
             }
         };
+        if text.trim().is_empty() {
+            return None;
+        }
         let hidden = match (rule, style) {
             (Some(Rule::Keep), Some(_)) => None,
             (Some(Rule::Text), Some(_)) if !self.learning => {
@@ -227,7 +230,7 @@ impl Turn for Masker<'_> {
             (rule, Some(_)) => self.hide_number(text, rule, form),
             (Some(Rule::Kind(label)), None) => self.hide(text, label, form),
             (Some(Rule::Multiply), None) => {
-                self.counts.not_numbers += u64::from(!text.trim().is_empty());
+                self.counts.not_numbers += 1;
                 self.hide_unnamed(text, VALUE, form)
             }
             (Some(Rule::Code) | None, None) => self.hide_unnamed(text, VALUE, form),

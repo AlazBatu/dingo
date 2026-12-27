@@ -20,7 +20,7 @@ use crate::turn::{Refusal, Turn};
 use formula::Names;
 use package::{Content, Part};
 use sheet::{Cells, Runs, Sheet, Strings};
-use xml::{Edits, Kind, Xml};
+use xml::{Attr, Edits, Kind, Xml};
 
 /// Things to tell the user about one file.
 #[derive(Debug, Default)]
@@ -178,7 +178,13 @@ impl<'a, 'r> Book<'a, 'r> {
         let mut xml = BTreeMap::new();
         for (index, part) in parts.iter().enumerate() {
             match part.text().map(Xml::parse) {
-                Some(Ok(parsed)) => drop(xml.insert(index, parsed)),
+                Some(Ok(parsed)) => {
+                    let mut kinds = parsed.tokens.iter().map(|token| &token.kind);
+                    if turn.masking() && kinds.any(|kind| matches!(kind, Kind::Comment)) {
+                        return Err(Refusal::new("a part of it has a comment in its XML"));
+                    }
+                    xml.insert(index, parsed);
+                }
                 Some(Err(refusal)) if turn.masking() => return Err(refusal),
                 _ => {}
             }
@@ -318,7 +324,7 @@ impl<'a, 'r> Book<'a, 'r> {
         edits: &mut Edits,
     ) -> Result<(), Refusal> {
         let is_sheet = part.starts_with("xl/worksheets/sheet");
-        let shown = document_text(part);
+        let mut parents = Vec::new();
         let mut at = 0;
         while at < xml.tokens.len() {
             let element = xml.name(at);
@@ -326,9 +332,28 @@ impl<'a, 'r> Book<'a, 'r> {
                 at = xml.close(at) + 1;
                 continue;
             }
-            let Kind::Open { attrs, .. } = &xml.tokens[at].kind else {
-                at += 1;
-                continue;
+            let attrs = match &xml.tokens[at].kind {
+                Kind::Open { attrs, empty } => {
+                    if !empty {
+                        parents.push(element);
+                    }
+                    attrs
+                }
+                Kind::Text => {
+                    let parent = parents.last().copied().unwrap_or_default();
+                    self.text(turn, part, parent, xml, at, edits)?;
+                    at += 1;
+                    continue;
+                }
+                Kind::Close => {
+                    parents.pop();
+                    at += 1;
+                    continue;
+                }
+                Kind::Comment | Kind::Declaration => {
+                    at += 1;
+                    continue;
+                }
             };
             if turn.masking() && REFUSED.iter().any(|(name, _)| *name == element) {
                 let why = REFUSED.iter().find(|(name, _)| *name == element);
@@ -341,24 +366,26 @@ impl<'a, 'r> Book<'a, 'r> {
                 ));
             }
             for attr in attrs {
+                let value = xml.decoded(&attr.value)?;
                 let what = ATTRS.iter().find(|(name, attrs, _)| {
                     *name == element && attrs.split(' ').any(|name| name == attr.name)
                 });
                 let what = match what.map(|(_, _, what)| *what) {
-                    Some(What::Outside)
-                        if xml.attr(at, "TargetMode")?.as_deref() != Some("External") =>
+                    Some(What::Outside) if !leads_out(xml, at, &value)? => None,
+                    Some(What::Style) if xml.attr(at, "builtinId")?.is_some() => None,
+                    Some(what) => Some(what),
+                    None if is_fixed(attr) => None,
+                    None if part.starts_with("xl/pivotCache/")
+                        && data::is_copy(element, &attr.name) =>
                     {
                         None
                     }
-                    Some(What::Style) if xml.attr(at, "builtinId")?.is_some() => None,
-                    what => what,
+                    // The formats themselves use no such letters, so somebody wrote this.
+                    None if !turn.masking() || has_accents(&value) => Some(What::Unknown),
+                    None => None,
                 };
-                let done = part.starts_with("xl/pivotCache/") && data::is_copy(element, &attr.name);
-                if what.is_none() && (turn.masking() || attr.prefix == "xmlns" || done) {
-                    continue;
-                }
-                let value = xml.decoded(&attr.value)?;
-                if let Some(new) = self.other(turn, what.unwrap_or(What::Text), &value)? {
+                let Some(what) = what else { continue };
+                if let Some(new) = self.other(turn, what, &value)? {
                     edits.attr(xml, attr, &new);
                 }
             }
@@ -369,32 +396,44 @@ impl<'a, 'r> Book<'a, 'r> {
                 if let Some(new) = turn.free(&runs.text) {
                     runs.set(turn, edits, &new);
                 }
+                parents.pop();
                 at = xml.close(at) + 1;
                 continue;
             }
-            if let Some(range) = xml.inner(at) {
-                let text = xml.decoded(&range)?;
-                let what = match shown {
-                    Some(shown) if shown.contains(&element) => None,
-                    Some(_) => Some(self.document_place(part, element, &text)),
-                    None if part.ends_with(".vml") => {
-                        VML_TEXT.contains(&element).then_some(What::Text)
-                    }
-                    None => TEXTS
-                        .iter()
-                        .find(|(name, _)| *name == element)
-                        .map(|(_, what)| *what),
-                };
-                // The copies of cells in charts are turned with the chart.
-                let skipped = part.starts_with("xl/charts/") && element == "v";
-                let what = what.or((!turn.masking() && !skipped).then_some(What::Text));
-                if let Some(what) = what.filter(|_| !text.trim().is_empty()) {
-                    if let Some(new) = self.other(turn, what, &text)? {
-                        edits.text(range, &new);
-                    }
-                }
-            }
             at += 1;
+        }
+        Ok(())
+    }
+
+    /// The text at `at`, which stands in the element `parent`.
+    fn text(
+        &self,
+        turn: &mut dyn Turn,
+        part: &str,
+        parent: &str,
+        xml: &Xml<'_>,
+        at: usize,
+        edits: &mut Edits,
+    ) -> Result<(), Refusal> {
+        let range = xml.tokens[at].range.clone();
+        let text = xml.decoded(&range)?;
+        // The copies of cells in charts are turned with the chart.
+        if text.trim().is_empty() || part.starts_with("xl/charts/") && parent == "v" {
+            return Ok(());
+        }
+        let listed = TEXTS.iter().find(|(name, _)| *name == parent);
+        let what = match document_text(part) {
+            Some(shown) if shown.contains(&parent) => return Ok(()),
+            Some(_) => self.document_place(part, parent, &text),
+            None if part.ends_with(".vml") && VML_TEXT.contains(&parent) => What::Text,
+            None => match listed {
+                Some((_, what)) => *what,
+                None if !turn.masking() || has_accents(&text) => What::Unknown,
+                None => return Ok(()),
+            },
+        };
+        if let Some(new) = self.other(turn, what, &text)? {
+            edits.text(range, &new);
         }
         Ok(())
     }
@@ -443,9 +482,10 @@ impl<'a, 'r> Book<'a, 'r> {
             What::Outside => turn.whole(LINK, text),
             What::Format if turn.masking() => hide_in_format(turn, text),
             What::Text if turn.masking() && formula::is_generic(text) => None,
+            What::Unknown if turn.masking() => turn.whole(VALUE, text),
             What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Style if turn.masking() => turn.whole(VALUE, text),
-            What::Text | What::Style | What::Format => turn.free(text),
+            What::Text | What::Style | What::Format | What::Unknown => turn.free(text),
         })
     }
 }
@@ -472,6 +512,32 @@ enum What {
     /// The name of a cell style that the user made.
     Style,
     Text,
+    /// A place that is in no list.
+    Unknown,
+}
+
+fn has_accents(text: &str) -> bool {
+    text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
+/// Attributes with words of the formats themselves, such as addresses of schemas and names of
+/// fonts.
+fn is_fixed(attr: &Attr) -> bool {
+    let names = [
+        "Type",
+        "ContentType",
+        "Ignorable",
+        "Requires",
+        "uri",
+        "typeface",
+        "xmlns",
+    ];
+    attr.prefix == "xmlns" || names.contains(&attr.name.as_str())
+}
+
+fn leads_out(xml: &Xml<'_>, at: usize, target: &str) -> Result<bool, Refusal> {
+    let outside = xml.attr(at, "TargetMode")?.as_deref() == Some("External");
+    Ok(outside || target.starts_with('#') || target.contains(':'))
 }
 
 /// Attributes with content, by element. Several names are separated by spaces.
@@ -509,6 +575,7 @@ const ATTRS: &[(&str, &str, What)] = &[
     ("hyperlink", "location", What::Formula),
     ("item", "n", What::Text),
     ("numFmt", "formatCode", What::Format),
+    ("sortCondition", "customList", What::Text),
     ("pageField", "name cap", What::Text),
     ("person", "displayName", What::Person),
     ("person", "userId", What::Text),
@@ -517,7 +584,7 @@ const ATTRS: &[(&str, &str, What)] = &[
     (
         "pivotTableDefinition",
         "name dataCaption grandTotalCaption errorCaption missingCaption rowHeaderCaption \
-         colHeaderCaption tag",
+         colHeaderCaption tag altText altTextSummary",
         What::Text,
     ),
     ("property", "name linkTarget", What::Text),
@@ -527,7 +594,7 @@ const ATTRS: &[(&str, &str, What)] = &[
     ("sheet", "name", What::Sheet),
     ("sheetPr", "codeName", What::Name),
     ("sp", "textlink", What::Formula),
-    ("table", "comment", What::Text),
+    ("table", "comment altText altTextSummary", What::Text),
     ("table", "name displayName", What::Table),
     ("tableColumn", "name", What::Column),
     ("tableColumn", "totalsRowLabel uniqueName", What::Text),
@@ -550,8 +617,10 @@ const TEXTS: &[(&str, What)] = &[
     ("formula", What::Formula),
     ("formula1", What::List),
     ("formula2", What::Formula),
+    ("name", What::Text),
     ("oddFooter", What::Text),
     ("oddHeader", What::Text),
+    ("sqref", What::Formula),
     ("t", What::Text),
     ("text", What::Text),
     ("totalsRowFormula", What::Formula),
@@ -672,25 +741,15 @@ fn check(turn: &dyn Turn, part: &Part) -> Result<(), Refusal> {
     let xml = Xml::parse(text)?;
     let leak = || Refusal(format!("a real value is left in {}", part.name));
     for at in 0..xml.tokens.len() {
-        // Names that the formats themselves use, such as "Microsoft Excel".
-        const FIXED: [&str; 6] = [
-            "Type",
-            "ContentType",
-            "Ignorable",
-            "Requires",
-            "uri",
-            "typeface",
-        ];
         for attr in xml.attrs(at) {
-            let fixed = attr.prefix == "xmlns" || FIXED.contains(&attr.name.as_str());
-            if !fixed && attr.name != "xmlns" && turn.leaks(&xml.decoded(&attr.value)?) {
+            if !is_fixed(attr) && turn.leaks(&xml.decoded(&attr.value)?) {
                 return Err(leak());
             }
         }
         let token = &xml.tokens[at];
-        let is_fixed = at > 0 && xml.name(at - 1) == "Application";
-        let content = matches!(token.kind, Kind::Text | Kind::Other) && !is_fixed;
-        if content && turn.leaks(&xml.decoded(&token.range)?) {
+        // It says "Microsoft Excel", also when Microsoft is a customer.
+        let program = at > 0 && xml.name(at - 1) == "Application";
+        if matches!(token.kind, Kind::Text) && !program && turn.leaks(&xml.decoded(&token.range)?) {
             return Err(leak());
         }
         if matches!(xml.name(at), "si" | "is" | "p" | "text")
