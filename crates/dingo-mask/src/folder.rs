@@ -83,7 +83,6 @@ pub fn mask(
         }
     }
     masker.finish_learning();
-    masker.vault.save()?;
 
     let mut report = Report::default();
     let mut taken = BTreeSet::new();
