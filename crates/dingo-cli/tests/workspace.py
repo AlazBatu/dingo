@@ -5284,7 +5284,211 @@ def test_readable_text():
     assert not offenders, "\n".join(offenders)
 
 
+def diff_lines(old, new, *rows):
+    """The lines of a block as the server sends them, numbered from `old` and `new`."""
+    out = []
+    for row in rows:
+        kind = {"+": "add", "-": "delete", " ": "context"}[row[0]]
+        out.append(dict(kind=kind, old_line=None if kind == "add" else old, new_line=None if kind == "delete" else new, text=row[1:]))
+        old += kind != "add"
+        new += kind != "delete"
+    return out
+
+
+def price_diff(*rows, start=10, path="src/price.rs"):
+    lines = diff_lines(start, start, *rows)
+    add, gone = (sum(line["kind"] == k for line in lines) for k in ("add", "delete"))
+    return dict(path=path, old_path=None, status="modified", additions=add, deletions=gone, hunks=[
+        dict(id=path + ":0", header=f"@@ -{start},9 +{start},9 @@ fn price()", old_start=start, old_count=9,
+             new_start=start, new_count=9, additions=add, deletions=gone, lines=lines)])
+
+
+PRICE = [" fn price() {", "-    let rate = 1;", "+    let rate = 2;", "+    let tax = `x`;", "     rate * tax", " }"]
+
+
+def test_diff_notes():
+    """Notes on lines of the diff: write, change, remove, reload, send, and code that changed meanwhile."""
+    was, status, updated, follows = list(diff_review_files), runs[1]["status"], runs[1]["updated_at_ms"], []
+    problems = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.set_default_timeout(4000)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.on("request", lambda r: follows.append(r.post_data_json["prompt"]) if r.url.endswith("/zephyr/follow") else None)
+        page.route("**/*", respond)
+        diff_review_files[:] = [price_diff(*PRICE), price_diff("-Old title", "+New title" + " and more" * 40, start=1, path="docs/web-ui.md")]
+        runs[1]["status"] = "running"
+        page.goto(PRIVATE_LINK)
+        page.click("#tab-diff")
+        foot, get = page.locator("#diff-notes"), page.locator
+        notes, field, send = foot.locator("li"), foot.locator("#diff-note"), foot.get_by_role("button", name="Send to")
+        row = lambda text: get("#diff-files").get_by_role("option").filter(has_text=text)
+        expect(foot).to_contain_text("Choose a line")
+        expect(field).to_have_count(0)
+        expect(send).to_have_count(0)
+
+        # Mouse: one line, then a range over both sides.
+        row("let tax").click()
+        expect(foot).to_contain_text("About src/price.rs, new line 12")
+        expect(field).to_be_focused()
+        field.fill("Read this from the settings")
+        field.press("Enter")
+        expect(notes).to_contain_text("src/price.rs, new line 12: Read this from the settings")
+        expect(row("let tax")).to_be_focused()
+        expect(row("let tax")).to_have_attribute("aria-description", "Has a note")
+        row("rate = 1").click()
+        row("rate = 2").click(modifiers=["Shift"])
+        expect(foot).to_contain_text("old line 11 and new line 11")
+        field.fill("Half a thou")
+        # An update of the running session keeps the field, the caret and the words.
+        diff_review_files[:] = [*diff_review_files, price_diff("+x", path="src/new.rs")]
+        runs[1]["updated_at_ms"] += 1
+        refresh(page)
+        expect(get('.diff-file[data-path="src/new.rs"]')).to_be_visible()
+        expect(field).to_be_focused()
+        page.keyboard.type("ght")
+        expect(field).to_have_value("Half a thought")
+        # A reload keeps the notes and what is being written.
+        page.reload()
+        page.click("#tab-diff")
+        expect(notes).to_have_count(1)
+        expect(field).to_have_value("Half a thought")
+        expect(foot).to_contain_text("old line 11 and new line 11")
+        field.press("Escape")
+        expect(field).to_have_count(0)
+        expect(row("rate = 1")).to_be_focused()
+
+        # Keyboard only: walk, extend, write.
+        page.keyboard.press("ArrowUp")
+        expect(row("fn price")).to_be_focused()
+        page.keyboard.press("ArrowDown")
+        page.keyboard.press("Shift+ArrowDown")
+        page.keyboard.press("Shift+ArrowDown")
+        page.keyboard.press("Shift+ArrowUp")
+        expect(get('#diff-files [aria-selected="true"]')).to_have_count(2)
+        page.keyboard.press("Enter")
+        expect(field).to_be_focused()
+        field.fill("Why did the rate change?")
+        page.keyboard.press("Enter")
+        row("New title").click()
+        field.fill("Shorter")
+        foot.get_by_role("button", name="Add note").click()
+        expect(notes).to_have_count(3)
+
+        # Change one, drop one.
+        foot.get_by_role("button", name="Edit this note: Shorter").click()
+        change = notes.nth(2).get_by_label("What should change?")
+        expect(notes.nth(2)).to_contain_text("docs/web-ui.md, new line 1")
+        expect(change).to_be_focused()
+        change.fill("Something else")
+        change.press("Escape")
+        expect(notes.nth(2)).to_contain_text("Shorter")
+        expect(foot.get_by_role("button", name="Edit this note: Shorter")).to_be_focused()
+        page.keyboard.press("Enter")
+        change.fill("Make the title shorter")
+        change.press("Enter")
+        expect(notes.nth(2)).to_contain_text("docs/web-ui.md, new line 1: Make the title shorter")
+        foot.get_by_role("button", name="Remove this note: Read this").click()
+        expect(notes).to_have_count(2)
+        page.reload()
+        page.click("#tab-diff")
+        expect(notes).to_have_count(2)
+        expect(notes.nth(1)).to_contain_text("Make the title shorter")
+
+        # Another session has its own notes. Nothing here touches the message box.
+        to_chat(page)
+        page.fill("#main-input", "my unsent draft")
+        get('.run-row[data-run-id="orion"]').click()
+        expect(notes).to_have_count(0)
+        get('.run-row[data-run-id="zephyr"]').click()
+        page.click("#tab-diff")
+        expect(notes).to_have_count(2)
+
+        # Lines above moved the code: the note goes with it. Changed code is never taken for the old.
+        diff_review_files[:] = [price_diff("+// one", "+// two", *PRICE), price_diff("-Old title", "+Newest title", start=1, path="docs/web-ui.md")]
+        assert not follows
+        send.click()
+        window = get("#modal-box")
+        expect(window).to_contain_text("The code of one note changed")
+        expect(window).to_contain_text("+New title")
+        expect(window).not_to_contain_text("rate")
+        page.set_viewport_size(SMALLEST_WINDOW)
+        for part in (window, foot):
+            assert part.evaluate("n => n.scrollWidth <= n.clientWidth"), "cut off at the smallest window"
+        page.set_viewport_size({"width": 1360, "height": 860})
+        page.keyboard.press("Escape")
+        expect(send).to_be_focused()
+        expect(notes.nth(0)).to_contain_text("old line 11 and new line 13")
+        expect(notes.nth(0)).not_to_contain_text("changed after")
+        expect(notes.nth(1)).to_contain_text("This code changed after you wrote the note.")
+        expect(row("Newest title")).not_to_have_class(re.compile("noted"))
+        send.click()
+        window.get_by_role("button", name="Send anyway").click()
+        expect(notes).to_have_count(0)
+        expect(page.locator(".toast").last).to_contain_text("Sent after the current step")
+
+        # The session is busy: the message waits in the queue and the draft is untouched.
+        assert not follows, follows
+        to_chat(page)
+        expect(get("#main-input")).to_have_value("my unsent draft")
+        expect(get("#composer-queue")).to_contain_text("Please change this file")
+        runs[1]["status"] = "completed"
+        with page.expect_request(lambda r: r.url.endswith("/zephyr/follow")):
+            refresh(page)
+        assert follows == ["""Please change this file: src/price.rs
+- old line 11 and new line 13: Why did the rate change?
+```diff
+-    let rate = 1;
++    let rate = 2;
+```
+
+Please change this file: docs/web-ui.md
+- new line 1 (this code changed after I wrote the note, it was as below): Make the title shorter
+```diff
++New title""" + " and more" * 40 + """
+```
+
+Keep everything else in these files as it is, then check the result."""], follows[0]
+        expect(get("#main-input")).to_have_value("my unsent draft")
+
+        # The same text in two other places is not a place. A lost connection sends nothing.
+        runs[1]["status"] = "completed"
+        diff_review_files[:] = [price_diff("+a", "+}", "+b")]
+        page.click("#tab-diff")
+        refresh(page)
+        row("}").click()
+        field.fill("Close it")
+        field.press("Enter")
+        page.route("**/diff-review", lambda route: route.fulfill(status=500, json=dict(error="git is busy")))
+        send.click()
+        expect(page.locator(".toast").last).to_contain_text("your notes were not sent")
+        expect(notes).to_have_count(1)
+        page.unroute("**/diff-review")
+        diff_review_files[:] = [price_diff("+a", "+c", "+}", "+d", "+}", "+b")]
+        send.click()
+        expect(window).to_contain_text("The code of one note changed")
+        window.get_by_role("button", name="Go back").click()
+        assert len(follows) == 1
+        # Everything was undone: the note is still there to send or remove.
+        diff_review_files[:] = []
+        send.click()
+        expect(window).to_contain_text("The code of one note changed")
+        window.get_by_role("button", name="Go back").click()
+        foot.get_by_role("button", name="Remove this note").click()
+        expect(foot).to_be_hidden()
+        assert page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('dingo.diff.notes')).length") == 0
+        browser.close()
+    diff_review_files[:] = was
+    runs[1].update(status=status, updated_at_ms=updated)
+    # The next test counts its own requests.
+    for log in (posts, patches, update_calls):
+        log.clear()
+    assert not problems, problems
+
+
 if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
+    test_diff_notes()
     test_workspace()
