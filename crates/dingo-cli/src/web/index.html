@@ -3395,9 +3395,10 @@
       function stay(node) {
         if (!scroller.clientHeight) return;
         held = null;
-        node = node || (kept && kept.isConnected ? kept : null);
+        var box = scroller.getBoundingClientRect(), work = kept && kept.isConnected && kept.getBoundingClientRect();
+        if (!node && work && work.bottom > box.top && work.top < box.bottom) node = kept;
         if (!look() && !node) return;
-        var box = scroller.getBoundingClientRect(), found = node;
+        var found = node;
         for (var y = box.top + 8; y < box.bottom && !found; y += 24) {
           var hit = document.elementFromPoint(box.left + box.width / 2, y);
           if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) found = hit;
@@ -7720,7 +7721,7 @@
     }
     /* A session that works for hours does not fill the memory of the page. */
     function dropOldEvents() {
-      if (state.events.length < EVENTS_KEPT * 1.5 || changing || document.getElementById('chat-scroll').scrollTop < -4) return;
+      if (state.events.length < EVENTS_KEPT * 1.5 || changes[state.selectedId] || document.getElementById('chat-scroll').scrollTop < -4) return;
       state.events = state.events.slice(-EVENTS_KEPT);
       state.eventsTruncated = true;
     }
@@ -7765,12 +7766,13 @@
         state.eventsLoadError = null;
         renderChat();
       }
-      var url = '/api/runs/' + encodeURIComponent(runId) + '/events';
+      var url = '/api/runs/' + encodeURIComponent(runId) + '/events', settled = !!(leaving[runId] || {}).done;
       if (!reset && state.events.length) url += '?after=' + state.lastSeq;
       apiGet(url, controller ? { signal: controller.signal } : null).then(function (data) {
         if (eventsInFlight === request) eventsInFlight = null;
         if (state.selectedId !== runId || myToken !== eventsLoadToken) return;
         var evs = data.events || [];
+        heardOf(runId, evs, settled);
         if (!reset && state.events.length) evs = evs.filter(function(ev) { return ev.seq > state.lastSeq; });
         if (reset) {
           state.events = evs;
@@ -7792,6 +7794,7 @@
         renderChat();
         cacheRunEvents(runId, state.events, state.lastSeq, state.eventsTruncated);
         state.timelineKey = key;
+        showRefused();
       }).catch(function (err) {
         if (eventsInFlight === request) eventsInFlight = null;
         if (err && err.name === 'AbortError') return;
@@ -8312,8 +8315,8 @@
       var from = look.top - NEAR, to = look.bottom + NEAR, first = Infinity, last = -1;
       function held(u) {
         var node = old[u.key] && old[u.key].node;
-        return u.key === look.want || u.rows && u.rows.some(function (row) { return row.key === look.want; }) ||
-          node && (node.contains(document.activeElement) || changing && node === changing.node);
+        return u.stays || u.key === look.want || u.rows && u.rows.some(function (row) { return row.key === look.want; }) ||
+          node && node.contains(document.activeElement);
       }
       if (look.range) {
         /* A selection can be copied only when all of it is there. It begins with a click, whose place stays too. */
@@ -9591,7 +9594,6 @@
         var back = !marker && /^\[brought back the messages of (\d+)\]$/.exec(summary);
         if (marker) {
           takeBack(Number(marker[1]), ev.seq, marker[2]);
-          if (going && ev.seq > going.seen) going = null;
         } else if (back) {
           var had = undone[back[1]];
           if (had) { visible = had.visible.slice(); prompt = had.prompt; }
@@ -9610,7 +9612,7 @@
       var sig = transcriptSignature(container, events, filter, cur, childRuns) + sent.map(function (item, i) {
         return '~' + [item.id, item.status, item.text.length, reasons[i], interrupting.has(cur.id)].join(':');
       }).join('');
-      if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changing && changing.runId === cur.id ? '~' + changing.kind + changing.seq : '');
+      if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changes[cur.id] ? '~' + changes[cur.id].kind + changes[cur.id].seq : '');
       if (container.__sig === sig) return;
       if (container.runId !== (cur && cur.id)) { emptyChat(container); container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
@@ -9646,9 +9648,11 @@
       }
       /* The message that is being edited or undone. */
       function changeUnit(seq) {
-        if (!main || !changing || changing.runId !== cur.id || changing.seq !== seq) return false;
-        units.push({ key: 'change' + seq, sig: '', build: function () { return changing.node; } });
-        return changing.kind === 'edit';
+        var c = main && changes[cur.id];
+        if (!c || c.seq !== seq) return false;
+        var edits = c.kind === 'edit';
+        units.push({ key: 'change' + seq, seq: edits ? c.node.dataset.seq : null, stays: true, sig: '', build: function () { return c.node; } });
+        return edits;
       }
       if (hasPrompt && filter !== 'tools' && filter !== 'errors' && !changeUnit(-1)) {
         units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(-1)));
@@ -14327,8 +14331,8 @@
        It happens where the message stands: below it everything that will go is faded. One
        request to the server stops the agent, takes the messages back and sends the new text.
        ------------------------------------------------------------------- */
-    var changing = null;      // what is being written: { runId, seq, kind, prefix, node, input, pictures, files, restore }
-    var leaving = {};         // by run: the first message that goes, and what the person had seen then
+    var changes = {};         // by run, what is being written: { runId, seq, kind, prefix, node, input, pictures, files, restore }
+    var leaving = {};         // by run, until the page has heard of it: the first message that goes, and what the person had seen then
     var undoPending = new Set();
 
     function startChange(target, raw, kind) {
@@ -14349,7 +14353,7 @@
       }).catch(function () { /* Without an answer nothing is offered, and the files stay. */ });
     }
     function openChange(c) {
-      changing = c;
+      changes[c.runId] = c;
       if (!c.node) buildChange(c);
       drawChange(c);
       drawTimeline();
@@ -14360,6 +14364,7 @@
     function buildChange(c) {
       var editing = c.kind === 'edit';
       c.node = el('div', 'change');
+      if (editing) c.node.dataset.seq = c.seq < 0 ? 'prompt' : c.seq;
       c.node.setAttribute('role', 'group');
       c.node.setAttribute('aria-label', editing ? 'Edit message' : 'Undo to this point');
       c.foot = el('div', 'change-foot');
@@ -14431,9 +14436,9 @@
       c.go.dataset.empty = String(c.go.disabled);
     }
     function endChange() {
-      var c = changing;
+      var c = changes[state.selectedId];
       if (!c) return;
-      changing = null;
+      delete changes[c.runId];
       chatEnd.keep(null);
       drawTimeline();
       var back = document.querySelector('#timeline [data-seq="' + (c.seq < 0 ? 'prompt' : c.seq) + '"] .' + c.kind + '-text');
@@ -14447,7 +14452,7 @@
         own: (takenStore[c.runId] || []).map(function (sent) { return sent.text; }) };
       undoPending.add(c.runId);
       leaving[c.runId] = { seq: c.seq, seen: state.lastSeq };
-      changing = null;
+      delete changes[c.runId];
       c.error = '';
       chatEnd.keep(null);
       if (c.input) {
@@ -14463,6 +14468,7 @@
       }
       document.getElementById('main-input').focus({ preventScroll: true });
       apiPost('/api/runs/' + encodeURIComponent(c.runId) + '/take-back', ask).then(function (r) {
+        if (leaving[c.runId]) leaving[c.runId].done = true;
         if (item) {
           takenByDingo(c.runId, item);
           optimisticBusy[c.runId] = { minPollSerial: pollSerial + 1, previousUpdate: run && run.updated_at_ms };
@@ -14470,16 +14476,40 @@
         }
         var undo = Number.isInteger(r.marker) ? ['Undo', function () { bringBack(c.runId, r.marker); }] : null;
         toast(item ? 'Edited message sent' : c.restore ? 'Messages taken back, files put back' : 'Messages taken back', 'success', undo);
-      }).catch(function (e) {
+      }, function (e) {
         delete leaving[c.runId];
         if (item) dropSent(c.runId, item);
         c.error = e.message;
-        if (c.runId === state.selectedId && !changing) openChange(c);
-        else toast(e.message, 'error');
+        if (c.runId === state.selectedId && state.activeTab === 'chat') return openChange(c);
+        /* They look at something else. What they wrote waits where it stood. */
+        changes[c.runId] = c;
+        drawChange(c);
+        toast((item ? 'Your edited message was not sent. ' : 'The messages are still there. ') + e.message, 'error', ['Show', function () {
+          setActiveTab('chat');
+          c.show = true;
+          if (state.selectedId === c.runId) showRefused();
+          else selectRun(c.runId);
+        }]);
       }).finally(function () {
         undoPending.delete(c.runId);
         showChanged(c.runId);
       });
+    }
+    function showRefused() {
+      var c = changes[state.selectedId];
+      if (!c || !c.show) return;
+      c.show = false;
+      showMessage(c.seq < 0 ? 'prompt' : c.seq).then(function () {
+        if (changes[state.selectedId] === c && c.node.isConnected) openChange(c);
+      });
+    }
+    /* The page has heard what became of the messages that went, so the events say it from now on. Old
+       events are forgotten later, and with them the one that says it. */
+    function heardOf(runId, events, settled) {
+      var gone = leaving[runId];
+      if (gone && (settled || events.some(function (ev) {
+        return ev.seq > gone.seen && ev.role === 'system' && String((ev.event || {}).summary).indexOf('[rewound before message ' + gone.seq + ';') === 0;
+      }))) delete leaving[runId];
     }
     function bringBack(runId, marker) {
       apiPost('/api/runs/' + encodeURIComponent(runId) + '/bring-back', { marker: marker })
@@ -21559,7 +21589,7 @@
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
         if (dictation) return;
-        if (changing && changing.runId === state.selectedId) {
+        if (changes[state.selectedId]) {
           e.preventDefault();
           endChange();
         } else if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
