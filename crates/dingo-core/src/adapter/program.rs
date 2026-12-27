@@ -259,8 +259,13 @@ impl ProgramAgent {
                 &context.project_root,
                 &request.working_dir,
             );
-            let profile = crate::sandbox::codex_profile(&context.data_dir, may_write, build_cache)
-                .map_err(AdapterError::ExecutionFailed)?;
+            let profile = crate::sandbox::codex_profile(
+                &context.data_dir,
+                &working_dir,
+                may_write,
+                build_cache,
+            )
+            .map_err(AdapterError::ExecutionFailed)?;
             let servers = crate::sandbox::codex_guarded_servers(&context.data_dir)
                 .map_err(AdapterError::ExecutionFailed)?;
             // With full access Codex has no sandbox of its own, and runs in Dingo's instead.
