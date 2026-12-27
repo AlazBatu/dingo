@@ -724,6 +724,7 @@ mod tests {
             prompt_template: format!("Do {id}: {{task}}"),
             depends_on: Vec::new(),
             provider: None,
+            model: None,
             no_review: true,
             isolated: false,
         }

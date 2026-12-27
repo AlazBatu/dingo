@@ -2144,19 +2144,20 @@ pub fn build_effective_role_instructions(
         None,
         role_name,
         base_instructions,
+        &crate::session_tools::names_in_session(ProviderId::OPENAI, true, false, false),
     )
 }
 
 /// How Alpha shares work when it may do some of it.
 const ALPHA_WORKS: &str = "- You have the full tools of your CLI. Do the work yourself when it takes a few steps: look things up, run commands, answer questions, change a few files, check the result. Do not start a subagent for such work.\n\
-- Start Hunter with `spawn_subagent` when the work is large, takes long, or splits into independent parts, so that the user can go on talking to you. When something you began turns out large, tell Hunter what you found and did, and let it finish. Do what the user says when they name who should do it.\n\
+- Start Hunter with {spawn} when the work is large, takes long, or splits into independent parts, so that the user can go on talking to you. When something you began turns out large, tell Hunter what you found and did, and let it finish. Do what the user says when they name who should do it.\n\
 - Hunter works in a copy made from the last commit. It does not see changes that are not committed, yours included. Finish what builds on those yourself.\n";
 
 const ALPHA_DELEGATES: &str = "- Delegate-only: the user switched off your own work in this project, so you cannot edit files. Answer questions yourself, and hand every change to one agent, or to several for independent parts.\n";
 
 /// What Alpha cannot find out by itself: which Dingo it runs in, and what its agents have that it
 /// has not. Without this it looks for the answer in source code, which may be of another version.
-fn about_this_dingo(data_dir: Option<&Path>) -> String {
+fn about_this_dingo(data_dir: Option<&Path>, tools: &[String]) -> String {
     let browser = match data_dir.map(crate::browser::readiness) {
         Some(crate::browser::Readiness::Ready) => "Browser testing is on. The `browser` tool opens pages of this project and pages on this computer (localhost), tries them out and shows the user pictures. It opens no sites on the internet: give the user a link to those.",
         Some(crate::browser::Readiness::Off) => "Browser testing is off, so no agent can open a page. When the user turns it on in Settings, agents open pages of this project and pages on this computer (localhost), but never sites on the internet: give the user a link to those.",
@@ -2164,22 +2165,55 @@ fn about_this_dingo(data_dir: Option<&Path>) -> String {
     };
     format!(
         "- This is Dingo {}. Your tools and these instructions say what it can do. Source code does not, not even Dingo's own: it may be of another version.\n\
-         - {browser}\n\
-         - When the user names a model or an effort for some work, pass `model` and `effort` to `spawn_subagent`. When they ask for a new or separate session, use `start_session`. Unless the user gave full access, they are asked first.\n",
-        env!("CARGO_PKG_VERSION")
+         - {browser}\n{}",
+        env!("CARGO_PKG_VERSION"),
+        about_tools(ALPHA_MODELS, tools)
     )
+}
+
+/// What Alpha's instructions say about tools of Dingo. A line counts only in a session that has
+/// all the tools it names.
+type AboutTools = &'static [(&'static [&'static str], &'static str)];
+
+const ALPHA_MODELS: AboutTools = &[
+    // Without the daemon, which also passes on messages, a subagent has the model of its role.
+    (&["spawn_subagent", "message_subagent"], "- When the user names a model or an effort for some work, pass `model` and `effort` to `spawn_subagent`. Unless the user gave full access, they are asked first.\n"),
+    (&["start_session"], "- When the user asks for a new or separate session, use `start_session`. Unless the user gave full access, they are asked first.\n"),
+];
+
+const ALPHA_TOOLS: AboutTools = &[
+    (&["list_bots", "save_bot", "delete_bot"], "- **Persistent Bots vs Temporary Subagents:** Persistent bots (`Alpha`, `Hunter`, `Scout`, `Watchdog`, or custom bots) have durable profiles, instructions, skills, and memory — inspect or manage them with `list_bots`, `save_bot` and `delete_bot` (never claim you lack bot tools if they appear in your tool list). Temporary subagents are one-off task agents spawned under this session with `spawn_subagent`.\n"),
+    (&["list_runs", "read_run_logs", "memory_search", "memory_get"], "- Inspect active or past Dingo sessions and their logs safely via `list_runs`, `read_run_logs`, `memory_search` and `memory_get` — never glob `$HOME`, `~/Library`, or `~/.local` to search for Dingo data.\n"),
+    (&["session_search"], "- Search the text of past sessions with `session_search`.\n"),
+    (&["list_roles", "create_role"], "- Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `security`).\n"),
+    (&["list_workflows", "run_workflow"], "- Some work has a workflow, started with `run_workflow` and listed by `list_workflows`. Choose it by what the user wants, tell them which one you start, and do not build it yourself out of single subagents. The same question to several models, a vote or a comparison: `council`. Rival solutions of one task, of which the best stays: `best-of-n`. A review: `review-panel`. A step uses the model of its role unless the workflow names one.\n"),
+    (&["create_workflow"], "- `create_workflow` keeps a pipeline that the user wants to use again. When it is refused, show the user the steps, which they can save on the Workflows page.\n"),
+    (&["spawn_subagent", "read_subagent"], "- Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n"),
+    (&["message_subagent", "stop_subagent"], "- Correct a subagent while it works with `message_subagent`. End one that works on the wrong thing or is no longer needed with `stop_subagent`.\n"),
+    (&["spawn_subagent"], "- By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; children that share it write one after another, so pass `isolated: true` for independent tasks that should run at the same time and for competing experiments.\n"),
+];
+
+fn about_tools(lines: AboutTools, tools: &[String]) -> String {
+    let has = |name: &&str| tools.iter().any(|tool| tool == name);
+    lines
+        .iter()
+        .filter(|(named, _)| named.iter().all(has))
+        .map(|(_, line)| *line)
+        .collect()
 }
 
 /// Like [`build_effective_role_instructions`], also loading per-project pinned/disabled skills
 /// saved in `data_dir/project-skills.json`. The run starts in `exec_dir`: `project_root`, or a
-/// worktree of its repository.
+/// worktree of its repository. `tools` are the tools of Dingo that the session has.
 pub fn build_effective_role_instructions_with_data_dir(
     project_root: &Path,
     exec_dir: &Path,
     data_dir: Option<&Path>,
     role_name: &str,
     base_instructions: Option<&str>,
+    tools: &[String],
 ) -> Option<String> {
+    let has = |name: &str| tools.iter().any(|tool| tool == name);
     let mut out = String::new();
     let canonical_role = crate::role_id_for_name(role_name);
     if canonical_role == "alpha" {
@@ -2193,20 +2227,22 @@ pub fn build_effective_role_instructions_with_data_dir(
         } else {
             ALPHA_WORKS
         };
+        let spawn = if has("spawn_subagent") {
+            "`spawn_subagent`"
+        } else {
+            "`dingo dispatch`"
+        };
+        let own_work = own_work.replace("{spawn}", spawn);
+        let about_tools = about_tools(ALPHA_TOOLS, tools);
         out.push_str(&format!(
             "You are Dingo's Main {display} inside this repository.\n\
 {own_work}\
              - For questions, architecture discussion, or planning, answer directly in chat.\n\
-             - **Persistent Bots vs Temporary Subagents:** Persistent bots (`Alpha`, `Hunter`, `Scout`, `Watchdog`, or custom bots) have durable profiles, instructions, skills, and memory — inspect or manage them with `list_bots`, `save_bot` and `delete_bot` (never claim you lack bot tools if they appear in your tool list). Temporary subagents are one-off task agents spawned under this session with `spawn_subagent`.\n\
-             - Inspect active or past Dingo sessions and their logs safely via `list_runs`, `read_run_logs`, `memory_search`, `memory_get`, and `session_search` — never glob `$HOME`, `~/Library`, or `~/.local` to search for Dingo data.\n\
-             - Use `list_roles` to inspect existing specialized roles, or `create_role` when the user asks to define a new role (for example `designer`, `tester`, `security`).\n\
              - For work of several steps keep a checklist with your todo tool, if you have one.\n\
-             - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline, and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
-             - Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n\
+{about_tools}\
              - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--provider` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
-             - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; children that share it write one after another, so pass `isolated: true` for independent tasks that should run at the same time and for competing experiments.\n\
-             - The user can follow the subagents you start with `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID`, and review what they change. A subagent tool of your own CLI is fine for looking something up.\n\
+             - The user can follow the subagents you start through Dingo, and review what they change. A subagent tool of your own CLI is fine for looking something up.\n\
              - Always respond exclusively in the user's language (for example, pure Turkish when the user writes Turkish); never mix Chinese or other unrelated languages into replies.\n\
              - Pack terminology: always refer to the built-in Pack roles and bots solely by their Pack names (`Alpha`, `Hunter`, `Scout`, `Watchdog`).\n\
              - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat.\n\
@@ -2216,7 +2252,7 @@ pub fn build_effective_role_instructions_with_data_dir(
         let display = crate::role_display_name(&canonical_role);
         out.push_str(&format!(
             "You are Dingo's Read-Only Architect/{display} inside this repository.\n\
-             - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
+             - Inspect the codebase with the tools you have for reading and searching. Where the shell is the only way to read, use it for commands that only read, such as `cat`, `sed -n`, `rg`, `ls`, `git log`, `git show` and `git diff`. Do NOT edit files, and run no command that writes, installs, builds or changes anything, also not through a redirect.\n\
              - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n\
              - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`provider`, `scout`, `watchdog`) in replies.\n"
         ));
@@ -2238,7 +2274,7 @@ pub fn build_effective_role_instructions_with_data_dir(
     }
 
     if canonical_role == "alpha" {
-        out.push_str(&about_this_dingo(data_dir));
+        out.push_str(&about_this_dingo(data_dir, tools));
     }
     if exec_dir != project_root {
         out.push_str(&format!(
@@ -2271,7 +2307,11 @@ pub fn build_effective_role_instructions_with_data_dir(
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out.push_str("Configured MCP servers (use `mcp_list_tools` / `mcp_call_tool`):\n");
+        out.push_str(if has("mcp_list_tools") {
+            "Configured MCP servers (use `mcp_list_tools` / `mcp_call_tool`):\n"
+        } else {
+            "Configured MCP servers:\n"
+        });
         out.push_str(&mcp_catalog);
     }
 
@@ -2438,7 +2478,8 @@ fn build_turn_context(
         context.push(
             "Available workflows",
             &format!(
-                "Available workflows (use `run_workflow` or `create_workflow`):\n{wf_catalog}"
+                "Available workflows:
+{wf_catalog}"
             ),
         );
     }
@@ -3443,6 +3484,12 @@ pub fn execute_queued_run_with_routing(
         Some(&options.data_dir),
         &options.role_name,
         options.role_instructions.as_deref(),
+        &crate::session_tools::names_in_session(
+            provider_adapter.kind(),
+            options.approval_handler.is_some(),
+            options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
+            alpha_delegate_only,
+        ),
     );
 
     let mut ctx = RunContext {
@@ -4046,6 +4093,12 @@ pub fn continue_run(
     let (late, pending_notices): (Vec<_>, Vec<_>) = pending_notices
         .into_iter()
         .partition(|message| message.id.contains(crate::inbox::FROM_USER));
+    if let Some(lead) = run.parent_run_id.as_deref().filter(|_| {
+        late.iter()
+            .any(|message| message.id.contains(crate::inbox::FROM_LEAD))
+    }) {
+        let _ = crate::inbox::expect_child_again(&options.data_dir, lead, &run.id);
+    }
     let mut user_follow_up = options.follow_up_prompt.clone();
     for message in &late {
         let event = AgentEvent::TextDelta {
@@ -4130,6 +4183,12 @@ pub fn continue_run(
         Some(&options.data_dir),
         &run.role_name,
         options.role_instructions.as_deref(),
+        &crate::session_tools::names_in_session(
+            provider_adapter.kind(),
+            options.approval_handler.is_some(),
+            policy.mode == crate::permissions::PermissionMode::ReadOnly,
+            alpha_delegate_only,
+        ),
     );
 
     let mut ctx = RunContext {
@@ -5953,6 +6012,111 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_hears_why_a_subagent_was_stopped_in_circles() {
+        struct Circling(std::cell::Cell<u32>);
+        impl CliAdapter for Circling {
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
+            }
+            fn run(
+                &self,
+                _: &AdapterRequest,
+                _: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.0.set(self.0.get() + 1);
+                let why = "Dingo stopped the agent because it went in circles: `Bash`";
+                Err(AdapterError::InCircles(why.to_owned()))
+            }
+        }
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let dir = TempDirGuard::new("dingo-circles");
+        store
+            .insert_run(&guard_test_run("lead", None, &dir.0, None))
+            .expect("lead");
+        let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
+            project_root: dir.0.clone(),
+            data_dir: dir.0.clone(),
+            parent_run_id: Some("lead".to_owned()),
+            role_name: "hunter".to_owned(),
+            prompt: "Fix it".to_owned(),
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 2,
+            max_tool_calls: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let agent = Circling(Default::default());
+        let child = execute_run(&store, &agent, None, &options, &mut |_| {}).expect("child");
+        assert_eq!(child.status, RunStatus::Failed);
+        assert_eq!(agent.0.get(), 1, "another try would go in circles as well");
+        let told = crate::inbox::load_inbox(&dir.0, "lead").unwrap().messages;
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.contains("went in circles"), "{}", told[0].body);
+    }
+
+    #[test]
+    fn a_lead_hears_again_from_a_subagent_that_went_on_after_its_message() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let dir = TempDirGuard::new("dingo-heard-again");
+        let mut run = guard_test_run("lead", None, &dir.0, None);
+        store.insert_run(&run).expect("lead");
+        run.id = "child".to_owned();
+        run.parent_run_id = Some("lead".to_owned());
+        run.role_name = "scout".to_owned();
+        run.status = RunStatus::Completed;
+        store.insert_run(&run).expect("child");
+        let from_child = || {
+            let taken = crate::inbox::drain_steer_messages(&dir.0, "lead").expect("inbox");
+            taken.into_iter().map(|m| m.body).collect::<Vec<_>>()
+        };
+        notify_parent_best_effort(&store, &dir.0, "child");
+        assert_eq!(from_child().len(), 1);
+
+        let go_on = |id: &str, answer: &str| {
+            let lane = crate::inbox::DeliveryLane::Steer;
+            crate::inbox::enqueue_message(&dir.0, "child", id, lane, "Look again", true, 1)
+                .expect("message");
+            let text = answer.to_owned();
+            let adapter = ScriptedAdapter::new(
+                ProviderId::OPENCODE,
+                vec![vec![AgentEvent::TextDelta { text }]],
+            );
+            let options = ContinueOptions {
+                data_dir: dir.0.clone(),
+                follow_up_prompt: String::new(),
+                watchdog: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify: Default::default(),
+                role_instructions: None,
+                watchdog_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            };
+            continue_run(&store, "child", &adapter, None, &options, &mut |_| {}).expect("go on");
+            from_child()
+        };
+        // The CLI could not take it in the turn that was ending.
+        let id = format!("later-{}1", crate::inbox::FROM_LEAD);
+        let heard = go_on(&id, "second result");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("second result"), "{heard:?}");
+        // What the user talks about with a subagent is between the two.
+        assert!(go_on("steer-user", "to the user").is_empty());
+    }
+
+    #[test]
     fn pending_notice_is_prepended_to_next_user_follow_up() {
         struct PromptCaptureAdapter {
             seen_prompts: RefCell<Vec<String>>,
@@ -6591,6 +6755,66 @@ mod tests {
         assert!(!text.contains("map it to `--provider`"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
         assert!(text.contains("Do the work yourself when it takes a few steps"));
+    }
+
+    #[test]
+    fn alpha_is_told_only_of_tools_that_its_session_has() {
+        use crate::session_tools::names_in_session;
+        let dir = TempDirGuard::new("dingo-eng-told");
+        let mut known = names_in_session(ProviderId::OPENAI, true, false, false);
+        known.extend(names_in_session(ProviderId::CLAUDE, true, false, false));
+        // It has a line of its own, which depends on whether there is a browser.
+        known.retain(|name| name != crate::browser::TOOL);
+        let told = |tools: &[String]| {
+            build_effective_role_instructions_with_data_dir(
+                &dir.0, &dir.0, None, "alpha", None, tools,
+            )
+            .expect("alpha instructions")
+        };
+        for (provider, daemon, read_only, delegate_only) in [
+            (ProviderId::OPENAI, true, false, false),
+            (ProviderId::CLAUDE, true, false, false),
+            (ProviderId::CODEX, true, true, false),
+            (ProviderId::CODEX, false, false, true),
+            (ProviderId::CLAUDE, false, false, false),
+        ] {
+            let tools = names_in_session(provider, daemon, read_only, delegate_only);
+            let text = told(&tools);
+            // The rule about changing bots says itself what to do without the tools.
+            let text = text.replace(
+                text.lines()
+                    .find(|line| line.starts_with("- Only the user and authorized Alpha"))
+                    .expect("rule about bots"),
+                "",
+            );
+            for name in &known {
+                assert!(
+                    tools.contains(name) || !text.contains(&format!("`{name}`")),
+                    "{provider}, daemon {daemon}: it has no {name}"
+                );
+            }
+        }
+        let text = told(&names_in_session(ProviderId::CLAUDE, true, false, false));
+        for named in [
+            "`council`",
+            "`best-of-n`",
+            "`review-panel`",
+            "`stop_subagent`",
+        ] {
+            assert!(text.contains(named), "{named}");
+        }
+    }
+
+    #[test]
+    fn scout_may_read_through_the_shell_and_never_write() {
+        let dir = TempDirGuard::new("dingo-eng-scout");
+        let text = build_effective_role_instructions(&dir.0, "scout", None).expect("scout");
+        assert!(
+            text.contains("use it for commands that only read"),
+            "{text}"
+        );
+        assert!(text.contains("Do NOT edit files"), "{text}");
+        assert!(!text.contains("Do NOT attempt to edit files or run shell"));
     }
 
     #[test]

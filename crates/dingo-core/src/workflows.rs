@@ -53,6 +53,9 @@ pub struct WorkflowStep {
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub provider: Option<ProviderId>,
+    /// Goes before the model of the role. Without a provider next to it, its name tells which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default = "default_true")]
     pub no_review: bool,
     #[serde(default)]
@@ -283,6 +286,7 @@ fn council() -> WorkflowSpec {
             ),
             depends_on: vec![],
             provider: None,
+            model: None,
             no_review: true,
             isolated: true,
         });
@@ -300,6 +304,7 @@ fn council() -> WorkflowSpec {
                 .map(|(peer, _)| peer.to_string())
                 .collect(),
             provider: None,
+            model: None,
             no_review: true,
             isolated: true,
         });
@@ -310,6 +315,7 @@ fn council() -> WorkflowSpec {
         prompt_template: "Summarize peer scores per candidate and flag missing votes. Recommend one proposal, explain disagreements and integrate useful alternatives. Do not edit files. Task: {task}\n{prev_outputs}".into(),
         depends_on: steps.iter().map(|s| s.id.clone()).collect(),
         provider: None,
+        model: None,
         no_review: true,
         isolated: true,
     });
@@ -346,6 +352,7 @@ fn review_panel() -> WorkflowSpec {
             ),
             depends_on: Vec::new(),
             provider: None,
+            model: None,
             no_review: true,
             isolated: false,
         })
@@ -356,6 +363,7 @@ fn review_panel() -> WorkflowSpec {
         prompt_template: "Synthesize the three specialist reviews below. Deduplicate overlapping findings, rank blocking issues first, and drop weak nitpicks. Do not edit files.\n\nReview target:\n{task}\n\n{prev_outputs}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".into(),
         depends_on: lenses.iter().map(|(id, _)| (*id).into()).collect(),
         provider: None,
+        model: None,
         no_review: true,
         isolated: false,
     });
@@ -383,6 +391,7 @@ fn best_of_n() -> WorkflowSpec {
             ),
             depends_on: Vec::new(),
             provider: None,
+            model: None,
             no_review: true,
             isolated: true,
         })
@@ -393,6 +402,7 @@ fn best_of_n() -> WorkflowSpec {
         prompt_template: "Compare the three isolated candidate implementations below using their diffs, verification results, and adherence to the task. Pick the single best candidate branch to merge, explain why it beats the other two, and note any follow-up fixes needed. Do not edit files.\n\nTask:\n{task}\n\n{prev_outputs}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".into(),
         depends_on: candidates.iter().map(|(id, _)| (*id).into()).collect(),
         provider: None,
+        model: None,
         no_review: true,
         isolated: false,
     });
@@ -488,6 +498,14 @@ pub fn resolve_workflow_step_provider(
 ) -> (ProviderId, Option<String>) {
     let (role_provider, role_model) =
         resolve_role_with_overrides(config, project_root, role_overrides, &step.role);
+    let named = step.model.as_deref().map(str::trim);
+    if let Some(model) = named.filter(|model| !model.is_empty()) {
+        let provider = step
+            .provider
+            .or_else(|| crate::tools::vendor_of(model))
+            .unwrap_or(role_provider);
+        return (provider, Some(model.to_owned()));
+    }
     if let Some(explicit) = step.provider {
         return (
             explicit,
@@ -744,6 +762,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Acting as the Elephant architect, explore the codebase in read-only mode and produce a rigorous technical specification and concrete step-by-step plan (files, symbols, edge cases, verification) for:\n{task}".to_owned(),
                     depends_on: Vec::new(),
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -753,6 +772,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Acting as a fresh stateless Goldfish auditor with no conversation bias, stress-test this specification against the repository files for unstated assumptions, missing edge cases, or over-engineering.\n\nOriginal request: {task}\n\nSpecification:\n{dep.spec}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["spec".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -762,6 +782,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Implement the requested task cleanly inside this session's worktree and verify all changes.\n\nOriginal request: {task}\n\nSpecification:\n{dep.spec}\n\nGoldfish audit notes:\n{dep.goldfish_review}".to_owned(),
                     depends_on: vec!["spec".to_owned(), "goldfish_review".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -771,6 +792,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Perform a fresh final code & regression review of the implemented changes before the user merges the session branch.\n\nOriginal request: {task}\n\nImplementation report:\n{dep.implement}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["implement".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -786,6 +808,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Create an actionable implementation plan (exact files, symbols, tests) for:\n{task}".to_owned(),
                     depends_on: Vec::new(),
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -795,6 +818,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Execute this plan and verify with tests.\n\nTask: {task}\n\nPlan:\n{dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -804,6 +828,7 @@ pub fn builtin_workflows() -> Vec<WorkflowSpec> {
                     prompt_template: "Review the diff and test output for regressions.\n\nTask: {task}\n\nBuild summary:\n{dep.build}\n\nEnd your response with a final line containing exactly `VERDICT: APPROVE` or `VERDICT: REJECT: <reason>`.".to_owned(),
                     depends_on: vec!["build".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2207,7 +2232,7 @@ pub struct WorkflowRetryContext {
     pub completed_run_ids: HashMap<String, String>,
 }
 
-fn load_workflow_snapshot_by_id(
+pub(crate) fn load_workflow_snapshot_by_id(
     data_dir: &Path,
     workflow_run_id: &str,
 ) -> Option<WorkflowRunSnapshot> {
@@ -2824,6 +2849,7 @@ mod tests {
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2833,6 +2859,7 @@ mod tests {
                     prompt_template: "{dep.spec}".to_owned(),
                     depends_on: vec!["spec".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2842,6 +2869,7 @@ mod tests {
                     prompt_template: "{dep.spec}".to_owned(),
                     depends_on: vec!["spec".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2851,6 +2879,7 @@ mod tests {
                     prompt_template: "{prev_outputs}".to_owned(),
                     depends_on: vec!["sec_audit".to_owned(), "edge_audit".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2873,6 +2902,7 @@ mod tests {
                     prompt_template: "a".to_owned(),
                     depends_on: vec!["b".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2882,6 +2912,7 @@ mod tests {
                     prompt_template: "b".to_owned(),
                     depends_on: vec!["a".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -2901,6 +2932,7 @@ mod tests {
                 prompt_template: "a".to_owned(),
                 depends_on: vec!["nope".to_owned()],
                 provider: None,
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -2925,6 +2957,7 @@ mod tests {
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
                 provider: None,
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -3063,6 +3096,7 @@ mod tests {
                     prompt_template: "Plan: {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3072,6 +3106,7 @@ mod tests {
                     prompt_template: "Audit A on {dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3081,6 +3116,7 @@ mod tests {
                     prompt_template: "Audit B on {dep.plan}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3090,6 +3126,7 @@ mod tests {
                     prompt_template: "Build with {dep.rev_a} + {dep.rev_b}".to_owned(),
                     depends_on: vec!["rev_a".to_owned(), "rev_b".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3154,6 +3191,7 @@ mod tests {
                     prompt_template: "First {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3163,6 +3201,7 @@ mod tests {
                     prompt_template: "Second {dep.first}".to_owned(),
                     depends_on: vec!["first".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3204,6 +3243,7 @@ mod tests {
                     prompt_template: "Part 1: {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3213,6 +3253,7 @@ mod tests {
                     prompt_template: "Part 2: {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3222,6 +3263,7 @@ mod tests {
                     prompt_template: "Combine {dep.w1} and {dep.w2}".to_owned(),
                     depends_on: vec!["w1".to_owned(), "w2".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3265,6 +3307,7 @@ mod tests {
                     prompt_template: "ok {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3274,6 +3317,7 @@ mod tests {
                     prompt_template: "boom {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3283,6 +3327,7 @@ mod tests {
                     prompt_template: "after {prev_outputs}".to_owned(),
                     depends_on: vec!["ok_step".to_owned(), "boom_step".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3345,6 +3390,7 @@ mod tests {
                     prompt_template: "Review {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3354,6 +3400,7 @@ mod tests {
                     prompt_template: "Deploy {dep.audit}".to_owned(),
                     depends_on: vec!["audit".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3419,6 +3466,7 @@ mod tests {
             prompt_template: "Audit {task}".to_owned(),
             depends_on: vec![],
             provider: None,
+            model: None,
             no_review: false,
             isolated: false,
         };
@@ -3446,6 +3494,7 @@ mod tests {
             prompt_template: "Build {task}".to_owned(),
             depends_on: vec![],
             provider: None,
+            model: None,
             no_review: true,
             isolated: false,
         };
@@ -3657,6 +3706,7 @@ mod tests {
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
                 provider: None,
+                model: None,
                 no_review: true,
                 isolated: false,
             },
@@ -3666,6 +3716,60 @@ mod tests {
         );
         assert_eq!(provider, ProviderId::CODEX);
         assert_eq!(model.as_deref(), Some("hunter-model"));
+    }
+
+    #[test]
+    fn the_model_of_a_step_goes_before_its_role_and_old_files_still_work() {
+        let old = r#"
+            name = "ranking"
+            description = "Three opinions"
+            [[steps]]
+            id = "a"
+            role = "scout"
+            prompt_template = "{task}"
+        "#;
+        let mut spec: WorkflowSpec = toml::from_str(old).expect("a file from before");
+        assert_eq!(spec.steps[0].model, None);
+        let written = toml::to_string_pretty(&spec).unwrap();
+        assert!(!written.contains("model"), "{written}");
+
+        let overrides = HashMap::from([(
+            "scout".to_owned(),
+            RoleModelConfig {
+                provider: Some(ProviderId::OPENCODE),
+                model: Some("role-model".to_owned()),
+                effort: None,
+            },
+        )]);
+        let seat = |spec: &WorkflowSpec| {
+            let ready = |kind| ProviderAuthState::available(kind, "ready");
+            let cfg = ProjectConfig::default();
+            let plan = preflight_workflow(&cfg, Path::new("."), spec, &overrides, &ready).unwrap();
+            let policy = plan.execution_policy(Vec::new());
+            assert_eq!(policy.step_models["a"], plan.seats[0].model);
+            (plan.seats[0].provider, plan.seats[0].model.clone())
+        };
+        let chosen = |provider, model: &str| (provider, Some(model.to_owned()));
+        assert_eq!(seat(&spec), chosen(ProviderId::OPENCODE, "role-model"));
+        for (provider, model, expected) in [
+            (None, "gpt-6.3-astra", ProviderId::CODEX),
+            (None, "claude-opus-5-6", ProviderId::CLAUDE),
+            (None, "some-model", ProviderId::OPENCODE),
+            (
+                Some(ProviderId::CLAUDE_OAUTH),
+                "claude-opus-5-6",
+                ProviderId::CLAUDE_OAUTH,
+            ),
+        ] {
+            spec.steps[0].provider = provider;
+            spec.steps[0].model = Some(model.to_owned());
+            assert_eq!(seat(&spec), chosen(expected, model));
+        }
+        let written = toml::to_string_pretty(&spec).unwrap();
+        assert_eq!(toml::from_str::<WorkflowSpec>(&written).unwrap(), spec);
+        spec.steps[0].provider = None;
+        spec.steps[0].model = Some(" ".to_owned());
+        assert_eq!(seat(&spec), chosen(ProviderId::OPENCODE, "role-model"));
     }
 
     #[test]
@@ -3679,6 +3783,7 @@ mod tests {
                 prompt_template: "{task}".into(),
                 depends_on: vec![],
                 provider: None,
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -3729,6 +3834,7 @@ mod tests {
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
                 provider: None,
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -3785,6 +3891,7 @@ mod tests {
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3794,6 +3901,7 @@ mod tests {
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3803,6 +3911,7 @@ mod tests {
                     prompt_template: "{dep.a}".to_owned(),
                     depends_on: vec!["a".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -3988,6 +4097,7 @@ mod tests {
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
                 provider: Some(ProviderId::CLAUDE),
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
@@ -4036,6 +4146,7 @@ mod tests {
                     prompt_template: "plan {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4045,6 +4156,7 @@ mod tests {
                     prompt_template: "build {dep.plan} {task}".to_owned(),
                     depends_on: vec!["plan".to_owned()],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4054,6 +4166,7 @@ mod tests {
                     prompt_template: "audit {task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4140,6 +4253,7 @@ mod tests {
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4149,6 +4263,7 @@ mod tests {
                     prompt_template: "{task}".to_owned(),
                     depends_on: vec![],
                     provider: None,
+                    model: None,
                     no_review: true,
                     isolated: false,
                 },
@@ -4230,6 +4345,7 @@ mod tests {
                 prompt_template: "{task}".to_owned(),
                 depends_on: vec![],
                 provider: Some(ProviderId::CLAUDE),
+                model: None,
                 no_review: true,
                 isolated: false,
             }],
