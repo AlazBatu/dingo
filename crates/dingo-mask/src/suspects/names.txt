@@ -1,0 +1,362 @@
+# First names and family names that at least four people in Wikidata have who are citizens of Turkey.
+# A * marks the first names of ten or more. Those are asked about in small letters as well.
+# Wikidata is in the public domain (CC0 1.0). Made with make_names.py; do not edit by hand.
+abacı abacıoğlu abalı abanoz abasıyanık abay abbas* abbasoğlu abdi abdil abdul abdulaziz
+abdulkadir* abdullah* abdurrahim abdurrahman* abdülaziz* abdülbaki abdülgani abdülhak abdülhakim
+abdülhalik abdülhalim abdülhamit abdülkadir* abdülkerim* abdülmecit abdülvahap abdülvahit
+abdürrahim* abdürrezzak abdüssamet* abidin* abuzer acar acartürk acer acet aclan acun acuner ada
+adak adal adalet adalı adam adanır adar aday adem* ademoğlu adil* adile adiloğlu adnan* adıbelli
+adıgüzel adıyaman adıyeke afacan afif afra afşar afşin afşın agah agop* ahmed* ahmet* ahmetoğlu
+ahsen ahu* ahunbay ahıskalı aka akad akagündüz akal akalın akan akansel akar akarca akarsu akat
+akata akay akaydın akbaba akbal akbay akbayrak akbaş akbaşlı akbel akbulut akbıyık akcan akdağ
+akdaş akdemir akdeniz akdoğan akduman akdur akel aker akgöl akgöz akgül akgün akgündüz akhan akif*
+akil akkan akkaya akkaş akkemik akkoyun akkoyunlu akkoç akkurt akkuş akkılıç akkın akman akmaz
+akova akoğlu akpolat akpınar aksakal aksan aksay aksel aksoy aksu aksungur aksöz aktan aktar aktay
+aktaş aktekin aktepe aktolga aktulga aktuna aktuğ aktürk akyar akyazı akyel akyol akyürek akyüz
+akyıldız akça akçakaya akçalı akçam akçaoğlu akçatepe akçay akçelik akçiçek akçura aköz aküzüm akı
+akıl akıllı akın* akıncı akıncıoğlu akış akışık akşar akşin akşit alaaddin* alaattin* alaca aladağ
+alaeddin alaettin* alagöz alakuş alan alankuş alanyalı alara alasya alataş alay alaçam albay
+albayrak albert aldemir aldırmaz aleko alemdar alemdaroğlu alev* aleyna* algan algül alhan ali*
+alican* alihan* alim* alimoğlu aliye* alişan alkan alkaya alkaş alkor alkım alkın alkış almila
+alnıaçık alp* alpagut alpan alpar alparslan* alpaslan* alpay* alpaydın alpdoğan alper* alperen*
+alphan alpman alpsoy alptekin alptürk alsan altan* altar altay* altaylı altaş altun altunay
+altunbaş altundağ altunel altunkaynak altuntaş altunışık altuğ* altın altınay altınbaş altındal
+altındağ altınel altıner altınkaya altınkaynak altınok altınoluk altınsoy altıntaş altıntop
+altınöz altınışık altıok altıparmak alver alyanak alçiçek alıcı amasyalı amaç amed amir anadol
+anar and andaç andıç angın ani ankaralı anlar anlı antmen anık anıl* apak apaydın arabacı aracı
+aral aram aran arar ararat aras* araslı arat arayıcı araz araç arca arcan arcayürek arda* arduç
+ardıç arel argun arhan ari arif* arife* arin arkan arkun arkın arman* armağan* arpacı arsal arsan
+arsebük arseven arslan* arslanoğlu arslantaş arslantürk arsoy artan artaç artun artuç arun arvas
+arzu* arzum arı arıbaş arıca arıcan arıcı arık arıkan arıkoğlu arın arınç arısan arısoy arıtürk
+arığ asaf* asal asan asena* asi asil asiye* asker aslan* aslaner aslanger aslanoğlu aslantaş
+aslantürk aslı* aslıhan* asma asu asude asuman* asutay asya asyalı asım* ata* atabay atabek
+ataberk atabey atacan atagün atahan atak atakan* atakişi ataklı atakol atala atalan atalar atalay*
+atalı ataman atamer atamtürk atan ataol ataoğlu atar ataseven atasever atasoy atav atay ataç ataş
+ateş atik atila* atilla* atlas atlı atlıhan atmaca atsız attila* atun atıcı atıf* atıl atılay
+atılgan atınç atış avar avcu avcı avcıoğlu avdan avni* avram avşar ayan ayanoğlu ayar ayas ayata
+ayaydın ayaz ayaşlı aybala aybar aybars aybay ayben ayberk* aybike aybüke* ayca aycan* ayda*
+aydan* aydar aydemir aydeniz aydilek aydin aydos aydoğan* aydoğdu aydoğmuş aydın* aydınalp aydıner
+aydınlı aydınlık aydınoğlu ayetullah ayfer* aygan aygen aygül aygün ayhan* aykan aykanat aykaç
+aykol aykurt aykut* aykılıç ayla* aylanç aylin* aymaz ayna aynacı aynur* ayoğlu aypar ayral
+ayrancı aysan aysel* aysu aysun* aytar aytaç* aytek aytekin* aytemiz ayten* aytuğ* aytül aytürk
+ayvacı ayvaz ayvazoğlu ayverdi ayyıldız ayça* ayçe ayçiçek ayık ayşe* ayşegül* ayşel ayşen*
+ayşenur* ayşin azad azak azaklı azat azer aziz* azize* azizoğlu azmi* azra* açan açba açelya açık
+açıkalın açıkel açıkgöz açıksöz açıl ağa ağacık ağan ağaoğlu ağar ağca ağralı ağırbaş aşar aşir
+aşkın* aşçı aşçıoğlu aşık* baba babacan babadağ babalık baban babaoğlu babayiğit babuşcu babür
+badem bademci bademsoy badur baha* bahadır* bahaeddin bahar* bahat bahattin* bahri* bahriye
+bahtiyar* bahçeci bak bakan bakar baki* bakkal bakkaloğlu bakıcı bakır bakırcı bakırcıoğlu bal
+bala balaban balak balamir balcı balcıoğlu bali balkan balkaya balkır ballı baloğlu balta baltacı
+baltacıgil baltacıoğlu balık balıkçı banu* baradan barak baran* baransel baras barbaros*
+barbarosoğlu bardakçı barkın barlas bartu* barut barutçu barçın barım barın barış* barışcan basa
+basak baskın basmacı basri* batman batmaz battal batu* batuhan* batuk batum batur baturalp baturay
+batı batıhan batın bay bayar bayat bayatlı bayav bayazıt baybars baybura baydar baydemir baydur
+bayer bayhan baykal baykan baykara baykurt baylan bayoğlu bayrak bayrakdar bayraklı bayraktar
+bayraktaroğlu bayraktutan bayrakçı bayram* bayramoğlu bayrı baysak baysal baysan baysoy baytar
+baytekin baytok bayındır bayır bayırlı baç bağ bağcı bağdatlı bağlan bağış baş başak* başar*
+başaran başarır başbuğ başer başkan başkaya başkurt başkut başol başoğlu başpınar baştan baştuğ
+baştürk başyiğit bebek becerikli bedel bedia* bediha bedii bedir bedirhan* bediz bedrettin* bedri*
+bedriye* bedros bedük begüm* behice behiye behiç* behlül behram behzat* behçet* bek bekar
+bekaroğlu beken beker bekin bekir* bekiroğlu bekmez beksaç bektaş bekçi belen beler belge belgin*
+belkıs* belli belma* benan bender bener bengi* bengisu* bengü* benler benli bensu berat* berber
+berberoğlu berdan bereket bereketoğlu beren berfin* berfu berhan beril* berin berivan berk*
+berkan* berkant* berkay* berkcan berke* berker berki berkin* berkman berksoy berköz berna* berra
+berrak* berrin* bertan* bertuğ besen besim* besler beste* betil betül* bey beyan beyaz beyazıt
+beyhan* beyoğlu beytullah* beyza* beyzanur bezci bezgin bezmen beşer beşerler beşir beşiroğlu
+biber bican bihter bilal* bildik bildirici bilek bilen biler bilge* bilgehan* bilgel bilgen bilgi
+bilgili bilgin* bilginer bilginoğlu bilgir bilgiç bilican bilici bilir bilkay billur bilsel
+binatlı binay binboğa biner bingöl bingül binici binnaz binnur binzet bir biran birand birant
+birben bircan birdal birgen birgül* birhan biricik birinci birkan* birlik birol* birsel birsen*
+biçen biçer bodur bolak bolat bolayır boncuk bor bora* boral boran* bostan bostancı boyacı
+boyacıoğlu boyar boyraz boysan boz bozacı bozan bozatlı bozbay bozbey bozdağ bozdemir bozdoğan
+bozer bozgeyik bozkaya bozkurt bozkuş bozok bozoğlu boztepe bozyel boğa boğaç boğos boşnak bucak
+budak buket* bulak bulduk bulut* bumin burak* burcin burcu* burgaz burhan* burhaneddin
+burhanettin* bursalı burç burçak* burçin* buse* buz buğa buğdaycı buğra* buğrahan böke bölek bölük
+bölükbaş bölükbaşı böre börekçi büke büker bülbül bülend bülent* bünyamin* bütün büyük büyükaşık
+büyükburç büyükkaya büşra* bıyık bıyıklı bıyıklıoğlu bıçak bıçakçı cabbar cafer* cahid cahide
+cahit* cam cambaz camcı can* canan* canbaz canberk* canbolat canda candan* candar candaş candemir
+caner* cankat cankurtaran canlı canpolat cansel canseven cansever cansu* cansun cansın cansız
+cantürk cavcav cavid cavidan cavit* caymaz cebe cebeci cebecioğlu cebrail celal* celaleddin
+celalettin* celayir celep celil* cem* cemal* cemaleddin cemalettin* cemali cemgil cemil* cemile*
+cemre* cenap cengiz* cengizhan* cenk* cennet ceran ceren* cerit cerrahoğlu cesur cevahir cevat*
+cevdet* cevher cevheri ceviz cevizci ceyda* ceyhan ceyhun* ceyla ceylan* cezmi* cihad cihan*
+cihangir* cihat* cilasun cimilli cin cindoruk cinel cingöz cirit civan civelek ciğerci coşan coşar
+coşkun* coşkuner cudi cuma* cumali* cumalı cumhur* cura cömert cüneyd cüneyt* cırık dal daldal
+dalgıç dalkılıç dalkıran dalokay daloğlu damar damgacı damla* danacı dane daniş danyal danış
+danışman danışmaz darga davaz david* davran davut* davutoğlu dayan dayı dayıoğlu dağ dağcı dağdaş
+dağdelen dağdeviren dağhan dağlaroğlu dağlı dağlıoğlu dağtekin dağıstan daş daşdemir daştan dede
+dedeoğlu defne* delen deli delibalta delibaş deligöz deliktaş demet* demir* demiral demiralp
+demiray demirağ demirbağ demirbaş demirbilek demircan demirci demircioğlu demirdağ demirdöğen
+demirel demirer demirezen demirhan demirkan demirkaya demirkol demirkıran demirli demirok
+demiroğlu demirsoy demirtaş demiryürek demirörs demiröz dengiz deniz* denizci denizhan denizli
+denli deran dere dereci dereli derici derin* derman dernek dertli derviş* dervişoğlu derya* deveci
+devecioğlu develi develioğlu devlet devran devrim* değer değerli değirmenci değirmencioğlu dibek
+dicle didar didem* dik diken diker dikici dikmen dila dilan* dilara* dilaver* dilber* dilek* diler
+dilhan dilik dilli dilligil dilmen dilruba dilsiz dilşat dindar dinler dino dinç dinçel dinçer*
+direk diren diri dirican dirik diril dirim diyar dizdar dizdaroğlu dizman dişli dolu dolunay domaç
+donat dora doruk* dost doyran doğa* doğan* doğanay doğancan doğaner doğanlar doğançay doğar doğaç
+doğramacı doğru doğruel doğruer doğrusöz doğruöz doğu* doğukan* doğulu doğuş* dudu duha duman
+dumanlı dumlu dur dura durak dural duran* durdu durgun durgut durmaz durmuş* durmuşoğlu dursun*
+dursunoğlu duru* durukan durul durusu duyan duyar duygu* duygulu duygun duymaz duymuş dökmeci
+döndü* dönmez dönmezer döğer döşemeci dülger dülgeroğlu dündar* dünya dürdane düz düzenli düzgün
+ebrar ebru* ebubekir* ebüzziya ece* ecem* ecer ecevit eczacıbaşı eda* edanur edgü edhem edib edibe
+ediboğlu edip* edis ediz* ednan efe* efecan efekan efendi efendioğlu efeoğlu efes efkan efsun
+eftim ege* egehan egeli egemen* ejder ekber eke eken eker ekici ekim ekin* ekinci ekiz ekmekçi
+ekmekçioğlu ekmel ekmen ekrem* ekren ekşi ekşioğlu ela* elanur elbir eldem eler elgin elhan
+eliaçık elibol elif* elife eliçin elma elmaağaçlı elmacı elmalı elmas elvan* elveren elvin elçi
+elçin* elçioğlu emek emekli emeksiz emel* emeç emil emin* emine* emir* emircan* emirhan* emiroğlu
+emrah* emre* emrecan emrehan emrullah* ender* ene ener enes* engin* enis* enise ensar* ensari
+ensarioğlu enver* eralp* erarslan eraslan erat erata eravcı eray* eraydın erbakan erbatur erbay
+erbaş erbek erbey erbil* erbulak ercan* erciyes ercüment* erdal* erdağ erdem* erdemir erdemli
+erdemoğlu erden* erdener erdeniz erdi* erdik erdil erdim erdin erdinç* erdoğan* erdoğdu erdoğmuş
+erdur erduran erdönmez erek erel erem eren* erenler erer erez ergen ergene ergenekon ergenç
+ergezer ergil ergin* ergun* ergüden ergüder ergül ergün* ergüner ergür ergüven erhan* erik erim
+erin erinç eriş erişen erişmiş erk erkal erkam erkan* erkanlı erkaya erkek erken erkin* erkman
+erkmen erkoç erkul erkut* erkuş erköse erman* ermiş erol* eronat erozan eroğlu ersagun ersan*
+ersay ersel* ersen* ersin* ersoy* ersun ersöz ertan* ertaç ertaş ertegün ertek ertekin ertem erten
+ertunç ertuğ ertuğrul* ertürk eryiğit eryurt eryılmaz erzen erzin erzincan erçelik erçetin erçin
+erşahin erşan esad esat* esen* esener esengül eser* esin* eskici eskin eskioğlu eslem esma* esmer
+esra* etem* ethem* evci evgin evin* evirgen evliya evliyaoğlu evren* evrensel evrim* eygi eylem*
+eylül* eymen eyyüp eyüboğlu eyüp* eyüpoğlu ezel ezer ezgi* ezgü eğilmez eşref* fadime* fadıl
+fahir* fahreddin fahrettin* fahri* fahriye faik* fakih falay faruk* fatih* fatima fatin fatma*
+fatmagül* fatmanur fatoş* faysal fazilet fazlı* fazlıoğlu fazıl* fazılet fedai fehim fehime fehmi*
+ferah feramuz feray* ferda* ferdi* ferhad ferhan* ferhat* ferhunde ferid feride* feridun* feriha*
+ferit* ferruh* feryal* ferzan fethi* fethiye fethullah fettah fettahoğlu fevzi* fevziye feyyaz*
+feyza* feyzi* feyzioğlu feyzullah* feza fidan fide figen* fikret* fikri* fikriye* filik filiz*
+firat firdevs* firuz firuzan fisun fitnat fişek fuad fuat* fulden fulya* funda* furkan* fügen
+füruzan füsun* fındık fındıklı fındıkoğlu fırat* fıratlı fırtına fırıncı fıçıcı gaffar galip*
+gamze* gani garbis garip garo gaye* gazanfer gazi* gazioğlu gedik gedikli gedikoğlu geldi gelen
+gemici gencay gencer genco genç gençay gençel gençer gençoğlu gençtürk george gerede gerger germen
+gerçek gerçeker geyik gezer gezgin gezici gezmiş geçer geçim gider giray girgin giritlioğlu giz
+gizem* gonca* gök gökalp* gökay* gökberk gökbulut gökcan gökdemir gökdeniz* gökdoğan göker gökgöl
+gökgöz gökhan* gökmen* göknil göknur göksal göksan göksel* göksen göksu* göktan göktaş göktepe
+göktuna göktuğ* göktürk gökçe* gökçek gökçen* gökçer gökşin göl gölbaşı göle göllü göncü gönen
+gönenç gönül* gönüllü gönültaş gör göral gören görgülü görgün görkem* görmez görmüş görür göymen
+gözcü gözde* göze gözen göztepe gözüaçık gözükara gözütok göçer göçmen göğüş gül* gülan gülay*
+gülbahar gülbay gülben gülbin gülcan* gülce gülcihan gülcü güldal gülden* güldeniz gülderen gülek
+gülen* güler* güleryüz güley gülez güleç güleş gülfem gülgün gülhan* gülin gülistan* güliz gülizar
+gülkan gülle güllü gülmez gülnar gülnihal gülnur* gülpınar gülsen gülser gülseren* gülses gülsoy
+gülsüm* gülsün gültekin* gülten* gülçelik gülçin* gülçiçek gülüm gülümser gülşah* gülşen* gümrükçü
+gümrükçüoğlu gümüş gümüşay gümüşkaya gümüşpala gümüşsoy gümüştaş gün günal günalp günay* günaydın
+günce günday gündem gündemir günden gündeş gündoğan gündoğdu gündüz* gündüzalp günel günenç güner*
+güneri güney* güneyli güneş* güngör* güngördü güngören güngörmüş günhan günlü günsel günseli*
+günsür güntekin güntürkün günver gür güralp güran güray* gürbüz* gürcan* gürdal gürdeniz gürel
+güreler güreli gürer gürgen gürhan* gürkan* gürkaynak gürkök gürlek gürler gürman gürmen gürol*
+gürpınar gürsan gürsel* gürses gürsoy gürsu gürtuna gürtunca gürzap gürün güven* güvener güvenir
+güventürk güvenç güz güzel güzelce güzide* güzin* güç güçhan güçlü güçyetmez gıyasettin haberal
+habib* habibe habil habip hacer* hacı* hacıbekiroğlu hacımustafaoğlu hacıoğlu hacısalihoğlu hadi*
+hafize* hafız* hafızoğlu hakan* hakkı* hakman haktan haktanır hakyemez haldun* hale* halid halide*
+halil* haliloğlu halim* halime* halis* halise halit* haluk* halıcı hamamcı hamamcıoğlu hamdi*
+hamdullah hami hamide hamidi hamit* hamiyet hamurcu hamza* hamzaoğlu han hancı handan* hande*
+hanefi hanife* hanifi hanım harika* harman harmancı harun* has hasan* hasanoğlu hasdemir hasip
+hasret hasırcı hatem hatemi hatiboğlu hatice* hatip hatipoğlu hatun havva* hayal hayat hayati*
+haydar* hayrettin* hayri* hayriye* hayrullah* hayrunnisa hazal* hazar hazel hazer haznedar
+haznedaroğlu hazım* hazır haşim* haşmet hediye hekimoğlu helin* helvacı helvacıoğlu heper hicabi
+hicri hidayet* hidayetoğlu hikmet* hilal* hilmi* himmet hiçyılmaz hoca hocaoğlu horasan horoz
+hozan hoşgör hrant hristo hulki hulusi* hun huri huriye* hurşit huseyin hüdai hülya* hümeyra hün
+hüner hür hürcan hürriyet hüsameddin hüsamettin* hüseyin* hüseyinoğlu hüsniye hüsnü* hüsrev hıdır
+hıfzı hızarcı hızır ibiş ibrahim* ibrahimoğlu iclal idil* idris* iffet ihsan* ikbal ikiz ikizer
+ikizoğlu ikram ilay ilayda* ildem ileri ilgen ilgi ilgün ilham ilhami* ilhan* ilkan ilkay* ilke*
+ilker* ilkim ilkin ilknur* ilter* ilyas* ilyasoğlu imam imamoğlu imdat imer imran* imre imren inal
+inam inan* inanoğlu inanç* inanır ince incekara incel incesu inci* incilay inkaya insel inönü
+ipek* ipekçi irem* iren irfan* iris isa* isak ishak* iskender* iskenderoğlu iskit islam islamoğlu
+ismail* ismet* israfil istemi iyigün izak izci izel izgi izmen izmirli izzet* izzettin* içen içli
+içten içöz işbilen işcan işeri işgören işlek işler işsever işçi jacques jak jale* jean jülide*
+kaan* kaba kabadayı kabak kabakçı kaban kabasakal kabataş kablan kabul kadem kader* kadir* kadri*
+kadriye* kadın kadıoğlu kafadar kafkas kaftancı kahraman* kahramanoğlu kahveci kahya kahyaoğlu kal
+kalafat kalafatoğlu kalay kalaycı kalaycıoğlu kaldırım kale kaleli kalelioğlu kalem kalemci
+kalender kalfa kalkan kalkandelen kalkavan kalmuk kalyon kalyoncu kalın kam kamacı kaman kamber
+kamer* kamil* kamran* kamuran* kan kanar kanat kanber kanburoğlu kanca kandemir kandil kaner
+kangal kani kanmaz kanoğlu kansu kantar kantarcı kantarcıoğlu kantoğlu kanık kapancı kaplan
+kaplanoğlu kaptan kaptanoğlu kapucu kar kara karaali karaarslan karaaslan karaağaç karababa
+karabacak karabay karabağ karabaş karabekir karabey karaboğa karabudak karabulut karabıyık karaca
+karacabey karacan karacaoğlu karadayı karadağ karadaş karademir karadeniz karadoğan karaduman
+karaer karagöl karagöz karagözoğlu karagül karagülle karahan karahasan karaibrahimgil
+karaismailoğlu karakaya karakaş karakoyun karakoç karakulak karakullukçu karakurt karakuş karaköse
+karaküçük karal karalar karalı karaman karamustafa karamustafaoğlu karan karanfil karaosmanoğlu
+karaoğlan karaoğlu karapınar karasoy karasu karatay karataş karatekin karatepe karavuş karayel
+karaytuğ karayılan karaçam karaçay karaşahin karcı karcıoğlu kardeş karekin kargı kargın karlı
+karpat karpuz kars karsan karslı karslıoğlu kart kartal kasal kasap kasapoğlu kasım* katipoğlu
+kavak kavaklı kavaklıoğlu kavakçı kavalcı kavas kavasoğlu kavaz kavlak kavuncu kavurmacıoğlu kaya*
+kayaalp kayabaş kayabaşı kayacan kayacık kayahan kayalar kayalı kayan kayaoğlu kayar kaygusuz
+kaygısız kayhan* kaymak kaymakçı kaymaz kaynak kaynar kaynarca kayra* kayı kayıhan kayıkçı kayır
+kayıran kayış kazak kazan kazancı kazancıoğlu kazaz kazmaz kazım* kaçan kaçar kaçmaz kağan* kaşif
+kaşıkçı kebapçı kefeli kekeç kekilli keklik keleş kelleci kemal* kemalettin* kemali kemaloğlu
+kemer kenan* kenanoğlu kenar kendirci kent kentel kenter kepenek kepez kerem* kerim* kerimoğlu
+kesen keser keseroğlu kesgin kesici kesim kesimal keskin keskiner ketenci keven kevork kevser*
+kezban* keziban keçeci keçeli keçelioğlu keşkek kibar kilimci kip kiper kiraz kirazoğlu kiremitçi
+kirkor kitapçı koca kocabaş kocabey kocabeyoğlu kocabıyık kocagöz kocak kocakaya kocaman kocaoğlu
+kocatepe kocatürk kohen koku kol kola kolat kolay kolcu koldaş koloğlu kolukısa kolçak konak konar
+konca konuk konukoğlu konur konuralp konyalı kop koparal koper kopuz koral koraltan koray* korcan
+korel korhan* korkmaz korkmazer korkut* koru korucu koruk korutürk kotan kotil koyun koyuncu
+koyunoğlu koz kozan kozanoğlu koç koçak koçal koçaş koçer koçoğlu koçyiğit koşan koşar kubat
+kubilay* kuday kuddusi kudret* kul kula kulaksız kulaksızoğlu kulaç kuloğlu kum kumbasar kumral
+kumru kundakçı kunt kunter kural kuran kurban kurdoğlu kurnaz kurt kurtaran kurtay kurtcebe
+kurtoğlu kurttekin kurtul kurtulan kurtulmuş kurtuluş* kuru kuruoğlu kuruçay kurşun kut kutal
+kutay* kutlar kutlay kutlu* kutluay kutluhan kutluk kutluğ kutman kutsal kuyaş kuyucu kuyumcu
+kuzey* kuzu kuzucu kuş kuşku kuşoğlu kuşçu kök köken köker köklü köksal* köksoy kökten köktürk
+kökçü kömürcü köprülü kör körmükçü köroğlu köse kösebay köseoğlu köylü köylüoğlu köymen kübra*
+külahçı külcü külekçi küpeli kürklü kürkçü kürkçüoğlu kürşad kürşat* kütük küçük küçükali küçükay
+küçüker küçükkaya küçükoğlu küçükşahin kılavuz kılınç kılınçarslan kılıç kılıçarslan kılıçaslan
+kılıçdaroğlu kılıçer kılıçkaya kılıçlı kılıçoğlu kınalı kınay kınık kıpçak kır kıral kıran kıratlı
+kıray kıraç kırbaş kırca kırcalı kırcı kırdar kırkpınar kırlı kırmızı kırmızıtaş kıroğlu kırtay
+kırık kırımlı kırşan kısa kısacık kıvanç* kıvrak kıvılcım* kıyak kıymet kıyıcı kızıl kızılay
+kızılcık kızıldağ kızılkaya kızıltan kızıltaş kızıltunç kızıltuğ kızılırmak kış lale* lami lara
+latif* latife laçin leblebici leman* lerzan levent* levi levon leyla* lila livaneli lokman* lütfi*
+lütfiye* lütfullah lütfü* macit* maden madra mahfi mahir* mahmud mahmut* mahsun makbule* maksut
+malik* malkoç manas manav manolya mansur maral maraş mardin marlalı martin masum mataracı matur
+mavi mavioğlu maviş mayda mazhar* mazlum* mağden mecdi mecit* medeni mediha* medine mehdi mehlika
+mehmed* mehmet* mehmetcan mehmetoğlu mehpare mehtap* mekin mekki melahat* melda* melek* melekoğlu
+melih* meliha* melik* melike* melis* melisa* melissa melodi meltem* memduh* memet memik memiş
+memişoğlu memnun menderes mendi menekşe menemencioğlu mengi mengü mengüç menteş menteşe meral*
+meray mercan merdan mergen merih* meriç* mersin mert* mertcan* merter mertol mertoğlu mervan
+merve* meryem* mestan mesude mesut* mete* metehan* metin* metiner meto mevlut mevlüde mevlüt*
+meydan meşe midhat mihri mihriban* mikail* mikdat mimaroğlu mina mine* mir miray* miraç* miroğlu
+mirza* mithat* mizgin molla moralı moran morgül morova moğulkoç moşe mualla* muammer* muazzez*
+muhammed* muhammet* muharrem* muhiddin muhittin* muhlis* muhsin* muhtar* muhterem muhteşem
+mukadder mukaddes mumcu mumcuoğlu mungan murad murat* murathan muratoğlu mursaloğlu murtaza musa*
+musaoğlu muslu mustafa* mustafaoğlu mustak mutlu* mutluer mutlugil muvaffak muz muzaffer* mübeccel
+müberra mücahit* müezzinoğlu müfide müfit* müftüoğlu müge* müjdat* müjde müjdeci müjgan* mükerrem
+mükremin mümin* mümtaz* münci münevver* münif münir* münire mürsel müslüm* müzeyyen müşerref mısır
+mısırlı mısırlıoğlu mızrak nabi nacar naci* naciye* nadi nadide nadir* nadire nadiye nafi nafiye
+nafiz* nagehan nagihan nahide nahit* nail* naile naili naim* naime naki nakkaş nalan* nalbant
+nalbantoğlu nami namlı namık* nar narin nas nasuh nasuhi nasır natali natık nayır naz* nazan*
+nazar nazif* nazife* nazik nazire nazlı* nazlıcan nazmi* nazmiye* nazım* naşide naşit nebahat*
+nebi nebil nebioğlu necat* necati* necdet* necip* necipoğlu necla* necmeddin necmettin* necmi*
+necmiye nedim* nedret* nefise* nehir* nejat* nejdet nejla nene nergis* nergiz neriman* nermin*
+nesibe nesim nesimi nesin nesip neslihan* neslişah nesrin* neva neval nevin* nevra nevzat* neyzi
+nezahat* nezaket nezih* nezihe* nezihi nezir neşe* neşet* nida* nigar nihad nihal* nihan* nihat*
+niko nikola nil* nilay* nilgün* nilüfer* nimet* nisa* nisan niyazi* nizam nizamettin* nizamoğlu
+nişancı nora noyan nubar nuh* nuhoğlu numan* numanoğlu nur* nural nuran* nuray* nurcan* nurdan*
+nureddin nurettin* nurgül* nurhan* nurhayat nuri* nuriye* nurkan nurlu nursel* nursen* nurten*
+nurullah* nurşen nusret* nutku nüket nükhet* nüzhet* ocak ocaklı odabaş odabaşı oduncu oflaz
+ofluoğlu ogan oguzhan ogün* ohannes okan* okay oktar oktay* okumuş okur okutan okutucu okuyan
+okyar okyay okçu okçuoğlu olca olcay* olcayto olga olgaç olgun* omer onan onar onaran onat onay
+ongun onur* onural onuralp onurcan onursal orak oral* oran orbay ordu orhan* orhon orhun* orkan
+orkun* orman ormancı orta ortaylı ortaç oruç oruçoğlu orçun* oskay osman* osmanağaoğlu osmanoğlu
+oto otçu ovalı oya* oylumlu oymak oyman oytun ozan* ozansoy oğan oğul oğulcan* oğur oğuz* oğuzcan
+oğuzhan* pak pakdemirli pakdil paker pakize* paksoy pala palabıyık pamir pamuk pamukçu papa
+papatya par parla parlak parlar parmaksız pars pasin paul paydaş paçacı paşa paşalı pehlivan
+pehlivanlı pehlivanoğlu pek pekcan pekdemir pekel peker pekin pekmezci pektaş pekşen pelin* pelit
+pembe perihan* perinçek perker pertev* pervin* perçin petek pir pirim pişkin polat* polatkan polen
+portakal poyraz poyrazoğlu prenses pulat pusat pınar* pınarbaşı rabia* raci rafet* raffi ragıp*
+rahim rahime rahman rahmi* rahşan raif* rakım ramazan* ramazanoğlu ramiz ramoğlu rana* rasih
+rasim* ratip rauf* raziye* raşit* recai* recep* refet* refik* refika reha* reis remzi* remziye*
+renan renda rende rengin* rençber resul* reyhan* rezan rezzan reçber reşat* reşit* rifat riza
+rober rojbin rojda rojin rona ruacan ruhan ruhi* ruhsar ruken* rukiye* rumeysa rutkay ruşen*
+rümeysa* rüstem* rüya rüzgar* rüçhan rüştü* rıdvan* rıfat* rıfkı rıza* saadet* saadettin* saatçi
+sabahat* sabahattin* saban sabancı sabih sabiha* sabire sabit* sabri* sabriye sabuncu sabuncuoğlu
+sacide sacit* sadak sade sadettin* sadi* sadiye* sadrettin sadri sadullah* sadun sadık* sadıkoğlu
+safa* safer saffet* safi safiye* sahir said* saide saim* saime saip sait* sak saka sakallı
+sakallıoğlu sakaoğlu sakarya saki sakin sakine sakıp salah salar salih* saliha* salihoğlu salim*
+salman saltuk saltık sam samancı samet* sami* samih samim* samir samiye samur san sancak sancaklı
+sancaktar sancar sandal sander sandıkçı sanem* saner sani saniye* sanrı sapan sapmaz sara* saral
+saran saray saraç saraçoğlu sare sargın sarhan sarkis sarman sarp* sarper* saruhan sarvan sarı
+sarıalioğlu sarıbaş sarıca sarıcaoğlu sarıcı sarıdoğan sarıgül sarıhan sarıkaya sarıoğlu sarısözen
+sarıtaş sarıyer sarıyıldız sarıçam satar satı satıcı satılmış satır sav savaş* savaşan savaşkan
+savaşçı savaşçın savcı savran say sayan sayar saydam saygun saygı saygılı saygın saylan sayman
+sayılgan sayılı sayın sayıner sazak sağ sağbaş sağdıç sağlam sağlık sağman sağır sağıroğlu
+sebahat* sebahattin* sebati sebile seda* sedanur sedat* sedef* seden sefa* sefer* sefil seher*
+sekban seker seki sel selahaddin selahattin* selamet selami* selamoğlu selcan selcen* selda* selek
+selen* selim* selime selimoğlu selin* selma* selman* selva selver selvi selçuk* sema* semahat
+semerci semercioğlu semih* semiha* semir semiz semra* sena* sencer senem* seniha sennaroğlu sera
+seracettin serap* seray serbest sercan* serdal* serdar* serdaroğlu serdengeçti seren serenay
+serezli sergen serhan* serhat* serim serin serkan* serkis sermet* serpil* serra* sert sertan*
+sertaç* sertbaş sertdemir sertel serter sertoğlu sertçelik server servet* seval* sevan sevcan*
+sevda* sevde seven sevencan sever sevgi* sevgili sevgin sevi sevil* sevilay* sevim* sevimli sevin
+sevindik sevinç* sevtap* seyda seydi seyfettin* seyfi* seyfullah seyhan* seyhun seyid seyit*
+seyithan seyman seymen seyran seyyid seyyit seza sezai* sezal sezen* sezer* sezgi sezgin* sezin*
+seçer seçil* seçkin* seçkiner sibel* simay* simge* sina sinan* sinanoğlu sincar sinem* sipahi
+sipahioğlu sirel siret sirmen sitare sivri sivrikaya sivrioğlu sofu sofuoğlu sokullu solak
+solakoğlu soley solmaz somel somer somuncu sonat sonay soner* songül* soran soyak soydan soydaş
+soyer soygeniş soykan soykut soylu soysal soytaş soytürk suat* suavi subaşı sucu sude* sudi suha
+sulhi sultan* sulu suman sumru sun suna* sunal sunar sunay sungu sungur sunter suphi* sururi susam
+suzan* sökmen sönmez sönmezoğlu söylemez söylemezoğlu söyler sözen sözer sözeri sözmen söğüt süalp
+süer süha* süheyl* süheyla* sükan süleyman* süleymanoğlu sülün sümbül sümer sümeyra* sümeyre*
+sümeyye* süner sür süren sürenkök sürer süreyya* sürmeli sürmen sürücü süslü sütçü süzen süzer
+sıddık* sıdıka* sıla* sılay sırakaya sırma sırrı* sıtkı* sıvacı sığırcı tabak tabakoğlu tacettin
+taha* tahincioğlu tahir* tahsin* tak taki talat* talay talha* tali talip* talu tamer* tan*
+tandoğan taner* tanju* tankut tanman tanoğlu tanrıkulu tanrıverdi tanrıöver tansel* tansu* tanyel
+tanyeli tanyeri tanyolaç tanyıldızı tanç tanık tanıl tanır tanış tara tarakçı tarcan tarhan
+tarkan* tartan tarı tarık* tarım tatar tataroğlu tatlı tatlıoğlu tatlıses tayfun* tayfur taygun
+taylan* tayyar tayyip taş taşan taşar taşdelen taşdemir taşdoğan taşer taşkan taşkent taşkın*
+taşkıran taşlı taşova taşpınar taştan taştekin taşyürek taşçı taşçıoğlu teber tecer tecimer tek
+tekand tekay teke tekeli tekelioğlu teker tekeş tekgül tekin* tekinalp tekinay tekindor tekiner
+tekman teksöz tektaş tekçe telat telatar telci telek telli temel* temelli temiz temizel temizer
+temizkan temmuz temur temür teoman* tepe tepecik tepeli tercan terzi terzioğlu tetik tevfik* tez
+tezcan tezel tezer tezkan tibet tijen tilbe timur* timuroğlu timuçin* tiryaki tiryakioğlu titiz
+togay tok tokat tokatlı tokay tokaç tokcan tokdemir toker tokgöz toklu tokmak toksoy toksöz toktaş
+tokur tokuç tokuş tolan tolga* tolgahan tolgay tolon tolun tolunay tomris* tomruk ton tonbul
+tonguç* top topaktaş topal topaloğlu topbaş topkara topkaya toplu toprak topsakal toptan toptaş
+topuz topçu topçuoğlu tor toraman torlak toros torun tosun tosunoğlu tosyalı toy toygar tozan
+tozlu toçoğlu tuana tuba* tufan* tugay* tulay tulga tulgar tulunay tuna* tunahan* tunakan tunalı
+tunay tunca tuncay* tuncel tuncer* tunga tunç* tunçalp tunçay tunçbilek tunçer tur tura tural
+turan* turanlı turfan turgay* turgut* turhan* turna turp turunç tutak tutal tutar tutku tutkun
+tuvana tuzcu tuzcuoğlu tuğ tuğal tuğba* tuğberk tuğcu tuğlu tuğra tuğrul* tuğçe* töker tönük töre
+tözüm tözün tüfekçi tüfekçioğlu tükel tükenmez tülay* tülek tülin* tülü tülümen tümay tümen tümer
+tümkaya tümtürk tünay türe türedi türegün türel türeli türen türer türk türkan* türkay türkcan
+türkdoğan türken türker* türkeri türkeş türkgeldi türkkan türkmen türkmenoğlu türkoğlu türksoy
+türkyılmaz türköz türsen tütüncü tüysüz tüzel tüzemen tüzer tüzün tüzüner tınaz tırpan tırpancı
+tığ tığlı uca ufuk* ulagay ulas ulay ulaş* ulu ulubay ulucan uludağ uluengin uluer ulukan ulukaya
+uluocak ulus ulusal ulusan ulusoy ulusu ulutaş ulutürk uluç uluçam uluçay uluğ ulvi* ulviye uman
+umar umay umran umur* umut* umutcan unat uncu ungan ural uran uras uraz urhan ursavaş usanmaz uslu
+usluer usman usta ustabaş ustaoğlu utkan utku* utlu uyan uyanık uyar uyaroğlu uygar* uygun uygur
+uysal uytun uzan uzar uzay uzel uzer uzgören uzman uzun uzuner uzunhan uzunkaya uzunlar uzunoğlu
+uçak uçan uçar uçkan uçman uğraş uğur* uğural uğurcan* uğurel uğurlu uğurtan uşaklıgil vahan
+vahap* vahdet vahdettin vahit* vahram vakkas vakur vanlı varan vardal vardar vardarlı varlı varlık
+varol vasfi vasfiye vasıf vatan vatansever vecdi* vecihi vedat* vefa* vefik vehbi* veli* velioğlu
+veral verda veysel* veysi vezir veziroğlu vildan* volkan* vural* vuran vurgun vuslat yadigar
+yahya* yahşi yaka yakan yakar yakup* yakupoğlu yakut yakın yalaz yaldız yalkın yalman yalnız
+yalvaç yalçın* yalçındağ yalçıner yalçınkaya yalçıntaş yalım yalın yamak yaman* yamanoğlu
+yamantürk yamaç yanar yanardağ yanis yankı yanık yanıkoğlu yanılmaz yapar yaprak* yapıcı
+yapıcıoğlu yaralı yaran yarar yardım yardımcı yaren* yarkın yarman yasak yasan yasar yasemin*
+yaser yasin* yasir yasmin yassa yastı yavaş yavaşoğlu yaver yavru yavuz* yavuzcan yavuzer
+yavuzyılmaz yay yaycıoğlu yayla yaylacı yaylalı yaylı yaz yazan yazar yazgan yazıcı yazıcıoğlu
+yazır yağan yağcı yağcıoğlu yağlı yağmur* yağız* yaşa yaşam yaşar* yaşaroğlu yaşın yekta* yel
+yelda* yeldan yeliz* yenal yenen yener* yeni yeniay yenice yenigün yenilmez yeniçeri
+yenişehirlioğlu yentür yerebakan yerli yerlikaya yesari yeter yetik yetim yetiş yetkin yetkiner
+yeğen yeğenoğlu yeğin yeşil yeşilbaş yeşilkaya yeşiltaş yeşiltepe yeşilyurt yeşim* yigit yiğit*
+yiğitbaşı yiğitcan yiğiter yiğithan yolaç yolaçan yolcu yoldaş yonca* yontar yorgancıoğlu yorgo
+yorulmaz yozgat yuluğ yumuşak yunus* yurdaer yurdakul yurdanur yurdatapan yurt yurtdaş yurtseven
+yurtsever yurttaş yusuf* yusufoğlu yönder yöntem yörük yörükoğlu yüce yücedağ yüceer yücel*
+yücelen yücesan yücesoy yücetürk yüksek yüksel* yürekli yürür yüzbaşıoğlu yüzer yıkılmaz yılancı
+yıldıran yıldıray* yıldırım* yıldırır yıldız* yıldızhan yıldızlı yıldızoğlu yılman yılmaz*
+yılmazer yılmazkaya yırcalı zabun zafer* zahid zahide zahit zaim zaimoğlu zaman zan zana zararsız
+zati zaza zehir zehra* zekai* zekeriya* zeki* zekiye* zeliha* zengin zeren zerrin* zeybek zeydan
+zeynel* zeynep* zeyno zeyrek zeytin zeytinoğlu zeyyat zihni* zilan zileli ziya* ziyaeddin
+ziyaettin zobu zor zorba zorlu zuhal* zübeyde* zübeyir zühal* zühtü* zülal züleyha* zülfikar zülfü
+zülküf* zümrüt çabuk çakal çakan çakar çakmak çakmaklı çakmakçı çakıcı çakıl çakın çakır çakıroğlu
+çalhanoğlu çallı çalık çalıkuşu çalış çalışkan çalışkanoğlu çalışlar çalışır çam çamaş çamcı
+çamkerten çamlı çamlıbel çamlıca çamoğlu çanak çanakçı çanga çankaya çapa çapan çapanoğlu çapar
+çapkınoğlu çaplı çapoğlu çapın çarkacı çarkçı çarmıklı çatak çatal çatalbaş çavdar çavuş çavuşoğlu
+çay çayan çaylı çayır çağan çağatay* çağdaş* çağla* çağlar* çağlayan* çağlıyan çağman çağrı* çağıl
+çağın çağıran çebi çeken çeker çekirge çekiç çelebi çelebioğlu çelen çelenk çelik çelikbilek
+çelikel çeliker çelikkan çelikkol çengel çepni çerkes çerkez çerçi çete çetik çetin* çetinel
+çetiner çetinkaya çetintaş çevik çevikel çeçen çiftçi çiftçioğlu çil çilek çilem çiler çilesiz
+çilingir çilingiroğlu çilli çiloğlu çimen çinici çirkin çitil çivi çizer çizmeci çizmecioğlu
+çiçek* çiçekoğlu çiğdem* çoban çobanlı çobanoğlu çokal çoker çolak çolakoğlu çolpan çopur
+çopuroğlu çora çorbacıoğlu çoruh çubuk çubukçu çuhadaroğlu çukur çukurova çulha çulhaoğlu çöl
+çölgeçen çömez çınar* çıpa çıplak çırak çırakoğlu çıray çıtak çığ öcal öcalan ödemiş öge ögel öker
+ökkeş ökmen öksüz ökte öktem ökten ölmez ölçer ömer* ömercan ömeroğlu ömür* ömürcan önal önalan
+önay öncel öncü önder* önel önem önen öner* öney öneş öngel öngör öngören önol önsoy ören örer
+örge örgül örnek örs övünç öyken öykü* öymen özak özal özalp özan özarslan özaslan özata özatay
+özay özaydın özaydınlı özbakır özbal özbay özbaş özbek özben özberk özbey özbilen özbilgin özbir
+özbolat özbudak özcan* özdal özdamar özdağ özdaş özdek özdem özdemir* özdemiroğlu özden* özder
+özdeş özdil özdilek özdoğan özek özel özen özensoy özenç özer* özercan özeren özerman özgan özge*
+özgecan özgen* özgener özgentürk özgenç özger özgun özgökçe özgü özgül* özgüler özgün* özgüner
+özgür* özgüç özhan* özil öziş özkal özkan* özkara özkaya özkazanç özker özkol özkul özkurt özkök
+özköse özkırımlı özlem* özlen özler özlü özlük özmen özmert öznur* özoğul özoğuz özpolat özpınar
+özsan özsoy özsu özsöz öztan öztaş öztekin öztop öztoprak öztorun öztrak öztuna öztunalı öztunç
+özturan öztürk öztürkmen özveren özyazıcı özyaşar özyer özyiğit özyurt özyüksel özyürek özyıldız
+özyılmaz özçelik özçimen özçoban özüdoğru özüm özışık özşahin öğün öğünç öğüt ülgen ülger ülke
+ülken ülker* ülkü* ülkümen ülman ümit* ümitcan ümmü ümmühan ümran* ünal* ünalan ünaldı ünel üner
+üney üngör ünlü ünlüer ünlütürk ünsal* ünsalan ünver ünüvar üresin üreyen ürgüplü ürkmez ürün
+üsküdarlı üstel üstün* üstündağ üstünel üstüner üstünkaya üzel üzer üzeyir üzüm üzümcü üçer üçok
+üçüncü ıbrahim ılgaz ılgın ılıcak ırgat ırmak* ıtır ışık* ışıklar ışıklı ışıl* ışılay ışın* ışınsu
+ışıtan şaban* şadan* şadi* şafak* şah şahabettin şahan şahap* şahbaz şahika şahin* şahinbaş
+şahiner şahinkaya şahinoğlu şahintürk şakar şakir* şallı şamil* şamlı şamlıoğlu şan şanal şanlı
+şanlıtürk şanver şar şatır şavlı şaziye şaş şaşmaz şebnem* şefik* şefika* şehmuz* şehnaz şehzade*
+şeker şekerci şekeroğlu şekibe şekip* şemseddin şemsettin* şemsi* şen şenalp şenay* şencan şendil
+şenel şener* şengel şengör şengöz şengül* şengün şeniz şenler şennur şenocak şenol* şenova şenses
+şensoy şentürk şenyurt şenyürek şenyüz şerafettin* şerbetçioğlu şeref* şerif* şerife* şerifoğlu
+şermin şevket* şevki* şevval* şeyda* şeyhmus şeyma* şeşen şimşek şimşir şinasi* şipal şirin*
+şişman şuayip şule* şölen şükran* şükriye* şükrü* şükür şık
