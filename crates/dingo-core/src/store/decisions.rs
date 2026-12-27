@@ -6,6 +6,7 @@
 //! assumption  assumed ─► answered        the user corrected it
 //!               └────► accepted          the user agreed
 //! answered, accepted ──► gone            the user no longer stands by it
+//! assumption  assumed ─► gone            the agent took back its own repeat
 //! ```
 //! An agent never waits inside the tool call. What it has to hear is kept in `message` until
 //! the daemon has put it in the run's inbox, so a restart loses neither question nor answer.
@@ -101,6 +102,13 @@ struct Assumption {
     because: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     instead: String,
+}
+
+/// The other form of `note_assumption`: the agent's own entry was a repeat.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakeBack {
+    take_back: i64,
 }
 
 /// What the user did with a decision.
@@ -238,13 +246,14 @@ pub fn schemas(key: &str) -> Vec<Value> {
         },"required":["parts"],"additionalProperties":false}
     });
     let assumption = json!({
-        "decided": text("What you decided, in one sentence, in the user's language."),
+        "decided": text("What you decided, in one sentence, in the user's language. Always needed, except with take_back."),
         "because": text("Why. One sentence."),
-        "instead": text("The one other way, as a short instruction the user can choose with one press, such as \"Use ISO dates\". At most 80 characters. Leave it out when there is no single other way.")
+        "instead": text("The one other way, as a short instruction the user can choose with one press, such as \"Use ISO dates\". At most 80 characters. Leave it out when there is no single other way."),
+        "take_back": {"type":"integer","description":"Only when Dingo told you that your new entry is similar to another and both are the same decision: the number of your entry. Send it alone, without the other fields."}
     });
     [
         (TOOLS[0], "Ask the user to choose when the answer changes what you build and you cannot find it out yourself. Returns at once and tells you whether to continue or to wait. Look at read_decisions first and never ask the same thing twice.", question, vec!["title","options","recommended","reversible"]),
-        (TOOLS[1], "Record something you decided without asking that the user might have wanted differently. The user sees the list when you finish and can correct it.", assumption, vec!["decided"]),
+        (TOOLS[1], "Record something you decided without asking that the user might have wanted differently. The user sees the list when you finish and can correct it.", assumption, vec![]),
         (TOOLS[2], "Read what the user already decided in this project. Newest first.", json!({}), vec![]),
     ]
     .into_iter()
@@ -531,6 +540,11 @@ impl SqliteStore {
                 if !features.enabled(ASSUMPTIONS, project_key) {
                     return Ok("The user does not keep a list of assumptions. Mention it in your reply if it matters.".into());
                 }
+                if input.get("take_back").is_some() {
+                    let TakeBack { take_back: id } = parse(input)?;
+                    self.take_back_decision(run_id, id)?;
+                    return Ok(format!("#{id} is off the list. Continue."));
+                }
                 let a: Assumption = parse(input)?;
                 within("decided", &a.decided, 240)?;
                 for (name, s, max) in [("because", &a.because, 240), ("instead", &a.instead, 80)] {
@@ -550,7 +564,10 @@ impl SqliteStore {
                     None,
                     now,
                 )?;
-                Ok(format!("Recorded as #{id}. Continue."))
+                Ok(match self.repeat_notice(run_id, id) {
+                    Some(notice) => format!("Recorded as #{id}. {notice}"),
+                    None => format!("Recorded as #{id}. Continue."),
+                })
             }
             "read_decisions" => {
                 let rows = self.decision_rows(

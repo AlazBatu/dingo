@@ -8,6 +8,7 @@ use super::*;
 use crate::features::{Features, ASSUMPTIONS};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 /// What belongs on the list. Every agent reads the same words.
@@ -125,12 +126,36 @@ impl Decided {
     fn is_like(&self, other: &str) -> bool {
         let words = |text: &str| -> Vec<String> {
             let text = text.to_lowercase();
-            let mark = |c: char| ".,;:!?\"'“”‘’*_`".contains(c);
-            let words = text.split_whitespace().map(|word| word.trim_matches(mark));
+            let quote = |c: char| "\"'“”‘’*_`".contains(c);
+            let mark = |c: char| quote(c) || ".,;:!?".contains(c);
+            // What starts a word can belong to it: `.env`, `!archived`.
+            let words = text.split_whitespace();
+            let words = words.map(|word| word.trim_start_matches(quote).trim_end_matches(mark));
             words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
         };
         words(&self.decided) == words(other)
     }
+}
+
+/// Whether two decisions share so many words that they may be the same. Opposites do too, so only
+/// the agent that wrote one of them can tell.
+fn may_be_same(one: &str, other: &str) -> bool {
+    let words = |text: &str| -> BTreeSet<String> {
+        let text = text.to_lowercase();
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    };
+    let (one, other) = (words(one), words(other));
+    one.intersection(&other).count() * 10 >= one.union(&other).count() * 6
+}
+
+/// What may be the same decision as the entry `id`, newest first.
+fn repeats_of(listed: &[(i64, String)], id: i64) -> Vec<&(i64, String)> {
+    let Some((_, text)) = listed.iter().find(|(other, _)| *other == id) else {
+        return Vec::new();
+    };
+    let others = listed.iter().filter(|(other, _)| *other != id);
+    others.filter(|(_, o)| may_be_same(text, o)).collect()
 }
 
 /// `answer` without the lines about decisions, so that they cannot get in the way of a verdict.
@@ -216,6 +241,45 @@ impl SqliteStore {
         let known = Self::listed(&conn, &lead).ok()?;
         let same = known.into_iter().find(|(_, text)| new.is_like(text));
         same.map(|(id, _)| id)
+    }
+
+    /// What an agent hears when its new entry `id` may repeat another. The entry is on the list
+    /// already, so nothing is lost when the agent does not react.
+    pub(super) fn repeat_notice(&self, run_id: &str, id: i64) -> Option<String> {
+        const SHOWN: usize = 3;
+        let lead = self.lead_of(run_id).ok()?;
+        let listed = Self::listed(&*self.lock_conn().ok()?, &lead).ok()?;
+        let repeats = repeats_of(&listed, id).into_iter().take(SHOWN);
+        let lines: Vec<String> = repeats.map(|(id, text)| format!("#{id}: {text}")).collect();
+        (!lines.is_empty()).then(|| {
+            format!(
+                "The list already has something similar:\n{}\nIf that is the same decision in other words, take yours back: call note_assumption with only {{\"take_back\":{id}}}. If yours is a different decision, leave it and continue.",
+                lines.join("\n")
+            )
+        })
+    }
+
+    /// Deletes an entry that an agent calls a repeat. It has to be the agent's own, the user must
+    /// not have reacted to it, and what it repeats must still be on the list.
+    pub(super) fn take_back_decision(&self, run_id: &str, id: i64) -> Result<(), StoreError> {
+        let lead = self.lead_of(run_id)?;
+        let mut conn = self.lock_conn()?;
+        // Two agents must not each take back the entry the other one points at.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let is_repeat = !repeats_of(&Self::listed(&tx, &lead)?, id).is_empty();
+        let deleted = is_repeat
+            && tx.execute(
+                "DELETE FROM decisions WHERE id=?1 AND run_id=?2 AND kind='assumption' AND status='assumed'
+                 AND json_extract(body,'$.found_by') IS NULL",
+                params![id, run_id],
+            )? == 1;
+        if !deleted {
+            return Err(StoreError::InvalidData(format!(
+                "#{id} stays on the list. You can take back only an entry of your own that the user has not reacted to and that repeats another one"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn has_decided_since(&self, run_id: &str, since: i64) -> Result<bool, StoreError> {
@@ -581,6 +645,11 @@ mod tests {
             ),
             ("Anna sees what Ben wrote", "Ben sees what Anna wrote"),
             ("Silinen notlar geri gelir", "Silinen notlar geri gelmez"),
+            (
+                "The export leaves out .env files",
+                "The export leaves out env files",
+            ),
+            ("The list shows !archived", "The list shows archived"),
         ] {
             let db = db();
             for text in [one, other] {
@@ -594,7 +663,64 @@ mod tests {
             assert_eq!(found.unwrap(), 0, "both are on the list");
             add(&db, "alone", "alpha", None, "Fix it");
             assert_eq!(db.record_own_decisions("alone", &answer, 2).unwrap(), 2);
+            add(&db, "empty", "alpha", None, "Fix it");
+            add(&db, "hunter-2", "hunter", Some("empty"), "Fix it");
+            let found = db.record_found_decisions("hunter-2", &answer, 2);
+            assert_eq!(found.unwrap(), 2, "{other}");
         }
+    }
+
+    #[test]
+    fn an_agent_can_take_back_only_its_own_repeat() {
+        let db = db();
+        let tool = |run: &str, input: Value| {
+            db.decision_tool(run, "note_assumption", input, &Features::default(), 1)
+        };
+        let note = |run: &str, text: &str| tool(run, json!({ "decided": text })).unwrap();
+        let take_back = |run: &str, id: i64| tool(run, json!({ "take_back": id }));
+
+        assert_eq!(
+            note("lead", "Reports use A4 paper"),
+            "Recorded as #1. Continue."
+        );
+        // Nothing on the list is like it, so nothing would tell the user about it any more.
+        assert!(take_back("lead", 1).is_err());
+        let told = note("hunter-1", "All reports use A4 paper");
+        for part in [
+            "Recorded as #2",
+            "#1: Reports use A4 paper",
+            "{\"take_back\":2}",
+        ] {
+            assert!(told.contains(part), "{told}");
+        }
+        assert_eq!(
+            texts(&db, "hunter-1").len(),
+            1,
+            "it is there without an answer"
+        );
+        assert!(take_back("lead", 2).is_err(), "of another session");
+        let both = json!({"decided": "Notes are kept", "take_back": 2});
+        assert!(
+            tool("hunter-1", both).is_err(),
+            "a new decision would be lost"
+        );
+        take_back("hunter-1", 2).unwrap();
+        assert!(texts(&db, "hunter-1").is_empty());
+        assert!(take_back("hunter-1", 2).is_err());
+        assert!(
+            take_back("lead", 1).is_err(),
+            "the last one of its kind stays"
+        );
+
+        note("lead", "The reports use A4 paper");
+        let accept = crate::store::decisions::DecisionReply::Accept;
+        db.reply_decision(3, &accept, 2).unwrap();
+        assert!(take_back("lead", 3).is_err(), "the user agreed to it");
+
+        db.record_found_decisions("hunter-1", "DECIDED: Reports now use A4 paper", 3)
+            .unwrap();
+        assert!(take_back("lead", 4).is_err(), "the Watchdog found it");
+        assert_eq!(texts(&db, "lead").len(), 3);
     }
 
     #[test]
