@@ -560,6 +560,52 @@ fn formulas_with_two_multiplied_numbers_are_reported() {
     }
 }
 
+/// `&L` puts what follows to the left, `&12` sets its size and `&B` makes it bold.
+#[test]
+fn the_codes_of_a_header_stay_outside_the_names() {
+    let rules = RULES.replace("[file.columns]", "other_text = \"text\"\n[file.columns]");
+    let desk = Desk::new(&rules);
+    let header = "&amp;LAyşeYılmaz2&amp;C&amp;\"Arial,Bold\"&amp;12Ayşe Yılmaz&amp;R&amp;K00FF00Ayşe Yılmaz &amp;P&amp;&amp;&amp;N";
+    let with = |header: &str| {
+        let mut parts = workbook();
+        let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("&amp;LÜst Ülkü"));
+        *sheet = sheet.replace("&amp;LÜst Ülkü", header);
+        parts
+    };
+    let real = with(header);
+    desk.write("real/a.xlsx", pack(&real));
+    desk.mask();
+    let part = "xl/worksheets/sheet1.xml";
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let sheet = &masked[part];
+    for kept in [
+        "<oddHeader>&amp;LKişi_",
+        "&amp;C&amp;\"Arial,Bold\"&amp;12Kişi_",
+        "&amp;R&amp;K00FF00Kişi_",
+        " &amp;P&amp;&amp;&amp;N</oddHeader>",
+    ] {
+        assert!(sheet.contains(kept), "{kept}: {sheet}");
+    }
+    desk.unmask();
+    let back = unpack(&desk.read("back/a.xlsx"));
+    assert!(back[part].contains(header), "{}", back[part]);
+
+    // The search does not see a name with a code in it, so the check has to.
+    desk.write(
+        "real/a.xlsx",
+        pack(&with("&amp;LÖrnek Gıda &amp;BTarım A.Ş.")),
+    );
+    let said = printed(&desk.run(&["mask", "real", "other"]), 3);
+    assert!(
+        said.contains("a real value is left in xl/worksheets/sheet1.xml"),
+        "{said}"
+    );
+    // The letter of a code is none of a name.
+    desk.write("real/a.xlsx", pack(&with("&amp;LAle &amp;Bu")));
+    desk.mask();
+}
+
 #[test]
 fn a_workbook_comes_back_as_it_was() {
     let desk = Desk::new(RULES);

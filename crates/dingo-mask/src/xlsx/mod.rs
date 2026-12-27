@@ -5,6 +5,7 @@
 
 mod data;
 mod formula;
+mod header;
 mod package;
 mod sheet;
 mod xml;
@@ -457,13 +458,12 @@ impl<'a, 'r> Book<'a, 'r> {
         if text.trim().is_empty() || part.starts_with("xl/charts/chart") && parent == "v" {
             return Ok(());
         }
-        let listed = TEXTS.iter().find(|(name, _)| *name == parent);
         let what = match document_text(part) {
             Some(shown) if shown.contains(&parent) => return Ok(()),
             Some(_) => self.document_place(part, parent, &text),
             None if part.ends_with(".vml") && VML_TEXT.contains(&parent) => What::Text,
-            None => match listed {
-                Some((_, what)) => *what,
+            None => match listed_text(parent) {
+                Some(what) => what,
                 None if turn.masking() && !has_words(&text) => return Ok(()),
                 None => What::Unknown,
             },
@@ -520,7 +520,17 @@ impl<'a, 'r> Book<'a, 'r> {
             What::Piece if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Text | What::Unknown if turn.masking() && formula::is_generic(text) => None,
             What::Unknown if turn.masking() => turn.whole(VALUE, text),
-            What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
+            What::Text | What::Header if turn.masking() && !self.other_text => {
+                turn.whole(VALUE, text)
+            }
+            What::Header => {
+                let mut new = String::new();
+                for (is_text, piece) in header::pieces(text) {
+                    let turned = if is_text { turn.free(piece) } else { None };
+                    new.push_str(turned.as_deref().unwrap_or(piece));
+                }
+                (new != text).then_some(new)
+            }
             What::Style if turn.masking() => turn.whole(VALUE, text),
             What::Piece | What::Text | What::Style | What::Format | What::Unknown | What::Known => {
                 turn.free(text)
@@ -555,6 +565,8 @@ enum What {
     /// The name of a cell style that the user made.
     Style,
     Text,
+    /// The text at the top or the bottom of a printed page, with codes such as `&L`.
+    Header,
     /// A piece of a text. Its neighbors touch it, so it is hidden whatever it says: a pseudonym
     /// after a word is not found again.
     Piece,
@@ -695,18 +707,18 @@ const TEXTS: &[(&str, What)] = &[
     ("author", What::Person),
     ("calculatedColumnFormula", What::Formula),
     ("definedName", What::Formula),
-    ("evenFooter", What::Text),
-    ("evenHeader", What::Text),
+    ("evenFooter", What::Header),
+    ("evenHeader", What::Header),
     ("f", What::Formula),
-    ("firstFooter", What::Text),
-    ("firstHeader", What::Text),
+    ("firstFooter", What::Header),
+    ("firstHeader", What::Header),
     ("formatCode", What::Format),
     ("formula", What::Formula),
     ("formula1", What::List),
     ("formula2", What::Formula),
     ("name", What::Text),
-    ("oddFooter", What::Text),
-    ("oddHeader", What::Text),
+    ("oddFooter", What::Header),
+    ("oddHeader", What::Header),
     ("sqref", What::Formula),
     ("t", What::Piece),
     ("text", What::Text),
@@ -892,15 +904,21 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
                 Kind::Text => {
                     let text = xml.decoded(&token.range)?;
                     let parent = parents.last().copied().unwrap_or_default();
-                    let is_formula = TEXTS.iter().any(|(name, what)| {
-                        *name == parent && matches!(what, What::Formula | What::List)
-                    });
+                    let is_formula =
+                        matches!(listed_text(parent), Some(What::Formula | What::List));
                     let own = document_text(&part.name).is_some_and(|own| own.contains(&parent));
                     // It says "Microsoft Excel", also when Microsoft is a customer.
                     if parent == "Application" {
                         continue;
                     }
-                    if is_formula {
+                    let is_header = listed_text(parent) == Some(What::Header);
+                    if is_header {
+                        // Without the codes, because a name can go on after one.
+                        let pieces = header::pieces(&text);
+                        let texts = pieces.iter().filter(|(is_text, _)| *is_text);
+                        let words: String = texts.map(|(_, piece)| *piece).collect();
+                        add(&words, Numbers::All, true);
+                    } else if is_formula {
                         add(&formula::without_places(&text), Numbers::None, true);
                     } else {
                         let numbers = if own { Numbers::None } else { Numbers::All };
@@ -912,6 +930,13 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
         }
     }
     Ok(places)
+}
+
+fn listed_text(element: &str) -> Option<What> {
+    let mut listed = TEXTS.iter();
+    listed
+        .find(|(name, _)| *name == element)
+        .map(|(_, what)| *what)
 }
 
 fn listed(element: &str, attr: &str) -> Option<What> {
