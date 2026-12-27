@@ -2907,13 +2907,7 @@ fn tool_list_runs(input: &Value) -> Result<String, String> {
             }
             if let Some(ref want) = status_filter {
                 if want == "active" {
-                    return matches!(
-                        r.status,
-                        crate::engine::RunStatus::Queued
-                            | crate::engine::RunStatus::Running
-                            | crate::engine::RunStatus::Verifying
-                            | crate::engine::RunStatus::Reviewing
-                    );
+                    return r.status.is_unfinished();
                 }
                 return r.status.as_str().eq_ignore_ascii_case(want);
             }

@@ -788,9 +788,24 @@ pub fn summarize_review(files: &[DiffFile], state: &DiffReviewState) -> DiffRevi
     summary
 }
 
-/// Why the user's review keeps `run` from being merged: it still has changes they rejected.
+/// What keeps `run` from being merged: a subagent that waits in its files, or changes that the user
+/// rejected.
 /// A review that cannot be read holds the merge back too, since it may hold a rejection.
 pub fn merge_objection(data_dir: &Path, run: &crate::store::RunRecord) -> Option<String> {
+    let waits = run.worktree_path.as_deref().map(|folder| {
+        crate::store::SqliteStore::open(&data_dir.join("state.db"))
+            .and_then(|store| store.waits_in_worktree(&run.id, folder))
+    });
+    match waits {
+        Some(Ok(true)) => {
+            return Some(
+                "A subagent of this session waits to go on in these files, and merging removes them. Stop it or let it finish, then merge."
+                    .to_owned(),
+            )
+        }
+        Some(Err(err)) => return Some(format!("Cannot see whether a subagent waits: {err}")),
+        Some(Ok(false)) | None => {}
+    }
     let mut state = match load_diff_review(data_dir, &run.id) {
         Ok(state) => state,
         Err(_) => {

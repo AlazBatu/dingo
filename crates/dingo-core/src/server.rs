@@ -7190,6 +7190,59 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The files of the user are not the copy that the run worked in.
+    #[test]
+    fn a_waiting_run_never_goes_on_in_another_folder() {
+        for is_there in [false, true] {
+            let (dir, store) = cut_off_pair();
+            let copy = dir.join("copy");
+            if is_there {
+                fs::create_dir_all(&copy).unwrap();
+            }
+            // Its worktree is no longer on record, so the project would be the next best folder.
+            for id in ["lead", "child"] {
+                store.clear_worktree(id).unwrap();
+            }
+            store.set_last_exec_dir("child", &copy).unwrap();
+            assert!(store.wait_until("child", 1, Some("limit")).unwrap());
+            store
+                .update_run_status("lead", RunStatus::Completed, None, None)
+                .unwrap();
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            // Its notice would start a turn of the lead.
+            broker.lock().unwrap().active_runs.insert("lead".into());
+            resume_waiting_runs(&dir, &broker);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !status_of(&store, "child").is_terminal() {
+                assert!(Instant::now() < deadline, "{is_there}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let child = store.get_run("child").unwrap().unwrap();
+            assert_eq!(child.status, RunStatus::Failed);
+            let error = child.error.unwrap();
+            assert!(error.contains("folder"), "{error}");
+            assert_eq!(child.session_id.as_deref(), Some("session-child"));
+            let told = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+            assert!(told.iter().any(|m| m.body.contains(&error)), "{told:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_session_is_not_merged_while_a_subagent_waits_in_its_copy() {
+        let (dir, store) = cut_off_pair();
+        let lead = store.get_run("lead").unwrap().unwrap();
+        let copy = lead.worktree_path.clone().unwrap();
+        let objection = || crate::diff_review::merge_objection(&dir, &lead);
+        store.set_last_exec_dir("child", &copy).unwrap();
+        assert_eq!(objection(), None);
+        assert!(store.wait_until("child", i64::MAX, Some("limit")).unwrap());
+        assert!(objection().unwrap().contains("waits"));
+        store.stop_waiting("child", StoppedBy::User).unwrap();
+        assert_eq!(objection(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Every way to stop a lead whose subagent, and the subagent of that one, wait for a limit.
     #[test]
     fn stopping_a_lead_stops_the_subagents_that_wait() {
