@@ -30,6 +30,7 @@ mod claude_live;
 mod codex_app;
 mod codex_items;
 pub mod kept;
+mod limits;
 pub(crate) mod live;
 mod program;
 
@@ -160,6 +161,8 @@ pub enum AdapterError {
     ProcessFailed {
         binary: String,
         exit_code: Option<i32>,
+        /// Set when a signal ended the program, which then has no exit code.
+        signal: Option<i32>,
         stderr: String,
     },
 
@@ -171,6 +174,11 @@ pub enum AdapterError {
         retry_after: Option<Duration>,
         message: String,
     },
+
+    /// The subscription is used up until a known time. Trying again before that is useless, and
+    /// another backend can help.
+    #[error("{message}")]
+    UsageLimit { resets_at_ms: i64, message: String },
 
     #[error("transient provider error: {0}")]
     Transient(String),
@@ -967,6 +975,10 @@ pub fn classify_cli_failure(
         Some(msg) => format!("{}\n{msg}", stderr.trim()),
         None => stderr.trim().to_owned(),
     };
+    let resets_at = limits::in_the_words_of_codex(&combined);
+    if let Some(limit) = limits::used_up(resets_at, &combined) {
+        return limit;
+    }
     let lower = combined.to_ascii_lowercase();
 
     let is_rate_limited = lower.contains("429")
@@ -1006,8 +1018,24 @@ pub fn classify_cli_failure(
     AdapterError::ProcessFailed {
         binary: binary.to_owned(),
         exit_code,
+        signal: None,
         stderr: stderr.trim().to_owned(),
     }
+}
+
+/// Classifies the end of a CLI, with the signal that ended it.
+fn classify_cli_end(
+    binary: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr: &str,
+    failed_event_msg: Option<&str>,
+) -> AdapterError {
+    let code = status.and_then(|status| status.code());
+    let mut err = classify_cli_failure(binary, code, stderr, failed_event_msg);
+    if let AdapterError::ProcessFailed { signal, .. } = &mut err {
+        *signal = status.and_then(crate::process::signal_of);
+    }
+    err
 }
 
 /// Longest text that goes to a CLI as one argument. Windows holds 32,767 characters for the whole
@@ -1136,28 +1164,23 @@ fn run_cli_stream(
     let status = process.guard.wait()?;
     let stderr = process.stderr_text();
     if matches!(stream, Stream::Dialog(_)) {
-        return Err(ended_early(binary, status.code(), &stderr, end.failure));
+        return Err(ended_early(binary, Some(status), &stderr, end.failure));
     }
     if !status.success() {
         let failure = end.failure.as_deref();
-        return Err(classify_cli_failure(
-            binary,
-            status.code(),
-            &stderr,
-            failure,
-        ));
+        return Err(classify_cli_end(binary, Some(status), &stderr, failure));
     }
     Ok(stderr)
 }
 
 fn ended_early(
     binary: &str,
-    code: Option<i32>,
+    status: Option<std::process::ExitStatus>,
     stderr: &str,
     failure: Option<String>,
 ) -> AdapterError {
     let said = format!("{binary} ended in the middle of its turn. {stderr}");
-    classify_cli_failure(binary, code, &said, failure.as_deref())
+    classify_cli_end(binary, status, &said, failure.as_deref())
 }
 
 /// One turn of a CLI that stays open for the next message of the session. `cmd` starts it when it
@@ -1204,8 +1227,10 @@ fn converse(
             // It ended since the last message. A new one takes up the session.
             Ok(_) if !said => {}
             Ok(end) => {
+                let status = process.status_at_the_end();
+                process.guard.terminate_and_wait();
                 let stderr = process.stderr_text();
-                return Err(ended_early(binary, None, &stderr, end.failure));
+                return Err(ended_early(binary, status, &stderr, end.failure));
             }
             Err(err) => return Err(err),
         }
@@ -1231,9 +1256,9 @@ fn converse(
         );
         return Ok(());
     }
-    let code = process.guard.wait()?.code();
+    let status = process.guard.wait()?;
     let stderr = process.stderr_text();
-    Err(ended_early(binary, code, &stderr, end.failure))
+    Err(ended_early(binary, Some(status), &stderr, end.failure))
 }
 
 /// How a CLI is started, without what an open conversation can change or already has.
@@ -1586,6 +1611,8 @@ pub struct ClaudeStreamParser {
     seen_assistant_usage: bool,
     pending_msg_id: Option<String>,
     pending_usage: Option<AgentEvent>,
+    /// Set while Claude refuses requests until a time it knows.
+    pub(crate) limit_resets_at: Option<i64>,
 }
 
 impl ClaudeStreamParser {
@@ -1598,6 +1625,10 @@ impl ClaudeStreamParser {
         };
 
         match event_type {
+            "rate_limit_event" => {
+                self.limit_resets_at = limits::of_claude(&val["rate_limit_info"]);
+                Vec::new()
+            }
             "assistant" => {
                 let mut events = Vec::new();
                 let msg = val.get("message");

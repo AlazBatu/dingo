@@ -2332,6 +2332,8 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
                         run.cache_write_tokens,
                     ),
                     "prompt": run.prompt,
+                    "end": run.end.as_ref().map(|end| end.to_json()),
+                    "waits_until_ms": run.waits_until_ms,
                 })
             })
             .collect();
@@ -2375,9 +2377,33 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
             cache,
             prompt
         );
+        if let Some(end) = &run.end {
+            println!("{:<10} {}", "", end_line(end));
+        }
+        if let Some(until) = run.waits_until_ms {
+            println!(
+                "{:<10} waits until {}",
+                "",
+                dingo_core::clock::iso8601_at(until)
+            );
+        }
     }
 
     Ok(exit_code(EXIT_OK))
+}
+
+/// Why a run broke off, on one line below its row.
+fn end_line(end: &dingo_core::store::ends::RunEnd) -> String {
+    let when = dingo_core::clock::format_timestamp_with_relative(end.at_ms);
+    let mut line = format!("{when}: {}", end.reason());
+    if let Some(signal) = end.signal {
+        line.push_str(&format!(" Signal {signal}."));
+    }
+    let said = end.last_error.as_deref().and_then(|e| e.lines().last());
+    if let Some(said) = said.filter(|said| !line.contains(said)) {
+        line.push_str(&format!(" Last error: {}", truncate_single_line(said, 120)));
+    }
+    line
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4113,10 +4139,7 @@ fn plan_worktree_sweep(
     use dingo_core::workspace::{sweep_decision, SweepDecision};
     let mut items = Vec::new();
     for run in runs {
-        if matches!(
-            run.status,
-            RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
-        ) {
+        if run.status.is_unfinished() {
             continue;
         }
         let (Some(wt), Some(branch)) = (run.worktree_path.as_ref(), run.branch_name.as_ref())
@@ -7291,6 +7314,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,
@@ -7310,6 +7335,27 @@ mod tests {
             branch_name: format!("dingo/{run_id}"),
             blocked: blocked.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn status_says_why_a_run_broke_off() {
+        use dingo_core::store::ends::{RunEnd, StoppedBy};
+        let mut end = RunEnd {
+            at_ms: 0,
+            exit_code: Some(3),
+            signal: None,
+            last_error: Some("starting\nno network".to_owned()),
+            stopped_by: StoppedBy::Unknown,
+        };
+        let line = end_line(&end);
+        assert!(line.contains("exit code 3"), "{line}");
+        assert!(line.ends_with("Last error: no network"), "{line}");
+        end.exit_code = None;
+        end.signal = Some(9);
+        assert!(end_line(&end).contains("Signal 9."));
+        end.last_error = None;
+        end.signal = None;
+        assert!(end_line(&end).contains("The reason is not known."));
     }
 
     #[test]
@@ -7415,6 +7461,26 @@ mod tests {
     }
 
     #[test]
+    fn gc_keeps_the_worktree_of_a_run_that_waits() {
+        let root = env::temp_dir().join(format!("dg-gc-wait-{}", uuid::Uuid::new_v4()));
+        let (store, mut owner) = sweepable_worktree(&root);
+        owner.status = RunStatus::Waiting;
+        owner.waits_until_ms = Some(i64::MAX);
+        store.insert_run(&owner).expect("insert owner");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("gc");
+        assert!(root.join("wt").exists(), "it goes on in there");
+        let kept = store.get_run("owner").expect("get").expect("kept");
+        assert_eq!(kept.worktree_path, owner.worktree_path);
+
+        store
+            .transition_run_status("owner", RunStatus::Cancelled, None, None)
+            .expect("stop");
+        let _ = handle_gc(&root.join("data"), 0, true, true).expect("second gc");
+        assert!(!root.join("wt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn run_result_envelope_has_usage_and_exit_code() {
         let record = RunRecord {
             routing: None,
@@ -7438,6 +7504,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,
