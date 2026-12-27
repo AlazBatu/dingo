@@ -6957,31 +6957,19 @@ mod tests {
     #[test]
     fn web_ui_ships_a_persistent_per_session_message_queue() {
         for needle in [
-            "id=\"composer-queue\"",
-            "id=\"composer-queue-list\"",
             "dingo.composer.queue.v1",
+            "dingo.composer.taken.v1",
             "RUN_BUSY_STATUSES",
             "function enqueueMessage(",
             "function flushQueues(",
-            "Queued",
-            "Sending…",
-            "Delivery unverified",
+            "Waits until ",
+            "Not confirmed",
         ] {
             assert!(
                 INDEX_HTML.contains(needle),
                 "web UI must ship the queue contract: {needle}"
             );
         }
-        let queue = INDEX_HTML
-            .find("id=\"composer-queue\"")
-            .expect("queue host");
-        let input = INDEX_HTML
-            .find("id=\"main-input\"")
-            .expect("composer input");
-        assert!(
-            queue < input,
-            "the queue must render above the composer input"
-        );
         assert!(
             INDEX_HTML.contains("localStorage.setItem(QUEUE_STORAGE_KEY"),
             "queued messages must survive a reload"

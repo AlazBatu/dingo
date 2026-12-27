@@ -1249,6 +1249,12 @@ def respond(route):
     route.fulfill(json=data)
 
 
+def forget_requests():
+    """At the end of a test, because the next one counts its own requests."""
+    for log in (posts, patches, uploads, update_calls):
+        log.clear()
+
+
 def refresh(page):
     """The R shortcut and the service menu both end here; it works from any page."""
     page.evaluate("document.getElementById('refresh-btn').click()")
@@ -1819,6 +1825,8 @@ def check_approval_badge(page):
                                   summary="Allow this Codex command outside its sandbox once?",
                                   input_preview='{"command":"docker ps","cwd":"/work/other","reason":"See what runs","additionalPermissions":{"network":{"enabled":true}}}'))
     page.keyboard.press("r")
+    # The list is drawn again with the news, and a click in that moment is lost.
+    expect(badge).to_have_count(1)
     # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
     zephyr.locator(".twist-btn").click()
@@ -1939,14 +1947,14 @@ def check_quotes(page):
     page.click("#main-send-btn")
     expect(quotes).to_be_hidden()
     expect(get("#main-input")).to_have_value("")
-    queued = get("#composer-queue-list li")
+    queued = get("#timeline .msg-user", has=get(".msg-wait"))
     expect(queued).to_have_count(1)
-    expect(queued.first).to_contain_text("> " + quote_text)
-    expect(queued.first).to_contain_text("> daemon restarts")
+    expect(queued.first).to_contain_text(quote_text)
+    expect(queued.first).to_contain_text("daemon restarts")
     expect(queued.first).to_contain_text("Bunu retry testinde kontrol et")
     expect(queued.first).to_contain_text("Quoted reply")
-    queued.first.get_by_text("Remove").click()
-    expect(get("#composer-queue")).to_be_hidden()
+    queued.first.get_by_role("button", name="Remove").click()
+    expect(queued).to_have_count(0)
 
     # Quote + note alone can be queued even when #main-input is empty.
     select_quote_text(user_body, "daemon restarts")
@@ -1957,8 +1965,8 @@ def check_quotes(page):
     expect(quotes).to_be_hidden()
     expect(queued).to_have_count(1)
     expect(queued.first).to_contain_text("Sadece alıntı notu")
-    queued.first.get_by_text("Remove").click()
-    expect(get("#composer-queue")).to_be_hidden()
+    queued.first.get_by_role("button", name="Remove").click()
+    expect(queued).to_have_count(0)
 
 
 def check_chat_restore(page):
@@ -2122,19 +2130,20 @@ def check_sent_message(page):
         page.fill("#main-input", "Start the next step")
         page.press("#main-input", "Enter")
         expect(bubble).to_have_count(1)
-        expect(get("#composer-queue")).to_be_hidden()
+        expect(bubble.locator(".msg-wait")).to_have_count(0)
         route = held.pop()
         if accepted:
             recorded.append(dict(seq=1, role="user", created_at_ms=NOW, event=dict(type="text_delta", text="Start the next step")))
             route.fulfill(json=dict(ok=True))
             page.wait_for_timeout(900)
             expect(bubble).to_have_count(1)
-            expect(get("#composer-queue")).to_be_hidden()
+            expect(bubble.locator(".msg-wait")).to_have_count(0)
         else:
-            # What did not arrive waits below the chat, where it can be sent again.
+            # What did not arrive says so in its place, where it can be sent again.
             route.fulfill(status=500, json=dict(error="no answer"))
-            expect(get("#composer-queue")).to_contain_text("Delivery unverified")
-            get("#composer-queue").get_by_text("Remove").click()
+            expect(bubble).to_contain_text("Not confirmed")
+            expect(bubble.get_by_role("button", name="Try again")).to_be_visible()
+            bubble.get_by_role("button", name="Remove").click()
     page.unroute("**/api/runs/vega/events*")
     page.unroute("**/api/runs/vega/follow")
     vega = next(r for r in runs if r["id"] == "vega")
@@ -2819,6 +2828,8 @@ def check_edit_message(browser):
     page.route("**/*", intercept)
     page.goto(PRIVATE_LINK)
     get = page.locator
+    # A session that opens brings its own draft, so it has to be there first.
+    expect(get(".run-title")).to_have_text("Zephyr")
     get("#main-input").fill("Unrelated draft")
     get("#timeline .edit-text").nth(1).click()
     editor = get("#message-edit-input")
@@ -3410,6 +3421,12 @@ def check_first_run_with_little(page):
 
 def check_desktop_welcome_and_composer(page):
     get = page.locator
+
+    def choose_project():
+        # The last picker fades out for a moment, and its field would take the text.
+        expect(get("#welcome-project")).to_have_count(0)
+        page.click("#welcome-project-btn")
+
     page.fill("#main-input", "")
     assert page.eval_on_selector("#welcome-view", "el => getComputedStyle(el).display") != "none"
     expect(get("#welcome-view")).to_be_visible()
@@ -3418,12 +3435,12 @@ def check_desktop_welcome_and_composer(page):
     expect(get("#welcome-view [data-welcome-scenario]")).to_have_count(3)
     # The project is picked by name; a folder path that is new works too.
     expect(get("#welcome-project-name")).to_have_text("infra")
-    page.click("#welcome-project-btn")
+    choose_project()
     page.fill("#welcome-project", r"C:\Users\Ayşe Nur\shop")
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("shop")
     expect(get("#welcome-project")).to_have_count(0)
-    page.click("#welcome-project-btn")
+    choose_project()
     expect(get("#welcome-project")).to_be_focused()
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
@@ -3436,7 +3453,7 @@ def check_desktop_welcome_and_composer(page):
     shop = "/Users/pat/Desktop/shop front"
     for path, name in ((None, "dingo"), (shop, "shop front")):
         chosen["path"] = path
-        page.click("#welcome-project-btn")
+        choose_project()
         if window:
             with page.expect_response("**/api/projects/pick") as asked:
                 page.click("#welcome-project-pick")
@@ -3448,12 +3465,12 @@ def check_desktop_welcome_and_composer(page):
                 page.press("#welcome-project", "Enter")
         expect(get("#welcome-project-name")).to_have_text(name)
         page.keyboard.press("Escape")
-    page.click("#welcome-project-btn")
+    choose_project()
     folder = get(".pop:not(.bye) .opt", has_text=shop)
     expect(folder).to_have_count(1)
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
-    page.click("#welcome-project-btn")
+    choose_project()
     expect(folder).to_be_visible()
     page.keyboard.press("Escape")
     # The home folder is no project: the first message asks for a folder and waits for it.
@@ -3479,7 +3496,7 @@ def check_desktop_welcome_and_composer(page):
     assert started.value.post_data_json["project_root"] == shop
     # Somebody who wants the home folder can still choose it.
     page.evaluate("localStorage.removeItem('dingo.folders')")
-    page.click("#welcome-project-btn")
+    choose_project()
     page.fill("#welcome-project", "/work/dingo")
     page.press("#welcome-project", "Enter")
     expect(get("#welcome-project-name")).to_have_text("dingo")
@@ -3693,6 +3710,9 @@ def check_decisions(page):
     made.get_by_role("button", name="Do this instead: Use Letter").click()
     expect(made).to_have_count(0)
     assert last_post("/api/decisions/2")[1] == dict(action="answer", note="Use Letter")
+    # The page has to know that number 4 is gone: a list that changes folds an opened question.
+    refresh(page)
+    expect(get('#waiting-list .waiting-row[data-decision="4"]')).to_have_count(0)
     get("#waiting-list").get_by_role("button", name="Look again").click()
     late = get('#waiting-list .decision[data-decision="3"]')
     expect(late.get_by_role("button", name="Keep it")).to_be_visible()
@@ -4271,6 +4291,12 @@ def check_dictation(browser):
             page.close()
 
 
+# Every frame is measured as it is painted: a fresh observer reports last before the paint.
+WATCH_END = """id => { const s = document.getElementById(id), gaps = window.gaps = [];
+    const seen = new ResizeObserver(() => gaps.push(Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)));
+    (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
+
+
 def check_live_words(page, target, box, mic):
     """The words stand in the box while somebody dictates, but they are not its text."""
     said, live, final = [None], [], [dict(json={"text": "Final words", "lang": "tr"})]
@@ -4300,6 +4326,9 @@ def check_live_words(page, target, box, mic):
 
     # Faint, in place, and no part of the value. Typing goes on, and the box grows.
     said[0] = "one two"
+    chat = "chat-scroll" if box.get_attribute("id") == "main-input" else "room-log"
+    page.evaluate("id => { const s = document.getElementById(id); s.scrollTop = s.scrollHeight; }", chat)
+    page.evaluate(WATCH_END, chat)
     box.fill("Typed")
     before = box.bounding_box()["height"]
     mic.click()
@@ -4336,6 +4365,12 @@ def check_live_words(page, target, box, mic):
     assert len({piece[1] for piece in live}) == 1 and live[0][2] is None, live
     heard = sum(piece[3] for piece in live) / 32000
     assert heard > 0.4, f"the helper heard only {heard:.2f} s"
+
+    # The box grew and shrank while somebody spoke, and the chat above it never moved.
+    gaps = page.evaluate("gaps")
+    assert gaps and max(gaps) <= 1, gaps
+    if chat == "chat-scroll":
+        assert page.evaluate("s => s.scrollHeight > s.clientHeight", page.locator("#" + chat).element_handle())
 
     # A cancel leaves nothing behind. The language of the last text is the next guess.
     live.clear()
@@ -5320,18 +5355,19 @@ def test_workspace():
         for text in ("first", "second", "third"):
             page.fill("#main-input", text)
             page.click("#main-send-btn")
-        get("#composer-queue-list li").nth(1).get_by_text("Remove").click()
+        waits = get("#timeline .msg-user", has=get(".msg-wait"))
+        waits.nth(1).get_by_role("button", name="Remove").click()
         page.reload()
-        expect(get("#composer-queue-list li")).to_have_count(2)
+        expect(waits).to_have_count(2)
+        expect(waits.last).to_contain_text("Waits for the message above")
         assert not posts, posts
-        send_now = get("#composer-queue-list li").last.get_by_text("Send now")
-        send_now.click()
-        expect(get("#composer-queue-list li").first).to_contain_text("third")
+        waits.last.get_by_role("button", name="Send now").click()
+        expect(waits.first).to_contain_text("third")
         assert posts.pop()[0].endswith("/zephyr/cancel")
         for remaining in (1, 0):
             runs[1]["status"] = "completed"
             refresh(page)
-            expect(get("#composer-queue-list li:visible")).to_have_count(remaining)
+            expect(waits).to_have_count(remaining)
         assert [p["prompt"] for _, p in posts] == ["third", "first"]
         assert posts[0][1]["message_id"] != posts[1][1]["message_id"]
         runs[1]["status"] = "running"
@@ -5343,7 +5379,8 @@ def test_workspace():
         page.wait_for_timeout(200)
         path, sent = last_post("/zephyr/steer")
         assert sent["body"] == "use tabs" and sent["wake_on_restart"], sent
-        expect(get("#composer-queue")).to_be_hidden()
+        expect(waits).to_have_count(1)
+        expect(waits).to_contain_text("finishes the current step")
         at_work["hears"] = False
         status_state["background_runs"] = ["zephyr"]
         refresh(page)
@@ -5387,6 +5424,8 @@ def test_workspace():
         page.set_viewport_size({"width": 1440, "height": 900})
         events[:] = [dict(seq=0, role="user", event=dict(type="text_delta", text="devam"),
                          created_at_ms=NOW)]
+        # This server took messages above and never recorded them, which the real one always does.
+        page.evaluate("localStorage.removeItem('dingo.composer.taken.v1')")
         page.reload()
         messages = get("#timeline .msg-user .msg-body")
         expect(messages).to_have_text([runs[1]["prompt"], "devam"])
@@ -5811,7 +5850,7 @@ def test_diff_notes():
         assert not follows, follows
         to_chat(page)
         expect(get("#main-input")).to_have_value("my unsent draft")
-        expect(get("#composer-queue")).to_contain_text("Please change this file")
+        expect(get("#timeline .msg-user", has=get(".msg-wait"))).to_contain_text("Please change this file")
         runs[1]["status"] = "completed"
         with page.expect_request(lambda r: r.url.endswith("/zephyr/follow")):
             refresh(page)
@@ -5860,9 +5899,495 @@ Keep everything else in these files as it is, then check the result."""], follow
         browser.close()
     diff_review_files[:] = was
     runs[1].update(status=status, updated_at_ms=updated)
-    # The next test counts its own requests.
-    for log in (posts, patches, update_calls):
-        log.clear()
+    forget_requests()
+    assert not problems, problems
+
+
+def test_chat_stays_at_the_end():
+    """Whoever reads the end of a chat stays there, whoever has scrolled up is not moved."""
+    was, saved = list(events), [dict(r) for r in runs]
+    problems, more = [], []
+    where = """id => { const s = document.getElementById(id);
+        return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1360, "height": 700})
+        page.set_default_timeout(4000)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
+        page.route("**/*", respond)
+        page.route("**/zephyr/files", lambda route: route.fulfill(json=dict(files=run_files + more, more=0)))
+        runs[1]["status"] = "completed"
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.wait_for_timeout(300)
+        box, image = page.locator("#main-input"), dict(name="a.png", mimeType="image/png", buffer=b"\x89PNG\r\n\x1a\n0000")
+        paste = "document.execCommand('insertText', false, 'a pasted line\\n'.repeat(5))"
+
+        def result_line():
+            more[:] = [dict(path="/work/dingo/shot.png", shown="shot.png", made=True, modified_ms=NOW, size=9, kind="image")]
+            page.evaluate("document.getElementById('run-files').__sig = null")
+            runs[1]["updated_at_ms"] += 1
+            refresh(page)
+            expect(page.locator("#run-proof summary")).to_be_visible()
+
+        def answer():
+            events.append(dict(seq=events[-1]["seq"] + 1, role="alpha", created_at_ms=NOW,
+                               event=dict(type="text_delta", text="One more paragraph.\n\n" * 6)))
+            runs[1]["updated_at_ms"] += 1
+            refresh(page)
+            expect(page.locator("#timeline")).to_contain_text("One more paragraph.")
+
+        def status_changes():
+            # One line leaves and another comes in the same frame: nobody has scrolled.
+            for now in ("running", "verifying", "completed", "running", "completed"):
+                runs[1].update(status=now, updated_at_ms=runs[1]["updated_at_ms"] + 1)
+                refresh(page)
+                page.wait_for_timeout(120)
+
+        def other_page():
+            # The browser opens the chat again where it was before the last lines came.
+            for button in ("#tab-waiting", "#tab-diff"):
+                page.click(button)
+                expect(page.locator("#pane-chat")).to_be_hidden()
+                status_changes()
+                to_chat(page)
+                page.wait_for_timeout(120)
+
+        steps = [
+            ("letters", lambda: box.press_sequentially("many letters in a row")),
+            ("new lines", lambda: [box.press("Shift+Enter") for _ in range(3)]),
+            ("a letter in a tall box", lambda: box.press_sequentially("x")),
+            ("a pasted text", lambda: page.evaluate(paste)),
+            ("a letter after that", lambda: box.press_sequentially("y")),
+            ("a picture", lambda: (page.set_input_files("#image-file", image), expect(page.locator("#composer-attachments")).to_be_visible())),
+            ("the picture removed", lambda: page.locator("#composer-attachments button[aria-label^=Remove]").first.click()),
+            ("the result line", result_line),
+            ("an answer", answer),
+            ("the agent works and rests", status_changes),
+            ("another page and back", other_page),
+            ("an empty box", lambda: box.fill("")),
+        ]
+        box.focus()
+        page.evaluate(WATCH_END, "chat-scroll")
+        lost = {}
+        for name, step in steps:
+            page.evaluate("gaps.length = 0")
+            step()
+            page.wait_for_timeout(120)
+            gap = page.evaluate("Math.max(...gaps)")
+            if gap > 1:
+                lost[name] = gap
+        assert not lost, f"the end of the chat was out of sight, in pixels: {lost}"
+
+        # Scrolled up by little or by much: the text under the eye stays where it is.
+        for up in (30, 400):
+            page.evaluate("document.getElementById('chat-scroll').scrollTop = 1e6")
+            page.wait_for_timeout(60)
+            page.mouse.move(600, 300)
+            page.mouse.wheel(0, -up)
+            page.wait_for_timeout(200)
+            top, gap = page.evaluate(where, "chat-scroll")
+            assert gap > 4, gap
+            for name, step in [s for s in steps if s[1] is not result_line]:
+                step()
+                page.wait_for_timeout(60)
+                assert page.evaluate(where, "chat-scroll")[0] == top, f"{name} moved the reader"
+            expect(page.locator("#jump-latest-btn")).to_be_visible()
+        # What grows above the reader does not push the text away either.
+        line = page.evaluate_handle("""() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
+            return [...document.querySelectorAll('#timeline .msg-body p')].find(n => n.getBoundingClientRect().top > s.top + 20); }""")
+        before = line.evaluate("n => n.getBoundingClientRect().top")
+        page.evaluate("document.querySelector('#timeline .msg-user .bubble').style.paddingBottom = '90px'")
+        page.wait_for_timeout(60)
+        assert abs(line.evaluate("n => n.getBoundingClientRect().top") - before) <= 1
+        page.click("#jump-latest-btn")
+        page.wait_for_timeout(60)
+        assert page.evaluate(where, "chat-scroll")[1] <= 1
+        expect(page.locator("#jump-latest-btn")).to_be_hidden()
+
+        # A step that somebody opens stays under the pointer.
+        head = page.locator("#timeline .row-head[aria-expanded=false]:visible").last
+        head.scroll_into_view_if_needed()
+        at = head.bounding_box()["y"]
+        head.click()
+        page.wait_for_timeout(450)
+        opened = page.locator("#timeline .row-head[aria-expanded=true]:visible").last
+        assert abs(opened.bounding_box()["y"] - at) <= 1
+
+        # The same rule for the side agent.
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-agent")
+        side = page.locator("#subagent-input")
+        expect(page.locator("#subagent-timeline .msg").first).to_be_visible()
+        page.wait_for_timeout(200)
+        side.focus()
+        page.evaluate(WATCH_END, "subagent-chat-scroll")
+        for _ in range(4):
+            side.press("Shift+Enter")
+        side.press_sequentially("abc")
+        page.wait_for_timeout(100)
+        gaps = page.evaluate("gaps")
+        assert max(gaps) <= 1, f"side agent: {gaps}"
+        browser.close()
+    events[:] = was
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_sent_message_has_its_place_at_once():
+    """From the first frame after Enter a message is in the chat, once, and says what it waits for."""
+    # The frames are counted from the key press. `spots` keeps where the bubble was in each of them.
+    watch = """([list, text]) => { window.spots = null;
+        addEventListener('keydown', e => { if (e.key === 'Enter' && !window.spots) window.spots = []; }, { capture: true });
+        const seen = new ResizeObserver(() => { if (!window.spots) return;
+            const all = [...document.querySelectorAll(list + ' .msg-user .bubble')].filter(n => n.textContent.includes(text));
+            spots.push([all.length, all.length ? Math.round(all[0].getBoundingClientRect().top) : null]); });
+        (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
+    waiting = {"working": "Waits until Alpha finishes the current step", "checking": "Waits until the checks are done",
+               "review": "Waits until the review is done"}
+    text, problems = "Where did this go", []
+    saved, count = [dict(r) for r in runs], len(events)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for case in ("idle", "working", "checking", "review", "picture", "new session", "side agent"):
+            runs[0]["status"] = "completed" if case == "side agent" else "running"
+            runs[1]["status"] = {"working": "running", "checking": "verifying", "review": "reviewing"}.get(case, "completed")
+            held, recorded = [], []
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+
+            def handler(route):
+                url = route.request.url
+                path = url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/steer", "/api/runs")):
+                    return held.append(route)
+                if path.endswith("/events"):
+                    after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+                    old = [] if "/fresh/" in path else events
+                    return route.fulfill(json=dict(events=[e for e in old + recorded if e["seq"] > after], truncated=False))
+                respond(route)
+
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            box, chat = page.locator("#main-input"), "#timeline"
+            if case == "side agent":
+                page.click("#toggle-right-btn")
+                page.click("#panel-tab-agent")
+                box, chat = page.locator("#subagent-input"), "#subagent-timeline"
+                expect(page.locator(chat + " .msg").first).to_be_visible()
+            if case == "new session":
+                page.click("#new-session-btn")
+            if case == "picture":
+                page.set_input_files("#image-file", dict(name="a.png", mimeType="image/png", buffer=b"\x89PNG\r\n\x1a\n0000"))
+                expect(page.locator("#composer-attachments")).to_be_visible()
+            page.wait_for_timeout(200)
+            page.evaluate(watch, [chat, text])
+            box.press_sequentially(text)
+            box.press("Enter")
+            page.wait_for_timeout(250)
+            spots = page.evaluate("spots")
+            assert spots[0][0] == 1, f"{case}: not in the first frame: {spots[:5]}"
+            bubble = page.locator(chat + " .msg-user", has_text=text)
+            expect(bubble).to_be_in_viewport(ratio=0.9)
+            if case in waiting:
+                expect(bubble.locator(".msg-wait")).to_have_text(waiting[case])
+            else:
+                expect(bubble.locator(".msg-wait")).to_have_count(0)
+            expect(box).to_have_value("")
+            # Typing goes on while the server has not answered.
+            box.press_sequentially("next")
+
+            # The answer, then the recorded event: one message, and it does not move.
+            if case in ("checking", "review"):
+                assert not held, "a message was sent into a check"
+                runs[1]["status"] = "completed"
+                refresh(page)
+                page.wait_for_timeout(200)
+            sent = held.pop()
+            body = sent.request.post_data_json
+            page.evaluate("spots.length = 0")
+            if case == "new session":
+                runs.insert(0, session("Fresh", body["prompt"], "running"))
+                sent.fulfill(json=dict(run_id="fresh"))
+                expect(page.locator(".run-title")).to_have_text("Fresh")
+            else:
+                sent.fulfill(json=dict(ok=True))
+                target = next(r for r in runs if f"/runs/{r['id']}/" in sent.request.url)
+                target.update(status="running", updated_at_ms=target["updated_at_ms"] + 1)
+                page.wait_for_timeout(600)
+                recorded.append(dict(seq=count + 1, role="user", created_at_ms=NOW,
+                                     event=dict(type="text_delta", text=body.get("prompt") or body["body"])))
+                refresh(page)
+            expect(bubble.locator(".undo-text") if case != "side agent" else bubble).to_have_count(1)
+            page.wait_for_timeout(300)
+            spots = page.evaluate("spots")
+            assert {n for n, _ in spots} == {1}, f"{case}: shown {sorted({n for n, _ in spots})} times"
+            tops = [top for _, top in spots]
+            assert max(tops) - min(tops) <= 1, f"{case}: it moved from {tops[0]}: {sorted(set(tops))}"
+            expect(bubble.locator(".msg-wait")).to_have_count(0)
+            expect(box).to_have_value("next")
+            page.close()
+            runs[:] = [dict(r) for r in saved]
+
+        # The very first session, sent before the page knows of any: news of another one does not take its place.
+        late, runs[:] = list(runs), []
+        page = browser.new_page()
+        page.route("**/*", respond)
+        held = []
+        page.route("**/api/runs", lambda route: held.append(route) if route.request.method == "POST" else respond(route))
+        page.goto(PRIVATE_LINK)
+        page.fill("#main-input", text)
+        page.press("#main-input", "Enter")
+        bubble = page.locator("#timeline .msg-user", has_text=text)
+        expect(bubble).to_have_count(1)
+        runs[:] = late
+        refresh(page)
+        page.wait_for_timeout(300)
+        expect(bubble).to_be_visible()
+        held.pop().fulfill(json=dict(run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        page.close()
+
+        # A session that cannot start gives the text back.
+        page = browser.new_page()
+        page.route("**/*", respond)
+        page.route("**/api/runs", lambda route: route.fulfill(status=500, json=dict(error="no disk space")) if route.request.method == "POST" else respond(route))
+        page.goto(PRIVATE_LINK)
+        page.click("#new-session-btn")
+        page.fill("#main-input", text)
+        page.press("#main-input", "Enter")
+        expect(page.locator("#toast-host")).to_contain_text("no disk space")
+        expect(page.locator("#main-input")).to_have_value(text)
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#timeline")).to_be_hidden()
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_sent_message_travels_from_the_box():
+    """The message leaves the box in the first frame and lands in its place after about half a second."""
+    # One line per painted frame: what travels, the place it goes to, and the time since the key press.
+    watch = """() => { window.path = null;
+        addEventListener('keydown', e => { if (e.key === 'Enter' && !window.path) { window.path = []; window.t0 = performance.now(); } }, { capture: true });
+        const top = n => n ? Math.round(n.getBoundingClientRect().top * 10) / 10 : null;
+        const seen = new ResizeObserver(() => { if (!window.path) return;
+            path.push({ at: performance.now() - t0, flying: top(document.querySelector('.flight .bubble')),
+                        place: top([...document.querySelectorAll('#timeline .msg-user .bubble')].pop()),
+                        hidden: !!document.querySelector('#timeline .landing') }); });
+        (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
+    saved, problems = [dict(r) for r in runs], []
+    runs[1]["status"] = "verifying"
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+
+        def chat(**context):
+            page = browser.new_page(viewport={"width": 1360, "height": 760}, **context)
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+            page.route("**/*", respond)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.wait_for_timeout(300)
+            return page, page.locator("#main-input"), page.locator("#timeline .msg-user", has=page.locator(".msg-wait"))
+
+        page, box, sent = chat()
+        page.evaluate(watch)
+        start = box.bounding_box()["y"]
+        box.fill("The first one")
+        box.press("Enter")
+        page.wait_for_timeout(900)
+        path = page.evaluate("path")
+        flight = [f for f in path if f["flying"] is not None]
+        assert path[0]["flying"] is not None and start - 80 <= path[0]["flying"] <= start + 5, (start, path[0])
+        tops = [f["flying"] for f in flight]
+        assert tops == sorted(tops, reverse=True), tops
+        assert abs(tops[-1] - flight[-1]["place"]) <= 2, flight[-1]
+        assert 380 <= flight[-1]["at"] <= 650, flight[-1]
+        # The place is taken once and nothing in the chat moves meanwhile. There is always one of the two to see.
+        places = {f["place"] for f in path}
+        assert max(places) - min(places) <= 1, places
+        assert all((f["flying"] is not None) == f["hidden"] for f in path)
+
+        # A second message does not wait for the first, and typing goes on at once.
+        for text in ("two", "three"):
+            box.press_sequentially(text)
+            box.press("Enter")
+        box.press_sequentially("more")
+        assert page.locator(".flight").count() == 2
+        expect(box).to_have_value("more")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent).to_have_count(3)
+        box.fill("")
+
+        # Somebody who reads further up goes to the end, where the message is.
+        page.evaluate("document.getElementById('chat-scroll').scrollTop = 0")
+        expect(page.locator("#jump-latest-btn")).to_be_visible()
+        box.fill("From above")
+        box.press("Enter")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent.last).to_be_in_viewport(ratio=1)
+        expect(page.locator("#jump-latest-btn")).to_be_hidden()
+
+        # A tall question under the chat does not hide it.
+        page.evaluate("""() => { const tall = document.getElementById('run-files'); tall.style.paddingBottom = '700px'; }""")
+        box.fill("Above a question")
+        box.press("Enter")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent.last).to_be_in_viewport(ratio=1)
+
+        # A window in the background has no frames to travel in.
+        page.evaluate("Object.defineProperty(document, 'hidden', { get: () => true, configurable: true })")
+        box.fill("Unseen")
+        box.press("Enter")
+        assert page.locator(".flight, .landing").count() == 0
+        expect(sent).to_have_count(6)
+        page.close()
+
+        page, box, sent = chat(reduced_motion="reduce")
+        box.fill("Without motion")
+        box.press("Enter")
+        assert page.locator(".flight, .landing").count() == 0
+        expect(sent).to_be_in_viewport(ratio=1)
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_sent_message_when_the_answer_fails():
+    """A lost answer never sends a message twice, never holds up the next one, and a stop never hides one."""
+    saved, count, problems = [dict(r) for r in runs], len(events), []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+
+        def chat(status):
+            """A session, what it was sent, what it has recorded, and what waits in its inbox."""
+            runs[:] = [dict(r) for r in saved]
+            runs[1]["status"] = status
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+            held, sent, recorded, inbox = [], [], [], []
+
+            def handler(route):
+                url = route.request.url
+                path = url.split("?")[0]
+                if path.endswith(("/follow", "/steer")):
+                    body = route.request.post_data_json
+                    sent.append((path.rsplit("/", 1)[1], body.get("prompt") or body["body"], body.get("message_id") or body["id"]))
+                    return held.append(route)
+                if path.endswith("/zephyr/inbox"):
+                    return route.fulfill(json=dict(messages=[dict(id=one) for one in inbox]))
+                if path.endswith("/events"):
+                    after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+                    return route.fulfill(json=dict(events=[e for e in events + recorded if e["seq"] > after], truncated=False))
+                respond(route)
+
+            def record(text):
+                recorded.append(dict(seq=count + 1 + len(recorded), role="user", created_at_ms=NOW, event=dict(type="text_delta", text=text)))
+                news()
+
+            def news(**change):
+                runs[1].update(updated_at_ms=runs[1]["updated_at_ms"] + 1, **change)
+                refresh(page)
+                page.wait_for_timeout(250)
+
+            def send(text):
+                page.fill("#main-input", text)
+                page.press("#main-input", "Enter")
+                page.wait_for_timeout(150)
+
+            def fail():
+                held.pop().fulfill(status=500, json=dict(error="the answer was lost"))
+                page.wait_for_timeout(250)
+
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.wait_for_timeout(200)
+            page.bubble = lambda text: page.locator("#timeline .msg-user", has_text=text)
+            return page, held, sent, inbox, record, news, send, fail
+
+        # Recorded first, then the answer is lost: it arrived, and the next message goes out.
+        page, held, sent, inbox, record, news, send, fail = chat("completed")
+        send("First one")
+        record("First one")
+        fail()
+        expect(page.bubble("First one")).to_have_count(1)
+        expect(page.bubble("First one").locator(".msg-wait")).to_have_count(0)
+        send("Second one")
+        assert [text for _, text, _ in sent] == ["First one", "Second one"], sent
+        page.close()
+
+        # The same for a working agent, in both orders. When it rests, nothing goes a second time.
+        for recorded_first in (True, False):
+            page, held, sent, inbox, record, news, send, fail = chat("running")
+            send("Use tabs")
+            for step in ((lambda: record("Use tabs")), fail)[::1 if recorded_first else -1]:
+                step()
+            news(status="completed")
+            expect(page.bubble("Use tabs")).to_have_count(1)
+            expect(page.bubble("Use tabs").locator(".msg-wait")).to_have_count(0)
+            assert len(sent) == 1, sent
+            page.close()
+
+        # Nobody knows whether it arrived: trying again looks first, and sends the same ID.
+        for arrived in (True, False):
+            page, held, sent, inbox, record, news, send, fail = chat("running")
+            send("Use tabs")
+            fail()
+            expect(page.bubble("Use tabs")).to_contain_text("Not confirmed")
+            if arrived:
+                inbox.append(sent[0][2])
+            page.bubble("Use tabs").get_by_role("button", name="Try again").click()
+            page.wait_for_timeout(300)
+            expect(page.bubble("Use tabs")).to_contain_text("finishes the current step")
+            assert len(sent) == (1 if arrived else 2) and len(set(sent)) == 1, sent
+            page.close()
+
+        # A stopped agent keeps what it has not read, for as long as it takes, also after a reload.
+        page, held, sent, inbox, record, news, send, fail = chat("running")
+        send("Use tabs")
+        inbox.append("later-" + sent[0][2])
+        held.pop().fulfill(json=dict(ok=True))
+        news(status="cancelled")
+        # Minutes pass.
+        page.evaluate("const now = Date.now; Date.now = () => now() + 120000")
+        for _ in range(3):
+            news()
+        expect(page.bubble("Use tabs")).to_contain_text("Goes with your next message")
+        page.reload()
+        expect(page.bubble("Use tabs")).to_contain_text("Goes with your next message")
+        # The next message takes it along.
+        send("Go on")
+        held.pop().fulfill(json=dict(ok=True))
+        inbox.clear()
+        record("Go on")
+        record("Use tabs")
+        for text in ("Go on", "Use tabs"):
+            expect(page.bubble(text)).to_have_count(1)
+            expect(page.bubble(text).locator(".msg-wait")).to_have_count(0)
+        page.close()
+
+        # Read, but the chat never recorded it: it does not wait for ever.
+        page, held, sent, inbox, record, news, send, fail = chat("running")
+        send("Use tabs")
+        held.pop().fulfill(json=dict(ok=True))
+        news(status="cancelled")
+        page.wait_for_timeout(300)
+        page.evaluate("const now = Date.now; Date.now = () => now() + 120000")
+        news()
+        news()
+        expect(page.bubble("Use tabs")).to_have_count(0)
+        browser.close()
+    runs[:] = saved
+    forget_requests()
     assert not problems, problems
 
 
@@ -5870,4 +6395,8 @@ if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
     test_diff_notes()
+    test_chat_stays_at_the_end()
+    test_sent_message_has_its_place_at_once()
+    test_sent_message_travels_from_the_box()
+    test_sent_message_when_the_answer_fails()
     test_workspace()
