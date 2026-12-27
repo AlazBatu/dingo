@@ -74,7 +74,7 @@
       --r0: 5px; --r1: 8px; --r2: 10px; --r3: 14px; --r4: 20px; --rf: 999px;
       /* Three control heights. There is no fourth. */
       --ctl-sm: 28px; --ctl: 32px; --ctl-lg: 40px;
-      --ease: cubic-bezier(.2, 0, 0, 1); --travel: 480ms; --ease-way: cubic-bezier(.4, 0, .1, 1);
+      --ease: cubic-bezier(.2, 0, 0, 1);
       --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Code", Consolas, monospace;
       --sidebar-w: 276px; --right-w: 440px; --gutter: 8px;
@@ -944,16 +944,10 @@
     .change-actions .change-files { padding: 0 6px 0 0; }
     .change-error { flex-basis: 100%; display: flex; align-items: center; gap: 6px; color: var(--text-2); }
     .change-error .glyph { width: 13px; height: 13px; color: var(--red); }
-    /* A copy of a sent message on its way from the message box. The message itself waits unseen in its place. */
-    .msg-user.landing { opacity: 0; }
-    .flight { position: absolute; top: 0; left: 0; z-index: 7; pointer-events: none; }
-    /* It sets off once it has been drawn in the box, or a long chat would eat the start of the way. */
-    .flight > .msg { margin: 0; animation: travel var(--travel) var(--ease-way) both paused; }
-    .flight.off > .msg { animation-play-state: running; }
-    .flight .bubble { background: linear-gradient(var(--active), var(--active)), var(--sheet); }
-    .flight .msg-meta { animation: arrive var(--travel) ease-out both; }
-    @keyframes travel { from { translate: var(--from); } }
-    @keyframes arrive { from, 60% { opacity: 0; } }
+    /* A sent message has its place from the first frame. Until a line has drawn its outline, only its look is missing. */
+    .msg-user.landing > * { opacity: 0; }
+    .send-line { position: absolute; inset: 0; z-index: 7; width: 100%; height: 100%; pointer-events: none; }
+    .send-line path { fill: none; stroke: var(--accent-text); stroke-width: 1.5; }
     .msg-wait { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--ctl-sm); margin-left: 4px; color: var(--muted); }
     .msg-tools:has(~ .msg-wait) { display: none; }
     .msg-wait .glyph { width: 13px; height: 13px; }
@@ -1084,12 +1078,15 @@
     .waiting-list { gap: 32px; } #waiting-list { width: 100%; } #waiting-list > .settings-row-desc { margin: 0 0 -16px; }
     .waiting-group h2 { margin: 0 0 8px; color: var(--text); font-size: var(--t5); font-weight: 600; }
     .waiting-group h2 small { margin-left: 6px; color: var(--faint); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
-    .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); }
-    .waiting-row > div:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+    /* The buttons stand beside the text while it keeps 240 px, and below it otherwise. */
+    .waiting-row > div:first-child { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+    .waiting-row.long > div { flex-basis: 100%; }
     .waiting-row strong { color: var(--text); font-size: var(--t4); font-weight: 500; }
     .waiting-row p { margin: 4px 0 0; color: var(--text-2); }
     .waiting-row small { display: block; margin-top: 4px; color: var(--faint); font-size: var(--t2); }
-    .waiting-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .waiting-acts { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+    .waiting-acts > .btn-secondary { flex-shrink: 1; min-width: 0; height: auto; min-height: var(--ctl); padding-block: 5px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
     .waiting-row form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .waiting-row form input { flex: 1 1 220px; min-width: 0; }
     .waiting-empty { max-width: 46ch; margin: 12vh auto 0; text-align: center; }
@@ -1097,7 +1094,7 @@
     .waiting-empty p { margin: 8px 0 0; color: var(--muted); text-wrap: pretty; }
     .run-decisions { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 24px auto 28px; }
     .run-decisions:empty, .run-decisions[hidden] { display: none; }
-    .decision { padding: 18px 20px 16px; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); }
+    .decision { padding: 18px 20px 16px; overflow-wrap: anywhere; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); }
     .waiting-group .decision + .decision { margin-top: 12px; }
     .decision-from { margin: 0; color: var(--muted); font-size: var(--t2); }
     .decision h3 { margin: 4px 0 0; font-size: var(--t5); font-weight: 600; text-wrap: balance; }
@@ -1145,6 +1142,7 @@
     .file-head strong { font-weight: 600; } .file-head small { color: var(--muted); font-size: var(--t2); }
     .file-parts { display: flex; align-items: center; gap: 4px; flex: none; overflow-x: auto; padding: 0 12px 8px; }
     .file-parts span { padding: 0 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .file-note { flex: none; margin: 0; padding: 0 16px 10px; color: var(--muted); font-size: var(--t2); text-wrap: pretty; }
     .file-body { position: relative; flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
     .file-body > .msg-body, .file-page { max-width: 760px; margin: 0 auto; padding: 20px 24px 40px; }
     .file-body > p { margin: 24px; color: var(--muted); }
@@ -1787,7 +1785,7 @@
             <button id="run-workflow-btn" class="icon-btn" type="button" title="Run workflow" aria-label="Run workflow"><i data-icon="flow"></i></button>
           </div>
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
-          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><i id="decided-news" class="status-dot" title="New: decided without asking you" hidden><span class="sr-only">New: decided without asking you</span></i><small id="count-waiting"></small></button>
+          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><i id="decided-news" class="status-dot" title="New assumptions" hidden><span class="sr-only">New assumptions</span></i><small id="count-waiting"></small></button>
           <button id="tab-routines" class="nav-row" data-tab="routines" aria-controls="pane-routines" type="button"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
@@ -4065,51 +4063,111 @@
       if (state.subRun && state.subRun === state.mapSelectedId && state.subRun !== state.selectedId) drawSideTimeline();
     }
 
-    /* Where the words in a text box stand. */
-    function wordsAt(input) {
-      var box = input.getBoundingClientRect(), look = getComputedStyle(input);
-      return { left: box.left + parseFloat(look.paddingLeft), top: box.top + parseFloat(look.paddingTop) };
+    /* Where the box around a text field stands, also after a sent edit has taken it off the page. */
+    function boxOf(input) {
+      var card = input.closest('.composer-card'), at = card.getBoundingClientRect();
+      return function () { return card.offsetParent ? at = card.getBoundingClientRect() : at; };
     }
-    /* A sent message travels from where its words were written to its place. A copy travels: the message
-       has its place from the first frame, so the chat does not move, and a redraw on the way does no harm. */
-    var flights = new Set();
+    /* Two ways from the upper edge of the message box to the middle of the left side of a message. They
+       run together to its right side, part there, and draw one half of its outline each. `trunk` is what
+       they leave behind again. A message that ends below the view stays open there. */
+    function linesTo(from, to, bottom, corner) {
+      var X = from.right, Y = from.top, x = to.right, l = to.left, t = to.top, b = to.bottom;
+      var r = Math.min(corner, (b - t) / 2, (x - l) / 2), middle = (t + b) / 2;
+      var above = Math.min(b, bottom) <= Y, below = t >= Y + 4;
+      var fork = above ? Math.min(b + r, Y - 4) : below ? Math.max(t - r, Y + 4) : Math.max(t + r, Math.min(Y + corner, b - r));
+      var way = 'M' + (from.left + corner) + ' ' + Y + 'H' + (X - corner) + 'C' + [X, Y, x, Y, x, fork].join(' ');
+      function half(edge, inner, straight) {
+        var bend = 'Q' + [x, edge, x - r, edge].join(' '), side = straight ? way + 'V' + inner : way;
+        return { trunk: above || below ? straight ? way + 'V' + (above ? Math.min(b - r, fork) : Math.max(t + r, fork)) : way + bend : way,
+          whole: side + bend + 'H' + (l + r) + 'Q' + [l, edge, l, inner].join(' ') + 'V' + (b > bottom ? bottom : middle) };
+      }
+      var upper = half(t, t + r, !below);
+      if (b <= bottom) return [upper, half(b, b - r, !above)];
+      return above ? [upper] : [upper, { trunk: way, whole: way + 'V' + Math.max(fork, bottom) }];
+    }
+    /* A line comes loose from the message box, runs to the place of the sent message and draws its outline
+       there; then the words appear in it. The message itself is in the chat from the first frame on. */
+    var LINE_MS = 700, LINE_FADES_MS = 260;
+    var landing = new Set();
     function sendOff(key, list, end, from) {
-      function spot() { return list.querySelector('[data-sent="' + key + '"]'); }
-      var node = spot(), view = list.closest('.from-end').getBoundingClientRect();
+      var said, view = list.closest('.from-end'), time = 0, last = 0, drawn = '', lines = [];
+      /* Another session can have a message with the same key. */
+      function spot() {
+        var there = list.querySelector('[data-sent="' + key + '"]');
+        return there && (said === undefined || there.said === said) ? there : null;
+      }
+      var node = spot();
       if (!node) return;
+      said = node.said;
       /* Something tall can stand below the message, such as a question of the agent. */
-      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(node); }
+      if (node.getBoundingClientRect().top < view.getBoundingClientRect().top) { node.scrollIntoView({ block: 'start' }); end.stay(node); }
       if (document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      var copy = el('div', 'flight'), words = node.querySelector('.msg-body').getBoundingClientRect();
-      copy.setAttribute('aria-hidden', 'true');
-      copy.inert = true;
-      copy.style.width = node.offsetWidth + 'px';
-      copy.style.setProperty('--from', (from.left - words.left) + 'px ' + (from.top - words.top) + 'px');
-      copy.append(node.cloneNode(true));
-      list.closest('main, .subagent-chat-wrap').append(copy);
-      var zero = copy.getBoundingClientRect(), frames = 0;
-      function land() {
-        if (!flights.delete(key)) return;
-        copy.remove();
-        var there = spot();
-        if (there) there.classList.remove('landing');
-      }
-      /* The place can move while the message travels, for example when another one is sent. */
-      function follow() {
-        if (!flights.has(key)) return;
-        var there = spot();
-        if (!there || !there.offsetParent) return land();
-        var at = there.getBoundingClientRect();
-        copy.style.transform = 'translate(' + (at.left - zero.left) + 'px,' + (at.top - zero.top) + 'px)';
-        if (frames++ === 1) copy.classList.add('off');
-        requestAnimationFrame(follow);
-      }
-      flights.add(key);
+      var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'send-line');
+      svg.setAttribute('aria-hidden', 'true');
+      /* A window that nobody sees gets no frames, and then the message must not wait for one. */
+      var late = setTimeout(finish, 1500);
+      document.addEventListener('visibilitychange', finish);
+      landing.add(key);
       node.classList.add('landing');
-      follow();
-      copy.firstChild.addEventListener('animationend', function (e) { if (e.target === copy.firstChild) land(); });
-      /* A tab that goes to the background stops the animation. */
-      setTimeout(land, 1500);
+      list.closest('main, .subagent-chat-wrap').append(svg);
+      requestAnimationFrame(frame);
+
+      function show() {
+        if (!landing.delete(key)) return null;
+        list.querySelectorAll('.landing').forEach(function (n) { if (n.dataset.sent === key) n.classList.remove('landing'); });
+        return spot();
+      }
+      function finish() {
+        clearTimeout(late);
+        document.removeEventListener('visibilitychange', finish);
+        svg.remove();
+        show();
+      }
+      /* The box and the message can both move meanwhile: somebody types or scrolls, or sends one more. */
+      function place(there) {
+        var zero = svg.getBoundingClientRect(), box = view.getBoundingClientRect(), bubble = there.querySelector('.bubble');
+        var at = bubble.getBoundingClientRect(), card = from();
+        if (at.bottom < box.top || at.top > box.bottom) return false;
+        var now = [card.left, card.top, card.right, at.left, at.top, at.right, at.bottom, box.top, box.bottom, zero.left, zero.top].join();
+        if (now === drawn) return true;
+        drawn = now;
+        svg.style.clipPath = 'inset(' + Math.max(0, box.top - zero.top) + 'px 0 0)';
+        function inside(r) { return { left: r.left - zero.left, right: r.right - zero.left, top: r.top - zero.top, bottom: r.bottom - zero.top }; }
+        /* One path each: the dashes of a path begin anew wherever it is interrupted. */
+        lines = linesTo(inside(card), inside(at), box.bottom - zero.top, parseFloat(getComputedStyle(bubble).borderTopLeftRadius)).map(function (d) {
+          var path = document.createElementNS(svg.namespaceURI, 'path');
+          path.setAttribute('d', d.trunk);
+          var trunk = path.getTotalLength();
+          path.setAttribute('d', d.whole);
+          return { path: path, trunk: trunk, whole: path.getTotalLength(), start: card.width * .3 };
+        });
+        svg.replaceChildren.apply(svg, lines.map(function (line) { return line.path; }));
+        return true;
+      }
+      function ease(k) { k = Math.max(0, Math.min(1, k)); return k < .5 ? 4 * k * k * k : 1 - Math.pow(2 - 2 * k, 3) / 2; }
+      function frame(now) {
+        if (!svg.isConnected) return;
+        var there = spot();
+        if (!there || !there.offsetParent || !place(there)) return finish();
+        /* A long chat takes a moment to draw, and that moment is not taken from the way. */
+        time += last ? Math.min(now - last, 50) : 0;
+        last = now;
+        var k = Math.min(1, time / LINE_MS), head = ease(k / .9), tail = ease((k - .12) / .88), loose = 14 * (1 - Math.max(0, (k - .7) / .3));
+        lines.forEach(function (line) {
+          var gone = tail * line.trunk, long = Math.max(0, line.start + (line.whole - line.start) * head - gone);
+          /* The front of the line breaks into short pieces, and closes when it arrives. WebKit draws the whole path when a gap is 0. */
+          var one = Math.min(22, long * .12), two = Math.min(44, long * .2), body = Math.max(0, long - one - two - 2 * loose);
+          line.path.setAttribute('stroke-dasharray', [0, gone].concat(loose < 1 ? long : [body, loose, two, loose, one], line.whole * 2).join(' '));
+        });
+        if (k > .72 && (there = show())) Array.from(there.children).forEach(function (part) {
+          part.animate({ opacity: [0, 1] }, { duration: 220, easing: 'ease-out' });
+        });
+        svg.style.opacity = Math.max(0, 1 - Math.max(0, time - LINE_MS) / LINE_FADES_MS);
+        if (time >= LINE_MS + LINE_FADES_MS) finish();
+        else requestAnimationFrame(frame);
+      }
     }
 
     /* The first message of a new session stands in the chat before the session exists. */
@@ -4903,7 +4961,7 @@
     }
 
     /* The name of the list, here as in Settings and in the terminal. */
-    var DECIDED = 'Decided without asking you';
+    var DECIDED = 'Assumptions';
     /* What the user has had on the screen. Anything else is news at the menu. */
     var DECIDED_KEY = 'dingo.seenDecided';
     var decidedInView = new IntersectionObserver(function (changes) {
@@ -4969,8 +5027,8 @@
       acts.append(plainButton('quiet-btn', a.instead ? 'Something else' : 'Change', function () { decisionDrafts[d.id] = decisionDrafts[d.id] || ''; correct(true); }));
       if (d.id in decisionDrafts) correct(false);
       acts.append(plainButton('quiet-btn', 'Fine', function () { replyDecision(d, { action: 'accept' }, 'Kept', row); }));
-      if (where === 'page' && a.instead) { text.append(acts); acts.style.justifyContent = 'flex-start'; acts.style.marginTop = '10px'; row.append(text); }
-      else row.append(text, acts);
+      row.classList.toggle('long', !!a.instead);
+      row.append(text, acts);
       return row;
     }
 
@@ -5459,11 +5517,21 @@
       },
       notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text))); },
       html: function (file, data) {
-        /* No scripts and no requests: the page can only draw itself. */
-        var frame = el('iframe');
+        /* No scripts and no requests: the page can only draw itself. Scripts stay off, also behind a button:
+           in WebKit one that never ends would hold Dingo's own page, and WebRTC gets past every policy. */
+        var frame = el('iframe'), page = new DOMParser().parseFromString(data.text, 'text/html');
+        file.hasScripts = Array.from(page.querySelectorAll('*')).some(function (n) {
+          if (n.localName === 'script') return /^$|javascript|ecmascript|^module$/i.test(n.getAttribute('type') || '');
+          return Array.from(n.attributes).some(function (a) { return /^on/i.test(a.name); });
+        });
+        /* WebKit connects to the address of a `preconnect`, whatever the policy says. */
+        (function strip(root) {
+          root.querySelectorAll('link, iframe, frame, object, embed').forEach(function (n) { n.remove(); });
+          root.querySelectorAll('template').forEach(function (n) { strip(n.content); });
+        })(page);
         frame.setAttribute('sandbox', '');
         frame.title = folderName(file.path);
-        frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + data.text;
+        frame.srcdoc = (page.doctype ? '<!doctype html>' : '') + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + page.documentElement.outerHTML;
         return frame;
       },
       code: function (file, data) {
@@ -5476,6 +5544,7 @@
     function paintFile(file) {
       var data = file.data, view;
       file.editor = null;
+      file.hasScripts = false;
       try { view = FILE_PAINTERS[data.kind](file, data); }
       catch (_) { view = data.text ? el('pre', '', data.text) : el('p', '', 'This file cannot be shown.'); }
       file.body.replaceChildren(view);
@@ -5483,7 +5552,7 @@
       file.edit.hidden = !data.editable;
       file.edit.textContent = 'Edit';
       if (file.parts) file.parts.remove();
-      file.parts = fileParts(file, data);
+      file.parts = file.hasScripts ? el('p', 'file-note', 'The scripts of this page do not run here, so parts of it can stand still. To see it in full, choose “Show in folder” and open the file in your browser.') : fileParts(file, data);
       if (file.parts) file.body.before(file.parts);
       drawMarks(file);
     }
@@ -5723,6 +5792,7 @@
       box.addEventListener('input', function () { file.edit.textContent = box.value === file.data.text ? 'Done' : 'Save'; });
       file.edit.textContent = 'Done';
       if (file.foot) file.foot.remove();
+      if (file.parts) file.parts.remove();
       file.body.replaceChildren(box);
       box.focus();
     }
@@ -9653,7 +9723,7 @@
           node.said = text.trim();
           node.dataset.seq = seq;
           node.dataset.sent = key;
-          node.classList.toggle('landing', flights.has(key));
+          node.classList.toggle('landing', landing.has(key));
           if (notes) node.querySelector('.msg-meta').append.apply(node.querySelector('.msg-meta'), notes());
           return node;
         } };
@@ -14459,7 +14529,7 @@
     function sendChange(c) {
       if (c.go.disabled || undoPending.has(c.runId) || c.runId !== state.selectedId) return;
       var text = c.input && (c.prefix + resolveAttachmentPrompt(c.input.value.trim(), c.pictures)).trim();
-      var from = c.input && wordsAt(c.input), item = null, run = getRun(c.runId);
+      var from = c.input && boxOf(c.input), item = null, run = getRun(c.runId);
       var ask = { before_seq: c.seq, seen_seq: state.lastSeq, restore_files: c.restore,
         own: (takenStore[c.runId] || []).map(function (sent) { return sent.text; }) };
       undoPending.add(c.runId);
@@ -15350,7 +15420,7 @@
       }
 
       rememberSentPrompt(rawText);
-      var from = wordsAt(inp);
+      var from = boxOf(inp);
       inp.value = '';
       growInput(inp);
       if (backlogState.selected.length) {
@@ -15424,7 +15494,7 @@
       var inp = document.getElementById('subagent-input');
       var text = inp.value.trim();
       if (!id || !text) return;
-      var from = wordsAt(inp);
+      var from = boxOf(inp);
       inp.value = '';
       growInput(inp);
       var item = enqueueMessage(id, text, false);
