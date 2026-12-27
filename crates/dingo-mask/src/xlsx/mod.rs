@@ -17,7 +17,7 @@ use regex::Regex;
 use crate::leak::Numbers;
 use crate::number::Style;
 use crate::pseudonym::{COLUMN, LINK, NAME, PERSON, SHEET, TABLE, VALUE};
-use crate::rules::{header_key, Rules};
+use crate::rules::{header_key, Rule, Rules};
 use crate::turn::{Refusal, Turn};
 use formula::Names;
 use package::{Content, Part};
@@ -29,6 +29,10 @@ use xml::{Attr, Edits, Kind, Xml};
 pub(crate) struct Notes {
     /// Where no rule says what the cells are.
     pub unruled: BTreeSet<String>,
+    /// Quantities and ratios that a rule multiplies.
+    pub counted: BTreeSet<String>,
+    /// Formulas with two multiplied numbers in one product.
+    pub crossed: BTreeSet<String>,
     /// What the copy does not have.
     pub dropped: BTreeSet<String>,
 }
@@ -226,6 +230,11 @@ impl<'a, 'r> Book<'a, 'r> {
                     if rule.is_some() {
                         names.ruled_columns.insert(header_key(&header));
                     }
+                    if rule == Some(&Rule::Multiply) {
+                        let sheet = header_key(&name);
+                        names.multiplied.insert((sheet, column));
+                        names.multiplied_headers.insert(header_key(&header));
+                    }
                     columns.insert(column, rule);
                 }
             }
@@ -306,7 +315,7 @@ impl<'a, 'r> Book<'a, 'r> {
                 names: &self.names,
                 strings: &mut self.strings,
                 edits: edits.entry(index).or_default(),
-                unruled: &mut notes.unruled,
+                notes,
             };
             formulas |= cells.turn(turn)?;
         }

@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::sheet::Sheet;
+use super::sheet::{cell_place, Sheet};
+use crate::product;
 use crate::pseudonym::{COLUMN, NAME, SHEET, TABLE};
 use crate::rules::{header_key, Rule};
 use crate::turn::{header, Cell, Refusal, Turn, Turned};
@@ -19,6 +20,9 @@ pub struct Names {
     pub ruled_columns: HashSet<String>,
     /// Defined names and tables, in the spelling of [`header_key`].
     pub defined: HashSet<String>,
+    /// Columns with the rule `multiply`, by their sheet and by their heading.
+    pub multiplied: HashSet<(String, u32)>,
+    pub multiplied_headers: HashSet<String>,
     /// How each sheet, column and other name is written where it is made, by its label and its
     /// [`header_key`]. A formula can use other capitals, and has to find it all the same.
     pub spelled: HashMap<(&'static str, String), String>,
@@ -81,6 +85,32 @@ impl Names {
     fn spelled<'a>(&'a self, turn: &dyn Turn, label: &'static str, name: &'a str) -> &'a str {
         let made = self.spelled.get(&(label, header_key(name)));
         made.filter(|_| turn.masking()).map_or(name, String::as_str)
+    }
+
+    /// Whether a formula in `sheet` multiplies or divides two numbers that have the secret factor.
+    pub fn crosses(&self, sheet: &str, formula: &str) -> bool {
+        static COLUMNS: LazyLock<Regex> = LazyLock::new(|| {
+            pattern(r"^\$?([A-Za-z]{1,3})\$?[0-9]{0,7}(?::\$?([A-Za-z]{1,3})\$?[0-9]{0,7})?$")
+        });
+        product::crosses(formula, &|place| {
+            if let Some((_, columns)) = place.split_once('[') {
+                let mut names = columns.split(['[', ']', '@', ',', ':']);
+                return names.any(|name| self.multiplied_headers.contains(&header_key(name)));
+            }
+            let (sheet, cells) = place.rsplit_once('!').unwrap_or((sheet, place));
+            let sheet = sheet.trim_matches('\'').replace("''", "'");
+            let Some(found) = COLUMNS.captures(cells) else {
+                return false;
+            };
+            let column = |at: usize| Some(cell_place(&format!("{}1", found.get(at)?.as_str()))?.1);
+            let Some(first) = column(1) else {
+                return false;
+            };
+            let last = column(2).unwrap_or(first);
+            let key = header_key(&sheet);
+            (first..=last.min(first + 1000))
+                .any(|column| self.multiplied.contains(&(key.clone(), column)))
+        })
     }
 
     /// A defined name or a table.

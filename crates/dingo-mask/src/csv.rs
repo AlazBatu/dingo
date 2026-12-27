@@ -1,11 +1,12 @@
 //! Csv files. Everything that is not replaced stays as it was, byte for byte.
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::number::{self, Style};
+use crate::product;
 use crate::rules::{Rule, Table};
 use crate::turn::{column_letters, header, Cell, Refusal, Turn};
+use crate::xlsx::Notes;
 
 struct Field {
     range: Range<usize>,
@@ -23,12 +24,12 @@ impl Field {
     }
 }
 
-/// Turns the file. `unruled` gets the columns that no rule names.
+/// Turns the file.
 pub(crate) fn turn(
     turn: &mut dyn Turn,
     text: &str,
     rules: &Table<'_>,
-    unruled: &mut BTreeSet<String>,
+    notes: &mut Notes,
 ) -> Result<String, Refusal> {
     let (delimiter, start) = delimiter(text, rules);
     let records = records(text, start, delimiter)?;
@@ -57,9 +58,16 @@ pub(crate) fn turn(
             };
             if !value.trim().is_empty() {
                 if at < header_at {
-                    unruled.insert("the rows above the header".to_owned());
+                    notes.unruled.insert("the rows above the header".to_owned());
                 } else if rule.is_none() {
-                    unruled.insert(format!("column {}", column_letters(column as u32)));
+                    let place = format!("column {}", column_letters(column as u32));
+                    notes.unruled.insert(place);
+                } else if at == header_at
+                    && rule == Some(&Rule::Multiply)
+                    && product::is_counted(&turn.real(value))
+                {
+                    let place = format!("column {}", column_letters(column as u32));
+                    notes.counted.insert(place);
                 }
             }
             let Some(new) = new else { continue };

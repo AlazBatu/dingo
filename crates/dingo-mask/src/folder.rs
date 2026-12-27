@@ -49,6 +49,10 @@ pub struct Report {
     pub left_out: Vec<String>,
     /// Where no rule says what the cells are. They were hidden.
     pub unruled: Vec<(String, String)>,
+    /// Columns with the rule `multiply` that look like a quantity or a ratio.
+    pub counted: Vec<(String, String)>,
+    /// Where a formula multiplies or divides two numbers of `multiply` columns.
+    pub crossed: Vec<(String, String)>,
     /// What the copy of a workbook does not have, because it cannot be masked.
     pub dropped: Vec<(String, String)>,
     /// Where a value of the vault can still be. Nothing else in the copies looks like one.
@@ -162,6 +166,12 @@ fn mask_with(
         report.free_text += usize::from(matches!(Kind::of(&file.parts), Some(Kind::Text)));
         for place in notes.unruled {
             report.unruled.push((shown.clone(), place));
+        }
+        for place in notes.counted {
+            report.counted.push((shown.clone(), place));
+        }
+        for place in notes.crossed {
+            report.crossed.push((shown.clone(), place));
         }
         for what in notes.dropped {
             report.dropped.push((shown.clone(), what));
@@ -346,7 +356,7 @@ fn turn_file(
         None => ("", text),
     };
     let turned = match kind {
-        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), &mut notes.unruled)?,
+        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), notes)?,
         _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
     };
     Ok(format!("{mark}{turned}").into_bytes())

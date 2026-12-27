@@ -435,3 +435,26 @@ fn two_real_files_never_become_one() {
     assert_eq!(desk.text("back/1/Ayşe Yılmaz.txt"), "bir");
     assert_eq!(desk.text(&format!("back/1/{pseudonym}.txt")), "üç");
 }
+
+#[test]
+fn quantities_that_are_multiplied_are_reported() {
+    let rules = RULES.replace("\"Adet\" = \"keep\"", "\"Adet\" = \"multiply\"");
+    let desk = Desk::new(&rules);
+    desk.write("real/a.csv", "Adet;Tutar;Not\n12;2.946,00;yok\n");
+    let said = desk.mask();
+    let part = "These look like a quantity or a ratio";
+    assert!(
+        said.contains(part) && said.contains("  a.csv: column A\n"),
+        "{said}"
+    );
+    assert!(!said.contains("a.csv: column B"), "{said}");
+    let said = printed(&desk.run(&["--help"]), 0);
+    assert!(
+        said.contains("does not hide") && said.contains("\"code\" for salaries"),
+        "{said}"
+    );
+    // The rules that `init` writes say so too, and can be read.
+    desk.run(&["init", "--vault", "x"]);
+    let starter = include_str!("../src/starter-rules.toml");
+    assert!(starter.contains("Do not multiply quantities, ratios and percents"));
+}

@@ -1,10 +1,12 @@
 //! Cells and shared strings.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::formula::Names;
 use super::xml::{escape, Edits, Xml};
+use super::Notes;
+use crate::product;
 use crate::rules::{Rule, Table};
 use crate::turn::{column_letters, Cell, Refusal, Turn, Turned};
 
@@ -250,7 +252,7 @@ pub struct Cells<'a, 'r> {
     pub names: &'a Names,
     pub strings: &'a mut Strings,
     pub edits: &'a mut Edits,
-    pub unruled: &'a mut BTreeSet<String>,
+    pub notes: &'a mut Notes,
 }
 
 impl Cells<'_, '_> {
@@ -274,6 +276,11 @@ impl Cells<'_, '_> {
             let range = formula.map(|at| self.xml.inner(at)).transpose()?;
             if let Some(range) = range.flatten() {
                 let text = self.xml.decoded(&range)?;
+                if turn.masking() && self.names.crosses(&self.sheet.name, &text) {
+                    let column = format!("column {}", column_letters(cell.column));
+                    let place = self.place_name(turn, &column);
+                    self.notes.crossed.insert(place);
+                }
                 if let Some(new) = self.names.formula(turn, rule, &text)? {
                     self.edits.text(range, &new);
                 }
@@ -422,6 +429,14 @@ impl Cells<'_, '_> {
         if !turn.masking() || text.trim().is_empty() {
             return;
         }
+        let is_multiplied = matches!(
+            self.sheet.columns.get(&cell.column),
+            Some(Some(Rule::Multiply))
+        );
+        if matches!(place, Place::Header) && is_multiplied && product::is_counted(text) {
+            let place = self.place_name(turn, &format!("column {}", column_letters(cell.column)));
+            self.notes.counted.insert(place);
+        }
         let what = match place {
             Place::Header if matches!(self.sheet.columns.get(&cell.column), Some(None)) => {
                 format!("column {}", column_letters(cell.column))
@@ -432,8 +447,14 @@ impl Cells<'_, '_> {
             Place::Data(None) => format!("column {}", column_letters(cell.column)),
             _ => return,
         };
+        let place = self.place_name(turn, &what);
+        self.notes.unruled.insert(place);
+    }
+
+    /// The place with the name that its sheet has in the copy.
+    fn place_name(&self, turn: &mut dyn Turn, what: &str) -> String {
         let sheet = self.names.sheet(turn, &self.sheet.name);
         let sheet = sheet.unwrap_or_else(|| self.sheet.name.clone());
-        self.unruled.insert(format!("{sheet}, {what}"));
+        format!("{sheet}, {what}")
     }
 }

@@ -535,6 +535,32 @@ fn the_row_of_a_note_says_whose_last_name_it_has() {
 }
 
 #[test]
+fn formulas_with_two_multiplied_numbers_are_reported() {
+    let rules = RULES.replace("\"Adet\" = \"keep\"", "\"Adet\" = \"multiply\"");
+    for (rules, formula, wanted) in [
+        (&*rules, "C2/E2", true),
+        (&*rules, "'SATIŞ'!C2*Satış!E2", true),
+        (&*rules, "C2+E2", false),
+        (RULES, "C2/E2", false),
+    ] {
+        let desk = Desk::new(rules);
+        let mut parts = workbook();
+        let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("<f>E2+E3</f>"));
+        *sheet = sheet.replace("<f>E2+E3</f>", &format!("<f>{formula}</f>"));
+        desk.write("real/a.xlsx", pack(&parts));
+        let said = desk.mask();
+        let part = "Formulas here multiply or divide two multiplied numbers";
+        assert_eq!(said.contains(part), wanted, "{formula}: {said}");
+        assert_eq!(
+            said.contains("quantity or a ratio"),
+            rules != RULES,
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn a_workbook_comes_back_as_it_was() {
     let desk = Desk::new(RULES);
     let source = workbook();
