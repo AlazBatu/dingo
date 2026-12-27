@@ -52,7 +52,7 @@ impl ActorContext {
         }
     }
 
-    /// The built-in Alpha orchestrator bot. Delegate-only: it can read, run a restricted
+    /// The built-in Alpha bot. Delegate-only: it can read, run a restricted
     /// bash, and spawn subagents, but never mutate the workspace itself and never hold `Admin`.
     pub fn alpha() -> Self {
         let id = "alpha".to_owned();

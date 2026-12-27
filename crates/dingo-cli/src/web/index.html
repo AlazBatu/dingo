@@ -13771,6 +13771,7 @@
       if (files.length > 5) names += ' and ' + (files.length - 5) + ' more';
       var rows = [['Session', runName(run)]];
       if (files.length) rows.push(['Unsaved files', names]);
+      if (found.unsaved.unreadable) rows.push(['Not checked', 'Git cannot read this folder. It can hold more work.']);
       if (found.unsaved.commits) rows.push(['Unmerged commits', String(found.unsaved.commits)]);
       rows.push(['Folder', found.folder]);
       openDangerConfirm({

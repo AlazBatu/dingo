@@ -763,6 +763,14 @@ fn merge_locked(
     if let Some(wt_path) = worktree_path {
         if wt_path.exists() {
             crate::adapter::kept::end_in(wt_path);
+            if let Err(err) = set_ignored_files_aside(wt_path) {
+                // The merge is done. A folder too many is better than a lost file.
+                eprintln!(
+                    "dingo: kept the merged worktree {}: {err}",
+                    wt_path.display()
+                );
+                return Ok(());
+            }
             let wt_str = wt_path.to_string_lossy().into_owned();
             run_git(repo_root, &["worktree", "remove", "--force", &wt_str])?;
         }
@@ -937,18 +945,114 @@ pub fn ensure_git_info_exclude(project_root: &Path, entry: &str) {
     let _ = fs::write(&exclude_path, updated);
 }
 
-/// Returns `true` when `wt_path` exists and has staged, unstaged, or untracked files.
+/// Returns `true` when `wt_path` exists and has staged, unstaged, or untracked files, also when
+/// Git cannot tell.
 pub fn worktree_has_uncommitted_changes(wt_path: &Path) -> bool {
     if !wt_path.exists() {
         return false;
     }
     match run_git(wt_path, &["status", "--porcelain"]) {
         Ok(out) => !out.trim().is_empty(),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
-/// Returns `true` when `branch_name` has commits not reachable from `base_branch`.
+/// Ignored folders and files that a tool makes again.
+const MADE_AGAIN: [&str; 17] = [
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".turbo",
+    ".cache",
+    ".gradle",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".DS_Store",
+    "Thumbs.db",
+];
+
+/// The files of `wt_path` that exist nowhere else, as Git names them: `(changed or new, ignored)`.
+/// Ignored ones, such as `.env`, count unless a tool makes them again.
+fn files_only_here(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+    let status = [
+        "-c",
+        "core.quotepath=off",
+        "status",
+        "--porcelain",
+        "--ignored",
+    ];
+    let mut changed = Vec::new();
+    let mut ignored = Vec::new();
+    // Not `run_git`: a line can start with a space that counts.
+    for line in run_git_raw(wt_path, &status)?.lines() {
+        let Some(name) = line.get(3..) else { continue };
+        if !line.starts_with("!!") {
+            changed.push(name.to_owned());
+        } else if !name
+            .trim_matches('"')
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| MADE_AGAIN.contains(&last) || last.ends_with(".pyc"))
+        {
+            ignored.push(name.to_owned());
+        }
+    }
+    Ok((changed, ignored))
+}
+
+/// Why `wt_path` cannot go without losing files, or `None`.
+fn files_in_the_way(wt_path: &Path) -> Option<String> {
+    if !wt_path.exists() {
+        return None;
+    }
+    match files_only_here(wt_path) {
+        Ok((changed, _)) if !changed.is_empty() => Some("uncommitted changes".to_owned()),
+        Ok((_, ignored)) if !ignored.is_empty() => {
+            Some(format!("ignored files: {}", ignored.join(", ")))
+        }
+        Ok(_) => None,
+        Err(err) => Some(format!("contents that Git cannot read ({err})")),
+    }
+}
+
+/// Moves the ignored files of a merged worktree to the `trash` folder of the data directory. The
+/// merge does not have them, and nobody was asked about them.
+fn set_ignored_files_aside(wt_path: &Path) -> Result<(), WorkspaceError> {
+    let (_, ignored) = files_only_here(wt_path)?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let data_dir = wt_path.parent().and_then(Path::parent).unwrap_or(wt_path);
+    let name = wt_path.file_name().unwrap_or_default().to_string_lossy();
+    let aside = data_dir
+        .join("trash")
+        .join(format!("{name}-{}", uuid::Uuid::new_v4()));
+    for file in &ignored {
+        let file = file.trim_matches('"').trim_end_matches('/');
+        let to = aside.join(file);
+        if let Some(folder) = to.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::rename(wt_path.join(file), to)?;
+    }
+    eprintln!(
+        "dingo: moved {} from the merged worktree to {}",
+        ignored.join(", "),
+        aside.display()
+    );
+    Ok(())
+}
+
+/// Returns `true` when `branch_name` has commits not reachable from `base_branch`, also when Git
+/// cannot tell.
 pub fn branch_has_unmerged_commits(repo_root: &Path, branch_name: &str, base_branch: &str) -> bool {
     let ref_name = format!("refs/heads/{branch_name}");
     if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_err() {
@@ -956,8 +1060,8 @@ pub fn branch_has_unmerged_commits(repo_root: &Path, branch_name: &str, base_bra
     }
     let range = format!("{base_branch}..{branch_name}");
     match run_git(repo_root, &["rev-list", "--count", &range]) {
-        Ok(count) => count.trim().parse::<u64>().unwrap_or(0) > 0,
-        Err(_) => false,
+        Ok(count) => count.trim() != "0",
+        Err(_) => true,
     }
 }
 
@@ -967,29 +1071,28 @@ pub const FORCE_HINT: &str = "pass --force to delete anyway";
 /// What is lost with a worktree and its branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct UnsavedWork {
-    /// Changed and new files, as Git names them. A new folder is one entry.
+    /// Changed, new and ignored files, as Git names them. A new folder is one entry.
     pub files: Vec<String>,
     /// Commits that the base branch does not have.
     pub commits: u64,
+    /// Git could not read the worktree or its branch, so there can be more.
+    pub unreadable: bool,
 }
 
 pub fn unsaved_work(project_root: &Path, worktree_path: &Path, branch_name: &str) -> UnsavedWork {
-    let status = ["-c", "core.quotepath=off", "status", "--porcelain"];
-    // Not `run_git`: a line can start with a space that counts.
-    let files = run_git_raw(worktree_path, &status)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.get(3..))
-        .map(str::to_owned)
-        .collect();
-    let commits = detect_git_repo(project_root)
+    let files =
+        files_only_here(worktree_path).map(|(changed, ignored)| [changed, ignored].concat());
+    let commits: Option<u64> = detect_git_repo(project_root)
         .and_then(|repo| {
             let range = format!("{}..{branch_name}", repo.base_branch);
             run_git(&repo.repo_root, &["rev-list", "--count", &range]).ok()
         })
-        .and_then(|count| count.trim().parse().ok())
-        .unwrap_or(0);
-    UnsavedWork { files, commits }
+        .and_then(|count| count.trim().parse().ok());
+    UnsavedWork {
+        unreadable: files.is_err() || commits.is_none(),
+        files: files.unwrap_or_default(),
+        commits: commits.unwrap_or(0),
+    }
 }
 
 /// Saves a backup ref under `refs/dingo/trash/<branch>-<ts>` before a branch is deleted.
@@ -1021,8 +1124,8 @@ pub fn backup_branch_to_trash(repo_root: &Path, branch_name: &str) -> Option<Str
 
 /// Checked cleanup of a run's isolated dingo worktree and `dingo/*` branch.
 ///
-/// Unless `force` is `true`, refuses to remove worktrees with uncommitted changes or branches
-/// with unmerged commits. Always backs up the deleted branch under `refs/dingo/trash/`.
+/// Unless `force` is `true`, refuses to remove worktrees with files that exist only there, branches
+/// with unmerged commits, and what Git cannot read. Always backs up the deleted branch under `refs/dingo/trash/`.
 pub fn cleanup_unshared_worktree_checked(
     project_root: &Path,
     worktree_path: Option<&Path>,
@@ -1046,9 +1149,9 @@ pub fn cleanup_unshared_worktree_checked(
         return Ok(false);
     }
     if !force {
-        if worktree_has_uncommitted_changes(wt_path) {
+        if let Some(files) = files_in_the_way(wt_path) {
             return Err(format!(
-                "worktree '{}' has uncommitted changes; {FORCE_HINT}",
+                "worktree '{}' has {files}; {FORCE_HINT}",
                 wt_path.display()
             ));
         }
@@ -1121,8 +1224,8 @@ pub fn sweep_decision(
     if !wt_path.exists() && !branch_exists {
         return SweepDecision::Nothing;
     }
-    if worktree_has_uncommitted_changes(wt_path) {
-        return SweepDecision::Blocked("uncommitted changes".to_owned());
+    if let Some(files) = files_in_the_way(wt_path) {
+        return SweepDecision::Blocked(files);
     }
     if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
         return SweepDecision::Blocked(format!("unmerged commits vs '{}'", repo_info.base_branch));
@@ -1939,6 +2042,7 @@ mod tests {
             UnsavedWork {
                 files: vec!["README.md".to_owned(), "çizim/".to_owned()],
                 commits: 1,
+                unreadable: false,
             }
         );
         assert!(wt.worktree_path.exists());
@@ -1956,6 +2060,91 @@ mod tests {
             !trash_refs.trim().is_empty(),
             "deleted branch must be backed up under refs/dingo/trash/"
         );
+    }
+
+    /// A project that ignores `.env`, `data/` and `target/`, and a worktree of it.
+    fn worktree_with_ignored_files() -> (TempDirGuard, TempDirGuard, WorktreeHandle) {
+        let repo_dir = TempDirGuard::new("dingo-ignored-repo");
+        let data_dir = TempDirGuard::new("dingo-ignored-data");
+        run_git(&repo_dir.0, &["init", "-b", "main"]).unwrap();
+        fs::write(repo_dir.0.join(".gitignore"), ".env\ndata/\ntarget/\n").unwrap();
+        run_git(&repo_dir.0, &["add", "."]).unwrap();
+        let who = ["-c", "user.name=t", "-c", "user.email=t@local"];
+        run_git(&repo_dir.0, &[&who[..], &["commit", "-m", "init"]].concat()).unwrap();
+        let info = detect_git_repo(&repo_dir.0).unwrap();
+        let wt = create_worktree(&info, &data_dir.0, "ign11111").unwrap();
+        (repo_dir, data_dir, wt)
+    }
+
+    #[test]
+    fn ignored_files_that_no_tool_makes_again_keep_a_worktree() {
+        let (repo_dir, _data_dir, wt) = worktree_with_ignored_files();
+        let folder = &wt.worktree_path;
+        let decide = || sweep_decision(&repo_dir.0, Some(folder), Some(&wt.branch_name), false);
+        fs::create_dir(folder.join("target")).unwrap();
+        fs::write(folder.join("target/app"), "built").unwrap();
+        assert_eq!(decide(), SweepDecision::Removable);
+
+        fs::write(folder.join(".env"), "KEY=1").unwrap();
+        assert_eq!(
+            decide(),
+            SweepDecision::Blocked("ignored files: .env".to_owned())
+        );
+        let delete = |force| {
+            let branch = Some(wt.branch_name.as_str());
+            cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, false, force)
+        };
+        let refused = delete(false).unwrap_err();
+        assert!(refused.contains(".env") && refused.ends_with(FORCE_HINT));
+        assert!(folder.join(".env").exists());
+        let work = unsaved_work(&repo_dir.0, folder, &wt.branch_name);
+        assert_eq!(work.files, [".env"]);
+        assert_eq!(delete(true), Ok(true));
+    }
+
+    #[test]
+    fn a_worktree_that_git_cannot_read_is_kept() {
+        let (repo_dir, _data_dir, wt) = worktree_with_ignored_files();
+        let folder = &wt.worktree_path;
+        fs::write(folder.join("work.txt"), "important").unwrap();
+        fs::write(folder.join(".git"), "gitdir: /nowhere").unwrap();
+        let branch = Some(wt.branch_name.as_str());
+        let decided = sweep_decision(&repo_dir.0, Some(folder), branch, false);
+        assert!(matches!(decided, SweepDecision::Blocked(why) if why.contains("cannot read")));
+        cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, false, false)
+            .unwrap_err();
+        assert!(folder.join("work.txt").exists());
+        assert!(unsaved_work(&repo_dir.0, folder, &wt.branch_name).unreadable);
+        assert!(branch_has_unmerged_commits(
+            &repo_dir.0,
+            &wt.branch_name,
+            "no-such-branch"
+        ));
+    }
+
+    #[test]
+    fn a_merge_sets_ignored_files_aside() {
+        let (repo_dir, data_dir, wt) = worktree_with_ignored_files();
+        let folder = &wt.worktree_path;
+        fs::write(folder.join("work.txt"), "done").unwrap();
+        commit_worktree_changes(&wt, "work").unwrap();
+        fs::write(folder.join(".env"), "KEY=1").unwrap();
+        fs::create_dir(folder.join("data")).unwrap();
+        fs::write(folder.join("data/a.csv"), "1").unwrap();
+        merge_worktree_branch_with_options(
+            &repo_dir.0,
+            Some(folder),
+            &wt.branch_name,
+            "main",
+            true,
+        )
+        .unwrap();
+        assert!(!folder.exists());
+        assert!(repo_dir.0.join("work.txt").exists());
+        let aside = fs::read_dir(data_dir.0.join("trash")).unwrap();
+        let aside = aside.last().unwrap().unwrap().path();
+        assert_eq!(fs::read_to_string(aside.join(".env")).unwrap(), "KEY=1");
+        assert_eq!(fs::read_to_string(aside.join("data/a.csv")).unwrap(), "1");
     }
 
     #[test]
