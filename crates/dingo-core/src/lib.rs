@@ -7,6 +7,7 @@ mod ancestry;
 pub mod antigravity_client;
 pub mod bots;
 pub mod browser;
+pub mod build_dirs;
 pub mod cli_settings;
 pub mod cli_shims;
 pub mod clock;
@@ -81,7 +82,6 @@ pub mod workspace;
 mod worktree_setup;
 
 pub use role_names::{role_display_name, role_id_for_name};
-pub use workspace::shared_cargo_target_dir;
 
 #[cfg(test)]
 #[path = "../tests/common/isolated_home.rs"]

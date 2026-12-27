@@ -33,7 +33,8 @@ impl Project {
         let env = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let before = SETTINGS.map(|name| (name, std::env::var_os(name))).into();
         let name = format!("dingo-builds-{}", uuid::Uuid::new_v4());
-        let folder = std::env::temp_dir().canonicalize().unwrap().join(name);
+        // Not the folder for temporary files, where every sandbox lets a command write.
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let project = Self {
             repo: folder.join("project"),
             folder,
@@ -65,7 +66,11 @@ impl Project {
         ] {
             write(&project.repo.join(file), &text);
         }
+        // Cargo would write it at the first build, and a merge wants a clean folder.
         set_origin(&project.repo, "project");
+        let mut lock = Command::new(env!("CARGO"));
+        lock.args(["generate-lockfile", "--offline", "--quiet"]);
+        assert!(lock.current_dir(&project.repo).status().unwrap().success());
         project.git(&["init", "-q", "-b", "main"]);
         project.commit(&project.repo, "start");
         project
@@ -165,6 +170,18 @@ fn every_worktree_runs_its_own_code() {
     let project = Project::new();
     let (one, two) = (project.worktree("one"), project.worktree("two"));
     project.assert_each_runs_its_own_code([&one, &two]);
+
+    // The repository does not ignore `target`, and a commit must not get it all the same.
+    project.commit(&one.worktree_path, "work");
+    let built = one.worktree_path.join("target");
+    assert!(built.join("debug").exists());
+    let listed = Command::new("git")
+        .args(["ls-files", "target"])
+        .current_dir(&one.worktree_path)
+        .output();
+    assert_eq!(String::from_utf8(listed.unwrap().stdout).unwrap(), "");
+    project.remove(&one);
+    assert!(!built.exists());
 }
 
 #[test]
@@ -186,4 +203,79 @@ fn a_target_dir_of_the_user_holds_every_build_and_mixes_none() {
     merge_worktree_branch(&project.repo, folder, branch, "main").unwrap();
     assert!(!own.exists());
     assert!(target.join("debug").exists(), "the project's own build");
+}
+
+#[test]
+fn a_folder_in_the_users_cargo_settings_holds_every_build_and_mixes_none() {
+    for (setting, own) in [
+        ("target-dir = \"all\"", "all/dingo-worktrees"),
+        ("build-dir = \"all\"", "all/dingo-worktrees"),
+        (
+            "build-dir = \"{cargo-cache-home}/all/{workspace-path-hash}\"",
+            "cargo-home/all/dingo-worktrees",
+        ),
+    ] {
+        let project = Project::new();
+        write(
+            &project.folder.join("cargo-home/config.toml"),
+            &format!("[build]\n{setting}\n"),
+        );
+        let (one, two) = (project.worktree("one"), project.worktree("two"));
+        project.assert_each_runs_its_own_code([&one, &two]);
+        let own = project.folder.join(own);
+        assert_eq!(entries(&own).len(), 2, "{setting}");
+        project.remove(&one);
+        project.remove(&two);
+        assert!(!own.exists(), "{setting}");
+    }
+}
+
+#[test]
+fn a_repository_cannot_lead_the_builds_out_of_a_worktree() {
+    let project = Project::new();
+    write(
+        &project.repo.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = \"../elsewhere\"\n",
+    );
+    project.commit(&project.repo, "one folder for all");
+    let (one, two) = (project.worktree("one"), project.worktree("two"));
+    project.assert_each_runs_its_own_code([&one, &two]);
+    assert!(one.worktree_path.join("target/debug").exists());
+    assert!(!project.folder.join("data/worktrees/elsewhere").exists());
+}
+
+/// Reads the profile and does not start it: a sandbox cannot start in another one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cli_that_only_reads_may_build_in_its_worktree_and_change_nothing_else() {
+    use dingo_core::tools::{enter_run_context, ToolRunContext};
+
+    let project = Project::new();
+    let one = project.worktree("one").worktree_path;
+    let _run = enter_run_context(ToolRunContext {
+        run_id: "reads".into(),
+        data_dir: project.folder.join("data"),
+        project_root: project.repo.clone(),
+        read_only: true,
+        max_tool_calls: 4,
+        cancel_flag: None,
+        permission_policy: Default::default(),
+        approval_handler: None,
+        actor: dingo_core::actor::ActorContext::user(),
+    });
+    let may_write = |folder: &Path| {
+        let mut cli = Command::new("claude");
+        cli.current_dir(&one);
+        let cli = dingo_core::sandbox::sandbox_external_cli_command(cli, "claude", &one).unwrap();
+        let rule = format!("(allow file-write* (subpath \"{}\"))", folder.display());
+        cli.get_args()
+            .any(|arg| arg.to_string_lossy().contains(&rule))
+    };
+    let target = one.join("target");
+    assert!(may_write(&target));
+    assert!(!may_write(&one));
+
+    fs::remove_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&project.repo, &target).unwrap();
+    assert!(!may_write(&target) && !may_write(&project.repo));
 }

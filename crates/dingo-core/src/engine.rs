@@ -19,6 +19,7 @@ use crate::actor::{ActorContext, Capability};
 use crate::adapter::{
     adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId,
 };
+use crate::build_dirs::BuildDirs;
 use crate::commit_message::{build_commit_message, CommitContext};
 use crate::config::{
     clamp_auto_compact_threshold_pct, discover_roles, format_roles_catalog, load_project_context,
@@ -26,7 +27,7 @@ use crate::config::{
     RoleModelConfig, VerifyConfig,
 };
 use crate::conflicts::WriteConflictRegistry;
-use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
+use crate::hooks::{load_for_run, run_hooks_in_worktree, HookEvent, HooksConfig};
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
@@ -602,15 +603,13 @@ impl RunLifecycleGuard {
             "run_id": self.run_id,
             "cwd": self.exec_dir,
         });
-        let cargo_target_dir =
-            crate::workspace::shared_cargo_target_dir(&self.project_root, &self.exec_dir);
-        let decision = run_hooks_with_cargo_target_dir(
+        let decision = run_hooks_in_worktree(
             cfg,
             event,
             None,
             &payload.to_string(),
             &self.exec_dir,
-            cargo_target_dir.as_deref(),
+            &BuildDirs::of(&self.project_root, &self.exec_dir),
         );
         if !decision.is_allow() {
             eprintln!("dingo: {event} hook for run {}: {decision}", self.run_id);
