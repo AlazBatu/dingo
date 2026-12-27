@@ -71,16 +71,28 @@ static ENDING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(endings).expect("the pattern is constant")
 });
 
+/// Signs that are read after a name. No ending is longer, and a word can have a million.
+const REST: usize = 40;
+
+/// The rest of the word that has a letter before `at`, or the start of it when it is long.
+pub fn rest_of_word(text: &str, at: usize) -> &str {
+    let rest = &text[at..];
+    let end = rest
+        .char_indices()
+        .take(REST)
+        .find(|(_, c)| !fold::in_word(*c));
+    let end = end.or_else(|| rest.char_indices().nth(REST));
+    &rest[..end.map_or(rest.len(), |(end, _)| end)]
+}
+
 /// Whether `rest`, which touches the end of a name, is only a Turkish ending.
 pub fn is_ending(rest: &str) -> bool {
-    ENDING.is_match(&fold::loose(rest))
+    rest.chars().count() < REST && ENDING.is_match(&fold::loose(rest))
 }
 
 /// Whether the word that has a letter before `at` ends there or goes on with a Turkish ending.
 pub fn ends_word(text: &str, at: usize) -> bool {
-    let rest = &text[at..];
-    let end = rest.find(|c| !fold::in_word(c)).unwrap_or(rest.len());
-    touch(text, at) == Touch::Apart || is_ending(&rest[..end])
+    touch(text, at) == Touch::Apart || is_ending(rest_of_word(text, at))
 }
 
 /// Whether what stands between two digits leaves them one number, as in `45.000` or `212 - 34`.

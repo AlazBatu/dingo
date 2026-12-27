@@ -328,6 +328,30 @@ fn a_number_or_a_code_in_an_unknown_attribute_refuses_the_workbook() {
     assert_eq!(desk.files("masked"), wanted);
 }
 
+/// Reading the rest of the word again for each name in it would take minutes.
+#[test]
+fn a_megabyte_of_names_without_a_space_takes_seconds() {
+    let desk = Desk::new(RULES);
+    desk.write("real/0.csv", known());
+    let word = |names: &[&str]| names.concat().repeat(1_000_000 / names.concat().len());
+    desk.write(
+        "real/a.txt",
+        word(&["AyşeYılmaz", "Arçelik", "Ali", "Kaya", "Can"]),
+    );
+    desk.write("real/b.txt", word(&["ayşeyılmaz", "ali", "arçeliği"]));
+    desk.write("real/c.txt", word(&["Ali2", "Kaya7", "Can\u{ad}"]));
+    let start = std::time::Instant::now();
+    desk.mask();
+    // Less than a second for each, also without optimizations.
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "{took:?}");
+    for file in ["a", "b", "c"] {
+        let masked = desk.text(&format!("masked/{file}.txt"));
+        assert!(!bare(&masked).contains("yilmaz"), "{file}");
+    }
+    assert_back(&desk);
+}
+
 /// The digits of one that only looks like a pseudonym hold the next one, until they are replaced.
 #[test]
 fn text_that_looks_like_pseudonyms_in_a_row_comes_back() {

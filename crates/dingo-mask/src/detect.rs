@@ -74,8 +74,8 @@ pub struct Finder {
 /// A value whose letters stand at a place, and what the place is.
 struct Match<'a> {
     range: Range<usize>,
-    /// How much after it belongs to it.
-    more: usize,
+    /// Whether the rest of its word belongs to it.
+    more: bool,
     known: &'a Known,
     /// The legal ending that the text has, when it is more than the letters of the form.
     legal: Option<Legal>,
@@ -188,7 +188,9 @@ impl Finder {
             let next = spans.get(at + 1);
             let next = next.map_or(text.len(), |next| next.range.start);
             let end = spans[at].range.end;
-            spans[at].range.end = (end + touching[at]).min(next.max(end));
+            if touching[at] && next > end {
+                spans[at].range.end = end + run(&text[end..next], fold::in_word);
+            }
         }
         let spans = join(spans, Vec::new());
         if waiting.is_empty() {
@@ -380,7 +382,7 @@ impl Finder {
         let Range { start, end } = range;
         let mut found = Match {
             range: start..end,
-            more: 0,
+            more: false,
             known,
             legal: None,
             certain: false,
@@ -397,13 +399,13 @@ impl Finder {
                 }
             }
             let end = end + run(&text[end..], fold::is_silent);
-            let rest = &text[end..][..run(&text[end..], fold::in_word)];
+            let rest = apart::rest_of_word(text, end);
             if known.form.soft && !before_vowel(rest) {
                 return None;
             }
             found.range.end = end;
             if is_core && !apart::ends_word(text, end) {
-                found.more = rest.len();
+                found.more = true;
             }
             let reading = alias::read(known.form, text, start..end);
             found.certain = reading == Reading::Hide;
@@ -425,7 +427,7 @@ impl Finder {
     }
 
     /// Where the value ends if the letters from `start` to `end`, which are all of `known`, are the
-    /// value there. The second number is how much after it belongs to it.
+    /// value there. The second one tells whether the rest of the word belongs to it.
     fn end(
         &self,
         known: &Known,
@@ -434,9 +436,9 @@ impl Finder {
         start: usize,
         end: usize,
         is_apart: &dyn Fn() -> bool,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, bool)> {
         let end = end + run(&text[end..], fold::is_silent);
-        let rest = &text[end..][..run(&text[end..], fold::in_word)];
+        let rest = apart::rest_of_word(text, end);
         if known.form.soft && !before_vowel(rest) {
             return None;
         }
@@ -459,9 +461,9 @@ impl Finder {
         }
         if rest.is_empty() {
             let after = text[end..].starts_with(&value.after);
-            return Some((end + if after { value.after.len() } else { 0 }, 0));
+            return Some((end + if after { value.after.len() } else { 0 }, false));
         }
-        Some((end, if has_ending() { 0 } else { rest.len() }))
+        Some((end, !has_ending()))
     }
 }
 
