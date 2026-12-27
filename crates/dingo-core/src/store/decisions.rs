@@ -445,14 +445,20 @@ impl SqliteStore {
 
     /// What an agent is told about decisions at the start of a turn.
     pub(crate) fn decision_hint(&self, run_id: &str, features: &Features) -> Option<String> {
-        let (_, project) = self.decision_project(run_id).ok()?;
+        let (run, project) = self.decision_project(run_id).ok()?;
         let on = |id| features.enabled(id, Some(&project));
         let mut out = String::new();
         if on(QUESTIONS) {
             out.push_str("\nWhen a choice belongs to the user and you cannot find the answer yourself, call ask_user instead of guessing or asking in prose.");
         }
         if on(ASSUMPTIONS) {
-            out.push_str("\nWhen you decide something the user might have wanted differently, record it with note_assumption.");
+            out.push('\n');
+            if crate::role_id_for_name(&run.role_name) == "watchdog" {
+                out.push_str("When you review the work of another agent: ");
+                out.push_str(&self.ask_the_watchdog(run_id));
+            } else {
+                out.push_str(&super::decided::hint());
+            }
         }
         if on(FILES) && features.option(FILES, "in_chat", Some(&project)) != "none" {
             out.push_str("\nThe files you make appear as buttons under your answer. Do not tell the user how to open them.");
@@ -531,6 +537,9 @@ impl SqliteStore {
                     if !s.is_empty() {
                         within(name, s, max)?;
                     }
+                }
+                if let Some(id) = self.same_decision(run_id, &a.decided) {
+                    return Ok(format!("Already on the list as #{id}. Continue."));
                 }
                 let id = self.insert_decision(
                     run_id,
@@ -678,8 +687,22 @@ impl SqliteStore {
                 return Err(invalid("Say what should be different"));
             }
             let decided = found.body["decided"].as_str().unwrap_or_default();
+            let (who, then) = match (found.body["by"].as_str(), &found.body["found_by"]) {
+                (Some(by), _) => (
+                    format!("{by} decided"),
+                    "Have that changed, and say what changed.",
+                ),
+                (None, Value::Null) => (
+                    "You decided".to_owned(),
+                    "Change what you built on it, and say what changed.",
+                ),
+                (None, _) => (
+                    "Decided in this session without asking".to_owned(),
+                    "Change what was built on it, or have it changed, and say what changed.",
+                ),
+            };
             return Ok(Some(format!(
-                "[assumption #{id} corrected] You decided: {decided}\nThe user wants instead: {note}\nChange what you built on it, and say what changed."
+                "[assumption #{id} corrected] {who}: {decided}\nThe user wants instead: {note}\n{then}"
             )));
         }
         let q: Question = parse(found.body.clone())?;
