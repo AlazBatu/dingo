@@ -19,6 +19,9 @@ pub(super) const COLUMNS: [&str; 8] = [
 /// run may be what stops Dingo.
 pub(crate) const MAX_RESUMES: u32 = 3;
 
+/// The message that tells a run to go on.
+pub(crate) const RESUMED: &str = "resumed";
+
 /// Codex names the minute of a reset only, and a clock can be a little ahead.
 const AFTER_THE_RESET_MS: i64 = 60_000;
 
@@ -326,6 +329,10 @@ impl SqliteStore {
              WHERE id = ?1 AND status = 'waiting'",
             params![run_id, by.as_str(), now_ms()],
         )?;
+        if let Some(dir) = self.data_dir().filter(|_| changed == 1) {
+            // A full daemon leaves it there, and the next turn would go on with this work.
+            let _ = crate::inbox::withdraw(dir, run_id, RESUMED);
+        }
         Ok(changed == 1)
     }
 

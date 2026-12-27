@@ -35,6 +35,7 @@ pub use changes::Writes;
 
 use crate::adapter::AgentEvent;
 use crate::engine::{active_transcript, user_message, EngineError};
+use crate::store::ends::StoppedBy;
 use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError};
 use crate::workspace::WorkspaceError;
 use changes::OpenTurn;
@@ -281,6 +282,8 @@ pub(crate) fn rewind_message(
         .unwrap_or_default();
     let marker = format!("[rewound before message {before_seq}; files {files}{notice}]");
     store.record_message_rewind(&run.id, last_seq, &context, &marker, turn)?;
+    // It would go on with what is undone.
+    store.stop_waiting(&run.id, StoppedBy::User)?;
     Ok(cp)
 }
 
@@ -320,6 +323,7 @@ pub fn rewind_run_with_options(
     }
     store.clear_run_session_id(&run.id)?;
     store.clear_conversation_history(&run.id)?;
+    store.stop_waiting(&run.id, StoppedBy::User)?;
 
     let seq = store.next_event_seq(&run.id)?;
     let mut summary = match (&selected, revert_files) {

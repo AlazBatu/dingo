@@ -324,6 +324,7 @@ With `sandbox = "workspace_write"` under `[defaults]`, shell commands and checks
 | `5` | Timed out |
 | `6` | Merge conflict, uncommitted changes, or a busy run |
 | `7` | Not verified: the `[verify]` commands did not run, for example because they are not approved |
+| `8` | Waiting: the usage limit is reached, and the run goes on by itself when it resets |
 
 `dingo run`, `dingo dispatch --wait`, and `dingo compare` return `7` when the work finished but nothing checked it. `dingo merge-queue` returns `7` when it left a branch unmerged for that reason.
 

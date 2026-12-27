@@ -211,11 +211,15 @@ fn classify_error_message(message: &str) -> u8 {
     EXIT_ERROR
 }
 
+/// The run waits for a usage limit to reset, so its work is not done yet.
+const EXIT_WAITING: u8 = 8;
+
 /// Maps a terminal run status to its CLI exit code.
 fn status_exit_code(status: RunStatus) -> u8 {
     match status {
         RunStatus::Cancelled => EXIT_CANCELLED,
         RunStatus::Failed => EXIT_ERROR,
+        RunStatus::Waiting => EXIT_WAITING,
         _ => EXIT_OK,
     }
 }
@@ -7545,6 +7549,7 @@ mod tests {
         assert_eq!(status_exit_code(RunStatus::ReadyForMerge), EXIT_OK);
         assert_eq!(status_exit_code(RunStatus::Failed), EXIT_ERROR);
         assert_eq!(status_exit_code(RunStatus::Cancelled), EXIT_CANCELLED);
+        assert_eq!(status_exit_code(RunStatus::Waiting), EXIT_WAITING);
 
         assert_eq!(
             classify_error_message("merge conflict in file"),

@@ -7994,11 +7994,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         )
         .expect("fallback turn");
         let captured = captured_fallback_prompts.lock().unwrap();
-        assert!(
-            captured[1].1.contains("Pack routing ("),
-            "{}",
-            captured[1].1
-        );
+        let (_, passed_on) = captured.last().expect("a fallback prompt");
+        assert!(passed_on.contains("Pack routing ("), "{passed_on}");
         assert!(!data_dir
             .0
             .join("turn-context")
