@@ -1292,6 +1292,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
     send_decisions(data_dir, broker);
     resume_waiting_runs(data_dir, broker);
     wake_waiting_runs(data_dir, broker);
+    finish_merged_runs(data_dir, broker);
     let dispatched = SqliteStore::open(&data_dir.join("state.db"))
         .and_then(|db| {
             db.dispatch_routines(now_secs, |job| {
@@ -4805,6 +4806,8 @@ pub enum MergeRunGitState {
     MissingBaseBranch,
     /// The branch has zero commits ahead of base and its worktree is clean.
     AlreadyMerged,
+    /// The base does not have the commits, but the default branch of the repository does.
+    InDefaultBranch,
 }
 
 impl MergeRunGitState {
@@ -4890,8 +4893,66 @@ pub fn merge_run_git_state(run: &RunRecord) -> MergeRunGitState {
                 MergeRunGitState::AlreadyMerged
             }
         }
-        Some(_) => MergeRunGitState::Eligible,
+        Some(_) => {
+            let defaults = crate::workspace::default_branches(project_root);
+            if defaults.iter().any(|target| has_all_of(run, target)) {
+                MergeRunGitState::InDefaultBranch
+            } else {
+                MergeRunGitState::Eligible
+            }
+        }
     }
+}
+
+/// Whether `target` has every commit of the run, and its worktree nothing more.
+fn has_all_of(run: &RunRecord, target: &str) -> bool {
+    let Some(branch) = run.branch_name.as_deref().filter(|name| *name != target) else {
+        return false;
+    };
+    let commit = |name: &str| format!("{name}^{{commit}}");
+    let (branch, target) = (commit(branch), commit(target));
+    let args = ["merge-base", "--is-ancestor", &branch, &target];
+    let worktree = run.worktree_path.as_deref();
+    git_succeeds(&run.project_root, &args)
+        && !worktree.is_some_and(crate::workspace::worktree_has_uncommitted_changes)
+}
+
+/// Ends the wait of runs whose work was merged without Dingo: into their base, into the default
+/// branch, or into the branch of the session that started them. Their folder and branch stay.
+/// Returns how many there were.
+fn finish_merged_runs(data_dir: &Path, broker: &Arc<Mutex<Broker>>) -> usize {
+    let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
+        return 0;
+    };
+    let active = broker_active_runs(broker);
+    let runs = store.runs_ready_to_merge().unwrap_or_default();
+    let mut finished = 0;
+    for run in runs.iter().filter(|run| !active.contains(&run.id)) {
+        let in_session = || {
+            let parent = store.get_run(run.parent_run_id.as_deref()?).ok()??;
+            Some(has_all_of(run, &parent.branch_name?))
+        };
+        let merged = match merge_run_git_state(run) {
+            MergeRunGitState::AlreadyMerged | MergeRunGitState::InDefaultBranch => true,
+            MergeRunGitState::Eligible => in_session().unwrap_or(false),
+            _ => false,
+        };
+        let done = RunStatus::Completed;
+        if merged
+            && store
+                .transition_run_status(&run.id, done, None, None)
+                .is_ok()
+        {
+            finished += 1;
+        }
+    }
+    if finished > 0 {
+        let snapshot = build_snapshot(data_dir, 50, broker);
+        if let Ok(mut b) = broker.lock() {
+            b.broadcast(&snapshot);
+        }
+    }
+    finished
 }
 
 fn is_live_merge_candidate(run: &RunRecord, active_ids: &HashSet<String>) -> bool {
@@ -4929,6 +4990,11 @@ pub fn reconcile_stale_merge_runs(
         }
         if merge_run_git_state(&run).is_stale() {
             store.clear_worktree(&run.id).map_err(|e| e.to_string())?;
+            if run.status == RunStatus::ReadyForMerge {
+                store
+                    .transition_run_status(&run.id, RunStatus::Completed, None, None)
+                    .map_err(|e| e.to_string())?;
+            }
             cleared += 1;
         }
     }
@@ -8089,6 +8155,58 @@ mod tests {
     }
 
     #[test]
+    fn a_run_merged_by_hand_is_done_and_the_others_still_wait() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-hand-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        init_test_repo(&repo);
+        // The project had another branch open when the agents started.
+        test_git(&repo, &["branch", "old"]);
+        let mut runs = Vec::new();
+        for id in ["merged", "dirty", "waits", "taken", "busy"] {
+            let (worktree, branch) = (root.join(id), format!("dingo/{id}"));
+            add_test_worktree(&repo, &worktree, &branch);
+            commit_test_file(&worktree, &format!("{id}.txt"), id);
+            runs.push(queueable_run(id, &repo, &worktree, &branch, "old"));
+        }
+        for id in ["merged", "dirty", "busy"] {
+            test_git(&repo, &["merge", "--no-edit", &format!("dingo/{id}")]);
+        }
+        fs::write(root.join("dirty").join("more.txt"), "not committed").unwrap();
+
+        // The session took the work of `taken` into its own branch, which is not in main.
+        let session = root.join("session");
+        add_test_worktree(&repo, &session, "dingo/session");
+        test_git(&session, &["merge", "--no-edit", "dingo/taken"]);
+        let mut lead = queueable_run("lead", &repo, &session, "dingo/session", "old");
+        lead.status = RunStatus::Completed;
+        runs[3].parent_run_id = Some(lead.id.clone());
+
+        let dir = root.join("data");
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        store.insert_run(&lead).unwrap();
+        for run in &runs {
+            store.insert_run(run).unwrap();
+        }
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        broker.lock().unwrap().active_runs.insert("busy".to_owned());
+
+        assert_eq!(finish_merged_runs(&dir, &broker), 2);
+        let get = |id: &str| store.get_run(id).unwrap().unwrap();
+        for id in ["merged", "taken"] {
+            assert_eq!(get(id).status, RunStatus::Completed, "{id}");
+            assert!(get(id).worktree_path.is_some(), "{id} keeps its folder");
+        }
+        for id in ["dirty", "waits", "busy"] {
+            assert_eq!(get(id).status, RunStatus::ReadyForMerge, "{id}");
+        }
+        assert_eq!(finish_merged_runs(&dir, &broker), 0);
+        let offered = eligible_merge_runs(&store, &HashSet::new()).unwrap();
+        assert!(offered.iter().all(|run| run.id != "merged"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn merge_queue_keeps_dirty_worktree_with_zero_branch_commits() {
         let root = std::env::temp_dir().join(format!("dingo-mq-dirty-{}", uuid::Uuid::new_v4()));
         let repo = root.join("repo");
@@ -8181,6 +8299,7 @@ mod tests {
                 stale.branch_name.is_none() && stale.worktree_path.is_none(),
                 "stale record {stale_id} must be reconciled"
             );
+            assert_eq!(stale.status, RunStatus::Completed, "{stale_id}");
         }
         let _ = fs::remove_dir_all(&root);
     }
