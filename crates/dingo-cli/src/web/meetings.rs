@@ -258,6 +258,11 @@ fn state() -> &'static Arc<Mutex<MeetingState>> {
     STATE.get_or_init(|| Arc::new(Mutex::new(MeetingState::default())))
 }
 
+pub(super) fn recording() -> bool {
+    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    guard.active.is_some()
+}
+
 /// Recording a meeting needs `meeting-capture`, which exists for macOS and Windows.
 pub(super) const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
@@ -748,10 +753,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
     let cfg = load_config(data_dir);
     // Each check starts a program, and the page asks every second during a meeting. Then both
     // run already, and a slow computer needs its time for them.
-    let recording = {
-        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        guard.active.is_some()
-    };
+    let recording = recording();
     let capture_ok = recording || helper_ok("meeting-capture");
     let asr_ok = recording || helper_ok("dictation-tinyasr");
     let mut missing = Vec::new();
