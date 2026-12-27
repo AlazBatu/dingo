@@ -231,6 +231,19 @@ impl<'a, 'r> Book<'a, 'r> {
                 columns,
             });
         }
+        // Cells are only turned with their sheet, so none may be left over.
+        let listed = |part: &Part| {
+            sheets
+                .iter()
+                .any(|sheet: &Sheet<'_>| sheet.part == part.name)
+        };
+        let is_lost = |part: &Part| is_sheet(&part.name) && !listed(part);
+        let is_missing = |sheet: &Sheet<'_>| !is_sheet(&sheet.part) || part(&sheet.part).is_none();
+        if turn.masking() && (parts.iter().any(is_lost) || sheets.iter().any(is_missing)) {
+            return Err(Refusal::new(
+                "it has a sheet that is not in its list of sheets",
+            ));
+        }
         for at in workbook.all("definedName") {
             let name = workbook.attr(at, "name")?.unwrap_or_default();
             names.defined.insert(header_key(&name));
@@ -323,7 +336,7 @@ impl<'a, 'r> Book<'a, 'r> {
         xml: &Xml<'_>,
         edits: &mut Edits,
     ) -> Result<(), Refusal> {
-        let is_sheet = part.starts_with("xl/worksheets/sheet");
+        let is_sheet = is_sheet(part);
         let mut parents = Vec::new();
         let mut at = 0;
         while at < xml.tokens.len() {
@@ -418,7 +431,7 @@ impl<'a, 'r> Book<'a, 'r> {
         let range = xml.tokens[at].range.clone();
         let text = xml.decoded(&range)?;
         // The copies of cells in charts are turned with the chart.
-        if text.trim().is_empty() || part.starts_with("xl/charts/") && parent == "v" {
+        if text.trim().is_empty() || part.starts_with("xl/charts/chart") && parent == "v" {
             return Ok(());
         }
         let listed = TEXTS.iter().find(|(name, _)| *name == parent);
@@ -428,8 +441,8 @@ impl<'a, 'r> Book<'a, 'r> {
             None if part.ends_with(".vml") && VML_TEXT.contains(&parent) => What::Text,
             None => match listed {
                 Some((_, what)) => *what,
-                None if !turn.masking() || has_accents(&text) => What::Unknown,
-                None => return Ok(()),
+                None if turn.masking() && !has_words(&text) => return Ok(()),
+                None => What::Unknown,
             },
         };
         if let Some(new) = self.other(turn, what, &text)? {
@@ -490,6 +503,10 @@ impl<'a, 'r> Book<'a, 'r> {
     }
 }
 
+fn is_sheet(part: &str) -> bool {
+    part.starts_with("xl/worksheets/sheet")
+}
+
 fn find(parts: &[Part], name: &str) -> Option<usize> {
     parts.iter().position(|part| part.name == name)
 }
@@ -514,6 +531,12 @@ enum What {
     Text,
     /// A place that is in no list.
     Unknown,
+}
+
+/// Whether somebody could have written this text: the formats write numbers, True and False.
+fn has_words(text: &str) -> bool {
+    text.contains(char::is_alphabetic)
+        && !["true", "false", "general"].contains(&text.trim().to_ascii_lowercase().as_str())
 }
 
 fn has_accents(text: &str) -> bool {

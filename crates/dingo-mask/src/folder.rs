@@ -42,6 +42,8 @@ pub struct Report {
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
+    /// How many pseudonyms were turned back.
+    pub turned_back: u64,
     /// Pseudonyms that the vault does not know. They stay as they are.
     pub unknown: BTreeSet<String>,
 }
@@ -152,6 +154,7 @@ pub fn unmask(
             Err(Refusal(why)) => report.refused.push((file.parts.join("/"), why)),
         }
     }
+    report.turned_back = unmasker.turned;
     report.unknown = unmasker.unknown;
     Ok(report)
 }
