@@ -4649,6 +4649,32 @@ def check_thinking_and_titles(page):
         crew.click()
         expect(get("#subagent-chat-head")).to_contain_text("Lyra-9")
         page.click("#close-right-btn")
+        # The steps of a workflow are one card, which says how far it is. So does a step itself.
+        seat = dict(id="wf-1", name="council", status="running", step="vote_a", steps=7)
+        helper["workflow"] = seat
+        helper["status"] = "running"
+        refresh(page)
+        card = get("#timeline .delegation.workflow")
+        expect(card.locator(".lbl").first).to_have_text("Workflow council, 0 of 7 steps done")
+        expect(card.locator(".crew-row")).to_contain_text("step vote a, ")
+        card.locator(".crew-row").click()
+        expect(get("#subagent-timeline .tl-meta").first).to_have_text("Step “vote a” of the council workflow")
+        page.click("#close-right-btn")
+        card.get_by_role("button", name="Show on the map").click()
+        expect(get("#tab-map")).to_have_attribute("aria-selected", "true")
+        page.click("#tab-chat")
+        helper["status"] = "completed"
+        helper["workflow"] = dict(seat, status="completed")
+        refresh(page)
+        expect(card.locator(".lbl").first).to_have_text("Workflow council finished, 7 steps")
+        put("text_delta", 10300, role="system", text="[workflow notification] Workflow council (0a1b-2c): completed.\n- a (Scout): completed, run x\n\nResult of synthesis:\nTake the second plan.\n\nContinue the task with this result. read_run_logs shows what a step did.")
+        refresh(page)
+        expect(note.last).to_contain_text("Workflow council finished")
+        expect(note.last).to_contain_text("Take the second plan.")
+        expect(note.last).not_to_contain_text("read_run_logs")
+        del helper["workflow"]
+        helper["status"] = before[1]
+        refresh(page)
         # Stopping the lead leaves its agent working, and the button says exactly that.
         run["status"] = "cancelled"
         refresh(page)

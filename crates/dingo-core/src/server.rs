@@ -43,7 +43,7 @@ use crate::store::{
 use crate::transport::{LocalListener, LocalStream};
 use crate::workflows::{
     execute_workflow_with_policy_and_model, load_workflow, load_workflow_retry_context,
-    load_workflow_snapshot_by_id, planned_workflow_steps, preflight_with_profiles,
+    load_workflow_snapshot_by_id, name_models, planned_workflow_steps, preflight_with_profiles,
     resolve_workflow_step_provider, retry_workflow_step_with_policy_and_model,
     workflow_retry_final_status, WorkflowError, WorkflowSeatAction, WorkflowStepEvent,
 };
@@ -267,6 +267,9 @@ pub enum ClientRequest {
         task: String,
         #[serde(default)]
         parent_run_id: Option<String>,
+        /// Models that the user named for the steps that run side by side.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
     },
     /// Retries a single failed/skipped workflow step without rerunning completed independent steps.
     RetryWorkflowStep {
@@ -1972,6 +1975,7 @@ fn handle_client(
                 workflow_name,
                 task,
                 parent_run_id,
+                models,
             } => {
                 if let Err(message) = spawn_workflow_run(
                     data_dir,
@@ -1980,6 +1984,7 @@ fn handle_client(
                     workflow_name,
                     task,
                     parent_run_id,
+                    &models,
                 ) {
                     send_reply(
                         &mut writer,
@@ -3548,6 +3553,27 @@ fn tell_who_started_it(data_dir: &Path, broker: &Arc<Mutex<Broker>>, workflow_ru
     }
 }
 
+/// Where a step says which run does it, so that the chat can show the step while it works.
+fn tell_step_run(
+    data_dir: &Path,
+    workflow_run_id: &str,
+    step_id: &str,
+) -> mpsc::SyncSender<Result<String, String>> {
+    let (tell, told) = mpsc::sync_channel::<Result<String, String>>(1);
+    let database = data_dir.join("state.db");
+    let (workflow, step) = (workflow_run_id.to_owned(), step_id.to_owned());
+    thread::spawn(move || {
+        if let Ok(Ok(run_id)) = told.recv() {
+            let noted = SqliteStore::open(&database)
+                .and_then(|store| store.note_workflow_step_run(&workflow, &step, &run_id));
+            if let Err(err) = noted {
+                eprintln!("dingo: step {step} is not on record as run {run_id}: {err}");
+            }
+        }
+    });
+    tell
+}
+
 fn spawn_workflow_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -3555,7 +3581,14 @@ fn spawn_workflow_run(
     workflow_name: Option<String>,
     task: String,
     parent_run_id: Option<String>,
+    models: &[String],
 ) -> Result<(), String> {
+    if let Some(parent) = &parent_run_id {
+        // Everything else that reaches the daemon has to use the models of the roles.
+        if !crate::tools::take_allowed_models(parent, models) {
+            return Err("the models of a workflow need the user's permission".to_owned());
+        }
+    }
     // If this run is a child subagent spawned from inside a parent's worktree, inherit the
     // parent's canonical `project_root` so project-scoped TUI views always display it.
     let project_root = if let Some(ref pid) = parent_run_id {
@@ -3576,8 +3609,9 @@ fn spawn_workflow_run(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config.default_workflow_name())
         .to_owned();
-    let spec = load_workflow(&project_root, &resolved_name)
+    let mut spec = load_workflow(&project_root, &resolved_name)
         .ok_or_else(|| format!("workflow '{resolved_name}' was not found"))?;
+    name_models(&mut spec, models)?;
     let role_overrides = combined_role_overrides(data_dir, broker);
     let preflight =
         preflight_with_profiles(&config, &project_root, &spec, &role_overrides, data_dir)
@@ -3611,6 +3645,9 @@ fn spawn_workflow_run(
             &planned_steps,
             now_ms(),
         );
+        if !models.is_empty() {
+            let _ = store.note_workflow_models(&wf_run_id, models);
+        }
     }
     thread::spawn(move || {
         let _op_guard = op_guard;
@@ -3669,7 +3706,7 @@ fn spawn_workflow_run(
                     provider_model.as_deref(),
                     None,
                     watchdog_model.as_deref(),
-                    None,
+                    Some(tell_step_run(&thread_data_dir, &wf_run_id, &step.id)),
                 )
             },
             &|event| {
@@ -3775,8 +3812,12 @@ fn spawn_retry_workflow_step(
             }
         }
     }
-    let spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
+    let mut spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
         .ok_or_else(|| format!("workflow '{}' was not found", ctx.workflow_name))?;
+    let models = SqliteStore::open(&data_dir.join("state.db"))
+        .and_then(|store| store.workflow_models(&ctx.workflow_run_id))
+        .map_err(|e| e.to_string())?;
+    name_models(&mut spec, &models)?;
     let config = ProjectConfig::load_from_dir(&ctx.project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -3853,7 +3894,11 @@ fn spawn_retry_workflow_step(
                     provider_model.as_deref(),
                     None,
                     watchdog_model.as_deref(),
-                    None,
+                    Some(tell_step_run(
+                        &thread_data_dir,
+                        &ctx.workflow_run_id,
+                        &step.id,
+                    )),
                 )
             },
             &|event| {
@@ -8647,7 +8692,15 @@ mod tests {
                     opencode,
                     None,
                 ),
-                spawn_workflow_run(&data, &broker, repo.clone(), solo, "t".to_owned(), None),
+                spawn_workflow_run(
+                    &data,
+                    &broker,
+                    repo.clone(),
+                    solo,
+                    "t".to_owned(),
+                    None,
+                    &[],
+                ),
             ]
         };
         let settings = home.join(".dingo/permissions.toml");

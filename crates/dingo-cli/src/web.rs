@@ -2752,7 +2752,13 @@ fn api_runs(data_dir: &Path, query: &str) -> String {
     };
     match store.workspace_runs(limit) {
         Ok(runs) => {
-            let items: Vec<serde_json::Value> = runs.iter().map(run_json).collect();
+            let seats = store.workflow_seats().unwrap_or_default();
+            let with_seat = |run: &RunRecord| {
+                let mut json = run_json(run);
+                json["workflow"] = serde_json::json!(seats.get(&run.id));
+                json
+            };
+            let items: Vec<serde_json::Value> = runs.iter().map(with_seat).collect();
             serde_json::json!({ "runs": items }).to_string()
         }
         Err(err) => json_error(&err.to_string()),
@@ -4451,6 +4457,7 @@ fn api_run_workflow(data_dir: &Path, body: &str) -> (u16, String) {
             workflow_name,
             task,
             parent_run_id,
+            models: Vec::new(),
         },
         Duration::from_secs(10),
     ) {

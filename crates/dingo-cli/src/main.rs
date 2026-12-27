@@ -4662,6 +4662,7 @@ fn handle_workflow(
                 workflow_name: Some(wf_name.clone()),
                 task: task.clone(),
                 parent_run_id: resolved_parent.clone(),
+                models: Vec::new(),
             },
         )
         .map_err(|e| format!("write error: {e}"))?;

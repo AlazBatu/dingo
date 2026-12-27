@@ -856,6 +856,7 @@ pub(crate) fn execute_input_action(
                     workflow_name,
                     task: expanded_task,
                     parent_run_id,
+                    models: Vec::new(),
                 },
             ) {
                 state.banner = Some(format!("Running workflow '{label}'..."));

@@ -1,6 +1,6 @@
 //! Persistence layer and models for local SQLite run state (`state.db`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 26;
+const CURRENT_SCHEMA_VERSION: i32 = 27;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -3541,6 +3541,17 @@ pub struct WorkflowRunSnapshot {
     pub steps: Vec<WorkflowStepSnapshot>,
 }
 
+/// The place of a run in a workflow.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WorkflowSeat {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub step: String,
+    /// How many steps the workflow has.
+    pub steps: i64,
+}
+
 impl SqliteStore {
     /// Persists a newly started workflow execution and all of its steps as `pending`.
     #[allow(clippy::too_many_arguments)]
@@ -3615,6 +3626,68 @@ impl SqliteStore {
             params![workflow_run_id, step_id, run_id, started_at_ms],
         )?;
         Ok(())
+    }
+
+    /// Notes which run does a step, as soon as it has one.
+    pub fn note_workflow_step_run(
+        &self,
+        workflow_run_id: &str,
+        step_id: &str,
+        run_id: &str,
+    ) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE workflow_step_runs SET run_id = ?3 WHERE workflow_run_id = ?1 AND step_id = ?2",
+            params![workflow_run_id, step_id, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps the models that somebody named for one start of a workflow, for a later retry.
+    pub(crate) fn note_workflow_models(
+        &self,
+        workflow_run_id: &str,
+        models: &[String],
+    ) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE workflow_runs SET models_json = ?2 WHERE id = ?1",
+            params![workflow_run_id, serde_json::to_string(models)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn workflow_models(&self, workflow_run_id: &str) -> Result<Vec<String>, StoreError> {
+        let raw: Option<String> = self
+            .lock_conn()?
+            .query_row(
+                "SELECT models_json FROM workflow_runs WHERE id = ?1",
+                [workflow_run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.map_or(Ok(Vec::new()), |raw| serde_json::from_str(&raw))?)
+    }
+
+    /// The step of a workflow that each of the newest runs does, by the ID of the run.
+    pub fn workflow_seats(&self) -> Result<HashMap<String, WorkflowSeat>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.run_id, w.id, w.workflow_name, w.status, s.step_id,
+                    (SELECT COUNT(*) FROM workflow_step_runs all_s WHERE all_s.workflow_run_id = w.id)
+             FROM (SELECT * FROM workflow_runs ORDER BY created_at_ms DESC LIMIT 200) w
+             JOIN workflow_step_runs s ON s.workflow_run_id = w.id WHERE s.run_id IS NOT NULL",
+        )?;
+        let seats = stmt.query_map([], |row| {
+            let seat = WorkflowSeat {
+                id: row.get(1)?,
+                name: row.get(2)?,
+                status: row.get(3)?,
+                step: row.get(4)?,
+                steps: row.get(5)?,
+            };
+            Ok((row.get(0)?, seat))
+        })?;
+        Ok(seats.collect::<Result<_, _>>()?)
     }
 
     /// Marks a workflow step as terminal (`completed`, `failed`, `cancelled`, or `ready_for_merge`)
@@ -4371,6 +4444,12 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
             }
         }
         set_user_version(&tx, 26)?;
+    }
+    if version < 27 {
+        if !table_columns(&tx, "workflow_runs")?.contains("models_json") {
+            tx.execute("ALTER TABLE workflow_runs ADD COLUMN models_json TEXT", [])?;
+        }
+        set_user_version(&tx, 27)?;
     }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
@@ -6802,6 +6881,39 @@ r#"
             .unwrap();
         db.resolve_runtime_request("r1", RuntimeRequestStatus::Denied, 4)
             .unwrap();
+    }
+
+    #[test]
+    fn a_workflow_knows_the_run_of_a_step_and_its_models_while_it_works() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let steps = ["a", "b"].map(|id| NewWorkflowStep {
+            step_id: id.to_owned(),
+            role: "scout".to_owned(),
+            depends_on: Vec::new(),
+            wave: 0,
+            ord: 0,
+        });
+        let root = Path::new("/tmp/p");
+        store
+            .create_workflow_run("wf", "council", "t", root, Some("lead"), &steps, 1)
+            .unwrap();
+        assert!(store.workflow_seats().unwrap().is_empty());
+        store
+            .mark_workflow_step_started("wf", "a", None, 2)
+            .unwrap();
+        store.note_workflow_step_run("wf", "a", "run-a").unwrap();
+        let seats = store.workflow_seats().unwrap();
+        let seat = &seats["run-a"];
+        assert_eq!(
+            (seat.name.as_str(), seat.step.as_str(), seat.steps),
+            ("council", "a", 2)
+        );
+        assert_eq!(seat.status, "running");
+
+        assert!(store.workflow_models("wf").unwrap().is_empty());
+        let models = vec!["one".to_owned()];
+        store.note_workflow_models("wf", &models).unwrap();
+        assert_eq!(store.workflow_models("wf").unwrap(), models);
     }
 
     #[test]

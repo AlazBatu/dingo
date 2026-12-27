@@ -48,7 +48,7 @@ use crate::skills::{discover_skills, load_skill};
 use crate::store::{MemoryKind, RunRecord, SqliteStore, TodoItem, TodoStatus};
 use crate::workflows::{
     create_workflow, discover_workflows, execute_workflow_direct, load_workflow_snapshot_by_id,
-    preflight_workflow_live, WorkflowSpec, WorkflowStep,
+    preflight_with_models_live, WorkflowSpec, WorkflowStep,
 };
 use crate::workspace::{diff_worktree_branch, MergePolicy};
 
@@ -2166,6 +2166,14 @@ impl ChosenRouting {
         })
     }
 
+    fn of_model(model: &str) -> Self {
+        Self {
+            provider: vendor_of(model),
+            model: Some(model.to_owned()),
+            effort: None,
+        }
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -2204,6 +2212,12 @@ pub(crate) fn take_allowed_routing(parent_run_id: &str, routing: &ChosenRouting)
         .iter()
         .position(|(parent, chosen)| parent == parent_run_id && chosen == routing);
     at.map(|at| allowed.swap_remove(at)).is_some()
+}
+
+/// Takes the user's permission for the `models` of a workflow, if there is one for each.
+pub(crate) fn take_allowed_models(parent_run_id: &str, models: &[String]) -> bool {
+    let mut each = models.iter().map(|model| ChosenRouting::of_model(model));
+    each.all(|routing| take_allowed_routing(parent_run_id, &routing))
 }
 
 /// Descriptions of what an agent may choose only for the user.
@@ -3991,13 +4005,25 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
         .unwrap_or_else(|| cfg.default_workflow_name())
         .to_owned();
 
+    let models: Vec<String> = match &input["models"] {
+        Value::Null => Vec::new(),
+        models => serde_json::from_value(models.clone())
+            .map_err(|_| "models has to be a list of names".to_owned())?,
+    };
+    if models.iter().any(|model| model.trim().is_empty()) {
+        return Err("a model has no name".to_owned());
+    }
+
     let Some(ctx) = ctx.filter(|_| is_daemon_running(&data_dir)) else {
+        if !models.is_empty() {
+            return Err("naming models for a workflow needs the Dingo daemon".to_owned());
+        }
         let result =
             execute_workflow_direct(&project_root, &data_dir, &wf_name, task, parent_run_id)
                 .map_err(|e| e.to_string())?;
         return serde_json::to_string_pretty(&result).map_err(|e| e.to_string());
     };
-    let plan = preflight_workflow_live(&project_root, &data_dir, Some(&wf_name))
+    let plan = preflight_with_models_live(&project_root, &data_dir, Some(&wf_name), &models)
         .map_err(|e| e.to_string())?;
     if !plan.runnable {
         return Err(format!(
@@ -4010,8 +4036,22 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
         workflow_name: Some(wf_name),
         task: task.to_owned(),
         parent_run_id,
+        models: models.clone(),
     };
-    tell_daemon(&data_dir, start)?;
+    // The gate in front of this tool asked the user about the models.
+    ALLOWED_ROUTINGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend(
+            models
+                .iter()
+                .map(|model| (ctx.run_id.clone(), ChosenRouting::of_model(model))),
+        );
+    if let Err(err) = tell_daemon(&data_dir, start) {
+        // The answer was for this start, not for a later one.
+        take_allowed_models(&ctx.run_id, &models);
+        return Err(err);
+    }
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let started = store
         .find_workflow_run_for_session(&ctx.run_id)
@@ -4037,6 +4077,7 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
         "workflow": plan.workflow_name,
         "status": started.status,
         "steps": seats,
+        "warnings": plan.warnings,
     })
     .to_string())
 }
@@ -4817,7 +4858,8 @@ pub fn tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Optional workflow name (defaults to project default_workflow or `egm`)." },
-                    "task": { "type": "string", "description": "Task description passed as {task} into workflow steps." }
+                    "task": { "type": "string", "description": "Task description passed as {task} into workflow steps." },
+                    "models": { "type": "array", "items": { "type": "string" }, "description": "Only models that the user named, one for each step that runs side by side: with `council` who answers. Unless the user gave full access, they are asked first." }
                 },
                 "required": ["task"],
             }
@@ -6465,7 +6507,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             max_tool_calls: 10,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
-            approval_handler: None,
+            approval_handler: Some(Arc::new(|_| true)),
             actor: crate::actor::ActorContext::user(),
         });
 
