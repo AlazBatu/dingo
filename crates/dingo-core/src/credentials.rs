@@ -350,8 +350,15 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 /// Minimal RFC 3339 timestamp parser returning unix milliseconds.
 fn parse_rfc3339_ms(input: &str) -> Option<i64> {
     let (date, rest) = input.split_once('T')?;
-    let time = rest.trim_end_matches(['Z', '+', '-']);
-    let time = time.split(&['+', '-'][..]).next()?;
+    let (time, offset_secs) = match rest.find(['+', '-']) {
+        Some(at) => {
+            let (hours, minutes) = rest[at + 1..].split_once(':')?;
+            let secs = hours.parse::<i64>().ok()? * 3600 + minutes.parse::<i64>().ok()? * 60;
+            let east = rest[at..].starts_with('+');
+            (&rest[..at], if east { secs } else { -secs })
+        }
+        None => (rest.trim_end_matches('Z'), 0),
+    };
     let mut parts = date.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
@@ -376,7 +383,7 @@ fn parse_rfc3339_ms(input: &str) -> Option<i64> {
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let secs = (days * 86400) + hour * 3600 + minute * 60 + second;
+    let secs = (days * 86400) + hour * 3600 + minute * 60 + second - offset_secs;
     Some(secs * 1000)
 }
 
@@ -466,6 +473,15 @@ fn pick_antigravity_tokens(
     }
 }
 
+/// The sign-in that `agy` keeps in the Keychain. Newer versions write it under another account
+/// and leave the old entry behind, so the new one counts first.
+fn antigravity_sign_in(
+    read: impl Fn(&str) -> Result<String, ProviderError>,
+) -> Result<AntigravityTokens, ProviderError> {
+    let parsed = |account| read(account).and_then(|raw| parse_agy_keychain_payload(&raw));
+    parsed("antigravity-unified").or_else(|_| parsed("antigravity"))
+}
+
 /// Resolves the Antigravity bearer token from env, dingo cache, or the `agy` keychain entry.
 pub fn resolve_antigravity_token() -> Result<String, ProviderError> {
     if let Some(token) = env::var("ANTIGRAVITY_ACCESS_TOKEN")
@@ -483,12 +499,8 @@ pub fn resolve_antigravity_token() -> Result<String, ProviderError> {
     let cache_path = antigravity_cache_path()?;
     let cached = load_antigravity_cached(&cache_path);
     // Always consult the keychain so a fresh Antigravity login replaces an old cached token.
-    let keychain = match read_keychain("gemini", Some("antigravity")) {
-        Ok(raw) => match parse_agy_keychain_payload(&raw) {
-            Ok(tokens) => Some(tokens),
-            Err(err) if cached.is_none() => return Err(err),
-            Err(_) => None,
-        },
+    let keychain = match antigravity_sign_in(|account| read_keychain("gemini", Some(account))) {
+        Ok(tokens) => Some(tokens),
         Err(err) if cached.is_none() => return Err(err),
         Err(_) => None,
     };
@@ -700,6 +712,51 @@ mod tests {
             parse_rfc3339_ms("2026-12-06T12:10:24Z"),
             Some(1_796_559_024_000)
         );
+    }
+
+    #[test]
+    fn parse_rfc3339_ms_honours_the_offset() {
+        let utc = parse_rfc3339_ms("2026-12-27T05:05:51Z");
+        assert!(utc.is_some());
+        for same in [
+            "2026-12-27T08:05:51.976849+03:00",
+            "2026-12-27T00:35:51-04:30",
+            "2026-12-27T05:05:51+00:00",
+        ] {
+            assert_eq!(parse_rfc3339_ms(same), utc, "{same}");
+        }
+        assert_eq!(parse_rfc3339_ms("2026-12-27T05:05:51+xx"), None);
+    }
+
+    #[test]
+    fn antigravity_sign_in_is_found_under_the_new_and_the_old_account() {
+        let entry = |token: &str, expiry: &str| {
+            serde_json::json!({"token": {
+                "access_token": token, "refresh_token": "r", "expiry": expiry
+            }})
+            .to_string()
+        };
+        let missing = || Err(ProviderError::Keychain("no such item".to_owned()));
+        let new = || Ok(entry("new", "2026-12-27T08:05:51+03:00"));
+        let old = || Ok(entry("old", "2026-12-26T08:05:51+03:00"));
+
+        let only_new = antigravity_sign_in(|a| match a {
+            "antigravity-unified" => new(),
+            _ => missing(),
+        });
+        assert_eq!(only_new.unwrap().access_token, "new");
+        let only_old = antigravity_sign_in(|a| match a {
+            "antigravity" => old(),
+            _ => missing(),
+        });
+        assert_eq!(only_old.unwrap().access_token, "old");
+        // An `agy` update leaves the old entry behind.
+        let both = antigravity_sign_in(|a| match a {
+            "antigravity-unified" => new(),
+            _ => old(),
+        });
+        assert_eq!(both.unwrap().access_token, "new");
+        assert!(antigravity_sign_in(|_| missing()).is_err());
     }
 
     fn ag_tokens(access: &str, refresh: &str, expires_at_ms: i64) -> AntigravityTokens {
