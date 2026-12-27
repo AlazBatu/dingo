@@ -22,6 +22,17 @@ pub(crate) const MAX_RESUMES: u32 = 3;
 /// Codex names the minute of a reset only, and a clock can be a little ahead.
 const AFTER_THE_RESET_MS: i64 = 60_000;
 
+/// Whether a run above run `?1` was stopped or is gone. Its record can say so before its status does.
+const LEAD_IS_STOPPED: &str = "EXISTS(
+    WITH RECURSIVE above(id) AS (
+        SELECT parent_run_id FROM runs WHERE id = ?1
+        UNION
+        SELECT lead.parent_run_id FROM runs lead JOIN above ON lead.id = above.id
+    )
+    SELECT 1 FROM above LEFT JOIN runs lead ON lead.id = above.id
+    WHERE above.id IS NOT NULL
+      AND (lead.id IS NULL OR lead.status = 'cancelled' OR lead.stopped_by IN ('user', 'alpha')))";
+
 /// Who ended a turn before the agent was done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -226,7 +237,7 @@ impl SqliteStore {
     }
 
     /// Lets a run whose turn broke off go on by itself at `until_ms`. `false` when it may not: the
-    /// daemon did not lead it, somebody stopped it, or it did so too often.
+    /// daemon did not lead it, somebody stopped it or a lead of it, or it did so too often.
     pub(crate) fn wait_until(
         &self,
         run_id: &str,
@@ -234,15 +245,39 @@ impl SqliteStore {
         error: Option<&str>,
     ) -> Result<bool, StoreError> {
         let changed = self.lock_conn()?.execute(
-            "UPDATE runs SET status = 'waiting', waits_until_ms = ?2, error = ?3, updated_at_ms = ?4,
+            &format!("UPDATE runs SET status = 'waiting', waits_until_ms = ?2, error = ?3, updated_at_ms = ?4,
                 resumes = resumes + 1, ended_at_ms = NULL, exit_code = NULL, signal = NULL,
                 last_error = NULL, stopped_by = NULL
              WHERE id = ?1 AND led_by_daemon AND resumes < ?5
                AND status IN ('running', 'verifying', 'reviewing', 'failed')
-               AND COALESCE(stopped_by, '') NOT IN ('user', 'alpha')",
+               AND COALESCE(stopped_by, '') NOT IN ('user', 'alpha')
+               AND NOT {LEAD_IS_STOPPED}"),
             params![run_id, until_ms, error, now_ms(), MAX_RESUMES],
         )?;
         Ok(changed == 1)
+    }
+
+    /// Whether somebody stopped a lead of the run, or deleted it. Then nobody wants its work.
+    pub(crate) fn lead_is_stopped(&self, run_id: &str) -> Result<bool, StoreError> {
+        let query = format!("SELECT {LEAD_IS_STOPPED}");
+        Ok(self
+            .lock_conn()?
+            .query_row(&query, [run_id], |row| row.get(0))?)
+    }
+
+    /// The runs below `run_id` that wait, at any depth.
+    pub(crate) fn waiting_below(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE below(id) AS (
+                SELECT id FROM runs WHERE parent_run_id = ?1
+                UNION
+                SELECT run.id FROM runs run JOIN below ON run.parent_run_id = below.id
+             )
+             SELECT id FROM runs WHERE id IN below AND id <> ?1 AND status = 'waiting'",
+        )?;
+        let ids = stmt.query_map([run_id], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
     }
 
     /// Whether the daemon led the last turn of the run, and how often it went on by itself.
