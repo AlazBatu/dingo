@@ -12,6 +12,7 @@ mod dictation_live;
 mod handover;
 mod meetings;
 mod rooms;
+mod sound;
 mod tts;
 mod voice_packs;
 use std::collections::BTreeMap;
@@ -689,7 +690,7 @@ fn handle_connection(
             respond_json(
                 &mut stream,
                 200,
-                &serde_json::json!({"available": dictation::bundled(), "ready": dictation::ready(), "can_quiet": dictation::CAN_QUIET}).to_string(),
+                &serde_json::json!({"available": dictation::bundled(), "ready": dictation::ready(), "can_quiet": sound::SUPPORTED}).to_string(),
             );
         }
         ("POST", Route::DictationQuiet) => {

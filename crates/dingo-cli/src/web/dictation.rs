@@ -1,3 +1,4 @@
+use super::sound::{Output, Speaker};
 use super::{json_error, Command, Stdio, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -98,105 +99,122 @@ const QUIET_AT_MOST: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// Turns off the sound of this computer while somebody speaks, so that the microphone does not
 /// hear the music it plays.
-struct Quiet {
-    /// Whether Dingo turned the sound off, and has to turn it on again.
-    muted: bool,
+struct Quiet<O> {
+    /// What Dingo turned off and has to turn on again. More than one when somebody changes to
+    /// another device meanwhile.
+    muted: Vec<O>,
     /// Counts the recordings, so that the time limit of an earlier one does not end a later one.
     recording: u64,
 }
 
-static QUIET: Mutex<Quiet> = Mutex::new(Quiet {
-    muted: false,
+static QUIET: Mutex<Quiet<Speaker>> = Mutex::new(Quiet {
+    muted: Vec::new(),
     recording: 0,
 });
 
-impl Quiet {
+impl<O: Output> Quiet<O> {
     /// Returns the number of the recording while the sound is off because of Dingo.
-    fn begin(&mut self, volume: impl Fn(&str) -> Option<String>) -> Option<u64> {
-        // What the user muted stays muted. A device without a mute answers `missing value`.
-        if !self.muted && volume("output muted of (get volume settings)")? == "false" {
-            self.muted = volume("set volume output muted true").is_some();
-        }
+    fn begin(&mut self) -> Option<u64> {
+        // What the user muted stays muted, and a device without a mute is left alone.
+        self.muted.extend(
+            O::current()
+                .filter(|output| output.is_muted() == Some(false) && output.set_muted(true)),
+        );
         self.recording += 1;
-        self.muted.then_some(self.recording)
+        (!self.muted.is_empty()).then_some(self.recording)
     }
 
     /// `recording` is `None` when the user has finished, whichever one it was.
-    fn end(&mut self, recording: Option<u64>, volume: impl Fn(&str) -> Option<String>) {
-        let is_present = recording.map_or(true, |number| number == self.recording);
-        if self.muted && is_present && volume("set volume output muted false").is_some() {
-            self.muted = false;
+    fn end(&mut self, recording: Option<u64>) {
+        if recording.map_or(true, |number| number == self.recording) {
+            self.muted.retain(|output| !output.set_muted(false));
         }
     }
-}
-
-pub(super) const CAN_QUIET: bool = cfg!(target_os = "macos");
-
-fn volume(script: &str) -> Option<String> {
-    if !CAN_QUIET {
-        return None;
-    }
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", script])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    output.status.success().then_some(said)
 }
 
 /// Turns the sound off for a recording, or on again. Returns whether it is off because of that.
 pub(super) fn set_quiet(on: bool) -> bool {
     let mut quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
     if !on {
-        quiet.end(None, volume);
+        quiet.end(None);
         return false;
     }
-    let Some(recording) = quiet.begin(volume) else {
+    let Some(recording) = quiet.begin() else {
         return false;
     };
     std::thread::spawn(move || {
         std::thread::sleep(QUIET_AT_MOST);
         let mut quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
-        quiet.end(Some(recording), volume);
+        quiet.end(Some(recording));
     });
     true
 }
 
 #[test]
 fn the_sound_is_off_only_while_somebody_speaks() {
-    use std::cell::RefCell;
-    let sound = RefCell::new("false".to_owned());
-    let volume = |script: &str| {
-        match script {
-            "set volume output muted true" => *sound.borrow_mut() = "true".to_owned(),
-            "set volume output muted false" => *sound.borrow_mut() = "false".to_owned(),
-            _ => return Some(sound.borrow().clone()),
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Two devices: whether each is muted, and `None` for one without a mute.
+        static DEVICES: RefCell<[Option<bool>; 2]> = const { RefCell::new([Some(false); 2]) };
+        static IN_USE: Cell<usize> = const { Cell::new(0) };
+        static ANSWERS: Cell<bool> = const { Cell::new(true) };
+    }
+    struct Device(usize);
+    impl Output for Device {
+        fn current() -> Option<Self> {
+            Some(Device(IN_USE.get()))
         }
-        Some(String::new())
-    };
-    let mut quiet = Quiet {
-        muted: false,
+        fn is_muted(&self) -> Option<bool> {
+            DEVICES.with_borrow(|devices| devices[self.0])
+        }
+        fn set_muted(&self, muted: bool) -> bool {
+            if ANSWERS.get() {
+                DEVICES.with_borrow_mut(|devices| devices[self.0] = Some(muted));
+            }
+            ANSWERS.get()
+        }
+    }
+    let devices = || DEVICES.with_borrow(|devices| *devices);
+    let mut quiet = Quiet::<Device> {
+        muted: Vec::new(),
         recording: 0,
     };
-    let first = quiet.begin(volume).expect("the sound was on");
-    assert_eq!(*sound.borrow(), "true");
-    quiet.end(None, volume);
-    assert_eq!(*sound.borrow(), "false");
+
+    let first = quiet.begin().expect("the sound was on");
+    assert_eq!(devices(), [Some(true), Some(false)]);
+    quiet.end(None);
+    assert_eq!(devices(), [Some(false); 2]);
 
     // The time limit of the first recording does not end the second.
-    let second = quiet.begin(volume).unwrap();
-    quiet.end(Some(first), volume);
-    assert_eq!(*sound.borrow(), "true");
-    quiet.end(Some(second), volume);
-    assert_eq!(*sound.borrow(), "false");
+    let second = quiet.begin().unwrap();
+    quiet.end(Some(first));
+    assert_eq!(devices()[0], Some(true));
+    quiet.end(Some(second));
+    assert_eq!(devices()[0], Some(false));
 
-    for before in ["true", "missing value"] {
-        *sound.borrow_mut() = before.to_owned();
-        assert_eq!(quiet.begin(volume), None, "{before}");
-        quiet.end(None, volume);
-        assert_eq!(*sound.borrow(), before, "it stays as the user had it");
+    // Somebody plugs in headphones: the speakers come back too.
+    quiet.begin().unwrap();
+    IN_USE.set(1);
+    quiet.begin().unwrap();
+    assert_eq!(devices(), [Some(true); 2]);
+    quiet.end(None);
+    assert_eq!(devices(), [Some(false); 2]);
+
+    // A device that does not answer gets its sound back at the next chance.
+    let third = quiet.begin().unwrap();
+    ANSWERS.set(false);
+    quiet.end(None);
+    ANSWERS.set(true);
+    assert_eq!(devices()[1], Some(true));
+    quiet.end(Some(third));
+    assert_eq!(devices()[1], Some(false));
+
+    for before in [Some(true), None] {
+        DEVICES.set([before; 2]);
+        assert_eq!(quiet.begin(), None, "{before:?}");
+        quiet.end(None);
+        assert_eq!(devices(), [before; 2], "it stays as the user had it");
     }
 }
 
