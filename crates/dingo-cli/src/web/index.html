@@ -1135,7 +1135,7 @@
     .file-marks form { display: flex; gap: 8px; } .file-marks input { flex: 1; min-width: 0; }
     .file-marks ul { margin: 0 0 10px; padding: 0; list-style: none; } .file-marks li { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
     .file-marks li span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .file-marks p { margin: 0 0 8px; color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
-    .file-marks .decision-foot { margin-top: 10px; }
+    .file-marks .decision-foot { margin-top: 10px; } .file-marks form { align-items: center; } .file-marks li > div { flex: 1; min-width: 0; padding-bottom: 8px; } .file-marks li small { display: block; color: var(--amber); font-size: var(--t2); }
     .run-proof { max-width: 760px; margin: 12px auto 0; padding-left: 52px; } .run-proof[hidden] { display: none; }
     .run-proof summary { display: flex; align-items: center; gap: 8px; min-height: var(--ctl-sm); color: var(--muted); font-size: var(--t2); }
     .run-proof summary .glyph { width: 14px; height: 14px; color: var(--green); } .run-proof summary.bad .glyph { color: var(--red); }
@@ -1347,6 +1347,16 @@
     .diff-line { min-width: max-content; padding: 0 14px; white-space: pre; }
     .diff-line.add { background: var(--diff-add-bg); color: var(--text); } .diff-line.del { background: var(--diff-del-bg); color: var(--text); }
     .diff-line.hunk { background: var(--hover); color: var(--faint); }
+    .diff-line[role="option"] { position: relative; cursor: pointer; }
+    .diff-line[role="option"]::before { content: attr(data-line); display: inline-block; min-width: 4ch; margin-right: 12px; color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+    .diff-line[role="option"]:focus-visible { outline-offset: -2px; }
+    .diff-line:is(.noted, [aria-selected="true"]) { box-shadow: inset 3px 0 0 var(--accent); }
+    .diff-line[aria-selected="true"] { background-image: linear-gradient(var(--accent-soft), var(--accent-soft)); }
+    .diff-line > .glyph { position: absolute; top: 5px; left: 5px; width: 10px; height: 10px; color: var(--accent-text); }
+    @media (hover: hover) { .diff-line[role="option"]:hover { background-image: linear-gradient(var(--hover), var(--hover)); } }
+    .changed-notes p { margin: 0 0 8px; overflow-wrap: anywhere; } .changed-notes > div { margin-top: 16px; }
+    /* In line with the changes above it. */
+    #diff-notes { padding-inline: max(28px, calc((100% - 960px) / 2)); }
     .edit-diff { overflow-x: auto; border-radius: var(--r2); background: var(--code); box-shadow: inset 0 0 0 1px var(--line); font: var(--t2)/20px var(--font-mono); padding: 6px 0; max-height: 360px; overflow-y: auto; }
 
     /* ---------- Start screen ---------- */
@@ -1929,6 +1939,7 @@
             <div id="diff-scroll" class="pane-scroll">
               <div id="diff-files" class="diff-files"></div>
             </div>
+            <div id="diff-notes" class="file-marks" role="group" aria-label="Notes to the agent" hidden></div>
           </div>
 
           <!-- Checks -->
@@ -5346,58 +5357,112 @@
       return box;
     }
 
-    function drawMarks(file, focus) {
-      if (file.foot) file.foot.remove();
-      var foot = file.foot = el('div', 'file-marks'), run = getRun(file.runId);
-      if (file.marks.length) {
-        var list = el('ul');
-        file.marks.forEach(function (m, at) {
-          var li = el('li'), drop = iconButton('icon-btn', 'close');
-          drop.setAttribute('aria-label', 'Remove this note');
-          drop.addEventListener('click', function () { file.marks.splice(at, 1); drawMarks(file); });
-          li.append(el('span', '', m.about + ': ' + m.note), drop);
-          list.append(li);
-        });
-        foot.append(list);
-      }
-      var target = file.target || { about: 'the whole file', quote: '' };
-      foot.append(el('p', '', file.target ? 'About ' + target.about + (target.quote ? ': “' + target.quote + '”' : '')
-        : 'Choose a place in the file, or write about the whole file.'));
-      var form = el('form'), input = el('input'), add = el('button', 'btn-secondary', 'Add note');
+    /* ---------- Notes to the agent. Files and the diff share the list, the field and the message. ---------- */
+    function noteField(id, value, action, typed, done, cancel) {
+      var form = el('form'), input = el('input'), add = el('button', 'btn-secondary', action);
+      input.id = id;
       input.placeholder = 'What should change?';
       input.setAttribute('aria-label', 'What should change?');
       input.maxLength = 1000;
-      input.value = file.draft || '';
-      input.addEventListener('input', function () { file.draft = input.value; });
+      input.value = value;
+      input.addEventListener('input', function () { typed(input.value); });
       add.type = 'submit';
       form.append(input, add);
       form.addEventListener('submit', function (e) {
         e.preventDefault();
-        if (!input.value.trim()) return;
-        file.marks.push({ about: target.about, quote: target.quote, note: input.value.trim() });
-        file.target = null;
-        file.draft = '';
-        file.body.querySelectorAll('.marked').forEach(function (n) { n.classList.remove('marked'); });
-        drawMarks(file, true);
+        if (input.value.trim()) done(input.value.trim());
       });
-      foot.append(form);
-      if (file.marks.length) {
-        var acts = el('div', 'decision-foot');
-        acts.append(plainButton('btn-primary', 'Send to ' + (run ? agentName(run) : 'the agent'), function () { sendMarks(file); }),
-          el('span', '', 'The agent makes the changes and keeps the rest as it is.'));
-        foot.append(acts);
+      if (cancel) {
+        form.append(plainButton('quiet-btn', 'Cancel', cancel));
+        form.addEventListener('keydown', function (e) {
+          if (e.key !== 'Escape' || e.isComposing) return;
+          e.preventDefault();
+          cancel();
+        });
       }
-      file.node.append(foot);
-      if (focus) input.focus();
+      return form;
     }
-    function sendMarks(file) {
-      var lines = file.marks.map(function (m) { return '- ' + m.about + (m.quote ? ' ("' + m.quote.replace(/\s+/g, ' ') + '")' : '') + ': ' + m.note; });
-      enqueueMessage(file.runId, 'Please change this file: ' + file.path + '\n' + lines.join('\n') + '\nKeep everything else in the file as it is, then check the result.');
-      file.marks = [];
+    /* `o.about` is the line above the field. `o.edit` opens a note in the field that `o.editor` builds. */
+    function notesFoot(o) {
+      var out = [], run = getRun(o.runId);
+      if (o.notes.length) {
+        var list = el('ul');
+        o.notes.forEach(function (m) {
+          var li = el('li'), text = el('span', '', o.place(m) + ': ' + m.note), drop = iconButton('icon-btn', 'close');
+          list.append(li);
+          if (m.editing !== undefined) {
+            var box = el('div');
+            box.append(el('p', '', o.place(m)), o.editor(m));
+            li.append(box);
+            return;
+          }
+          var warning = o.warning && o.warning(m);
+          if (warning) text.append(el('small', '', warning));
+          li.append(text);
+          if (o.edit) {
+            var edit = iconButton('icon-btn', 'pencil');
+            edit.id = 'note-edit-' + m.id;
+            edit.title = 'Edit this note';
+            edit.setAttribute('aria-label', 'Edit this note: ' + m.note);
+            edit.addEventListener('click', function () { o.edit(m); });
+            li.append(edit);
+          }
+          drop.title = 'Remove this note';
+          drop.setAttribute('aria-label', 'Remove this note: ' + m.note);
+          drop.addEventListener('click', function () { o.remove(m); });
+          li.append(drop);
+        });
+        out.push(list);
+      }
+      if (o.about) out.push(el('p', '', o.about));
+      if (o.field) out.push(o.field);
+      if (o.notes.length) {
+        var acts = el('div', 'decision-foot'), send = plainButton('btn-primary', o.busy || 'Send to ' + (run ? agentName(run) : 'the agent'), o.send);
+        send.id = o.id + '-send';
+        acts.append(send, el('span', '', 'The agent makes the changes and keeps the rest as it is.'));
+        out.push(acts);
+      }
+      return out;
+    }
+    function sendNotes(runId, groups) {
+      enqueueMessage(runId, groups.map(function (g) {
+        return 'Please change this file: ' + g.path + '\n' + g.lines.join('\n');
+      }).join('\n\n') + (groups.length > 1 ? '\n\nKeep everything else in these files' : '\nKeep everything else in the file') + ' as it is, then check the result.');
       flushQueues();
       renderQueue();
+      toast(runIsBusy(runId) ? 'Sent after the current step' : 'Sent', 'success');
+    }
+
+    function drawMarks(file, focus) {
+      if (file.foot) file.foot.remove();
+      var target = file.target || { about: 'the whole file', quote: '' };
+      file.foot = el('div', 'file-marks');
+      file.foot.append.apply(file.foot, notesFoot({
+        id: 'file-notes',
+        runId: file.runId,
+        notes: file.marks,
+        place: function (m) { return m.about; },
+        remove: function (m) { file.marks.splice(file.marks.indexOf(m), 1); drawMarks(file); },
+        about: file.target ? 'About ' + target.about + (target.quote ? ': “' + target.quote + '”' : '')
+          : 'Choose a place in the file, or write about the whole file.',
+        field: noteField('file-note', file.draft || '', 'Add note', function (text) { file.draft = text; }, function (text) {
+          file.marks.push({ about: target.about, quote: target.quote, note: text });
+          file.target = null;
+          file.draft = '';
+          file.body.querySelectorAll('.marked').forEach(function (n) { n.classList.remove('marked'); });
+          drawMarks(file, true);
+        }),
+        send: function () { sendMarks(file); }
+      }));
+      file.node.append(file.foot);
+      if (focus) document.getElementById('file-note').focus();
+    }
+    function sendMarks(file) {
+      sendNotes(file.runId, [{ path: file.path, lines: file.marks.map(function (m) {
+        return '- ' + m.about + (m.quote ? ' ("' + m.quote.replace(/\s+/g, ' ') + '")' : '') + ': ' + m.note;
+      }) }]);
+      file.marks = [];
       drawMarks(file);
-      toast(runIsBusy(file.runId) ? 'Sent after the current step' : 'Sent', 'success');
     }
 
     /* ---------- Edit text by hand ---------- */
@@ -7110,6 +7175,7 @@
         state.diffReview = null;
         state.diffReviewLoaded = false;
         state.diffCollapsed = {};
+        paintDiffNotes();
         state.details = { verifications: [], todos: [], checkpoints: [] };
         state.retrospective = null;
         state.retrospectiveLoading = false;
@@ -9642,6 +9708,7 @@
         state.revealFile = null;
         state.diffText = '';
         document.getElementById('diff-files').replaceChildren(el('p', 'empty-note', 'Could not load the changes. ' + err.message));
+        paintDiffNotes();
         renderFileSummary([], 'Could not load the changes. ' + err.message);
       });
     }
@@ -9834,6 +9901,270 @@
       return head;
     }
 
+    /* ---------- Notes on lines of the diff ----------
+       A note keeps the lines it is about and the line on either side. It belongs to a place only
+       while that code is still there; a line number alone would drift to other code. */
+    var DIFF_NOTES_KEY = 'dingo.diff.notes.v1.';
+    var diffDesks = {}, diffChecking = {};
+    function diffDesk(runId) {
+      if (diffDesks[runId]) return diffDesks[runId];
+      var saved = null;
+      try { saved = JSON.parse(localStorage.getItem(DIFF_NOTES_KEY + runId)); } catch (_) {}
+      return diffDesks[runId] = saved && Array.isArray(saved.notes) ? saved : { notes: [], target: null, draft: '' };
+    }
+    function keepDiffDesk(runId) {
+      var desk = diffDesks[runId];
+      try {
+        if (desk.notes.length || desk.target || desk.draft) localStorage.setItem(DIFF_NOTES_KEY + runId, JSON.stringify(desk));
+        else localStorage.removeItem(DIFF_NOTES_KEY + runId);
+      } catch (_) { /* storage may be unavailable; keep the in-memory copy */ }
+    }
+    function dropDiffDesk(runId) {
+      delete diffDesks[runId];
+      try { localStorage.removeItem(DIFF_NOTES_KEY + runId); } catch (_) {}
+    }
+
+    function codeRow(line) { return ({ add: '+', delete: '-' }[line.kind] || ' ') + (line.text || ''); }
+    function codeLines(hunk) { return (hunk.lines || []).filter(function (l) { return l.kind !== 'meta'; }); }
+    function codeAround(lines, from, to) {
+      return [lines[from - 1], lines[to + 1]].map(function (l) { return l ? codeRow(l) : null; });
+    }
+    /* Where the code of a note is now, or null when it is gone, changed, or in more than one place. */
+    function findNote(note, files) {
+      var file = files.find(function (f) { return f.path === note.path; }), spots = [], first = note.lines[0];
+      ((file && file.hunks) || []).forEach(function (h) {
+        var lines = codeLines(h);
+        for (var at = 0; at + note.lines.length <= lines.length; at++) {
+          if (!note.lines.every(function (l, i) { return codeRow(l) === codeRow(lines[at + i]); })) continue;
+          var here = lines[at].old_line === first.old_line && lines[at].new_line === first.new_line;
+          var around = codeAround(lines, at, at + note.lines.length - 1);
+          /* The edge of a block hides the next line, which is no change. Elsewhere it has to match too. */
+          if (!around.every(function (c, i) { return c === note.around[i] || (here && (c === null || note.around[i] === null)); })) continue;
+          spots.push({ hunk: h.id, at: at, here: here, lines: lines.slice(at, at + note.lines.length) });
+        }
+      });
+      return spots.find(function (s) { return s.here; }) || (spots.length === 1 ? spots[0] : null);
+    }
+    function linesPlace(lines) {
+      return [['old', 'old_line', true], ['new', 'new_line', false]].map(function (side) {
+        var n = lines.filter(function (l) { return (l.kind === 'delete') === side[2]; }).map(function (l) { return l[side[1]]; });
+        return n.length > 1 ? side[0] + ' lines ' + n[0] + '–' + n[n.length - 1] : n.length ? side[0] + ' line ' + n[0] : '';
+      }).filter(Boolean).join(' and ');
+    }
+
+    function diffRow(node) { return node && node.closest ? node.closest('#diff-files .diff-line[role="option"]') : null; }
+    function diffRows(path, hunk) {
+      var file = Array.from(document.querySelectorAll('#diff-files .diff-file')).find(function (n) { return n.dataset.path === path; });
+      var box = file && Array.from(file.querySelectorAll('.diff-hunk')).find(function (n) { return n.dataset.hunkId === hunk; });
+      return box ? Array.from(box.querySelectorAll('[role="option"]')) : [];
+    }
+    function rowSpot(row) {
+      var path = row.closest('.diff-file').dataset.path, hunk = row.closest('.diff-hunk').dataset.hunkId;
+      return { path: path, hunk: hunk, at: diffRows(path, hunk).indexOf(row) };
+    }
+    function pickDiffLines(row, extend) {
+      var runId = state.selectedId, desk = diffDesk(runId), spot = rowSpot(row), files = state.diffReview.files;
+      var file = files.find(function (f) { return f.path === spot.path; });
+      var lines = codeLines(file.hunks.find(function (h) { return h.id === spot.hunk; }));
+      var was = extend && desk.target && desk.target.path === spot.path && findNote(desk.target, files);
+      var anchor = was && was.hunk === spot.hunk ? was.at + (desk.target.upward ? was.lines.length - 1 : 0) : spot.at;
+      var from = Math.min(anchor, spot.at), to = Math.max(anchor, spot.at);
+      desk.target = { path: spot.path, lines: lines.slice(from, to + 1), around: codeAround(lines, from, to), upward: spot.at < anchor };
+      keepDiffDesk(runId);
+      paintDiffNotes();
+    }
+    function focusDiffNote(note) {
+      var spot = state.diffReview && findNote(note, state.diffReview.files), row = spot && diffRows(note.path, spot.hunk)[spot.at];
+      (row || document.getElementById('pane-diff')).focus({ preventScroll: true });
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    }
+
+    function paintDiffNotes() {
+      var runId = state.selectedId, host = document.getElementById('diff-notes'), files = state.diffReview && state.diffReview.files;
+      document.querySelectorAll('#diff-files .noted, #diff-files [aria-selected="true"]').forEach(function (n) {
+        n.classList.remove('noted');
+        n.removeAttribute('aria-description');
+        n.setAttribute('aria-selected', 'false');
+        if (n.querySelector('.glyph')) n.querySelector('.glyph').remove();
+      });
+      var desk = runId ? diffDesk(runId) : { notes: [] };
+      host.hidden = !desk.notes.length && !(files && files.length);
+      if (host.hidden) { redraw(host, '', function () { return []; }); return; }
+      function rowsOf(note, spot) { return spot ? diffRows(note.path, spot.hunk).slice(spot.at, spot.at + spot.lines.length) : []; }
+      var spots = desk.notes.map(function (note) { return files ? findNote(note, files) : null; });
+      desk.notes.forEach(function (note, i) {
+        rowsOf(note, spots[i]).forEach(function (row, n) {
+          row.classList.add('noted');
+          row.setAttribute('aria-description', 'Has a note');
+          if (!n && !row.querySelector('.glyph')) row.append(icon('pencil'));
+        });
+      });
+      var target = files && desk.target, targetSpot = target && findNote(target, files);
+      if (target) rowsOf(target, targetSpot).forEach(function (row) { row.setAttribute('aria-selected', 'true'); });
+      function place(note, spot) { return note.path + ', ' + linesPlace((spot || note).lines); }
+      function again() { keepDiffDesk(runId); paintDiffNotes(); }
+      var about = target ? 'About ' + place(target, targetSpot) + (targetSpot ? '' : '. This code changed after you chose it.')
+        : files && files.length ? 'Choose a line to write a note about it. Shift-click another line to include the lines between.' : '';
+      redraw(host, JSON.stringify([runId, about, diffChecking[runId], desk.notes.map(function (m, i) {
+        return [m.id, m.note, m.editing !== undefined, !!files, place(m, spots[i]), !!spots[i]];
+      })]), function () {
+        return notesFoot({
+          id: 'diff-notes',
+          runId: runId,
+          notes: desk.notes,
+          about: about,
+          busy: diffChecking[runId] ? 'Checking the lines…' : '',
+          place: function (m) { return place(m, spots[desk.notes.indexOf(m)]); },
+          warning: function (m) { return files && !spots[desk.notes.indexOf(m)] ? 'This code changed after you wrote the note.' : ''; },
+          field: target ? noteField('diff-note', desk.draft, 'Add note', function (text) { desk.draft = text; keepDiffDesk(runId); }, function (text) {
+            var note = { id: queueMessageId(), path: target.path, lines: target.lines, around: target.around, note: text };
+            desk.notes.push(note);
+            desk.target = null;
+            desk.draft = '';
+            again();
+            focusDiffNote(note);
+          }, function () {
+            desk.target = null;
+            again();
+            focusDiffNote(target);
+          }) : null,
+          edit: function (m) {
+            m.editing = m.note;
+            again();
+            document.getElementById('note-text-' + m.id).focus();
+          },
+          editor: function (m) {
+            function close() {
+              delete m.editing;
+              again();
+              document.getElementById('note-edit-' + m.id).focus();
+            }
+            return noteField('note-text-' + m.id, m.editing, 'Save note', function (text) { m.editing = text; keepDiffDesk(runId); },
+              function (text) { m.note = text; close(); }, close);
+          },
+          remove: function (m) {
+            desk.notes.splice(desk.notes.indexOf(m), 1);
+            again();
+            focusDiffNote(m);
+          },
+          send: function () { sendDiffNotes(runId, []); }
+        });
+      });
+    }
+
+    /* The lines are checked against the newest changes first. `seen` holds the notes the user
+       already knows to be out of date. */
+    function sendDiffNotes(runId, seen) {
+      var desk = diffDesk(runId);
+      if (diffChecking[runId]) return;
+      diffChecking[runId] = true;
+      desk.notes.forEach(function (m) {
+        if (m.editing !== undefined && m.editing.trim()) m.note = m.editing.trim();
+        delete m.editing;
+      });
+      keepDiffDesk(runId);
+      paintDiffNotes();
+      apiGet('/api/runs/' + encodeURIComponent(runId) + '/diff-review').then(function (review) {
+        delete diffChecking[runId];
+        var spots = desk.notes.map(function (m) { return findNote(m, review.files); });
+        var changed = desk.notes.filter(function (_, i) { return !spots[i]; });
+        if (state.selectedId === runId) {
+          state.diffReview = review;
+          renderDiff();
+          loadDiff();
+        }
+        if (changed.some(function (m) { return seen.indexOf(m.id) < 0; })) {
+          if (state.selectedId === runId) confirmChangedNotes(runId, changed);
+          return;
+        }
+        var groups = [];
+        desk.notes.forEach(function (m, i) {
+          var group = groups.find(function (g) { return g.path === m.path; });
+          if (!group) groups.push(group = { path: m.path, lines: [] });
+          group.lines.push('- ' + linesPlace((spots[i] || m).lines) + (spots[i] ? '' : ' (this code changed after I wrote the note, it was as below)') + ': ' + m.note + '\n' + quoteCode(m.lines));
+        });
+        if (!groups.length) return;
+        sendNotes(runId, groups);
+        desk.notes = [];
+        keepDiffDesk(runId);
+        if (state.selectedId !== runId) return;
+        var mine = document.getElementById('diff-notes').contains(document.activeElement);
+        paintDiffNotes();
+        if (mine) document.getElementById('pane-diff').focus();
+      }).catch(function (e) {
+        delete diffChecking[runId];
+        paintDiffNotes();
+        toast('Could not check the lines, so your notes were not sent. ' + e.message, 'error');
+      });
+    }
+    function quoteCode(lines) {
+      var shown = lines.slice(0, 20).map(function (l) { var row = codeRow(l); return row.length > 400 ? row.slice(0, 400) + '…' : row; });
+      if (lines.length > shown.length) shown.push('… ' + (lines.length - shown.length) + ' more');
+      var fence = '```';
+      while (shown.some(function (row) { return row.indexOf(fence) >= 0; })) fence += '`';
+      return fence + 'diff\n' + shown.join('\n') + '\n' + fence;
+    }
+    function confirmChangedNotes(runId, changed) {
+      openModal(changed.length === 1 ? 'The code of one note changed' : 'The code of ' + changed.length + ' notes changed', function (body) {
+        var said = el('div', 'changed-notes');
+        said.append(el('p', '', 'It is different from what you wrote about. If you send the notes now, the agent is told so and sees the code as it was:'));
+        changed.forEach(function (m) {
+          var code = el('div', 'edit-diff');
+          m.lines.forEach(function (l) { code.append(el('div', 'diff-line' + ({ add: ' add', delete: ' del' }[l.kind] || ''), codeRow(l))); });
+          var one = el('div');
+          one.append(el('p', '', m.path + ', ' + linesPlace(m.lines) + ': ' + m.note), code);
+          said.append(one);
+        });
+        var foot = el('div', 'modal-foot');
+        foot.append(plainButton('btn-secondary', 'Go back', function () { closeModal(); }),
+          plainButton('btn-primary', 'Send anyway', function () {
+            closeModal();
+            sendDiffNotes(runId, changed.map(function (m) { return m.id; }));
+          }));
+        body.append(said, foot);
+      });
+    }
+
+    (function () {
+      var wrap = document.getElementById('diff-files');
+      function write(row, extend) {
+        pickDiffLines(row, extend);
+        document.getElementById('diff-note').focus();
+        /* The field takes room from the diff, so the line could end up under it. */
+        row.scrollIntoView({ block: 'nearest' });
+      }
+      /* Shift-click picks lines here instead of text. */
+      wrap.addEventListener('mousedown', function (e) { if (e.shiftKey && diffRow(e.target)) e.preventDefault(); });
+      wrap.addEventListener('click', function (e) {
+        var row = diffRow(e.target);
+        if (row && (e.shiftKey || !String(window.getSelection()))) write(row, e.shiftKey);
+      });
+      wrap.addEventListener('focusin', function (e) {
+        var row = diffRow(e.target);
+        if (!row) return;
+        row.parentNode.querySelectorAll('[tabindex="0"]').forEach(function (n) { n.tabIndex = -1; });
+        row.tabIndex = 0;
+      });
+      wrap.addEventListener('keydown', function (e) {
+        var row = diffRow(e.target), chosen = row && row.getAttribute('aria-selected') === 'true';
+        if (!row || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          if (chosen) document.getElementById('diff-note').focus();
+          else write(row, e.shiftKey);
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          var spot = rowSpot(row), next = diffRows(spot.path, spot.hunk)[spot.at + (e.key === 'ArrowDown' ? 1 : -1)];
+          if (!next) return;
+          if (e.shiftKey) {
+            if (!chosen) pickDiffLines(row, false);
+            pickDiffLines(next, true);
+          }
+          next.focus();
+        }
+      });
+    })();
+
     /* Kinds of change, in the order they deserve a look. The first rule that fits wins. */
     var CHANGE_KINDS = [
       ['Generated', /(^|\/)(node_modules|dist|build|vendor|__generated__|target)\/|\.(min\.(js|css)|map|snap)$|\.(gen|generated)\.[^/]+$/i],
@@ -9867,7 +10198,15 @@
       });
     }
 
+    /* The agent keeps working while someone reads, so the row in use keeps the focus. */
     function renderDiff() {
+      var row = diffRow(document.activeElement), at = row && rowSpot(row), text = row && row.textContent;
+      drawDiff();
+      paintDiffNotes();
+      var same = at && diffRows(at.path, at.hunk)[at.at];
+      if (same && same.textContent === text) same.focus({ preventScroll: true });
+    }
+    function drawDiff() {
       var wrap = document.getElementById('diff-files');
       var stats = document.getElementById('diff-stats');
       wrap.textContent = '';
@@ -9922,14 +10261,25 @@
                 submitDiffReviewDecision({ file_path: f.path, hunk_id: h.id, decision: decision === hDec ? 'pending' : decision });
               }));
               hBox.appendChild(hHead);
+              var rows = el('div');
+              rows.setAttribute('role', 'listbox');
+              rows.setAttribute('aria-multiselectable', 'true');
+              rows.setAttribute('aria-label', 'Changed lines of ' + f.path + ', from line ' + (h.new_start || h.old_start));
               (h.lines || []).forEach(function (line) {
-                var cls = 'diff-line';
-                var prefix = ' ';
-                if (line.kind === 'add') { cls += ' add'; prefix = '+'; }
-                else if (line.kind === 'delete') { cls += ' del'; prefix = '-'; }
-                else if (line.kind === 'meta') { cls += ' hunk'; prefix = ''; }
-                hBox.appendChild(el('div', cls, prefix + (line.text || '')));
+                if (line.kind === 'meta') {
+                  var said = el('div', 'diff-line hunk', line.text || '');
+                  said.setAttribute('role', 'none');
+                  rows.append(said);
+                  return;
+                }
+                var row = el('div', 'diff-line' + ({ add: ' add', delete: ' del' }[line.kind] || ''), codeRow(line));
+                row.dataset.line = line.kind === 'delete' ? line.old_line : line.new_line;
+                row.setAttribute('role', 'option');
+                row.setAttribute('aria-selected', 'false');
+                row.tabIndex = rows.querySelector('[role="option"]') ? -1 : 0;
+                rows.append(row);
               });
+              hBox.append(rows);
               body.appendChild(hBox);
             });
           }
@@ -13743,7 +14093,7 @@
       state.runs = state.runs.filter(function (r) { return r.id !== run.id; });
       renderSidebar();
       apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: !!force })
-        .then(function () { drafts.delete(run.id); })
+        .then(function () { drafts.delete(run.id); dropDiffDesk(run.id); })
         .catch(function (e) {
           delete deletingRuns[run.id];
           if (queue) {

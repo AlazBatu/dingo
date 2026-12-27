@@ -82,6 +82,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | Something irreversible | A window that names the thing, with `.btn-primary.danger` | "Are you sure?" |
 | A list of things | Rows with a line between them, the whole row clickable | A table, unless people compare columns |
 | Expandable detail | Native `details` | A custom triangle |
+| Notes that go to the agent in one message | `notesFoot()` and `sendNotes()`, as in the file preview and the diff | A second list, field or message format |
 
 ## A page
 
