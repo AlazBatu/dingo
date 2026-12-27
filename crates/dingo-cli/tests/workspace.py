@@ -5,6 +5,7 @@ Every request is intercepted. No real sessions, messages or Git operations.
 
 import re
 import time
+from array import array
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -471,6 +472,8 @@ def respond(route):
         assert ACCESS_KEY not in url
     if path.endswith("/api/dictation"):
         return route.fulfill(json={"available": False})
+    if path.endswith("/api/dictation/live"):
+        return route.fulfill(json={"text": None})
     if path.endswith("/api/load"):
         return route.fulfill(json=machine_load)
     if path.endswith("/api/themes"):
@@ -4268,12 +4271,144 @@ def check_dictation(browser):
             page.close()
 
 
+# Every frame is measured as it is painted: a fresh observer reports last before the paint.
+WATCH_END = """id => { const s = document.getElementById(id), gaps = window.gaps = [];
+    const seen = new ResizeObserver(() => gaps.push(Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)));
+    (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
+
+
+def check_live_words(page, target, box, mic):
+    """The words stand in the box while somebody dictates, but they are not its text."""
+    said, live, final = [None], [], [dict(json={"text": "Final words", "lang": "tr"})]
+    layer = page.locator(".live-words")
+    words = layer.locator("span").last
+
+    def stream(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        live.append((query["at"][0], query["id"][0], query.get("lang"), len(route.request.post_data_buffer or b"")))
+        return route.fulfill(json={"text": said[0]})
+
+    def voice(route):
+        if route.request.method == "GET":
+            return route.fulfill(json={"available": True})
+        return route.fulfill(**final[0])
+
+    def ended(count=1):
+        for _ in range(60):
+            if [piece[0] for piece in live].count("last") >= count:
+                return
+            page.wait_for_timeout(50)
+        raise AssertionError(f"the live process was not ended: {live}")
+
+    page.route("**/api/dictation", voice)
+    page.route("**/api/dictation/live*", stream)
+    page.evaluate("localStorage.removeItem('dingo.dictation.language')")
+
+    # Faint, in place, and no part of the value. Typing goes on, and the box grows.
+    said[0] = "one two"
+    chat = "chat-scroll" if box.get_attribute("id") == "main-input" else "room-log"
+    page.evaluate("id => { const s = document.getElementById(id); s.scrollTop = s.scrollHeight; }", chat)
+    page.evaluate(WATCH_END, chat)
+    box.fill("Typed")
+    before = box.bounding_box()["height"]
+    mic.click()
+    expect(words).to_have_text("one two")
+    expect(layer).to_have_attribute("aria-hidden", "true")
+    expect(box).to_have_value("Typed")
+    muted, typed = page.evaluate("""([layer, box]) => [getComputedStyle(layer).color, getComputedStyle(box).color]""",
+        [layer.element_handle(), box.element_handle()])
+    assert muted != typed
+    place = page.evaluate("""([layer, box]) => {
+        const words = layer.lastChild.getBoundingClientRect(), own = box.getBoundingClientRect();
+        return [words.left - own.left, words.top - own.top];
+    }""", [layer.element_handle(), box.element_handle()])
+    assert place[0] > 30 and place[1] < 30, f"the words do not follow the typed text: {place}"
+    box.press("End")
+    page.keyboard.type(" more")
+    expect(box).to_have_value("Typed more")
+    expect(layer.locator("span").first).to_have_text("Typed more ", use_inner_text=False)
+    said[0] = "a long sentence that goes on " * 12
+    expect(words).to_contain_text("a long sentence")
+    assert box.bounding_box()["height"] > before + 20, "the box did not grow"
+    assert page.evaluate("""([layer, box]) => {
+        const words = layer.getBoundingClientRect(), own = box.getBoundingClientRect();
+        return Math.abs(words.top - own.top) < 1 && Math.abs(words.height - own.height) < 1 && layer.scrollTop === box.scrollTop;
+    }""", [layer.element_handle(), box.element_handle()]), "the words do not lie over the box"
+
+    # The whole recording has the last word, and the helper is told to end.
+    mic.click()
+    expect(box).to_have_value("Typed more Final words")
+    expect(layer).to_have_count(0)
+    assert box.evaluate("box => box.style.paddingBottom") == ""
+    ended()
+    assert live[0][0] == "first" and {piece[0] for piece in live[1:-1]} == {"next"}, live
+    assert len({piece[1] for piece in live}) == 1 and live[0][2] is None, live
+    heard = sum(piece[3] for piece in live) / 32000
+    assert heard > 0.4, f"the helper heard only {heard:.2f} s"
+
+    # The box grew and shrank while somebody spoke, and the chat above it never moved.
+    gaps = page.evaluate("gaps")
+    assert gaps and max(gaps) <= 1, gaps
+    if chat == "chat-scroll":
+        assert page.evaluate("s => s.scrollHeight > s.clientHeight", page.locator("#" + chat).element_handle())
+
+    # A cancel leaves nothing behind. The language of the last text is the next guess.
+    live.clear()
+    said[0] = "never mind"
+    mic.click()
+    expect(words).to_have_text("never mind")
+    page.keyboard.press("Escape")
+    expect(layer).to_have_count(0)
+    expect(box).to_have_value("Typed more Final words")
+    ended()
+    assert live[0][2] == ["tr"], live
+
+    # When the final transcription fails, the live words are better than nothing.
+    said[0] = "kept words"
+    final[0] = dict(status=503, json={"error": "Local transcription failed. Try again."})
+    box.fill("")
+    mic.click()
+    expect(words).to_have_text("kept words")
+    mic.click()
+    expect(box).to_have_value("kept words")
+    expect(layer).to_have_count(0)
+    expect(page.locator("#toast-host")).to_contain_text("Dingo kept the live words")
+
+    # Without a stream it asks once and works as before.
+    ended(2)
+    live.clear()
+    said[0] = None
+    final[0] = dict(json={"text": "Final words"})
+    box.fill("")
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.9")
+    expect(layer).to_have_count(0)
+    mic.click()
+    expect(box).to_have_value("Final words")
+    assert [piece[0] for piece in live if piece[0] != "last"] == ["first"], live
+    page.unroute("**/api/dictation", voice)
+    page.unroute("**/api/dictation/live*", stream)
+    box.fill(target)
+
+
 def check_dictation_draft(page, port):
     recordings, quiet = [], []
+    # While this is a list, the computer takes its time to turn the sound off.
+    slow = None
 
     def hush(route):
         quiet.append(route.request.post_data_json["on"])
+        if quiet[-1] and slow is not None:
+            return slow.append(route)
         return route.fulfill(json={"quiet": quiet[-1]})
+
+    def wait_for(done, what):
+        for _ in range(100):
+            if done():
+                return
+            page.wait_for_timeout(50)
+        raise AssertionError(what)
 
     def voice(route):
         request = route.request
@@ -4283,6 +4418,8 @@ def check_dictation_draft(page, port):
         recordings.append(request.post_data_buffer)
         return route.fulfill(json={"text": "Hello Alpha"})
 
+    debug = []
+    page.on("console", lambda m: debug.append(m.text) if m.type == "debug" else None)
     page.route("**/api/dictation", voice)
     page.route("**/api/dictation/quiet", hush)
     page.add_init_script("""
@@ -4291,9 +4428,12 @@ def check_dictation_draft(page, port):
         const ctx = new AudioContext();
         const out = ctx.createMediaStreamDestination();
         const tone = ctx.createOscillator();
-        tone.connect(out);
+        const volume = ctx.createGain();
+        volume.gain.value = window.testVolume ?? 1;
+        tone.connect(volume).connect(out);
         tone.start();
         window.testTone = tone;
+        window.testGain = volume.gain;
         window.testTrack = out.stream.getAudioTracks()[0];
         return out.stream;
     }""")
@@ -4302,6 +4442,7 @@ def check_dictation_draft(page, port):
     expect(page.locator("#cmd-palette-btn kbd")).to_have_text("Ctrl K")
     box = page.locator("#main-input")
     mic = page.locator("#dictate-btn")
+    status = page.locator("#dictate-status")
     box.fill("Draft")
     mic.click()
     expect(mic).to_have_attribute("aria-pressed", "true")
@@ -4318,6 +4459,103 @@ def check_dictation_draft(page, port):
     expect(box).to_have_value("Draft Hello Alpha")
     assert len(recordings) == 1 and 3200 <= len(recordings[0]) <= 960000
     assert quiet == [True, False] * 2, quiet
+
+    # What is said before the computer has turned its sound off belongs to the recording.
+    slow = []
+    mic.click()
+    wait_for(lambda: slow, "the sound was never turned off")
+    page.wait_for_function("window.testTone.context.currentTime > 1")
+    page.evaluate("window.testGain.value = 0.001")
+    page.wait_for_timeout(200)
+    slow.pop().fulfill(json={"quiet": True})
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_timeout(300)
+    mic.click()
+    expect(box).to_have_value("Draft Hello Alpha Hello Alpha")
+    loud = sum(abs(sample) > 3000 for sample in array("h", recordings.pop())) / 16000
+    assert loud > 0.7, f"only {loud:.2f} s of the first second was recorded"
+    assert quiet == [True, False] * 3, quiet
+
+    # A cancel while the sound is being turned off: the microphone is free at once, and the
+    # sound comes on again after that, also when the next recording has already begun.
+    quiet.clear()
+    mic.click()
+    wait_for(lambda: slow, "the sound was never turned off")
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Escape")
+    expect(mic).to_have_attribute("aria-pressed", "false")
+    assert page.evaluate("window.testTrack.readyState") == "ended"
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    assert quiet == [True], quiet
+    slow.pop().fulfill(json={"quiet": True})
+    wait_for(lambda: slow, "the second recording did not turn the sound off")
+    assert quiet == [True, False, True], quiet
+    page.keyboard.press("Escape")
+    slow.pop().fulfill(json={"quiet": True})
+    wait_for(lambda: len(quiet) == 4, "the sound stayed off after a cancel")
+    assert quiet == [True, False] * 2, quiet
+    slow = None
+
+    # A permission that arrives after the cancel does not leave the microphone open.
+    page.evaluate("""() => {
+        const open = window.realOpen = navigator.mediaDevices.getUserMedia;
+        navigator.mediaDevices.getUserMedia = () => new Promise(done => { window.allow = async () => done(await open()); });
+    }""")
+    mic.click()
+    expect(status).to_have_text("Waiting…")
+    page.keyboard.press("Escape")
+    page.evaluate("window.allow()")
+    page.wait_for_function("window.testTrack.readyState === 'ended'")
+    page.evaluate("navigator.mediaDevices.getUserMedia = window.realOpen")
+    assert quiet == [True, False] * 2, "the sound was turned off for a cancelled recording"
+
+    # The microphone is open but sends pure silence: the counter must not run yet.
+    page.evaluate("window.testVolume = 0")
+    page.evaluate("window.testTone = null")
+    mic.click()
+    page.wait_for_function("window.testTone?.context.currentTime > 0.6")
+    expect(status).to_have_text("Waiting…")
+    expect(mic).to_have_attribute("aria-pressed", "false")
+    expect(mic).to_have_attribute("aria-label", "Cancel, waiting for microphone")
+    expect(status).to_have_text("Can’t hear you")
+    page.evaluate("window.testGain.value = 1")
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    expect(mic).to_have_attribute("aria-label", "Stop dictation")
+    expect(status).to_have_text("0:00")
+    page.wait_for_timeout(500)
+    mic.click()
+    expect(box).to_have_value("Draft" + " Hello Alpha" * 3)
+    loud = sum(abs(sample) > 3000 for sample in array("h", recordings.pop())) / 16000
+    assert loud > 0.3, f"only {loud:.2f} s was recorded after the silence"
+
+    # A microphone that goes away without a sound says so.
+    page.evaluate("window.testTone = null")
+    mic.click()
+    page.wait_for_function("window.testTone?.context.currentTime > 0.3")
+    expect(status).to_have_text("Waiting…")
+    page.evaluate("window.testTrack.dispatchEvent(new Event('ended'))")
+    expect(page.locator("#toast-host")).to_contain_text("The microphone sent no sound.")
+    expect(status).to_be_hidden()
+    page.evaluate("window.testVolume = 1")
+    wait_for(lambda: len(quiet) == 8, "the sound stayed off")
+    assert quiet == [True, False] * 4, quiet
+    page.evaluate("localStorage.setItem('dingo.dictation.quiet', '0')")
+    turned_off = list(quiet)
+    box.fill("Draft Hello Alpha")
+
+    # Where the time went is readable in the console, and in Settings for the app, which has none.
+    assert "First samples: " in debug[-1] and "First sound: " not in debug[-1], debug[-1]
+    timed = next(text for text in reversed(debug) if "First sound: " in text)
+    for step in ("Microphone: ", "Click: 0 ms", "Worklet ready: ", "Microphone open: ", "First samples: "):
+        assert step in timed, timed
+    open_settings(page)
+    page.click("#settings-nav-voice")
+    page.click("#dictation-times summary")
+    expect(page.locator("#dictation-times")).to_contain_text("Microphone open: ")
+    page.keyboard.press("Escape")
+    expect(page.locator("#settings-page")).to_be_hidden()
+    check_live_words(page, "Draft Hello Alpha", box, mic)
     page.evaluate("localStorage.setItem('dingo.dictation.quiet', '0')")
     assert page.evaluate("window.testTrack.readyState") == "ended"
 
@@ -4379,8 +4617,9 @@ def check_dictation_draft(page, port):
     room_mic.click()
     expect(room_box).to_have_value("@hunter Hello @alpha")
     assert len(recordings) == 2 and 3200 <= len(recordings[1]) <= 960000
-    assert quiet == [True, False] * 2, "switched off in Settings"
+    assert quiet == turned_off, "switched off in Settings"
     assert page.evaluate("window.testTrack.readyState") == "ended"
+    check_live_words(page, "", room_box, room_mic)
     # Verify spoken Turkish/English voice addressing without typing '@'
     page.unroute("**/api/dictation")
     page.route(
@@ -5636,10 +5875,6 @@ def test_chat_stays_at_the_end():
     problems, more = [], []
     where = """id => { const s = document.getElementById(id);
         return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
-    # Every frame is measured as it is painted: a fresh observer reports last before the paint.
-    watch = """id => { const s = document.getElementById(id), gaps = window.gaps = [];
-        const seen = new ResizeObserver(() => gaps.push(Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)));
-        (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
     with sync_playwright() as p:
         browser = p.chromium.launch()
         page = browser.new_page(viewport={"width": 1360, "height": 700})
@@ -5682,7 +5917,7 @@ def test_chat_stays_at_the_end():
             ("an empty box", lambda: box.fill("")),
         ]
         box.focus()
-        page.evaluate(watch, "chat-scroll")
+        page.evaluate(WATCH_END, "chat-scroll")
         lost = {}
         for name, step in steps:
             page.evaluate("gaps.length = 0")
@@ -5735,7 +5970,7 @@ def test_chat_stays_at_the_end():
         expect(page.locator("#subagent-timeline .msg").first).to_be_visible()
         page.wait_for_timeout(200)
         side.focus()
-        page.evaluate(watch, "subagent-chat-scroll")
+        page.evaluate(WATCH_END, "subagent-chat-scroll")
         for _ in range(4):
             side.press("Shift+Enter")
         side.press_sequentially("abc")
