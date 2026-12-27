@@ -1182,7 +1182,7 @@
     .stop-btn[data-state="stopping"] .arc { stroke-dasharray: none; stroke: var(--line-2); }
     @media (hover: hover) { .stop-btn:not(:disabled):hover { background: var(--active); } }
     #dictate-btn[aria-pressed="true"], #room-dictate-btn[aria-pressed="true"] { background: var(--red-soft); color: var(--red); }
-    #dictate-status, #room-dictate-status { color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
+    #dictate-status, #room-dictate-status { white-space: nowrap; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
     #room-compose .room-line #room-help { margin-right: auto; }
     .composer-soul-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 0; }
     .soul-pill { display: inline-flex; align-items: center; gap: 6px; height: var(--ctl-sm); padding: 0 4px 0 11px; border-radius: var(--rf); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); font-size: var(--t2); }
@@ -21720,18 +21720,42 @@
     function wantsQuiet() {
       try { return localStorage.getItem(QUIET_KEY) !== '0'; } catch (_) { return true; }
     }
-    function setQuiet(on) { return apiPost('/api/dictation/quiet', { on: on }).catch(function () { /* The recording works without it. */ }); }
+    /* One request after the other, so that "off" never overtakes "on" and leaves the computer mute. */
+    var quietTurn = Promise.resolve();
+    function setQuiet(on) {
+      quietTurn = quietTurn.then(function () {
+        return apiPost('/api/dictation/quiet', { on: on }).catch(function () { /* The recording works without it. */ });
+      });
+      return quietTurn;
+    }
     function soundBack(job) {
       if (!job.quiet) return;
       job.quiet = false;
       setQuiet(false);
     }
 
+    /* How long the last dictation took to hear something. It stays in this window. */
+    var dictationTimes = '';
+    function noteTime(job, what) {
+      if (!(what in job.times)) job.times[what] = Math.round(performance.now() - job.clicked);
+    }
+    function keepTimes(job) {
+      if (job.timesKept) return;
+      job.timesKept = true;
+      var track = job.stream && job.stream.getAudioTracks()[0];
+      dictationTimes = ['Microphone: ' + (track && track.label || 'unknown'), 'Click: 0 ms'].concat(Object.keys(job.times).map(function (what) {
+        return what + ': ' + job.times[what] + ' ms';
+      })).join('\n');
+      console.debug('Dictation\n' + dictationTimes);
+    }
+
     function releaseMic(job) {
+      keepTimes(job);
       soundBack(job);
       clearInterval(job.timer);
       clearTimeout(job.limit);
       clearTimeout(job.slow);
+      clearTimeout(job.silent);
       if (job.node) job.node.disconnect();
       if (job.ctx && job.ctx.state !== 'closed') job.ctx.close().catch(function () {});
       if (job.stream) job.stream.getTracks().forEach(function (track) { track.stop(); });
@@ -21749,8 +21773,8 @@
 
     function stopDictation(job) {
       if (job !== dictation || job.stopping) return;
-      // Still waiting for the permission or the device: the button cancels.
-      if (!job.node) { cancelDictation(); return; }
+      // Still waiting for the permission, the device or its first sound: the button cancels.
+      if (!job.heard) { cancelDictation(); return; }
       job.stopping = true;
       if (job.target && job.target.btn) job.target.btn.disabled = true;
       clearInterval(job.timer);
@@ -21759,6 +21783,41 @@
       soundBack(job);
       job.node.port.postMessage('flush');
       job.limit = setTimeout(function () { transcribeDraft(job); }, 500);
+    }
+
+    /* The time is up or the microphone is gone. */
+    function endDictation(job) {
+      if (dictation !== job) return;
+      var heard = job.heard;
+      stopDictation(job);
+      if (!heard) toast('The microphone sent no sound. Check that it is not muted, or choose another one in the system settings.', 'error');
+    }
+
+    function microphoneOpened(job, stream) {
+      job.stream = stream;
+      if (dictation !== job) { releaseMic(job); return; }
+      noteTime(job, 'Microphone open');
+      if (canQuiet && wantsQuiet()) {
+        job.quiet = true;
+        setQuiet(true).then(function () { noteTime(job, 'Computer muted'); });
+      }
+      stream.getAudioTracks()[0].onended = function () { endDictation(job); };
+      job.limit = setTimeout(function () { endDictation(job); }, 30000);
+      job.silent = setTimeout(function () {
+        micState(job.target, false, 'Cancel, no sound yet. Check that the microphone is not muted.', 'Can’t hear you');
+      }, 3000);
+    }
+
+    /* A device that is still starting, or muted, sends pure zeros. Nothing worth keeping is in them. */
+    function samplesArrived(job, samples) {
+      job.parts.push(samples);
+      if (job.heard) return;
+      noteTime(job, 'First samples');
+      if (!samples.some(function (sample) { return sample !== 0; })) return;
+      noteTime(job, 'First sound');
+      job.heard = Date.now();
+      clearTimeout(job.silent);
+      micState(job.target, true, 'Stop dictation', '0:00');
     }
 
     async function transcribeDraft(job) {
@@ -21823,40 +21882,32 @@
         }
         cancelDictation();
       }
-      var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController() };
+      var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController(), clicked: performance.now(), times: {} };
       dictation = job;
       micState(target, false, 'Cancel, waiting for microphone', 'Waiting…');
       try {
         job.ctx = new AudioContext();
-        var ready = job.ctx.resume();
-        await job.ctx.audioWorklet.addModule('/mic.js');
-        await ready;
+        job.ctx.resume().then(function () { noteTime(job, 'Audio running'); }, function () { /* Closed by a cancel. */ });
+        // Whatever is said before both are ready is lost, so neither waits for the other.
+        await Promise.all([
+          job.ctx.audioWorklet.addModule('/mic.js').then(function () { noteTime(job, 'Worklet ready'); }),
+          navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } }).then(function (stream) { microphoneOpened(job, stream); })
+        ]);
         if (dictation !== job) return;
-        job.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-        if (dictation !== job) { releaseMic(job); return; }
-        if (canQuiet && wantsQuiet()) {
-          job.quiet = true;
-          await setQuiet(true);
-          if (dictation !== job) { setQuiet(false); return; }
-        }
         job.node = new AudioWorkletNode(job.ctx, 'dingo-microphone');
         job.node.port.onmessage = function (event) {
           if (dictation !== job || job.rendering) return;
           if (event.data === null) transcribeDraft(job);
-          else job.parts.push(event.data);
+          else samplesArrived(job, event.data);
         };
-        job.stream.getAudioTracks()[0].onended = function () { stopDictation(job); };
         job.ctx.createMediaStreamSource(job.stream).connect(job.node);
         job.node.connect(job.ctx.destination);
-        micState(target, true, 'Stop dictation', '0:00');
-        var start = Date.now();
         job.timer = setInterval(function () {
           if (job.owner !== target.ownerFn()) { cancelDictation(); return; }
-          if (target.statusEl) {
-            target.statusEl.textContent = '0:' + String(Math.floor((Date.now() - start) / 1000)).padStart(2, '0');
+          if (job.heard && target.statusEl) {
+            target.statusEl.textContent = '0:' + String(Math.floor((Date.now() - job.heard) / 1000)).padStart(2, '0');
           }
         }, 250);
-        job.limit = setTimeout(function () { stopDictation(job); }, 30000);
       } catch (error) {
         if (dictation === job) {
           cancelDictation();
@@ -21868,7 +21919,15 @@
     }
     if (mic) mic.onclick = function () { toggleDictation(mainDictationTarget); };
     if (roomMic) roomMic.onclick = function () { toggleDictation(roomDictationTarget); };
-    window.addEventListener('pagehide', cancelDictation);
+    window.addEventListener('pagehide', function () {
+      // A page that closes does not live to see the answer that setQuiet waits for.
+      if (dictation && dictation.quiet) {
+        apiFetch('/api/dictation/quiet', {
+          method: 'POST', keepalive: true, body: '{"on":false}', headers: { 'Content-Type': 'application/json' }
+        }).catch(function () { /* The sound comes back by itself after a while. */ });
+      }
+      cancelDictation();
+    });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) cancelDictation();
     });
@@ -22129,6 +22188,13 @@
         quietCtrl.append(quietSwitch);
         quietRow.append(quietInfo, quietCtrl);
         langCard.append(quietRow);
+      }
+      if (dictationTimes) {
+        var timesRow = el('div', 'settings-row'), times = el('details', 'err-detail');
+        times.id = 'dictation-times';
+        times.append(el('summary', '', 'Diagnostics of the last dictation'), el('pre', 'err-raw', dictationTimes));
+        timesRow.append(times);
+        langCard.append(timesRow);
       }
 
       var addRow = el('div', 'settings-row');
