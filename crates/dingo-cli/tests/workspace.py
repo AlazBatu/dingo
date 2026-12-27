@@ -4269,17 +4269,22 @@ def check_dictation(browser):
 
 
 def check_dictation_draft(page, port):
-    recordings = []
+    recordings, quiet = [], []
+
+    def hush(route):
+        quiet.append(route.request.post_data_json["on"])
+        return route.fulfill(json={"quiet": quiet[-1]})
 
     def voice(route):
         request = route.request
         assert request.headers.get("x-dingo-editor") == ACCESS_KEY
         if request.method == "GET":
-            return route.fulfill(json={"available": True})
+            return route.fulfill(json={"available": True, "can_quiet": True})
         recordings.append(request.post_data_buffer)
         return route.fulfill(json={"text": "Hello Alpha"})
 
     page.route("**/api/dictation", voice)
+    page.route("**/api/dictation/quiet", hush)
     page.add_init_script("""
     Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
     navigator.mediaDevices.getUserMedia = async () => {
@@ -4304,12 +4309,16 @@ def check_dictation_draft(page, port):
     expect(mic).to_have_attribute("aria-pressed", "false")
     assert page.evaluate("window.testTrack.readyState") == "ended"
     expect(box).to_have_value("Draft")
+    # The computer is silent exactly as long as the microphone listens.
+    assert quiet == [True, False], quiet
     mic.click()
     expect(mic).to_have_attribute("aria-pressed", "true")
     page.wait_for_function("window.testTone.context.currentTime > 0.6")
     mic.click()
     expect(box).to_have_value("Draft Hello Alpha")
     assert len(recordings) == 1 and 3200 <= len(recordings[0]) <= 960000
+    assert quiet == [True, False] * 2, quiet
+    page.evaluate("localStorage.setItem('dingo.dictation.quiet', '0')")
     assert page.evaluate("window.testTrack.readyState") == "ended"
 
     # A permission question that nobody answers must not lock the button.
@@ -4370,6 +4379,7 @@ def check_dictation_draft(page, port):
     room_mic.click()
     expect(room_box).to_have_value("@hunter Hello @alpha")
     assert len(recordings) == 2 and 3200 <= len(recordings[1]) <= 960000
+    assert quiet == [True, False] * 2, "switched off in Settings"
     assert page.evaluate("window.testTrack.readyState") == "ended"
     # Verify spoken Turkish/English voice addressing without typing '@'
     page.unroute("**/api/dictation")

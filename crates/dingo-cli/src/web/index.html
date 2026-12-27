@@ -21725,7 +21725,7 @@
     if (navigator.mediaDevices &&
         navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
       apiGet('/api/dictation').then(function (info) {
-        setDictationButtonsHidden(!info.available);
+        setDictationButtonsHidden(!info.available); canQuiet = !!info.can_quiet;
       }).catch(function () { /* Optional local helper. */ });
     }
 
@@ -21741,7 +21741,20 @@
       }
     }
 
+    /* Music from this computer would get into the recording. */
+    var QUIET_KEY = 'dingo.dictation.quiet', canQuiet = false;
+    function wantsQuiet() {
+      try { return localStorage.getItem(QUIET_KEY) !== '0'; } catch (_) { return true; }
+    }
+    function setQuiet(on) { return apiPost('/api/dictation/quiet', { on: on }).catch(function () { /* The recording works without it. */ }); }
+    function soundBack(job) {
+      if (!job.quiet) return;
+      job.quiet = false;
+      setQuiet(false);
+    }
+
     function releaseMic(job) {
+      soundBack(job);
       clearInterval(job.timer);
       clearTimeout(job.limit);
       clearTimeout(job.slow);
@@ -21769,6 +21782,7 @@
       clearInterval(job.timer);
       clearTimeout(job.limit);
       job.stream.getTracks().forEach(function (track) { track.stop(); });
+      soundBack(job);
       job.node.port.postMessage('flush');
       job.limit = setTimeout(function () { transcribeDraft(job); }, 500);
     }
@@ -21846,6 +21860,11 @@
         if (dictation !== job) return;
         job.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
         if (dictation !== job) { releaseMic(job); return; }
+        if (canQuiet && wantsQuiet()) {
+          job.quiet = true;
+          await setQuiet(true);
+          if (dictation !== job) { setQuiet(false); return; }
+        }
         job.node = new AudioWorkletNode(job.ctx, 'dingo-microphone');
         job.node.port.onmessage = function (event) {
           if (dictation !== job || job.rendering) return;
@@ -21968,7 +21987,7 @@
     function refreshVoiceCapabilities() {
       if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
         apiGet('/api/dictation').then(function (info) {
-          setDictationButtonsHidden(!info.available);
+          setDictationButtonsHidden(!info.available); canQuiet = !!info.can_quiet;
         }).catch(function () {});
       }
       apiGet('/api/tts').then(function (info) {
@@ -22118,6 +22137,24 @@
           ? 'No speech language installed yet.'
           : 'Dictation needs the Dingo desktop app. This is the command line version.'));
         langCard.appendChild(emptyLang);
+      }
+
+      if (canQuiet && canDictate) {
+        var quietRow = el('div', 'settings-row'), quietInfo = el('div', 'settings-row-text'), quietCtrl = el('div', 'settings-row-control');
+        var quietSwitch = el('button', 'switch');
+        quietSwitch.id = 'dictation-quiet-toggle';
+        quietSwitch.type = 'button';
+        quietSwitch.setAttribute('aria-label', 'Mute this Mac while I dictate');
+        quietSwitch.setAttribute('aria-pressed', String(wantsQuiet()));
+        quietSwitch.addEventListener('click', function () {
+          try { localStorage.setItem(QUIET_KEY, wantsQuiet() ? '0' : '1'); } catch (_) { /* storage may be unavailable */ }
+          quietSwitch.setAttribute('aria-pressed', String(wantsQuiet()));
+        });
+        quietInfo.append(el('span', 'settings-row-title', 'Mute this Mac while I dictate'),
+          el('span', 'settings-row-desc', 'Keeps music out of your text. The sound comes back when you stop.'));
+        quietCtrl.append(quietSwitch);
+        quietRow.append(quietInfo, quietCtrl);
+        langCard.append(quietRow);
       }
 
       var addRow = el('div', 'settings-row');

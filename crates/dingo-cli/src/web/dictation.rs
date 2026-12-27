@@ -113,6 +113,114 @@ pub(super) fn transcribe(audio: &[u8]) -> (u16, String) {
     }
 }
 
+/// Longer than a recording can be. After that the sound comes back by itself, in case the page that
+/// turned it off is gone.
+const QUIET_AT_MOST: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Turns off the sound of this computer while somebody speaks, so that the microphone does not
+/// hear the music it plays.
+struct Quiet {
+    /// Whether Dingo turned the sound off, and has to turn it on again.
+    muted: bool,
+    /// Counts the recordings, so that the time limit of an earlier one does not end a later one.
+    recording: u64,
+}
+
+static QUIET: Mutex<Quiet> = Mutex::new(Quiet {
+    muted: false,
+    recording: 0,
+});
+
+impl Quiet {
+    /// Returns the number of the recording while the sound is off because of Dingo.
+    fn begin(&mut self, volume: impl Fn(&str) -> Option<String>) -> Option<u64> {
+        // What the user muted stays muted. A device without a mute answers `missing value`.
+        if !self.muted && volume("output muted of (get volume settings)")? == "false" {
+            self.muted = volume("set volume output muted true").is_some();
+        }
+        self.recording += 1;
+        self.muted.then_some(self.recording)
+    }
+
+    /// `recording` is `None` when the user has finished, whichever one it was.
+    fn end(&mut self, recording: Option<u64>, volume: impl Fn(&str) -> Option<String>) {
+        let is_present = recording.map_or(true, |number| number == self.recording);
+        if self.muted && is_present && volume("set volume output muted false").is_some() {
+            self.muted = false;
+        }
+    }
+}
+
+pub(super) const CAN_QUIET: bool = cfg!(target_os = "macos");
+
+fn volume(script: &str) -> Option<String> {
+    if !CAN_QUIET {
+        return None;
+    }
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let said = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    output.status.success().then_some(said)
+}
+
+/// Turns the sound off for a recording, or on again. Returns whether it is off because of that.
+pub(super) fn set_quiet(on: bool) -> bool {
+    let mut quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
+    if !on {
+        quiet.end(None, volume);
+        return false;
+    }
+    let Some(recording) = quiet.begin(volume) else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(QUIET_AT_MOST);
+        let mut quiet = QUIET.lock().unwrap_or_else(|p| p.into_inner());
+        quiet.end(Some(recording), volume);
+    });
+    true
+}
+
+#[test]
+fn the_sound_is_off_only_while_somebody_speaks() {
+    use std::cell::RefCell;
+    let sound = RefCell::new("false".to_owned());
+    let volume = |script: &str| {
+        match script {
+            "set volume output muted true" => *sound.borrow_mut() = "true".to_owned(),
+            "set volume output muted false" => *sound.borrow_mut() = "false".to_owned(),
+            _ => return Some(sound.borrow().clone()),
+        }
+        Some(String::new())
+    };
+    let mut quiet = Quiet {
+        muted: false,
+        recording: 0,
+    };
+    let first = quiet.begin(volume).expect("the sound was on");
+    assert_eq!(*sound.borrow(), "true");
+    quiet.end(None, volume);
+    assert_eq!(*sound.borrow(), "false");
+
+    // The time limit of the first recording does not end the second.
+    let second = quiet.begin(volume).unwrap();
+    quiet.end(Some(first), volume);
+    assert_eq!(*sound.borrow(), "true");
+    quiet.end(Some(second), volume);
+    assert_eq!(*sound.borrow(), "false");
+
+    for before in ["true", "missing value"] {
+        *sound.borrow_mut() = before.to_owned();
+        assert_eq!(quiet.begin(volume), None, "{before}");
+        quiet.end(None, volume);
+        assert_eq!(*sound.borrow(), before, "it stays as the user had it");
+    }
+}
+
 #[test]
 fn rejects_invalid_pcm_before_launch() {
     for size in [0, 3198, 3201, 960002] {
