@@ -4551,6 +4551,20 @@ def check_run_end(page):
         # An advice says more than the text of the error.
         show("HTTP 429", signal=None, last_error="HTTP 429", reason="HTTP 429")
         expect(card.locator(".err-title")).to_contain_text("Request limit reached")
+        # A limit is no error either: Dingo goes on by itself, and the user can stop that.
+        run["end"], run["waits_until_ms"] = None, int(datetime(2099, 1, 5, 15, 0).timestamp() * 1000)
+        show("You've hit your session limit", status="waiting")
+        expect(card).to_have_count(0)
+        notice = get("#timeline .agent-notice")
+        expect(notice.locator("strong")).to_contain_text("Waiting until")
+        expect(notice).to_contain_text("goes on by itself")
+        expect(get("#run-list .run-row[data-run-id='sirius-2']")).to_contain_text("Until")
+        with page.expect_request(lambda r: r.url.endswith("/api/runs/sirius-2/cancel")):
+            notice.get_by_role("button", name="Stop waiting").click()
+        run["waits_until_ms"] = NOW - 1000
+        show(status="waiting")
+        expect(notice.locator("strong")).to_have_text("Goes on in a moment")
+        run["end"], run["waits_until_ms"] = end, None
         # A stop is no error.
         show(status="cancelled", stopped_by="alpha", last_error=None, reason="Alpha stopped it.")
         expect(card).to_have_count(0)
