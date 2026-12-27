@@ -109,9 +109,17 @@ pub fn printed(out: &Output, code: i32) -> String {
     text.into_owned()
 }
 
-/// Whether one of `values` is in `bytes`, whatever its capitals.
+/// The first of `values` that is in `bytes`, whatever its capitals. A number counts only as a
+/// whole, because the digits of the others are random.
 pub fn holds(bytes: &[u8], values: &[&str]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes).to_lowercase();
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '.');
     let mut values = values.iter().map(|value| value.to_lowercase());
-    values.find(|value| text.contains(value.as_str()))
+    values.find(|value| {
+        text.match_indices(value.as_str()).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + value.len()..]);
+            !(digit(value.chars().next()) && digit(before.chars().next_back())
+                || digit(value.chars().next_back()) && digit(after.chars().next()))
+        })
+    })
 }

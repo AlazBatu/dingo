@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::rules::Rules;
 use crate::turn::{Masker, Refusal, Turn, Unmasker};
 use crate::vault::Vault;
-use crate::{csv, files, xlsx, Error, Result};
+use crate::xlsx::{self, Notes};
+use crate::{csv, files, Error, Result};
 
 /// The name of the rules file, which is never copied.
 pub const RULES_FILE: &str = "dingo-mask.toml";
@@ -33,6 +34,8 @@ pub struct Report {
     pub left_out: Vec<String>,
     /// Where no rule says what the cells are. They were hidden.
     pub unruled: Vec<(String, String)>,
+    /// What the copy of a workbook does not have, because it cannot be masked.
+    pub dropped: Vec<(String, String)>,
     /// Replaced values by kind.
     pub replaced: BTreeMap<String, u64>,
     /// Values that come back in another spelling, because one pseudonym stands for all of them.
@@ -75,7 +78,7 @@ pub fn mask(
                 &bytes,
                 &file.parts,
                 rules,
-                &mut BTreeSet::new(),
+                &mut Notes::default(),
             );
         }
     }
@@ -93,9 +96,9 @@ pub fn mask(
         let parts = turned_parts(&mut masker, &file.parts);
         let shown = parts.join("/");
         masker.counts = Default::default();
-        let mut unruled = BTreeSet::new();
+        let mut notes = Notes::default();
         let turned = read(&file.path)
-            .and_then(|bytes| turn_file(&mut masker, &bytes, &file.parts, rules, &mut unruled));
+            .and_then(|bytes| turn_file(&mut masker, &bytes, &file.parts, rules, &mut notes));
         masker.vault.save()?;
         let written = turned.and_then(|bytes| write(target, &parts, &bytes, &mut taken));
         if let Err(Refusal(why)) = written {
@@ -104,8 +107,11 @@ pub fn mask(
         }
         report.written += 1;
         report.free_text += usize::from(matches!(Kind::of(&file.parts), Some(Kind::Text)));
-        for place in unruled {
+        for place in notes.unruled {
             report.unruled.push((shown.clone(), place));
+        }
+        for what in notes.dropped {
+            report.dropped.push((shown.clone(), what));
         }
         for (label, count) in std::mem::take(&mut masker.counts.replaced) {
             *report.replaced.entry(label).or_default() += count;
@@ -126,8 +132,10 @@ pub fn unmask(
 ) -> Result<Report> {
     check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
-    let mut report = Report::default();
-    report.left_out = walk.left_out.iter().map(|parts| parts.join("/")).collect();
+    let mut report = Report {
+        left_out: walk.left_out.iter().map(|parts| parts.join("/")).collect(),
+        ..Report::default()
+    };
     let mut unmasker = Unmasker::new(vault);
     let mut taken = BTreeSet::new();
     for file in &walk.files {
@@ -136,7 +144,9 @@ pub fn unmask(
             .map(|part| file_name(part))
             .collect();
         let written = read(&file.path)
-            .and_then(|bytes| turn_file(&mut unmasker, &bytes, &parts, rules, &mut BTreeSet::new()))
+            .and_then(|bytes| {
+                turn_file(&mut unmasker, &bytes, &parts, rules, &mut Notes::default())
+            })
             .and_then(|bytes| write(target, &parts, &bytes, &mut taken));
         match written {
             Ok(()) => report.written += 1,
@@ -175,12 +185,12 @@ fn turn_file(
     bytes: &[u8],
     parts: &[String],
     rules: &Rules,
-    unruled: &mut BTreeSet<String>,
+    notes: &mut Notes,
 ) -> Result<Vec<u8>, Refusal> {
     let path = parts.join("/");
     let kind = Kind::of(parts).ok_or(Refusal::new("it is not a csv, xlsx, txt or md file"))?;
     if matches!(kind, Kind::Xlsx) {
-        return xlsx::turn(turn, bytes, &path, rules, unruled);
+        return xlsx::turn(turn, bytes, &path, rules, notes);
     }
     let text = std::str::from_utf8(bytes)
         .ok()
@@ -191,7 +201,7 @@ fn turn_file(
         None => ("", text),
     };
     let turned = match kind {
-        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), unruled)?,
+        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), &mut notes.unruled)?,
         _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
     };
     Ok(format!("{mark}{turned}").into_bytes())
@@ -313,7 +323,7 @@ impl Walk {
             let readable = name.to_str().map(str::to_owned);
             let is_text = readable.is_some();
             let name = readable.unwrap_or_else(|| "(a name that is no text)".to_owned());
-            let parts = [parts, &[name.clone()]].concat();
+            let parts = [parts, std::slice::from_ref(&name)].concat();
             let kind = entry.file_type()?;
             let skipped = name.starts_with(['.', '~']) || name == RULES_FILE;
             if skipped || !is_text || kind.is_symlink() {
