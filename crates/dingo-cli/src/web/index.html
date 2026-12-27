@@ -1822,7 +1822,7 @@
               <div id="room-members" class="room-line"></div>
               <div id="room-state" role="status"></div>
             </div>
-            <div id="room-log" role="log" aria-label="Room messages"></div>
+            <div id="room-log" role="log" aria-label="Room messages"><div id="room-lines"></div></div>
             <form id="room-compose" class="room-width">
               <button type="button" id="room-reply" hidden></button>
               <div id="room-mentions" role="listbox" aria-label="Mention a room member" hidden></div>
@@ -2467,7 +2467,6 @@
       searchSeq: 0,
       searchTimer: null,
       evFilter: 'all',
-      followLive: true,
       queueOpen: true,
       expandedParents: {},
       events: [],
@@ -3351,6 +3350,79 @@
     }
 
     /* -------------------------------------------------------------------
+       The end of a chat
+       Whoever reads the end stays there, however the chat or the room for it
+       changes size. Whoever has scrolled up keeps the text under their eyes.
+       The observer runs between layout and paint, so no frame shows a gap.
+       Nothing else in this file scrolls a chat after it draws.
+       ------------------------------------------------------------------- */
+    function keepEnd(scroller, left) {
+      var atEnd = true, top = 0, held = null;
+      function gap() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight; }
+      function setAtEnd(on) {
+        if (on === atEnd) return;
+        atEnd = on;
+        if (left) left(!on);
+      }
+      /* The first piece of text in view, for a reader who has scrolled up. */
+      function hold() {
+        held = null;
+        if (atEnd) return;
+        var box = scroller.getBoundingClientRect();
+        for (var y = box.top + 8; y < box.bottom && !held; y += 24) {
+          var hit = document.elementFromPoint(box.left + box.width / 2, y);
+          if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) held = { node: hit, at: hit.getBoundingClientRect().top };
+        }
+      }
+      function settle() {
+        if (!scroller.clientHeight) return;
+        if (scroller.scrollHeight <= scroller.clientHeight) setAtEnd(true);
+        if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+        else if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - held.at;
+        top = scroller.scrollTop;
+      }
+      function stay() {
+        top = scroller.scrollTop;
+        setAtEnd(gap() <= 4);
+        hold();
+      }
+      scroller.addEventListener('scroll', function () {
+        if (!scroller.clientHeight) return;
+        var was = top;
+        top = scroller.scrollTop;
+        /* New text under the end is no scrolling: only the way up lets go of it. */
+        if (gap() <= 4 || top > was && gap() < 48) setAtEnd(true);
+        else if (top < was) setAtEnd(false);
+        hold();
+      }, { passive: true });
+      /* What somebody opens by hand unfolds below the pointer instead of pushing it away. */
+      scroller.addEventListener('click', function (e) {
+        var head = e.target.closest('summary, [aria-expanded="false"]');
+        if (!head || head.tagName === 'SUMMARY' && head.parentNode.open) return;
+        setAtEnd(false);
+        hold();
+      }, true);
+      var sizes = new ResizeObserver(settle);
+      [scroller].concat(Array.from(scroller.children)).forEach(function (n) { sizes.observe(n); });
+      return { go: function () { setAtEnd(true); settle(); }, stay: stay };
+    }
+    var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
+      document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
+    });
+    var sideEnd = keepEnd(document.getElementById('subagent-chat-scroll'));
+    var roomEnd = keepEnd(document.getElementById('room-log'));
+
+    /* A message box is as tall as its text. The card keeps its height while the text is measured,
+       so the chat above it never changes size for a moment. */
+    function growBox(ta) {
+      var card = ta.closest('.composer-card');
+      card.style.minHeight = card.offsetHeight + 'px';
+      ta.style.height = 'auto';
+      ta.style.height = ta.scrollHeight ? Math.min(ta.scrollHeight, 220) + 'px' : '';
+      card.style.minHeight = '';
+    }
+
+    /* -------------------------------------------------------------------
        Persistent message queue
        Each message keeps an id and a delivery state across reloads. While
        the selected run is busy, Enter queues instead of POSTing, so the
@@ -3463,7 +3535,7 @@
       if (inp.value) { toast('Save your current draft before editing', 'error'); return; }
       removeQueueItem(dest, item.id);
       inp.value = item.text;
-      inp.style.height = 'auto';
+      growBox(inp);
       inp.focus();
       renderQueue();
       setComposerMode();
@@ -4780,7 +4852,7 @@
       var host = document.getElementById('run-decisions');
       var mine = state.decisions.filter(function (d) { return d.run_id === state.selectedId; });
       host.hidden = !mine.length;
-      var changed = redraw(host, JSON.stringify([state.selectedId, mine.map(function (d) { return [d.id, d.status]; })]), function () {
+      redraw(host, JSON.stringify([state.selectedId, mine.map(function (d) { return [d.id, d.status]; })]), function () {
         var asked = mine.filter(function (d) { return d.kind === 'question'; }).map(function (d) { return buildQuestion(d, 'chat'); });
         var made = mine.filter(function (d) { return d.kind === 'assumption'; });
         if (!made.length) return asked;
@@ -4789,7 +4861,6 @@
         made.forEach(function (d) { group.append(buildAssumption(d, 'chat')); });
         return asked.concat(group);
       });
-      if (changed && !host.hidden && state.followLive && state.activeTab === 'chat') jumpToLatest();
     }
 
     /* A dev server or another command that outlives the message it was started for. */
@@ -5107,7 +5178,7 @@
       var host = document.getElementById('run-files');
       var which = data(filesState), shown = which.slice(0, 5);
       host.hidden = !shown.length;
-      var changed = redraw(host, JSON.stringify([filesState.runId, which.map(function (f) { return [f.path, f.made]; })]), function () {
+      redraw(host, JSON.stringify([filesState.runId, which.map(function (f) { return [f.path, f.made]; })]), function () {
         var out = shown.map(function (f) {
           var b = plainButton('btn-secondary', '', function () { showFile(f.path); });
           b.append(icon('file'), el('span', '', folderName(f.path)));
@@ -5117,7 +5188,6 @@
         if (which.length > shown.length) out.push(plainButton('quiet-btn', (which.length - shown.length) + ' more', function () { leaveFile(listFiles); }));
         return out;
       });
-      if (changed && shown.length && state.followLive && state.activeTab === 'chat') jumpToLatest();
       function data(from) {
         var mode = featureValue('files', 'in_chat', 'made');
         /* Source code has the diff. Here are the results a person opens. */
@@ -7158,7 +7228,7 @@
         var editor = document.getElementById('main-input');
         drafts.set(state.selectedId, editor.value);
         editor.value = drafts.get(runId) || '';
-        editor.style.height = 'auto';
+        growBox(editor);
         closeSlashPopup();
         while (popovers.length) closePopover(false);
         state.draftRoute = null;
@@ -7225,7 +7295,7 @@
         loadBacklogRail();
         state.diffLoaded = false;
         state.revealFile = null;
-        setFollowLive(true);
+        chatEnd.go();
       }
 
       var cur = getRun(runId);
@@ -7447,7 +7517,7 @@
       }
       renderRunDecisions();
       renderFilterNote();
-      renderTimeline(document.getElementById('timeline'), state.events, state.evFilter, document.getElementById('chat-scroll'), state.followLive);
+      renderTimeline(document.getElementById('timeline'), state.events, state.evFilter);
       rememberFeatures();
       loadFiles(false);
       linkFiles();
@@ -7613,16 +7683,11 @@
         container.hidden = false;
       }
       container.appendChild(note);
-      var scrollEl = document.getElementById('chat-scroll');
-      if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+      chatEnd.go();
     }
 
     /* Expanded activity groups and steps survive re-renders (key = container + seq). */
     var openKeys = {};
-
-    function isNearBottom(scrollEl) {
-      return scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 48;
-    }
 
     var TOOL_OUTPUT_LIMIT = 16384;
     var TOOL_OUTPUT_HEAD = 8192;
@@ -7918,8 +7983,6 @@
         fillThought(target, node.full.slice(0, n));
         fold.classList.toggle('long', target.scrollHeight > 104);
         fold.scrollTop = fold.scrollHeight;
-        var sc = node.closest('.pane-scroll');
-        if (sc && (sc.id !== 'chat-scroll' || state.followLive) && sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160) sc.scrollTop = sc.scrollHeight;
       }
       if (document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) { show(node.full.length); return; }
       var stepSize = Math.max(3, Math.ceil((node.full.length - node.shown) / 20));
@@ -9237,19 +9300,15 @@
       ].join('~');
     }
 
-    function renderTimeline(container, events, filter, scrollEl, autoFollow) {
+    function renderTimeline(container, events, filter) {
       var main = container.id === 'timeline';
       var cur = getRun(main ? state.selectedId : state.mapSelectedId);
       var childRuns = cur ? state.runs.filter(function (r) { return r.parent_run_id === cur.id; }) : [];
       events = withOutgoing(cur, events);
       var sig = transcriptSignature(container, events, filter, cur, childRuns);
-      if (container.__sig === sig) {
-        if (scrollEl && autoFollow) scrollEl.scrollTop = scrollEl.scrollHeight;
-        return;
-      }
+      if (container.__sig === sig) return;
       if (container.runId !== (cur && cur.id)) { container.replaceChildren(); container.units = {}; container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
-      var prevScroll = scrollEl ? scrollEl.scrollTop : 0;
       var runActive = !!(cur && ACTIVE_STATUSES[cur.status]);
       var family = cur ? getFamilyForRun(cur.id) : null;
       var units = [];
@@ -9651,10 +9710,6 @@
       reconcile(container, units);
       paintTurnTime(container, cur, events);
       container.__sig = sig;
-      if (scrollEl) {
-        if (autoFollow) scrollEl.scrollTop = scrollEl.scrollHeight;
-        else scrollEl.scrollTop = prevScroll;
-      }
     }
 
     /* Messages Dingo writes into the transcript for the agent, told to a person. */
@@ -11621,8 +11676,7 @@
       inp.value = learnPrompt(rawArgs);
       setActiveTab('chat');
       inp.focus();
-      inp.style.height = 'auto';
-      inp.style.height = Math.min(inp.scrollHeight, 220) + 'px';
+      growBox(inp);
       if (typeof updateSoulIndicator === 'function') updateSoulIndicator();
       if (typeof setComposerMode === 'function') setComposerMode();
       closeSlashPopup();
@@ -11634,7 +11688,7 @@
       var inp = document.getElementById('main-input');
       if (inp) {
         inp.value = '';
-        inp.style.height = 'auto';
+        growBox(inp);
         inp.focus();
       }
       if (typeof updateSoulIndicator === 'function') updateSoulIndicator();
@@ -13887,18 +13941,12 @@
         if (!reset && state.subEvents.length) evs = evs.filter(function(ev) { return ev.seq > state.subLastSeq; });
         if (!reset && !evs.length && state.subStatus === (getRun(id) || {}).status) return;
         state.subStatus = (getRun(id) || {}).status;
-        var scroll = document.getElementById('subagent-chat-scroll');
-        var follow = reset || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 24;
+        if (reset) sideEnd.go();
         state.subEvents = reset ? evs : state.subEvents.concat(evs);
         if (state.subEvents.length) {
           state.subLastSeq = state.subEvents[state.subEvents.length - 1].seq || state.subLastSeq;
         }
-        renderTimeline(
-          document.getElementById('subagent-timeline'),
-          state.subEvents,
-          'all',
-          scroll, follow
-        );
+        renderTimeline(document.getElementById('subagent-timeline'), state.subEvents, 'all');
       }).catch(function () {});
     }
 
@@ -14047,7 +14095,7 @@
               sendQueuedItem(runId, item);
             }
             if (state.selectedId === runId) {
-              setFollowLive(true);
+              chatEnd.go();
               loadEvents(true);
               loadDiff();
               loadDetails();
@@ -14622,8 +14670,7 @@
     function applyPromptHistoryValue(inp, value) {
       inp.value = value;
       inp.setSelectionRange(value.length, value.length);
-      inp.style.height = 'auto';
-      inp.style.height = Math.min(inp.scrollHeight, 220) + 'px';
+      growBox(inp);
       updateSoulIndicator();
       setComposerMode();
     }
@@ -14874,7 +14921,7 @@
 
       rememberSentPrompt(rawText);
       inp.value = '';
-      inp.style.height = 'auto';
+      growBox(inp);
       if (backlogState.selected.length) {
         backlogState.selected = [];
         renderBacklogRail();
@@ -14882,7 +14929,7 @@
       state.soulDismissedKey = '';
       updateSoulIndicator();
       if (destination) {
-        setFollowLive(true);
+        chatEnd.go();
         clearActiveQuotes();
         if (!noReview && !forAgent && takesMessagesWhileItWorks(destination)) addWhileItWorks(destination, text);
         else enqueueMessage(destination, text, noReview);
@@ -14963,7 +15010,6 @@
         function jump(entry) {
           closeModal();
           if (state.selectedId !== runId) return;
-          setFollowLive(false);
           if (viewportMatches(NARROW_RIGHT)) setPanel('right', false, true);
           if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
           setActiveTab('chat');
@@ -14974,6 +15020,7 @@
           target.tabIndex = -1;
           target.focus({preventScroll:true});
           target.scrollIntoView({block:'center'});
+          chatEnd.stay();
         }
         function update() {
           var query = input.value.trim().toLowerCase();
@@ -17755,7 +17802,8 @@
         .finally(function () { if (serial === roomSeq) roomFetching = false; });
     }
     function renderRoom(r) {
-      var log = roomEl('log'), follow = !currentRoom || log.scrollHeight - log.scrollTop - log.clientHeight < 90;
+      var log = roomEl('lines');
+      if (!currentRoom) roomEnd.go();
       currentRoom = r;
       roomEl('thread').hidden = false; roomEl('create').hidden = true;
       roomEl('title').textContent = r.name + (r.project ? ' · ' + r.project.split('/').pop() : '');
@@ -17805,7 +17853,6 @@
         }
         log.append(row);
       });
-      if (follow) log.scrollTop = log.scrollHeight;
     }
     function postRoom(payload) {
       if (roomBusy) return;
@@ -18037,7 +18084,6 @@
       if (tab === 'meetings') loadMeetings();
       if (tab === 'board') loadBoard();
       if (tab === 'diff') loadDiff();
-      if (tab === 'chat' && state.followLive) jumpToLatest();
       if (tab === 'checks') { loadDetails(); loadMaintenance(); loadRetrospective(); }
       if (tab === 'memory') loadMemory();
       if (tab === 'skills') { loadSkills(); loadSkillCandidates(true); if (skillsState.usageOpen) loadSkillUsage(); }
@@ -20801,29 +20847,12 @@
       renderFilterNote();
       renderRunHeader();
     }
-    function setFollowLive(on) {
-      state.followLive = on;
-      document.getElementById('jump-latest-btn').classList.toggle('visible', !on && !!state.selectedId);
-    }
-    function jumpToLatest() {
-      var sc = document.getElementById('chat-scroll');
-      sc.scrollTop = sc.scrollHeight;
-      setFollowLive(true);
-    }
-    document.getElementById('jump-latest-btn').addEventListener('click', jumpToLatest);
-    /* Scrolling up pauses live follow; returning to the bottom resumes it. */
-    document.getElementById('chat-scroll').addEventListener('scroll', function () {
-      var atBottom = isNearBottom(this);
-      if (atBottom !== state.followLive) setFollowLive(atBottom);
-    }, { passive: true });
+    document.getElementById('jump-latest-btn').addEventListener('click', function () { chatEnd.go(); });
 
     /* Composer grows with its content. */
     ['main-input', 'subagent-input'].forEach(function (id) {
       var ta = document.getElementById(id);
-      function grow() {
-        ta.style.height = 'auto';
-        ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-      }
+      function grow() { growBox(ta); }
       ta.addEventListener('input', grow);
       ta.addEventListener('keyup', function (e) { if (e.key === 'Enter') grow(); });
     });
@@ -21269,7 +21298,6 @@
                 badge: m.role === 'user' ? 'you' : packRoleLabel(m.role || 'msg'),
                 run: function () {
                   if (state.selectedId !== selectedRunId) return;
-                  setFollowLive(false);
                   if (viewportMatches(NARROW_RIGHT)) setPanel('right', false, true);
                   if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
                   setActiveTab('chat');
@@ -21280,6 +21308,7 @@
                   target.tabIndex = -1;
                   target.focus({ preventScroll: true });
                   target.scrollIntoView({ block: 'center' });
+                  chatEnd.stay();
                 }
               });
             });

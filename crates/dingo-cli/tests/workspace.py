@@ -5630,8 +5630,127 @@ Keep everything else in these files as it is, then check the result."""], follow
     assert not problems, problems
 
 
+def test_chat_stays_at_the_end():
+    """Whoever reads the end of a chat stays there, whoever has scrolled up is not moved."""
+    was, status = list(events), runs[1]["status"]
+    problems, more = [], []
+    where = """id => { const s = document.getElementById(id);
+        return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
+    # Every frame is measured as it is painted: a fresh observer reports last before the paint.
+    watch = """id => { const s = document.getElementById(id), gaps = window.gaps = [];
+        const seen = new ResizeObserver(() => gaps.push(Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)));
+        (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1360, "height": 700})
+        page.set_default_timeout(4000)
+        page.on("pageerror", lambda e: problems.append(str(e)))
+        page.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
+        page.route("**/*", respond)
+        page.route("**/zephyr/files", lambda route: route.fulfill(json=dict(files=run_files + more, more=0)))
+        runs[1]["status"] = "completed"
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.wait_for_timeout(300)
+        box, image = page.locator("#main-input"), dict(name="a.png", mimeType="image/png", buffer=b"\x89PNG\r\n\x1a\n0000")
+        paste = "document.execCommand('insertText', false, 'a pasted line\\n'.repeat(5))"
+
+        def result_line():
+            more[:] = [dict(path="/work/dingo/shot.png", shown="shot.png", made=True, modified_ms=NOW, size=9, kind="image")]
+            page.evaluate("document.getElementById('run-files').__sig = null")
+            runs[1]["updated_at_ms"] += 1
+            refresh(page)
+            expect(page.locator("#run-proof summary")).to_be_visible()
+
+        def answer():
+            events.append(dict(seq=events[-1]["seq"] + 1, role="alpha", created_at_ms=NOW,
+                               event=dict(type="text_delta", text="One more paragraph.\n\n" * 6)))
+            runs[1]["updated_at_ms"] += 1
+            refresh(page)
+            expect(page.locator("#timeline")).to_contain_text("One more paragraph.")
+
+        steps = [
+            ("letters", lambda: box.press_sequentially("many letters in a row")),
+            ("new lines", lambda: [box.press("Shift+Enter") for _ in range(3)]),
+            ("a letter in a tall box", lambda: box.press_sequentially("x")),
+            ("a pasted text", lambda: page.evaluate(paste)),
+            ("a letter after that", lambda: box.press_sequentially("y")),
+            ("a picture", lambda: (page.set_input_files("#image-file", image), expect(page.locator("#composer-attachments")).to_be_visible())),
+            ("the picture removed", lambda: page.locator("#composer-attachments button[aria-label^=Remove]").first.click()),
+            ("the result line", result_line),
+            ("an answer", answer),
+            ("an empty box", lambda: box.fill("")),
+        ]
+        box.focus()
+        page.evaluate(watch, "chat-scroll")
+        lost = {}
+        for name, step in steps:
+            page.evaluate("gaps.length = 0")
+            step()
+            page.wait_for_timeout(120)
+            gap = page.evaluate("Math.max(...gaps)")
+            if gap > 1:
+                lost[name] = gap
+        assert not lost, f"the end of the chat was out of sight, in pixels: {lost}"
+
+        # Scrolled up by little or by much: the text under the eye stays where it is.
+        for up in (30, 400):
+            page.evaluate("document.getElementById('chat-scroll').scrollTop = 1e6")
+            page.wait_for_timeout(60)
+            page.mouse.move(600, 300)
+            page.mouse.wheel(0, -up)
+            page.wait_for_timeout(200)
+            top, gap = page.evaluate(where, "chat-scroll")
+            assert gap > 4, gap
+            for name, step in steps[:-3] + steps[-2:]:
+                step()
+                page.wait_for_timeout(60)
+                assert page.evaluate(where, "chat-scroll")[0] == top, f"{name} moved the reader"
+            expect(page.locator("#jump-latest-btn")).to_be_visible()
+        # What grows above the reader does not push the text away either.
+        line = page.evaluate_handle("""() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
+            return [...document.querySelectorAll('#timeline .msg-body p')].find(n => n.getBoundingClientRect().top > s.top + 20); }""")
+        before = line.evaluate("n => n.getBoundingClientRect().top")
+        page.evaluate("document.querySelector('#timeline .msg-user .bubble').style.paddingBottom = '90px'")
+        page.wait_for_timeout(60)
+        assert abs(line.evaluate("n => n.getBoundingClientRect().top") - before) <= 1
+        page.click("#jump-latest-btn")
+        page.wait_for_timeout(60)
+        assert page.evaluate(where, "chat-scroll")[1] <= 1
+        expect(page.locator("#jump-latest-btn")).to_be_hidden()
+
+        # A step that somebody opens stays under the pointer.
+        head = page.locator("#timeline .row-head[aria-expanded=false]:visible").last
+        head.scroll_into_view_if_needed()
+        at = head.bounding_box()["y"]
+        head.click()
+        page.wait_for_timeout(450)
+        opened = page.locator("#timeline .row-head[aria-expanded=true]:visible").last
+        assert abs(opened.bounding_box()["y"] - at) <= 1
+
+        # The same rule for the side agent.
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-agent")
+        side = page.locator("#subagent-input")
+        expect(page.locator("#subagent-timeline .msg").first).to_be_visible()
+        page.wait_for_timeout(200)
+        side.focus()
+        page.evaluate(watch, "subagent-chat-scroll")
+        for _ in range(4):
+            side.press("Shift+Enter")
+        side.press_sequentially("abc")
+        page.wait_for_timeout(100)
+        gaps = page.evaluate("gaps")
+        assert max(gaps) <= 1, f"side agent: {gaps}"
+        browser.close()
+    events[:] = was
+    runs[1]["status"] = status
+    assert not problems, problems
+
+
 if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
     test_diff_notes()
+    test_chat_stays_at_the_end()
     test_workspace()
