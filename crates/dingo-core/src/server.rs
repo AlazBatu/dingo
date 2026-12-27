@@ -4399,23 +4399,41 @@ fn spawn_follow_run(
         Arc::new(AtomicBool::new(false)),
         config.defaults.effective_max_concurrent_runs(),
     )?;
-    start_follow(
-        data_dir, broker, &store, run, config, guard, prompt, no_review,
-    )
+    prepare_follow(
+        data_dir, broker, store, run, config, guard, prompt, no_review,
+    )?
+    .start(None);
+    Ok(())
 }
 
-/// Starts the next turn of `run`, which `guard` has reserved.
+/// A provider, and the model and effort to ask it for.
+type Backend = (ProviderId, Option<String>, Option<EffortLevel>);
+
+/// A turn that has all it needs, so that nothing but the turn itself can fail any more.
+struct NextTurn {
+    data_dir: PathBuf,
+    broker: Arc<Mutex<Broker>>,
+    store: SqliteStore,
+    run_id: String,
+    agent: Backend,
+    watchdog: Option<Backend>,
+    timeouts: crate::config::TimeoutsConfig,
+    options: ContinueOptions,
+    guard: ActiveRunGuard,
+}
+
+/// Prepares the next turn of `run`, which `guard` has reserved.
 #[allow(clippy::too_many_arguments)]
-fn start_follow(
+fn prepare_follow(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
-    store: &SqliteStore,
+    store: SqliteStore,
     run: RunRecord,
     config: ProjectConfig,
     guard: ActiveRunGuard,
     prompt: String,
     no_review: bool,
-) -> Result<(), String> {
+) -> Result<NextTurn, String> {
     let cancel_flag = Arc::clone(&guard.cancel_flag);
     let mut policy = load_role_permission_policy(&run.project_root, data_dir, &run.role_name);
     let role_limit = role_mode_limit(&run.project_root, &run.role_name);
@@ -4471,7 +4489,7 @@ fn start_follow(
     // A session id is only valid for the CLI that issued it, so compact the history into
     // `compacted_context`, drop the stale id and persist the new agent before continuing.
     if role_provider != run.provider {
-        switch_run_backend(store, &run.id, role_provider, None).map_err(|e| e.to_string())?;
+        switch_run_backend(&store, &run.id, role_provider, None).map_err(|e| e.to_string())?;
     }
 
     let approval_handler = make_approval_handler(
@@ -4501,39 +4519,53 @@ fn start_follow(
         approval_handler: Some(approval_handler),
     };
 
-    let run_id = run.id.clone();
-    let provider_kind = role_provider;
-    let thread_data_dir = data_dir.to_path_buf();
-    let thread_broker = Arc::clone(broker);
+    let watchdog = options
+        .watchdog
+        .map(|kind| (kind, watchdog_model, watchdog_effort));
+    Ok(NextTurn {
+        data_dir: data_dir.to_path_buf(),
+        broker: Arc::clone(broker),
+        store,
+        run_id: run.id,
+        agent: (role_provider, provider_model, provider_effort),
+        watchdog,
+        timeouts: config.timeouts,
+        options,
+        guard,
+    })
+}
 
-    thread::spawn(move || {
-        let _active_guard = guard;
-        let thread_store = match SqliteStore::open(&thread_data_dir.join("state.db")) {
-            Ok(s) => s,
-            Err(err) => {
-                if let Ok(mut b) = thread_broker.lock() {
-                    b.broadcast(&ServerMessage::Error {
-                        message: err.to_string(),
-                    });
-                }
-                return;
-            }
-        };
+impl NextTurn {
+    /// Starts it. `replaces` is the marker of the messages its own takes the place of: when it
+    /// ends before its message is in the conversation, they come back, and the receiver hears why.
+    fn start(self, replaces: Option<i64>) -> mpsc::Receiver<String> {
+        let (failed, failure) = mpsc::channel();
+        thread::spawn(move || self.run(replaces, &failed));
+        failure
+    }
 
-        let provider_adapter = crate::adapter::adapter_for_with_effort(
-            provider_kind,
-            provider_model.as_deref(),
-            provider_effort,
-            &config.timeouts,
-        );
-        let watchdog_adapter = options
-            .watchdog
-            .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
+    fn run(self, replaces: Option<i64>, failed: &mpsc::Sender<String>) {
+        let Self {
+            data_dir: thread_data_dir,
+            broker: thread_broker,
+            store: thread_store,
+            run_id,
+            agent: (kind, model, effort),
+            watchdog,
+            timeouts,
+            options,
+            guard,
+        } = self;
+        let provider =
+            crate::adapter::adapter_for_with_effort(kind, model.as_deref(), effort, &timeouts);
+        let watchdog = watchdog.map(|(kind, model, effort)| {
+            adapter_for_with_model_effort(kind, model.as_deref(), effort)
+        });
         let res = continue_run(
             &thread_store,
             &run_id,
-            provider_adapter.as_ref(),
-            watchdog_adapter.as_deref(),
+            provider.as_ref(),
+            watchdog.as_deref(),
             &options,
             &mut |progress| {
                 if let Ok(mut b) = thread_broker.lock() {
@@ -4545,7 +4577,21 @@ fn start_follow(
             },
         );
 
-        drop(_active_guard);
+        if let (Err(err), Some(marker)) = (&res, replaces) {
+            let back = thread_store
+                .get_run(&run_id)
+                .map_err(crate::engine::EngineError::from)
+                .and_then(|run| match run {
+                    Some(run) => crate::rewind::bring_back_unreplaced(&thread_store, &run, marker),
+                    None => Ok(false),
+                });
+            match back {
+                Ok(true) => _ = failed.send(told(err)),
+                Ok(false) => {}
+                Err(lost) => _ = failed.send(format!("{} {}", told(err), told(&lost))),
+            }
+        }
+        drop(guard);
 
         match res {
             Ok(updated) => {
@@ -4590,9 +4636,7 @@ fn start_follow(
                 );
             }
         }
-    });
-
-    Ok(())
+    }
 }
 
 fn execute_merge(
@@ -5329,8 +5373,12 @@ fn session_to_change(data_dir: &Path, run_id: &str) -> Result<(SqliteStore, RunR
     Ok((store, run))
 }
 
+/// How long the new message may take to get into the conversation before the answer goes out.
+const BEGIN_WAIT: Duration = Duration::from_secs(10);
+
 /// Everything that can refuse the request is asked before the turn is stopped, and again when
-/// nothing can change any more. When the new message cannot start, the old ones come back.
+/// nothing can change any more. The new turn is ready before anything is taken back, and when it
+/// ends before it has begun, the old messages come back.
 fn execute_take_back(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -5346,32 +5394,53 @@ fn execute_take_back(
         ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
 
     let guard = stop_and_reserve(data_dir, broker, &run.id)?;
-    let (_, run) = session_to_change(data_dir, &run.id)?;
-    let marker = find(&run)?
-        .take_back(&store, &run, ask.restore_files)
-        .map_err(|e| told(&e))?;
-    let kept = (!ask.restore_files).then_some(marker);
-    let Some(prompt) = ask.prompt.clone() else {
-        return Ok((run.id, kept));
+    let (own_store, run) = session_to_change(data_dir, &run.id)?;
+    let take_back = |run: &RunRecord| {
+        find(run)?
+            .take_back(&store, run, ask.restore_files)
+            .map_err(|e| told(&e))
     };
-    let (_, run) = session_to_change(data_dir, &run.id)?;
+    let kept = |marker: i64| (!ask.restore_files).then_some(marker);
+    let Some(prompt) = ask.prompt.clone() else {
+        let marker = take_back(&run)?;
+        return Ok((run.id, kept(marker)));
+    };
     let id = run.id.clone();
-    if let Err(why) = start_follow(
+    let turn = prepare_follow(
         data_dir,
         broker,
-        &store,
+        own_store,
         run,
         config,
         guard,
         prompt,
         ask.no_review,
-    ) {
-        if let (Some(marker), Some(run)) = (kept, store.get_run(&id).ok().flatten()) {
-            crate::rewind::bring_back(&store, &run, marker).map_err(|e| told(&e))?;
+    )?;
+    let (_, run) = session_to_change(data_dir, &id)?;
+    let marker = take_back(&run)?;
+    let failure = turn.start(Some(marker));
+    let deadline = Instant::now() + BEGIN_WAIT;
+    loop {
+        match failure.recv_timeout(Duration::from_millis(50)) {
+            Ok(why) => {
+                let files = match ask.restore_files {
+                    true => " Their file changes stay undone.",
+                    false => "",
+                };
+                return Err(format!(
+                    "The new message could not start, so the old ones are back.{files} {why}"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let since = store.list_events_after(&id, marker).unwrap_or_default();
+                if crate::rewind::is_replaced(&since, marker) || Instant::now() >= deadline {
+                    break;
+                }
+            }
         }
-        return Err(why);
     }
-    Ok((id, kept))
+    Ok((id, kept(marker)))
 }
 
 fn execute_bring_back(
@@ -7604,16 +7673,76 @@ mod tests {
         turn.join().unwrap();
         assert!(said());
 
-        // The new message cannot start: the old one is still there.
-        let gone = "UPDATE runs SET bot_id = 'nobody' WHERE id = 'lead'";
-        rusqlite::Connection::open(dir.join("state.db"))
-            .unwrap()
-            .execute(gone, [])
-            .unwrap();
-        ask(asked, Some("keep them")).unwrap_err();
-        assert!(said());
-        assert!(broker.lock().unwrap().active_runs.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whether the new turn cannot be prepared or ends before its message is in the chat, and
+    /// whether or not the files were to be put back: the old messages are there.
+    #[test]
+    fn messages_are_not_lost_when_the_new_one_cannot_start() {
+        for (restore_files, ends_early) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (dir, store) = cut_off_pair();
+            let repo = dir.join("files");
+            fs::create_dir(&repo).unwrap();
+            init_test_repo(&repo);
+            let file = repo.join("report.txt");
+            fs::write(&file, "before").unwrap();
+            let run = store.get_run("child").unwrap().unwrap();
+            let writes = crate::rewind::Writes::UserCheckout;
+            // The prompt of the run is the first message.
+            let turn = crate::rewind::TurnRecorder::start(&store, &repo, &run.id, Some(2), writes);
+            let text = "delete the old reports".to_owned();
+            store
+                .append_event("child", 0, "user", &AgentEvent::TextDelta { text })
+                .unwrap();
+            let asked = store.list_events("child").unwrap().last().unwrap().seq;
+            fs::write(&file, "after").unwrap();
+            drop(turn.expect("record the turn"));
+            store.stop_waiting("child", StoppedBy::User).unwrap();
+
+            let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+            if ends_early {
+                // The lead works in a worktree that the subagent is not in.
+                let copy = dir.join("copy");
+                fs::create_dir(&copy).unwrap();
+                db.execute(
+                    "UPDATE runs SET worktree_path = ?1 WHERE id = 'lead'",
+                    [copy.display().to_string()],
+                )
+                .unwrap();
+            } else {
+                db.execute("UPDATE runs SET bot_id = 'nobody' WHERE id = 'child'", [])
+                    .unwrap();
+            }
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            let ask = TakeBack {
+                run_id: "child".to_owned(),
+                before_seq: asked,
+                seen_seq: asked,
+                own: Vec::new(),
+                restore_files,
+                prompt: Some("keep them".to_owned()),
+                no_review: true,
+            };
+            let case = format!("files: {restore_files}, early end: {ends_early}");
+            let err = execute_take_back(&dir, &broker, &ask).expect_err(&case);
+            assert_eq!(
+                err.contains("stay undone"),
+                restore_files && ends_early,
+                "{err}"
+            );
+            let (_, active) = crate::engine::active_transcript(store.list_events("child").unwrap());
+            assert!(active.iter().any(|e| e.seq == asked), "{case}: {err}");
+            let run = store.get_run("child").unwrap().unwrap();
+            assert_eq!(run.session_id.as_deref(), Some("session-child"), "{case}");
+            // Nothing was touched when the turn could not even be prepared.
+            let left = fs::read_to_string(&file).unwrap();
+            let undone = restore_files && ends_early;
+            assert_eq!(left, if undone { "before" } else { "after" }, "{case}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

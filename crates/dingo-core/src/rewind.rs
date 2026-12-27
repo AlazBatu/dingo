@@ -271,27 +271,8 @@ impl Messages {
 
     /// What was said before them, for an agent that starts afresh.
     fn context(&self, run: &RunRecord) -> String {
-        let mut context = String::new();
-        if self.before_seq < 0 {
-            return context;
-        }
-        if self.prompt {
-            let _ = writeln!(context, "user: {}", run.prompt);
-        }
-        for ev in self.active.iter().take_while(|e| e.seq < self.before_seq) {
-            if let AgentEvent::TextDelta { text } = &ev.event {
-                let _ = writeln!(context, "{}: {}", ev.role, text);
-            }
-        }
-        // Keep the most recent context within a bounded budget, without a model call.
-        if context.len() > 32000 {
-            let mut start = context.len() - 32000;
-            while !context.is_char_boundary(start) {
-                start += 1;
-            }
-            context.drain(..start);
-        }
-        context
+        let earlier = self.active.iter().take_while(|e| e.seq < self.before_seq);
+        what_was_said(run, self.prompt && self.before_seq >= 0, earlier)
     }
 
     /// The checkpoint of the turn they start with.
@@ -370,6 +351,32 @@ impl Messages {
     }
 }
 
+/// The conversation in words, for an agent that has no session to go on with. The most recent
+/// part is kept within a bounded budget, without a model call.
+fn what_was_said<'e>(
+    run: &RunRecord,
+    prompt: bool,
+    events: impl Iterator<Item = &'e StoredEvent>,
+) -> String {
+    let mut context = String::new();
+    if prompt {
+        let _ = writeln!(context, "user: {}", run.prompt);
+    }
+    for ev in events {
+        if let AgentEvent::TextDelta { text } = &ev.event {
+            let _ = writeln!(context, "{}: {}", ev.role, text);
+        }
+    }
+    if context.len() > 32000 {
+        let mut start = context.len() - 32000;
+        while !context.is_char_boundary(start) {
+            start += 1;
+        }
+        context.drain(..start);
+    }
+    context
+}
+
 /// The files that taking back the message `before_seq` can put back.
 pub fn files_to_put_back(
     store: &SqliteStore,
@@ -386,18 +393,59 @@ pub(crate) fn bring_back(
     run: &RunRecord,
     marker: i64,
 ) -> Result<(), EngineError> {
-    refuse_working_run(store, run)?;
     let events = store.list_events(&run.id)?;
-    let last_seq = events.last().map_or(-1, |e| e.seq);
-    let is_mark =
-        |e: &&StoredEvent| marked(e, TAKEN_BACK).is_some() || marked(e, BROUGHT_BACK).is_some();
-    let newest = events.iter().rev().find(is_mark).filter(|e| {
+    let files_kept = events.iter().any(|e| {
         e.seq == marker
             && matches!(&e.event, AgentEvent::Completed { summary: Some(s) } if s.ends_with("; files kept]"))
     });
-    let gone = || StoreError::InvalidData("These messages cannot be brought back any more.".into());
-    if newest.is_none() || !store.record_messages_back(&run.id, marker, last_seq)? {
-        return Err(gone().into());
+    if !files_kept {
+        return Err(cannot_come_back());
+    }
+    put_messages_back(store, run, marker, events)
+}
+
+/// The same when the message that replaces them did not get into the conversation, whatever
+/// became of the files. `false` when it did: then the undo stands.
+pub(crate) fn bring_back_unreplaced(
+    store: &SqliteStore,
+    run: &RunRecord,
+    marker: i64,
+) -> Result<bool, EngineError> {
+    let events = store.list_events(&run.id)?;
+    if is_replaced(&events, marker) {
+        return Ok(false);
+    }
+    put_messages_back(store, run, marker, events)?;
+    Ok(true)
+}
+
+/// Whether the user has said something since the undo that wrote `marker`.
+pub(crate) fn is_replaced(events: &[StoredEvent], marker: i64) -> bool {
+    events.iter().any(|e| e.seq > marker && user_message(e))
+}
+
+fn cannot_come_back() -> EngineError {
+    StoreError::InvalidData("These messages cannot be brought back any more.".into()).into()
+}
+
+fn put_messages_back(
+    store: &SqliteStore,
+    run: &RunRecord,
+    marker: i64,
+    events: Vec<StoredEvent>,
+) -> Result<(), EngineError> {
+    refuse_working_run(store, run)?;
+    let is_mark =
+        |e: &&StoredEvent| marked(e, TAKEN_BACK).is_some() || marked(e, BROUGHT_BACK).is_some();
+    if events.iter().rev().find(is_mark).map(|e| e.seq) != Some(marker) {
+        return Err(cannot_come_back());
+    }
+    let last_seq = events.last().map_or(-1, |e| e.seq);
+    let before = events.into_iter().take_while(|e| e.seq < marker).collect();
+    let (prompt, active) = active_transcript(before);
+    let digest = what_was_said(run, prompt && !run.prompt.is_empty(), active.iter());
+    if !store.record_messages_back(&run.id, marker, last_seq, &digest)? {
+        return Err(cannot_come_back());
     }
     store.stop_waiting(&run.id, StoppedBy::User)?;
     Ok(())
