@@ -359,6 +359,10 @@ impl Turn {
                 if !said.is_empty() && !is_run_cancelled() {
                     self.state.counted = Tokens::default();
                     self.state.calls.clear();
+                    // The next answer is a message of its own.
+                    emit(AgentEvent::TextDelta {
+                        text: "\n\n".to_owned(),
+                    });
                     let text = format!(
                         "The user wrote while you were working:\n{}\n\nGo on with your work, with this in mind.",
                         said.join("\n\n")

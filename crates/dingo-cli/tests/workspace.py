@@ -3585,6 +3585,42 @@ def decision(id, kind, body, status):
                 created_ms=NOW, resolved_ms=None, owner=dict(name="Vega", project_root="/work/dingo", can_try_both=True))
 
 
+def check_decided_news(page):
+    """A decision nobody has seen gives the menu a quiet sign beside the number, until it was on screen."""
+    news, number = page.locator("#decided-news"), page.locator("#count-waiting")
+    group = page.locator(".waiting-group").filter(has=page.locator('[data-decision="2"]'))
+    expect(group.locator("h2")).to_contain_text("Decided without asking you")
+    group.scroll_into_view_if_needed()
+    expect(news).to_be_hidden()
+    page.click("#tab-skills")
+    before = number.text_content()
+    found = dict(decided="Old entries are dropped", by="Hunter", found_by="Watchdog", work="x")
+    waiting_decisions.append(decision(5, "assumption", found, "assumed"))
+    refresh(page)
+    expect(news).to_be_visible()
+    expect(news).to_have_text("New: decided without asking you")
+    assert number.text_content() == before
+    # Plain gray: amber would say that something waits for an answer.
+    assert news.evaluate("""n => {
+        const was = getComputedStyle(n).backgroundColor;
+        n.style.background = 'var(--faint)';
+        const gray = getComputedStyle(n).backgroundColor;
+        n.style.background = '';
+        return was === gray;
+    }""")
+    page.click("#tab-waiting")
+    row = page.locator('#waiting-list .waiting-row[data-decision="5"]')
+    row.scroll_into_view_if_needed()
+    expect(row.locator("small")).to_contain_text("Hunter, ")
+    expect(news).to_be_hidden()
+    page.reload()
+    expect(page.locator(".run-title")).to_have_text("Zephyr")
+    expect(news).to_be_hidden()
+    waiting_decisions.pop()
+    refresh(page)
+    page.click("#tab-waiting")
+
+
 def check_decisions(page):
     get = page.locator
     number = get("#count-waiting")
@@ -3611,6 +3647,7 @@ def check_decisions(page):
     # What the agent already did does not count as waiting.
     expect(number).to_have_text(str(before + 1))
     page.click("#tab-waiting")
+    check_decided_news(page)
     card = get('#waiting-list .decision[data-decision="1"]')
     part = lambda id: card.locator(f'.part[data-part="{id}"]')
     expect(part("w")).to_have_class(re.compile(r"\bon\b"))

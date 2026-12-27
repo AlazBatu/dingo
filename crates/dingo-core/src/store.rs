@@ -17,6 +17,7 @@ use crate::engine::RunStatus;
 use crate::workspace::{MergePolicy, VerificationResult};
 
 pub mod board;
+pub(crate) mod decided;
 pub mod decisions;
 pub mod endpoints;
 pub mod ends;
