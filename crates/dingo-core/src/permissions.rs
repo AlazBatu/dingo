@@ -1,5 +1,6 @@
 //! Permission modes, deny/ask rule evaluation, and approval request structures.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use globset::GlobBuilder;
 
 use crate::actor::{ActorContext, Capability};
+use crate::web_fetch::{metadata_reason, reach_of_call, Reach};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -627,6 +629,15 @@ fn evaluate_permission_internal(
         }
     }
 
+    let leads_to = match tool_name {
+        "web_fetch" => reach_of_call(input),
+        _ => Reach::Public,
+    };
+    if leads_to == Reach::Metadata {
+        let url = input["url"].as_str().unwrap_or_default().trim();
+        return PermissionDecision::Deny(format!("{url}: {}", metadata_reason()));
+    }
+
     if tool_name == "bash" {
         if let Some(cmd) = input.get("command").and_then(Value::as_str) {
             let analysis = analyze_shell_command(cmd);
@@ -649,6 +660,11 @@ fn evaluate_permission_internal(
         PermissionMode::ReadOnly => {
             if listed && allowed_in_auto(policy, workspace_root, tool_name, input) {
                 PermissionDecision::Allow
+            } else if listed && leads_to == Reach::Local {
+                PermissionDecision::Deny(format!(
+                    "{} needs a yes of the user, and read-only permission mode does not ask",
+                    summarize_tool_call(tool_name, input)
+                ))
             } else {
                 PermissionDecision::Deny(format!(
                     "tool '{tool_name}' is blocked in read-only permission mode"
@@ -1198,11 +1214,15 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
             .and_then(Value::as_i64)
             .map(|id| format!("#{id}"))
             .unwrap_or_default(),
-        "web_fetch" => input
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        "web_fetch" => {
+            let url = input["url"].as_str().unwrap_or("").trim();
+            // First, because a long address is cut.
+            match (reach_of_call(input), input["address"].as_str()) {
+                (Reach::Public, _) => url.to_owned(),
+                (_, None) => format!("on this computer or in the local network: {url}"),
+                (_, Some(ip)) => format!("{ip}, on this computer or in the local network: {url}"),
+            }
+        }
         "diagnostics" => input
             .get("path")
             .and_then(Value::as_str)
@@ -1508,9 +1528,13 @@ fn analyze_shell_recursive(command: &str, depth: usize, out: &mut ShellAnalysis)
             continue;
         }
         match parse_segment_commands(trimmed) {
-            Some((cmds, nested_scripts)) => {
-                out.commands.extend(cmds);
-                for script in nested_scripts {
+            Some(found) => {
+                out.commands.extend(found.commands);
+                if found.unreadable {
+                    out.has_unparseable_segment = true;
+                    out.unparseable_segments.push(trimmed.to_owned());
+                }
+                for script in found.scripts {
                     analyze_shell_recursive(&script, depth + 1, out);
                 }
             }
@@ -1998,7 +2022,39 @@ fn command_basename(raw_cmd: &str) -> String {
     basename
 }
 
-fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<String>)> {
+/// The commands of one segment: a wrapper such as `env` and the command it starts are two.
+#[derive(Debug, Default)]
+struct SegmentCommands {
+    commands: Vec<ParsedCommand>,
+    /// Scripts for another shell, as in `sh -c "..."`.
+    scripts: Vec<String>,
+    /// Something here may start another command than the ones listed.
+    unreadable: bool,
+}
+
+/// Whether the shell may turn this word into other words. The quotes are gone by now, so a quoted
+/// `$` counts as well.
+fn shell_may_expand(word: &str) -> bool {
+    word.contains(['$', '`', '*', '?', '[', '{'])
+}
+
+/// Whether `option` of the shell word `wrapper` takes the word after it as its value.
+fn takes_next_word(wrapper: &str, option: &str) -> bool {
+    if let Some(name) = option.strip_prefix("--") {
+        let names = ["output", "format"];
+        return wrapper == "time" && !name.is_empty() && names.iter().any(|n| n.starts_with(name));
+    }
+    let with_value: &[char] = match wrapper {
+        "exec" => &['a'],
+        "time" => &['o', 'f'],
+        _ => &[],
+    };
+    option
+        .find(with_value)
+        .is_some_and(|at| at + 1 == option.len())
+}
+
+fn parse_segment_commands(segment: &str) -> Option<SegmentCommands> {
     let (mut words, redirs) = split_segment_words_and_redirs(segment)?;
 
     // Strip trailing shell block closing braces.
@@ -2011,10 +2067,10 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
 
     if words.is_empty() {
         if redirs.is_empty() {
-            return Some((Vec::new(), Vec::new()));
+            return Some(SegmentCommands::default());
         }
-        return Some((
-            vec![ParsedCommand {
+        return Some(SegmentCommands {
+            commands: vec![ParsedCommand {
                 cmd: String::new(),
                 raw_cmd: String::new(),
                 flags: Vec::new(),
@@ -2023,12 +2079,11 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
                 redirections: redirs,
                 env_prefixed: false,
             }],
-            Vec::new(),
-        ));
+            ..SegmentCommands::default()
+        });
     }
 
-    let mut commands = Vec::new();
-    let mut nested_scripts = Vec::new();
+    let mut found = SegmentCommands::default();
     let mut idx = 0usize;
     let mut env_prefixed = false;
 
@@ -2054,7 +2109,14 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
             // Skip flags belonging to `command`/`exec`/`time` (e.g. `command -p rm ...`).
             if matches!(w, "command" | "exec" | "time") {
                 while idx < words.len() && words[idx].starts_with('-') && words[idx] != "--" {
+                    let option = words[idx].as_str();
+                    // The shell's own `time` knows only `-p`. The program can write a file.
+                    found.unreadable |= w == "time" && option != "-p";
                     idx += 1;
+                    if takes_next_word(w, option) {
+                        found.unreadable |= words.get(idx).is_some_and(|v| shell_may_expand(v));
+                        idx += 1;
+                    }
                 }
                 if idx < words.len() && words[idx] == "--" {
                     idx += 1;
@@ -2067,7 +2129,7 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
 
     if idx >= words.len() {
         if !redirs.is_empty() {
-            commands.push(ParsedCommand {
+            found.commands.push(ParsedCommand {
                 cmd: String::new(),
                 raw_cmd: String::new(),
                 flags: Vec::new(),
@@ -2077,22 +2139,17 @@ fn parse_segment_commands(segment: &str) -> Option<(Vec<ParsedCommand>, Vec<Stri
                 env_prefixed,
             });
         }
-        return Some((commands, nested_scripts));
+        return Some(found);
     }
 
-    build_command_chain(&words[idx..], &redirs, &mut commands, &mut nested_scripts);
-    if let Some(first) = commands.first_mut() {
+    build_command_chain(&words[idx..], &redirs, &mut found);
+    if let Some(first) = found.commands.first_mut() {
         first.env_prefixed = env_prefixed;
     }
-    Some((commands, nested_scripts))
+    Some(found)
 }
 
-fn build_command_chain(
-    tokens: &[String],
-    redirs: &[(String, String)],
-    out_cmds: &mut Vec<ParsedCommand>,
-    out_scripts: &mut Vec<String>,
-) {
+fn build_command_chain(tokens: &[String], redirs: &[(String, String)], out: &mut SegmentCommands) {
     if tokens.is_empty() {
         return;
     }
@@ -2105,7 +2162,7 @@ fn build_command_chain(
     ) && parsed.flags.iter().any(|f| f == "-c")
     {
         if let Some(script) = parsed.positionals.first() {
-            out_scripts.push(script.clone());
+            out.scripts.push(script.clone());
         }
     }
 
@@ -2117,7 +2174,7 @@ fn build_command_chain(
             .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
         {
             if let Some(script) = parsed.positionals.get(pos + 1) {
-                out_scripts.push(script.clone());
+                out.scripts.push(script.clone());
             }
         }
     }
@@ -2130,19 +2187,162 @@ fn build_command_chain(
         });
         if has_command_flag {
             if let Some(script) = script {
-                out_scripts.push(script.clone());
+                out.scripts.push(script.clone());
             }
         }
     }
 
+    if parsed.cmd == "env" {
+        out.commands.push(parsed);
+        let env = read_env_arguments(&tokens[1..]);
+        out.unreadable |= env.unreadable;
+        if let Some(folder) = env.folder {
+            let change = ["cd".to_owned(), "--".to_owned(), folder];
+            out.commands.push(build_parsed_command(&change, &[]));
+        }
+        let first = out.commands.len();
+        build_command_chain(&env.command, redirs, out);
+        if let Some(started) = out.commands.get_mut(first) {
+            started.env_prefixed = env.sets_variables;
+        }
+        return;
+    }
+
     let wrapper_next_idx = unwrap_prefix_command(&parsed.cmd, tokens);
-    out_cmds.push(parsed);
+    out.commands.push(parsed);
 
     if let Some(next_idx) = wrapper_next_idx {
         if next_idx < tokens.len() {
-            build_command_chain(&tokens[next_idx..], redirs, out_cmds, out_scripts);
+            build_command_chain(&tokens[next_idx..], redirs, out);
         }
     }
+}
+
+/// What `env` does with its arguments.
+#[derive(Debug, Default)]
+struct EnvArguments {
+    /// The command it starts, with the words that `-S` holds. Empty when it only lists variables.
+    command: Vec<String>,
+    /// `-C`: where the command starts.
+    folder: Option<String>,
+    /// It sets a variable or another search path, which can change what the command does.
+    sets_variables: bool,
+    /// `command` may not be the one that runs.
+    unreadable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvOption {
+    /// Needs no value of its own.
+    Flag,
+    /// The value does not matter here.
+    Value,
+    Folder,
+    SearchPath,
+    /// The value holds more arguments for `env`.
+    Split,
+}
+
+/// Reads the arguments of `env` as GNU and BSD do.
+fn read_env_arguments(args: &[String]) -> EnvArguments {
+    let mut found = EnvArguments::default();
+    let mut rest: VecDeque<String> = args.iter().cloned().collect();
+    while let Some(arg) = rest.pop_front() {
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') {
+            rest.push_front(arg);
+            break;
+        }
+        let Some((option, attached)) = env_option(&arg) else {
+            found.unreadable = true;
+            continue;
+        };
+        if option == EnvOption::Flag {
+            continue;
+        }
+        let Some(value) = attached.or_else(|| rest.pop_front()) else {
+            found.unreadable = true;
+            break;
+        };
+        found.unreadable |= option != EnvOption::Split && shell_may_expand(&value);
+        match option {
+            EnvOption::Flag | EnvOption::Value => {}
+            EnvOption::Folder => found.folder = Some(value),
+            EnvOption::SearchPath => found.sets_variables = true,
+            EnvOption::Split => {
+                let words = split_env_string(&value).unwrap_or_else(|| {
+                    found.unreadable = true;
+                    // Good enough to find a denied command.
+                    value.split_whitespace().map(str::to_owned).collect()
+                });
+                for word in words.into_iter().rev() {
+                    rest.push_front(word);
+                }
+            }
+        }
+    }
+    while rest.front().is_some_and(|word| is_env_assignment(word)) {
+        rest.pop_front();
+        found.sets_variables = true;
+    }
+    found.command = rest.into();
+    found
+}
+
+/// The option in `arg` and the value written in the same word. `None` for an unknown one.
+fn env_option(arg: &str) -> Option<(EnvOption, Option<String>)> {
+    const LONG: &[(&str, EnvOption)] = &[
+        ("argv0", EnvOption::Value),
+        ("block-signal", EnvOption::Flag),
+        ("chdir", EnvOption::Folder),
+        ("debug", EnvOption::Flag),
+        ("default-signal", EnvOption::Flag),
+        ("help", EnvOption::Flag),
+        ("ignore-environment", EnvOption::Flag),
+        ("ignore-signal", EnvOption::Flag),
+        ("list-signal-handling", EnvOption::Flag),
+        ("null", EnvOption::Flag),
+        ("split-string", EnvOption::Split),
+        ("unset", EnvOption::Value),
+        ("version", EnvOption::Flag),
+    ];
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (long, None),
+        };
+        // GNU takes the start of a name as long as only one option begins with it.
+        let mut matching = LONG.iter().filter(|(known, _)| known.starts_with(name));
+        return match (matching.next(), matching.next()) {
+            (Some((_, option)), None) => Some((*option, value)),
+            _ => None,
+        };
+    }
+    for (at, letter) in arg.char_indices().skip(1) {
+        let option = match letter {
+            'i' | '0' | 'v' => continue,
+            'a' | 'u' => EnvOption::Value,
+            'C' => EnvOption::Folder,
+            'P' => EnvOption::SearchPath,
+            'S' => EnvOption::Split,
+            _ => return None,
+        };
+        let value = &arg[at + 1..];
+        return Some((option, (!value.is_empty()).then(|| value.to_owned())));
+    }
+    Some((EnvOption::Flag, None))
+}
+
+/// The words in the value of `env -S`. `None` for what `env` replaces by rules of its own: escapes,
+/// variables and comments. A backtick or a `$` can also come from the shell.
+fn split_env_string(text: &str) -> Option<Vec<String>> {
+    let special = |c: char| matches!(c, '\\' | '$' | '`' | '#') || (c.is_control() && c != '\t');
+    if text.contains(special) {
+        return None;
+    }
+    shlex::split(text)
 }
 
 fn unwrap_prefix_command(cmd: &str, tokens: &[String]) -> Option<usize> {
@@ -2152,25 +2352,6 @@ fn unwrap_prefix_command(cmd: &str, tokens: &[String]) -> Option<usize> {
             .get(1)
             .filter(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
             .and_then(|_| (2 < tokens.len()).then_some(2)),
-        "env" => {
-            while i < tokens.len() {
-                let t = &tokens[i];
-                if t == "--" {
-                    i += 1;
-                    break;
-                }
-                if t == "-u" || t == "-C" || t == "-S" {
-                    i += 2;
-                    continue;
-                }
-                if t.starts_with('-') || is_env_assignment(t) {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            (i < tokens.len()).then_some(i)
-        }
         "sudo" => {
             while i < tokens.len() {
                 let t = &tokens[i];
@@ -2560,8 +2741,12 @@ fn raw_segment_matches_rule_fallback(
         .filter(|&c| c != '\'' && c != '"')
         .collect();
 
-    if let Some((cmds, _)) = parse_segment_commands(&stripped) {
-        if cmds.iter().any(|c| command_matches_rule(c, parsed_rule)) {
+    if let Some(found) = parse_segment_commands(&stripped) {
+        if found
+            .commands
+            .iter()
+            .any(|c| command_matches_rule(c, parsed_rule))
+        {
             return true;
         }
     }
@@ -2665,6 +2850,10 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
         return EffectClass::ExternalWrite;
     }
     if tool_name == "run_workflow" && !input["models"].is_null() {
+        return EffectClass::ExternalWrite;
+    }
+    // What answers there was not made for everyone, so the user decides.
+    if tool_name == "web_fetch" && reach_of_call(input) != Reach::Public {
         return EffectClass::ExternalWrite;
     }
     match tool_name {
@@ -5357,5 +5546,251 @@ mod tests {
             assert!(runs(command), "{command}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn auto_decision(command: &str) -> PermissionDecision {
+        let policy = PermissionPolicy::default();
+        let root = Path::new("/work/project");
+        evaluate_permission_in_workspace(&policy, root, "bash", &json!({ "command": command }))
+    }
+
+    /// `env` splits the value of `-S` into words and reads them as its own arguments.
+    #[test]
+    fn env_split_string_is_judged_by_the_command_inside() {
+        for command in [
+            "env -S 'git push'",
+            "env -S'git push'",
+            "env --split-string='git push'",
+            "env --split-string 'git push'",
+            "env --split 'git push'",
+            "env -iS 'git push'",
+            "env -ivS'git push'",
+            "env -i -S 'git push' origin main",
+            "env -S git push",
+            "env -S '-i A=1 git push'",
+            "env -S '-u ls git push'",
+            r#"env -S '-S "git push"'"#,
+            "env -S 'env -S \"git push\"'",
+            r#"env -S 'sh -c "git push"'"#,
+            r#"sh -c "env -S 'git push'""#,
+            "/usr/bin/env -S 'git push'",
+            "ls && env -S 'git push'",
+            "nohup env -S 'git push'",
+            "env -S '' git push",
+        ] {
+            let decision = auto_decision(command);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{command}");
+            let ask_rule = matches_ask_rule(
+                &PermissionPolicy::default(),
+                "bash",
+                &json!({ "command": command }),
+            );
+            assert!(ask_rule, "{command}");
+        }
+        for command in [
+            "env -S 'sudo ls'",
+            "env -S'sudo ls'",
+            "env --split-string='sudo ls'",
+            "env --split-string 'sudo ls'",
+            "env -iS 'sudo ls'",
+            r#"env -S '-S "sudo ls"'"#,
+            "env -S sudo ls",
+            "env -S 'cat .env'",
+            // Asked about because of the `$`, but what is certain is still denied.
+            "env -S 'sudo ls $HOME'",
+            "sudo env -S '$X'",
+        ] {
+            let decision = auto_decision(command);
+            assert!(matches!(decision, PermissionDecision::Deny(_)), "{command}");
+        }
+        for command in [
+            "env",
+            "env -i",
+            "env -u HOME",
+            "env -S 'git status'",
+            "env -iS 'ls -la' src",
+            "env -S 'A=1 git status'",
+            "env - ls",
+        ] {
+            assert_eq!(
+                auto_decision(command),
+                PermissionDecision::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_env_command_that_cannot_be_read_for_certain_asks() {
+        for command in [
+            r#"env -S "$CMD""#,
+            "env -S 'ls ${X}'",
+            r"env -S 'ls\_-la'",
+            r"env -S 'ls \c'",
+            "env -S 'ls # x'",
+            "env -S 'ls \"src'",
+            r#"env -S "$(cat command.txt)""#,
+            "env -S \"`cat command.txt`\"",
+            "env -S",
+            "env --nonsense ls",
+            "env -Z ls",
+        ] {
+            let decision = auto_decision(command);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{command}");
+        }
+    }
+
+    /// The value of an option looked like the command, so `ls` was judged and `git push` ran.
+    #[test]
+    fn the_value_of_a_wrapper_option_is_not_taken_for_the_command() {
+        for command in [
+            "env -P ls git push",
+            "env -iu ls git push",
+            "env --unset ls git push",
+            "env --chdir ls git push",
+            "env -a ls git push",
+            "env --argv0 ls git push",
+            "exec -a ls git push",
+            "exec -cla ls git push",
+            "time -o ls git push",
+            "time -f ls git push",
+            "time -ao ls git push",
+            "time --output ls git push",
+        ] {
+            let decision = auto_decision(command);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{command}");
+            let denied = command.replace("git push", "sudo ls");
+            let decision = auto_decision(&denied);
+            assert!(matches!(decision, PermissionDecision::Deny(_)), "{denied}");
+        }
+        for command in [
+            "exec -a name ls",
+            "exec -c ls",
+            "time -p ls",
+            "command -p ls",
+            "env -u HOME ls",
+            "env --unset=HOME ls",
+        ] {
+            assert_eq!(
+                auto_decision(command),
+                PermissionDecision::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_changes_the_folder_and_the_variables_of_its_command() {
+        for command in [
+            "env -C / touch x",
+            "env -C/ touch x",
+            "env --chdir=/ touch x",
+            "env -S '-C / touch x'",
+        ] {
+            let decision = auto_decision(command);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{command}");
+        }
+        assert_eq!(
+            auto_decision("env -C src touch x"),
+            PermissionDecision::Allow
+        );
+        for command in [
+            "env GIT_EXTERNAL_DIFF=./x git diff",
+            "env -S 'GIT_EXTERNAL_DIFF=./x git diff'",
+            "env -P ./bin git diff",
+        ] {
+            assert_eq!(
+                classify_shell_effect(command),
+                EffectClass::LocalWrite,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_fetch_asks_for_local_addresses_and_refuses_metadata() {
+        let auto = PermissionPolicy::default();
+        let full = PermissionPolicy {
+            never_asks: true,
+            ..PermissionPolicy::default()
+        };
+        let fetch = |policy: &PermissionPolicy, url: &str| {
+            evaluate_permission(policy, "web_fetch", &json!({ "url": url }))
+        };
+        for url in [
+            "http://127.0.0.1:3000/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://0.0.0.0/",
+            "http://10.1.2.3/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://169.254.1.1/",
+            "http://localhost:3000/",
+            "http://LOCALHOST./",
+            "http://api.localhost/",
+            "http://[::]/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:c0a8:101]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://user@127.0.0.1/",
+            " http://127.0.0.1/",
+        ] {
+            let decision = fetch(&auto, url);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{url}");
+        }
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[fd00:ec2::254]/",
+            "http://169.254.170.2/",
+            "http://100.100.100.200/",
+            "http://metadata.google.internal/",
+            "http://METADATA.google.internal./",
+        ] {
+            for policy in [&auto, &full] {
+                let decision = fetch(policy, url);
+                let PermissionDecision::Deny(reason) = decision else {
+                    panic!("{url}: {decision:?}");
+                };
+                assert!(reason.contains("metadata"), "{url}: {reason}");
+            }
+        }
+        for url in [
+            "https://example.com/",
+            "https://localhost.example.com/",
+            "http://8.8.8.8/",
+            "http://172.32.0.1/",
+            "http://[2606:4700::1111]/",
+            "http://[::ffff:8.8.8.8]/",
+        ] {
+            assert_eq!(fetch(&auto, url), PermissionDecision::Allow, "{url}");
+        }
+        // Read-only mode cannot ask, so it says why it refuses.
+        let read_only = PermissionPolicy {
+            mode: PermissionMode::ReadOnly,
+            allow: vec!["web_fetch".to_owned()],
+            ..PermissionPolicy::default()
+        };
+        let decision = fetch(&read_only, "http://localhost:3000/");
+        let PermissionDecision::Deny(reason) = decision else {
+            panic!("{decision:?}");
+        };
+        assert!(reason.contains("local network"), "{reason}");
+        assert_eq!(
+            fetch(&read_only, "https://example.com/"),
+            PermissionDecision::Allow
+        );
     }
 }
