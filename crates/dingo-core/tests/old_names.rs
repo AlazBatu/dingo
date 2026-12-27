@@ -7,7 +7,12 @@ const OLD: [&str; 4] = ["orchestrator", "worker", "planner", "reviewer"];
 
 /// Files that have to name them, and words of others that contain one.
 const MAY_KNOW: [&str; 2] = ["old_names.rs", "workspace.py"];
-const OF_OTHERS: [&str; 1] = ["planner_response"];
+const OF_OTHERS: [&str; 3] = [
+    "planner_response",
+    // Settings of Codex, which starts no run with a name it does not know.
+    "approvals_reviewer",
+    "approvalsreviewer",
+];
 
 fn look(dir: &Path, found: &mut Vec<String>) {
     for entry in fs::read_dir(dir).unwrap() {

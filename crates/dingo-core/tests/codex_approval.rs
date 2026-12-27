@@ -35,6 +35,7 @@ esac
 echo '{"id":2,"result":{"thread":{"id":"session-1"},"model":"test-model"}}'
 IFS= read -r msg; check "$msg" '"method":"turn/start"'
 check "$msg" '"threadId":"session-1"'
+check "$msg" '"approvalsReviewer":"user"'
 check "$msg" '"model":"test-model"'
 check "$msg" 'test prompt'
 case "$msg" in *"test rules"*) echo "instructions sent twice" >&2; exit 2 ;; esac

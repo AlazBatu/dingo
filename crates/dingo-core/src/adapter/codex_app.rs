@@ -125,7 +125,7 @@ impl Turn {
         }
         self.send(json!({"id":3,"method":"turn/start","params":{
             "threadId":self.thread,"cwd":self.cwd,"approvalPolicy":self.policy(),
-            "approvalsWatchdog":self.watchdog(),
+            "approvalsReviewer":self.watchdog(),
             "model":self.ask.model,"effort":self.ask.effort,"input":input
         }}))
     }
@@ -173,7 +173,7 @@ impl Turn {
                     Mode::Full => "danger-full-access",
                 };
                 let mut params = json!({"cwd":self.cwd,
-                    "approvalPolicy":self.policy(),"approvalsWatchdog":self.watchdog(),"model":self.ask.model,
+                    "approvalPolicy":self.policy(),"approvalsReviewer":self.watchdog(),"model":self.ask.model,
                     "developerInstructions":self.instructions});
                 // This older setting would replace the profile.
                 if !self.profile {
