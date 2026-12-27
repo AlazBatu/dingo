@@ -5904,6 +5904,22 @@ def test_chat_stays_at_the_end():
             refresh(page)
             expect(page.locator("#timeline")).to_contain_text("One more paragraph.")
 
+        def status_changes():
+            # One line leaves and another comes in the same frame: nobody has scrolled.
+            for now in ("running", "verifying", "completed", "running", "completed"):
+                runs[1].update(status=now, updated_at_ms=runs[1]["updated_at_ms"] + 1)
+                refresh(page)
+                page.wait_for_timeout(120)
+
+        def other_page():
+            # The browser opens the chat again where it was before the last lines came.
+            for button in ("#tab-waiting", "#tab-diff"):
+                page.click(button)
+                expect(page.locator("#pane-chat")).to_be_hidden()
+                status_changes()
+                to_chat(page)
+                page.wait_for_timeout(120)
+
         steps = [
             ("letters", lambda: box.press_sequentially("many letters in a row")),
             ("new lines", lambda: [box.press("Shift+Enter") for _ in range(3)]),
@@ -5914,6 +5930,8 @@ def test_chat_stays_at_the_end():
             ("the picture removed", lambda: page.locator("#composer-attachments button[aria-label^=Remove]").first.click()),
             ("the result line", result_line),
             ("an answer", answer),
+            ("the agent works and rests", status_changes),
+            ("another page and back", other_page),
             ("an empty box", lambda: box.fill("")),
         ]
         box.focus()
@@ -5937,7 +5955,7 @@ def test_chat_stays_at_the_end():
             page.wait_for_timeout(200)
             top, gap = page.evaluate(where, "chat-scroll")
             assert gap > 4, gap
-            for name, step in steps[:-3] + steps[-2:]:
+            for name, step in [s for s in steps if s[1] is not result_line]:
                 step()
                 page.wait_for_timeout(60)
                 assert page.evaluate(where, "chat-scroll")[0] == top, f"{name} moved the reader"
