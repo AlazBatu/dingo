@@ -39,11 +39,57 @@ static PLAIN: LazyLock<Roots> = LazyLock::new(|| {
     roots
 });
 
-static ALSO_NAMES: LazyLock<HashSet<&str>> =
-    LazyLock::new(|| words_in(include_str!("also_names.txt")).collect());
+/// Words as Turkish writes them, and folded for a text without the Turkish letters.
+struct List {
+    turkish: HashSet<&'static str>,
+    plain: HashSet<String>,
+}
 
-static PLACES: LazyLock<HashSet<&str>> =
-    LazyLock::new(|| words_in(include_str!("places.txt")).collect());
+static NAMES: LazyLock<List> = LazyLock::new(|| {
+    let names = words_in(include_str!("names.txt"));
+    List::new(names.map(|name| name.trim_end_matches('*')))
+});
+static FIRST_NAMES: LazyLock<List> = LazyLock::new(|| {
+    let names = words_in(include_str!("names.txt"));
+    List::new(names.filter_map(|name| name.strip_suffix('*')))
+});
+static PLACES: LazyLock<List> = LazyLock::new(|| List::new(words_in(include_str!("places.txt"))));
+
+impl List {
+    fn new(words: impl Iterator<Item = &'static str>) -> Self {
+        let turkish: HashSet<_> = words.collect();
+        Self {
+            plain: turkish.iter().map(|word| fold::loose(word)).collect(),
+            turkish,
+        }
+    }
+
+    fn has(&self, word: &str, letters: Letters) -> bool {
+        match letters {
+            Letters::Plain => self.plain.contains(&fold::loose(word)),
+            _ => small(word)
+                .iter()
+                .any(|word| self.turkish.contains(word.as_str())),
+        }
+    }
+
+    /// `after` says which endings count, as if they stood after it.
+    fn has_with_endings(&self, word: &str, after: After, letters: Letters) -> bool {
+        let words = match letters {
+            Letters::Plain => vec![fold::loose(word)],
+            _ => small(word),
+        };
+        words.iter().any(|word| {
+            let signs: Vec<char> = word.chars().collect();
+            let mut cuts = word.char_indices().map(|(at, _)| at).enumerate().skip(2);
+            self.has(word, letters)
+                || cuts.any(|(count, at)| {
+                    self.has(&word[..at], letters)
+                        && are_endings(&signs, count, after, false, letters)
+                })
+        })
+    }
+}
 
 fn words_in(list: &'static str) -> impl Iterator<Item = &'static str> {
     let lines = list.lines().filter(|line| !line.starts_with('#'));
@@ -163,39 +209,36 @@ pub fn is_root(word: &str) -> bool {
     small(word).iter().any(has)
 }
 
-/// Whether `word`, without endings, is an ordinary word and the name of many people.
-pub fn is_also_a_name(word: &str) -> bool {
-    small(word)
-        .iter()
-        .any(|word| ALSO_NAMES.contains(word.as_str()))
+/// Whether several people have `word`, without endings, as their name.
+pub fn is_a_name(word: &str, letters: Letters) -> bool {
+    NAMES.has(word, letters)
 }
 
-/// The same for a word that can have endings, such as `umuta`.
-pub fn starts_with_a_name(word: &str) -> bool {
-    has_with_endings(&ALSO_NAMES, word)
+/// Whether `word`, without endings, is a first name so common that it is asked about in small letters
+/// too.
+pub fn is_common_first_name(word: &str, letters: Letters) -> bool {
+    FIRST_NAMES.has(word, letters)
+}
+
+/// The same as [`is_a_name`] for a word that can have the ending of a case, such as `umuta`.
+pub fn starts_with_a_name(word: &str, letters: Letters) -> bool {
+    NAMES.has_with_endings(word, After::Name, letters)
 }
 
 /// Whether `word` is a place, a people or a religion that many texts name.
-pub fn is_place(word: &str) -> bool {
-    has_with_endings(&PLACES, word)
+pub fn is_place(word: &str, letters: Letters) -> bool {
+    PLACES.has_with_endings(word, After::Noun, letters)
 }
 
-fn has_with_endings(list: &HashSet<&str>, word: &str) -> bool {
-    small(word).iter().any(|word| {
-        let mut cuts = word.char_indices().map(|(at, _)| at).skip(2);
-        list.contains(word.as_str())
-            || cuts.any(|at| list.contains(&word[..at]) && adds_endings(word, &word[..at]))
-    })
-}
-
-/// Whether `long` is `short` with endings of a noun. Both are in small letters.
-pub fn adds_endings(long: &str, short: &str) -> bool {
+/// Whether `long` can be `short` with endings of a noun. Both are in small letters, and folded for
+/// [`Letters::Plain`]. It can be another word as well: `aliye` and `ali`.
+pub fn adds_endings(long: &str, short: &str, letters: Letters) -> bool {
     if short.is_empty() || !long.starts_with(short) {
         return false;
     }
     let signs: Vec<char> = long.chars().collect();
     let at = short.chars().count();
-    are_endings(&signs, at, After::Noun, false, Letters::Turkish)
+    are_endings(&signs, at, After::Noun, false, letters)
 }
 
 #[cfg(test)]
@@ -247,8 +290,8 @@ mod tests {
 
     #[test]
     fn an_ending_after_a_name_is_found() {
-        assert!(adds_endings("vestellden", "vestell"));
-        assert!(adds_endings("vestellin", "vestell"));
-        assert!(!adds_endings("vestellka", "vestell"));
+        assert!(adds_endings("vestellden", "vestell", Letters::Turkish));
+        assert!(adds_endings("vestellin", "vestell", Letters::Turkish));
+        assert!(!adds_endings("vestellka", "vestell", Letters::Turkish));
     }
 }

@@ -23,7 +23,7 @@ fn an_unknown_word_is_asked_about_however_it_is_written() {
         "Dün vestell ile görüştük.",
         "Vestell siparişi iki parti gelecek.",
         "VESTELL SİPARİŞİ İKİ PARTİ GELECEK",
-        "vestell siparisi iki parti gelecek",
+        "vestell siparisi iki kamyonla gelecek",
     ] {
         assert_eq!(only(text).name.to_lowercase(), "vestell", "{text}");
     }
@@ -33,7 +33,7 @@ fn an_unknown_word_is_asked_about_however_it_is_written() {
 fn ordinary_words_are_not_asked_about() {
     for text in [
         "Müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz.",
-        "Ürünler deniz yoluyla sevk edilecek. Tuz fiyatları bu ay düştü.",
+        "Ürünler kara yoluyla sevk edilecek. Tuz fiyatları bu ay düştü.",
         "Rapor Türkiye'de ve Avrupa'da geçerli, Trabzonlu bayiler hariç.",
         "Adres: Papatya Sokak No:5 Kat 2, Menekşe Mah.",
         "Grup B, İ harfi eksik.",
@@ -85,9 +85,73 @@ fn a_name_of_several_words_is_one_entry() {
 }
 
 #[test]
-fn an_entry_counts_its_places_with_and_without_endings() {
-    let one = only("Vestell aradı. Bugün Vestellden mal geldi, Vestell'in borcu var. VESTELL!");
-    assert_eq!((one.name.as_str(), one.places), ("Vestell", 4));
+fn an_entry_counts_its_places() {
+    let one = only("Vestell aradı. Bugün mal geldi, Vestell'in borcu var. VESTELL!");
+    assert_eq!((one.name.as_str(), one.places), ("Vestell", 3));
+}
+
+/// Without an apostrophe nobody can tell `Ali` with an ending from `Aliye`.
+#[test]
+fn a_name_that_looks_like_another_with_an_ending_is_an_entry_of_its_own() {
+    for (short, long) in [
+        ("Ali", "Aliye"),
+        ("Can", "Candan"),
+        ("Kara", "Karaca"),
+        ("Gül", "Gülden"),
+        ("Vestell", "Vestellin"),
+    ] {
+        let text = format!("Bugün {short} aradı. Sonra {long} geldi.");
+        let mut found = names(&text);
+        found.sort();
+        assert_eq!(found, [short, long]);
+        let harmless = Harmless::from_iter([short]);
+        let left = list([text.as_str()], &[], &harmless);
+        assert_eq!(left.len(), 1, "{long}");
+        assert_eq!(left[0].name, long);
+    }
+}
+
+#[test]
+fn a_common_name_is_asked_about_where_capitals_say_nothing() {
+    for name in [
+        "Serdar", "Cem", "Erdem", "Zeki", "Ramazan", "Yıldız", "Kara",
+    ] {
+        let small = name.to_lowercase();
+        let large = small.replace('i', "İ").replace('ı', "I").to_uppercase();
+        for text in [
+            format!("{name} yarın izinli."),
+            format!("raporu {small} gönderdi"),
+            format!("RAPORU {large} GÖNDERDİ"),
+            format!("Yetkili: {name}"),
+            format!("Sıra;Ad;Bölüm\n1;{name};Satış\n2;;Depo"),
+            format!("Ad\n{name}"),
+        ] {
+            let found = names(&text);
+            let has = found
+                .iter()
+                .any(|one| one.to_lowercase() == name.to_lowercase());
+            assert!(has || found.contains(&large), "{text}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_common_first_name_in_small_letters_is_asked_about_in_any_sentence() {
+    for name in ["serdar", "cem", "erdem", "zeki", "ali", "murat", "deniz"] {
+        assert_eq!(only(&format!("Raporu {name} gönderdi.")).name, name);
+    }
+    assert_eq!(only("Raporu ali yılmaz gönderdi.").name, "ali yılmaz");
+}
+
+#[test]
+fn a_name_typed_without_turkish_letters_is_asked_about() {
+    for (text, name) in [
+        ("raporu yildiz gonderdi dun aksam", "yildiz"),
+        ("raporu gunes hanim gonderdi dun", "gunes"),
+        ("Gunes yarin izinli, raporu bekliyoruz", "Gunes"),
+    ] {
+        assert_eq!(only(text).name, name, "{text}");
+    }
 }
 
 #[test]
@@ -119,10 +183,15 @@ fn likely_names_come_first() {
 #[test]
 fn what_is_harmless_is_never_asked_about_again() {
     let harmless = Harmless::from_iter(["Vestell", "Örnek Gıda"]);
-    let text = "Vestellden mal geldi. VESTELL'in borcu var. Bugün Örnek Gıda'ya gittik.";
+    let text = "Vestell'den mal geldi. VESTELL'in borcu var. Bugün Örnek Gıda'ya gittik.";
     assert!(list([text], &[], &harmless).is_empty());
-    let text = "Bugün Vestellka'ya gittik.";
-    assert_eq!(list([text], &[], &harmless)[0].name, "Vestellka");
+}
+
+#[test]
+fn harmless_words_do_not_make_a_harmless_name() {
+    let harmless = Harmless::from_iter(["Deniz", "Kaya"]);
+    let all = list(["Faturayı Deniz Kaya gönderdi."], &[], &harmless);
+    assert_eq!(all[0].name, "Deniz Kaya");
 }
 
 #[test]

@@ -41,6 +41,7 @@ Linked into the `dingo` binary and run in a process of its own. They read local 
 - **License:** Apache-2.0, Copyright 2018 Ahmet A. Akın, Mehmet D. Akın ([ahmetaa/zemberek-nlp](https://github.com/ahmetaa/zemberek-nlp), commit `62ed4bdf4484`). The text of the license is in `LICENSE-APACHE`.
 - **What is used:** `crates/dingo-mask/src/suspects/turkish.txt` is made from the lexicon files `master-dictionary.dict` and `non-tdk.dict` of the `morphology` module and is compiled into the program.
 - **Changes by Dingo (December 2026):** another format, without proper names, abbreviations and pronunciations. `make_list.py` beside it makes it again.
+- **Names:** `names.txt` beside it has the first names and family names that at least four citizens of Turkey have in [Wikidata](https://www.wikidata.org) (CC0 1.0), without the people themselves. `make_names.py` makes it again.
 
 ## Colors and computer load
 

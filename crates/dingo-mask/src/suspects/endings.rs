@@ -7,6 +7,8 @@
 /// What stands before the next ending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum After {
+    /// A name, of which only one ending of a case is looked for.
+    Name,
     Noun,
     Plural,
     /// `kitabım`
@@ -39,6 +41,12 @@ use After::*;
 /// In a pattern, `A` is `a` or `e`; `I` is one of `ı i u ü`; `D` is `d` or `t`; `C` is `c` or `ç`;
 /// `K` is `k`, or `ğ` before a vowel; `T` is a `t` after a vowel, `l` or `r`. A letter in brackets keeps two vowels or two consonants apart.
 const ENDINGS: &[(&[After], &str, After)] = &[
+    (&[Name], "(y)I", End),
+    (&[Name], "(y)A", End),
+    (&[Name], "DA", End),
+    (&[Name], "DAn", End),
+    (&[Name], "(n)In", End),
+    (&[Name], "(y)lA", End),
     (&[Noun, VerbalNoun, Which], "lAr", Plural),
     // Whose it is.
     (&[Noun, Plural, VerbalNoun], "(I)m", Mine),
