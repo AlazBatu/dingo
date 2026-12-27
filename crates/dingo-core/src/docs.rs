@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -277,10 +276,8 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
 
 /// Installs an idempotent git `post-commit` hook that runs `dingo docs hook --trigger post-commit`.
 pub fn install_post_commit_hook(project_root: &Path) -> Result<Option<PathBuf>, String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--git-path", "hooks"])
-        .current_dir(project_root)
-        .output();
+    let out = crate::git::command(project_root, &["rev-parse", "--git-path", "hooks"])
+        .and_then(|mut git| git.output());
     let Ok(out) = out else {
         return Ok(None);
     };
@@ -578,10 +575,8 @@ pub fn resolve_docs_gate(project_root: &Path) -> Result<bool, String> {
 }
 
 fn git_head_short_sha(project_root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(project_root)
-        .output()
+    let out = crate::git::command(project_root, &["rev-parse", "--short", "HEAD"])
+        .and_then(|mut git| git.output())
         .ok()?;
     if !out.status.success() {
         return None;
@@ -590,18 +585,16 @@ fn git_head_short_sha(project_root: &Path) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
-fn git_head_changed_files(project_root: &Path) -> Vec<String> {
-    let out = Command::new("git")
-        .args([
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "--root",
-            "HEAD",
-        ])
-        .current_dir(project_root)
-        .output();
+pub(crate) fn git_head_changed_files(project_root: &Path) -> Vec<String> {
+    let changed = [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "--root",
+        "HEAD",
+    ];
+    let out = crate::git::command(project_root, &changed).and_then(|mut git| git.output());
     let Ok(out) = out else {
         return Vec::new();
     };
@@ -803,6 +796,7 @@ pub fn format_docs_gate_prompt(project_root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use uuid::Uuid;
 
     struct TempDirGuard(PathBuf);

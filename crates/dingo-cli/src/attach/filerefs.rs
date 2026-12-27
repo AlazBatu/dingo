@@ -11,17 +11,14 @@ pub(crate) fn file_query(input: &str) -> Option<&str> {
 /// Files that git knows or would add, so nothing it ignores. Empty outside a repository.
 pub(crate) fn list_project_files(root: &Path) -> Vec<String> {
     const MOST: usize = 50_000;
-    let output = std::process::Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .stderr(std::process::Stdio::null())
-        .output();
+    let list = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let output = dingo_core::git::command(root, &list).and_then(|mut git| git.output());
     let Ok(output) = output else {
         return Vec::new();
     };

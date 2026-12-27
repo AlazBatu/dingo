@@ -641,11 +641,8 @@ fn truncate_lines(text: &str, max_lines: usize) -> String {
 }
 
 fn git_capture(repo_root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
+    let output = crate::git::command(repo_root, args)
+        .and_then(|mut git| git.output())
         .map_err(|error| format!("failed to run git: {error}"))?;
     if !output.status.success() {
         return Err(format!(

@@ -2266,11 +2266,8 @@ fn load_commits_message(data_dir: &Path, run_id: &str, limit: usize) -> ServerMe
         .unwrap_or(&run.project_root);
     let capped = limit.clamp(1, 50);
     let count_arg = format!("-n{capped}");
-    let out = crate::workspace::git_command().and_then(|mut git| {
-        git.args(["log", &count_arg, "--stat", "--decorate", "--oneline"])
-            .current_dir(dir)
-            .output()
-    });
+    let log = ["log", &count_arg, "--stat", "--decorate", "--oneline"];
+    let out = crate::git::command(dir, &log).and_then(|mut git| git.output());
     let commits = match out {
         Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -4826,12 +4823,7 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     if !dir.is_dir() {
         return None;
     }
-    let output = crate::workspace::git_command()
-        .ok()?
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let output = crate::git::command(dir, args).ok()?.output().ok()?;
     if !output.status.success() {
         return None;
     }

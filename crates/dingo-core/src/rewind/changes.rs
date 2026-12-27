@@ -443,7 +443,13 @@ fn add_all(git: Git) -> Result<(), WorkspaceError> {
 
 /// Large files that the user's own index does not hold.
 fn large_untracked(git: Git) -> Result<BTreeSet<RepoPath>, WorkspaceError> {
-    let list = ["ls-files", "-z", "-c", "-o", "--exclude-standard"];
+    let list = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
     let is_large = |path: &&[u8]| {
         let meta = fs::symlink_metadata(git.dir().join(super::git::to_path(path)));
         meta.is_ok_and(|meta| meta.is_file() && meta.len() > exact::LARGE)

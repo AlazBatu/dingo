@@ -223,17 +223,8 @@ pub fn git_is_apple_stub() -> bool {
     false
 }
 
-/// A `git` command, or an error when git would only open Apple's install dialog.
-pub fn git_command() -> std::io::Result<Command> {
-    if git_is_apple_stub() {
-        let missing = "git needs Apple's command line developer tools";
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing));
-    }
-    Ok(Command::new("git"))
-}
-
 pub(crate) fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
-    let output = git_command()?.args(args).current_dir(dir).output()?;
+    let output = crate::git::command(dir, args)?.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -284,12 +275,9 @@ fn find_repo_root(dir: &Path) -> Result<PathBuf, NoRepo> {
     if git_is_apple_stub() {
         return Err(NoRepo::AppleToolsMissing);
     }
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
+    let output = crate::git::command(dir, &["rev-parse", "--show-toplevel"])
         // Git translates its messages.
-        .env("LC_ALL", "C")
-        .output()
+        .and_then(|mut git| git.env("LC_ALL", "C").output())
         .map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => NoRepo::GitMissing,
             _ => NoRepo::Refused(err.to_string()),
@@ -712,9 +700,7 @@ fn merge_locked(
             let _ = run_git(repo_root, &["reset", "--merge"]);
             return Err(err);
         }
-        let has_staged = !Command::new("git")
-            .args(["diff", "--cached", "--quiet"])
-            .current_dir(repo_root)
+        let has_staged = !crate::git::command(repo_root, &["diff", "--cached", "--quiet"])?
             .status()?
             .success();
         if has_staged {

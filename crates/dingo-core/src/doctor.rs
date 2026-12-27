@@ -1,7 +1,6 @@
 //! End-to-end environment, CLI, OAuth, daemon, storage, and MCP diagnostics (`dingo doctor`).
 
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -157,12 +156,9 @@ fn probe_antigravity_oauth() -> DoctorCheck {
 ///
 /// `dingo merge` and the worktree sweep refuse a dirty repository, which otherwise looks like an
 /// unexplained failure. Returns `None` outside a Git repository so `doctor` stays quiet there.
-fn probe_git_worktree(project_root: &Path) -> Option<DoctorCheck> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(["status", "--porcelain"])
-        .output()
+pub(crate) fn probe_git_worktree(project_root: &Path) -> Option<DoctorCheck> {
+    let out = crate::git::command(project_root, &["status", "--porcelain"])
+        .and_then(|mut git| git.output())
         .ok()?;
     if !out.status.success() {
         return None;
@@ -452,6 +448,7 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command;
     use uuid::Uuid;
 
     #[test]
