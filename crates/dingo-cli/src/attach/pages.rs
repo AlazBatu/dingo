@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 pub(crate) enum PageKind {
     /// The list of all pages.
     Index,
+    Decided,
     Routines,
     Bots,
     Rooms,
@@ -23,7 +24,8 @@ pub(crate) enum PageKind {
 }
 
 impl PageKind {
-    pub(crate) const ALL: [PageKind; 10] = [
+    pub(crate) const ALL: [PageKind; 11] = [
+        Self::Decided,
         Self::Routines,
         Self::Bots,
         Self::Rooms,
@@ -39,6 +41,7 @@ impl PageKind {
     pub(crate) const fn title(self) -> &'static str {
         match self {
             Self::Index => "Pages",
+            Self::Decided => dingo_core::features::DECIDED,
             Self::Routines => "Routines",
             Self::Bots => "Bots",
             Self::Rooms => "Rooms",
@@ -55,6 +58,7 @@ impl PageKind {
     const fn about(self) -> &'static str {
         match self {
             Self::Index => "",
+            Self::Decided => "What agents chose on their own",
             Self::Routines => "Tasks that start by themselves",
             Self::Bots => "Agents with a name, a role and a character",
             Self::Rooms => "Several bots discuss one question",
@@ -70,6 +74,7 @@ impl PageKind {
 
     pub(crate) const fn when_empty(self) -> &'static str {
         match self {
+            Self::Decided => "Nothing here. What an agent decides on its own shows up here.",
             Self::Routines => "No routines yet. n adds a task that starts by itself.",
             Self::Rooms => "No rooms yet. n lets several bots discuss a question.",
             Self::Board => "Nothing on the board. Agents leave notes here for each other.",
@@ -87,6 +92,9 @@ impl PageKind {
         if name == "pages" {
             return Some(Self::Index);
         }
+        if name == "decided" {
+            return Some(Self::Decided);
+        }
         Self::ALL
             .into_iter()
             .find(|page| page.title().eq_ignore_ascii_case(name))
@@ -95,6 +103,7 @@ impl PageKind {
     /// Keys that act on this page beside ↑ ↓ Enter Esc, with what they do.
     const fn keys(self) -> &'static [(char, &'static str)] {
         match self {
+            Self::Decided => &[('f', "fine"), ('c', "change")],
             Self::Routines => &[
                 ('x', "delete"),
                 ('p', "pause"),
@@ -214,6 +223,7 @@ pub(crate) struct Field {
 /// What a filled form becomes.
 #[derive(Debug, Clone, PartialEq)]
 enum Submit {
+    Correction { id: String },
     Routine { id: Option<String> },
     Bot { existing: Value },
     Room,
@@ -444,6 +454,7 @@ fn load_rows(
     let project = format!("?project_root={}", encode(root));
     match kind {
         PageKind::Index => Ok(Vec::new()),
+        PageKind::Decided => Ok(decided_rows(&get("/api/decisions".to_owned())?)),
         PageKind::Routines => Ok(routine_rows(&get("/api/routines".to_owned())?)),
         PageKind::Bots => Ok(bot_rows(&get("/api/bots".to_owned())?)),
         PageKind::Rooms => {
@@ -518,6 +529,31 @@ pub(crate) fn until(at: i64) -> String {
         1440..=2879 => "in 1 day".to_owned(),
         _ => format!("in {} days", minutes / 1440),
     }
+}
+
+pub(crate) fn decided_rows(value: &Value) -> Vec<PageRow> {
+    let now = dingo_core::store::now_ms();
+    list(value, "decisions")
+        .iter()
+        .filter(|item| item["kind"] == "assumption")
+        .map(|item| {
+            let body = &item["body"];
+            let (decided, instead) = (string(body, "decided"), string(body, "instead"));
+            let age = short_age(item["created_ms"].as_i64().unwrap_or(now), now);
+            let who = match (body["by"].as_str(), body["found_by"].as_str()) {
+                (Some(by), _) => by.to_owned(),
+                (None, Some(finder)) => format!("Found by {finder}"),
+                (None, None) => string(&item["owner"], "name"),
+            };
+            let mut text = format!("{decided}\n\n{}", string(body, "because"));
+            if !instead.is_empty() {
+                text.push_str(&format!("\n\n## The other way\n\n{instead}"));
+            }
+            PageRow::new(item["id"].to_string(), decided, format!("{who}, {age}"))
+                .text(text)
+                .data(body)
+        })
+        .collect()
 }
 
 fn routine_rows(value: &Value) -> Vec<PageRow> {
@@ -984,6 +1020,22 @@ fn page_action(state: &mut AttachState, key: char, idx: usize, deleting: Option<
     };
     let data = &row.data;
     match (kind, key) {
+        (PageKind::Decided, 'f') => {
+            page.reading = None;
+            let path = format!("/api/decisions/{}", row.id);
+            state.change(post(path, json!({"action": "accept"})));
+        }
+        (PageKind::Decided, 'c') => {
+            page.reading = None;
+            let instead = string(data, "instead");
+            page.form = Some(Form {
+                title: row.title,
+                fields: vec![field("Instead", "What should be different?", &instead)],
+                at: 0,
+                error: String::new(),
+                submit: Submit::Correction { id: row.id },
+            });
+        }
         (_, 'e') => page.form = Some(new_form(kind, Some(data))),
         (_, 'x') if deleting != Some(idx) => page.deleting = Some(idx),
         (PageKind::Routines, 'x') => {
@@ -1207,6 +1259,10 @@ fn form_call(form: &Form, root: &Path, run_id: Option<&str>) -> Result<Call, Str
         return Err(format!("{} is still empty", form.fields[empty].label));
     }
     Ok(match &form.submit {
+        Submit::Correction { id } => post(
+            format!("/api/decisions/{id}"),
+            json!({"action": "answer", "note": text(0)}),
+        ),
         Submit::Routine { id } => {
             if text(2).split_whitespace().count() != 5 {
                 return Err("When needs five parts, for example 0 3 * * *".to_owned());

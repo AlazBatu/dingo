@@ -1060,7 +1060,7 @@
     .approval-text p { margin: 4px 0 0; color: var(--text-2); }
     .approval-text pre { max-height: 7em; margin: 6px 0 0; overflow: auto; color: var(--text-2); font: var(--t2)/1.6 var(--font-mono); white-space: pre-wrap; }
     .approval-actions { display: flex; gap: 8px; margin-top: 12px; }
-    /* What waits for the user: questions, requests, results and assumptions. */
+    /* What waits for the user: questions, requests, results and what agents decided. */
     .waiting-list { gap: 32px; } #waiting-list { width: 100%; } #waiting-list > .settings-row-desc { margin: 0 0 -16px; }
     .waiting-group h2 { margin: 0 0 8px; color: var(--text); font-size: var(--t5); font-weight: 600; }
     .waiting-group h2 small { margin-left: 6px; color: var(--faint); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
@@ -1766,7 +1766,7 @@
             <button id="run-workflow-btn" class="icon-btn" type="button" title="Run workflow" aria-label="Run workflow"><i data-icon="flow"></i></button>
           </div>
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
-          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><small id="count-waiting"></small></button>
+          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><i id="decided-news" class="status-dot" title="New: decided without asking you" hidden><span class="sr-only">New: decided without asking you</span></i><small id="count-waiting"></small></button>
           <button id="tab-routines" class="nav-row" data-tab="routines" aria-controls="pane-routines" type="button"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
@@ -4867,12 +4867,47 @@
       return card;
     }
 
+    /* The name of the list, here as in Settings and in the terminal. */
+    var DECIDED = 'Decided without asking you';
+    /* What the user has had on the screen. Anything else is news at the menu. */
+    var DECIDED_KEY = 'dingo.seenDecided';
+    var decidedInView = new IntersectionObserver(function (changes) {
+      changes.forEach(function (c) { c.target.__shown = c.isIntersecting; });
+      noteDecided();
+    });
+    function seenDecided() {
+      try { return JSON.parse(localStorage.getItem(DECIDED_KEY) || '[]'); } catch (_) { return []; }
+    }
+    function noteDecided() {
+      var made = state.decisions.filter(function (d) { return d.kind === 'assumption'; }), seen = seenDecided();
+      var now = [];
+      if (!document.hidden) document.querySelectorAll('[data-decided]').forEach(function (list) {
+        if (list.__shown) list.querySelectorAll('[data-decision]').forEach(function (row) { now.push(Number(row.dataset.decision)); });
+      });
+      now = now.filter(function (id) { return !seen.includes(id); });
+      if (now.length) {
+        seen = seen.concat(now).slice(-500);
+        try { localStorage.setItem(DECIDED_KEY, JSON.stringify(seen)); } catch (_) { /* The sign comes back with the next start. */ }
+      }
+      document.getElementById('decided-news').hidden = featureValue('assumptions', '', true) === false ||
+        made.every(function (d) { return seen.includes(d.id); });
+    }
+    document.addEventListener('visibilitychange', noteDecided);
+    function watchDecided(list) {
+      list.dataset.decided = '';
+      decidedInView.observe(list);
+    }
+    function whoDecided(d) {
+      return d.body.by || (d.body.found_by ? 'Found by ' + d.body.found_by : decisionOwner(d));
+    }
+
     function buildAssumption(d, where) {
       var a = d.body, row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
       row.dataset.decision = d.id;
       text.append(el('strong', '', a.decided));
       if (a.because) text.append(el('p', '', a.because));
-      if (where === 'page') text.append(el('small', '', decisionOwner(d) + ', ' + relTime(d.created_ms)));
+      if (where === 'page') text.append(el('small', '', whoDecided(d) + ', ' + relTime(d.created_ms)));
+      else if (a.found_by) text.append(el('small', '', whoDecided(d)));
       if (a.instead) acts.append(plainButton('btn-secondary', 'Do this instead: ' + a.instead, function () {
         replyDecision(d, { action: 'answer', note: a.instead }, 'Correction sent', row);
       }));
@@ -4883,7 +4918,7 @@
         input.maxLength = 2000;
         input.placeholder = 'What should be different?';
         input.setAttribute('aria-label', 'What should be different?');
-        input.id = 'assumption-' + where + d.id;
+        input.id = 'decided-' + where + d.id;
         input.value = decisionDrafts[d.id] || '';
         input.addEventListener('input', function () { decisionDrafts[d.id] = input.value; });
         var send = el('button', 'btn-secondary', 'Send');
@@ -4929,8 +4964,9 @@
         var asked = mine.filter(function (d) { return d.kind === 'question'; }).map(function (d) { return buildQuestion(d, 'chat'); });
         var made = mine.filter(function (d) { return d.kind === 'assumption'; });
         if (!made.length) return asked;
-        var group = el('div', 'decision'), head = el('h3', '', 'Decided without asking you');
+        var group = el('div', 'decision'), head = el('h3', '', DECIDED);
         group.append(head);
+        watchDecided(group);
         made.forEach(function (d) { group.append(buildAssumption(d, 'chat')); });
         return asked.concat(group);
       });
@@ -4969,9 +5005,10 @@
       var open = openQuestions(), changed = questions.filter(function (d) { return d.status === 'assumed'; });
       var made = state.decisions.filter(function (d) { return d.kind === 'assumption'; });
       var results = waitingResults(), asks = state.pendingApprovals;
-      /* Assumptions can wait, so they do not raise the number. */
+      /* What an agent decided can wait, so it does not raise the number. */
       var n = open.length + asks.length + results.length;
       document.getElementById('count-waiting').textContent = n ? String(n) : '';
+      noteDecided();
       if (state.activeTab !== 'waiting' || pastDecisions.open) return;
       var host = document.getElementById('waiting-list'), away = finishedWhileAway();
       var sig = JSON.stringify([state.decisions.map(function (d) { return [d.id, d.status]; }), asks.map(function (a) { return a.request_id; }), results.map(resultKey), away.map(resultKey)]);
@@ -4984,13 +5021,14 @@
           g.append(h);
           items.forEach(function (item) { g.append(build(item)); });
           groups.push(g);
+          return g;
         }
         group('Questions', open, function (d) { return buildQuestion(d, 'page'); });
         group('Requests', asks, buildApprovalRow);
         group('Results', results, buildResultRow);
         group('While you were away', away, buildAwayRow);
         group('Still open to change', changed, function (d) { return buildFoldedQuestion(d); });
-        group('Decided without asking you', made, function (d) { return buildAssumption(d, 'page'); });
+        if (made.length) watchDecided(group(DECIDED, made, function (d) { return buildAssumption(d, 'page'); }));
         if (groups.length) return groups;
         var empty = el('div', 'waiting-empty');
         empty.append(buildDingoAvatar(botForId('alpha'), 56, { mood: 'sleep', fixedState: true }), el('h2', '', 'Nothing needs you'),
