@@ -53,6 +53,10 @@ struct Entry {
     /// The second one and the ones after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spellings: Vec<String>,
+    /// Spellings with other letters that a table gave: `Dr. Ayşe Yılmaz`, `YILMAZ, Ayşe`. They are
+    /// searched for like the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
     /// The spellings of its first name, its last name and its short form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     first: Vec<String>,
@@ -69,6 +73,25 @@ struct Entry {
 }
 
 impl Entry {
+    /// Keeps a spelling to search for, unless one with the same letters is there. Tells whether it
+    /// was new.
+    fn learn(&mut self, spelling: &str) -> bool {
+        let letters = |text: &str| fold::loose(text).replace(|c: char| !c.is_alphanumeric(), "");
+        let new = letters(spelling);
+        let known = || std::iter::once(&self.value).chain(&self.also);
+        if self.value == spelling || known().any(|known| letters(known) == new) {
+            return false;
+        }
+        self.also.push(spelling.to_owned());
+        true
+    }
+
+    fn add_to(&self, finder: &mut Finder, at: u32) {
+        for spelling in std::iter::once(&self.value).chain(&self.also) {
+            finder.add(spelling, &self.label, at);
+        }
+    }
+
     fn parts(&mut self, part: Part) -> &mut Vec<String> {
         match part {
             Part::Whole => &mut self.spellings,
@@ -258,7 +281,7 @@ impl Vault {
         } else {
             value_key(&entry.value, &entry.label)
         };
-        let (named, form) = (entry.named, entry.form);
+        let (named, form, value) = (entry.named, entry.form, entry.value.clone());
         // The first version gave `AYSE YILMAZ` a pseudonym of its own. That one can still be turned
         // back, and new copies use the one of the first spelling.
         let first = *self.by_value.entry(key).or_insert(at as u32) as usize;
@@ -267,6 +290,7 @@ impl Vault {
             let first = &mut self.contents.entries[first];
             first.named |= named;
             first.form = first.form.and(form);
+            first.learn(&value);
         }
     }
 
@@ -322,6 +346,14 @@ impl Vault {
         }
     }
 
+    /// Like [`Vault::place`], for a value that a table has. It is found in text in this spelling
+    /// too, whichever one was the first.
+    pub(crate) fn learn(&mut self, value: &str, label: &str, named: bool, form: Form) -> u32 {
+        let at = self.place(value, label, named, form);
+        self.changed |= self.contents.entries[at as usize].learn(value.trim());
+        at
+    }
+
     /// The place of a value that has a spelling like `value`.
     pub(crate) fn known(&self, value: &str, label: &str) -> Option<u32> {
         let find = |value: &str| self.by_value.get(&value_key(value, label)).copied();
@@ -346,6 +378,7 @@ impl Vault {
             digits,
             value: value.to_owned(),
             spellings: Vec::new(),
+            also: Vec::new(),
             first: Vec::new(),
             last: Vec::new(),
             short: Vec::new(),
@@ -438,21 +471,23 @@ impl Vault {
         let mut finder = Finder::default();
         for (at, entry, care) in self.cared_for(shown) {
             if care == Care::Hide {
-                finder.add(&entry.value, &entry.label, at);
+                entry.add_to(&mut finder, at);
             }
         }
         finder
     }
 
     pub(crate) fn add_to(&self, finder: &mut Finder, at: u32) {
-        let entry = &self.contents.entries[at as usize];
-        finder.add(&entry.value, &entry.label, at);
+        self.contents.entries[at as usize].add_to(finder, at);
     }
 
     /// The last check of a copy, for the same values and for those that are only counted.
     pub(crate) fn search(&self, shown: &HashSet<String>) -> Search {
         let values = self.cared_for(shown);
-        Search::new(values.map(|(_, entry, care)| (&*entry.value, &*entry.label, care)))
+        Search::new(values.flat_map(|(_, entry, care)| {
+            let spellings = std::iter::once(&entry.value).chain(&entry.also);
+            spellings.map(move |value| (&**value, &*entry.label, care))
+        }))
     }
 
     fn cared_for<'a>(
@@ -545,4 +580,46 @@ fn lock(vault: &Path) -> Result<File> {
         .open(vault.with_file_name(name))?;
     file.lock()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::Near;
+
+    /// The first version kept `Dr. Selin Aksoy` and `Selin Aksoy` as two values.
+    #[test]
+    fn a_spelling_that_an_old_vault_has_as_a_value_is_still_searched() {
+        let entry = |value: &str, digits: &str| Entry {
+            label: "Kişi".to_owned(),
+            digits: digits.to_owned(),
+            value: value.to_owned(),
+            spellings: Vec::new(),
+            also: Vec::new(),
+            first: Vec::new(),
+            last: Vec::new(),
+            short: Vec::new(),
+            unclear: false,
+            form: Form::Unknown,
+            named: true,
+        };
+        let contents = Contents {
+            secret: [7; 32],
+            factor: Factor::from_random(7).stored(),
+            entries: vec![
+                entry("Dr. Selin Aksoy", "001"),
+                entry("Selin Aksoy", "002"),
+                entry("KARATAŞ, Elif", "003"),
+                entry("Elif Karataş", "004"),
+            ],
+        };
+        let key = Key::from_hex(&"0f".repeat(32)).unwrap();
+        let vault = Vault::new(Path::new("none"), [0; ID_BYTES], key, contents, None);
+        let finder = vault.finder(&HashSet::new());
+        for (text, at) in [("xSelin Aksoyx", 0), ("xElif Karataşx", 2)] {
+            let spans = finder.find(text, &Near::default());
+            let who: Vec<_> = spans.iter().map(|span| span.who).collect();
+            assert_eq!(who, [crate::detect::Who::Known(at, Part::Whole)], "{text}");
+        }
+    }
 }

@@ -562,7 +562,7 @@ mod tests {
             fs::write(path, bytes).unwrap();
         };
         let write = |path: &str, text: &str| write_bytes(path, text.as_bytes());
-        write("adlar.csv", "Yetkili\nAyşe Yılmaz\nArçelik\nAli\nKaya\n");
+        write("adlar.csv", "Yetkili\nAyşe Yılmaz\nArçelik\nAli\nKaya\nDr. Selin Aksoy\nSelin Aksoy\n\"KARATAŞ, Elif\"\n");
         let spellings = [
             "Ayşe Yılmaz",
             "Arçelik2025 bütçesi",
@@ -582,6 +582,9 @@ mod tests {
             "(ali)",
             "ALİnin",
             "KAYA'dan",
+            // The table has another spelling of these first.
+            "Selin Aksoy",
+            "Elif Karataş",
         ];
         for (at, text) in spellings.iter().enumerate() {
             write(&format!("{at}.txt"), text);

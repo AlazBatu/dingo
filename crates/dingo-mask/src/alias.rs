@@ -15,6 +15,8 @@ use crate::pseudonym::{self, Part, PERSON};
 pub enum Shape {
     /// All of it.
     Whole,
+    /// `Ayşe Yılmaz` of `Dr. Ayşe Yılmaz` and of `YILMAZ, Ayşe`.
+    Plain,
     /// `Yılmaz Ayşe` and `YILMAZ, Ayşe`.
     Reversed,
     /// `Örnek Gıda` of `Örnek Gıda San. ve Tic. A.Ş.`
@@ -35,7 +37,7 @@ impl Shape {
 
     pub fn part(self) -> Part {
         match self {
-            Self::Whole | Self::Reversed => Part::Whole,
+            Self::Whole | Self::Plain | Self::Reversed => Part::Whole,
             Self::Core | Self::Shortened | Self::Initials => Part::Short,
             Self::First => Part::First,
             Self::Last => Part::Last,
@@ -237,9 +239,12 @@ pub fn company(value: &str) -> Option<(&str, Legal)> {
     })
 }
 
+/// Signs after which a cell goes on with something else than the name.
+const OTHERS: [char; 3] = ['(', '/', '['];
+
 /// The words of a person's name with the last name at the end and without titles.
 fn person(value: &str) -> Vec<&str> {
-    let value = value.split(['(', '/', '[']).next().unwrap_or(value);
+    let value = value.split(OTHERS).next().unwrap_or(value);
     let mut words: Vec<&str> = Vec::new();
     let mut comma_after = None;
     let mut last = 0;
@@ -272,7 +277,9 @@ fn person(value: &str) -> Vec<&str> {
 pub fn identity_key(value: &str, label: &str) -> String {
     if label == PERSON {
         let words = person(value);
-        let is_name = words.len() > 1 && !value.contains(|c: char| c.is_numeric());
+        // `Can Öz / Ece Su` is more than `Can Öz`, and `(Depo)` can tell two people apart.
+        let has_more = |c: char| c.is_numeric() || OTHERS.contains(&c);
+        let is_name = words.len() > 1 && !value.contains(has_more);
         return fold::identity_key(&if is_name {
             words.join(" ")
         } else {
@@ -337,6 +344,7 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     if initial(last) == last {
         return forms;
     }
+    add(Shape::Plain, &words);
     add(Shape::Reversed, &[&[last], firsts].concat());
     if firsts.len() > 1 {
         for first in firsts.iter().filter(|first| initial(first) != **first) {
@@ -633,7 +641,7 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
         }
         Shape::Core if capital => Reading::Hide,
         Shape::Core => Reading::Count,
-        Shape::Reversed | Shape::Shortened => {
+        Shape::Plain | Shape::Reversed | Shape::Shortened => {
             if is_glued {
                 return if letters >= 8 {
                     Reading::Hide
