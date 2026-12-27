@@ -3441,13 +3441,13 @@ fn every_screen_draws_in_every_size() {
 fn what_agents_decided_can_be_read_and_corrected() {
     let (mut state, mut writer, _reader) = window(Vec::new());
     assert_eq!(
-        parse_input_action("/decided", None, Path::new("/repo"), ProviderId::CLAUDE),
+        parse_input_action("/assumptions", None, Path::new("/repo"), ProviderId::CLAUDE),
         InputAction::OpenPage(PageKind::Decided)
     );
     state.open_page(PageKind::Index);
     let shown = screen(&mut state, 100, 30);
     assert!(
-        shown.contains("Decided without asking you   What agents"),
+        shown.contains("Assumptions   What agents decided without asking you"),
         "{shown}"
     );
     state.open_page(PageKind::Decided);

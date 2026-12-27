@@ -40,7 +40,7 @@ pub const RESUME: &str = "resume";
 pub const LEAVING: &str = "leaving";
 
 /// What the list of [`ASSUMPTIONS`] is called wherever a person reads it.
-pub const DECIDED: &str = "Decided without asking you";
+pub const DECIDED: &str = "Assumptions";
 
 pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
@@ -92,7 +92,7 @@ pub const FEATURES: &[FeatureDef] = &[
     FeatureDef {
         id: ASSUMPTIONS,
         title: DECIDED,
-        about: "Agents list their own decisions, so you can correct them. The Watchdog adds what Hunter did not mention, and Dingo asks Alpha when it forgets, which uses a few tokens.",
+        about: "What agents decided without asking you, so you can correct it. The Watchdog adds what Hunter did not mention, and Dingo asks Alpha when it forgets, which uses a few tokens.",
         switch: true,
         options: &[],
     },
