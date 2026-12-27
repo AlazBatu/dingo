@@ -10,6 +10,7 @@ use std::sync::Arc;
 use globset::GlobBuilder;
 
 use crate::actor::{ActorContext, Capability};
+use crate::web_fetch::{metadata_reason, reach_of_call, Reach};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -628,6 +629,15 @@ fn evaluate_permission_internal(
         }
     }
 
+    let leads_to = match tool_name {
+        "web_fetch" => reach_of_call(input),
+        _ => Reach::Public,
+    };
+    if leads_to == Reach::Metadata {
+        let url = input["url"].as_str().unwrap_or_default().trim();
+        return PermissionDecision::Deny(format!("{url}: {}", metadata_reason()));
+    }
+
     if tool_name == "bash" {
         if let Some(cmd) = input.get("command").and_then(Value::as_str) {
             let analysis = analyze_shell_command(cmd);
@@ -650,6 +660,11 @@ fn evaluate_permission_internal(
         PermissionMode::ReadOnly => {
             if listed && allowed_in_auto(policy, workspace_root, tool_name, input) {
                 PermissionDecision::Allow
+            } else if listed && leads_to == Reach::Local {
+                PermissionDecision::Deny(format!(
+                    "{} needs a yes of the user, and read-only permission mode does not ask",
+                    summarize_tool_call(tool_name, input)
+                ))
             } else {
                 PermissionDecision::Deny(format!(
                     "tool '{tool_name}' is blocked in read-only permission mode"
@@ -1199,11 +1214,15 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
             .and_then(Value::as_i64)
             .map(|id| format!("#{id}"))
             .unwrap_or_default(),
-        "web_fetch" => input
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        "web_fetch" => {
+            let url = input["url"].as_str().unwrap_or("").trim();
+            // First, because a long address is cut.
+            match (reach_of_call(input), input["address"].as_str()) {
+                (Reach::Public, _) => url.to_owned(),
+                (_, None) => format!("on this computer or in the local network: {url}"),
+                (_, Some(ip)) => format!("{ip}, on this computer or in the local network: {url}"),
+            }
+        }
         "diagnostics" => input
             .get("path")
             .and_then(Value::as_str)
@@ -2831,6 +2850,10 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
         return EffectClass::ExternalWrite;
     }
     if tool_name == "run_workflow" && !input["models"].is_null() {
+        return EffectClass::ExternalWrite;
+    }
+    // What answers there was not made for everyone, so the user decides.
+    if tool_name == "web_fetch" && reach_of_call(input) != Reach::Public {
         return EffectClass::ExternalWrite;
     }
     match tool_name {
@@ -5682,5 +5705,92 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn web_fetch_asks_for_local_addresses_and_refuses_metadata() {
+        let auto = PermissionPolicy::default();
+        let full = PermissionPolicy {
+            never_asks: true,
+            ..PermissionPolicy::default()
+        };
+        let fetch = |policy: &PermissionPolicy, url: &str| {
+            evaluate_permission(policy, "web_fetch", &json!({ "url": url }))
+        };
+        for url in [
+            "http://127.0.0.1:3000/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://0.0.0.0/",
+            "http://10.1.2.3/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://169.254.1.1/",
+            "http://localhost:3000/",
+            "http://LOCALHOST./",
+            "http://api.localhost/",
+            "http://[::]/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:c0a8:101]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://user@127.0.0.1/",
+            " http://127.0.0.1/",
+        ] {
+            let decision = fetch(&auto, url);
+            assert!(matches!(decision, PermissionDecision::Ask(_)), "{url}");
+        }
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[fd00:ec2::254]/",
+            "http://169.254.170.2/",
+            "http://100.100.100.200/",
+            "http://metadata.google.internal/",
+            "http://METADATA.google.internal./",
+        ] {
+            for policy in [&auto, &full] {
+                let decision = fetch(policy, url);
+                let PermissionDecision::Deny(reason) = decision else {
+                    panic!("{url}: {decision:?}");
+                };
+                assert!(reason.contains("metadata"), "{url}: {reason}");
+            }
+        }
+        for url in [
+            "https://example.com/",
+            "https://localhost.example.com/",
+            "http://8.8.8.8/",
+            "http://172.32.0.1/",
+            "http://[2606:4700::1111]/",
+            "http://[::ffff:8.8.8.8]/",
+        ] {
+            assert_eq!(fetch(&auto, url), PermissionDecision::Allow, "{url}");
+        }
+        // Read-only mode cannot ask, so it says why it refuses.
+        let read_only = PermissionPolicy {
+            mode: PermissionMode::ReadOnly,
+            allow: vec!["web_fetch".to_owned()],
+            ..PermissionPolicy::default()
+        };
+        let decision = fetch(&read_only, "http://localhost:3000/");
+        let PermissionDecision::Deny(reason) = decision else {
+            panic!("{decision:?}");
+        };
+        assert!(reason.contains("local network"), "{reason}");
+        assert_eq!(
+            fetch(&read_only, "https://example.com/"),
+            PermissionDecision::Allow
+        );
     }
 }
