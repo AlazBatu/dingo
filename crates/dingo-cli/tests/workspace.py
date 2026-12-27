@@ -63,8 +63,9 @@ def press(button):
 def keep_errors(page, errors, console=()):
     """Collects the script errors of a page, and what it logs on the `console` levels."""
     def keep(text):
-        # WebKit's words for a request that a reload or a closed page has cut off.
-        if "due to access control checks" not in text:
+        # WebKit's words for a request that a reload or a closed page has cut off, and for a size that
+        # an observer hears of one frame later. Neither is an error of the page.
+        if not any(words in text for words in ("due to access control checks", "ResizeObserver loop completed")):
             errors.append(text)
 
     page.on("pageerror", lambda e: keep(str(e)))
@@ -5374,6 +5375,10 @@ def test_workspace():
         runs[1]["prompt"] = "long prompt " * 100
         page.reload()
         more = get("#timeline .more-btn").first
+        # The first message is on the page only while somebody is near it.
+        expect(get("#timeline .turn").last).to_be_visible()
+        page.wait_for_timeout(300)
+        get("#chat-scroll").evaluate("s => { s.scrollTop = -1e6; }")
         more.click()
         for status in ("completed", "running", "completed"):
             runs[1]["status"] = status
@@ -6456,6 +6461,17 @@ def test_long_chat():
         opened = get("#timeline .activity > .row-head[aria-expanded=true]")
         expect(opened).to_have_count(1)
         page.wait_for_timeout(450)
+
+        # Words that somebody selects up here can be quoted, although lines arrive at the end.
+        select_quote_text(get("#timeline .msg-assistant .msg-body").first, "Finding")
+        expect(get("#quote-fab")).to_be_visible()
+        say("One more line. " * 20)
+        refresh(page)
+        page.wait_for_timeout(300)
+        expect(get("#quote-fab")).to_be_visible()
+        page.mouse.wheel(0, -60)
+        expect(get("#quote-fab")).to_be_hidden()
+        page.evaluate("getSelection().removeAllRanges()")
 
         # All the way up in big and small steps: there is always text, and it stands still when nobody scrolls.
         for step in (1500, 90, 6000, 400, 9000):

@@ -3194,6 +3194,7 @@
       }
       pop.__quoteText = text;
       pop.__quoteRange = range;
+      pop.__quoteTop = rect.top;
       setQuoteSelectionHighlight(range);
       pop.hidden = false;
       var popWidth = pop.offsetWidth || 300;
@@ -3257,6 +3258,8 @@
       });
       document.addEventListener('scroll', function () {
         if (pop && !pop.hidden && document.activeElement && pop.contains(document.activeElement)) return;
+        /* New lines under a chat move its position, but not the words that are selected. */
+        if (pop.__quoteRange && Math.abs(pop.__quoteRange.getBoundingClientRect().top - pop.__quoteTop) < 2) return;
         hideQuoteButton();
       }, true);
     })();
@@ -8224,7 +8227,10 @@
     /* Keyed update: a row whose signature did not change keeps its node, so
        selection, focus, open folds and faces survive every poll. */
     function reconcile(parent, units, look) {
-      var old = parent.units || {}, next = {}, cursor = parent.firstChild;
+      var old = parent.units || {}, next = {}, stays = new Set(units.map(function (u) { return u.key; }));
+      /* What goes leaves first, so that nothing that stays has to move: that would cost it the focus. */
+      Object.keys(old).forEach(function (k) { if (!stays.has(k) && old[k].node.parentNode === parent) old[k].node.remove(); });
+      var cursor = parent.firstChild;
       units.forEach(function (u) {
         var was = old[u.key], node;
         if (was && was.sig === u.sig) node = was.node;
@@ -8240,7 +8246,6 @@
         if (node === cursor) cursor = cursor.nextSibling;
         else if (node.nextSibling !== cursor || node.parentNode !== parent) parent.insertBefore(node, cursor);
       });
-      Object.keys(old).forEach(function (k) { if (!next[k] && old[k].node.parentNode === parent) old[k].node.remove(); });
       parent.units = next;
     }
 
