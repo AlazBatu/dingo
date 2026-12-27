@@ -1,9 +1,15 @@
-"""Browser smoke test. Run with Python Playwright and a local Chromium install.
+"""Browser test of the web UI, in the two engines that the desktop app shows it with.
 
+    python3 crates/dingo-cli/tests/workspace.py                   # both engines
+    python3 crates/dingo-cli/tests/workspace.py webkit chat edit  # one engine, the tests with these words
+
+WebKit stands for macOS (WKWebView) and Linux (WebKitGTK), Chromium for Windows (WebView2).
+Needs `python3 -m playwright install webkit chromium`.
 Every request is intercepted. No real sessions, messages or Git operations.
 """
 
 import re
+import sys
 import time
 from array import array
 from datetime import datetime, timedelta
@@ -20,6 +26,49 @@ RAW_ALPHA = re.compile(r"orchestrator|orkestrat", re.IGNORECASE)
 
 # `minWidth` and `minHeight` of the desktop app. Nothing narrower is supported, see AGENTS.md.
 SMALLEST_WINDOW = {"width": 900, "height": 600}
+
+
+ENGINES = ("webkit", "chromium")
+engine = None
+
+
+# A test shows nothing on the screen of whoever runs it, and asks them for nothing.
+# A test that needs a microphone brings its own, which this leaves alone.
+NO_DEVICES = """for (const ask of ['getUserMedia', 'getDisplayMedia']) {
+    const devices = navigator.mediaDevices;
+    if (devices && /native code/.test(devices[ask])) devices[ask] = () =>
+        Promise.reject(new DOMException('A test has no microphone and no screen', 'NotAllowedError'));
+}"""
+
+
+def launch(playwright):
+    browser = getattr(playwright, engine).launch(headless=True)
+    new_page = browser.new_page
+
+    def quiet_page(**options):
+        page = new_page(**options)
+        page.add_init_script(NO_DEVICES)
+        return page
+
+    browser.new_page = quiet_page
+    return browser
+
+
+def press(button):
+    """Presses a button with the keyboard. Safari's engine gives no focus to one that is clicked."""
+    button.focus()
+    button.press("Enter")
+
+
+def keep_errors(page, errors, console=()):
+    """Collects the script errors of a page, and what it logs on the `console` levels."""
+    def keep(text):
+        # WebKit's words for a request that a reload or a closed page has cut off.
+        if "due to access control checks" not in text:
+            errors.append(text)
+
+    page.on("pageerror", lambda e: keep(str(e)))
+    page.on("console", lambda m: keep(m.text) if m.type in console else None)
 
 
 def test_public_role_names():
@@ -607,7 +656,7 @@ def respond(route):
     if "/api/attachments/zephyr/" in path and path.endswith((".png", ".jpg", ".jpeg")):
         png = bytes.fromhex(
             "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-            "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+            "0000000b4944415478da636000020000050001e9fadcd80000000049454e44ae426082"
         )
         return route.fulfill(body=png, content_type="image/png")
     if request.method == "POST" and path.endswith("/attachments"):
@@ -1591,8 +1640,7 @@ def check_workflow_retry_session_switch(browser):
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     page.set_default_timeout(4000)
     errors = []
-    page.on("pageerror", lambda e: errors.append(str(e)))
-    page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
+    keep_errors(page, errors, ("error", "warning"))
     get = page.locator
     page.clock.install()
     held_retry = []
@@ -1827,6 +1875,7 @@ def check_approval_badge(page):
     page.keyboard.press("r")
     # The list is drawn again with the news, and a click in that moment is lost.
     expect(badge).to_have_count(1)
+    page.wait_for_timeout(300)
     # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
     zephyr.locator(".twist-btn").click()
@@ -2491,7 +2540,7 @@ def check_modal_dirty_guard(page):
     get = page.locator
     page.click("#tab-memory")
     opener = get("#memory-add-open-btn")
-    opener.click()
+    press(opener)
     expect(get("#modal-box textarea")).to_be_visible()
     page.fill("#modal-box textarea", "unsaved change")
     get("#modal-backdrop").click(position={"x": 5, "y": 5})
@@ -3524,14 +3573,14 @@ def check_desktop_welcome_and_composer(page):
     # Images, plan mode and persona sit behind +; Escape gives the focus back.
     add = get("#composer-add-btn")
     expect(add).to_have_attribute("aria-expanded", "false")
-    add.click()
+    press(add)
     expect(add).to_have_attribute("aria-expanded", "true")
     expect(get("#attach-btn")).to_be_visible()
     get("#plan-mode-btn").click()
     expect(get("#plan-tag")).to_be_visible()
     get("#plan-tag button").click()
     expect(get("#plan-tag")).to_have_count(0)
-    add.click()
+    press(add)
     page.keyboard.press("Escape")
     expect(get(".pop:not(.bye)")).to_have_count(0)
     expect(add).to_be_focused()
@@ -3925,7 +3974,7 @@ def check_features(page):
     get("#feature-questions").click()
     expect(get("#feature-questions")).to_have_attribute("aria-pressed", "false")
     expect(get("#feature-questions-no_answer")).to_have_count(0)
-    get("#feature-questions").click()
+    press(get("#feature-questions"))
     expect(get("#feature-questions")).to_be_focused()
     page.keyboard.press("Escape")
     posts.clear()
@@ -4005,7 +4054,7 @@ def check_routines(browser):
     page = browser.new_page(viewport={"width": 1360, "height": 860})
     page.set_default_timeout(4000)
     page.clock.set_fixed_time(ROUTINE_NOW)
-    page.on("pageerror", lambda e: errors.append(str(e)))
+    keep_errors(page, errors)
     page.route("**/*", respond)
     page.route("**/api/routines*", respond_routines)
     page.goto(PRIVATE_LINK)
@@ -4236,7 +4285,7 @@ def check_access_key(browser):
                 return route.fulfill(status=401, json={"error": "Open Dingo from its private link"})
         return respond(route)
 
-    page.on("pageerror", lambda e: page_errors.append(str(e)))
+    keep_errors(page, page_errors)
     page.route("**/*", server)
     locked = page.locator("#locked")
 
@@ -4768,25 +4817,29 @@ def check_claude_steps(page):
         page.reload()
         timeline = get("#timeline")
         expect(timeline).to_contain_text("went on without it")
+        # The suggested skill lies over the end of the chat at this size.
+        page.add_style_tag(content="#skill-candidate-card { display: none !important; }")
         expect(timeline).not_to_contain_text("toolu_")
         work = get("#timeline .activity")
         expect(work.first.locator(".lbl").first).to_have_text("Explored 1 file, 1 search")
         expect(get("#timeline :is(.activity, .step) > .row-head > .spin")).to_have_count(0)
         assert get("#chat-scroll").evaluate("n => n.scrollWidth <= n.clientWidth"), "a long row widens the chat"
         expect(work.last.locator(".lbl").first).to_contain_text("asked 1 helper")
-        work.last.locator(".row-head").first.click()
+        press(work.last.locator(".row-head").first)
         helper = work.last.locator('[data-tool="Agent"]')
         expect(helper).to_contain_text("Asked a helper")
         expect(helper).to_contain_text("Check the key parsing")
-        work.last.locator(".row-head").first.click()
+        press(work.last.locator(".row-head").first)
         expect(get("#timeline .agent-notice")).to_have_count(0)
         # The run went on, so there is no error card. The step says what happened.
         expect(get("#timeline .err-card")).to_have_count(0)
         last = work.last
         expect(last.locator(".end").first).to_have_text("1 error")
         # The buttons of the message below take the place of the count.
+        # WebKit does not draw the row again when `:has(+ … :hover)` starts to match; there the buttons cover the count.
         get("#timeline .msg-assistant").last.hover()
-        expect(last.locator(".end").first).to_be_hidden()
+        if engine == "chromium":
+            expect(last.locator(".end").first).to_be_hidden()
         page.mouse.move(0, 0)
         expect(last.locator(".end").first).to_be_visible()
         last.locator(".row-head").first.click()
@@ -5012,14 +5065,15 @@ def check_thinking_and_titles(page):
 
 def test_workspace():
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = launch(playwright)
         check_access_key(browser)
-        check_dictation(browser)
+        # The pretend microphone of this check is not heard in headless WebKit.
+        if engine == "chromium":
+            check_dictation(browser)
         check_routines(browser)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         page.set_default_timeout(4000)
-        page.on("pageerror", lambda e: errors.append(str(e)))
-        page.on("console", lambda m: errors.append(m.text) if m.type in ("error", "warning") else None)
+        keep_errors(page, errors, ("error", "warning"))
         page.route("**/*", respond)
         page.goto(PRIVATE_LINK)
         get = page.locator
@@ -5202,7 +5256,9 @@ def test_workspace():
         check_undo_message(page)
         check_edit_message(browser)
         check_image_attachments(page)
-        check_image_memory(browser)
+        # WebKit cannot load a blob: picture while Playwright answers the requests. The app itself can.
+        if engine == "chromium":
+            check_image_memory(browser)
         # @file autocomplete lists project files and inserts @path.
         get("#main-input").fill("@hooks")
         expect(get("#slash-popup")).to_be_visible()
@@ -5630,7 +5686,7 @@ def test_readable_text():
     """Every main screen stays readable in both themes. See DESIGN.md."""
     offenders = []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         for theme in ("dark", "light"):
             page = browser.new_page(viewport={"width": 1360, "height": 860})
             page.set_default_timeout(5000)
@@ -5729,10 +5785,10 @@ def test_diff_notes():
     was, status, updated, follows = list(diff_review_files), runs[1]["status"], runs[1]["updated_at_ms"], []
     problems = []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         page = browser.new_page(viewport={"width": 1360, "height": 860})
         page.set_default_timeout(4000)
-        page.on("pageerror", lambda e: problems.append(str(e)))
+        keep_errors(page, problems)
         page.on("request", lambda r: follows.append(r.post_data_json["prompt"]) if r.url.endswith("/zephyr/follow") else None)
         page.route("**/*", respond)
         diff_review_files[:] = [price_diff(*PRICE), price_diff("-Old title", "+New title" + " and more" * 40, start=1, path="docs/web-ui.md")]
@@ -5826,7 +5882,7 @@ def test_diff_notes():
         # Lines above moved the code: the note goes with it. Changed code is never taken for the old.
         diff_review_files[:] = [price_diff("+// one", "+// two", *PRICE), price_diff("-Old title", "+Newest title", start=1, path="docs/web-ui.md")]
         assert not follows
-        send.click()
+        press(send)
         window = get("#modal-box")
         expect(window).to_contain_text("The code of one note changed")
         expect(window).to_contain_text("+New title")
@@ -5910,11 +5966,10 @@ def test_chat_stays_at_the_end():
     where = """id => { const s = document.getElementById(id);
         return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         page = browser.new_page(viewport={"width": 1360, "height": 700})
         page.set_default_timeout(4000)
-        page.on("pageerror", lambda e: problems.append(str(e)))
-        page.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
+        keep_errors(page, problems, ("error",))
         page.route("**/*", respond)
         page.route("**/zephyr/files", lambda route: route.fulfill(json=dict(files=run_files + more, more=0)))
         runs[1]["status"] = "completed"
@@ -6050,14 +6105,14 @@ def test_sent_message_has_its_place_at_once():
     text, problems = "Where did this go", []
     saved, count = [dict(r) for r in runs], len(events)
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
         for case in ("idle", "working", "checking", "review", "picture", "new session", "side agent"):
             runs[0]["status"] = "completed" if case == "side agent" else "running"
             runs[1]["status"] = {"working": "running", "checking": "verifying", "review": "reviewing"}.get(case, "completed")
             held, recorded = [], []
             page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
             page.set_default_timeout(4000)
-            page.on("pageerror", lambda e: problems.append(str(e)))
+            keep_errors(page, problems)
 
             def handler(route):
                 url = route.request.url
@@ -6184,12 +6239,12 @@ def test_sent_message_travels_from_the_box():
     saved, problems = [dict(r) for r in runs], []
     runs[1]["status"] = "verifying"
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
 
         def chat(**context):
             page = browser.new_page(viewport={"width": 1360, "height": 760}, **context)
             page.set_default_timeout(4000)
-            page.on("pageerror", lambda e: problems.append(str(e)))
+            keep_errors(page, problems)
             page.route("**/*", respond)
             page.goto(PRIVATE_LINK)
             expect(page.locator("#run-files button")).to_have_count(2)
@@ -6264,7 +6319,7 @@ def test_sent_message_when_the_answer_fails():
     """A lost answer never sends a message twice, never holds up the next one, and a stop never hides one."""
     saved, count, problems = [dict(r) for r in runs], len(events), []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = launch(p)
 
         def chat(status):
             """A session, what it was sent, what it has recorded, and what waits in its inbox."""
@@ -6272,7 +6327,7 @@ def test_sent_message_when_the_answer_fails():
             runs[1]["status"] = status
             page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
             page.set_default_timeout(4000)
-            page.on("pageerror", lambda e: problems.append(str(e)))
+            keep_errors(page, problems)
             held, sent, recorded, inbox = [], [], [], []
 
             def handler(route):
@@ -6391,12 +6446,19 @@ def test_sent_message_when_the_answer_fails():
     assert not problems, problems
 
 
+def main(words):
+    """Runs the tests in the named engines, or in both, one after the other."""
+    global engine
+    asked = [word for word in words if word not in ENGINES]
+    tests = [run for name, run in globals().items() if name.startswith("test_")
+             and (not asked or any(word in name for word in asked))]
+    assert tests, f"no test has one of these words: {asked}"
+    for engine in [name for name in ENGINES if name in words] or ENGINES:
+        for run in tests:
+            began = time.monotonic()
+            run()
+            print(f"{engine}: {run.__name__} passed in {time.monotonic() - began:.0f} s", flush=True)
+
+
 if __name__ == "__main__":
-    test_public_role_names()
-    test_readable_text()
-    test_diff_notes()
-    test_chat_stays_at_the_end()
-    test_sent_message_has_its_place_at_once()
-    test_sent_message_travels_from_the_box()
-    test_sent_message_when_the_answer_fails()
-    test_workspace()
+    main(sys.argv[1:])

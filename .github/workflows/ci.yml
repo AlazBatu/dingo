@@ -105,21 +105,30 @@ jobs:
           python scripts/ci/probe_meeting_capture.py desktop/meeting-capture-win/target/debug/meeting-capture.exe
 
   web-ux:
-    name: Web UX regression
-    runs-on: ubuntu-latest
+    name: Web UX regression (${{ matrix.engine }}, ${{ matrix.os }})
+    # The engines that the desktop app shows the page with: WebKit on macOS (WKWebView) and
+    # Linux (WebKitGTK), Chromium on Windows (WebView2).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, engine: webkit }
+          - { os: ubuntu-latest, engine: webkit }
+          - { os: ubuntu-latest, engine: chromium }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Playwright and Chromium
+      - name: Install Playwright and the engine
         run: |
           python -m pip install "playwright==1.61.0"
-          python -m playwright install --with-deps chromium
+          python -m playwright install --with-deps ${{ matrix.engine }}
       - name: Static Web UI checks
         run: python scripts/ci/check_web_ui.py
       - name: Run Web UI UX regression
-        run: python crates/dingo-cli/tests/workspace.py
+        run: python crates/dingo-cli/tests/workspace.py ${{ matrix.engine }}
 
   ci-config:
     name: CI config and helper tests
