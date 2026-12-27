@@ -74,7 +74,7 @@
       --r0: 5px; --r1: 8px; --r2: 10px; --r3: 14px; --r4: 20px; --rf: 999px;
       /* Three control heights. There is no fourth. */
       --ctl-sm: 28px; --ctl: 32px; --ctl-lg: 40px;
-      --ease: cubic-bezier(.2, 0, 0, 1); --travel: 480ms;
+      --ease: cubic-bezier(.2, 0, 0, 1); --travel: 480ms; --ease-way: cubic-bezier(.4, 0, .1, 1);
       --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Code", Consolas, monospace;
       --sidebar-w: 276px; --right-w: 440px; --gutter: 8px;
@@ -384,7 +384,6 @@
     .config-error-banner { position: fixed; top: 88px; left: 50%; transform: translateX(-50%); z-index: 181; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r2); background: var(--red-soft); color: var(--red); font-size: var(--t2); font-weight: 500; border: 1px solid var(--red-line);  max-width: calc(100vw - 32px); }
     .config-error-banner[hidden] { display: none; }
     .danger-confirm { display: flex; flex-direction: column; gap: 10px; }
-    .undo-revert-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t3); font-weight: 500; color: var(--text); cursor: pointer; }
     .danger-detail-list { display: flex; flex-direction: column; gap: 4px; margin: 0; }
     .danger-detail-row { display: flex; gap: 8px; font-size: var(--t2); }
     .danger-detail-row dt { min-width: 118px; color: var(--muted); margin: 0; }
@@ -426,8 +425,6 @@
     .img-preview-full { max-width: 100%; max-height: 68vh; border-radius: var(--r2); border: 1px solid var(--line); background: var(--card); object-fit: contain; }
     .img-preview-path { width: 100%; font-family: var(--font-mono); font-size: var(--t1); color: var(--faint); overflow-wrap: anywhere; text-align: center; }
     .search-note { font-size: var(--t2); color: var(--faint); }
-    #message-edit-input { min-height: 120px; max-height: 45vh; font-size: var(--t4); }
-    .rewind-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow: auto; padding: 10px 12px; border-radius: var(--r2); background: var(--active); }
     .rewind-error { color: var(--red); font-size: var(--t3); }
     .add { color: var(--green); }
     .del { color: var(--red); }
@@ -750,7 +747,8 @@
     #room-state { font-size: var(--t2); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
     #room-state[data-status="agreed"] { color: var(--green); }
     #room-state[data-status="unresolved"], #room-state[data-status="failed"] { color: var(--red); }
-    #room-log { flex: 1; min-height: 0; overflow: auto; padding: 12px 0; }
+    #room-log { flex: 1; min-height: 0; overflow-y: auto; }
+    #room-lines { padding: 12px 0; }
     #room-log article { padding: 14px 0; overflow-wrap: anywhere; }
     #room-log .room-line strong { color: var(--text); font-size: var(--t4); }
     #room-log p { margin: 6px 0 0; white-space: pre-wrap; line-height: 1.6; user-select: text; }
@@ -908,6 +906,10 @@
     .view-pane:focus, .view-pane:focus-visible { outline: none; }
     .view-pane.active { display: flex; }
     .pane-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 28px 56px; }
+    /* A chat is scrolled from its end: position 0 is the newest line, so the browser itself stays there
+       whatever changes size. Its one child holds everything and starts at the top while there is room. */
+    .from-end { display: flex; flex-direction: column-reverse; padding: 0; overflow-anchor: none; }
+    .from-end > div { flex: 1 0 auto; min-width: 0; }
     .subbar { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; flex: none; padding: 2px 20px 12px; }
     .subbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .subbar-note { color: var(--muted); font-size: var(--t2); }
@@ -919,7 +921,7 @@
     .filter-note { display: flex; align-items: center; justify-content: center; gap: 8px; flex: none; height: 36px; border-bottom: 1px solid var(--line); }
 
     /* ---------- Transcript ---------- */
-    #chat-scroll { padding: 28px 24px 20px; overflow-anchor: none; }
+    #chat-flow { padding: 28px 24px 20px; }
     .timeline { display: flex; flex-direction: column; max-width: 752px; margin: 0 auto; }
     .msg-user { display: flex; flex-direction: column; align-items: flex-end; margin-top: 32px; }
     .msg-user:first-child, .turn:first-child { margin-top: 0; }
@@ -929,20 +931,35 @@
     .msg-meta .micro-chip { margin-right: 4px; }
     .msg-user .msg-meta { order: 1; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
     .msg-user .msg-meta > .tabular { margin-left: 4px; }
+    /* A message is edited where it stands, and what will go is faded. What still waits to be sent stays. */
+    .change { margin-top: 32px; }
+    .change:first-child { margin-top: 0; }
+    .change .composer-card { max-width: none; }
+    .change ~ :not(:has(.msg-wait)) { opacity: .35; }
+    .change-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; margin-top: 8px; color: var(--muted); font-size: var(--t2); }
+    .change-note { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-right: auto; }
+    .change-files { display: inline-flex; align-items: center; gap: 8px; padding-left: 10px; color: var(--text-2); font-size: var(--t2); }
+    .change-note .quiet-btn { color: var(--text-2); }
+    .change-actions { display: flex; align-items: center; gap: 8px; }
+    .change-actions .change-files { padding: 0 6px 0 0; }
+    .change-error { flex-basis: 100%; display: flex; align-items: center; gap: 6px; color: var(--text-2); }
+    .change-error .glyph { width: 13px; height: 13px; color: var(--red); }
     /* A copy of a sent message on its way from the message box. The message itself waits unseen in its place. */
     .msg-user.landing { opacity: 0; }
     .flight { position: absolute; top: 0; left: 0; z-index: 7; pointer-events: none; }
-    .flight > .msg { margin: 0; animation: travel var(--travel) var(--ease) both; }
+    /* It sets off once it has been drawn in the box, or a long chat would eat the start of the way. */
+    .flight > .msg { margin: 0; animation: travel var(--travel) var(--ease-way) both paused; }
+    .flight.off > .msg { animation-play-state: running; }
     .flight .bubble { background: linear-gradient(var(--active), var(--active)), var(--sheet); }
     .flight .msg-meta { animation: arrive var(--travel) ease-out both; }
-    @keyframes travel { from { translate: 0 var(--from); } }
+    @keyframes travel { from { translate: var(--from); } }
     @keyframes arrive { from, 60% { opacity: 0; } }
     .msg-wait { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--ctl-sm); margin-left: 4px; color: var(--muted); }
     .msg-tools:has(~ .msg-wait) { display: none; }
     .msg-wait .glyph { width: 13px; height: 13px; }
     .msg-wait.bad .glyph { color: var(--red); }
     .turn { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 14px; margin-top: 28px; }
-    .msg-user + .turn { margin-top: 4px; }
+    .turn.answers { margin-top: 4px; }
     .turn > .dg-av { position: sticky; top: 0; align-self: start; margin-top: -4px; }
     .turn-head { display: flex; align-items: baseline; gap: 8px; height: 24px; }
     .turn-head strong { font-size: var(--t4); font-weight: 600; }
@@ -1025,6 +1042,9 @@
     .tl-meta { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--faint); font-size: var(--t2); }
     .rewind-marker { display: flex; align-items: center; gap: 7px; margin-top: 20px; color: var(--muted); font-size: var(--t2); }
     .rewind-marker strong { color: var(--text); font-weight: 500; }
+    /* The part of a chat that is not on the page now. It is as tall as what belongs there. */
+    .chat-gap { position: relative; flex: none; }
+    .chat-gap .sr-only { inset: auto 0 0; margin: 0; }
     .events-truncated-banner { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 24px; color: var(--muted); font-size: var(--t2); }
     .err-card, .agent-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 8px 0 10px; padding: 12px 14px; border-radius: var(--r2); }
     .err-card .more-btn { margin: -2px 0 -4px -8px; }
@@ -1270,7 +1290,7 @@
     .subagent-chat-head { display: flex; align-items: center; gap: 10px; flex: none; min-height: 56px; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--line); }
     .subagent-chat-head strong { display: block; font-weight: 500; line-height: 1.35; }
     .subagent-chat-head small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--t2); }
-    #subagent-chat-scroll { padding: 20px 16px; }
+    #subagent-chat-flow { padding: 20px 16px; }
     .right-pane .msg-body { font-size: var(--t3); }
     .right-pane .turn { grid-template-columns: minmax(0, 1fr); } .right-pane .turn > .dg-av { display: none; }
     .right-pane .composer { flex: none; padding: 0 12px 12px; }
@@ -1417,6 +1437,7 @@
     .toast { display: flex; gap: 9px; max-width: 400px; overflow-wrap: anywhere; padding: 11px 16px 11px 14px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); color: var(--text); font-size: var(--t2); line-height: 1.5; transition: opacity .2s ease-out, translate .25s var(--ease); }
     @media (prefers-reduced-motion: no-preference) { @starting-style { .toast { opacity: 0; translate: 0 8px; } .modal-backdrop.open > .modal { opacity: 0; scale: .98; translate: 0 6px; } } .modal { transition: opacity .2s ease-out, scale .28s var(--ease), translate .28s var(--ease); } }
     .toast.error { color: var(--text); }
+    .toast .quiet-btn { flex: none; margin: -4px -8px -4px 4px; pointer-events: auto; }
     .toast.success::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--green); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
 
     /* ---------- Settings: a full page with its own navigation ---------- */
@@ -1702,7 +1723,7 @@
       .crumb-project, .crumb-slash { display: none; }
       .subbar { padding: 2px 14px 12px; } :is(.subbar, #pane-skills .subbar) > .subbar-group:first-child:not([role]) { flex: 1 1 100%; }
       .top { gap: 6px; padding: 0 10px 0 14px; } .tabs [role="tab"] { padding: 0 9px; } .tabs .seg-count { display: none; }
-      #chat-scroll, .pane-scroll { padding: 20px 14px; }
+      #chat-flow, .pane-scroll:not(.from-end) { padding: 20px 14px; }
       .dock { padding: 0 10px 10px; }
       #usage-summary > .spent { display: none; }
     }
@@ -1829,7 +1850,7 @@
               <div id="room-members" class="room-line"></div>
               <div id="room-state" role="status"></div>
             </div>
-            <div id="room-log" role="log" aria-label="Room messages"><div id="room-lines"></div></div>
+            <div id="room-log" class="from-end" role="log" aria-label="Room messages"><div id="room-lines"></div></div>
             <form id="room-compose" class="room-width">
               <button type="button" id="room-reply" hidden></button>
               <div id="room-mentions" role="listbox" aria-label="Mention a room member" hidden></div>
@@ -1865,7 +1886,7 @@
           <!-- Chat -->
           <div id="pane-chat" class="view-pane active" data-pane="chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
             <div id="chat-subbar" class="filter-note" role="status" hidden></div>
-            <div id="chat-scroll" class="pane-scroll">
+            <div id="chat-scroll" class="pane-scroll from-end"><div id="chat-flow">
               <div id="welcome-view" class="welcome-box">
                 <span id="welcome-braille" class="welcome-face" aria-hidden="true"></span>
                 <h1>What should the pack work on?</h1>
@@ -1888,7 +1909,7 @@
               <section id="run-files" class="run-files" aria-label="Files from this session" hidden></section>
               <section id="run-proof" class="run-proof" aria-label="Proof of the result" hidden></section>
               <section id="run-decisions" class="run-decisions" aria-label="Decisions in this session" hidden></section>
-            </div>
+            </div></div>
             <aside id="backlog-rail" class="chat-rail" aria-label="Project backlog" hidden></aside>
             <aside id="floating-todo" class="chat-rail" aria-label="Session todo" hidden></aside>
             <button id="jump-latest-btn" class="jump-latest" type="button"><i data-icon="down"></i>Latest</button>
@@ -2132,9 +2153,9 @@
         <div id="subagent-chat-wrap" class="subagent-chat-wrap">
           <div id="subagent-chat-head" class="subagent-chat-head"></div>
           <div id="panel-agents" class="panel-agents" hidden></div>
-          <div id="subagent-chat-scroll" class="pane-scroll">
+          <div id="subagent-chat-scroll" class="pane-scroll from-end"><div id="subagent-chat-flow">
             <div id="subagent-timeline" class="timeline"></div>
-          </div>
+          </div></div>
           <div class="composer">
             <div class="composer-card">
               <textarea id="subagent-input" class="composer-input" rows="1" aria-label="Message subagent" placeholder="Message selected subagent..."></textarea>
@@ -2513,7 +2534,7 @@
       eventsTruncated: false,
       eventsLoading: false,
       eventsLoadError: null,
-      olderEventsUnavailable: false
+      olderFailed: false
     };
 
     /* -------------------------------------------------------------------
@@ -2762,13 +2783,15 @@
       return dot;
     }
 
-    function toast(msg, kind) {
+    /* `action` is a word and what it does, for something that can be taken back. */
+    function toast(msg, kind, action) {
       var host = document.getElementById('toast-host');
       var isError = kind === 'error';
       var t = el('div', 'toast' + (kind ? ' ' + kind : ''), msg);
       t.setAttribute('role', isError ? 'alert' : 'status');
+      if (action) t.append(plainButton('quiet-btn', action[0], function () { t.remove(); action[1](); }));
       host.appendChild(t);
-      setTimeout(function () { t.remove(); }, isError ? 7000 : 3200);
+      setTimeout(function () { t.remove(); }, action ? 12000 : isError ? 7000 : 3200);
     }
 
     /* Every API call needs the access key. It arrives in the URL fragment, which
@@ -2959,11 +2982,8 @@
       });
     }
 
-    function renderComposerAttachments() {
-      var bar = document.getElementById('composer-attachments');
-      if (!bar) return;
-      var key = attachmentOwnerKey(state.selectedId);
-      var list = pendingAttachments.get(key) || [];
+    /* The pictures of a message box. `taken` hears what is left when one is removed. */
+    function drawPictures(bar, list, input, taken) {
       bar.replaceChildren();
       bar.hidden = !list.length;
       list.forEach(function (att, idx) {
@@ -2986,27 +3006,28 @@
         rmBtn.type = 'button';
         rmBtn.setAttribute('aria-label', 'Remove ' + label);
         rmBtn.addEventListener('click', function () {
-          var oldList = pendingAttachments.get(key) || [];
-          var removedIndex = oldList.indexOf(att);
-          if (removedIndex < 0) return;
-          var cur = oldList.filter(function (x) { return x !== att; });
-          if (cur.length) pendingAttachments.set(key, cur);
-          else pendingAttachments.delete(key);
-          var input = document.getElementById('main-input');
-          if (input) {
-            var nextValue = removeAttachmentMarker(input.value, removedIndex, oldList.length);
-            if (nextValue !== input.value) {
-              var caret = input.selectionStart === null ? nextValue.length : input.selectionStart;
-              input.value = nextValue;
-              var nextCaret = Math.min(caret, nextValue.length);
-              input.setSelectionRange(nextCaret, nextCaret);
-              input.dispatchEvent(new Event('input', { bubbles: true }));
-            }
+          var nextValue = removeAttachmentMarker(input.value, idx, list.length);
+          if (nextValue !== input.value) {
+            var caret = input.selectionStart === null ? nextValue.length : input.selectionStart;
+            input.value = nextValue;
+            var nextCaret = Math.min(caret, nextValue.length);
+            input.setSelectionRange(nextCaret, nextCaret);
           }
-          renderComposerAttachments();
+          taken(list.filter(function (x) { return x !== att; }));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
         });
         item.append(openBtn, rmBtn);
         bar.appendChild(item);
+      });
+    }
+    function renderComposerAttachments() {
+      var bar = document.getElementById('composer-attachments');
+      if (!bar) return;
+      var key = attachmentOwnerKey(state.selectedId);
+      drawPictures(bar, pendingAttachments.get(key) || [], document.getElementById('main-input'), function (left) {
+        if (left.length) pendingAttachments.set(key, left);
+        else pendingAttachments.delete(key);
+        renderComposerAttachments();
       });
       setComposerMode();
     }
@@ -3173,6 +3194,7 @@
       }
       pop.__quoteText = text;
       pop.__quoteRange = range;
+      pop.__quoteTop = rect.top;
       setQuoteSelectionHighlight(range);
       pop.hidden = false;
       var popWidth = pop.offsetWidth || 300;
@@ -3236,6 +3258,8 @@
       });
       document.addEventListener('scroll', function () {
         if (pop && !pop.hidden && document.activeElement && pop.contains(document.activeElement)) return;
+        /* New lines under a chat move its position, but not the words that are selected. */
+        if (pop.__quoteRange && Math.abs(pop.__quoteRange.getBoundingClientRect().top - pop.__quoteTop) < 2) return;
         hideQuoteButton();
       }, true);
     })();
@@ -3350,73 +3374,79 @@
 
     /* -------------------------------------------------------------------
        The end of a chat
-       Whoever reads the end stays there, however the chat or the room for it
-       changes size. Whoever has scrolled up keeps the text under their eyes.
-       The observer runs between layout and paint, so no frame shows a gap.
+       A `.from-end` box is scrolled from its newest line, which is position 0. Whoever reads
+       the end stays there because the browser keeps position 0, not because this code follows.
+       Only for somebody who has scrolled up something is left to do: the text under their eyes
+       stays where it is. The observer runs between layout and paint, so no frame shows a jump.
        Nothing else in this file scrolls a chat after it draws.
        ------------------------------------------------------------------- */
-    function keepEnd(scroller, left) {
-      var atEnd = true, top = 0, held = null, size = '', touched = 0;
-      function sizeNow() { return scroller.scrollHeight + ':' + scroller.clientHeight; }
-      function gap() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight; }
-      function setAtEnd(on) {
-        if (on === atEnd) return;
-        atEnd = on;
-        if (left) left(!on);
+    function keepEnd(scroller, left, list) {
+      var held = null, wasAway = false, put, kept = null;
+      function above() { return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop; }
+      function look() {
+        var away = scroller.scrollTop < -4;
+        if (away !== wasAway && left) left(away);
+        wasAway = away;
+        put = scroller.scrollTop;
+        return away;
       }
-      /* The first piece of text in view, for a reader who has scrolled up. */
-      function hold() {
+      function hold(node) { held = { node: node, at: node && node.getBoundingClientRect().top, above: above() }; }
+      /* Where somebody has scrolled to, by whatever means. They read `node`, or the first piece of text in view. */
+      function stay(node) {
+        if (!scroller.clientHeight) return;
         held = null;
-        if (atEnd) return;
-        var box = scroller.getBoundingClientRect();
-        for (var y = box.top + 8; y < box.bottom && !held; y += 24) {
+        var box = scroller.getBoundingClientRect(), work = kept && kept.isConnected && kept.getBoundingClientRect();
+        if (!node && work && work.bottom > box.top && work.top < box.bottom) node = kept;
+        if (!look() && !node) return;
+        var found = node;
+        for (var y = box.top + 8; y < box.bottom && !found; y += 24) {
           var hit = document.elementFromPoint(box.left + box.width / 2, y);
-          if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) held = { node: hit, at: hit.getBoundingClientRect().top };
+          if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) found = hit;
         }
+        hold(found);
       }
       function settle() {
-        /* A chat that opens again starts where the browser likes, until the next lines put it right. */
-        if (!scroller.clientHeight) { size = ''; return; }
-        if (scroller.scrollHeight <= scroller.clientHeight) setAtEnd(true);
-        if (atEnd) scroller.scrollTop = scroller.scrollHeight;
-        else if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - held.at;
-        top = scroller.scrollTop;
-        size = sizeNow();
+        if (!held || !scroller.clientHeight) return;
+        /* When a redraw has replaced the text, its distance from the start of the chat still holds. */
+        var moved = held.node && held.node.isConnected ? held.node.getBoundingClientRect().top - held.at : above() - held.above;
+        if (Math.abs(moved) >= 1) scroller.scrollTop += held.node && held.node.isConnected ? moved : -moved;
+        held.above = above();
+        look();
       }
-      function stay() {
-        top = scroller.scrollTop;
-        setAtEnd(gap() <= 4);
-        hold();
+      function fill() {
+        if (!list) return;
+        fillChat(list);
+        /* They have come to a part that was not on the page: only now there is text to hold on to. */
+        if (held && !(held.node && held.node.isConnected)) stay();
       }
+      /* The event for our own correction comes a frame late, when the next line can have come already. */
       scroller.addEventListener('scroll', function () {
-        if (!scroller.clientHeight) return;
-        /* A chat that lost a line moves by itself. The observer sees to that before the next paint. */
-        if (size !== sizeNow() && Date.now() - touched > 200) return;
-        var was = top;
-        top = scroller.scrollTop;
-        /* New text under the end is no scrolling: only the way up lets go of it. */
-        if (gap() <= 4 || top > was && gap() < 48) setAtEnd(true);
-        else if (top < was) setAtEnd(false);
-        hold();
+        if (scroller.scrollTop !== put) stay();
+        fill();
       }, { passive: true });
-      ['wheel', 'keydown'].forEach(function (kind) {
-        scroller.addEventListener(kind, function () { touched = Date.now(); }, { passive: true });
-      });
       /* What somebody opens by hand unfolds below the pointer instead of pushing it away. */
       scroller.addEventListener('click', function (e) {
         var head = e.target.closest('summary, [aria-expanded="false"]');
         if (!head || head.tagName === 'SUMMARY' && head.parentNode.open) return;
-        setAtEnd(false);
-        hold();
+        hold(head);
+        /* It is open by then. When nothing unfolded, they still read the end. */
+        setTimeout(function () { if (!look() && !kept) held = null; }, 400);
       }, true);
-      var sizes = new ResizeObserver(settle);
-      [scroller].concat(Array.from(scroller.children)).forEach(function (n) { sizes.observe(n); });
-      return { go: function () { setAtEnd(true); settle(); }, stay: stay, settle: settle };
+      var sizes = new ResizeObserver(function () { settle(); if (list) requestAnimationFrame(fill); });
+      sizes.observe(scroller);
+      sizes.observe(scroller.firstElementChild);
+      document.addEventListener('selectionchange', function () {
+        var sel = window.getSelection();
+        if (list && !sel.isCollapsed && sel.containsNode(list, true)) fill();
+      });
+      return { go: function () { held = null; scroller.scrollTop = 0; look(); fill(); }, stay: stay,
+        /* Somebody works on this part of the chat, so it stands still, also at the end. */
+        keep: function (node) { kept = node; stay(); } };
     }
     var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
       document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
-    });
-    var sideEnd = keepEnd(document.getElementById('subagent-chat-scroll'));
+    }, document.getElementById('timeline'));
+    var sideEnd = keepEnd(document.getElementById('subagent-chat-scroll'), null, document.getElementById('subagent-timeline'));
     var roomEnd = keepEnd(document.getElementById('room-log'));
 
     /* A message box is as tall as its text. The card keeps its height while the text is measured,
@@ -4035,24 +4065,29 @@
       if (state.subRun && state.subRun === state.mapSelectedId && state.subRun !== state.selectedId) drawSideTimeline();
     }
 
-    /* A sent message leaves the box and travels to its place. A copy travels: the message has its
-       place from the first frame, so the chat does not move, and a redraw on the way does no harm. */
+    /* Where the words in a text box stand. */
+    function wordsAt(input) {
+      var box = input.getBoundingClientRect(), look = getComputedStyle(input);
+      return { left: box.left + parseFloat(look.paddingLeft), top: box.top + parseFloat(look.paddingTop) };
+    }
+    /* A sent message travels from where its words were written to its place. A copy travels: the message
+       has its place from the first frame, so the chat does not move, and a redraw on the way does no harm. */
     var flights = new Set();
-    function sendOff(key, list, end, input) {
+    function sendOff(key, list, end, from) {
       function spot() { return list.querySelector('[data-sent="' + key + '"]'); }
-      var node = spot(), view = list.parentNode.getBoundingClientRect();
+      var node = spot(), view = list.closest('.from-end').getBoundingClientRect();
       if (!node) return;
       /* Something tall can stand below the message, such as a question of the agent. */
-      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(); }
+      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(node); }
       if (document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-      var copy = el('div', 'flight'), start = input.getBoundingClientRect().top;
+      var copy = el('div', 'flight'), words = node.querySelector('.msg-body').getBoundingClientRect();
       copy.setAttribute('aria-hidden', 'true');
       copy.inert = true;
       copy.style.width = node.offsetWidth + 'px';
+      copy.style.setProperty('--from', (from.left - words.left) + 'px ' + (from.top - words.top) + 'px');
       copy.append(node.cloneNode(true));
-      input.closest('main, .subagent-chat-wrap').append(copy);
-      var zero = copy.getBoundingClientRect();
-      copy.style.setProperty('--from', start - node.getBoundingClientRect().top + 'px');
+      list.closest('main, .subagent-chat-wrap').append(copy);
+      var zero = copy.getBoundingClientRect(), frames = 0;
       function land() {
         if (!flights.delete(key)) return;
         copy.remove();
@@ -4062,11 +4097,11 @@
       /* The place can move while the message travels, for example when another one is sent. */
       function follow() {
         if (!flights.has(key)) return;
-        end.settle();
         var there = spot();
         if (!there || !there.offsetParent) return land();
         var at = there.getBoundingClientRect();
         copy.style.transform = 'translate(' + (at.left - zero.left) + 'px,' + (at.top - zero.top) + 'px)';
+        if (frames++ === 1) copy.classList.add('off');
         requestAnimationFrame(follow);
       }
       flights.add(key);
@@ -4074,7 +4109,7 @@
       follow();
       copy.firstChild.addEventListener('animationend', function (e) { if (e.target === copy.firstChild) land(); });
       /* A tab that goes to the background stops the animation. */
-      setTimeout(land, 1000);
+      setTimeout(land, 1500);
     }
 
     /* The first message of a new session stands in the chat before the session exists. */
@@ -7321,7 +7356,7 @@
     function cacheRunEvents(runId, events, lastSeq, truncated) {
       if (!runId || !events || !events.length) return;
       if (runEventsCache.has(runId)) runEventsCache.delete(runId);
-      runEventsCache.set(runId, { events: events.slice(), lastSeq: lastSeq || 0, truncated: !!truncated });
+      runEventsCache.set(runId, { events: events.slice(-EVENTS_KEPT), lastSeq: lastSeq || 0, truncated: !!truncated || events.length > EVENTS_KEPT });
       while (runEventsCache.size > 20) {
         var oldest = runEventsCache.keys().next().value;
         runEventsCache.delete(oldest);
@@ -7368,13 +7403,13 @@
           state.events = cached.events.slice();
           state.lastSeq = cached.lastSeq || 0;
           state.eventsTruncated = !!cached.truncated;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
           restoredFromCache = true;
         } else {
           state.events = [];
           state.lastSeq = 0;
           state.eventsTruncated = false;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
         }
         state.messages = [];
         state.diffText = '';
@@ -7396,8 +7431,7 @@
         var tlEl = document.getElementById('timeline');
         if (begun) tlEl.runId = runId;
         else {
-          tlEl.replaceChildren();
-          tlEl.units = {};
+          emptyChat(tlEl);
           tlEl.runId = null;
         }
         tlEl.__sig = null;
@@ -7653,49 +7687,43 @@
       note.replaceChildren(el('span', '', { messages: 'Only messages', tools: 'Only steps', errors: 'Only errors' }[state.evFilter]), all);
     }
 
-    /* The server caps a first page of events; make the gap explicit instead of
-       letting the transcript silently start mid-run. */
-    function buildEventsTruncatedBanner(events) {
-      var banner = el('div', 'events-truncated-banner');
-      banner.id = 'events-truncated-banner';
-      banner.appendChild(el('span', '', 'Earlier events hidden (showing latest ' + events.length + ')'));
-      if (state.olderEventsUnavailable) {
-        banner.appendChild(el('span', 'events-truncated-note', 'This server has no older event page.'));
-        return banner;
-      }
-      var btn = el('button', 'action-btn', 'Load older events');
-      btn.id = 'load-older-events-btn';
-      btn.type = 'button';
-      btn.addEventListener('click', function () { loadOlderEvents(btn); });
-      banner.appendChild(btn);
-      return banner;
+    /* The page holds the newest events. Older ones come when somebody scrolls to them, and go
+       again once they are back at the end. */
+    var EVENTS_KEPT = 2000;
+    function buildOlderRow() {
+      var row = el('div', 'events-truncated-banner'), failed = state.olderFailed;
+      row.id = 'events-truncated-banner';
+      row.setAttribute('role', 'status');
+      row.append(el('span', '', failed ? 'Could not load earlier messages.' : 'Loading earlier messages'));
+      if (failed) row.append(plainButton('btn-secondary', 'Try again', function () { state.olderFailed = false; loadOlderEvents(); }));
+      return row;
     }
-
-    function loadOlderEvents(btn) {
-      var runId = state.selectedId;
-      if (!runId || !state.events.length) return;
-      var firstSeq = state.events[0].seq;
-      if (firstSeq === undefined || firstSeq === null) return;
-      btn.disabled = true;
-      btn.textContent = 'Loading…';
-      apiGet('/api/runs/' + encodeURIComponent(runId) + '/events?before=' + encodeURIComponent(firstSeq)).then(function (data) {
-        if (state.selectedId !== runId) return;
-        var older = (data.events || []).filter(function (ev) {
-          return ev.seq !== undefined && ev.seq !== null && ev.seq < firstSeq;
-        });
-        if (!older.length) {
-          state.olderEventsUnavailable = true;
-          renderChat();
-          return;
-        }
+    var olderLoading = null;
+    function loadOlderEvents() {
+      var runId = state.selectedId, first = state.events[0];
+      if (!runId || !first || !state.eventsTruncated || state.olderFailed) return Promise.resolve();
+      if (olderLoading && olderLoading.runId === runId) return olderLoading.done;
+      var mine = olderLoading = { runId: runId };
+      mine.done = apiGet('/api/runs/' + encodeURIComponent(runId) + '/events?before=' + first.seq).then(function (data) {
+        olderLoading = null;
+        if (state.selectedId !== runId || state.events[0] !== first) return;
+        var older = (data.events || []).filter(function (ev) { return ev.seq < first.seq; });
         state.events = older.concat(state.events);
-        state.eventsTruncated = !!data.truncated;
-        renderChat();
-      }).catch(function (err) {
-        btn.disabled = false;
-        btn.textContent = 'Load older events';
-        toast('Could not load older events: ' + (err.message || 'request failed'), 'error');
+        state.eventsTruncated = !!data.truncated && older.length > 0;
+        drawTimeline();
+      }).catch(function () {
+        olderLoading = null;
+        if (state.selectedId !== runId) return;
+        state.olderFailed = true;
+        drawTimeline();
       });
+      return mine.done;
+    }
+    /* A session that works for hours does not fill the memory of the page. */
+    function dropOldEvents() {
+      if (state.events.length < EVENTS_KEPT * 1.5 || changes[state.selectedId] || document.getElementById('chat-scroll').scrollTop < -4) return;
+      state.events = state.events.slice(-EVENTS_KEPT);
+      state.eventsTruncated = true;
     }
 
     var eventsLoadToken = 0;
@@ -7738,19 +7766,21 @@
         state.eventsLoadError = null;
         renderChat();
       }
-      var url = '/api/runs/' + encodeURIComponent(runId) + '/events';
+      var url = '/api/runs/' + encodeURIComponent(runId) + '/events', settled = !!(leaving[runId] || {}).done;
       if (!reset && state.events.length) url += '?after=' + state.lastSeq;
       apiGet(url, controller ? { signal: controller.signal } : null).then(function (data) {
         if (eventsInFlight === request) eventsInFlight = null;
         if (state.selectedId !== runId || myToken !== eventsLoadToken) return;
         var evs = data.events || [];
+        heardOf(runId, evs, settled);
         if (!reset && state.events.length) evs = evs.filter(function(ev) { return ev.seq > state.lastSeq; });
         if (reset) {
           state.events = evs;
           state.eventsTruncated = !!data.truncated;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
         } else if (evs.length) {
           state.events = state.events.concat(evs);
+          dropOldEvents();
         }
         if (state.events.length) {
           state.lastSeq = state.events[state.events.length - 1].seq || state.lastSeq;
@@ -7764,6 +7794,7 @@
         renderChat();
         cacheRunEvents(runId, state.events, state.lastSeq, state.eventsTruncated);
         state.timelineKey = key;
+        showRefused();
       }).catch(function (err) {
         if (eventsInFlight === request) eventsInFlight = null;
         if (err && err.name === 'AbortError') return;
@@ -8198,8 +8229,11 @@
 
     /* Keyed update: a row whose signature did not change keeps its node, so
        selection, focus, open folds and faces survive every poll. */
-    function reconcile(parent, units) {
-      var old = parent.units || {}, next = {}, cursor = parent.firstChild;
+    function reconcile(parent, units, look) {
+      var old = parent.units || {}, next = {}, stays = new Set(units.map(function (u) { return u.key; }));
+      /* What goes leaves first, so that nothing that stays has to move: that would cost it the focus. */
+      Object.keys(old).forEach(function (k) { if (!stays.has(k) && old[k].node.parentNode === parent) old[k].node.remove(); });
+      var cursor = parent.firstChild;
       units.forEach(function (u) {
         var was = old[u.key], node;
         if (was && was.sig === u.sig) node = was.node;
@@ -8210,13 +8244,135 @@
             was.node.replaceWith(node);
           }
         }
-        if (u.after) u.after(node);
+        if (u.after) u.after(node, look);
         next[u.key] = { sig: u.sig, node: node };
         if (node === cursor) cursor = cursor.nextSibling;
         else if (node.nextSibling !== cursor || node.parentNode !== parent) parent.insertBefore(node, cursor);
       });
-      Object.keys(old).forEach(function (k) { if (!next[k] && old[k].node.parentNode === parent) old[k].node.remove(); });
       parent.units = next;
+    }
+
+    /* -------------------------------------------------------------------
+       The part of a chat that is on the page
+       A chat can hold a whole day. The page has only what is in view and `NEAR` pixels around
+       it, so the cost does not grow with the chat. The rest stands as gaps with the height it
+       had when it was last seen, or a guess. A list is filled by its units, and the turns in
+       it by their rows, in the same way.
+       What leaves or comes above the reader cannot move the text, since a chat is scrolled from
+       its end. What was guessed wrong below the reader is put right by `keepEnd`.
+       ------------------------------------------------------------------- */
+    var NEAR = 1000;
+    function emptyChat(list) {
+      list.replaceChildren();
+      list.units = {};
+      list.all = [];
+      list.shown = [];
+      list.tall = new Map();
+    }
+    function fillChat(list) {
+      var box = list.closest('.from-end'), view = box.getBoundingClientRect();
+      if (!view.height || !list.all) return;
+      if (list.wide !== list.clientWidth) { list.wide = list.clientWidth; list.tall = new Map(); }
+      var sel = window.getSelection(), range = sel.rangeCount ? sel.getRangeAt(0) : null;
+      if (range && !range.intersectsNode(list)) range = null;
+      var look = { list: list, tall: list.tall, want: list.want, range: range, reads: box.scrollTop < -4, top: view.top, bottom: view.bottom };
+      var changed = false, flow = box.firstElementChild;
+      /* While parts are on their way in, the chat is shorter, and the browser would cut the position. */
+      if (look.reads) flow.style.minHeight = flow.offsetHeight + 'px';
+      /* A guess that was too tall leaves room for more. */
+      for (var pass = 0; pass < 8; pass++) {
+        look.came = false;
+        fillPart(list, list.all, look);
+        if (!look.came) break;
+        changed = true;
+      }
+      flow.style.minHeight = '';
+      if (changed && list.filled) list.filled();
+      if (list.older && list.shown[0] && !list.shown[0].gap) list.older();
+    }
+    /* Shows what is wanted of `units` in `parent`, and sets `look.came` when something came or went. */
+    function fillPart(parent, units, look) {
+      var old = parent.units || {}, shown = parent.shown || [], tall = look.tall, at = {}, sums = [0], known = 0, count = 0;
+      shown.forEach(function (one, i) {
+        if (one.gap || !one.node.isConnected) return;
+        var next = shown[i + 1], end = next && next.node.isConnected ? next.node.offsetTop
+          : one.node.offsetParent === parent ? parent.offsetHeight : parent.offsetTop + parent.offsetHeight;
+        tall.set(one.key, Math.max(0, end - one.node.offsetTop));
+      });
+      units.forEach(function (u) { if (tall.has(u.key)) { known += tall.get(u.key); count++; } });
+      var guess = count ? known / count : parent === look.list ? 300 : 60;
+      units.forEach(function (u, i) { at[u.key] = i; sums.push(sums[i] + (tall.has(u.key) ? tall.get(u.key) : guess)); });
+      /* Where the units stand now: from the first one in view, or from the end that is known. */
+      var rect = parent.getBoundingClientRect(), base = null;
+      if (shown.length) shown.some(function (one) {
+        if (at[one.key] === undefined || !one.node.isConnected) return false;
+        var now = one.node.getBoundingClientRect();
+        if (now.bottom <= look.top) return false;
+        base = now.top - sums[at[one.key]];
+        return true;
+      });
+      if (base === null || !look.reads) base = look.reads && rect.top >= look.bottom ? rect.top : rect.bottom - sums[units.length];
+      var from = look.top - NEAR, to = look.bottom + NEAR, first = Infinity, last = -1;
+      function held(u) {
+        var node = old[u.key] && old[u.key].node;
+        return u.stays || u.key === look.want || u.rows && u.rows.some(function (row) { return row.key === look.want; }) ||
+          node && node.contains(document.activeElement);
+      }
+      if (look.range) {
+        /* A selection can be copied only when all of it is there. It begins with a click, whose place stays too. */
+        if (!shown.length) { first = 0; last = units.length; }
+        shown.forEach(function (one, i) {
+          if (at[one.key] === undefined || !look.range.intersectsNode(one.node)) return;
+          first = Math.min(first, at[one.key]);
+          last = Math.max(last, one.gap && shown[i + 1] ? at[shown[i + 1].key] - 1 : one.gap ? units.length : at[one.key]);
+        });
+      }
+      var next = [], gap = null, came = false;
+      units.forEach(function (u, i) {
+        if (base + sums[i + 1] > from && base + sums[i] < to || i >= first && i <= last || held(u)) {
+          gap = null;
+          came = came || !old[u.key];
+          next.push(u);
+        } else {
+          came = came || !!old[u.key];
+          if (!gap) next.push(gap = chatGap(u.key));
+          gap.sig += sums[i + 1] - sums[i];
+        }
+      });
+      look.came = look.came || came;
+      reconcile(parent, next, look);
+      parent.shown = next.map(function (u) { return { key: u.gap || u.key, gap: !!u.gap, node: parent.units[u.key].node }; });
+    }
+    function chatGap(key) {
+      return { key: 'gap:' + key, gap: key, sig: 0, build: function (old) {
+        var node = old || el('div', 'chat-gap');
+        /* Somebody who goes from button to button, or a screen reader, comes to what is not there. */
+        if (!old) node.append(plainButton('sr-only', 'More messages', function () { node.scrollIntoView({ block: 'end' }); }));
+        node.style.height = this.sig + 'px';
+        return node;
+      } };
+    }
+    /* Shows one message of the chat, wherever it is. `end` is the `keepEnd` of the chat. */
+    function showUnit(list, seq, end) {
+      var target = null, there;
+      list.want = null;
+      list.all.forEach(function (u) {
+        /* Pieces of one answer stand in one message, which has the number of the first. */
+        (u.rows || [u]).forEach(function (row) { if (row.seq === seq || row.seq < seq) { list.want = row.key; there = row.seq; } });
+      });
+      if (!list.want) return null;
+      fillChat(list);
+      target = list.querySelector('[data-seq="' + there + '"]');
+      if (target) {
+        if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        /* What is around it is built where it stands now, and then it has its place. */
+        for (var n = 0; n < 3; n++) { target.scrollIntoView({ block: 'center' }); fillChat(list); }
+        end.stay(target);
+      }
+      list.want = null;
+      return target;
     }
 
     var expandedPrompts = new Set();
@@ -8279,13 +8435,13 @@
         undoBtn.title = 'Undo to this point';
         undoBtn.setAttribute('aria-label', 'Undo to this point');
         undoBtn.append(icon('undo'), document.createTextNode('Undo'));
-        undoBtn.onclick = function () { confirmUndoMessage(undoTurn, text, false); };
+        undoBtn.onclick = function () { startChange(undoTurn, text, 'undo'); };
         var editBtn = el('button', 'edit-text');
         editBtn.type = 'button';
         editBtn.title = 'Edit and resend from here';
         editBtn.setAttribute('aria-label', 'Edit message');
         editBtn.append(icon('pencil'), document.createTextNode('Edit'));
-        editBtn.onclick = function () { confirmUndoMessage(undoTurn, text, true); };
+        editBtn.onclick = function () { startChange(undoTurn, text, 'edit'); };
         tools.append(undoBtn, editBtn);
       }
       if (!body) {
@@ -9407,7 +9563,7 @@
       var gap = '';
       if (container.id === 'timeline') {
         gap = state.eventsTruncated
-          ? 'T:' + (events.length ? events[0].seq : '') + ':' + (state.olderEventsUnavailable ? '1' : '0')
+          ? 'T:' + (events.length ? events[0].seq : '') + ':' + (state.olderFailed ? '1' : '0')
           : 'F';
         gap += '~' + (state.eventsLoading ? '1' : '0') + (state.eventsLoadError || '');
       }
@@ -9419,6 +9575,34 @@
       ].join('~');
     }
 
+    /* What is in the conversation now. The events stay as they were recorded, and a marker says
+       which messages an undo has taken or brought back. `going` was sent a moment ago: those are
+       gone for the person, whatever the agent still says before it stops. */
+    function conversation(events, prompt, going) {
+      var visible = [], undone = {};
+      function takeBack(target, seq, files) {
+        var cut = visible.findIndex(function (ev) { return ev.seq >= target; });
+        if (seq) undone[seq] = { prompt: prompt, visible: visible };
+        visible = cut < 0 ? visible.slice() : visible.slice(0, cut);
+        if (target === -1) prompt = false;
+        if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
+        if (files) visible.push({seq: seq, rewindFiles: files});
+      }
+      events.forEach(function (ev) {
+        var summary = ev.role === 'system' && (ev.event || {}).type === 'completed' && ev.event.summary || '';
+        var marker = /^\[rewound before message (-?\d+); files (kept|restored)/.exec(summary);
+        var back = !marker && /^\[brought back the messages of (\d+)\]$/.exec(summary);
+        if (marker) {
+          takeBack(Number(marker[1]), ev.seq, marker[2]);
+        } else if (back) {
+          var had = undone[back[1]];
+          if (had) { visible = had.visible.slice(); prompt = had.prompt; }
+        } else visible.push(ev);
+      });
+      if (going) takeBack(going.seq);
+      return { events: visible, prompt: prompt };
+    }
+
     function renderTimeline(container, events, filter) {
       var main = container.id === 'timeline';
       var cur = getRun(main ? state.selectedId : state.mapSelectedId) || (main && !state.selectedId && starting) || null;
@@ -9428,8 +9612,9 @@
       var sig = transcriptSignature(container, events, filter, cur, childRuns) + sent.map(function (item, i) {
         return '~' + [item.id, item.status, item.text.length, reasons[i], interrupting.has(cur.id)].join(':');
       }).join('');
+      if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changes[cur.id] ? '~' + changes[cur.id].kind + changes[cur.id].seq : '');
       if (container.__sig === sig) return;
-      if (container.runId !== (cur && cur.id)) { container.replaceChildren(); container.units = {}; container.runId = cur && cur.id; }
+      if (container.runId !== (cur && cur.id)) { emptyChat(container); container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
       var runActive = !!(cur && ACTIVE_STATUSES[cur.status]);
       var family = cur ? getFamilyForRun(cur.id) : null;
@@ -9437,34 +9622,21 @@
 
       /* The very first thing in the transcript is the gap notice. */
       if (main && state.eventsTruncated && events.length) {
-        units.push({ key: 'gap', sig: events.length + ':' + state.olderEventsUnavailable, build: function () { return buildEventsTruncatedBanner(events); } });
+        units.push({ key: 'older', sig: String(state.olderFailed), build: buildOlderRow });
       }
 
       // The original prompt lives on the run. Even event zero can be a follow-up
       // when the first turn was stopped before the agent emitted anything.
-      // Keep the original events for paging and audit. A completed undo cuts
-      // the active branch at an exact event, including the run prompt (-1).
-      var hasPrompt = cur && cur.prompt;
-      var visible = [];
-      events.forEach(function (ev) {
-        var inner = ev.event || {};
-        var marker = ev.role === 'system' && inner.type === 'completed' &&
-          /^\[rewound before message (-?\d+); files (kept|restored)\]$/.exec(inner.summary || '');
-        if (marker) {
-          var target = Number(marker[1]);
-          if (target === -1) hasPrompt = false;
-          while (visible.length && visible[visible.length - 1].seq >= target) visible.pop();
-          if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
-          visible.push({seq: ev.seq, rewindFiles: marker[2]});
-        } else visible.push(ev);
-      });
-      events = visible;
-      function messageTarget(turn, seq) {
-        if (!main || !cur || !Number.isInteger(seq)) return null;
-        return { runId: cur.id, turn: turn, seq: seq };
+      // With older events still on the server, the start of the chat is not here yet.
+      var hasPrompt = cur && cur.prompt && !(main && state.eventsTruncated);
+      var now = conversation(events, hasPrompt, main && cur && leaving[cur.id]);
+      hasPrompt = now.prompt;
+      events = now.events;
+      function messageTarget(seq) {
+        return main && cur && Number.isInteger(seq) ? { runId: cur.id, seq: seq } : null;
       }
       function userUnit(key, text, when, seq, target, notes, state) {
-        return { key: key, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
+        return { key: key, seq: seq, said: true, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
           var node = buildMessage('user', text, when, cur.id + ':' + seq, target, false, old && old.said === text.trim() ? old.querySelector('.msg-body') : null);
           node.said = text.trim();
           node.dataset.seq = seq;
@@ -9474,8 +9646,16 @@
           return node;
         } };
       }
-      if (hasPrompt && filter !== 'tools' && filter !== 'errors') {
-        units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(1, -1)));
+      /* The message that is being edited or undone. */
+      function changeUnit(seq) {
+        var c = main && changes[cur.id];
+        if (!c || c.seq !== seq) return false;
+        var edits = c.kind === 'edit';
+        units.push({ key: 'change' + seq, seq: edits ? c.node.dataset.seq : null, stays: true, sig: '', build: function () { return c.node; } });
+        return edits;
+      }
+      if (hasPrompt && filter !== 'tools' && filter !== 'errors' && !changeUnit(-1)) {
+        units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(-1)));
       }
       if (cur && cur.workflow && filter === 'all') {
         units.push({ key: 'workflow', sig: cur.workflow.id, build: function () {
@@ -9485,7 +9665,6 @@
 
       /* Normalize: coalesce text and thinking, pair tool calls with their results,
          and slot started agents in at the moment they were created. */
-      var userTurnCount = hasPrompt ? 1 : 0;
       var items = [];
       var openTools = [];
       var lastModel = '';
@@ -9542,15 +9721,10 @@
             if (!items.some(function (it) { return it.kind === 'note' && it.text === note.text && it.label === 'Warning'; })) items.push(Object.assign({ kind: 'note', seq: ev.seq, at: at }, note));
             return;
           }
-          var userTurn = 0;
-          if (role === 'user') {
-            userTurnCount += 1;
-            userTurn = userTurnCount;
-          }
           if (prev && prev.kind === 'text' && prev.role === role && role !== 'user') {
             prev.text += text;
           } else {
-            items.push({ kind: 'text', role: role, text: text, created_at_ms: at, seq: ev.seq, userTurn: userTurn });
+            items.push({ kind: 'text', role: role, text: text, created_at_ms: at, seq: ev.seq });
           }
           return;
         }
@@ -9632,7 +9806,7 @@
 
       if (main) {
         state.messages = items.filter(function (entry) { return entry.kind === 'text'; });
-        if (hasPrompt) {
+        if (now.prompt) {
           state.messages.unshift({ role: 'user', seq: 'prompt', text: cur.prompt, created_at_ms: cur.created_at_ms });
         }
         renderFloatingTodo(events);
@@ -9693,18 +9867,21 @@
         turn.rows.push(unit);
       }
       function turnUnit(t) {
+        var answers = units.length && units[units.length - 1].said;
         return {
           key: t.key,
+          rows: t.rows,
           get sig() { return t.author + ':' + t.when; },
           build: function () { return buildTurn(t, cur); },
-          after: function (node) {
+          after: function (node, look) {
+            node.classList.toggle('answers', !!answers);
             var face = node.querySelector('.dg-av');
             if (face && t.author === 'self') {
               if (t === turn) face.dataset.dgRun = cur.id;
               else delete face.dataset.dgRun;
               dingoFaces.mood(face, t === turn ? runMood(cur) : 'idle');
             }
-            reconcile(node.querySelector('.turn-body'), t.rows);
+            fillPart(node.querySelector('.turn-body'), t.rows, look);
           }
         };
       }
@@ -9795,10 +9972,11 @@
         }
         if (b.role === 'user') {
           turn = null;
-          units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.userTurn, b.seq)));
+          if (changeUnit(b.seq)) return;
+          units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.seq)));
           return;
         }
-        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, sig: b.text.length, build: function () {
+        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, seq: b.seq, sig: b.text.length, build: function () {
           var msg = buildMessage(b.role, b.text, b.created_at_ms, cur && cur.id + ':' + b.seq, null);
           msg.dataset.seq = b.seq;
           linkAgentNames(msg.querySelector('.msg-body'), family);
@@ -9843,8 +10021,13 @@
           return loading;
         } });
       }
-      reconcile(container, units);
-      paintTurnTime(container, cur, events);
+      container.all = units;
+      container.older = main && state.eventsTruncated ? loadOlderEvents : null;
+      container.filled = function () {
+        paintTurnTime(container, cur, events);
+        if (main) linkFiles();
+      };
+      fillChat(container);
       container.__sig = sig;
     }
 
@@ -14064,8 +14247,7 @@
         state.subLastSeq = 0;
         state.subEvents = [];
         var subTimeline = document.getElementById('subagent-timeline');
-        subTimeline.replaceChildren();
-        subTimeline.units = {};
+        emptyChat(subTimeline);
         reset = true;
       }
       var url = '/api/runs/' + encodeURIComponent(id) + '/events';
@@ -14144,112 +14326,205 @@
         .catch(function (e) { toast(e.message, 'error'); });
     }
 
+    /* -------------------------------------------------------------------
+       Editing or undoing a message
+       It happens where the message stands: below it everything that will go is faded. One
+       request to the server stops the agent, takes the messages back and sends the new text.
+       ------------------------------------------------------------------- */
+    var changes = {};         // by run, what is being written: { runId, seq, kind, prefix, node, input, pictures, files, restore }
+    var leaving = {};         // by run, until the page has heard of it: the first message that goes, and what the person had seen then
     var undoPending = new Set();
 
-    function confirmUndoMessage(target, raw, editing) {
-      var runId = target.runId;
-      var run = getRun(runId);
-      if (!run || runId !== state.selectedId || undoPending.has(runId)) return;
+    function startChange(target, raw, kind) {
+      if (undoPending.has(target.runId)) return;
       var text = stripUserPromptDirectives(raw).text;
-      var prefix = raw.slice(0, raw.length - text.length);
-      var lastSeq = state.events.length ? state.events[state.events.length - 1].seq : -1;
-      var cps = (state.details && state.details.checkpoints) || [];
-      var cp = !state.eventsTruncated && cps.find(function (c) { return c.exec_dir && Number(c.turn_seq) === target.turn; });
-      openModal(editing ? 'Edit message' : 'Undo to this point', function (box, token) {
-        var card = el('div', 'danger-confirm');
-        card.id = 'undo-confirm-modal';
-        var editor;
-        if (editing) {
-          var field = el('div', 'field');
-          editor = el('textarea');
-          editor.id = 'message-edit-input';
-          editor.setAttribute('aria-label', 'Message');
-          editor.value = text;
-          field.appendChild(editor);
-          card.appendChild(field);
-        } else {
-          card.appendChild(el('div', 'rewind-preview', text));
+      var c = { runId: target.runId, seq: target.seq, kind: kind, prefix: raw.slice(0, raw.length - text.length), pictures: [], files: [], restore: false };
+      if (kind === 'edit') {
+        c.text = text.replace(/\[image:\s*([^\]\n]+)\]/g, function (reference, path) {
+          c.pictures.push({ reference: reference, path: path.trim(), previewUrl: attachmentPreviewUrl(path.trim()) });
+          return attachmentMarker(c.pictures.length);
+        }).replace(/^(?:\s*\[image \d+\])+\s*|\s*(?:\[image \d+\]\s*)+$/g, '');
+      }
+      openChange(c);
+      apiGet('/api/runs/' + encodeURIComponent(c.runId) + '/changed-files?before_seq=' + c.seq).then(function (found) {
+        c.files = found.files || [];
+        c.restore = kind === 'undo' && c.files.length > 0;
+        drawChange(c);
+      }).catch(function () { /* Without an answer nothing is offered, and the files stay. */ });
+    }
+    function openChange(c) {
+      changes[c.runId] = c;
+      if (!c.node) buildChange(c);
+      drawChange(c);
+      drawTimeline();
+      chatEnd.keep(c.node);
+      if (c.input) growInput(c.input);
+      (c.input || c.go).focus({ preventScroll: true });
+    }
+    function buildChange(c) {
+      var editing = c.kind === 'edit';
+      c.node = el('div', 'change');
+      if (editing) c.node.dataset.seq = c.seq < 0 ? 'prompt' : c.seq;
+      c.node.setAttribute('role', 'group');
+      c.node.setAttribute('aria-label', editing ? 'Edit message' : 'Undo to this point');
+      c.foot = el('div', 'change-foot');
+      var cancel = plainButton('btn-secondary', 'Cancel', endChange);
+      if (editing) {
+        var card = el('div', 'composer-card'), bar = el('div', 'composer-bar');
+        c.input = el('textarea', 'composer-input');
+        c.input.rows = 1;
+        c.input.value = c.text;
+        c.input.setAttribute('aria-label', 'Message');
+        c.input.addEventListener('input', function () { growInput(c.input); drawChange(c); });
+        c.input.addEventListener('keydown', function (e) {
+          if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter' || e.isComposing) return;
+          e.preventDefault();
+          sendChange(c);
+        });
+        c.bar = el('div', 'composer-attachments');
+        c.bar.setAttribute('aria-label', 'Attached images');
+        c.go = iconButton('send-btn', 'send');
+        c.go.setAttribute('aria-label', 'Send');
+        c.go.title = 'Send (' + keyLabel('⌘↩') + ')';
+        c.filesHost = el('span', 'grow');
+        bar.append(c.filesHost, cancel, c.go);
+        card.append(c.bar, c.input, bar);
+        c.node.append(card, c.foot);
+      } else {
+        c.go = plainButton('btn-primary', 'Undo', function () {});
+        c.filesHost = el('span');
+        c.actions = el('div', 'change-actions');
+        c.actions.append(c.filesHost, cancel, c.go);
+        c.node.append(c.foot);
+      }
+      c.go.addEventListener('click', function () { sendChange(c); });
+    }
+    /* Everything in it that can change while it is open. The text box and the buttons stay the same nodes. */
+    function drawChange(c) {
+      c.foot.replaceChildren();
+      if (c.error) {
+        var failed = el('div', 'change-error');
+        failed.setAttribute('role', 'alert');
+        failed.append(icon('info'), c.error);
+        c.foot.append(failed);
+      }
+      if (featureValue('leaving', '', true)) {
+        var note = el('div', 'change-note', c.input ? 'Messages below this one leave the chat.' : 'This message and those below it leave the chat.');
+        note.append(plainButton('quiet-btn', "Don't show again", function () {
+          apiPost('/api/features', { id: 'leaving', enabled: false }).then(function (d) {
+            featureChoices = d.features || featureChoices;
+            drawChange(c);
+            (c.input || c.go).focus({ preventScroll: true });
+          }).catch(function (e) { toast(e.message, 'error'); });
+        }));
+        c.foot.append(note);
+      }
+      if (c.actions) c.foot.append(c.actions);
+      c.filesHost.replaceChildren();
+      if (c.files.length) {
+        var label = el('span', 'change-files'), pick = plainButton('switch', '', function () { c.restore = !c.restore; drawChange(c); });
+        var words = 'Put back ' + (c.files.length === 1 ? '1 file' : c.files.length + ' files');
+        pick.setAttribute('aria-label', words);
+        pick.setAttribute('aria-pressed', String(c.restore));
+        label.title = c.files.slice(0, 20).join('\n') + (c.files.length > 20 ? '\nand ' + (c.files.length - 20) + ' more' : '');
+        label.append(pick, words);
+        c.filesHost.append(label);
+      }
+      if (!c.input) return;
+      drawPictures(c.bar, c.pictures, c.input, function (left) { c.pictures = left; });
+      c.go.disabled = !c.input.value.trim() && !c.pictures.length;
+      c.go.dataset.empty = String(c.go.disabled);
+    }
+    function endChange() {
+      var c = changes[state.selectedId];
+      if (!c) return;
+      delete changes[c.runId];
+      chatEnd.keep(null);
+      drawTimeline();
+      var back = document.querySelector('#timeline [data-seq="' + (c.seq < 0 ? 'prompt' : c.seq) + '"] .' + c.kind + '-text');
+      if (back) back.focus({ preventScroll: true });
+    }
+    function sendChange(c) {
+      if (c.go.disabled || undoPending.has(c.runId) || c.runId !== state.selectedId) return;
+      var text = c.input && (c.prefix + resolveAttachmentPrompt(c.input.value.trim(), c.pictures)).trim();
+      var from = c.input && wordsAt(c.input), item = null, run = getRun(c.runId);
+      var ask = { before_seq: c.seq, seen_seq: state.lastSeq, restore_files: c.restore,
+        own: (takenStore[c.runId] || []).map(function (sent) { return sent.text; }) };
+      undoPending.add(c.runId);
+      leaving[c.runId] = { seq: c.seq, seen: state.lastSeq };
+      delete changes[c.runId];
+      c.error = '';
+      chatEnd.keep(null);
+      if (c.input) {
+        ask.prompt = text;
+        ask.no_review = !!stripUserPromptDirectives(c.prefix).planMode;
+        item = enqueueMessage(c.runId, text, ask.no_review);
+        startSending(c.runId, item);
+      }
+      drawSent();
+      if (item) {
+        chatEnd.go();
+        sendOff(item.id, document.getElementById('timeline'), chatEnd, from);
+      }
+      document.getElementById('main-input').focus({ preventScroll: true });
+      apiPost('/api/runs/' + encodeURIComponent(c.runId) + '/take-back', ask).then(function (r) {
+        if (leaving[c.runId]) leaving[c.runId].done = true;
+        if (item) {
+          takenByDingo(c.runId, item);
+          optimisticBusy[c.runId] = { minPollSerial: pollSerial + 1, previousUpdate: run && run.updated_at_ms };
+          if (run) run.status = 'running';
         }
-        card.appendChild(el('p', 'danger-warning', editing
-          ? 'Sending replaces this message and removes later turns from the conversation.'
-          : 'This message and all later turns will leave the conversation.'));
-        var toggle = el('label', 'undo-revert-toggle');
-        var checkbox = el('input');
-        checkbox.type = 'checkbox';
-        checkbox.id = 'undo-revert-files';
-        checkbox.checked = !!cp && !editing;
-        checkbox.disabled = !cp;
-        toggle.append(checkbox, document.createTextNode(' Revert file changes'));
-        var note = el('div', 'tl-meta');
-        function updateNote() {
-          note.textContent = checkbox.checked
-            ? 'Puts back the files changed while these turns ran, your own edits in that time included. If one of them was changed since, nothing is undone.'
-            : cp ? 'Your files will stay as they are.' : 'Files kept. No matching checkpoint available.';
+        var undo = Number.isInteger(r.marker) ? ['Undo', function () { bringBack(c.runId, r.marker); }] : null;
+        toast(item ? 'Edited message sent' : c.restore ? 'Messages taken back, files put back' : 'Messages taken back', 'success', undo);
+      }, function (e) {
+        delete leaving[c.runId];
+        if (item) dropSent(c.runId, item);
+        c.error = e.message;
+        if (c.runId === state.selectedId && state.activeTab === 'chat') {
+          /* The chat went to its end with the message, which can be far from where it was written. */
+          openChange(c);
+          c.show = true;
+          return showRefused();
         }
-        checkbox.onchange = updateNote;
-        updateNote();
-        var error = el('div', 'rewind-error');
-        error.setAttribute('role', 'alert');
-        var foot = el('div', 'modal-foot');
-        var cancel = el('button', 'btn-secondary', 'Cancel');
-        cancel.type = 'button';
-        cancel.id = 'undo-cancel-btn';
-        cancel.onclick = function () { closeModal(token); };
-        var label = editing ? 'Save & send' : 'Undo';
-        var confirm = el('button', editing ? 'btn-primary' : 'btn-primary danger', label);
-        confirm.type = 'button';
-        confirm.id = 'undo-confirm-btn';
-        if (editing) {
-          editor.oninput = function () { confirm.disabled = !editor.value.trim() || editor.value === text; };
-          editor.oninput();
-          editor.onkeydown = function (e) {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing) {
-              e.preventDefault();
-              confirm.click();
-            }
-          };
-        }
-        confirm.onclick = function () {
-          if (undoPending.has(runId) || runId !== state.selectedId) return;
-          if (queueFor(runId, false).length) {
-            error.textContent = 'Finish or remove queued messages first.';
-            return;
-          }
-          var replacement = editing ? prefix + editor.value : null;
-          var payload = {before_seq: target.seq, last_seq: lastSeq, revert_files: checkbox.checked};
-          if (checkbox.checked) payload.checkpoint_id = cp.id;
-          undoPending.add(runId);
-          confirm.disabled = cancel.disabled = checkbox.disabled = true;
-          if (editor) editor.disabled = true;
-          confirm.textContent = 'Rewinding…';
-          error.textContent = '';
-          apiPost('/api/runs/' + encodeURIComponent(runId) + '/rewind', payload).then(function (result) {
-            if (!result.ok || result.run_id !== runId) throw new Error('Undo was not confirmed.');
-            closeModal(token);
-            if (replacement !== null) {
-              var item = enqueueMessage(runId, replacement, !!stripUserPromptDirectives(raw).planMode);
-              sendQueuedItem(runId, item);
-            }
-            if (state.selectedId === runId) {
-              chatEnd.go();
-              loadEvents(true);
-              loadDiff();
-              loadDetails();
-            }
-            pollRuns();
-          }).catch(function (err) {
-            error.textContent = err.message;
-            confirm.textContent = label;
-            confirm.disabled = cancel.disabled = false;
-            checkbox.disabled = !cp;
-            if (editor) editor.disabled = false;
-            if (token !== modalToken || !document.getElementById('modal-backdrop').classList.contains('open')) toast(err.message, 'error');
-          }).finally(function () { undoPending.delete(runId); });
-        };
-        foot.append(cancel, confirm);
-        card.append(toggle, note, error, foot);
-        box.appendChild(card);
+        /* They look at something else. What they wrote waits where it stood. */
+        changes[c.runId] = c;
+        drawChange(c);
+        toast((item ? 'Your edited message was not sent. ' : 'The messages are still there. ') + e.message, 'error', ['Show', function () {
+          setActiveTab('chat');
+          c.show = true;
+          if (state.selectedId === c.runId) showRefused();
+          else selectRun(c.runId);
+        }]);
+      }).finally(function () {
+        undoPending.delete(c.runId);
+        showChanged(c.runId);
       });
+    }
+    function showRefused() {
+      var c = changes[state.selectedId];
+      if (!c || !c.show) return;
+      c.show = false;
+      showMessage(c.seq < 0 ? 'prompt' : c.seq).then(function () {
+        if (changes[state.selectedId] === c && c.node.isConnected) openChange(c);
+      });
+    }
+    /* The page has heard what became of the messages that went, so the events say it from now on. Old
+       events are forgotten later, and with them the one that says it. */
+    function heardOf(runId, events, settled) {
+      var gone = leaving[runId];
+      if (gone && (settled || events.some(function (ev) {
+        return ev.seq > gone.seen && ev.role === 'system' && String((ev.event || {}).summary).indexOf('[rewound before message ' + gone.seq + ';') === 0;
+      }))) delete leaving[runId];
+    }
+    function bringBack(runId, marker) {
+      apiPost('/api/runs/' + encodeURIComponent(runId) + '/bring-back', { marker: marker })
+        .then(function () { showChanged(runId); })
+        .catch(function (e) { toast(e.message, 'error'); });
+    }
+    function showChanged(runId) {
+      drawSent();
+      if (state.selectedId === runId) { loadEvents(false); loadDiff(); loadDetails(); }
+      pollRuns();
     }
 
     /* Shared two-step confirmation for destructive actions. Rendered inside the
@@ -15057,6 +15332,7 @@
       }
 
       rememberSentPrompt(rawText);
+      var from = wordsAt(inp);
       inp.value = '';
       growInput(inp);
       if (backlogState.selected.length) {
@@ -15074,7 +15350,7 @@
         else flushQueues();
         drawSent();
         chatEnd.go();
-        sendOff(item.id, document.getElementById('timeline'), chatEnd, inp);
+        sendOff(item.id, document.getElementById('timeline'), chatEnd, from);
         setComposerMode();
       } else {
         var directBot = state.directBotDraftId ? botForId(state.directBotDraftId) : null;
@@ -15104,7 +15380,7 @@
         }
         showStarting(text, startPayload.role_name);
         chatEnd.go();
-        sendOff('prompt', document.getElementById('timeline'), chatEnd, inp);
+        sendOff('prompt', document.getElementById('timeline'), chatEnd, from);
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
           if (starting) starting.runId = r.run_id;
@@ -15130,23 +15406,51 @@
       var inp = document.getElementById('subagent-input');
       var text = inp.value.trim();
       if (!id || !text) return;
+      var from = wordsAt(inp);
       inp.value = '';
       growInput(inp);
       var item = enqueueMessage(id, text, false);
       flushQueues();
       drawSent();
       sideEnd.go();
-      sendOff(item.id, document.getElementById('subagent-timeline'), sideEnd, inp);
+      sendOff(item.id, document.getElementById('subagent-timeline'), sideEnd, from);
     }
 
     /* -------------------------------------------------------------------
        Modals (New Session, Spawn Subagent, Workflow, Goal, Rename, Memory)
        ------------------------------------------------------------------- */
+    /* Every message of a session, oldest first. Only the words are kept. */
+    async function allMessages(runId, wanted) {
+      var run = getRun(runId), kept = [], before = '', page;
+      do {
+        page = await apiGet('/api/runs/' + encodeURIComponent(runId) + '/events' + before);
+        if (!wanted()) return null;
+        var events = page.events || [];
+        kept = events.filter(function (ev) {
+          return ev.event && (ev.event.type === 'text_delta' && ev.event.text || ev.role === 'system' && ev.event.type === 'completed');
+        }).concat(kept);
+        before = events.length ? '?before=' + events[0].seq : '';
+      } while (page.truncated && before);
+      var now = conversation(kept, !!run.prompt), all = now.prompt ? [{ role: 'user', seq: 'prompt', text: run.prompt, created_at_ms: run.created_at_ms }] : [];
+      now.events.forEach(function (ev) {
+        if (ev.event && ev.event.type === 'text_delta') all.push({ role: ev.role, seq: ev.seq, text: ev.event.text, created_at_ms: ev.created_at_ms });
+      });
+      return all;
+    }
+    async function showMessage(seq) {
+      var runId = state.selectedId, first;
+      while (state.eventsTruncated && !state.olderFailed && state.selectedId === runId && (seq === 'prompt' || seq < state.events[0].seq)) {
+        first = state.events[0];
+        await loadOlderEvents();
+        if (state.events[0] === first && !olderLoading) break;
+      }
+      if (state.selectedId === runId) showUnit(document.getElementById('timeline'), seq, chatEnd);
+    }
     /* The transcript uses stable event numbers even as new messages arrive. */
     function findMessage() {
       var runId = state.selectedId;
       if (!runId) return;
-      var messages = (state.messages || []).slice().reverse();
+      var messages = (state.messages || []).slice().reverse(), complete = !state.eventsTruncated, failed = false;
       openModal('Find message', function (box) {
         var input = el('input', 'search-input');
         input.type = 'search';
@@ -15163,23 +15467,25 @@
           if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
           setActiveTab('chat');
           if (state.evFilter !== 'all') document.querySelector('[data-evfilter=all]').click();
-          var target = document.querySelector('#timeline [data-seq="' + entry.seq + '"]');
-          if (!target) return;
-          if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
-          target.tabIndex = -1;
-          target.focus({preventScroll:true});
-          target.scrollIntoView({block:'center'});
-          chatEnd.stay();
+          showMessage(entry.seq);
         }
+        /* The page has the newest part of a long chat. The words of the rest are fetched for the search. */
+        if (state.eventsTruncated) allMessages(runId, function () { return box.isConnected; }).then(function (all) {
+          if (!all || !box.isConnected) return;
+          messages = all.reverse();
+          complete = true;
+          update();
+        }).catch(function () { failed = true; update(); });
         function update() {
           var query = input.value.trim().toLowerCase();
           results.replaceChildren();
           var matches = messages.filter(function (m) {
             return query ? m.text.toLowerCase().includes(query) : m.role === 'user';
           });
-          note.textContent = matches.length
+          note.textContent = (matches.length
             ? (query ? 'Matches' : 'Your messages') + ' · ' + matches.length
-            : 'No messages found';
+            : complete ? 'No messages found' : 'Nothing in the newest part')
+            + (failed ? ' · Earlier messages could not be searched' : complete ? '' : ' · Searching earlier messages');
           var offset = 0;
           function more() {
             matches.slice(offset, offset + 40).forEach(function (m) {
@@ -15224,6 +15530,7 @@
         var list = el('div', 'keys-list');
         [
           ['⌘K', 'Search sessions, pages, models and messages'],
+          ['⌘F', 'Find a message in the open session'],
           ['/', 'Filter the session list'],
           ['↑ ↓', 'Move between sessions'],
           ['→ ←', 'Show or hide the agents of the open session'],
@@ -21277,11 +21584,20 @@
         openCommandPalette();
         return;
       }
+      /* The search of the browser sees only what is on the page, and the app has none. */
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && state.selectedId && state.activeTab === 'chat') {
+        e.preventDefault();
+        findMessage();
+        return;
+      }
       if (e.key === 'Escape' && !e.defaultPrevented) {
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
         if (dictation) return;
-        if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
+        if (changes[state.selectedId]) {
+          e.preventDefault();
+          endChange();
+        } else if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
           e.preventDefault();
           doCancel(state.selectedId);
         } else if (viewportMatches(NARROW_RIGHT) && isPanelOpen('right')) setPanel('right', false, true);
@@ -21449,13 +21765,7 @@
                   if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
                   setActiveTab('chat');
                   if (state.evFilter !== 'all') document.querySelector('[data-evfilter=all]').click();
-                  var target = document.querySelector('#timeline [data-seq="' + m.seq + '"]');
-                  if (!target) return;
-                  if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
-                  target.tabIndex = -1;
-                  target.focus({ preventScroll: true });
-                  target.scrollIntoView({ block: 'center' });
-                  chatEnd.stay();
+                  showMessage(m.seq);
                 }
               });
             });

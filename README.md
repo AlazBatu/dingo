@@ -205,7 +205,7 @@ Undo, `/rewind`, and `dingo rewind` can put your files back as they were before 
 - **Interrupted:** if Dingo is closed during an undo, the next undo, turn, or start of the Dingo daemon takes it back or finishes it.
 - **Recoverable:** the replaced files are kept in the newest 50 commits under `refs/dingo/trash/undo-*`.
 
-To undo only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
+In the chat, **Edit** and **Undo** offer to put the files back when there are some. To undo only the conversation, leave that off or pass `--keep-files`. The messages can come back with **Undo** in the notice that follows, as long as no files were put back.
 
 ### What a new worktree gets
 
@@ -390,6 +390,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 python3 scripts/ci/check_web_ui.py
+python3 -m playwright install webkit chromium
 python3 crates/dingo-cli/tests/workspace.py
 
 # Desktop crate

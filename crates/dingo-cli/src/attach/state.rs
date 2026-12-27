@@ -1313,6 +1313,8 @@ impl AttachState {
                     short_id(&run_id)
                 ));
             }
+            // The snapshot that comes with it shows the chat as it is now.
+            ServerMessage::ConversationChanged { .. } => {}
             ServerMessage::Rewound {
                 run_id,
                 commit_sha,

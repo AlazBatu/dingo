@@ -54,7 +54,7 @@ use dingo_core::retrospective::{
 };
 use dingo_core::server::{
     is_daemon_running, load_persisted_role_overrides, socket_path, ClientEnvelope, ClientRequest,
-    ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    ServerEnvelope, ServerMessage, TakeBack, PROTOCOL_VERSION,
 };
 use dingo_core::skill_learning::{
     load_skill_candidates, run_manual_explore_with_options, save_skill_candidates, SkillCandidate,
@@ -559,6 +559,18 @@ fn handle_connection(
         }
         ("POST", Route::Compact(run_id)) => {
             let (status, body) = api_compact_run(data_dir, &run_id);
+            respond_json(&mut stream, status, &body);
+        }
+        ("GET", Route::ChangedFiles(run_id)) => {
+            let (status, body) = api_changed_files(data_dir, &run_id, &request.query);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::TakeBack(run_id)) => {
+            let (status, body) = api_take_back(data_dir, &run_id, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::BringBack(run_id)) => {
+            let (status, body) = api_bring_back(data_dir, &run_id, &request.body);
             respond_json(&mut stream, status, &body);
         }
         ("POST", Route::Rewind(run_id)) => {
@@ -1340,6 +1352,9 @@ enum Route {
     Merge(String),
     Compact(String),
     Rewind(String),
+    ChangedFiles(String),
+    TakeBack(String),
+    BringBack(String),
     Fork(String),
     Rename(String),
     Delete(String),
@@ -1591,6 +1606,15 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     }),
     ("/api/runs/:id/compact", |p| {
         Some(Route::Compact(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/changed-files", |p| {
+        Some(Route::ChangedFiles(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/take-back", |p| {
+        Some(Route::TakeBack(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/bring-back", |p| {
+        Some(Route::BringBack(p[0].to_owned()))
     }),
     ("/api/runs/:id/rewind", |p| {
         Some(Route::Rewind(p[0].to_owned()))
@@ -4189,6 +4213,96 @@ fn api_compact_run(data_dir: &Path, run_id: &str) -> (u16, String) {
     }
 }
 
+/// The files that taking a message back can put back, so that nobody is asked about none.
+fn api_changed_files(data_dir: &Path, run_id: &str, query: &str) -> (u16, String) {
+    let Some(before_seq) = query_param(query, "before_seq").and_then(|seq| seq.parse().ok()) else {
+        return (400, json_error("missing message position"));
+    };
+    let found = resolve_run(data_dir, run_id).and_then(|run| {
+        let store = crate::open_store(data_dir)?;
+        dingo_core::rewind::files_to_put_back(&store, &run, before_seq).map_err(|e| e.to_string())
+    });
+    match found {
+        Ok(files) => (200, serde_json::json!({ "files": files }).to_string()),
+        Err(err) => (404, json_error(&err)),
+    }
+}
+
+/// Longer than Dingo waits for a turn to stop.
+const TAKE_BACK_WAIT: Duration = Duration::from_secs(45);
+
+fn change_conversation(data_dir: &Path, request: ClientRequest) -> (u16, String) {
+    let changed = daemon_call(data_dir, request, TAKE_BACK_WAIT).and_then(|msgs| {
+        msgs.into_iter()
+            .find_map(|m| match m {
+                ServerMessage::ConversationChanged { marker, .. } => Some(marker),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                "Dingo did not confirm this. Look at the chat before you try again.".into()
+            })
+    });
+    match changed {
+        Ok(marker) => (
+            200,
+            serde_json::json!({ "ok": true, "marker": marker }).to_string(),
+        ),
+        Err(err) => (409, json_error(&err)),
+    }
+}
+
+/// Takes a message and everything after it out of the conversation, and sends `prompt` in its
+/// place when there is one.
+fn api_take_back(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
+    let val = match parse_json_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let (Some(before_seq), Some(seen_seq)) = (val["before_seq"].as_i64(), val["seen_seq"].as_i64())
+    else {
+        return (400, json_error("missing message position"));
+    };
+    let prompt = val["prompt"].as_str().map(|text| text.trim().to_owned());
+    if prompt.as_deref() == Some("") {
+        return (400, json_error("Write a message first."));
+    }
+    let run_id = match resolve_run(data_dir, run_id) {
+        Ok(run) => run.id,
+        Err(_) => return (404, json_error("This session no longer exists.")),
+    };
+    let ask = TakeBack {
+        run_id,
+        before_seq,
+        seen_seq,
+        own: val["own"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|text| text.as_str().map(str::to_owned))
+            .collect(),
+        restore_files: val["restore_files"] == true,
+        prompt,
+        no_review: val["no_review"] == true,
+    };
+    change_conversation(data_dir, ClientRequest::TakeBack(ask))
+}
+
+/// Brings back what the newest undo has taken.
+fn api_bring_back(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
+    let val = match parse_json_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let Some(marker) = val["marker"].as_i64() else {
+        return (400, json_error("missing message position"));
+    };
+    let run_id = match resolve_run(data_dir, run_id) {
+        Ok(run) => run.id,
+        Err(_) => return (404, json_error("This session no longer exists.")),
+    };
+    change_conversation(data_dir, ClientRequest::BringBack { run_id, marker })
+}
+
 fn api_rewind_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
@@ -4207,32 +4321,10 @@ fn api_rewind_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         Ok(r) => r,
         Err(err) => return (404, json_error(&err)),
     };
-    let request = if val.get("before_seq").is_some() {
-        let (Some(before_seq), Some(last_seq)) =
-            (val["before_seq"].as_i64(), val["last_seq"].as_i64())
-        else {
-            return (400, json_error("missing message position"));
-        };
-        let checkpoint_id = if revert_files {
-            let Some(id) = val["checkpoint_id"].as_i64() else {
-                return (400, json_error("missing file checkpoint"));
-            };
-            Some(id)
-        } else {
-            None
-        };
-        ClientRequest::RewindMessage {
-            run_id: run.id.clone(),
-            before_seq,
-            last_seq,
-            checkpoint_id,
-        }
-    } else {
-        ClientRequest::Rewind {
-            run_id: run.id.clone(),
-            steps,
-            revert_files,
-        }
+    let request = ClientRequest::Rewind {
+        run_id: run.id.clone(),
+        steps,
+        revert_files,
     };
     match daemon_call(data_dir, request, Duration::from_secs(15)) {
         Ok(msgs) => {
@@ -6870,6 +6962,9 @@ mod tests {
         assert!(matches!(route("/api/runs/x/merge"), Route::Merge(id) if id == "x"));
         assert!(matches!(route("/api/runs/x/compact"), Route::Compact(id) if id == "x"));
         assert!(matches!(route("/api/runs/x/rewind"), Route::Rewind(id) if id == "x"));
+        assert!(matches!(route("/api/runs/x/take-back"), Route::TakeBack(id) if id == "x"));
+        assert!(matches!(route("/api/runs/x/bring-back"), Route::BringBack(id) if id == "x"));
+        assert!(matches!(route("/api/runs/x/changed-files"), Route::ChangedFiles(id) if id == "x"));
         assert!(matches!(route("/api/runs/x/fork"), Route::Fork(id) if id == "x"));
         assert!(matches!(route("/api/runs/x/rename"), Route::Rename(id) if id == "x"));
         assert!(matches!(route("/api/runs/x/delete"), Route::Delete(id) if id == "x"));

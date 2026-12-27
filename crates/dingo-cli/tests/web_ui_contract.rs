@@ -442,9 +442,8 @@ fn user_messages_offer_undo_with_revert_files_choice() {
     assert!(span.contains("undoBtn.append(icon('undo')"));
     assert!(span.contains("editBtn.append(icon('pencil')"));
     assert!(!span.contains("reuse-text"));
-    assert!(span.contains("checkbox.id = 'undo-revert-files'"));
-    assert!(span.contains("before_seq: target.seq"));
-    assert!(span.contains("last_seq: lastSeq"));
+    assert!(!span.contains("undo-confirm-modal"));
+    assert!(span.contains("before_seq: c.seq, seen_seq: state.lastSeq, restore_files: c.restore,"));
     assert!(span.contains("Rewound here"));
 }
 

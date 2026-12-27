@@ -79,11 +79,15 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | Text or a choice | A plain `input`, `select` or `textarea` in a `.field` | A new field style for one page |
 | A short list of choices | `.menu-pop` or `.pop` | A window |
 | A task that needs focus | `openModal()`, title on top and actions bottom right | A new overlay |
+| To change something that is in the chat | `startChange()`: the message box where the message stands, what will go faded below it, and one line in `--muted` that can be sent away for good (Settings, Features) | A window, a red warning |
+| Something that is done and can be taken back | It happens at once, and `toast()` offers "Undo" | A question before it |
 | Something irreversible | A window that names the thing, with `.btn-primary.danger` | "Are you sure?" |
 | A list of things | Rows with a line between them, the whole row clickable | A table, unless people compare columns |
 | Expandable detail | Native `details` | A custom triangle |
 | Words that are not final yet, in a text box | `.live-words` in `--muted` after the typed text, through `liveWords()`. They are not part of the value, and screen readers do not hear them | A value that changes by itself |
 | A sent message that has to wait | Its own bubble in the chat, with what it waits for under it. It stands there from the first frame, and it is the only copy | A list or a counter in another place |
+| A chat that is read from its newest line | A `.from-end` box with `keepEnd()`: position 0 is the newest line, and the browser holds it | Code that scrolls to the end after a redraw, or that guesses from the position whether somebody has scrolled |
+| A list that can hold a whole day | `fillChat()`: the page has what is in view and 1000 px around it, the rest are gaps of the same height. Reach a message with `showMessage()`, search with "Find message" (⌘F) | Every row on the page, or a "Load more" button |
 | News that can wait, at a page in the sidebar | `.status-dot` in its plain gray, before the count, with its words for the pointer and for screen readers. It goes when the news was on the screen | A number: that counts only what waits for an answer |
 | Notes that go to the agent in one message | `notesFoot()` and `sendNotes()`, as in the file preview and the diff | A second list, field or message format |
 
@@ -98,7 +102,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 ## Motion
 
 Motion shows where something came from. Hover and press take 120–150 ms, menus appear at once, windows rise 6 px over 280 ms with `--ease`.
-A sent message travels from the message box to its place in the chat in `--travel` (480 ms) with `--ease`. It is the one long motion, because the person has to see where their words went. The place is taken before the motion starts, so nothing else moves, and typing goes on.
+A sent message travels from where its words were written to its place in the chat, in `--travel` (480 ms) with `--ease-way`. It is the one long motion, because the person has to see where their words went. The curve starts slowly: `--ease` does half the way in the first 80 ms, before an eye has found the message. The way starts once the message has been drawn in the box. Its place is taken before that, so nothing else moves, and typing goes on.
 Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades; a sent message is then simply there.
 
 ## Words
