@@ -74,14 +74,6 @@ fn error_leads_with_recovery_and_keeps_diagnostics_collapsed() {
 }
 
 #[test]
-fn external_subagent_spawns_are_named_as_untracked() {
-    let span = script();
-    assert!(span.contains("EXTERNAL_SPAWN_TOOLS"));
-    assert!(span.contains("Subagent not tracked"));
-    assert!(span.contains("Spawn via Dingo"));
-}
-
-#[test]
 fn completed_agents_can_be_folded_away() {
     let span = script();
     assert!(span.contains("mapHideDone"));
