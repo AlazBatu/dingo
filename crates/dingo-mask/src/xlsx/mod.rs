@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::number::Style;
 use crate::pseudonym::{LINK, NAME, PERSON, TABLE, VALUE};
 use crate::rules::{header_key, Rules};
 use crate::turn::{Refusal, Turn};
@@ -57,7 +58,9 @@ pub(crate) fn turn(
     }
     if turn.masking() {
         for part in &parts {
-            check(turn, part)?;
+            if part.text().is_some_and(|text| turn.has_key_in(text)) {
+                return Err(crate::folder::holds_key());
+            }
         }
     }
     package::write(&parts)
@@ -380,10 +383,7 @@ impl<'a, 'r> Book<'a, 'r> {
             }
             for attr in attrs {
                 let value = xml.decoded(&attr.value)?;
-                let what = ATTRS.iter().find(|(name, attrs, _)| {
-                    *name == element && attrs.split(' ').any(|name| name == attr.name)
-                });
-                let what = match what.map(|(_, _, what)| *what) {
+                let what = match listed(element, &attr.name) {
                     Some(What::Outside) if !leads_out(xml, at, &value)? => None,
                     Some(What::Style) if xml.attr(at, "builtinId")?.is_some() => None,
                     Some(what) => Some(what),
@@ -802,35 +802,108 @@ fn recalculate(workbook: &Xml<'_>, edits: &mut Edits) {
     }
 }
 
-/// Looks once more for known values in a finished part, in a way that does not depend on the lists
-/// above.
-fn check(turn: &dyn Turn, part: &Part) -> Result<(), Refusal> {
-    let Some(text) = part.text() else {
-        return Ok(());
-    };
-    if turn.has_key_in(text) {
-        return Err(crate::folder::holds_key());
-    }
-    let xml = Xml::parse(text)?;
-    let leak = || Refusal(format!("a real value is left in {}", part.name));
-    for at in 0..xml.tokens.len() {
-        for attr in xml.attrs(at) {
-            if !is_fixed(attr) && turn.leaks(&xml.decoded(&attr.value)?) {
-                return Err(leak());
+/// One text of a finished workbook, for the last check.
+pub(crate) struct Place {
+    pub part: String,
+    pub text: String,
+    /// Whether numbers in it can be a value.
+    pub numbers: bool,
+    /// Whether a user wrote it, so that places with a short value are worth a look.
+    pub counts: bool,
+}
+
+/// Every text and every attribute of a finished workbook, also where nothing was turned.
+pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
+    let mut places = Vec::new();
+    for part in package::read(bytes)? {
+        let Some(text) = part.text() else {
+            return Err(Refusal::new("it has a part that dingo-mask does not know"));
+        };
+        let xml = Xml::parse(text)?;
+        let mut add = |text: &str, numbers: bool, counts: bool| {
+            if text.contains(char::is_alphanumeric) && !formula::is_generic(text) {
+                places.push(Place {
+                    part: part.name.clone(),
+                    text: text.to_owned(),
+                    numbers: numbers && !crate::number::is_number(text.trim(), Style::Xml),
+                    counts,
+                });
+            }
+        };
+        let mut parents = Vec::new();
+        // The end of the text with several pieces that is read now. It is counted as a whole.
+        let mut whole = 0;
+        for (at, token) in xml.tokens.iter().enumerate() {
+            let element = xml.name(at);
+            match &token.kind {
+                Kind::Open { attrs, empty } => {
+                    if !empty {
+                        parents.push(element);
+                    }
+                    for attr in attrs.iter().filter(|attr| !is_fixed(attr)) {
+                        let value = xml.decoded(&attr.value)?;
+                        match listed(element, &attr.name) {
+                            Some(What::Formula) => {
+                                add(&formula::without_places(&value), false, true);
+                            }
+                            Some(_) => add(&value, true, true),
+                            None if NAMING.contains(&attr.name.as_str()) => add(&value, true, true),
+                            None if PLACES.contains(&attr.name.as_str()) => {
+                                add(&formula::without_places(&value), false, false);
+                            }
+                            None if is_id(&value) => {}
+                            None => add(&value, false, false),
+                        }
+                    }
+                    if at >= whole && matches!(element, "si" | "is" | "p" | "text") {
+                        let runs = Runs::below(&xml, at)?;
+                        if !runs.text.is_empty() {
+                            whole = xml.close(at);
+                            add(&runs.text, true, true);
+                        }
+                    }
+                }
+                Kind::Close => drop(parents.pop()),
+                Kind::Text => {
+                    let text = xml.decoded(&token.range)?;
+                    let parent = parents.last().copied().unwrap_or_default();
+                    let is_formula = TEXTS.iter().any(|(name, what)| {
+                        *name == parent && matches!(what, What::Formula | What::List)
+                    });
+                    let own = document_text(&part.name).is_some_and(|own| own.contains(&parent));
+                    // It says "Microsoft Excel", also when Microsoft is a customer.
+                    if parent == "Application" {
+                        continue;
+                    }
+                    if is_formula {
+                        add(&formula::without_places(&text), false, true);
+                    } else {
+                        add(&text, !own, !own && at >= whole);
+                    }
+                }
+                Kind::Comment | Kind::Declaration => {}
             }
         }
-        let token = &xml.tokens[at];
-        // It says "Microsoft Excel", also when Microsoft is a customer.
-        let program = at > 0 && xml.name(at - 1) == "Application";
-        if matches!(token.kind, Kind::Text) && !program && turn.leaks(&xml.decoded(&token.range)?) {
-            return Err(leak());
-        }
-        if matches!(xml.name(at), "si" | "is" | "p" | "text")
-            && matches!(token.kind, Kind::Open { .. })
-            && turn.leaks(&Runs::below(&xml, at)?.text)
-        {
-            return Err(leak());
-        }
     }
-    Ok(())
+    Ok(places)
+}
+
+fn listed(element: &str, attr: &str) -> Option<What> {
+    let mut listed = ATTRS.iter();
+    let fits = |(name, attrs, _): &&(&str, &str, What)| {
+        *name == element && attrs.split(' ').any(|name| name == attr)
+    };
+    listed.find(fits).map(|(_, _, what)| *what)
+}
+
+/// Attributes that point to cells: the letters of a column can be a name.
+const PLACES: [&str; 5] = ["r", "ref", "sqref", "activeCell", "topLeftCell"];
+
+/// A color or an identifier such as `{00ECE0AA-1ADA-4000-9ECE-0123456789AB}`.
+fn is_id(text: &str) -> bool {
+    let digits = text.trim_matches(['{', '}']);
+    let hex = |c: char| c.is_ascii_hexdigit() || c == '-';
+    matches!(digits.len(), 6 | 8 | 32 | 36)
+        && digits.chars().all(hex)
+        && digits.contains(|c: char| c.is_ascii_digit())
 }
