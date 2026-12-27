@@ -472,6 +472,39 @@ fn reload_finds_a_build_installed_over_the_running_one() {
     assert!(newer_ran.exists(), "reload did not find the new build");
 }
 
+/// The app runs `dingo web` and its daemon. A terminal next to it is still the user's.
+#[test]
+fn the_user_can_approve_in_a_terminal_while_the_app_is_open() {
+    let scratch = Scratch::new();
+    let server = Server::spawn(&mut scratch.web());
+    server.listening_port();
+    let project = scratch.0.join("project");
+    fs::create_dir_all(project.join(".dingo")).unwrap();
+    fs::write(
+        project.join(".dingo/config.toml"),
+        "[verify]\ncommands = [\"true\"]\n",
+    )
+    .unwrap();
+    // `web()` gives the environment, the shell stands for the terminal.
+    let from_terminal = |script: &str| {
+        let web = scratch.web();
+        let mut shell = Command::new("/bin/sh");
+        for (key, value) in web.get_envs() {
+            match value {
+                Some(value) => shell.env(key, value),
+                None => shell.env_remove(key),
+            };
+        }
+        shell.args(["-c", script, env!("CARGO_BIN_EXE_dingo")]);
+        shell.current_dir(&project).output().unwrap()
+    };
+    let approved = from_terminal("\"$0\" trust approve config");
+    assert!(approved.status.success(), "{approved:?}");
+    // What the stand-ins for `claude` and `codex` ask.
+    let asked = from_terminal("\"$0\" inside-run");
+    assert!(asked.status.success(), "{asked:?}");
+}
+
 #[test]
 fn a_made_up_listener_number_is_ignored() {
     let scratch = Scratch::new();

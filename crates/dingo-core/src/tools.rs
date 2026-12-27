@@ -5375,13 +5375,22 @@ mod tests {
             assert!(!ok.is_error, "{}", ok.output);
         }
 
-        let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, ActorContext::user()));
-        let out = execute_tool(
-            &dir.0,
-            "write",
-            &json!({ "path": ".dingo/config.toml", "content": "[defaults]\n" }),
-        );
+        // Without a bot the agent may change them, but only after a yes.
+        let write_config = |answer: Option<bool>| {
+            let mut ctx = run_ctx_for(&dir.0, &data_dir, ActorContext::user());
+            ctx.approval_handler =
+                answer.map(|yes| std::sync::Arc::new(move |_| yes) as ApprovalCallback);
+            let _guard = enter_run_context(ctx);
+            let input = json!({ "path": ".dingo/config.toml", "content": "[defaults]\n" });
+            execute_tool(&dir.0, "write", &input)
+        };
+        assert!(write_config(None).is_error);
+        assert!(write_config(Some(false)).is_error);
+        assert!(!dir.0.join(".dingo/config.toml").exists());
+        let out = write_config(Some(true));
         assert!(!out.is_error, "{}", out.output);
+
+        let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, ActorContext::user()));
         let out = execute_tool(
             &dir.0,
             "write",
