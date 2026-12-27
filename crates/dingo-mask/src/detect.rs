@@ -52,8 +52,6 @@ struct Value {
 /// The values that can be written with the letters of a node, by their places in [`Finder`].
 struct Known {
     form: Form,
-    /// The last letter is the soft one that it has before a vowel: `Arçeliğ` in `Arçeliği`.
-    soft: bool,
     values: Vec<u32>,
 }
 
@@ -117,21 +115,18 @@ impl Finder {
         });
         if !is_short {
             let form = Form::whole(value);
-            self.known(&letters, form, false, index);
-            if let Some(letters) = soften(&letters) {
-                self.known(&letters, form, true, index);
+            self.known(&letters, form, index);
+            for letters in alias::before_vowel(&letters, &last.folded) {
+                self.known(&letters, Form { soft: true, ..form }, index);
             }
         }
         for (letters, form) in alias::forms(value, label) {
-            self.known(&letters, form, false, index);
-            if let Some(letters) = soften(&letters).filter(|_| form.shape == Shape::Core) {
-                self.known(&letters, form, true, index);
-            }
+            self.known(&letters, form, index);
         }
         !is_short
     }
 
-    fn known(&mut self, letters: &str, form: Form, soft: bool, value: u32) {
+    fn known(&mut self, letters: &str, form: Form, value: u32) {
         let mut at = usize::from(!form.shape.can_be_inside());
         for letter in letters.chars() {
             at = self.child(at, letter).unwrap_or_else(|| {
@@ -142,14 +137,10 @@ impl Finder {
             });
         }
         let known = &mut self.nodes[at].known;
-        match known
-            .iter_mut()
-            .find(|known| (known.form, known.soft) == (form, soft))
-        {
+        match known.iter_mut().find(|known| known.form == form) {
             Some(known) => known.values.push(value),
             None => known.push(Known {
                 form,
-                soft,
                 values: vec![value],
             }),
         }
@@ -397,7 +388,8 @@ impl Finder {
         let value = &self.values[known.values[0] as usize];
         if known.form.shape != Shape::Whole {
             let is_core = known.form.shape == Shape::Core;
-            if is_core && !known.soft && is_apart() && apart::touch(text, end) == Touch::Apart {
+            if is_core && !known.form.soft && is_apart() && apart::touch(text, end) == Touch::Apart
+            {
                 if let Some((length, legal)) = alias::legal_ending(&text[end..]) {
                     found.range.end += length;
                     found.legal = Some(legal);
@@ -406,7 +398,7 @@ impl Finder {
             }
             let end = end + run(&text[end..], fold::is_silent);
             let rest = &text[end..][..run(&text[end..], fold::in_word)];
-            if known.soft && !before_vowel(rest) {
+            if known.form.soft && !before_vowel(rest) {
                 return None;
             }
             found.range.end = end;
@@ -445,7 +437,7 @@ impl Finder {
     ) -> Option<(usize, usize)> {
         let end = end + run(&text[end..], fold::is_silent);
         let rest = &text[end..][..run(&text[end..], fold::in_word)];
-        if known.soft && !before_vowel(rest) {
+        if known.form.soft && !before_vowel(rest) {
             return None;
         }
         let touch = apart::touch(text, end);
@@ -461,7 +453,7 @@ impl Finder {
         let counts = value.long
             || is_apart()
                 && !(value.number && touch == Touch::Number)
-                && (ends && !known.soft || starts_with_capital && has_ending());
+                && (ends && !known.form.soft || starts_with_capital && has_ending());
         if !counts {
             return None;
         }
@@ -503,17 +495,6 @@ fn paragraph_at(text: &str, from: usize, at: usize) -> Range<usize> {
 /// How many bytes at the start of `text` fit.
 fn run(text: &str, fits: impl Fn(char) -> bool) -> usize {
     text.len() - text.trim_start_matches(fits).len()
-}
-
-/// `arcelik` as it is written before a vowel: `arcelig`.
-fn soften(letters: &str) -> Option<String> {
-    let soft = match letters.chars().last()? {
-        'k' => 'g',
-        'p' => 'b',
-        't' => 'd',
-        _ => return None,
-    };
-    Some(format!("{}{soft}", &letters[..letters.len() - 1]))
 }
 
 static EMAILS: LazyLock<Regex> =

@@ -686,3 +686,77 @@ fn the_last_check_agrees_with_the_search_whatever_stands_around_a_form() {
     assert_eq!(desk.files("masked").len(), 3);
     assert_back(&desk);
 }
+
+/// Each text is in a file of its own. Gives how many were refused, and what was printed.
+fn refused(desk: &Desk, texts: &[&str]) -> (usize, String) {
+    for (at, text) in texts.iter().enumerate() {
+        desk.write(&format!("real/{at}.txt"), format!("Bugün {text} geldi."));
+    }
+    let out = desk.run(&["mask", "real", "masked"]);
+    let said = common::printed(&out, 3);
+    (said.matches("a real value is left in").count(), said)
+}
+
+#[test]
+fn a_name_whose_last_letters_change_before_a_vowel_is_hidden() {
+    let table = "Yetkili;Müşteri\nIrmak Nehir;Vadi Tıp\nAyşe Gönül;Yeni Şehir A.Ş.\nEce Hak;\n";
+    let text = "Irmak Nehrin, Vadi Tıbbın, Ayşe Gönlü, Yeni Şehrin, Ece Hakkı'nın, Yeni Şehre.\n\n\
+                nehrin suyu, tıbbın gücü, gönlü geniş";
+    let (_, masked, _) = masked(table, text);
+    let (names, words) = masked.split_once("\n\n").unwrap();
+    assert_eq!(pseudonyms(names).len(), 6, "{masked}");
+    assert!(names.contains("in, ") && names.contains("ın, "), "{masked}");
+    assert_eq!(words, "nehrin suyu, tıbbın gücü, gönlü geniş");
+}
+
+#[test]
+fn letters_that_only_look_the_same_refuse_the_file() {
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Yetkili;Müşteri\nElif Karataş;Örnek Gıda A.Ş.\nAyşe Tokur;\n",
+    );
+    let texts = [
+        "Еlif Karataş", // Cyrillic Е
+        "Elif Kаrаtaş", // Cyrillic а
+        "ΕLIF ΚΑRΑΤΑŞ", // Greek capitals
+        "Örnеk Gıda",   // Cyrillic е
+        "Elif Karataþ", // the Turkish code page read as the Western one
+        "Aуşe Tokur",   // Cyrillic у
+    ];
+    let (count, said) = refused(&desk, &texts);
+    assert_eq!(count, texts.len(), "{said}");
+    assert_eq!(desk.files("masked"), ["a.csv"]);
+}
+
+#[test]
+fn a_name_in_a_broken_or_second_encoding_refuses_the_file() {
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Yetkili;Müşteri\nElif Karataş;Örnek Gıda A.Ş.\n",
+    );
+    let texts = [
+        "Elif KarataÅŸ",
+        "Elif%20Karata%C5%9F",
+        "Elif Karata&#351;",
+        "Elif Karata&#x15f;'ın",
+        "Elif Karata\\u015f",
+        "E. KarataÅŸ",
+        "Ã–rnek GÄ±da",
+        "https://ornek.example/?ad=%C3%96rnek%20G%C4%B1da&x=1",
+        "Elif\nKarata%C5%9F",
+    ];
+    desk.write("real/Elif%20Karata%C5%9F.txt", "yok");
+    let (count, said) = refused(&desk, &texts);
+    assert_eq!(count, texts.len() + 1, "{said}");
+    assert!(!said.contains("Karata"), "{said}");
+    // Percents and signs of ordinary text are no codes.
+    desk.write(
+        "real/x.txt",
+        "%20 artış, %50'si, Ar-Ge &amp; Üretim, 100% Karaman, Ankara &#351;",
+    );
+    let _ = std::fs::remove_dir_all(desk.path("masked"));
+    desk.run(&["mask", "real", "masked"]);
+    assert_eq!(desk.files("masked"), ["a.csv", "x.txt"]);
+}

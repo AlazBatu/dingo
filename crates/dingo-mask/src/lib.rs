@@ -9,6 +9,7 @@
 mod alias;
 mod apart;
 mod csv;
+mod decode;
 mod detect;
 mod files;
 mod fold;
