@@ -109,7 +109,8 @@ fn one_word_beside_a_person_is_searched_for_like_a_first_name_alone() {
 #[test]
 fn no_part_of_a_cell_is_passed_over_without_a_word() {
     let signs = [
-        " / ", "/", "; ", " | ", ", ", " + ", " & ", " ve ", " - ", " – ", "\n",
+        " / ", "/", "; ", " | ", ", ", " + ", " & ", " ve ", " - ", " – ", "\n", " VE ", " Ve ",
+        " ile ", " İLE ", " veya ", " and ",
     ];
     let people = [
         "Can Öz",
@@ -246,6 +247,27 @@ fn the_report_counts_cells_with_a_part_that_is_not_searched_for() {
     let said = desk.mask();
     assert!(
         !said.contains("Cells that can hold several names"),
+        "{said}"
+    );
+}
+
+/// In capitals `ve` holds two names apart as well.
+#[test]
+fn names_joined_in_capitals_are_found_or_counted() {
+    let desk = Desk::new(RULES);
+    let table = "Yetkili;Müşteri\nCAN ÖZ VE ECE POLAT;VESTEL VE ARÇELİK\n\
+                 AYŞE TOK İLE ELİF;ÖRNEK GIDA SAN. VE TİC. A.Ş.\n";
+    desk.write("real/a.csv", table);
+    let people = ["Can Öz", "Ece Polat", "Ayşe Tok", "ECE POLAT"];
+    let text = people.map(|name| format!("Bugün {name} geldi."));
+    desk.write("real/b.txt", text.join("\n\n"));
+    let said = desk.mask();
+    for line in desk.text("masked/b.txt").split("\n\n") {
+        assert!(line.starts_with("Bugün Kişi_"), "{line}");
+    }
+    // Two companies or one: only the cell with both is counted.
+    assert!(
+        said.contains("Cells that can hold several names: 1."),
         "{said}"
     );
 }

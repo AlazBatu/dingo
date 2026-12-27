@@ -262,9 +262,11 @@ pub fn company(value: &str) -> Option<(&str, Legal)> {
     })
 }
 
-/// What stands between the names in a cell with several.
+/// What stands between the names in a cell with several, beside a comma and a new line. A word does
+/// it in capitals too: `CAN ÖZ VE ECE SU`.
 static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[()\[\]/;|+&]|\s(?:ve|[-\x{2013}\x{2014}])\s").expect("the pattern is constant")
+    let pattern = r"(?i)[()\[\]/;|+&]|\s(?:ve|veya|[iİ]le|and|[-\x{2013}\x{2014}])\s";
+    Regex::new(pattern).expect("the pattern is constant")
 });
 
 /// The signs that no company has in its name.
@@ -396,19 +398,9 @@ fn parts(value: &str) -> Vec<&str> {
     parts
 }
 
-/// Whether one of the signs is there at all. Most cells have none.
+/// Whether something is there that [`parts`] or [`companies`] split at. Most cells have nothing.
 fn has_several_parts(value: &str) -> bool {
-    let is_sign = |c: char| {
-        let is_one = matches!(
-            c,
-            ',' | '\n' | '(' | ')' | '[' | ']' | '/' | ';' | '|' | '+' | '&'
-        );
-        is_one || c.is_numeric()
-    };
-    value.contains(is_sign)
-        || value
-            .split_whitespace()
-            .any(|word| matches!(word, "ve" | "-" | "\u{2013}" | "\u{2014}"))
+    value.contains(|c: char| matches!(c, ',' | '\n') || c.is_numeric()) || BETWEEN.is_match(value)
 }
 
 fn is_text(part: &str) -> bool {
