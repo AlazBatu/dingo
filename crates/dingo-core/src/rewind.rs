@@ -35,9 +35,11 @@ pub use changes::Writes;
 pub(crate) use git::to_path;
 
 use crate::adapter::AgentEvent;
-use crate::engine::{active_transcript, user_message, EngineError};
+use crate::engine::{
+    active_transcript, marked, user_message, EngineError, BROUGHT_BACK, TAKEN_BACK,
+};
 use crate::store::ends::StoppedBy;
-use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError};
+use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::workspace::WorkspaceError;
 use changes::OpenTurn;
 use undo::LockedWorkTree;
@@ -202,90 +204,197 @@ pub(crate) fn delete_ref(dir: &Path, ref_name: &str) {
     let _ = git::Git::at(dir).line(&["update-ref", "-d", ref_name]);
 }
 
-/// Undoes the user message `before_seq` and everything after it. `checkpoint_id` also undoes
-/// the files.
-pub(crate) fn rewind_message(
-    store: &SqliteStore,
-    run: &RunRecord,
+/// Which messages to take back: `before_seq` and everything after it.
+pub(crate) struct Messages {
+    prompt: bool,
+    active: Vec<StoredEvent>,
     before_seq: i64,
     last_seq: i64,
-    checkpoint_id: Option<i64>,
-) -> Result<CheckpointRecord, EngineError> {
-    refuse_working_run(store, run)?;
-    let events = store.list_events(&run.id)?;
-    let stale = || StoreError::InvalidData("Conversation changed. Refresh before undoing.".into());
-    if events.last().map_or(-1, |e| e.seq) != last_seq {
-        return Err(stale().into());
-    }
-    let (prompt, active) = active_transcript(events);
-    let prompt = prompt && !run.prompt.is_empty();
-    if !(before_seq == -1 && prompt
-        || active
+    /// The turn that `before_seq` started.
+    turn: u32,
+}
+
+impl Messages {
+    /// `seen_seq` is the newest event the user has seen. What the agent did since then goes
+    /// with its message, but words of the user that came from elsewhere refuse the undo. `own`
+    /// are messages the user has just sent, which may have been recorded since.
+    pub(crate) fn find(
+        store: &SqliteStore,
+        run: &RunRecord,
+        before_seq: i64,
+        seen_seq: i64,
+        own: &[String],
+    ) -> Result<Self, EngineError> {
+        let refused = |why: &str| Err(StoreError::InvalidData(why.to_owned()).into());
+        let events = store.list_events(&run.id)?;
+        let last_seq = events.last().map_or(-1, |e| e.seq);
+        let (prompt, active) = active_transcript(events);
+        let prompt = prompt && !run.prompt.is_empty();
+        let is_there = before_seq == -1 && prompt
+            || active
+                .iter()
+                .any(|e| e.seq == before_seq && user_message(e));
+        if !is_there {
+            return refused("This message is no longer in the chat.");
+        }
+        let is_own = |e: &StoredEvent| {
+            matches!(&e.event, AgentEvent::TextDelta { text }
+                if own.iter().any(|sent| sent.trim() == text.trim()))
+        };
+        if active
             .iter()
-            .any(|e| e.seq == before_seq && user_message(e)))
-    {
-        return Err(stale().into());
+            .any(|e| e.seq > seen_seq && user_message(e) && !is_own(e))
+        {
+            return refused("A new message came into this chat. Read it, then try again.");
+        }
+        let earlier = active
+            .iter()
+            .filter(|e| e.seq < before_seq && user_message(e));
+        let turn = match before_seq {
+            -1 => 1,
+            _ => 1 + u32::from(prompt) + earlier.count() as u32,
+        };
+        Ok(Self {
+            prompt,
+            active,
+            before_seq,
+            last_seq,
+            turn,
+        })
     }
-    let mut turn = 1;
-    let mut context = String::new();
-    if before_seq >= 0 {
-        if prompt {
-            turn += 1;
+
+    /// What was said before them, for an agent that starts afresh.
+    fn context(&self, run: &RunRecord) -> String {
+        let mut context = String::new();
+        if self.before_seq < 0 {
+            return context;
+        }
+        if self.prompt {
             let _ = writeln!(context, "user: {}", run.prompt);
         }
-        for ev in active.iter().take_while(|e| e.seq < before_seq) {
-            if user_message(ev) {
-                turn += 1;
-            }
+        for ev in self.active.iter().take_while(|e| e.seq < self.before_seq) {
             if let AgentEvent::TextDelta { text } = &ev.event {
                 let _ = writeln!(context, "{}: {}", ev.role, text);
             }
         }
-    }
-    // Keep the most recent context within a bounded budget, without a model call.
-    if context.len() > 32000 {
-        let mut start = context.len() - 32000;
-        while !context.is_char_boundary(start) {
-            start += 1;
+        // Keep the most recent context within a bounded budget, without a model call.
+        if context.len() > 32000 {
+            let mut start = context.len() - 32000;
+            while !context.is_char_boundary(start) {
+                start += 1;
+            }
+            context.drain(..start);
         }
-        context.drain(..start);
+        context
     }
-    let mut cp = CheckpointRecord {
-        id: 0,
-        run_id: run.id.clone(),
-        turn_seq: turn,
-        ref_name: String::new(),
-        commit_sha: String::new(),
-        label: format!("turn {turn}"),
-        created_at_ms: now_ms(),
-        exec_dir: None,
-        end_sha: None,
-        problem: None,
-    };
-    let mut notice = None;
-    if let Some(id) = checkpoint_id {
-        cp = store
-            .list_checkpoints(&run.id)?
-            .into_iter()
-            .find(|c| c.id == id && c.turn_seq == turn)
-            .ok_or_else(|| {
-                StoreError::InvalidData("No matching file checkpoint for this message".into())
-            })?;
-        notice = undo_files(store, &cp)?;
+
+    /// The checkpoint of the turn they start with.
+    fn checkpoint(
+        &self,
+        store: &SqliteStore,
+        run: &RunRecord,
+    ) -> Result<Option<CheckpointRecord>, EngineError> {
+        let mut all = store.list_checkpoints(&run.id)?;
+        all.retain(|cp| cp.turn_seq == self.turn && cp.exec_dir.is_some());
+        Ok(all.pop())
     }
-    let files = if checkpoint_id.is_some() {
-        "restored"
-    } else {
-        "kept"
-    };
-    let notice = notice
-        .map(|notice| format!("; {notice}"))
-        .unwrap_or_default();
-    let marker = format!("[rewound before message {before_seq}; files {files}{notice}]");
-    store.record_message_rewind(&run.id, last_seq, &context, &marker, turn)?;
-    // It would go on with what is undone.
+
+    /// Takes them out of the conversation, and puts back the files they changed when
+    /// `restore_files` says so. Returns the marker that [`bring_back`] takes.
+    pub(crate) fn take_back(
+        self,
+        store: &SqliteStore,
+        run: &RunRecord,
+        restore_files: bool,
+    ) -> Result<i64, EngineError> {
+        refuse_working_run(store, run)?;
+        let mut files = "kept".to_owned();
+        if restore_files {
+            let Some(cp) = self.checkpoint(store, run)? else {
+                return Err(refused(
+                    "Dingo has no record of what this turn changed".to_owned(),
+                ));
+            };
+            files = match undo_files(store, &cp)? {
+                Some(notice) => format!("restored; {notice}"),
+                None => "restored".to_owned(),
+            };
+        }
+        let marker = format!("{TAKEN_BACK}{}; files {files}]", self.before_seq);
+        let context = self.context(run);
+        store.record_message_rewind(&run.id, self.last_seq, &context, &marker, self.turn)?;
+        // It would go on with what is undone.
+        store.stop_waiting(&run.id, StoppedBy::User)?;
+        Ok(self.last_seq + 1)
+    }
+
+    /// The files that [`Self::take_back`] can put back, by their path in the project. Empty
+    /// when there are none, and also when the undo would be refused or nothing was recorded.
+    pub(crate) fn changed_files(
+        &self,
+        store: &SqliteStore,
+        run: &RunRecord,
+    ) -> Result<Vec<String>, EngineError> {
+        let Some(cp) = self.checkpoint(store, run)? else {
+            return Ok(Vec::new());
+        };
+        let dir = cp.exec_dir.clone().expect("checked by checkpoint()");
+        let mut ends = Vec::new();
+        let mut open = None;
+        for turn in store.list_checkpoints(&run.id)? {
+            if turn.id < cp.id {
+                continue;
+            }
+            match recorded_end(&turn, &cp) {
+                Ok(end) => ends.push(end),
+                // The turn under way gets its end when it is stopped.
+                Err(_)
+                    if ends.is_empty()
+                        && turn.problem.is_none()
+                        && turn.exec_dir == cp.exec_dir
+                        && !turn.commit_sha.is_empty()
+                        && !run.status.is_terminal() =>
+                {
+                    open = Some(turn.commit_sha);
+                }
+                Err(_) => return Ok(Vec::new()),
+            }
+        }
+        Ok(undo::changed_files(&dir, &ends, open.as_deref()).unwrap_or_default())
+    }
+}
+
+/// The files that taking back the message `before_seq` can put back.
+pub fn files_to_put_back(
+    store: &SqliteStore,
+    run: &RunRecord,
+    before_seq: i64,
+) -> Result<Vec<String>, EngineError> {
+    Messages::find(store, run, before_seq, i64::MAX, &[])?.changed_files(store, run)
+}
+
+/// Brings back the messages that the newest undo has taken, and drops what was said since.
+/// The files stay as they are, so an undo that had put files back cannot be undone.
+pub(crate) fn bring_back(
+    store: &SqliteStore,
+    run: &RunRecord,
+    marker: i64,
+) -> Result<(), EngineError> {
+    refuse_working_run(store, run)?;
+    let events = store.list_events(&run.id)?;
+    let last_seq = events.last().map_or(-1, |e| e.seq);
+    let is_mark =
+        |e: &&StoredEvent| marked(e, TAKEN_BACK).is_some() || marked(e, BROUGHT_BACK).is_some();
+    let newest = events.iter().rev().find(is_mark).filter(|e| {
+        e.seq == marker
+            && matches!(&e.event, AgentEvent::Completed { summary: Some(s) } if s.ends_with("; files kept]"))
+    });
+    let gone = || StoreError::InvalidData("These messages cannot be brought back any more.".into());
+    if newest.is_none() || !store.record_messages_back(&run.id, marker, last_seq)? {
+        return Err(gone().into());
+    }
     store.stop_waiting(&run.id, StoppedBy::User)?;
-    Ok(cp)
+    Ok(())
 }
 
 /// Undoes the last `steps` turns of a run. With `revert_files` the files those turns changed
@@ -375,6 +484,17 @@ fn refused(why: String) -> EngineError {
     WorkspaceError::RewindRefused(why).into()
 }
 
+/// What went wrong, for the user: a sentence of its own comes without where it came from.
+pub(crate) fn told(err: &EngineError) -> String {
+    match err {
+        EngineError::Store(StoreError::InvalidData(why)) => why.clone(),
+        EngineError::Workspace(WorkspaceError::RewindRefused(why)) => format!(
+            "The files could not be put back: {why}. The chat and the files are unchanged. You can go on without the files."
+        ),
+        err => err.to_string(),
+    }
+}
+
 /// What went wrong, without the advice of [`WorkspaceError::RewindRefused`].
 fn reason(err: &EngineError) -> String {
     match err {
@@ -386,10 +506,9 @@ fn reason(err: &EngineError) -> String {
 
 fn refuse_working_run(store: &SqliteStore, run: &RunRecord) -> Result<(), EngineError> {
     if store.is_run_working(&run.id)? {
-        let id = &run.id;
-        return Err(StoreError::InvalidData(format!(
-            "run '{id}' is working; wait for it or cancel it first"
-        ))
+        return Err(StoreError::InvalidData(
+            "The agent of this session is working. Stop it first, then try again.".into(),
+        )
         .into());
     }
     Ok(())
@@ -474,12 +593,22 @@ mod tests {
 
         let recorder = TurnRecorder::start(&store, &repo, &run.id, Some(1), Writes::UserCheckout);
         std::fs::write(&file, "after").unwrap();
+        // The turn goes on, so its record has no end yet.
+        let at_work = RunRecord {
+            status: crate::engine::RunStatus::Running,
+            ..run.clone()
+        };
+        std::fs::write(repo.join("new.txt"), "new").unwrap();
+        let so_far = files_to_put_back(&store, &at_work, -1).unwrap();
+        assert_eq!(so_far, ["message.txt", "new.txt"]);
         drop(recorder.expect("record the turn"));
-        let checkpoint = store.list_checkpoints(&run.id).unwrap()[0].id;
-
-        assert!(rewind_message(&store, &run, -1, -1, Some(checkpoint + 1)).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
-        rewind_message(&store, &run, -1, -1, Some(checkpoint)).unwrap();
+        // The next turn is under way, and has changed nothing so far.
+        let next = TurnRecorder::start(&store, &repo, &run.id, Some(2), Writes::UserCheckout);
+        assert_eq!(files_to_put_back(&store, &at_work, -1).unwrap(), so_far);
+        drop(next.expect("record the turn"));
+        assert_eq!(files_to_put_back(&store, &run, -1).unwrap(), so_far);
+        let messages = || Messages::find(&store, &run, -1, -1, &[]).unwrap();
+        messages().take_back(&store, &run, true).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
         assert!(store.list_checkpoints(&run.id).unwrap().is_empty());
         assert!(!active_transcript(store.list_events(&run.id).unwrap()).0);

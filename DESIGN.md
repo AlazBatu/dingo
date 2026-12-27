@@ -79,6 +79,8 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | Text or a choice | A plain `input`, `select` or `textarea` in a `.field` | A new field style for one page |
 | A short list of choices | `.menu-pop` or `.pop` | A window |
 | A task that needs focus | `openModal()`, title on top and actions bottom right | A new overlay |
+| To change something that is in the chat | `startChange()`: the message box where the message stands, what will go faded below it, and one line in `--muted` that can be sent away for good (Settings, Features) | A window, a red warning |
+| Something that is done and can be taken back | It happens at once, and `toast()` offers "Undo" | A question before it |
 | Something irreversible | A window that names the thing, with `.btn-primary.danger` | "Are you sure?" |
 | A list of things | Rows with a line between them, the whole row clickable | A table, unless people compare columns |
 | Expandable detail | Native `details` | A custom triangle |

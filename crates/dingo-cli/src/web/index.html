@@ -384,7 +384,6 @@
     .config-error-banner { position: fixed; top: 88px; left: 50%; transform: translateX(-50%); z-index: 181; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r2); background: var(--red-soft); color: var(--red); font-size: var(--t2); font-weight: 500; border: 1px solid var(--red-line);  max-width: calc(100vw - 32px); }
     .config-error-banner[hidden] { display: none; }
     .danger-confirm { display: flex; flex-direction: column; gap: 10px; }
-    .undo-revert-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: var(--t3); font-weight: 500; color: var(--text); cursor: pointer; }
     .danger-detail-list { display: flex; flex-direction: column; gap: 4px; margin: 0; }
     .danger-detail-row { display: flex; gap: 8px; font-size: var(--t2); }
     .danger-detail-row dt { min-width: 118px; color: var(--muted); margin: 0; }
@@ -426,8 +425,6 @@
     .img-preview-full { max-width: 100%; max-height: 68vh; border-radius: var(--r2); border: 1px solid var(--line); background: var(--card); object-fit: contain; }
     .img-preview-path { width: 100%; font-family: var(--font-mono); font-size: var(--t1); color: var(--faint); overflow-wrap: anywhere; text-align: center; }
     .search-note { font-size: var(--t2); color: var(--faint); }
-    #message-edit-input { min-height: 120px; max-height: 45vh; font-size: var(--t4); }
-    .rewind-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow: auto; padding: 10px 12px; border-radius: var(--r2); background: var(--active); }
     .rewind-error { color: var(--red); font-size: var(--t3); }
     .add { color: var(--green); }
     .del { color: var(--red); }
@@ -934,6 +931,19 @@
     .msg-meta .micro-chip { margin-right: 4px; }
     .msg-user .msg-meta { order: 1; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
     .msg-user .msg-meta > .tabular { margin-left: 4px; }
+    /* A message is edited where it stands, and what will go is faded. What still waits to be sent stays. */
+    .change { margin-top: 32px; }
+    .change:first-child { margin-top: 0; }
+    .change .composer-card { max-width: none; }
+    .change ~ :not(:has(.msg-wait)) { opacity: .35; }
+    .change-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; margin-top: 8px; color: var(--muted); font-size: var(--t2); }
+    .change-note { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-right: auto; }
+    .change-files { display: inline-flex; align-items: center; gap: 8px; padding-left: 10px; color: var(--text-2); font-size: var(--t2); }
+    .change-note .quiet-btn { color: var(--text-2); }
+    .change-actions { display: flex; align-items: center; gap: 8px; }
+    .change-actions .change-files { padding: 0 6px 0 0; }
+    .change-error { flex-basis: 100%; display: flex; align-items: center; gap: 6px; color: var(--text-2); }
+    .change-error .glyph { width: 13px; height: 13px; color: var(--red); }
     /* A copy of a sent message on its way from the message box. The message itself waits unseen in its place. */
     .msg-user.landing { opacity: 0; }
     .flight { position: absolute; top: 0; left: 0; z-index: 7; pointer-events: none; }
@@ -1424,6 +1434,7 @@
     .toast { display: flex; gap: 9px; max-width: 400px; overflow-wrap: anywhere; padding: 11px 16px 11px 14px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); color: var(--text); font-size: var(--t2); line-height: 1.5; transition: opacity .2s ease-out, translate .25s var(--ease); }
     @media (prefers-reduced-motion: no-preference) { @starting-style { .toast { opacity: 0; translate: 0 8px; } .modal-backdrop.open > .modal { opacity: 0; scale: .98; translate: 0 6px; } } .modal { transition: opacity .2s ease-out, scale .28s var(--ease), translate .28s var(--ease); } }
     .toast.error { color: var(--text); }
+    .toast .quiet-btn { flex: none; margin: -4px -8px -4px 4px; pointer-events: auto; }
     .toast.success::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--green); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
 
     /* ---------- Settings: a full page with its own navigation ---------- */
@@ -2769,13 +2780,15 @@
       return dot;
     }
 
-    function toast(msg, kind) {
+    /* `action` is a word and what it does, for something that can be taken back. */
+    function toast(msg, kind, action) {
       var host = document.getElementById('toast-host');
       var isError = kind === 'error';
       var t = el('div', 'toast' + (kind ? ' ' + kind : ''), msg);
       t.setAttribute('role', isError ? 'alert' : 'status');
+      if (action) t.append(plainButton('quiet-btn', action[0], function () { t.remove(); action[1](); }));
       host.appendChild(t);
-      setTimeout(function () { t.remove(); }, isError ? 7000 : 3200);
+      setTimeout(function () { t.remove(); }, action ? 12000 : isError ? 7000 : 3200);
     }
 
     /* Every API call needs the access key. It arrives in the URL fragment, which
@@ -2966,11 +2979,8 @@
       });
     }
 
-    function renderComposerAttachments() {
-      var bar = document.getElementById('composer-attachments');
-      if (!bar) return;
-      var key = attachmentOwnerKey(state.selectedId);
-      var list = pendingAttachments.get(key) || [];
+    /* The pictures of a message box. `taken` hears what is left when one is removed. */
+    function drawPictures(bar, list, input, taken) {
       bar.replaceChildren();
       bar.hidden = !list.length;
       list.forEach(function (att, idx) {
@@ -2993,27 +3003,28 @@
         rmBtn.type = 'button';
         rmBtn.setAttribute('aria-label', 'Remove ' + label);
         rmBtn.addEventListener('click', function () {
-          var oldList = pendingAttachments.get(key) || [];
-          var removedIndex = oldList.indexOf(att);
-          if (removedIndex < 0) return;
-          var cur = oldList.filter(function (x) { return x !== att; });
-          if (cur.length) pendingAttachments.set(key, cur);
-          else pendingAttachments.delete(key);
-          var input = document.getElementById('main-input');
-          if (input) {
-            var nextValue = removeAttachmentMarker(input.value, removedIndex, oldList.length);
-            if (nextValue !== input.value) {
-              var caret = input.selectionStart === null ? nextValue.length : input.selectionStart;
-              input.value = nextValue;
-              var nextCaret = Math.min(caret, nextValue.length);
-              input.setSelectionRange(nextCaret, nextCaret);
-              input.dispatchEvent(new Event('input', { bubbles: true }));
-            }
+          var nextValue = removeAttachmentMarker(input.value, idx, list.length);
+          if (nextValue !== input.value) {
+            var caret = input.selectionStart === null ? nextValue.length : input.selectionStart;
+            input.value = nextValue;
+            var nextCaret = Math.min(caret, nextValue.length);
+            input.setSelectionRange(nextCaret, nextCaret);
           }
-          renderComposerAttachments();
+          taken(list.filter(function (x) { return x !== att; }));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
         });
         item.append(openBtn, rmBtn);
         bar.appendChild(item);
+      });
+    }
+    function renderComposerAttachments() {
+      var bar = document.getElementById('composer-attachments');
+      if (!bar) return;
+      var key = attachmentOwnerKey(state.selectedId);
+      drawPictures(bar, pendingAttachments.get(key) || [], document.getElementById('main-input'), function (left) {
+        if (left.length) pendingAttachments.set(key, left);
+        else pendingAttachments.delete(key);
+        renderComposerAttachments();
       });
       setComposerMode();
     }
@@ -3364,7 +3375,7 @@
        Nothing else in this file scrolls a chat after it draws.
        ------------------------------------------------------------------- */
     function keepEnd(scroller, left) {
-      var held = null, wasAway = false, put;
+      var held = null, wasAway = false, put, kept = null;
       function above() { return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop; }
       function look() {
         var away = scroller.scrollTop < -4;
@@ -3378,7 +3389,8 @@
       function stay(node) {
         if (!scroller.clientHeight) return;
         held = null;
-        if (!look()) return;
+        node = node || (kept && kept.isConnected ? kept : null);
+        if (!look() && !node) return;
         var box = scroller.getBoundingClientRect(), found = node;
         for (var y = box.top + 8; y < box.bottom && !found; y += 24) {
           var hit = document.elementFromPoint(box.left + box.width / 2, y);
@@ -3402,12 +3414,14 @@
         if (!head || head.tagName === 'SUMMARY' && head.parentNode.open) return;
         hold(head);
         /* It is open by then. When nothing unfolded, they still read the end. */
-        setTimeout(function () { if (!look()) held = null; }, 400);
+        setTimeout(function () { if (!look() && !kept) held = null; }, 400);
       }, true);
       var sizes = new ResizeObserver(settle);
       sizes.observe(scroller);
       sizes.observe(scroller.firstElementChild);
-      return { go: function () { held = null; scroller.scrollTop = 0; look(); }, stay: stay };
+      return { go: function () { held = null; scroller.scrollTop = 0; look(); }, stay: stay,
+        /* Somebody works on this part of the chat, so it stands still, also at the end. */
+        keep: function (node) { kept = node; stay(); } };
     }
     var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
       document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
@@ -8242,13 +8256,13 @@
         undoBtn.title = 'Undo to this point';
         undoBtn.setAttribute('aria-label', 'Undo to this point');
         undoBtn.append(icon('undo'), document.createTextNode('Undo'));
-        undoBtn.onclick = function () { confirmUndoMessage(undoTurn, text, false); };
+        undoBtn.onclick = function () { startChange(undoTurn, text, 'undo'); };
         var editBtn = el('button', 'edit-text');
         editBtn.type = 'button';
         editBtn.title = 'Edit and resend from here';
         editBtn.setAttribute('aria-label', 'Edit message');
         editBtn.append(icon('pencil'), document.createTextNode('Edit'));
-        editBtn.onclick = function () { confirmUndoMessage(undoTurn, text, true); };
+        editBtn.onclick = function () { startChange(undoTurn, text, 'edit'); };
         tools.append(undoBtn, editBtn);
       }
       if (!body) {
@@ -9391,6 +9405,7 @@
       var sig = transcriptSignature(container, events, filter, cur, childRuns) + sent.map(function (item, i) {
         return '~' + [item.id, item.status, item.text.length, reasons[i], interrupting.has(cur.id)].join(':');
       }).join('');
+      if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changing && changing.runId === cur.id ? '~' + changing.kind + changing.seq : '');
       if (container.__sig === sig) return;
       if (container.runId !== (cur && cur.id)) { container.replaceChildren(); container.units = {}; container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
@@ -9408,23 +9423,32 @@
       // Keep the original events for paging and audit. A completed undo cuts
       // the active branch at an exact event, including the run prompt (-1).
       var hasPrompt = cur && cur.prompt;
-      var visible = [];
+      var visible = [], undone = {}, going = main && cur && leaving[cur.id];
+      function takeBack(target, seq, files) {
+        var cut = visible.findIndex(function (ev) { return ev.seq >= target; });
+        if (seq) undone[seq] = { prompt: hasPrompt, visible: visible };
+        visible = cut < 0 ? visible.slice() : visible.slice(0, cut);
+        if (target === -1) hasPrompt = false;
+        if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
+        if (files) visible.push({seq: seq, rewindFiles: files});
+      }
       events.forEach(function (ev) {
-        var inner = ev.event || {};
-        var marker = ev.role === 'system' && inner.type === 'completed' &&
-          /^\[rewound before message (-?\d+); files (kept|restored)\]$/.exec(inner.summary || '');
+        var summary = ev.role === 'system' && (ev.event || {}).type === 'completed' && ev.event.summary || '';
+        var marker = /^\[rewound before message (-?\d+); files (kept|restored)/.exec(summary);
+        var back = !marker && /^\[brought back the messages of (\d+)\]$/.exec(summary);
         if (marker) {
-          var target = Number(marker[1]);
-          if (target === -1) hasPrompt = false;
-          while (visible.length && visible[visible.length - 1].seq >= target) visible.pop();
-          if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
-          visible.push({seq: ev.seq, rewindFiles: marker[2]});
+          takeBack(Number(marker[1]), ev.seq, marker[2]);
+          if (going && ev.seq > going.seen) going = null;
+        } else if (back) {
+          var had = undone[back[1]];
+          if (had) { visible = had.visible.slice(); hasPrompt = had.prompt; }
         } else visible.push(ev);
       });
+      /* Sent a moment ago: they are gone for the person, whatever the agent still says before it stops. */
+      if (going) takeBack(going.seq);
       events = visible;
-      function messageTarget(turn, seq) {
-        if (!main || !cur || !Number.isInteger(seq)) return null;
-        return { runId: cur.id, turn: turn, seq: seq };
+      function messageTarget(seq) {
+        return main && cur && Number.isInteger(seq) ? { runId: cur.id, seq: seq } : null;
       }
       function userUnit(key, text, when, seq, target, notes, state) {
         return { key: key, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
@@ -9437,8 +9461,14 @@
           return node;
         } };
       }
-      if (hasPrompt && filter !== 'tools' && filter !== 'errors') {
-        units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(1, -1)));
+      /* The message that is being edited or undone. */
+      function changeUnit(seq) {
+        if (!main || !changing || changing.runId !== cur.id || changing.seq !== seq) return false;
+        units.push({ key: 'change' + seq, sig: '', build: function () { return changing.node; } });
+        return changing.kind === 'edit';
+      }
+      if (hasPrompt && filter !== 'tools' && filter !== 'errors' && !changeUnit(-1)) {
+        units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(-1)));
       }
       if (cur && cur.workflow && filter === 'all') {
         units.push({ key: 'workflow', sig: cur.workflow.id, build: function () {
@@ -9448,7 +9478,6 @@
 
       /* Normalize: coalesce text and thinking, pair tool calls with their results,
          and slot started agents in at the moment they were created. */
-      var userTurnCount = hasPrompt ? 1 : 0;
       var items = [];
       var openTools = [];
       var lastModel = '';
@@ -9505,15 +9534,10 @@
             if (!items.some(function (it) { return it.kind === 'note' && it.text === note.text && it.label === 'Warning'; })) items.push(Object.assign({ kind: 'note', seq: ev.seq, at: at }, note));
             return;
           }
-          var userTurn = 0;
-          if (role === 'user') {
-            userTurnCount += 1;
-            userTurn = userTurnCount;
-          }
           if (prev && prev.kind === 'text' && prev.role === role && role !== 'user') {
             prev.text += text;
           } else {
-            items.push({ kind: 'text', role: role, text: text, created_at_ms: at, seq: ev.seq, userTurn: userTurn });
+            items.push({ kind: 'text', role: role, text: text, created_at_ms: at, seq: ev.seq });
           }
           return;
         }
@@ -9758,7 +9782,8 @@
         }
         if (b.role === 'user') {
           turn = null;
-          units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.userTurn, b.seq)));
+          if (changeUnit(b.seq)) return;
+          units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.seq)));
           return;
         }
         inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, sig: b.text.length, build: function () {
@@ -14107,112 +14132,174 @@
         .catch(function (e) { toast(e.message, 'error'); });
     }
 
+    /* -------------------------------------------------------------------
+       Editing or undoing a message
+       It happens where the message stands: below it everything that will go is faded. One
+       request to the server stops the agent, takes the messages back and sends the new text.
+       ------------------------------------------------------------------- */
+    var changing = null;      // what is being written: { runId, seq, kind, prefix, node, input, pictures, files, restore }
+    var leaving = {};         // by run: the first message that goes, and what the person had seen then
     var undoPending = new Set();
 
-    function confirmUndoMessage(target, raw, editing) {
-      var runId = target.runId;
-      var run = getRun(runId);
-      if (!run || runId !== state.selectedId || undoPending.has(runId)) return;
+    function startChange(target, raw, kind) {
+      if (undoPending.has(target.runId)) return;
       var text = stripUserPromptDirectives(raw).text;
-      var prefix = raw.slice(0, raw.length - text.length);
-      var lastSeq = state.events.length ? state.events[state.events.length - 1].seq : -1;
-      var cps = (state.details && state.details.checkpoints) || [];
-      var cp = !state.eventsTruncated && cps.find(function (c) { return c.exec_dir && Number(c.turn_seq) === target.turn; });
-      openModal(editing ? 'Edit message' : 'Undo to this point', function (box, token) {
-        var card = el('div', 'danger-confirm');
-        card.id = 'undo-confirm-modal';
-        var editor;
-        if (editing) {
-          var field = el('div', 'field');
-          editor = el('textarea');
-          editor.id = 'message-edit-input';
-          editor.setAttribute('aria-label', 'Message');
-          editor.value = text;
-          field.appendChild(editor);
-          card.appendChild(field);
-        } else {
-          card.appendChild(el('div', 'rewind-preview', text));
+      var c = { runId: target.runId, seq: target.seq, kind: kind, prefix: raw.slice(0, raw.length - text.length), pictures: [], files: [], restore: false };
+      if (kind === 'edit') {
+        c.text = text.replace(/\[image:\s*([^\]\n]+)\]/g, function (reference, path) {
+          c.pictures.push({ reference: reference, path: path.trim(), previewUrl: attachmentPreviewUrl(path.trim()) });
+          return attachmentMarker(c.pictures.length);
+        }).replace(/^(?:\s*\[image \d+\])+\s*|\s*(?:\[image \d+\]\s*)+$/g, '');
+      }
+      openChange(c);
+      apiGet('/api/runs/' + encodeURIComponent(c.runId) + '/changed-files?before_seq=' + c.seq).then(function (found) {
+        c.files = found.files || [];
+        c.restore = kind === 'undo' && c.files.length > 0;
+        drawChange(c);
+      }).catch(function () { /* Without an answer nothing is offered, and the files stay. */ });
+    }
+    function openChange(c) {
+      changing = c;
+      if (!c.node) buildChange(c);
+      drawChange(c);
+      drawTimeline();
+      chatEnd.keep(c.node);
+      if (c.input) growInput(c.input);
+      (c.input || c.go).focus({ preventScroll: true });
+    }
+    function buildChange(c) {
+      var editing = c.kind === 'edit';
+      c.node = el('div', 'change');
+      c.node.setAttribute('role', 'group');
+      c.node.setAttribute('aria-label', editing ? 'Edit message' : 'Undo to this point');
+      c.foot = el('div', 'change-foot');
+      var cancel = plainButton('btn-secondary', 'Cancel', endChange);
+      if (editing) {
+        var card = el('div', 'composer-card'), bar = el('div', 'composer-bar');
+        c.input = el('textarea', 'composer-input');
+        c.input.rows = 1;
+        c.input.value = c.text;
+        c.input.setAttribute('aria-label', 'Message');
+        c.input.addEventListener('input', function () { growInput(c.input); drawChange(c); });
+        c.input.addEventListener('keydown', function (e) {
+          if (!(e.metaKey || e.ctrlKey) || e.key !== 'Enter' || e.isComposing) return;
+          e.preventDefault();
+          sendChange(c);
+        });
+        c.bar = el('div', 'composer-attachments');
+        c.bar.setAttribute('aria-label', 'Attached images');
+        c.go = iconButton('send-btn', 'send');
+        c.go.setAttribute('aria-label', 'Send');
+        c.go.title = 'Send (' + keyLabel('⌘↩') + ')';
+        c.filesHost = el('span', 'grow');
+        bar.append(c.filesHost, cancel, c.go);
+        card.append(c.bar, c.input, bar);
+        c.node.append(card, c.foot);
+      } else {
+        c.go = plainButton('btn-primary', 'Undo', function () {});
+        c.filesHost = el('span');
+        c.actions = el('div', 'change-actions');
+        c.actions.append(c.filesHost, cancel, c.go);
+        c.node.append(c.foot);
+      }
+      c.go.addEventListener('click', function () { sendChange(c); });
+    }
+    /* Everything in it that can change while it is open. The text box and the buttons stay the same nodes. */
+    function drawChange(c) {
+      c.foot.replaceChildren();
+      if (c.error) {
+        var failed = el('div', 'change-error');
+        failed.setAttribute('role', 'alert');
+        failed.append(icon('info'), c.error);
+        c.foot.append(failed);
+      }
+      if (featureValue('leaving', '', true)) {
+        var note = el('div', 'change-note', c.input ? 'Messages below this one leave the chat.' : 'This message and those below it leave the chat.');
+        note.append(plainButton('quiet-btn', "Don't show again", function () {
+          apiPost('/api/features', { id: 'leaving', enabled: false }).then(function (d) {
+            featureChoices = d.features || featureChoices;
+            drawChange(c);
+            (c.input || c.go).focus({ preventScroll: true });
+          }).catch(function (e) { toast(e.message, 'error'); });
+        }));
+        c.foot.append(note);
+      }
+      if (c.actions) c.foot.append(c.actions);
+      c.filesHost.replaceChildren();
+      if (c.files.length) {
+        var label = el('span', 'change-files'), pick = plainButton('switch', '', function () { c.restore = !c.restore; drawChange(c); });
+        var words = 'Put back ' + (c.files.length === 1 ? '1 file' : c.files.length + ' files');
+        pick.setAttribute('aria-label', words);
+        pick.setAttribute('aria-pressed', String(c.restore));
+        label.title = c.files.slice(0, 20).join('\n') + (c.files.length > 20 ? '\nand ' + (c.files.length - 20) + ' more' : '');
+        label.append(pick, words);
+        c.filesHost.append(label);
+      }
+      if (!c.input) return;
+      drawPictures(c.bar, c.pictures, c.input, function (left) { c.pictures = left; });
+      c.go.disabled = !c.input.value.trim() && !c.pictures.length;
+      c.go.dataset.empty = String(c.go.disabled);
+    }
+    function endChange() {
+      var c = changing;
+      if (!c) return;
+      changing = null;
+      chatEnd.keep(null);
+      drawTimeline();
+      var back = document.querySelector('#timeline [data-seq="' + (c.seq < 0 ? 'prompt' : c.seq) + '"] .' + c.kind + '-text');
+      if (back) back.focus({ preventScroll: true });
+    }
+    function sendChange(c) {
+      if (c.go.disabled || undoPending.has(c.runId) || c.runId !== state.selectedId) return;
+      var text = c.input && (c.prefix + resolveAttachmentPrompt(c.input.value.trim(), c.pictures)).trim();
+      var from = c.input && wordsAt(c.input), item = null, run = getRun(c.runId);
+      var ask = { before_seq: c.seq, seen_seq: state.lastSeq, restore_files: c.restore,
+        own: (takenStore[c.runId] || []).map(function (sent) { return sent.text; }) };
+      undoPending.add(c.runId);
+      leaving[c.runId] = { seq: c.seq, seen: state.lastSeq };
+      changing = null;
+      c.error = '';
+      chatEnd.keep(null);
+      if (c.input) {
+        ask.prompt = text;
+        ask.no_review = !!stripUserPromptDirectives(c.prefix).planMode;
+        item = enqueueMessage(c.runId, text, ask.no_review);
+        startSending(c.runId, item);
+      }
+      drawSent();
+      if (item) {
+        chatEnd.go();
+        sendOff(item.id, document.getElementById('timeline'), chatEnd, from);
+      }
+      document.getElementById('main-input').focus({ preventScroll: true });
+      apiPost('/api/runs/' + encodeURIComponent(c.runId) + '/take-back', ask).then(function (r) {
+        if (item) {
+          takenByDingo(c.runId, item);
+          optimisticBusy[c.runId] = { minPollSerial: pollSerial + 1, previousUpdate: run && run.updated_at_ms };
+          if (run) run.status = 'running';
         }
-        card.appendChild(el('p', 'danger-warning', editing
-          ? 'Sending replaces this message and removes later turns from the conversation.'
-          : 'This message and all later turns will leave the conversation.'));
-        var toggle = el('label', 'undo-revert-toggle');
-        var checkbox = el('input');
-        checkbox.type = 'checkbox';
-        checkbox.id = 'undo-revert-files';
-        checkbox.checked = !!cp && !editing;
-        checkbox.disabled = !cp;
-        toggle.append(checkbox, document.createTextNode(' Revert file changes'));
-        var note = el('div', 'tl-meta');
-        function updateNote() {
-          note.textContent = checkbox.checked
-            ? 'Puts back the files changed while these turns ran, your own edits in that time included. If one of them was changed since, nothing is undone.'
-            : cp ? 'Your files will stay as they are.' : 'Files kept. No matching checkpoint available.';
-        }
-        checkbox.onchange = updateNote;
-        updateNote();
-        var error = el('div', 'rewind-error');
-        error.setAttribute('role', 'alert');
-        var foot = el('div', 'modal-foot');
-        var cancel = el('button', 'btn-secondary', 'Cancel');
-        cancel.type = 'button';
-        cancel.id = 'undo-cancel-btn';
-        cancel.onclick = function () { closeModal(token); };
-        var label = editing ? 'Save & send' : 'Undo';
-        var confirm = el('button', editing ? 'btn-primary' : 'btn-primary danger', label);
-        confirm.type = 'button';
-        confirm.id = 'undo-confirm-btn';
-        if (editing) {
-          editor.oninput = function () { confirm.disabled = !editor.value.trim() || editor.value === text; };
-          editor.oninput();
-          editor.onkeydown = function (e) {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing) {
-              e.preventDefault();
-              confirm.click();
-            }
-          };
-        }
-        confirm.onclick = function () {
-          if (undoPending.has(runId) || runId !== state.selectedId) return;
-          if (queueFor(runId, false).length) {
-            error.textContent = 'Finish or remove queued messages first.';
-            return;
-          }
-          var replacement = editing ? prefix + editor.value : null;
-          var payload = {before_seq: target.seq, last_seq: lastSeq, revert_files: checkbox.checked};
-          if (checkbox.checked) payload.checkpoint_id = cp.id;
-          undoPending.add(runId);
-          confirm.disabled = cancel.disabled = checkbox.disabled = true;
-          if (editor) editor.disabled = true;
-          confirm.textContent = 'Rewinding…';
-          error.textContent = '';
-          apiPost('/api/runs/' + encodeURIComponent(runId) + '/rewind', payload).then(function (result) {
-            if (!result.ok || result.run_id !== runId) throw new Error('Undo was not confirmed.');
-            closeModal(token);
-            if (replacement !== null) {
-              var item = enqueueMessage(runId, replacement, !!stripUserPromptDirectives(raw).planMode);
-              sendQueuedItem(runId, item);
-            }
-            if (state.selectedId === runId) {
-              chatEnd.go();
-              loadEvents(true);
-              loadDiff();
-              loadDetails();
-            }
-            pollRuns();
-          }).catch(function (err) {
-            error.textContent = err.message;
-            confirm.textContent = label;
-            confirm.disabled = cancel.disabled = false;
-            checkbox.disabled = !cp;
-            if (editor) editor.disabled = false;
-            if (token !== modalToken || !document.getElementById('modal-backdrop').classList.contains('open')) toast(err.message, 'error');
-          }).finally(function () { undoPending.delete(runId); });
-        };
-        foot.append(cancel, confirm);
-        card.append(toggle, note, error, foot);
-        box.appendChild(card);
+        var undo = Number.isInteger(r.marker) ? ['Undo', function () { bringBack(c.runId, r.marker); }] : null;
+        toast(item ? 'Edited message sent' : c.restore ? 'Messages taken back, files put back' : 'Messages taken back', 'success', undo);
+      }).catch(function (e) {
+        delete leaving[c.runId];
+        if (item) dropSent(c.runId, item);
+        c.error = e.message;
+        if (c.runId === state.selectedId && !changing) openChange(c);
+        else toast(e.message, 'error');
+      }).finally(function () {
+        undoPending.delete(c.runId);
+        showChanged(c.runId);
       });
+    }
+    function bringBack(runId, marker) {
+      apiPost('/api/runs/' + encodeURIComponent(runId) + '/bring-back', { marker: marker })
+        .then(function () { showChanged(runId); })
+        .catch(function (e) { toast(e.message, 'error'); });
+    }
+    function showChanged(runId) {
+      drawSent();
+      if (state.selectedId === runId) { loadEvents(false); loadDiff(); loadDetails(); }
+      pollRuns();
     }
 
     /* Shared two-step confirmation for destructive actions. Rendered inside the
@@ -21246,7 +21333,10 @@
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
         if (dictation) return;
-        if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
+        if (changing && changing.runId === state.selectedId) {
+          e.preventDefault();
+          endChange();
+        } else if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
           e.preventDefault();
           doCancel(state.selectedId);
         } else if (viewportMatches(NARROW_RIGHT) && isPanelOpen('right')) setPanel('right', false, true);
