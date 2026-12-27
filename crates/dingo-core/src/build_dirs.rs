@@ -197,3 +197,66 @@ pub(crate) fn remove(worktree: &Path) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A command that is forgotten here checks one worktree with the build of another.
+    #[test]
+    fn whatever_can_call_cargo_in_a_worktree_builds_in_its_own_folder() {
+        const STARTS: [&str; 3] = [
+            "shell_command(",
+            "command_from_shell_parts(",
+            "Command::new(&cfg.command)",
+        ];
+        // The first one only builds the command, and the other one runs in the project folder.
+        const ELSEWHERE: [&str; 2] = ["fn shell_command(", "fn run_maintenance_check("];
+
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|end| end == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let starts_one = |function: &str| {
+            STARTS.iter().any(|start| {
+                function.match_indices(start).any(|(at, _)| {
+                    // Not the end of a longer name.
+                    let before = function[..at].chars().next_back();
+                    !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                })
+            })
+        };
+
+        let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&core, &mut files);
+        files.retain(|file| *file != core.join("process.rs") && !file.ends_with("tests.rs"));
+        let mut checked = 0;
+        let mut forgotten = Vec::new();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+            let code = text.split("mod tests {").next().unwrap();
+            // Every part but the first starts with the name of a function.
+            for function in code.split("fn ").skip(1) {
+                let function = format!("fn {function}");
+                if !starts_one(&function) || ELSEWHERE.iter().any(|it| function.starts_with(it)) {
+                    continue;
+                }
+                checked += 1;
+                if !function.contains("set_on(&mut ") {
+                    let name = function.lines().next().unwrap_or_default();
+                    forgotten.push(format!("{}: {name}", file.display()));
+                }
+            }
+        }
+        assert!(checked >= 8, "found only {checked}");
+        assert!(forgotten.is_empty(), "{forgotten:#?}");
+    }
+}

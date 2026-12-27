@@ -3696,7 +3696,11 @@ fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String>
     if !target_path.is_empty() {
         cmd.env("DINGO_DIAG_PATH", target_path);
     }
-    let cancel_flag = current_run_context().and_then(|ctx| ctx.cancel_flag);
+    let run_context = current_run_context();
+    if let Some(ctx) = &run_context {
+        BuildDirs::of(&ctx.project_root, working_dir).set_on(&mut cmd);
+    }
+    let cancel_flag = run_context.and_then(|ctx| ctx.cancel_flag);
     let opts = RunCommandOptions {
         wall_timeout: Some(Duration::from_secs(120)),
         idle_timeout: None,

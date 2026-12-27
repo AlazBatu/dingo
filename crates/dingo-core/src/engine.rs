@@ -3889,6 +3889,7 @@ fn run_on_finish_hooks(ctx: &mut RunContext<'_>, work_dir: &Path) {
             .env("DINGO_RUN_ID", ctx.run_id)
             .env("DINGO_ROLE", role_name)
             .env("DINGO_PROJECT_ROOT", ctx.project_root);
+        BuildDirs::of(ctx.project_root, work_dir).set_on(&mut cmd);
 
         let notice = match run_command_capture(cmd, &opts, ctx.cancel_flag.as_ref()) {
             Ok(out) if out.success() => None,
