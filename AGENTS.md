@@ -38,7 +38,8 @@ Always install local release builds with:
 ## Verification Before Finishing
 
 - Rust changes: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-- Web UI (`crates/dingo-cli/src/web/index.html`) changes: `python3 crates/dingo-cli/tests/workspace.py` (no `innerHTML` anywhere in `index.html`).
+- Web UI (`crates/dingo-cli/src/web/index.html`) changes: `python3 crates/dingo-cli/tests/workspace.py` (no `innerHTML` anywhere in `index.html`). It runs in WebKit, which shows the app on macOS and Linux, and in Chromium, which shows it on Windows. While you work, name an engine and words of a test: `workspace.py webkit chat_stays`.
+- Tests stay unseen: no window on the screen, no focus taken, and no question to the user, such as for the microphone.
 
 ## Releases
 

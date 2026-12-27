@@ -390,6 +390,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 python3 scripts/ci/check_web_ui.py
+python3 -m playwright install webkit chromium
 python3 crates/dingo-cli/tests/workspace.py
 
 # Desktop crate

@@ -9,7 +9,7 @@ available to pull requests.
 |---|---|---|
 | `check` | `ubuntu-latest`, `macos-latest`, `windows-latest` | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, then native smoke tests. |
 | `desktop` | `ubuntu-latest`, `macos-latest`, `windows-latest` | Desktop crate formatting, `cargo clippy --manifest-path desktop/Cargo.toml --all-targets --locked -- -D warnings`, `cargo check --manifest-path desktop/Cargo.toml --locked`, `cargo test --manifest-path desktop/Cargo.toml --locked`. Linux installs WebKitGTK/GTK Tauri system dependencies first. |
-| `web-ux` | `ubuntu-latest` | `scripts/ci/check_web_ui.py` (rejects `innerHTML`) and the Playwright UX regression `crates/dingo-cli/tests/workspace.py`. |
+| `web-ux` | WebKit on `macos-latest` and `ubuntu-latest`, Chromium on `ubuntu-latest` | `scripts/ci/check_web_ui.py` (rejects `innerHTML`) and the Playwright UX regression `crates/dingo-cli/tests/workspace.py`. WebKit stands for the app on macOS and Linux, Chromium for the app on Windows. |
 | `ci-config` | `ubuntu-latest` | Parses both workflows, checks CI invariants (matrix coverage, locked commands, secret gating, no publishing) and tests the helper scripts in `scripts/ci/test_ci_helpers.py`. |
 
 ### Native smoke tests
