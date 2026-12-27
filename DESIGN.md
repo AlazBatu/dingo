@@ -97,7 +97,8 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 ## Motion
 
 Motion shows where something came from. Hover and press take 120–150 ms, menus appear at once, windows rise 6 px over 280 ms with `--ease`.
-Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades.
+A sent message travels from the message box to its place in the chat in `--travel` (480 ms) with `--ease`. It is the one long motion, because the person has to see where their words went. The place is taken before the motion starts, so nothing else moves, and typing goes on.
+Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades; a sent message is then simply there.
 
 ## Words
 

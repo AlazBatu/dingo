@@ -74,7 +74,7 @@
       --r0: 5px; --r1: 8px; --r2: 10px; --r3: 14px; --r4: 20px; --rf: 999px;
       /* Three control heights. There is no fourth. */
       --ctl-sm: 28px; --ctl: 32px; --ctl-lg: 40px;
-      --ease: cubic-bezier(.2, 0, 0, 1);
+      --ease: cubic-bezier(.2, 0, 0, 1); --travel: 480ms;
       --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Code", Consolas, monospace;
       --sidebar-w: 276px; --right-w: 440px; --gutter: 8px;
@@ -927,9 +927,18 @@
     .msg-user .bubble.clamped { max-height: 200px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
     .msg-meta { display: flex; align-items: center; gap: 2px; min-height: 24px; color: var(--faint); font-size: var(--t2); }
     .msg-meta .micro-chip { margin-right: 4px; }
-    .msg-user .msg-meta { order: 1; margin-top: 2px; }
+    .msg-user .msg-meta { order: 1; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
     .msg-user .msg-meta > .tabular { margin-left: 4px; }
-    .msg-wait { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; color: var(--muted); }
+    /* A copy of a sent message on its way from the message box. The message itself waits unseen in its place. */
+    .msg-user.landing { opacity: 0; }
+    .flight { position: absolute; top: 0; left: 0; z-index: 7; pointer-events: none; }
+    .flight > .msg { margin: 0; animation: travel var(--travel) var(--ease) both; }
+    .flight .bubble { background: linear-gradient(var(--active), var(--active)), var(--sheet); }
+    .flight .msg-meta { animation: arrive var(--travel) ease-out both; }
+    @keyframes travel { from { translate: 0 var(--from); } }
+    @keyframes arrive { from, 60% { opacity: 0; } }
+    .msg-wait { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--ctl-sm); margin-left: 4px; color: var(--muted); }
+    .msg-tools:has(~ .msg-wait) { display: none; }
     .msg-wait .glyph { width: 13px; height: 13px; }
     .msg-wait.bad .glyph { color: var(--red); }
     .turn { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 14px; margin-top: 28px; }
@@ -3402,7 +3411,7 @@
       }, true);
       var sizes = new ResizeObserver(settle);
       [scroller].concat(Array.from(scroller.children)).forEach(function (n) { sizes.observe(n); });
-      return { go: function () { setAtEnd(true); settle(); }, stay: stay };
+      return { go: function () { setAtEnd(true); settle(); }, stay: stay, settle: settle };
     }
     var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
       document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
@@ -3982,6 +3991,48 @@
     function drawSent() {
       if (state.selectedId || starting) { drawTimeline(); drawProof(); }
       if (state.subRun && state.subRun === state.mapSelectedId && state.subRun !== state.selectedId) drawSideTimeline();
+    }
+
+    /* A sent message leaves the box and travels to its place. A copy travels: the message has its
+       place from the first frame, so the chat does not move, and a redraw on the way does no harm. */
+    var flights = new Set();
+    function sendOff(key, list, end, input) {
+      function spot() { return list.querySelector('[data-sent="' + key + '"]'); }
+      var node = spot(), view = list.parentNode.getBoundingClientRect();
+      if (!node) return;
+      /* Something tall can stand below the message, such as a question of the agent. */
+      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(); }
+      if (document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      var copy = el('div', 'flight'), start = input.getBoundingClientRect().top;
+      copy.setAttribute('aria-hidden', 'true');
+      copy.inert = true;
+      copy.style.width = node.offsetWidth + 'px';
+      copy.append(node.cloneNode(true));
+      input.closest('main, .subagent-chat-wrap').append(copy);
+      var zero = copy.getBoundingClientRect();
+      copy.style.setProperty('--from', start - node.getBoundingClientRect().top + 'px');
+      function land() {
+        if (!flights.delete(key)) return;
+        copy.remove();
+        var there = spot();
+        if (there) there.classList.remove('landing');
+      }
+      /* The place can move while the message travels, for example when another one is sent. */
+      function follow() {
+        if (!flights.has(key)) return;
+        end.settle();
+        var there = spot();
+        if (!there || !there.offsetParent) return land();
+        var at = there.getBoundingClientRect();
+        copy.style.transform = 'translate(' + (at.left - zero.left) + 'px,' + (at.top - zero.top) + 'px)';
+        requestAnimationFrame(follow);
+      }
+      flights.add(key);
+      node.classList.add('landing');
+      follow();
+      copy.firstChild.addEventListener('animationend', function (e) { if (e.target === copy.firstChild) land(); });
+      /* A tab that goes to the background stops the animation. */
+      setTimeout(land, 1000);
     }
 
     /* The first message of a new session stands in the chat before the session exists. */
@@ -9340,6 +9391,7 @@
           node.said = text.trim();
           node.dataset.seq = seq;
           node.dataset.sent = key;
+          node.classList.toggle('landing', flights.has(key));
           if (notes) node.querySelector('.msg-meta').append.apply(node.querySelector('.msg-meta'), notes());
           return node;
         } };
@@ -14944,6 +14996,7 @@
         else flushQueues();
         drawSent();
         chatEnd.go();
+        sendOff(item.id, document.getElementById('timeline'), chatEnd, inp);
         setComposerMode();
       } else {
         var directBot = state.directBotDraftId ? botForId(state.directBotDraftId) : null;
@@ -14973,6 +15026,7 @@
         }
         showStarting(text, startPayload.role_name);
         chatEnd.go();
+        sendOff('prompt', document.getElementById('timeline'), chatEnd, inp);
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
           if (starting) starting.runId = r.run_id;
@@ -15000,10 +15054,11 @@
       if (!id || !text) return;
       inp.value = '';
       growInput(inp);
-      enqueueMessage(id, text, false);
+      var item = enqueueMessage(id, text, false);
       flushQueues();
       drawSent();
       sideEnd.go();
+      sendOff(item.id, document.getElementById('subagent-timeline'), sideEnd, inp);
     }
 
     /* -------------------------------------------------------------------
