@@ -750,7 +750,8 @@
     #room-state { font-size: var(--t2); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
     #room-state[data-status="agreed"] { color: var(--green); }
     #room-state[data-status="unresolved"], #room-state[data-status="failed"] { color: var(--red); }
-    #room-log { flex: 1; min-height: 0; overflow: auto; padding: 12px 0; }
+    #room-log { flex: 1; min-height: 0; overflow-y: auto; }
+    #room-lines { padding: 12px 0; }
     #room-log article { padding: 14px 0; overflow-wrap: anywhere; }
     #room-log .room-line strong { color: var(--text); font-size: var(--t4); }
     #room-log p { margin: 6px 0 0; white-space: pre-wrap; line-height: 1.6; user-select: text; }
@@ -908,6 +909,10 @@
     .view-pane:focus, .view-pane:focus-visible { outline: none; }
     .view-pane.active { display: flex; }
     .pane-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 28px 56px; }
+    /* A chat is scrolled from its end: position 0 is the newest line, so the browser itself stays there
+       whatever changes size. Its one child holds everything and starts at the top while there is room. */
+    .from-end { display: flex; flex-direction: column-reverse; padding: 0; overflow-anchor: none; }
+    .from-end > div { flex: 1 0 auto; min-width: 0; }
     .subbar { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; flex: none; padding: 2px 20px 12px; }
     .subbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .subbar-note { color: var(--muted); font-size: var(--t2); }
@@ -919,7 +924,7 @@
     .filter-note { display: flex; align-items: center; justify-content: center; gap: 8px; flex: none; height: 36px; border-bottom: 1px solid var(--line); }
 
     /* ---------- Transcript ---------- */
-    #chat-scroll { padding: 28px 24px 20px; overflow-anchor: none; }
+    #chat-flow { padding: 28px 24px 20px; }
     .timeline { display: flex; flex-direction: column; max-width: 752px; margin: 0 auto; }
     .msg-user { display: flex; flex-direction: column; align-items: flex-end; margin-top: 32px; }
     .msg-user:first-child, .turn:first-child { margin-top: 0; }
@@ -1270,7 +1275,7 @@
     .subagent-chat-head { display: flex; align-items: center; gap: 10px; flex: none; min-height: 56px; padding: 8px 12px 8px 16px; border-bottom: 1px solid var(--line); }
     .subagent-chat-head strong { display: block; font-weight: 500; line-height: 1.35; }
     .subagent-chat-head small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--t2); }
-    #subagent-chat-scroll { padding: 20px 16px; }
+    #subagent-chat-flow { padding: 20px 16px; }
     .right-pane .msg-body { font-size: var(--t3); }
     .right-pane .turn { grid-template-columns: minmax(0, 1fr); } .right-pane .turn > .dg-av { display: none; }
     .right-pane .composer { flex: none; padding: 0 12px 12px; }
@@ -1702,7 +1707,7 @@
       .crumb-project, .crumb-slash { display: none; }
       .subbar { padding: 2px 14px 12px; } :is(.subbar, #pane-skills .subbar) > .subbar-group:first-child:not([role]) { flex: 1 1 100%; }
       .top { gap: 6px; padding: 0 10px 0 14px; } .tabs [role="tab"] { padding: 0 9px; } .tabs .seg-count { display: none; }
-      #chat-scroll, .pane-scroll { padding: 20px 14px; }
+      #chat-flow, .pane-scroll:not(.from-end) { padding: 20px 14px; }
       .dock { padding: 0 10px 10px; }
       #usage-summary > .spent { display: none; }
     }
@@ -1829,7 +1834,7 @@
               <div id="room-members" class="room-line"></div>
               <div id="room-state" role="status"></div>
             </div>
-            <div id="room-log" role="log" aria-label="Room messages"><div id="room-lines"></div></div>
+            <div id="room-log" class="from-end" role="log" aria-label="Room messages"><div id="room-lines"></div></div>
             <form id="room-compose" class="room-width">
               <button type="button" id="room-reply" hidden></button>
               <div id="room-mentions" role="listbox" aria-label="Mention a room member" hidden></div>
@@ -1865,7 +1870,7 @@
           <!-- Chat -->
           <div id="pane-chat" class="view-pane active" data-pane="chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
             <div id="chat-subbar" class="filter-note" role="status" hidden></div>
-            <div id="chat-scroll" class="pane-scroll">
+            <div id="chat-scroll" class="pane-scroll from-end"><div id="chat-flow">
               <div id="welcome-view" class="welcome-box">
                 <span id="welcome-braille" class="welcome-face" aria-hidden="true"></span>
                 <h1>What should the pack work on?</h1>
@@ -1888,7 +1893,7 @@
               <section id="run-files" class="run-files" aria-label="Files from this session" hidden></section>
               <section id="run-proof" class="run-proof" aria-label="Proof of the result" hidden></section>
               <section id="run-decisions" class="run-decisions" aria-label="Decisions in this session" hidden></section>
-            </div>
+            </div></div>
             <aside id="backlog-rail" class="chat-rail" aria-label="Project backlog" hidden></aside>
             <aside id="floating-todo" class="chat-rail" aria-label="Session todo" hidden></aside>
             <button id="jump-latest-btn" class="jump-latest" type="button"><i data-icon="down"></i>Latest</button>
@@ -2132,9 +2137,9 @@
         <div id="subagent-chat-wrap" class="subagent-chat-wrap">
           <div id="subagent-chat-head" class="subagent-chat-head"></div>
           <div id="panel-agents" class="panel-agents" hidden></div>
-          <div id="subagent-chat-scroll" class="pane-scroll">
+          <div id="subagent-chat-scroll" class="pane-scroll from-end"><div id="subagent-chat-flow">
             <div id="subagent-timeline" class="timeline"></div>
-          </div>
+          </div></div>
           <div class="composer">
             <div class="composer-card">
               <textarea id="subagent-input" class="composer-input" rows="1" aria-label="Message subagent" placeholder="Message selected subagent..."></textarea>
@@ -3350,68 +3355,57 @@
 
     /* -------------------------------------------------------------------
        The end of a chat
-       Whoever reads the end stays there, however the chat or the room for it
-       changes size. Whoever has scrolled up keeps the text under their eyes.
-       The observer runs between layout and paint, so no frame shows a gap.
+       A `.from-end` box is scrolled from its newest line, which is position 0. Whoever reads
+       the end stays there because the browser keeps position 0, not because this code follows.
+       Only for somebody who has scrolled up something is left to do: the text under their eyes
+       stays where it is. The observer runs between layout and paint, so no frame shows a jump.
        Nothing else in this file scrolls a chat after it draws.
        ------------------------------------------------------------------- */
     function keepEnd(scroller, left) {
-      var atEnd = true, top = 0, held = null, size = '', touched = 0;
-      function sizeNow() { return scroller.scrollHeight + ':' + scroller.clientHeight; }
-      function gap() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight; }
-      function setAtEnd(on) {
-        if (on === atEnd) return;
-        atEnd = on;
-        if (left) left(!on);
+      var held = null, wasAway = false, put;
+      function above() { return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop; }
+      function look() {
+        var away = scroller.scrollTop < -4;
+        if (away !== wasAway && left) left(away);
+        wasAway = away;
+        put = scroller.scrollTop;
+        return away;
       }
-      /* The first piece of text in view, for a reader who has scrolled up. */
-      function hold() {
+      function hold(node) { held = { node: node, at: node && node.getBoundingClientRect().top, above: above() }; }
+      /* Where somebody has scrolled to, by whatever means. They read `node`, or the first piece of text in view. */
+      function stay(node) {
+        if (!scroller.clientHeight) return;
         held = null;
-        if (atEnd) return;
-        var box = scroller.getBoundingClientRect();
-        for (var y = box.top + 8; y < box.bottom && !held; y += 24) {
+        if (!look()) return;
+        var box = scroller.getBoundingClientRect(), found = node;
+        for (var y = box.top + 8; y < box.bottom && !found; y += 24) {
           var hit = document.elementFromPoint(box.left + box.width / 2, y);
-          if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) held = { node: hit, at: hit.getBoundingClientRect().top };
+          if (hit && hit !== scroller && scroller.contains(hit) && !hit.querySelector('p, button')) found = hit;
         }
+        hold(found);
       }
       function settle() {
-        /* A chat that opens again starts where the browser likes, until the next lines put it right. */
-        if (!scroller.clientHeight) { size = ''; return; }
-        if (scroller.scrollHeight <= scroller.clientHeight) setAtEnd(true);
-        if (atEnd) scroller.scrollTop = scroller.scrollHeight;
-        else if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - held.at;
-        top = scroller.scrollTop;
-        size = sizeNow();
+        if (!held || !scroller.clientHeight) return;
+        /* When a redraw has replaced the text, its distance from the start of the chat still holds. */
+        var moved = held.node && held.node.isConnected ? held.node.getBoundingClientRect().top - held.at : above() - held.above;
+        if (Math.abs(moved) >= 1) scroller.scrollTop += held.node && held.node.isConnected ? moved : -moved;
+        held.above = above();
+        look();
       }
-      function stay() {
-        top = scroller.scrollTop;
-        setAtEnd(gap() <= 4);
-        hold();
-      }
-      scroller.addEventListener('scroll', function () {
-        if (!scroller.clientHeight) return;
-        /* A chat that lost a line moves by itself. The observer sees to that before the next paint. */
-        if (size !== sizeNow() && Date.now() - touched > 200) return;
-        var was = top;
-        top = scroller.scrollTop;
-        /* New text under the end is no scrolling: only the way up lets go of it. */
-        if (gap() <= 4 || top > was && gap() < 48) setAtEnd(true);
-        else if (top < was) setAtEnd(false);
-        hold();
-      }, { passive: true });
-      ['wheel', 'keydown'].forEach(function (kind) {
-        scroller.addEventListener(kind, function () { touched = Date.now(); }, { passive: true });
-      });
+      /* The event for our own correction comes a frame late, when the next line can have come already. */
+      scroller.addEventListener('scroll', function () { if (scroller.scrollTop !== put) stay(); }, { passive: true });
       /* What somebody opens by hand unfolds below the pointer instead of pushing it away. */
       scroller.addEventListener('click', function (e) {
         var head = e.target.closest('summary, [aria-expanded="false"]');
         if (!head || head.tagName === 'SUMMARY' && head.parentNode.open) return;
-        setAtEnd(false);
-        hold();
+        hold(head);
+        /* It is open by then. When nothing unfolded, they still read the end. */
+        setTimeout(function () { if (!look()) held = null; }, 400);
       }, true);
       var sizes = new ResizeObserver(settle);
-      [scroller].concat(Array.from(scroller.children)).forEach(function (n) { sizes.observe(n); });
-      return { go: function () { setAtEnd(true); settle(); }, stay: stay, settle: settle };
+      sizes.observe(scroller);
+      sizes.observe(scroller.firstElementChild);
+      return { go: function () { held = null; scroller.scrollTop = 0; look(); }, stay: stay };
     }
     var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
       document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
@@ -4040,10 +4034,10 @@
     var flights = new Set();
     function sendOff(key, list, end, input) {
       function spot() { return list.querySelector('[data-sent="' + key + '"]'); }
-      var node = spot(), view = list.parentNode.getBoundingClientRect();
+      var node = spot(), view = list.closest('.from-end').getBoundingClientRect();
       if (!node) return;
       /* Something tall can stand below the message, such as a question of the agent. */
-      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(); }
+      if (node.getBoundingClientRect().top < view.top) { node.scrollIntoView({ block: 'start' }); end.stay(node); }
       if (document.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
       var copy = el('div', 'flight'), start = input.getBoundingClientRect().top;
       copy.setAttribute('aria-hidden', 'true');
@@ -4062,7 +4056,6 @@
       /* The place can move while the message travels, for example when another one is sent. */
       function follow() {
         if (!flights.has(key)) return;
-        end.settle();
         var there = spot();
         if (!there || !there.offsetParent) return land();
         var at = there.getBoundingClientRect();
@@ -15131,7 +15124,7 @@
           target.tabIndex = -1;
           target.focus({preventScroll:true});
           target.scrollIntoView({block:'center'});
-          chatEnd.stay();
+          chatEnd.stay(target);
         }
         function update() {
           var query = input.value.trim().toLowerCase();
@@ -21417,7 +21410,7 @@
                   target.tabIndex = -1;
                   target.focus({ preventScroll: true });
                   target.scrollIntoView({ block: 'center' });
-                  chatEnd.stay();
+                  chatEnd.stay(target);
                 }
               });
             });
