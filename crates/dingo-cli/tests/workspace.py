@@ -4342,7 +4342,7 @@ def check_dictation(browser):
 
 # Every frame is measured as it is painted: a fresh observer reports last before the paint.
 WATCH_END = """id => { const s = document.getElementById(id), gaps = window.gaps = [];
-    const seen = new ResizeObserver(() => gaps.push(Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)));
+    const seen = new ResizeObserver(() => gaps.push(-Math.round(s.scrollTop)));
     (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
 
 
@@ -5964,7 +5964,7 @@ def test_chat_stays_at_the_end():
     was, saved = list(events), [dict(r) for r in runs]
     problems, more = [], []
     where = """id => { const s = document.getElementById(id);
-        return [Math.round(s.scrollTop), Math.round(s.scrollHeight - s.scrollTop - s.clientHeight)]; }"""
+        return [Math.round(s.scrollHeight - s.clientHeight + s.scrollTop), -Math.round(s.scrollTop)]; }"""
     with sync_playwright() as p:
         browser = launch(p)
         page = browser.new_page(viewport={"width": 1360, "height": 700})
@@ -6009,8 +6009,29 @@ def test_chat_stays_at_the_end():
                 to_chat(page)
                 page.wait_for_timeout(120)
 
+        def writing_while_it_works():
+            # The agent thinks, reads and answers while somebody writes one line after the other.
+            for turn in range(6):
+                for kind in (dict(type="thinking", text="I look at the next part. " * 9), dict(type="tool_call", name="read", input=dict(path="a.rs")),
+                             dict(type="tool_result", name="read", output="ok")):
+                    events.append(dict(seq=events[-1]["seq"] + 1, role="alpha", created_at_ms=NOW, event=kind))
+                    runs[1].update(status="running", updated_at_ms=runs[1]["updated_at_ms"] + 1)
+                    refresh(page)
+                    box.press("Shift+Enter" if turn % 2 else "a")
+                    page.wait_for_timeout(40)
+            status_changes()
+
+        # The size is the same again before anybody could have seen another one, but the browser has measured in between.
+        same_height = """() => { const rows = [...document.querySelectorAll('#timeline > *')].slice(-3), list = rows[0].parentNode;
+            rows.forEach(n => n.remove()); void document.getElementById('chat-scroll').scrollTop; list.append(...rows); }"""
+        box_and_back = """() => { const s = document.getElementById('chat-scroll');
+            for (const width of ['60%', '']) { s.style.maxHeight = width; void s.scrollTop; } }"""
+
         steps = [
             ("letters", lambda: box.press_sequentially("many letters in a row")),
+            ("rows drawn again at the same height", lambda: page.evaluate(same_height)),
+            ("a box that shrinks and grows back", lambda: page.evaluate(box_and_back)),
+            ("writing while the agent works", writing_while_it_works),
             ("new lines", lambda: [box.press("Shift+Enter") for _ in range(3)]),
             ("a letter in a tall box", lambda: box.press_sequentially("x")),
             ("a pasted text", lambda: page.evaluate(paste)),
@@ -6036,18 +6057,23 @@ def test_chat_stays_at_the_end():
         assert not lost, f"the end of the chat was out of sight, in pixels: {lost}"
 
         # Scrolled up by little or by much: the text under the eye stays where it is.
-        for up in (30, 400):
-            page.evaluate("document.getElementById('chat-scroll').scrollTop = 1e6")
+        for up in (30, "PageUp", 400):
+            page.evaluate("document.getElementById('chat-scroll').scrollTop = 0")
             page.wait_for_timeout(60)
-            page.mouse.move(600, 300)
-            page.mouse.wheel(0, -up)
-            page.wait_for_timeout(200)
+            if up == "PageUp":
+                page.locator("#chat-scroll").evaluate("n => { n.tabIndex = -1; n.focus(); }")
+                page.keyboard.press("PageUp")
+            else:
+                page.mouse.move(600, 300)
+                page.mouse.wheel(0, -up)
+            page.wait_for_timeout(400)
             top, gap = page.evaluate(where, "chat-scroll")
             assert gap > 4, gap
-            for name, step in [s for s in steps if s[1] is not result_line]:
+            for name, step in [s for s in steps if s[1] not in (result_line, writing_while_it_works)]:
                 step()
                 page.wait_for_timeout(60)
-                assert page.evaluate(where, "chat-scroll")[0] == top, f"{name} moved the reader"
+                now = page.evaluate(where, "chat-scroll")[0]
+                assert now == top, f"{name} moved the reader who had scrolled {up} from {top} to {now}"
             expect(page.locator("#jump-latest-btn")).to_be_visible()
         # What grows above the reader does not push the text away either.
         line = page.evaluate_handle("""() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
@@ -6281,7 +6307,7 @@ def test_sent_message_travels_from_the_box():
         box.fill("")
 
         # Somebody who reads further up goes to the end, where the message is.
-        page.evaluate("document.getElementById('chat-scroll').scrollTop = 0")
+        page.evaluate("document.getElementById('chat-scroll').scrollTop = -1e6")
         expect(page.locator("#jump-latest-btn")).to_be_visible()
         box.fill("From above")
         box.press("Enter")
