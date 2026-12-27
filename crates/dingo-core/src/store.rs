@@ -34,6 +34,8 @@ const TAKEN_BACK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS taken_back (
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     turn INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    exec_dir TEXT,
     session_id TEXT,
     context_used INTEGER,
     compacted_context TEXT,
@@ -1648,7 +1650,7 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT OR REPLACE INTO taken_back
-             SELECT id, ?2, ?3, session_id, context_used, compacted_context, summary, error,
+             SELECT id, ?2, ?3, provider, last_exec_dir, session_id, context_used, compacted_context, summary, error,
                 (SELECT json_group_object(role, messages_json) FROM run_conversations WHERE run_id=?1)
              FROM runs WHERE id=?1",
             params![run_id, last_seq + 1, turn],
@@ -1672,41 +1674,47 @@ impl SqliteStore {
     }
 
     /// Takes back [`Self::record_message_rewind`], which wrote the event `marker`: the messages
-    /// count again, and the agent goes on in the session it had. `false` when that is gone.
+    /// count again, and the agent goes on in the session it had. Only the provider that issued a
+    /// session can go on with it, and only in the same directory; when either has changed since,
+    /// the agent gets `digest` instead. `false` when the messages are gone.
     pub(crate) fn record_messages_back(
         &self,
         run_id: &str,
         marker: i64,
         last_seq: i64,
+        digest: &str,
     ) -> Result<bool, StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let turn: Option<u32> = tx
+        let found: Option<(u32, bool)> = tx
             .query_row(
-                "SELECT turn FROM taken_back WHERE run_id=?1 AND seq=?2
+                "SELECT kept.turn, kept.provider = runs.provider AND kept.exec_dir IS runs.last_exec_dir
+                 FROM taken_back AS kept JOIN runs ON runs.id = kept.run_id
+                 WHERE kept.run_id=?1 AND kept.seq=?2
                  AND (SELECT COALESCE(MAX(seq),-1) FROM events WHERE run_id=?1)=?3",
                 params![run_id, marker, last_seq],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(turn) = turn else {
+        let Some((turn, same_session)) = found else {
             return Ok(false);
         };
         tx.execute(
             "UPDATE runs SET (session_id, context_used, compacted_context, summary, error) =
-                (SELECT session_id, context_used, compacted_context, summary, error
+                (SELECT iif(?3, session_id, NULL), iif(?3, context_used, NULL),
+                    iif(?3, compacted_context, NULLIF(?4, '')), summary, error
                  FROM taken_back WHERE run_id=?1),
                 updated_at_ms=?2
              WHERE id=?1",
-            params![run_id, now_ms()],
+            params![run_id, now_ms(), same_session, digest],
         )?;
         tx.execute("DELETE FROM run_conversations WHERE run_id=?1", [run_id])?;
         tx.execute(
             "INSERT INTO run_conversations (run_id, role, messages_json, updated_at_ms)
              SELECT ?1, kept.key, kept.value, ?2
              FROM taken_back, json_each(taken_back.conversations) AS kept
-             WHERE taken_back.run_id=?1",
-            params![run_id, now_ms()],
+             WHERE taken_back.run_id=?1 AND ?3",
+            params![run_id, now_ms(), same_session],
         )?;
         tx.execute("DELETE FROM taken_back WHERE run_id=?1", [run_id])?;
         let mark = format!("{}{marker}]", crate::engine::BROUGHT_BACK);
@@ -5036,16 +5044,51 @@ pub(crate) mod tests {
         );
         assert!(back(3).is_err(), "once");
 
+        // Another provider, or the same one in another directory, cannot go on in that session.
+        // The agent is told what was said instead.
+        let elsewhere = |change: &dyn Fn()| {
+            let last = store.list_events(&run.id).unwrap().last().unwrap().seq;
+            store.set_session_id(&run.id, "thread-1").unwrap();
+            store
+                .save_conversation_history(&run.id, "hunter", "[1]")
+                .unwrap();
+            let marker = undo(1, last).unwrap();
+            change();
+            store.set_session_id(&run.id, "thread-2").unwrap();
+            back(marker).unwrap();
+            assert_eq!(said(), [0, 1, 2]);
+            assert_eq!(now().session_id, None);
+            let history = store.load_conversation_history(&run.id, "hunter");
+            assert_eq!(history.unwrap(), None);
+            let told = now().compacted_context.unwrap();
+            for text in ["first reply", "old request", "old answer"] {
+                assert!(told.contains(text), "{told}");
+            }
+        };
+        let provider = now().provider;
+        elsewhere(&|| {
+            let other = ProviderId::CODEX;
+            assert_ne!(other, provider);
+            assert!(crate::engine::switch_run_backend(&store, &run.id, other, None).unwrap());
+        });
+        assert_eq!(now().provider, ProviderId::CODEX);
+        elsewhere(&|| {
+            store
+                .set_last_exec_dir(&run.id, Path::new("/elsewhere"))
+                .unwrap()
+        });
+        let next = store.list_events(&run.id).unwrap().last().unwrap().seq + 1;
+
         // Only the newest undo comes back.
-        assert_eq!(undo(1, 5).unwrap(), 6);
-        replace(7);
+        assert_eq!(undo(1, next - 1).unwrap(), next);
+        replace(next + 1);
         // The page has not heard yet that this one was recorded, but the user has sent it.
-        assert_eq!(undo(-1, 6).unwrap(), 8);
+        assert_eq!(undo(-1, next).unwrap(), next + 2);
         assert!(now().compacted_context.is_none());
-        assert!(undo(-1, 8).is_err());
-        assert!(back(6).is_err());
-        back(8).unwrap();
-        assert_eq!(said(), [0, 7]);
+        assert!(undo(-1, next + 2).is_err());
+        assert!(back(next).is_err());
+        back(next + 2).unwrap();
+        assert_eq!(said(), [0, next + 1]);
     }
 
     #[test]

@@ -6210,6 +6210,9 @@ def test_edit_and_undo_in_the_chat():
         if "prompt" in body:
             add("user", type="text_delta", text=body["prompt"])
         runs[1]["updated_at_ms"] += 1
+        # The page hears of the events before the answer, which waits until the new turn has begun.
+        refresh(page)
+        page.wait_for_timeout(200)
         answers.pop().fulfill(json=dict(ok=True, marker=None if body["restore_files"] else marker))
         return marker
 
