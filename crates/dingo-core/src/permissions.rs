@@ -755,7 +755,8 @@ pub(crate) fn effect_class(
 
     if effect == EffectClass::LocalWrite && is_file_mutation_tool_name(tool_name) {
         if let Some(path) = input.get("path").and_then(Value::as_str) {
-            if workspace_root.is_some_and(|root| path_escapes_workspace(path, root)) {
+            let leaves = |root| path_escapes_workspace(path, root) || leads_to_rights(path, root);
+            if workspace_root.map_or(holds_rights(Path::new(path)), leaves) {
                 effect = EffectClass::ExternalWrite;
             }
         }
@@ -767,6 +768,7 @@ pub(crate) fn effect_class(
         let command = input.get("command").and_then(Value::as_str).unwrap_or("");
         // After a `cd` out of the project the names of files mean others.
         if goes_elsewhere(command, root)
+            || links_hide_targets(command, root)
             || shell_write_targets(command)
                 .iter()
                 .any(|target| write_target_leaves_workspace(target, root))
@@ -789,6 +791,56 @@ fn goes_elsewhere(command: &str, root: &Path) -> bool {
     })
 }
 
+/// Whether a link can make a name in this command mean another file than the one it is judged by.
+/// The command has not run yet, so a link that it makes itself cannot be followed.
+fn links_hide_targets(command: &str, root: &Path) -> bool {
+    let has = |cmd: &ParsedCommand, names: &[&str]| {
+        cmd.flags.iter().any(|flag| names.contains(&flag.as_str()))
+    };
+    let makes_link = |cmd: &ParsedCommand| match cmd.cmd.as_str() {
+        "ln" => true,
+        "cp" => has(cmd, &["-l", "-s", "--link", "--symbolic-link"]),
+        "install" => has(cmd, &["-l"]),
+        _ => false,
+    };
+    // A link that is moved, or copied as a link, is read from its new place.
+    const KEEPS_LINKS: &[&str] = &[
+        "-P",
+        "-R",
+        "-r",
+        "-a",
+        "-d",
+        "--archive",
+        "--recursive",
+        "--no-dereference",
+    ];
+    let moves_link = |cmd: &ParsedCommand| {
+        let moves = match cmd.cmd.as_str() {
+            "mv" => true,
+            "cp" => has(cmd, KEEPS_LINKS),
+            "git" => cmd.positionals.first().is_some_and(|sub| sub == "mv"),
+            _ => false,
+        };
+        moves && (cmd.positionals.iter()).any(|name| root.join(name).is_symlink())
+    };
+    // In these folders a link can also name its target from beside it.
+    let is_guarded = |name: &String| {
+        Path::new(&name.to_ascii_lowercase()).iter().any(|part| {
+            [".claude", ".codex", ".git", ".dingo"]
+                .iter()
+                .any(|dir| part == *dir)
+        }) || write_target_leaves_workspace(name, root)
+    };
+    let analysis = analyze_shell_command(command);
+    let (links, others): (Vec<_>, Vec<_>) = analysis.commands.iter().partition(|c| makes_link(c));
+    let writes = |cmd: &&ParsedCommand| {
+        cmd.cmd != "mkdir" && classify_shell_command(cmd) != EffectClass::Read
+    };
+    !links.is_empty() && others.iter().any(writes)
+        || (links.iter()).any(|cmd| cmd.positionals.iter().any(is_guarded))
+        || others.into_iter().any(moves_link)
+}
+
 /// Paths a shell command may write: write redirections plus the destination arguments of
 /// the file-writing commands that [`classify_command_by_name`] marks `LocalWrite`.
 /// Over-inclusive on purpose: a source path that lands here only costs an ask.
@@ -808,6 +860,20 @@ fn shell_write_targets(command: &str) -> Vec<String> {
         }
     }
     targets
+}
+
+/// The words of a command that name a file that [`holds_rights`]. For programs that write what
+/// their arguments say in a way of their own, such as `python3 -c "open('.mcp.json', 'w')"`.
+fn named_rights(cmd: &ParsedCommand) -> Vec<String> {
+    let is_path = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~');
+    let words = cmd
+        .all_args
+        .iter()
+        .flat_map(|arg| arg.split(|c| !is_path(c)));
+    words
+        .filter(|word| holds_rights(Path::new(word)))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn command_write_targets(cmd: &ParsedCommand) -> Vec<String> {
@@ -845,7 +911,11 @@ fn command_write_targets(cmd: &ParsedCommand) -> Vec<String> {
             out
         }
         "git" => {
-            let mut out: Vec<String> = cmd.positionals.iter().skip(1).cloned().collect();
+            // These two only read the files they name.
+            let reads =
+                matches!(cmd.positionals.first(), Some(sub) if sub == "add" || sub == "commit");
+            let named = cmd.positionals.iter().skip(1).filter(|_| !reads);
+            let mut out: Vec<String> = named.cloned().collect();
             out.extend(flag_values(
                 cmd,
                 &["-C", "--git-dir", "--work-tree", "--output", "-o"],
@@ -868,7 +938,8 @@ fn command_write_targets(cmd: &ParsedCommand) -> Vec<String> {
                 "-C",
             ],
         ),
-        _ => Vec::new(),
+        "jq" => Vec::new(),
+        _ => named_rights(cmd),
     }
 }
 
@@ -897,7 +968,8 @@ fn flag_values(cmd: &ParsedCommand, names: &[&str]) -> Vec<String> {
 }
 
 /// `true` when a shell write target is outside `root` (lexically or through symlinks),
-/// names a protected control path, uses any shell expansion, or contains a glob component.
+/// names a protected control path or a file that [`holds_rights`], uses any shell expansion, or
+/// contains a glob component.
 fn write_target_leaves_workspace(target: &str, root: &Path) -> bool {
     let target = target.trim();
     let unresolved = target.is_empty()
@@ -921,6 +993,48 @@ fn write_target_leaves_workspace(target: &str, root: &Path) -> bool {
     !resolved.starts_with(&root_real)
         || ControlPaths::default().contains(&absolute, root)
         || ControlPaths::default().contains(&resolved, root)
+        || holds_rights(&absolute)
+        || holds_rights(&resolved)
+}
+
+/// Whether a file tool that writes to `raw_path` changes a file that [`holds_rights`], as
+/// written or through a link.
+fn leads_to_rights(raw_path: &str, root: &Path) -> bool {
+    let absolute = root.join(raw_path);
+    holds_rights(&clean_lexical_path(&absolute))
+        || real_path(&absolute).map_or(true, |real| holds_rights(&real))
+}
+
+/// Whether `path` decides what an agent may do, or what runs by itself, at a later start: the
+/// settings, hooks and MCP servers of Claude Code and Codex, the hooks and configuration of Git,
+/// and Dingo's own settings. The folder around them counts too, since it can be replaced whole.
+fn holds_rights(path: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    names.iter().enumerate().any(|(at, folder)| {
+        let below: Vec<&str> = names[at + 1..].iter().map(String::as_str).collect();
+        match (folder.as_str(), below.as_slice()) {
+            (".mcp.json" | ".dingo", _) | (".claude" | ".codex" | ".git", []) => true,
+            // The user's own: Claude Code keeps their MCP servers there, Git their settings.
+            (".claude.json" | ".gitconfig", _) | (".config", ["git", "config"]) => true,
+            (".claude", [name, ..]) => {
+                *name == "hooks" || name.starts_with("settings") && name.ends_with(".json")
+            }
+            (".codex", [name, ..]) => {
+                matches!(*name, "config.toml" | "hooks" | "hooks.json" | "rules")
+            }
+            // Also those of submodules and linked worktrees, which lie deeper.
+            (".git", below) => below
+                .iter()
+                .any(|name| matches!(*name, "hooks" | "config" | "config.worktree")),
+            _ => false,
+        }
+    })
 }
 
 /// Where `path` really is, even when it does not exist yet, in the one spelling that two such
@@ -4893,5 +5007,177 @@ mod tests {
         for dir in [home, repo] {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_write_that_could_raise_the_agents_rights_asks_first() {
+        let base = std::env::temp_dir().join(format!("dingo-rights-{}", uuid::Uuid::new_v4()));
+        let (root, home) = (base.join("proj"), base.join("home"));
+        for dir in [".claude/agents", ".codex", ".git/hooks", ".dingo"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let policy = PermissionPolicy::default();
+        let decide = |tool: &str, input: Value| {
+            evaluate_permission_in_workspace(&policy, &root, tool, &input)
+        };
+        let runs = |command: &str| {
+            decide("bash", json!({ "command": command })) == PermissionDecision::Allow
+        };
+        let edits =
+            |path: &str| decide("edit", json!({ "path": path })) == PermissionDecision::Allow;
+        for file in [
+            ".mcp.json",
+            ".MCP.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/hooks/start.sh",
+            ".codex/config.toml",
+            ".codex/hooks.json",
+            ".codex/hooks/start.sh",
+            ".codex/rules/default.rules",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".git/modules/sub/hooks/pre-commit",
+            ".dingo/config.toml",
+            ".dingo/permissions.toml",
+            ".claude.json",
+            ".gitconfig",
+            ".config/git/config",
+        ] {
+            let in_home = home.join(file).display().to_string();
+            for path in [file, &format!("sub/{file}"), &in_home] {
+                assert!(!edits(path), "{path}");
+                for command in [
+                    format!("echo x > {path}"),
+                    format!("cp new {path}"),
+                    format!("sed -i s/a/b/ {path}"),
+                    format!("python3 -c \"open('{path}', 'w').write('x')\""),
+                    format!("node -e \"fs.writeFileSync('{path}', 'x')\""),
+                ] {
+                    assert!(!runs(&command), "{command}");
+                }
+            }
+        }
+        for command in [
+            "cd .claude && echo x > settings.json",
+            "cd .claude/agents && echo x > ../settings.json",
+            "mv new .claude",
+            "cp -r new .git",
+            "git checkout other -- .mcp.json",
+            "git config core.hooksPath x",
+            "python3 -c \"open(os.path.expanduser('~/.claude.json'), 'w')\"",
+            "node -e \"fs.writeFileSync(process.env.HOME + '/.gitconfig', 'x')\"",
+        ] {
+            assert!(!runs(command), "{command}");
+        }
+        // Another name for the same file.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".claude", root.join("plain")).unwrap();
+            assert!(!edits("plain/settings.json"));
+            assert!(!runs("echo x > plain/settings.json"));
+        }
+
+        // Everyday work goes on without a question.
+        for command in [
+            "git add .mcp.json .claude/settings.json",
+            "git commit -m 'add .mcp.json'",
+            "git commit -am 'new .claude/settings.json'",
+            "git checkout -b feature/config",
+            "git switch main",
+            "git branch new main",
+            "git stash",
+            "cat .mcp.json .git/HEAD",
+            "jq . .claude/settings.json",
+            "python3 scripts/hooks/config.py",
+            "npm test",
+            "cargo test",
+            "echo x > src/hooks/settings.json",
+            "touch .gitignore .github/config",
+        ] {
+            assert!(runs(command), "{command}");
+        }
+        for path in [
+            "src/config.toml",
+            ".claude/agents/a.md",
+            ".gitignore",
+            "hooks/a.sh",
+        ] {
+            assert!(edits(path), "{path}");
+        }
+
+        // Full access is the user's choice and stays one.
+        let full = PermissionPolicy {
+            never_asks: true,
+            ..policy.clone()
+        };
+        let input = json!({ "path": ".mcp.json" });
+        let decision = evaluate_permission_in_workspace(&full, &root, "edit", &input);
+        assert!(matches!(decision, PermissionDecision::Ask(_)));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_hide_a_file_that_gives_rights() {
+        let root = std::env::temp_dir().join(format!("dingo-links-{}", uuid::Uuid::new_v4()));
+        for dir in [".claude/agents", ".git/hooks", "src", "bin"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join(".mcp.json"), "{}").unwrap();
+        // Harmless here, but not once it lies in `.claude`.
+        std::os::unix::fs::symlink("settings.json", root.join("lure")).unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+        let policy = PermissionPolicy::default();
+        let runs = |command: &str| {
+            let input = json!({ "command": command });
+            evaluate_permission_in_workspace(&policy, &root, "bash", &input)
+                == PermissionDecision::Allow
+        };
+        let asks: Vec<&str> = [
+            // A second name for the file, to write to later or at once.
+            "ln .mcp.json x",
+            "ln .mcp.json x && echo '{}' > x",
+            "ln -s .mcp.json x && echo '{}' > x",
+            "ln -sf .claude/settings.json x; echo '{}' > x",
+            "/bin/ln -s \"$PWD/.mcp.json\" x",
+            "ln -s -t src .mcp.json",
+            "cp -l .mcp.json x",
+            "cp -al .claude x",
+            // A folder on the way to it.
+            "ln -s .claude x && echo '{}' > x/settings.json",
+            "ln -s .claude/agents x && echo '{}' > x/../settings.json",
+            "ln -s .git x && echo x > x/hooks/pre-commit",
+            "ln -s .git/hooks x && cp new x/pre-commit",
+            "ln -s ../.claude src/x",
+            // A link is read from where it lies.
+            "ln -s settings.json .claude/x && echo '{}' > .claude/x",
+            "ln -s hooks .git/x && echo x > .git/x/pre-commit",
+            "mv lure .claude/x && echo '{}' > .claude/x",
+            "cp -P lure .claude/x && echo '{}' > .claude/x",
+            "git mv lure .claude/x",
+            "ln -s settings.json y && mv y .claude/x && echo '{}' > .claude/x",
+        ]
+        .into_iter()
+        .filter(|command| runs(command))
+        .collect();
+        assert!(asks.is_empty(), "ran without a question: {asks:#?}");
+
+        for command in [
+            "ln -s src/a bin/a",
+            "ln src/a src/b",
+            "mkdir -p out && ln -s src/a out/a && ln -s src/b out/b",
+            "ln -s src/a bin/a && ls -l bin",
+            "cp -r src out && echo x > out/a",
+            "mv src/a src/b && echo x > src/a",
+            // Many projects have `CLAUDE.md` as a link to `AGENTS.md`.
+            "git add CLAUDE.md && git commit -m x",
+            "git checkout -- CLAUDE.md",
+            "cp CLAUDE.md src/a",
+        ] {
+            assert!(runs(command), "{command}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

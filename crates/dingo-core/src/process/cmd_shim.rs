@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn scripts_that_do_more_stay_with_cmd() {
-        let dingo = crate::cli_shims::shim_script_windows("claude");
+        let dingo = crate::cli_shims::shim_script_windows("claude", std::path::Path::new("dingo"));
         for text in [
             dingo.as_str(),
             "@echo off\r\ncd /d D:\\work\r\nC:\\npm\\claude.exe %*\r\n",

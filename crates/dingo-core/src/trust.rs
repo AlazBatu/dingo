@@ -141,10 +141,10 @@ pub fn approval_hint(
     )
 }
 
-/// Whether this process was started by an agent's run. An agent can unset the variable, so
-/// this keeps honest agents out and is no security boundary.
+/// Whether this process was started by an agent's run: by the variable, or by the programs above
+/// it when an agent has unset that. A process that outlived its parent can still hide its origin.
 pub fn inside_run() -> bool {
-    std::env::var_os("DINGO_RUN_ID").is_some()
+    std::env::var_os("DINGO_RUN_ID").is_some() || crate::ancestry::below_a_run()
 }
 
 /// The `dingo trust <action>` command line for the store under `data_dir`, safe to paste.

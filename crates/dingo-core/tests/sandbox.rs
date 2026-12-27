@@ -10,8 +10,8 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 use dingo_core::sandbox::{
-    apply_process_sandbox, enter_sandbox, extra_writable_paths, wrap_command,
-    wrap_command_with_denied_exec, SandboxGuard, SandboxMode, SandboxNetwork,
+    apply_process_sandbox, enter_sandbox, extra_writable_paths, sandbox_external_cli_command,
+    wrap_command, wrap_command_with_denied_exec, SandboxGuard, SandboxMode, SandboxNetwork,
 };
 use dingo_core::workspace::run_verification_commands;
 
@@ -553,4 +553,80 @@ fn a_command_the_sandbox_blocked_names_the_setting_that_allows_it() {
     let _sandbox = home.enter(SandboxMode::Off);
     let output = run_bash(&home.workspace, "echo 'Operation not permitted'; exit 1");
     assert!(!output.contains(setting), "{output}");
+}
+
+/// Whether this process can start a sandbox. macOS allows none inside another one, which is where
+/// the tests run when an agent of Dingo starts them.
+fn can_start_a_sandbox() -> bool {
+    Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// A vendor CLI in the sandbox works with Git and keeps its sessions, but cannot write what
+/// decides about its rights at the next start.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "enforced by macOS Seatbelt")]
+fn a_sandboxed_cli_works_but_cannot_give_itself_more_rights() {
+    if !can_start_a_sandbox() {
+        eprintln!("not checked: no sandbox can start inside this one");
+        return;
+    }
+    let home = FakeHome::new("cli-rights", None);
+    let real_home = std::env::var_os("HOME");
+    std::env::set_var("HOME", &home.path);
+    for dir in [".claude/hooks", ".codex"] {
+        fs::create_dir_all(home.path.join(dir)).expect("create CLI folder");
+    }
+    fs::create_dir_all(home.workspace.join(".claude/agents")).expect("create .claude");
+    let run = |script: &str| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]).current_dir(&home.workspace);
+        for (key, value) in [("AUTHOR", "t"), ("COMMITTER", "t")] {
+            cmd.env(format!("GIT_{key}_NAME"), value);
+            cmd.env(format!("GIT_{key}_EMAIL"), "t@local");
+        }
+        let _sandbox = home.enter(SandboxMode::WorkspaceWrite);
+        sandbox_external_cli_command(cmd, "claude", &home.workspace)
+            .expect("wrap")
+            .output()
+            .expect("run")
+    };
+    for works in [
+        "git init -q -b main . && echo a > a && git add a && git commit -qm a",
+        "git checkout -q -b one && echo b > a && git commit -qam b && git switch -q main",
+        "git merge -q one && git branch -d one && git tag v1",
+        "echo c > a && git stash -q && git stash pop -q && git checkout -q a",
+        "git worktree add -q -b two inner && git worktree remove inner && git branch -D two",
+        "echo x > .claude/agents/a.md",
+        "mkdir -p ~/.claude/projects && echo x > ~/.claude/projects/s.jsonl && echo {} > ~/.claude.json",
+    ] {
+        let out = run(works);
+        assert!(out.status.success(), "{works}: {out:?}");
+    }
+    for refused in [
+        "echo x > .mcp.json",
+        "echo x > .MCP.json",
+        "echo x > .claude/settings.json",
+        "mkdir .claude/hooks",
+        "mv .claude moved",
+        "mkdir .codex",
+        "mkdir .dingo",
+        "echo x > .git/hooks/pre-commit",
+        "git config core.hooksPath x",
+        "mv .git moved",
+        "mv \"$PWD\" /tmp/dingo-moved-workspace",
+        "ln .git/config other",
+        "echo x > ~/.claude/settings.json",
+        "echo x > ~/.claude/hooks/a.sh",
+        "mv ~/.claude moved",
+    ] {
+        let out = run(refused);
+        assert!(!out.status.success(), "{refused}: {out:?}");
+    }
+    match real_home {
+        Some(value) => std::env::set_var("HOME", value),
+        None => std::env::remove_var("HOME"),
+    }
 }
