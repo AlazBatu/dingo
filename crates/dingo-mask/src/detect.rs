@@ -337,6 +337,20 @@ pub fn all(finder: &Finder, text: &str) -> Vec<Span> {
     join(finder.find(text), patterns(text))
 }
 
+/// Grows each span over the letters and digits that touch it, so that its pseudonym stands alone:
+/// in `TelTelefon_162` or `Firma_0075` nobody finds it again.
+pub fn stand_alone(text: &str, mut spans: Vec<Span>) -> Vec<Span> {
+    for Span { range, .. } in &mut spans {
+        let before = text[..range.start].trim_end_matches(fold::in_word);
+        range.start = before.len();
+        let after = &text[range.end..];
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            range.end = text.len() - after.trim_start_matches(fold::in_word).len();
+        }
+    }
+    join(spans, Vec::new())
+}
+
 pub fn join(known: Vec<Span>, patterns: Vec<Span>) -> Vec<Span> {
     let mut spans = known;
     spans.extend(patterns);

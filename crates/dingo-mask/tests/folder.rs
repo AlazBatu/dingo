@@ -275,6 +275,78 @@ fn what_an_agent_wrote_is_turned_back() {
     );
 }
 
+/// Whatever touches a value, its pseudonym has to be one that is found again.
+#[test]
+fn values_that_touch_other_text_come_back() {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", "Müşteri\nÖrnek Gıda A.Ş.\n(Can) Lojistik\n");
+    let values = [
+        "05321234567",
+        "+90 532 123 45 67",
+        "10000000146",
+        "TR330006100519786457841326",
+        "ayse@ornek.com",
+        "Örnek Gıda A.Ş.",
+        "(Can) Lojistik",
+        "Kişi_014",
+    ];
+    let mut lines = vec![String::new()];
+    for value in values {
+        for before in [
+            "", " ", "Tel", "No5", "Soy", "Kişi", "_", "2025", "s\u{327}",
+        ] {
+            for after in ["", " ", "ya", "'nın", "_2", "5", "Kişi", "."] {
+                lines.push(format!("{before}{value}{after}"));
+            }
+            for next in values {
+                lines.push(format!("{before}{value}{next}"));
+                lines.push(format!("{before}{value}x{next}"));
+            }
+        }
+    }
+    let text = lines.join("\n\n\n\n\n");
+    desk.write("real/b.txt", &text);
+    desk.mask();
+    let said = desk.unmask();
+    let back = desk.text("back/b.txt");
+    let masked = desk.text("masked/b.txt");
+    let lines = text.split("\n\n\n\n\n").zip(back.split("\n\n\n\n\n"));
+    let wrong: Vec<_> = lines
+        .zip(masked.split("\n\n\n\n\n"))
+        .filter(|((real, back), _)| real != back)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} lines: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(8)]
+    );
+    assert!(!said.contains("does not know"), "{said}");
+}
+
+#[test]
+fn a_pseudonym_that_an_agent_glued_to_a_word_is_reported() {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", "Yetkili\nAyşe Yılmaz\n");
+    desk.mask();
+    let table = desk.text("masked/a.csv");
+    let name = table.lines().nth(1).unwrap();
+    desk.write(
+        "masked/b.md",
+        format!("eski{name} 2{name} {name}{name} Murad_2025"),
+    );
+    let said = desk.unmask();
+    assert_eq!(
+        desk.text("back/b.md"),
+        format!("eski{name} 2{name} Ayşe YılmazAyşe Yılmaz Murad_2025")
+    );
+    assert!(said.contains(&format!("  eski{name}\n")), "{said}");
+    assert!(
+        said.contains(&format!("  2{name}\n")) && !said.contains("Murad"),
+        "{said}"
+    );
+}
+
 #[test]
 fn files_that_cannot_be_masked_are_refused_with_a_reason() {
     let desk = Desk::new(RULES);

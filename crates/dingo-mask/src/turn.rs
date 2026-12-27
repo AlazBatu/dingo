@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::detect::{self, Finder, Span};
 use crate::fold;
 use crate::number::{self, Style};
-use crate::pseudonym::{NUMBER, VALUE};
+use crate::pseudonym::{Found, NUMBER, VALUE};
 use crate::rules::Rule;
 use crate::vault::{Form, Vault};
 
@@ -169,17 +169,26 @@ impl<'a> Masker<'a> {
     }
 
     fn spans(&self, text: &str) -> Vec<Span> {
+        let as_value = |found: Found| Span {
+            range: found.range,
+            label: VALUE.to_owned(),
+        };
+        let labels = self.vault.labels();
         // Text that only looks like a pseudonym would be turned into another value later.
-        let lookalikes = self
-            .vault
-            .labels()
-            .find(text)
-            .into_iter()
-            .map(|found| Span {
-                range: found.range,
-                label: VALUE.to_owned(),
-            });
-        detect::join(detect::all(&self.finder, text), lookalikes.collect())
+        let lookalikes = labels.find(text).into_iter().map(as_value).collect();
+        let mut spans = detect::join(detect::all(&self.finder, text), lookalikes);
+        // `26Kişi_014` is none, but it becomes one when a value that ends with the 26 is replaced.
+        let mut glued = labels.find_glued(text);
+        glued.retain(|glued| {
+            let touches = |span: &Span| {
+                span.range.start < glued.range.end && glued.range.start < span.range.end
+            };
+            spans.iter().any(touches)
+        });
+        if !glued.is_empty() {
+            spans = detect::join(spans, glued.into_iter().map(as_value).collect());
+        }
+        detect::stand_alone(text, spans)
     }
 
     fn hide_number(&mut self, text: &str, rule: Option<&Rule>, form: Form) -> Option<String> {
@@ -355,6 +364,11 @@ impl Turn for Unmasker<'_> {
     }
 
     fn free(&mut self, text: &str) -> Option<String> {
+        for found in self.vault.labels().find_glued(text) {
+            if self.vault.real(&found).is_some() {
+                self.unknown.insert(text[found.range].to_owned());
+            }
+        }
         let mut turned = String::new();
         let mut end = 0;
         for found in self.vault.labels().find(text) {

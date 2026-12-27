@@ -46,26 +46,51 @@ impl Labels {
 
     /// Every `Label_014` in `text`. The capitals and accents of the label do not count, because an
     /// agent changes them in headings and file names, nor does the `\` that Markdown puts before
-    /// the line. All digits belong to it: `Kişi_01` is not in `Kişi_014`.
+    /// the line. All digits belong to it: `Kişi_01` is not in `Kişi_014`. Another pseudonym can
+    /// touch it, but no word: `eskiKişi_014` can be any name.
     pub fn find(&self, text: &str) -> Vec<Found> {
+        self.search(text, false)
+    }
+
+    /// Every `eskiKişi_014` in `text`, which [`Labels::find`] leaves out. The name is the one of
+    /// the pseudonym at its end.
+    pub fn find_glued(&self, text: &str) -> Vec<Found> {
+        self.search(text, true)
+    }
+
+    fn search(&self, text: &str, glued: bool) -> Vec<Found> {
         let mut found = Vec::new();
+        let mut last_end = 0;
         for (line, _) in text.match_indices('_') {
             let digits = text[line + 1..]
                 .bytes()
                 .take_while(u8::is_ascii_digit)
                 .count();
-            let before = &text[..line];
+            let before = &text[last_end..line];
             let before = before.strip_suffix('\\').unwrap_or(before);
-            let label = fold::words(last_run(before)).pop();
-            let (Some(label), 1..) = (label, digits) else {
+            let run = last_run(before);
+            let (Some(word), 1..) = (fold::words(run).pop(), digits) else {
                 continue;
             };
-            let run = before.len() - last_run(before).len();
-            if run + label.range.end == before.len() && self.0.contains(&label.folded) {
-                found.push(Found {
-                    range: run + label.range.start..line + 1 + digits,
-                    name: (label.folded, text[line + 1..line + 1 + digits].to_owned()),
-                });
+            if word.range.end != run.len() {
+                continue;
+            }
+            let start = last_end + before.len() - run.len() + word.range.start;
+            let range = start..line + 1 + digits;
+            let digits = text[line + 1..range.end].to_owned();
+            if self.0.contains(&word.folded) {
+                last_end = range.end;
+                if !glued {
+                    let name = (word.folded, digits);
+                    found.push(Found { range, name });
+                }
+            } else if glued {
+                let labels = self.0.iter();
+                let ends = labels.filter(|label| word.folded.ends_with(label.as_str()));
+                found.extend(ends.map(|label| Found {
+                    range: range.clone(),
+                    name: (label.clone(), digits.clone()),
+                }));
             }
         }
         found
@@ -105,6 +130,10 @@ mod tests {
         assert_eq!(found("Kis\u{327}i_014"), ["Kis\u{327}i_014"]);
         assert_eq!(found(r"**Firma\_07**ten"), [r"Firma\_07"]);
         assert_eq!(found("rapor_Sicil_003_v2.csv"), ["Sicil_003"]);
+        assert_eq!(
+            found("Kişi_014Firma_07Kişi_1"),
+            ["Kişi_014", "Firma_07", "Kişi_1"]
+        );
         assert_eq!(
             found("Rapor_2025 EskiKişi_01 2Kişi_01 Kişi_ Kişi 01"),
             [""; 0]
