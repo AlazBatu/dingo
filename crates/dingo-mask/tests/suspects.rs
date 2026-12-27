@@ -1,0 +1,159 @@
+//! What the list "Are these names?" asks about, and what it leaves out. All names are invented.
+
+use dingo_mask::suspects::{list, Harmless, Reason, Suspect};
+
+fn ask(text: &str) -> Vec<Suspect> {
+    list([text], &[], &Harmless::default())
+}
+
+fn names(text: &str) -> Vec<String> {
+    ask(text).into_iter().map(|one| one.name).collect()
+}
+
+fn only(text: &str) -> Suspect {
+    let mut all = ask(text);
+    let names: Vec<_> = all.iter().map(|one| one.name.clone()).collect();
+    assert_eq!(names.len(), 1, "{text}: {names:?}");
+    all.remove(0)
+}
+
+#[test]
+fn an_unknown_word_is_asked_about_however_it_is_written() {
+    for text in [
+        "Dün vestell ile görüştük.",
+        "Vestell siparişi iki parti gelecek.",
+        "VESTELL SİPARİŞİ İKİ PARTİ GELECEK",
+        "vestell siparisi iki parti gelecek",
+    ] {
+        assert_eq!(only(text).name.to_lowercase(), "vestell", "{text}");
+    }
+}
+
+#[test]
+fn ordinary_words_are_not_asked_about() {
+    for text in [
+        "Müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz.",
+        "Ürünler deniz yoluyla sevk edilecek. Tuz fiyatları bu ay düştü.",
+        "Rapor Türkiye'de ve Avrupa'da geçerli, Trabzonlu bayiler hariç.",
+        "Adres: Papatya Sokak No:5 Kat 2, Menekşe Mah.",
+        "Grup B, İ harfi eksik.",
+        "Toplam 12'nin altında; plaka 42 FGU 8366, kayıt GG-605027.",
+        "PASLANMAZ VİDA STOK LİSTESİ GÜNCELLENDİ",
+        "musteri siparisleri icin fatura kesildi, odemeyi bekliyoruz",
+        "Teslim tarihi 15 Ekim 2026, Pazartesi günü.",
+        "",
+    ] {
+        assert_eq!(names(text), [""; 0], "{text}");
+    }
+}
+
+#[test]
+fn a_word_that_is_also_a_name_is_asked_about_by_its_place() {
+    for (text, name) in [
+        ("Bu siparişi Deniz takip ediyor.", "Deniz"),
+        ("Ahşap işini kaya beyle konuştum.", "kaya"),
+        ("Teklifi Can Bey onayladı.", "Can"),
+        ("Özlem'in bordrosunda hata var.", "Özlem"),
+        ("Dün Barış'la fabrikayı gezdik.", "Barış"),
+        ("raporu umut'a ilettim cevap bekliyorum", "umut"),
+        ("raporu umuta ilettim cevap bekliyorum", "umuta"),
+    ] {
+        assert_eq!(only(text).name, name, "{text}");
+    }
+}
+
+#[test]
+fn a_name_of_several_words_is_one_entry() {
+    for (text, name) in [
+        ("Faturayı Derya Akça'ya gönderdim.", "Derya Akça"),
+        ("Yarın Örnek Gıda ile görüşeceğiz.", "Örnek Gıda"),
+        ("Demir İnşaat ödemeyi erteledi.", "Demir İnşaat"),
+        ("Onayı A. Yılmaz verdi.", "A. Yılmaz"),
+        ("Dosyayı AyşeYılmaz yükledi.", "AyşeYılmaz"),
+        (
+            "Sözleşmeyi Kurt Pusula Lojistik A.Ş. imzaladı.",
+            "Kurt Pusula Lojistik A.Ş.",
+        ),
+        ("Müşteri Ayşe Kılıç aradı.", "Ayşe Kılıç"),
+        ("müşteri Ayşe Kılıç no 123 daire 4", "Ayşe Kılıç"),
+        ("Dosyayı Sinéad O'Brien yükledi.", "Sinéad O'Brien"),
+        ("12;Ayşe Kılıç;a@zqxw.example;34", "Ayşe Kılıç"),
+        ("Dosyayı Genel Müdür Derya Akça imzaladı.", "Derya Akça"),
+    ] {
+        assert_eq!(only(text).name, name, "{text}");
+    }
+}
+
+#[test]
+fn an_entry_counts_its_places_with_and_without_endings() {
+    let one = only("Vestell aradı. Bugün Vestellden mal geldi, Vestell'in borcu var. VESTELL!");
+    assert_eq!((one.name.as_str(), one.places), ("Vestell", 4));
+}
+
+#[test]
+fn an_entry_says_why_and_shows_where() {
+    for (text, reason) in [
+        ("Teklifi Can Bey onayladı.", Reason::Title),
+        ("Sayın Deniz, siparişiniz hazır.", Reason::Title),
+        ("Malı Şen Plastik Ltd. Şti. gönderdi.", Reason::Company),
+        ("Faturayı Derya Akça gönderdi.", Reason::CapitalsInARow),
+        ("Dün vestell aradı.", Reason::UnknownWord),
+        ("Bugün Kutu geldi.", Reason::Capital),
+    ] {
+        assert_eq!(only(text).reason, reason, "{text}");
+    }
+    let one =
+        only("Bu hafta teslim edilecek bütün siparişleri Can Bey dün akşam depoda tek tek saydı ve onayladı.");
+    let example = one.example;
+    assert_eq!(example.before, "… teslim edilecek bütün siparişleri ");
+    assert_eq!(example.name, "Can");
+    assert_eq!(example.after, " Bey dün akşam depoda tek tek saydı …");
+}
+
+#[test]
+fn likely_names_come_first() {
+    let text = "Yarın Kutu gelecek. Dün vestell aradı. Teklifi Can Bey onayladı.";
+    assert_eq!(names(text), ["Can", "vestell", "Kutu"]);
+}
+
+#[test]
+fn what_is_harmless_is_never_asked_about_again() {
+    let harmless = Harmless::from_iter(["Vestell", "Örnek Gıda"]);
+    let text = "Vestellden mal geldi. VESTELL'in borcu var. Bugün Örnek Gıda'ya gittik.";
+    assert!(list([text], &[], &harmless).is_empty());
+    let text = "Bugün Vestellka'ya gittik.";
+    assert_eq!(list([text], &[], &harmless)[0].name, "Vestellka");
+}
+
+#[test]
+fn pseudonyms_numbers_and_addresses_are_no_suspects() {
+    let text = "Kişi_014 ve Sicil_003'ün kaydı: F7B6HT2ETFG9716N2, https://zqxw.example/Qwrt a@zqxw.example";
+    assert!(list([text], &["Sicil"], &Harmless::default()).is_empty());
+}
+
+#[test]
+fn an_english_text_is_asked_about_by_its_capitals_only() {
+    let text =
+        "The order of the customer is ready for delivery and the invoice was sent to Vestell \
+        by the warehouse. This is the last delivery of the year.";
+    assert_eq!(names(text), ["Vestell"]);
+}
+
+#[test]
+fn several_texts_make_one_list() {
+    let all = list(
+        ["Dün vestell aradı.", "Vestell geldi."],
+        &[],
+        &Harmless::default(),
+    );
+    assert_eq!((all.len(), all[0].places), (1, 2));
+}
+
+#[test]
+fn debug_output_hides_the_name() {
+    let shown = format!("{:?}", ask("Dün vestell ile görüştük."));
+    assert!(
+        !shown.contains("vestell") && !shown.contains("görüştük"),
+        "{shown}"
+    );
+}

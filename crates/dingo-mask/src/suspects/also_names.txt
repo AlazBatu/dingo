@@ -1,0 +1,47 @@
+# Written by Dingo: ordinary Turkish words that are first names or family names as well.
+acar acun açelya adil ahu akar akbaş akdoğan akgün akın akife aksakal aksoy aksu aktaş alev ali
+alim aliye alkan alp altan altun aral arca arda ardıç arıkan arkın arman arslan asiye aslan aslı
+asude asuman asya aşkın atak atıf avcı ayaz ayça aydan aydın aydoğan ayla aysen aysun ayşen
+aytekin ayvaz azim azize babacan baha bahar bakır balcı baltacı baran barış barkın başaran
+bayındır bayram baysal bedri begüm bekir bektaş belgin bengi bengisu berat beren berk berkan
+berrak berrin beste beyaz bilge bilgen bilgin bilici bilir billur bingöl birsel birsen bora boran
+boz bozdoğan bozkurt buket bulduk bulgurlu bulut burcu burç buse büyük cahide can canan candan
+candaş cebeci celile cemal cemile cemre cengiz cenk ceren cerrah cesur ceylan cihangir cihat coşar
+coşkun cuma cumhur çağan çağla çağlayan çağrı çakar çakır çakmak çalışkan çam çapar çelebi çelik
+çerçi çetin çevik çınar çıracı çıtak çiçek çiftçi çiğdem çoban çolak dalga damla darıcı davulcu
+defne değirmenci demir demirci deniz deren derin derya destan deveci devrim didar didem dilan
+dilek dilmen dinç dinçer diri doğa doğan doğramacı doruk dökmeci döndü duman durmaz durmuş dursun
+duygu dülger ebru ece eda edibe edip efe efsun ege eğilmez ekber eker ekim ekin ekinci elçin elif
+elmas emek emin emine emre ender eren ergin erkan erkin erol ersin ersoy esen eser esin esma esmer
+evin evran evren evrim eylül ezgi fadime faik fazilet ferda ferdi feride feyzi fırat fırtına fidan
+figen fikret filiz funda füsun galip gamze gaye gedik gemici gezer gezgin gizem gonca gök gökçe
+gökhan göksu gönül gözde gözen gül gülbahar gülden güleç gülen güler gülmez gülsen gülşen gülten
+gümüşçü günay gündoğdu güneş güngörmüş günsel gür gürbüz gürsoy güven güzel güzide habibe hadi
+hafize hakan hakim hakkı halime haluk hamamcı hancı handan hande hanedan hanife harun hasan hasret
+haşmet hatip hayat haydar hayrettin hayriye hazal hazar hazım helvacı hicran hikmet hilal huzur
+hülya hüner hüsniye ılgın ırmak ışık ışıl ışın ihsan ilhan ilkay ilke ilker ilknur imge inan inci
+incir ipek irade irem irfan iskender izgi izzet kader kadir kadriye kahraman kahveci kalender
+kantarcı kaplan kaptan karabacak karabulut karaca karadeniz karaduman karagöz karagül karakaş
+karakaya karakuş karasu karataş kartal kasap kaya kayahan kaymak keçeci kemal kepekçi kerem kerime
+kılıç kıraç kıvanç koç koçak konuk koray korkmaz korkut köksal köprülü körükçü köse kudret kumru
+kurt kurtul kuşçu kutlu kutsal kuzey küçük külahçı kürkçü lale latif levent leylak lider lütfiye
+mahir makbule mavi mazhar mazlum mehtap melek melike meltem menekşe meral mercan meriç mert merve
+mesut mete metin mevlüt mine muazzez muhittin mukadder mumcu murat mutaf mutlu müge müjde müjgan
+mümin münevver müşerref naciye nadir naile nalbant naz nazar nazım nazife nazik nedret nehir
+nermin nesrin nevin nevruz nezih nezihe nida nihan nilüfer nimet nisan nur nurdan oduncu oğuz okan
+okur okyanus olcay olgun onur orhan ortaç oruç otçu oya ozan öğüt ömür öner örs öz özbek
+özcan özdemir özden özen özer özgün özgür özkan özkaya özlem öztürk pala pamuk papatya pars pekcan
+pekmezci pelin pembe peri petek pınar polat poyraz ramazan rasim recep refika remzi resul rıza
+ruhi rüştü rüya rüzgar sabit sadık safa safiye sakin sancak saniye saraç sarraf savaşçı sayar
+saygın seçkin seda sedef sefer seher selim selin selvi semih sena serap serdengeçti seren serhat
+serkan servet sevda sevgi sevil sevim sevinç seyfi seyhan sezen sezer sezgin sıla silahtar simge
+simitçi sinan sinem sipahi soner songül soylu soysal sönmez söylemez sude sultan suna sümbül sütçü
+şaban şadiye şafak şahika şahin şakir şanlı şebnem şefik şehnaz şeker şekerci şen şener şengül
+şerafettin şeref şerife şevval şimşek şirin şule şükrü tahir tahtacı talat tan taner tanrıverdi
+tanyeli tarık taşçı taşkın tatar tayfun tekin tevfik tezcan tiryaki tolga topal topçu toprak tosun
+toy tugay tuğ tuna tunç turan turgay turgut turna tutku tüfekçi türk türkan türkmen tütüncü uçak
+uçar ufuk uğur uluç ulviye umut utku uyanık uyar uysal ülker ülkü ümit ümran ünal ünlü ünsal üstün
+varol vehbi volkan vural yağız yağmur yalın yalman yaman yankı yaprak yaren yasemin yaşar yavuz
+yazgı yekta yeliz yener yeniay yeşim yetkin yıkılmaz yıldırım yıldız yılmaz yiğit yonca
+yorgancı yorulmaz yurtsever yücel yüksel zafer zahide zambak zekiye zengin zeren zeybek zorlu
+zümrüt

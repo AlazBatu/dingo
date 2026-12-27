@@ -36,6 +36,12 @@ Linked into the `dingo` binary and run in a process of its own. They read local 
 - [hayro](https://github.com/LaurenzV/hayro) (Apache-2.0 OR MIT): PDF pages
 - [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer) (MIT): Mermaid diagrams
 
+## Turkish word list (`dingo-mask`)
+
+- **License:** Apache-2.0, Copyright 2018 Ahmet A. Akın, Mehmet D. Akın ([ahmetaa/zemberek-nlp](https://github.com/ahmetaa/zemberek-nlp), commit `62ed4bdf4484`). The text of the license is in `LICENSE-APACHE`.
+- **What is used:** `crates/dingo-mask/src/suspects/turkish.txt` is made from the lexicon files `master-dictionary.dict` and `non-tdk.dict` of the `morphology` module and is compiled into the program.
+- **Changes by Dingo (December 2026):** another format, without proper names, abbreviations and pronunciations. `make_list.py` beside it makes it again.
+
 ## Colors and computer load
 
 - Palettes based on [Catppuccin](https://github.com/catppuccin/catppuccin), [Ayu](https://github.com/ayu-theme/ayu-colors), [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme), [Gruvbox](https://github.com/morhetz/gruvbox) and [Rosé Pine](https://github.com/rose-pine/rose-pine-theme) (all MIT). Dingo changes a color that would be hard to read.
