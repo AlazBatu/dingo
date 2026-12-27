@@ -964,6 +964,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The id and branch of each run whose base is `branch`.
+    pub(crate) fn branches_based_on(
+        &self,
+        branch: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut runs = conn.prepare(
+            "SELECT id, branch_name FROM runs WHERE base_branch = ?1 AND branch_name IS NOT NULL",
+        )?;
+        let runs = runs.query_map([branch], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(runs.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn has_run_on_branch(&self, branch: &str) -> Result<bool, StoreError> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE branch_name = ?1)",
+            [branch],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Changes the base of a run from `old` to `new`. One that has another base by now keeps it.
+    pub(crate) fn move_base_branch(
+        &self,
+        run_id: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE runs SET base_branch = ?3 WHERE id = ?1 AND base_branch = ?2",
+            params![run_id, old, new],
+        )?;
+        Ok(())
+    }
+
     /// Whether any run other than `run_id` still uses `worktree_path`.
     pub fn is_worktree_shared(
         &self,
@@ -1043,6 +1078,7 @@ impl SqliteStore {
     }
 
     /// Clears persisted worktree and branch metadata from a run (e.g., after merge cleanup).
+    /// Call [`crate::stacked::Stacked::forget`] instead, which also moves the runs based on it.
     /// Also drops every run's checkpoints of that worktree: its path is reused, so restoring
     /// one later could only damage the next worktree there. Checkpoints the run took in other
     /// directories stay.

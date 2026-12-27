@@ -14,9 +14,13 @@ use dingo_core::actor::ActorContext;
 use dingo_core::adapter::{AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId};
 use dingo_core::engine::{execute_run, RunOptions, RunStatus};
 use dingo_core::permissions::PermissionPolicy;
+use dingo_core::server::{merge_queued_runs, merge_run_git_state, MergeRunGitState};
 use dingo_core::store::{RunRecord, SqliteStore};
 use dingo_core::trust::{approve_project_file, TrustKind};
-use dingo_core::workspace::{cleanup_unshared_worktree_checked, MergePolicy};
+use dingo_core::workspace::{
+    cleanup_unshared_worktree_checked, diff_worktree_branch, merge_worktree_branch, sweep_decision,
+    unsaved_work, MergePolicy, MergeQueueStatus, SweepDecision,
+};
 
 #[path = "common/isolated_home.rs"]
 mod isolated_home;
@@ -45,7 +49,9 @@ impl CliAdapter for Agent {
         };
         let files = self.looks_for.iter().map(find).collect();
         self.seen.borrow_mut().push((request.prompt.clone(), files));
-        fs::write(request.working_dir.join("work.txt"), "work\n")?;
+        let work = request.working_dir.join("work.txt");
+        let so_far = fs::read_to_string(&work).unwrap_or_default();
+        fs::write(work, so_far + "work\n")?;
         on_event(AgentEvent::TextDelta {
             text: "Done.".to_owned(),
         });
@@ -193,7 +199,7 @@ fn chosen_ignored_files_are_in_the_copy() {
     // The project still has the same files, so the copies are no reason to keep the worktree.
     let clean_up = || {
         let branch = turn.run.branch_name.as_deref();
-        cleanup_unshared_worktree_checked(&project.repo, Some(&copy), branch, false, false)
+        cleanup_unshared_worktree_checked(&project.repo, Some(&copy), branch, None, false, false)
     };
     project.git(&["merge", "-q", turn.run.branch_name.as_deref().unwrap()]);
     fs::write(copy.join("secrets/deep/token"), "changed here\n").unwrap();
@@ -372,4 +378,226 @@ fn a_subagent_hears_what_its_copy_does_not_have() {
     let child = project.run(Some(&parent), &["lib.txt"]);
     assert_eq!(child.file("lib.txt"), Some("staged\nand more\n"));
     assert!(!child.prompt.contains("lib.txt"), "{}", child.prompt);
+}
+
+/// A project folder that has the old branch `old` open, and the session `lead`, whose own worktree
+/// is two commits ahead of it.
+struct Session {
+    project: Project,
+    lead: RunRecord,
+    folder: PathBuf,
+}
+
+impl Session {
+    fn new() -> Self {
+        let project = Project::new(&[("lib.txt", "old\n")]);
+        project.git(&["checkout", "-q", "-b", "old"]);
+        let folder = project.data.join("worktrees/lead");
+        let copy = folder.to_string_lossy().into_owned();
+        project.git(&["worktree", "add", "-q", "-b", "dingo/lead", &copy]);
+        let lead = RunRecord {
+            id: "lead".to_owned(),
+            role_name: "alpha".to_owned(),
+            status: RunStatus::ReadyForMerge,
+            worktree_path: Some(folder.clone()),
+            branch_name: Some("dingo/lead".to_owned()),
+            base_branch: Some("old".to_owned()),
+            name: None,
+            session_id: None,
+            ..project.run(None, &[]).run
+        };
+        project.store.insert_run(&lead).unwrap();
+        project.store.set_last_exec_dir("lead", &folder).unwrap();
+        let session = Self {
+            project,
+            lead,
+            folder,
+        };
+        session.commit("lib.txt", "session\n");
+        session.commit("more.txt", "more\n");
+        session
+    }
+
+    fn commit(&self, name: &str, text: &str) {
+        fs::write(self.folder.join(name), text).unwrap();
+        git(&self.folder, &["add", "-A"]);
+        git(&self.folder, &["commit", "-q", "-m", name]);
+    }
+
+    fn child(&self) -> Turn {
+        self.project
+            .run(Some(&self.lead), &["lib.txt", "more.txt", "work.txt"])
+    }
+
+    fn now(&self, run: &RunRecord) -> RunRecord {
+        self.project.store.get_run(&run.id).unwrap().unwrap()
+    }
+
+    fn merge(&self, run: &RunRecord) -> Result<(), String> {
+        merge_worktree_branch(
+            &self.project.repo,
+            run.worktree_path.as_deref(),
+            run.branch_name.as_deref().unwrap(),
+            run.base_branch.as_deref().unwrap(),
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    /// The outcome of each run, by its id.
+    fn merge_queue(&self, runs: &[&RunRecord], squash: bool) -> Vec<(String, MergeQueueStatus)> {
+        let runs = runs.iter().map(|run| self.now(run)).collect();
+        let mut outcomes = Vec::new();
+        let (store, data) = (&self.project.store, &self.project.data);
+        let lock = |_: &Path, _: &[RunRecord]| Ok(());
+        merge_queued_runs(store, data, runs, squash, lock, |_, outcome| {
+            outcomes.push((outcome.run_id.clone(), outcome.status.clone()));
+        });
+        outcomes
+    }
+
+    /// The files in the changes of `run`, as a review shows them.
+    fn changes(&self, run: &RunRecord) -> Vec<String> {
+        let run = self.now(run);
+        let (base, branch) = (run.base_branch.unwrap(), run.branch_name.unwrap());
+        let diff = diff_worktree_branch(&self.project.repo, &base, &branch, false).unwrap();
+        let files = diff
+            .lines()
+            .filter_map(|line| line.strip_prefix("diff --git a/"));
+        files
+            .map(|names| names.split(' ').next().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[test]
+fn a_subagent_starts_at_the_last_commit_of_its_session() {
+    let session = Session::new();
+    fs::write(session.folder.join("draft.txt"), "draft\n").unwrap();
+    let child = session.child();
+    assert_eq!(child.file("lib.txt"), Some("session\n"));
+    assert_eq!(child.file("more.txt"), Some("more\n"));
+    assert!(child.prompt.contains("draft.txt"), "{}", child.prompt);
+    assert!(!child.prompt.contains("lib.txt"), "{}", child.prompt);
+
+    let run = &child.run;
+    assert_eq!(run.base_branch.as_deref(), Some("dingo/lead"));
+    assert_eq!(session.changes(run), ["work.txt"]);
+    assert_eq!(merge_run_git_state(run), MergeRunGitState::Eligible);
+    let (folder, branch) = (
+        run.worktree_path.as_deref().unwrap(),
+        run.branch_name.as_deref(),
+    );
+    let base = run.base_branch.as_deref();
+    let work = unsaved_work(&session.project.repo, folder, branch.unwrap(), base);
+    assert_eq!((work.commits, work.unreadable), (1, false));
+
+    // By hand, as a lead does it. The session's own branch is merged nowhere yet.
+    git(&session.folder, &["merge", "-q", branch.unwrap()]);
+    assert_eq!(merge_run_git_state(run), MergeRunGitState::AlreadyMerged);
+    assert_eq!(
+        sweep_decision(&session.project.repo, Some(folder), branch, base, false),
+        SweepDecision::Removable
+    );
+}
+
+#[test]
+fn a_subagent_of_a_subagent_starts_where_its_own_parent_is() {
+    let session = Session::new();
+    let child = session.child();
+    session.commit("lib.txt", "later\n");
+    let grandchild = session
+        .project
+        .run(Some(&child.run), &["lib.txt", "work.txt"]);
+    assert_eq!(grandchild.file("work.txt"), Some("work\n"));
+    assert_eq!(grandchild.file("lib.txt"), Some("session\n"));
+    assert_eq!(grandchild.run.base_branch, child.run.branch_name);
+}
+
+#[test]
+fn a_lead_still_in_the_project_folder_starts_subagents_from_its_worktree() {
+    let session = Session::new();
+    let store = &session.project.store;
+    store
+        .set_last_exec_dir("lead", &session.project.repo)
+        .unwrap();
+    assert_eq!(session.child().file("lib.txt"), Some("session\n"));
+}
+
+#[test]
+fn without_a_worktree_of_the_session_a_subagent_starts_from_the_project_folder() {
+    let session = Session::new();
+    let folder = session.folder.to_string_lossy().into_owned();
+    session.project.git(&["worktree", "remove", &folder]);
+    let child = session.child();
+    assert_eq!(child.file("lib.txt"), Some("old\n"));
+    assert_eq!(child.run.base_branch.as_deref(), Some("old"));
+}
+
+#[test]
+fn a_subagent_is_merged_into_the_worktree_of_its_session() {
+    let session = Session::new();
+    let child = session.child().run;
+    let old = session.project.git(&["rev-parse", "old"]);
+
+    fs::write(session.folder.join("draft.txt"), "draft\n").unwrap();
+    let refused = session.merge(&child).unwrap_err();
+    assert!(refused.contains("draft.txt"), "{refused}");
+    assert!(refused.contains("worktrees/lead"), "{refused}");
+    fs::remove_file(session.folder.join("draft.txt")).unwrap();
+
+    session.merge(&child).unwrap();
+    assert!(session.folder.join("work.txt").exists());
+    assert!(!child.worktree_path.unwrap().exists());
+    assert_eq!(session.project.git(&["rev-parse", "old"]), old);
+    assert_eq!(session.project.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_merge_into_a_session_that_is_checked_out_nowhere_says_so() {
+    let session = Session::new();
+    let child = session.child().run;
+    git(&session.folder, &["checkout", "-q", "--detach"]);
+    let refused = session.merge(&child).unwrap_err();
+    assert!(refused.contains("'dingo/lead'"), "{refused}");
+    assert!(refused.contains("no folder"), "{refused}");
+    session.project.git(&["branch", "-q", "-D", "dingo/lead"]);
+    let refused = session.merge(&child).unwrap_err();
+    assert!(refused.contains("no longer exists"), "{refused}");
+    assert!(child.worktree_path.unwrap().exists());
+}
+
+#[test]
+fn the_merge_queue_takes_a_subagent_into_its_session_first() {
+    let session = Session::new();
+    let child = session.child().run;
+    let outcomes = session.merge_queue(&[&session.lead, &child], false);
+    let merged = |id: &str| (id.to_owned(), MergeQueueStatus::Merged);
+    assert_eq!(outcomes, [merged(&child.id), merged("lead")]);
+    assert!(session.project.repo.join("work.txt").exists());
+    assert!(session.project.repo.join("more.txt").exists());
+}
+
+#[test]
+fn a_subagent_left_behind_by_a_merge_keeps_only_its_own_changes() {
+    for squash in [false, true] {
+        let session = Session::new();
+        let child = session.child().run;
+        let start = session.project.git(&["rev-parse", "dingo/lead"]);
+        let outcomes = session.merge_queue(&[&session.lead], squash);
+        assert_eq!(outcomes[0].1, MergeQueueStatus::Merged);
+        assert_eq!(session.changes(&child), ["work.txt"], "squash {squash}");
+
+        let child = session.now(&child);
+        let merged = session.merge(&child);
+        if squash {
+            // Its history has commits that the merge left out on purpose.
+            assert_eq!(child.base_branch, Some(start));
+            let refused = merged.unwrap_err();
+            assert!(refused.contains("rebase --onto"), "{refused}");
+        } else {
+            assert_eq!(child.base_branch.as_deref(), Some("old"));
+            merged.unwrap();
+            assert!(session.project.repo.join("work.txt").exists());
+        }
+    }
 }

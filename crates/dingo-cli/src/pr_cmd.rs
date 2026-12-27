@@ -97,6 +97,10 @@ fn pr_create(data_dir: &Path, run_id: &str, draft: bool) -> Result<ExitCode, Str
         .as_deref()
         .ok_or_else(|| format!("run '{}' is missing base branch metadata", run.id))?;
 
+    if let Some(why) = base_not_on_origin(&run.project_root, branch, base) {
+        return Err(why);
+    }
+
     let title = run
         .name
         .clone()
@@ -133,6 +137,33 @@ fn pr_create(data_dir: &Path, run_id: &str, draft: bool) -> Result<ExitCode, Str
 
     print!("{}", String::from_utf8_lossy(&out.stdout));
     Ok(exit_code(EXIT_OK))
+}
+
+/// Why a pull request of `branch` into `base` would fail, or show more than the run's own work.
+/// Only for a run that another one started: a branch of the user is theirs to push.
+fn base_not_on_origin(repo: &Path, branch: &str, base: &str) -> Option<String> {
+    let git = |args: &[&str]| {
+        let out = dingo_core::git::command(repo, args).ok()?.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        out.status.success().then_some(text)
+    };
+    let name = format!("refs/heads/{base}");
+    if git(&["show-ref", "--verify", "--quiet", &name]).is_none() {
+        // A branch that is only on origin is as good; a commit is no base.
+        let is_commit = git(&["merge-base", "--is-ancestor", base, branch]).is_some();
+        return is_commit.then(|| {
+            format!("'{branch}' started from the commit {base}, and a pull request needs a branch; rebase it onto one and open the pull request with `gh`")
+        });
+    }
+    if !base.starts_with("dingo/") {
+        return None;
+    }
+    let start = git(&["merge-base", base, branch])?;
+    // Pushing a branch notes here what origin has.
+    let pushed = format!("refs/remotes/origin/{base}");
+    (!dingo_core::workspace::contains_commit(repo, &pushed, &start)).then(|| {
+        format!("'{branch}' builds on '{base}', the branch of the session that started it, and origin does not have those commits; open the pull request of that session first, or merge '{branch}' into it")
+    })
 }
 
 fn first_line(s: &str) -> String {
@@ -177,6 +208,40 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("--draft"));
         let no_draft = build_gh_pr_args("b", "main", "t", "b", false);
         assert_eq!(no_draft.len(), args.len() - 1);
+    }
+
+    #[test]
+    fn a_pull_request_needs_the_commits_it_builds_on_at_origin() {
+        let root = std::env::temp_dir().join(format!("dingo-pr-{}", uuid::Uuid::new_v4()));
+        let (repo, origin) = (root.join("repo"), root.join("origin.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@local"]);
+            let out = git.args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |text: &str| git(&["commit", "-q", "--allow-empty", "-m", text]);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        commit("init");
+        git(&["checkout", "-q", "-b", "dingo/lead"]);
+        commit("one");
+        git(&["push", "-q", "origin", "main", "dingo/lead"]);
+        commit("two");
+        let start = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "-b", "dingo/child"]);
+        commit("own");
+
+        let refused = |base: &str| base_not_on_origin(&repo, "dingo/child", base);
+        assert_eq!(refused("main"), None);
+        assert!(refused("dingo/lead").unwrap().contains("'dingo/lead'"));
+        git(&["push", "-q", "origin", "dingo/lead"]);
+        assert_eq!(refused("dingo/lead"), None);
+        assert!(refused(&start).unwrap().contains("needs a branch"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::permissions::{
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::skill_learning::run_due_idle_explore;
+use crate::stacked::Stacked;
 use crate::store::ends::{StoppedBy, MAX_RESUMES, RESUMED};
 use crate::store::{
     now_ms, CheckpointRecord, MemoryEntry, MemoryKind, ResponseCapability, RunRecord,
@@ -4632,6 +4633,12 @@ fn execute_merge(
         return ServerMessage::Error { message };
     }
 
+    let stacked = Stacked::on(
+        &store,
+        &run.project_root,
+        Some(branch_name),
+        Some(base_branch),
+    );
     if let Err(err) = merge_worktree_branch_with_options(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -4644,7 +4651,7 @@ fn execute_merge(
         };
     }
 
-    if let Err(err) = store.clear_worktree(&run.id) {
+    if let Err(err) = stacked.forget(&store, &run.id) {
         return ServerMessage::Error {
             message: err.to_string(),
         };
@@ -4723,6 +4730,15 @@ pub fn merge_queued_runs<Guard>(
                 })
                 .collect()
         };
+        // Before the queue rebases a branch, which gives its commits other names.
+        let stacked: HashMap<String, Stacked> = group
+            .iter()
+            .map(|run| {
+                let (branch, base) = (run.branch_name.as_deref(), run.base_branch.as_deref());
+                let stacked = Stacked::on(store, &project_root, branch, base);
+                (run.id.clone(), stacked)
+            })
+            .collect();
         let outcomes: Vec<MergeQueueOutcome> = match lock_project(&project_root, &group) {
             Ok(_guard) => merge_project_runs(&project_root, data_dir, &group, squash)
                 .unwrap_or_else(|reason| held_back(MergeQueueStatus::NotVerified(reason))),
@@ -4730,7 +4746,8 @@ pub fn merge_queued_runs<Guard>(
         };
         for mut outcome in outcomes {
             if outcome.status == MergeQueueStatus::Merged {
-                if let Err(err) = record_merged_run(store, &outcome.run_id) {
+                let stacked = &stacked[&outcome.run_id];
+                if let Err(err) = record_merged_run(store, &outcome.run_id, stacked) {
                     outcome.status = MergeQueueStatus::Error(format!(
                         "merged, but the run could not be updated: {err}"
                     ));
@@ -4741,8 +4758,12 @@ pub fn merge_queued_runs<Guard>(
     }
 }
 
-fn record_merged_run(store: &SqliteStore, run_id: &str) -> Result<(), StoreError> {
-    store.clear_worktree(run_id)?;
+fn record_merged_run(
+    store: &SqliteStore,
+    run_id: &str,
+    stacked: &Stacked,
+) -> Result<(), StoreError> {
+    stacked.forget(store, run_id)?;
     store.transition_run_status(run_id, RunStatus::Completed, None, None)
 }
 
@@ -4866,7 +4887,12 @@ pub fn merge_run_git_state(run: &RunRecord) -> MergeRunGitState {
         project_root,
         &["rev-parse", "--verify", "--quiet", &base_commit],
     ) {
-        return MergeRunGitState::MissingBaseBranch;
+        // A session whose work went into the default branch by hand can be deleted since.
+        let defaults = crate::workspace::default_branches(project_root);
+        return match defaults.iter().any(|target| has_all_of(run, target)) {
+            true => MergeRunGitState::InDefaultBranch,
+            false => MergeRunGitState::MissingBaseBranch,
+        };
     }
 
     let range = format!("{base_branch}..{branch_name}");
@@ -4972,6 +4998,10 @@ pub fn reconcile_stale_merge_runs(
     runs.reverse();
     let mut cleared = 0usize;
     for run in runs {
+        // Read again: the run it is based on may be forgotten since, which gave it another base.
+        let Some(run) = store.get_run(&run.id).map_err(|e| e.to_string())? else {
+            continue;
+        };
         if active_ids.contains(&run.id)
             || !matches!(run.status, RunStatus::ReadyForMerge | RunStatus::Completed)
             || run.branch_name.is_none()
@@ -4981,7 +5011,10 @@ pub fn reconcile_stale_merge_runs(
             continue;
         }
         if merge_run_git_state(&run).is_stale() {
-            store.clear_worktree(&run.id).map_err(|e| e.to_string())?;
+            let (branch, base) = (run.branch_name.as_deref(), run.base_branch.as_deref());
+            Stacked::on(store, &run.project_root, branch, base)
+                .forget(store, &run.id)
+                .map_err(|e| e.to_string())?;
             if run.status == RunStatus::ReadyForMerge {
                 store
                     .transition_run_status(&run.id, RunStatus::Completed, None, None)
@@ -5436,10 +5469,13 @@ fn execute_delete(
     let is_shared = store
         .worktree_shared_for_delete(&run)
         .map_err(|err| err.to_string())?;
+    let (branch, base) = (run.branch_name.as_deref(), run.base_branch.as_deref());
+    let stacked = Stacked::on(&store, &run.project_root, branch, base);
     crate::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
-        run.branch_name.as_deref(),
+        branch,
+        base,
         is_shared,
         force,
     )?;
@@ -5448,6 +5484,9 @@ fn execute_delete(
     let left = store
         .delete_run_rows(&run.id)
         .map_err(|err| err.to_string())?;
+    if let Err(err) = stacked.settle(&store) {
+        eprintln!("dingo: failed to move the runs based on {}: {err}", run.id);
+    }
     // Nobody has to wait for this: the run is gone already.
     thread::spawn(move || store.clean_up_deleted_runs(&left));
     // Clipboard image attachments are keyed by run id; drop them with the run.
@@ -8195,6 +8234,107 @@ mod tests {
         assert_eq!(finish_merged_runs(&dir, &broker), 0);
         let offered = eligible_merge_runs(&store, &HashSet::new()).unwrap();
         assert!(offered.iter().all(|run| run.id != "merged"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subagent_whose_session_is_deleted_keeps_only_its_own_commits() {
+        let root = std::env::temp_dir().join(format!("dingo-del-lead-{}", uuid::Uuid::new_v4()));
+        let (repo, dir) = (root.join("repo"), root.join("data"));
+        init_test_repo(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        let (session, own) = (root.join("session"), root.join("own"));
+        add_test_worktree(&repo, &session, "dingo/session");
+        commit_test_file(&session, "session.txt", "not merged");
+        add_test_worktree(&session, &own, "dingo/own");
+        commit_test_file(&own, "own.txt", "own");
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        for (id, folder, base) in [
+            ("session", &session, "main"),
+            ("own", &own, "dingo/session"),
+        ] {
+            let branch = format!("dingo/{id}");
+            let run = queueable_run(id, &repo, folder, &branch, base);
+            store.insert_run(&run).unwrap();
+        }
+        let start = test_git(&repo, &["rev-parse", "dingo/session"]);
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_delete(&dir, &broker, "session", true).unwrap();
+        let run = store.get_run("own").unwrap().unwrap();
+        assert_eq!(run.base_branch, Some(start.clone()));
+        let diff = diff_worktree_branch(&repo, &start, "dingo/own", true).unwrap();
+        assert!(
+            diff.contains("own.txt") && !diff.contains("session.txt"),
+            "{diff}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Dingo forgets the branch of a session that was merged by hand, but the branch stays. Work
+    /// merged into it from then on would reach nobody.
+    #[test]
+    fn a_subagent_of_a_session_merged_by_hand_goes_where_the_session_went() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-orphan-{}", uuid::Uuid::new_v4()));
+        let (repo, dir) = (root.join("repo"), root.join("data"));
+        init_test_repo(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        // `child` went into the session too, but what it started has not.
+        let mut from = (repo.clone(), "main".to_owned());
+        for id in ["session", "child", "grandchild"] {
+            let (folder, branch) = (root.join(id), format!("dingo/{id}"));
+            add_test_worktree(&from.0, &folder, &branch);
+            commit_test_file(&folder, &format!("{id}.txt"), id);
+            let run = queueable_run(id, &repo, &folder, &branch, &from.1);
+            store.insert_run(&run).unwrap();
+            from = (folder, branch);
+        }
+        let other = root.join("other");
+        add_test_worktree(&root.join("session"), &other, "dingo/other");
+        commit_test_file(&other, "other.txt", "other");
+        let run = queueable_run("other", &repo, &other, "dingo/other", "dingo/session");
+        store.insert_run(&run).unwrap();
+        test_git(&root.join("session"), &["merge", "-q", "dingo/child"]);
+        test_git(&repo, &["merge", "-q", "dingo/session"]);
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_merge_queue(&dir, &broker, false, None).unwrap();
+        for id in ["other", "grandchild"] {
+            let run = store.get_run(id).unwrap().unwrap();
+            assert_eq!(run.branch_name, None, "{id} is merged");
+            assert!(repo.join(format!("{id}.txt")).exists(), "{id}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_that_gets_more_work_after_a_merge_by_hand_is_offered_again() {
+        let root = std::env::temp_dir().join(format!("dingo-mq-again-{}", uuid::Uuid::new_v4()));
+        let (repo, dir) = (root.join("repo"), root.join("data"));
+        init_test_repo(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let (session, own) = (root.join("session"), root.join("own"));
+        add_test_worktree(&repo, &session, "dingo/session");
+        commit_test_file(&session, "session.txt", "session");
+        add_test_worktree(&session, &own, "dingo/own");
+        commit_test_file(&own, "own.txt", "own");
+        for (id, folder, base) in [
+            ("session", &session, "main"),
+            ("own", &own, "dingo/session"),
+        ] {
+            let run = queueable_run(id, &repo, folder, &format!("dingo/{id}"), base);
+            store.insert_run(&run).unwrap();
+        }
+        test_git(&repo, &["merge", "-q", "dingo/session"]);
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        finish_merged_runs(&dir, &broker);
+        let merged = execute_merge(&dir, &broker, "own", false);
+        assert!(matches!(merged, ServerMessage::Merged { .. }), "{merged:?}");
+        let offered = eligible_merge_runs(&store, &HashSet::new()).unwrap();
+        let offered: Vec<_> = offered.iter().map(|run| run.id.as_str()).collect();
+        assert_eq!(offered, ["session"]);
         let _ = fs::remove_dir_all(&root);
     }
 

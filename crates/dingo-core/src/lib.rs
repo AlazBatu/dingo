@@ -67,6 +67,7 @@ pub mod skill_usage;
 pub mod skills;
 pub mod skipped;
 pub mod souls;
+pub mod stacked;
 pub mod store;
 pub mod tool_catalog;
 pub mod tools;
