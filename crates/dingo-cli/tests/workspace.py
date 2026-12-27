@@ -205,6 +205,7 @@ features = [dict(id="questions", title="Questions from agents", about="An agent 
         dict(value="continue", label="Continue if it can be undone"), dict(value="timeout", label="Continue after a while")]),
     dict(key="wait_minutes", title="How long to wait", value="15", choices=[dict(value="15", label="15 minutes")]),
 ]), dict(id="load", title="CPU and RAM", about="Shows how full this computer is.", enabled=True, own=False, options=[]),
+    dict(id="leaving", title="Say what leaves the chat", about="One line under a message you edit or undo.", enabled=True, own=False, options=[]),
     dict(id="compact", title="Shorten a long session", about="Sooner uses fewer tokens.", switch=False, enabled=True, own=False, options=[
         dict(key="percent", title="When the model is this full", value="model", choices=[
             dict(value="model", label="80% (800k of 1M)"), dict(value="50", label="50% (500k of 1M)")])])]
@@ -543,6 +544,8 @@ def respond(route):
             return route.fulfill(json=dict(ok=True, version="v2"))
         name = unquote(url.split("path=")[1].split("&")[0])
         return route.fulfill(json=dict(path=name, version="v1", **open_files[name.rsplit("/", 1)[-1]]))
+    if path.endswith("/changed-files"):
+        return route.fulfill(json=dict(files=[]))
     if path.endswith("/api/features"):
         if request.method == "POST":
             change = request.post_data_json
@@ -2799,106 +2802,6 @@ PNG_BYTES = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
 )
-
-
-def check_undo_message(page):
-    get = page.locator
-    undo_buttons = get("#timeline .msg-user .undo-text")
-    expect(undo_buttons).to_have_count(4)
-    expect(undo_buttons.first).to_have_text("Undo")
-    expect(undo_buttons.first).to_have_attribute("aria-label", "Undo to this point")
-    # Zephyr user turn 2 is event 6 and has checkpoint 2.
-    undo_buttons.nth(1).click()
-    modal = get("#undo-confirm-modal")
-    expect(modal).to_be_visible()
-    expect(get("#modal-title")).to_have_text("Undo to this point")
-    checkbox = get("#undo-revert-files")
-    expect(checkbox).to_be_checked()
-    expect(modal).to_contain_text("Revert file changes")
-    checkbox.uncheck()
-    expect(checkbox).not_to_be_checked()
-    with page.expect_response(lambda r: "/rewind" in r.url and r.request.method == "POST"):
-        get("#undo-confirm-btn").click()
-    expect(modal).to_be_hidden()
-    path, payload = last_post("/rewind")
-    assert path.endswith("/zephyr/rewind")
-    # The mock removed its compaction event after the browser already received it.
-    assert payload.pop("last_seq") in (events[-1]["seq"], events[-1]["seq"] + 1)
-    assert payload == {"before_seq": 6, "revert_files": False}, payload
-    posts.pop()
-
-    expect(get("#timeline .msg-user .undo-text")).to_have_count(4)
-    get("#timeline .msg-user .undo-text").nth(1).click()
-    expect(get("#undo-confirm-modal")).to_be_visible()
-    expect(get("#undo-revert-files")).to_be_checked()
-    with page.expect_response(lambda r: "/rewind" in r.url and r.request.method == "POST"):
-        get("#undo-confirm-btn").click()
-    expect(get("#undo-confirm-modal")).to_be_hidden()
-    path, payload = last_post("/rewind")
-    assert payload == {"before_seq": 6, "last_seq": events[-1]["seq"], "checkpoint_id": 2, "revert_files": True}, payload
-    posts.pop()
-
-    # Cancel path closes without posting.
-    get("#timeline .msg-user .undo-text").first.click()
-    expect(get("#undo-confirm-modal")).to_be_visible()
-    expect(get("#undo-revert-files")).not_to_be_checked()
-    expect(get("#undo-revert-files")).to_be_disabled()
-    page.keyboard.press("Escape")
-    expect(get("#undo-confirm-modal")).to_be_hidden()
-    assert not posts, posts
-
-
-def check_edit_message(browser):
-    page = browser.new_page(viewport={"width": 1280, "height": 860})
-    page.set_default_timeout(5000)
-    messages = list(events)
-    sent = []
-    def intercept(route):
-        path = route.request.url.split("?")[0]
-        if path.endswith("/zephyr/events"):
-            return route.fulfill(json=dict(events=messages, truncated=False))
-        if path.endswith("/zephyr/rewind"):
-            body = route.request.post_data_json
-            sent.append(("undo", body))
-            if len(sent) == 1:
-                return route.fulfill(json=dict(error="Conversation changed"))
-            assert body == dict(before_seq=6, last_seq=events[-1]["seq"], revert_files=False)
-            messages.append(dict(seq=messages[-1]["seq"]+1, role="system", created_at_ms=NOW,
-                                 event=dict(type="completed", summary="[rewound before message 6; files kept]")))
-            return route.fulfill(json=dict(ok=True, run_id="zephyr"))
-        if path.endswith("/zephyr/follow"):
-            body = route.request.post_data_json
-            sent.append(("send", body))
-            messages.append(dict(seq=messages[-1]["seq"]+1, role="user", created_at_ms=NOW,
-                                 event=dict(type="text_delta", text=body["prompt"])))
-            return route.fulfill(json=dict(ok=True))
-        return respond(route)
-
-    page.route("**/*", intercept)
-    page.goto(PRIVATE_LINK)
-    get = page.locator
-    # A session that opens brings its own draft, so it has to be there first.
-    expect(get(".run-title")).to_have_text("Zephyr")
-    get("#main-input").fill("Unrelated draft")
-    get("#timeline .edit-text").nth(1).click()
-    editor = get("#message-edit-input")
-    expect(editor).to_have_value("What happens if the daemon restarts?")
-    editor.fill("Try a clean restart")
-    get("#undo-confirm-btn").click()
-    expect(get(".rewind-error")).to_have_text("Conversation changed")
-    assert [step for step, _ in sent] == ["undo"]
-    expect(editor).to_have_value("Try a clean restart")
-    get("#undo-confirm-btn").click()
-    expect(get("#timeline .rewind-marker")).to_contain_text("Files kept")
-    expect(get("#timeline .msg-user")).to_have_count(2)
-    expect(get("#timeline .msg-user").last).to_contain_text("Try a clean restart")
-    expect(get("#timeline")).not_to_contain_text("What happens if the daemon restarts?")
-    expect(get("#main-input")).to_have_value("Unrelated draft")
-    assert [step for step, _ in sent] == ["undo", "undo", "send"]
-    page.reload()
-    expect(get("#timeline .rewind-marker")).to_contain_text("Rewound here")
-    expect(get("#timeline .msg-user")).to_have_count(2)
-    page.close()
 
 
 def check_image_memory(browser):
@@ -5249,12 +5152,6 @@ def test_workspace():
         page.keyboard.press("Escape")
         expect(get("#modal-box")).to_be_hidden()
         expect(get(".reuse-text")).to_have_count(0)
-        get(".msg-user .edit-text").first.click()
-        expect(get("#message-edit-input")).to_have_value("Make queued messages survive a reconnect.")
-        expect(get("#undo-confirm-btn")).to_be_disabled()
-        get("#undo-cancel-btn").click()
-        check_undo_message(page)
-        check_edit_message(browser)
         check_image_attachments(page)
         # WebKit cannot load a blob: picture while Playwright answers the requests. The app itself can.
         if engine == "chromium":
@@ -6245,6 +6142,200 @@ def test_sent_message_has_its_place_at_once():
         expect(page.locator("#main-input")).to_have_value(text)
         expect(page.locator("#welcome-view")).to_be_visible()
         expect(page.locator("#timeline")).to_be_hidden()
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_edit_and_undo_in_the_chat():
+    """A message is edited where it stands, goes at once while the agent works, and can be taken back."""
+    question, picture = "What happens if the daemon restarts?", "Check this screen"
+    saved, problems = [dict(r) for r in runs], []
+    next(f for f in features if f["id"] == "leaving")["enabled"] = True
+    runs[1]["status"] = "running"
+    log, asked, changed, answers = list(events), [], [], []
+
+    def add(role, **event):
+        log.append(dict(seq=log[-1]["seq"] + 1, role=role, created_at_ms=NOW, event=event))
+
+    def handler(route):
+        url = route.request.url
+        path, body = url.split("?")[0], route.request.post_data_json if route.request.method == "POST" else None
+        if path.endswith("/zephyr/events"):
+            after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+            return route.fulfill(json=dict(events=[e for e in log if e["seq"] > after], truncated=False))
+        if path.endswith("/changed-files"):
+            return route.fulfill(json=dict(files=changed))
+        if path.endswith(("/take-back", "/bring-back")):
+            asked.append((path.rsplit("/", 1)[1], body))
+            return answers.append(route)
+        if path.endswith(("/cancel", "/follow", "/rewind")):
+            asked.append((path.rsplit("/", 1)[1], body))
+        respond(route)
+
+    def answer_edit():
+        """What the server does: the marker, and then the new turn."""
+        body = asked[-1][1]
+        add("system", type="completed", summary=f"[rewound before message {body['before_seq']}; files {'restored' if body['restore_files'] else 'kept'}]")
+        marker = log[-1]["seq"]
+        if "prompt" in body:
+            add("user", type="text_delta", text=body["prompt"])
+        runs[1]["updated_at_ms"] += 1
+        answers.pop().fulfill(json=dict(ok=True, marker=None if body["restore_files"] else marker))
+        return marker
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.set_default_timeout(4000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        get = page.locator
+        expect(get("#run-files button")).to_have_count(2)
+        page.wait_for_timeout(200)
+        users, box = get("#timeline .msg-user"), get("#timeline .change")
+        said = users.all_inner_texts()
+        edit = lambda text: (users.filter(has_text=text).hover(), users.filter(has_text=text).locator(".edit-text").click())
+
+        # It stands where the message stood, and what comes after it is faded. There is no window.
+        place = users.filter(has_text=question).bounding_box()["y"]
+        get("#main-input").fill("Unrelated draft")
+        edit(question)
+        field = box.get_by_role("textbox", name="Message")
+        expect(field).to_have_value(question)
+        expect(field).to_be_focused()
+        expect(get("#modal-box")).to_be_hidden()
+        faded = "all => all.map(n => getComputedStyle(n).opacity !== '1')"
+        assert get("#timeline > .change ~ *").evaluate_all(faded) and all(get("#timeline > .change ~ *").evaluate_all(faded))
+        assert not any(get("#timeline > :has(~ .change)").evaluate_all(faded))
+        # One calm line: no red, no bold, and nothing about files when there are none.
+        note = box.locator(".change-note")
+        expect(note).to_contain_text("Messages below this one leave the chat.")
+        look = note.evaluate("""n => { const c = getComputedStyle(n), probe = document.createElement('i'); probe.style.color = 'var(--muted)';
+            document.body.append(probe); const muted = getComputedStyle(probe).color; probe.remove(); return [c.color === muted, c.fontWeight]; }""")
+        assert look == [True, "400"], look
+        expect(box).not_to_contain_text("file")
+        # News of the working agent does not move it.
+        at = field.bounding_box()["y"]
+        for text in ("I go on. " * 30, "And on. " * 30):
+            add("alpha", type="text_delta", text=text + "\n\n")
+            runs[1]["updated_at_ms"] += 1
+            refresh(page)
+            page.wait_for_timeout(120)
+            assert abs(field.bounding_box()["y"] - at) <= 1, (at, field.bounding_box()["y"])
+        page.keyboard.press("Escape")
+        expect(box).to_have_count(0)
+        assert users.all_inner_texts() == said and not asked
+        expect(users.filter(has_text=question).locator(".edit-text")).to_be_focused()
+
+        # Sent while the agent works: one request, no queue and no stop from here. The message travels and stands there at once.
+        edit(question)
+        field.fill("Try a clean restart")
+        field.press("Meta+Enter" if page.evaluate("navigator.platform").startswith("Mac") else "Control+Enter")
+        expect(page.locator(".flight")).to_have_count(1)
+        expect(users.last).to_contain_text("Try a clean restart")
+        expect(get("#timeline")).not_to_contain_text(question)
+        expect(get("#timeline")).not_to_contain_text("I go on.")
+        assert [kind for kind, _ in asked] == ["take-back"], asked
+        body = asked[0][1]
+        assert body == dict(before_seq=6, seen_seq=log[-1]["seq"], own=[], restore_files=False, prompt="Try a clean restart", no_review=False), body
+        # The server refuses: the text is still there, with the reason, and the chat is as it was.
+        answers.pop().fulfill(status=409, json=dict(error="The agent did not stop in time, so the chat is unchanged. Try again in a moment."))
+        expect(box.get_by_role("alert")).to_contain_text("did not stop in time")
+        expect(field).to_have_value("Try a clean restart")
+        expect(get("#timeline")).to_contain_text("I go on.")
+        expect(users).to_have_count(len(said) - 1)
+        box.get_by_role("button", name="Send").click()
+        # The agent says one more thing before it stops.
+        add("alpha", type="text_delta", text="My last words.")
+        runs[1]["updated_at_ms"] += 1
+        refresh(page)
+        page.wait_for_timeout(150)
+        expect(get("#timeline")).not_to_contain_text("My last words.")
+        marker = answer_edit()
+        expect(get("#timeline .rewind-marker")).to_contain_text("Files kept")
+        page.wait_for_timeout(600)
+        expect(users).to_have_count(2)
+        expect(users.last).to_contain_text("Try a clean restart")
+        expect(users.last.locator(".msg-wait")).to_have_count(0)
+        expect(get("#main-input")).to_have_value("Unrelated draft")
+
+        # Undo brings everything back, also in a page that is loaded later.
+        get(".toast").get_by_role("button", name="Undo").click()
+        page.wait_for_timeout(100)
+        assert asked[-1] == ("bring-back", dict(marker=marker)), asked[-1]
+        add("system", type="completed", summary=f"[brought back the messages of {marker}]")
+        answers.pop().fulfill(json=dict(ok=True, marker=None))
+        for _ in range(2):
+            expect(users).to_have_count(len(said))
+            expect(get("#timeline")).to_contain_text("My last words.")
+            expect(get("#timeline")).not_to_contain_text("Try a clean restart")
+            expect(get("#timeline .rewind-marker")).to_have_count(0)
+            page.reload()
+
+        # A picture is a picture, and the path of the file is nowhere.
+        edit(picture)
+        expect(field).to_have_value(picture)
+        expect(box.get_by_role("button", name="Remove Image 1")).to_be_visible()
+        assert "attachments/" not in box.inner_text() + field.input_value()
+        field.fill("Look here")
+        box.get_by_role("button", name="Send").click()
+        page.wait_for_timeout(100)
+        assert asked[-1][1]["prompt"] == "[image: /Users/me/.local/share/dingo/attachments/zephyr/abc123.png] Look here", asked[-1]
+        answers.pop().fulfill(status=409, json=dict(error="Not now"))
+        page.keyboard.press("Escape")
+        expect(box).to_have_count(0)
+
+        # Files are offered only when there are some. An undo puts them back unless one says no, an edit only when one says yes.
+        changed[:] = ["src/a.rs", "src/b.rs"]
+        edit(question)
+        files = box.get_by_role("button", name="Put back 2 files")
+        expect(files).to_have_attribute("aria-pressed", "false")
+        page.keyboard.press("Escape")
+        users.filter(has_text=question).hover()
+        users.filter(has_text=question).locator(".undo-text").click()
+        expect(note).to_contain_text("This message and those below it leave the chat.")
+        expect(files).to_have_attribute("aria-pressed", "true")
+        assert all(get("#timeline > .change ~ *").evaluate_all(faded))
+        for width in (1360, 900):
+            page.set_viewport_size({"width": width, "height": 700})
+            assert box.evaluate("n => n.scrollWidth <= n.clientWidth"), width
+        page.set_viewport_size({"width": 1360, "height": 860})
+
+        # The line can be sent away for good. Settings brings it back.
+        note.get_by_role("button", name="Don't show again").click()
+        expect(note).to_have_count(0)
+        expect(files).to_be_visible()
+        page.reload()
+        expect(users).to_have_count(len(said))
+        for button in (".edit-text", ".undo-text"):
+            users.filter(has_text=question).hover()
+            users.filter(has_text=question).locator(button).click()
+            expect(files).to_be_visible()
+            expect(note).to_have_count(0)
+            page.keyboard.press("Escape")
+        open_settings(page)
+        page.click("#settings-nav-features")
+        expect(get("#feature-leaving")).to_have_attribute("aria-pressed", "false")
+        get("#feature-leaving").click()
+        expect(get("#feature-leaving")).to_have_attribute("aria-pressed", "true")
+        page.keyboard.press("Escape")
+        expect(get("#settings-page")).to_be_hidden()
+        users.filter(has_text=question).hover()
+        users.filter(has_text=question).locator(".undo-text").click()
+        expect(note).to_be_visible()
+
+        # Undone with its files: the way back would need the files too, so none is offered.
+        box.get_by_role("button", name="Undo", exact=True).click()
+        page.wait_for_timeout(100)
+        assert asked[-1][1] == dict(before_seq=6, seen_seq=log[-1]["seq"], own=[], restore_files=True), asked[-1]
+        answer_edit()
+        expect(get("#timeline .rewind-marker")).to_contain_text("Files restored")
+        expect(users).to_have_count(1)
+        expect(get(".toast").last).to_contain_text("files put back")
+        expect(get(".toast").last.get_by_role("button")).to_have_count(0)
         browser.close()
     runs[:] = saved
     forget_requests()

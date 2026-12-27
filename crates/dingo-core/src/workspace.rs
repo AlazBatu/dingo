@@ -138,7 +138,7 @@ pub enum WorkspaceError {
     NotAGitRepo(PathBuf),
 
     /// Undoing a turn's files could lose work that is not the turn's.
-    #[error("cannot restore files: {0}. No files were changed. To rewind only the conversation, use `dingo rewind <run> --keep-files` or clear \"Revert file changes\" in the Undo dialog")]
+    #[error("cannot restore files: {0}. No files were changed. To rewind only the conversation, use `dingo rewind <run> --keep-files`")]
     RewindRefused(String),
 }
 

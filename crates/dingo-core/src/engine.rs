@@ -2951,30 +2951,41 @@ fn summarize_with_adapter(
     }
 }
 
-// A negative sequence denotes the initial prompt stored on the run. Only
-// system markers affect the transcript, never text produced by a model.
+/// The marker of messages that were taken back names the first of them. A negative sequence
+/// denotes the initial prompt stored on the run.
+pub(crate) const TAKEN_BACK: &str = "[rewound before message ";
+/// The marker of messages that came back names the marker that had taken them.
+pub(crate) const BROUGHT_BACK: &str = "[brought back the messages of ";
+
+/// The sequence that a marker with this `prefix` names. Only system markers affect the
+/// transcript, never text produced by a model.
+pub(crate) fn marked(ev: &StoredEvent, prefix: &str) -> Option<i64> {
+    let AgentEvent::Completed { summary: Some(s) } = &ev.event else {
+        return None;
+    };
+    let named = s.strip_prefix(prefix).filter(|_| ev.role == "system")?;
+    named.split([';', ']']).next()?.parse().ok()
+}
+
+/// What is in the conversation now, and whether its first prompt still is.
 pub(crate) fn active_transcript(events: Vec<StoredEvent>) -> (bool, Vec<StoredEvent>) {
     let mut prompt = true;
     let mut active: Vec<StoredEvent> = Vec::with_capacity(events.len());
+    let mut before = std::collections::HashMap::new();
     for ev in events {
-        if let ("system", AgentEvent::Completed { summary: Some(s) }) =
-            (ev.role.as_str(), &ev.event)
+        if let Some(target) = marked(&ev, TAKEN_BACK) {
+            let kept = active.partition_point(|e| e.seq < target);
+            before.insert(ev.seq, (prompt, kept, active.split_off(kept)));
+            prompt &= target != -1;
+        } else if let Some((had_prompt, kept, gone)) =
+            marked(&ev, BROUGHT_BACK).and_then(|marker| before.remove(&marker))
         {
-            if let Some(target) = s
-                .strip_prefix("[rewound before message ")
-                .and_then(|s| s.split_once(';'))
-                .and_then(|(seq, _)| seq.parse::<i64>().ok())
-            {
-                if target == -1 {
-                    prompt = false;
-                }
-                while active.last().is_some_and(|e| e.seq >= target) {
-                    active.pop();
-                }
-                continue;
-            }
+            prompt = had_prompt;
+            active.truncate(kept);
+            active.extend(gone);
+        } else {
+            active.push(ev);
         }
-        active.push(ev);
     }
     (prompt, active)
 }
