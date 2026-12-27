@@ -1142,6 +1142,7 @@
     .file-head strong { font-weight: 600; } .file-head small { color: var(--muted); font-size: var(--t2); }
     .file-parts { display: flex; align-items: center; gap: 4px; flex: none; overflow-x: auto; padding: 0 12px 8px; }
     .file-parts span { padding: 0 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .file-note { flex: none; margin: 0; padding: 0 16px 10px; color: var(--muted); font-size: var(--t2); text-wrap: pretty; }
     .file-body { position: relative; flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
     .file-body > .msg-body, .file-page { max-width: 760px; margin: 0 auto; padding: 20px 24px 40px; }
     .file-body > p { margin: 24px; color: var(--muted); }
@@ -5516,11 +5517,21 @@
       },
       notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text))); },
       html: function (file, data) {
-        /* No scripts and no requests: the page can only draw itself. */
-        var frame = el('iframe');
+        /* No scripts and no requests: the page can only draw itself. Scripts stay off, also behind a button:
+           in WebKit one that never ends would hold Dingo's own page, and WebRTC gets past every policy. */
+        var frame = el('iframe'), page = new DOMParser().parseFromString(data.text, 'text/html');
+        file.hasScripts = Array.from(page.querySelectorAll('*')).some(function (n) {
+          if (n.localName === 'script') return /^$|javascript|ecmascript|^module$/i.test(n.getAttribute('type') || '');
+          return Array.from(n.attributes).some(function (a) { return /^on/i.test(a.name); });
+        });
+        /* WebKit connects to the address of a `preconnect`, whatever the policy says. */
+        (function strip(root) {
+          root.querySelectorAll('link, iframe, frame, object, embed').forEach(function (n) { n.remove(); });
+          root.querySelectorAll('template').forEach(function (n) { strip(n.content); });
+        })(page);
         frame.setAttribute('sandbox', '');
         frame.title = folderName(file.path);
-        frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + data.text;
+        frame.srcdoc = (page.doctype ? '<!doctype html>' : '') + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + page.documentElement.outerHTML;
         return frame;
       },
       code: function (file, data) {
@@ -5533,6 +5544,7 @@
     function paintFile(file) {
       var data = file.data, view;
       file.editor = null;
+      file.hasScripts = false;
       try { view = FILE_PAINTERS[data.kind](file, data); }
       catch (_) { view = data.text ? el('pre', '', data.text) : el('p', '', 'This file cannot be shown.'); }
       file.body.replaceChildren(view);
@@ -5540,7 +5552,7 @@
       file.edit.hidden = !data.editable;
       file.edit.textContent = 'Edit';
       if (file.parts) file.parts.remove();
-      file.parts = fileParts(file, data);
+      file.parts = file.hasScripts ? el('p', 'file-note', 'The scripts of this page do not run here, so parts of it can stand still. To see it in full, choose “Show in folder” and open the file in your browser.') : fileParts(file, data);
       if (file.parts) file.body.before(file.parts);
       drawMarks(file);
     }
@@ -5780,6 +5792,7 @@
       box.addEventListener('input', function () { file.edit.textContent = box.value === file.data.text ? 'Done' : 'Save'; });
       file.edit.textContent = 'Done';
       if (file.foot) file.foot.remove();
+      if (file.parts) file.parts.remove();
       file.body.replaceChildren(box);
       box.focus();
     }

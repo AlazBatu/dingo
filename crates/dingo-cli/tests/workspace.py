@@ -9,7 +9,9 @@ Every request is intercepted. No real sessions, messages or Git operations.
 """
 
 import re
+import socket
 import sys
+import threading
 import time
 from array import array
 from datetime import datetime, timedelta
@@ -5681,6 +5683,83 @@ def test_readable_text():
             page.close()
         browser.close()
     assert not offenders, "\n".join(offenders)
+
+
+def test_a_page_in_the_file_preview():
+    """An HTML file draws itself and nothing more. When it has scripts, the preview says that they do not run."""
+    calls, problems, asked = [], [], []
+    # The browser itself opens a `preconnect`, past every route of this test, so something real has to listen.
+    door = socket.create_server(("127.0.0.1", 0))
+
+    def listen():
+        while True:
+            try:
+                door.accept()[0].close()
+            except OSError:
+                return
+            calls.append("connection")
+
+    threading.Thread(target=listen, daemon=True).start()
+    out = f"http://127.0.0.1:{door.getsockname()[1]}"
+    link = f'<link rel="preconnect" href="{out}">'
+    hostile = f"""<!doctype html><html><head>{link}<link rel="stylesheet" href="{out}/a.css"><meta http-equiv="refresh" content="0;url={out}/refresh">
+        <style>h1 {{ color: rgb(1, 2, 3) }} body {{ background: url({out}/b.png) }}</style></head>
+        <body onload="parent.postMessage('ran', '*')"><h1>Stands still</h1><img src="{out}/c.png"><iframe srcdoc='{link}'></iframe>
+        <div><template shadowrootmode="open">{link}</template></div><script>parent.postMessage('ran', '*'); while (true) {{}}</script></body></html>"""
+    pages = {"hostile.html": hostile, "press.html": "<button onclick='go()'>Go</button>", "plain.html": "<!doctype html><h1>Plain</h1>",
+             "data.html": '<h1>Data</h1><script type="application/json">{}</script>'}
+    files, kept = list(run_files), dict(open_files)
+    for name, text in pages.items():
+        run_files.append(dict(path=f"/work/dingo/{name}", shown=name, made=False, modified_ms=NOW, size=len(text), kind="html"))
+        open_files[name] = dict(kind="html", text=text, editable=True)
+    with sync_playwright() as p:
+        browser = launch(p)
+        for width in (1360, 320):
+            page = browser.new_page(viewport={"width": width, "height": 760})
+            page.set_default_timeout(5000)
+            keep_errors(page, problems)
+            page.add_init_script("if (top === window) { window.said = []; addEventListener('message', e => said.push(e.data)); }")
+            page.route("**/*", respond)
+            # Chromium also reports what the policy has stopped. Only what goes out comes here.
+            page.route(out + "/**", lambda route: (asked.append(route.request.url), route.abort()))
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.click("#toggle-right-btn")
+            page.click("#panel-tab-files")
+            view = page.locator("#files-view")
+            for name in pages:
+                view.locator(".file-row", has_text=name).click()
+                frame = view.locator("iframe")
+                expect(frame).to_have_attribute("sandbox", "")
+                note = view.locator(".file-note")
+                if name in ("hostile.html", "press.html"):
+                    expect(note).to_contain_text("do not run here")
+                    box, bar = note.bounding_box(), view.bounding_box()
+                    assert box["x"] >= bar["x"] and box["x"] + box["width"] <= bar["x"] + bar["width"] + 1, (width, box, bar)
+                    assert note.evaluate("n => n.scrollWidth <= n.clientWidth")
+                else:
+                    expect(note).to_have_count(0)
+                if name == "hostile.html":
+                    inside = view.frame_locator("iframe")
+                    expect(inside.locator("h1")).to_have_css("color", "rgb(1, 2, 3)")
+                    page.wait_for_timeout(700)
+                if name == "press.html":
+                    # The source has no such page beside it.
+                    view.get_by_role("button", name="Edit").click()
+                    expect(note).to_have_count(0)
+                    view.get_by_role("button", name="Done").click()
+                    expect(note).to_have_count(1)
+                view.get_by_label("All files").click()
+            assert page.evaluate("said") == []
+            page.close()
+        browser.close()
+    door.close()
+    run_files[:] = files
+    open_files.clear()
+    open_files.update(kept)
+    forget_requests()
+    assert not calls and not asked, (calls, asked)
+    assert not problems, problems
 
 
 def test_a_row_with_a_long_button_can_be_read():
