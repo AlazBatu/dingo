@@ -275,7 +275,11 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
             Ok(("stop_subagent", args.clone()))
         }
         "list_workflows" if fields.is_empty() => Ok(("list_workflows", json!({}))),
-        "run_workflow" if fields.keys().all(|k| matches!(k.as_str(), "name" | "task")) => {
+        "run_workflow"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "name" | "task" | "models")) =>
+        {
             let task = args["task"].as_str().unwrap_or_default();
             if task.trim().is_empty() {
                 return Err("missing task".into());
@@ -729,13 +733,24 @@ mod tests {
         alpha.actor = crate::actor::ActorContext::alpha();
         let listed = answer(&alpha, "list_workflows", &json!({})).unwrap();
         assert!(listed.contains("council"), "{listed}");
-        let err = answer(&alpha, "create_workflow", &keep).unwrap_err();
+        let mut hunter = alpha.clone();
+        hunter.actor = crate::actor::ActorContext::child_of(&alpha.actor);
+        let err = answer(&hunter, "create_workflow", &keep).unwrap_err();
         assert!(err.contains("Admin"), "{err}");
-        let err = answer(&ctx, "create_workflow", &with_model).unwrap_err();
-        assert!(err.contains("denied by user"), "a model costs money: {err}");
+        for ctx in [&alpha, &ctx] {
+            let err = answer(ctx, "create_workflow", &with_model).unwrap_err();
+            assert!(err.contains("denied by user"), "{err}");
+        }
         assert!(!saved.exists());
-        answer(&ctx, "create_workflow", &keep).unwrap();
+        let mut yes = alpha.clone();
+        yes.approval_handler = Some(Arc::new(|_| true));
+        answer(&yes, "create_workflow", &with_model).unwrap();
         assert!(saved.exists());
+
+        // Models cost money, so the user is asked about those of one start as well.
+        let named = json!({"name":"council","task":"look","models":["gpt-6.3-astra"]});
+        let err = answer(&alpha, "run_workflow", &named).unwrap_err();
+        assert!(err.contains("denied by user"), "{err}");
 
         let run = json!({"name":"mine","task":"look"});
         alpha.permission_policy.mode = PermissionMode::Ask;

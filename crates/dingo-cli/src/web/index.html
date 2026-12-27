@@ -2631,8 +2631,8 @@
       shell: 'run', bash: 'run', run_command: 'run', execute: 'run', exec: 'run', exec_command: 'run', project_tests: 'run',
       webfetch: 'web', web_fetch: 'web', websearch: 'web', web_search: 'web', search_web: 'web', fetch: 'web',
       browser: 'browse', browser_navigate: 'browse', browser_click: 'browse', browser_type: 'browse', browser_snapshot: 'browse',
-      spawn_subagent: 'spawn', wait_subagent: 'wait', read_subagent: 'wait', read_run_logs: 'wait',
-      mcp_list_tools: 'lookup', find_tools: 'lookup'
+      spawn_subagent: 'spawn', run_workflow: 'spawn', wait_subagent: 'wait', read_subagent: 'wait', read_run_logs: 'wait',
+      mcp_list_tools: 'lookup', find_tools: 'lookup', list_workflows: 'lookup'
     };
     function toolKind(name) { return TOOL_KINDS[String(name || '').toLowerCase().replace(/^mcp__.*__/, '')] || 'other'; }
     /* OpenCode runs some tools from a small script. The row names what the script
@@ -7568,7 +7568,7 @@
         }
         state.eventsLoading = false;
         state.eventsLoadError = null;
-        var key = [runId, (getRun(runId) || {}).status, state.runs.filter(function (r) { return r.parent_run_id === runId; }).map(function(r){return r.id + r.status;}).join(',')].join(':');
+        var key = [runId, (getRun(runId) || {}).status, state.runs.filter(function (r) { return r.parent_run_id === runId; }).map(crewSign).join(',')].join(':');
         if (!reset && !evs.length && state.timelineKey === key) return;
         state.timelineKey = null;
         showTarget();
@@ -7946,6 +7946,8 @@
       return next;
     }
 
+    function crewSign(run) { return run.id + ':' + run.status + (run.workflow ? ':' + run.workflow.id + run.workflow.status : ''); }
+    function stepName(run) { return run.workflow.step.replace(/_/g, ' '); }
     function crewRow(run) {
       var row = el('button', 'crew-row');
       row.type = 'button';
@@ -7953,22 +7955,29 @@
       row.title = 'Open the conversation with ' + runName(run);
       var who = el('span', 'cut');
       var route = run.routing || {};
-      who.append(el('strong', '', runName(run)), el('small', '', packRoleLabel(run.role) + ', ' + modelLabel(route.provider || run.provider, route.model)), el('span', 'task', taskSummary(run)));
+      who.append(el('strong', '', runName(run)), el('small', '', (run.workflow ? 'step ' + stepName(run) + ', ' : '') + packRoleLabel(run.role) + ', ' + modelLabel(route.provider || run.provider, route.model)), el('span', 'task', taskSummary(run)));
       row.append(runAvatar(run, 28), who, stateNode(run));
       row.addEventListener('click', function () { openAgent(run.id); });
       return row;
     }
     /* Agents this session started, where it started them. */
     function buildCrew(runs, keyPrefix) {
-      var active = runs.some(function (r) { return ACTIVE_STATUSES[r.status]; });
-      var node = foldRow('delegation', keyPrefix + 'c' + runs[0].id, {
-        icon: 'flow', busy: active, label: 'Delegated to ' + (runs.length === 1 ? runName(runs[0]) : runs.length + ' agents')
+      var active = runs.some(function (r) { return ACTIVE_STATUSES[r.status]; }), flow = runs[0].workflow;
+      var label = 'Delegated to ' + (runs.length === 1 ? runName(runs[0]) : runs.length + ' agents');
+      if (flow) {
+        active = flow.status === 'running';
+        var ended = runs.filter(function (r) { return r.status === 'completed' || r.status === 'ready_for_merge'; }).length;
+        label = 'Workflow ' + flow.name + (active ? ', ' + ended + ' of ' + plural(flow.steps, 'step') + ' done' : flow.status === 'completed' ? ' finished, ' + plural(flow.steps, 'step') : flow.status === 'cancelled' ? ' stopped' : ' failed');
+      }
+      var node = foldRow(flow ? 'delegation workflow' : 'delegation', keyPrefix + 'c' + runs[0].id, {
+        icon: 'flow', busy: active, err: !!flow && flow.status === 'failed', label: label
       }, function (box) {
         var crew = el('div', 'crew');
         runs.forEach(function (run) {
           crew.append(crewRow(run));
         });
         box.append(crew);
+        if (flow && keyPrefix === 'timeline:') box.append(plainButton('quiet-btn', 'Show on the map', function () { setActiveTab('map'); }));
       }, active);
       return node;
     }
@@ -9246,7 +9255,7 @@
         container.id, filter, events.length, last, gap,
         cur ? cur.id : '', cur ? cur.status : '', cur ? (cur.updated_at_ms || 0) : '',
         cur ? String(cur.prompt || '').length : 0,
-        children.map(function (r) { return r.id + ':' + r.status; }).join(',')
+        children.map(crewSign).join(','), cur && cur.workflow ? cur.workflow.id : ''
       ].join('~');
     }
 
@@ -9305,6 +9314,11 @@
       if (hasPrompt && filter !== 'tools' && filter !== 'errors') {
         units.push(userUnit('prompt', cur.prompt, cur.created_at_ms, 'prompt', messageTarget(1, -1)));
       }
+      if (cur && cur.workflow && filter === 'all') {
+        units.push({ key: 'workflow', sig: cur.workflow.id, build: function () {
+          return el('div', 'tl-meta', 'Step “' + stepName(cur) + '” of the ' + cur.workflow.name + ' workflow');
+        } });
+      }
 
       /* Normalize: coalesce text and thinking, pair tool calls with their results,
          and slot started agents in at the moment they were created. */
@@ -9316,11 +9330,16 @@
       var firstAt = events.length ? events[0].created_at_ms || 0 : 0;
       var waiting = childRuns.filter(function (r) { return !(main && state.eventsTruncated && r.created_at_ms < firstAt); })
         .sort(function (a, b) { return a.created_at_ms - b.created_at_ms; });
+      var workflowCrews = {};
       function placeAgents(until) {
         while (waiting.length && waiting[0].created_at_ms <= until) {
-          var run = waiting.shift(), prev = items[items.length - 1];
-          if (prev && prev.kind === 'crew') prev.runs.push(run);
-          else items.push({ kind: 'crew', runs: [run] });
+          var run = waiting.shift(), prev = items[items.length - 1], flow = run.workflow;
+          if (flow && workflowCrews[flow.id]) workflowCrews[flow.id].runs.push(run);
+          else if (!flow && prev && prev.kind === 'crew' && !prev.runs[0].workflow) prev.runs.push(run);
+          else {
+            items.push({ kind: 'crew', runs: [run] });
+            if (flow) workflowCrews[flow.id] = items[items.length - 1];
+          }
         }
       }
       var clock = cur ? cur.created_at_ms : 0;
@@ -9564,7 +9583,7 @@
           if (filter !== 'all') return;
           inTurn('', 'c' + b.runs[0].id, {
             key: 'c' + b.runs[0].id,
-            sig: b.runs.map(function (r) { return r.id + r.status; }).join(','),
+            sig: b.runs.map(crewSign).join(','),
             build: function () { return buildCrew(b.runs, keyPrefix); }
           }, b.runs[0].created_at_ms);
           return;
@@ -9675,6 +9694,11 @@
         var summary = done[3].replace(/^Run: .*\n/m, '').replace(/^Role: .*\n/m, '').replace(/^Summary:\s*/m, '').replace(/\n?Review its result with read_subagent[\s\S]*$/, '').trim();
         var bad = done[2] === 'failed' || done[2] === 'cancelled';
         return { icon: bad ? 'close' : 'check', bad: done[2] === 'failed', label: done[1] + (done[2] === 'failed' ? ' failed' : done[2] === 'cancelled' ? ' stopped' : ' finished'), text: summary || 'No summary' };
+      }
+      var flow = /^\[workflow notification\] Workflow (.+?) \([0-9a-f-]+\): (\w+)\.\s*([\s\S]*)$/.exec(text);
+      if (flow) {
+        var result = flow[3].replace(/\n+Continue the task with this result\.[\s\S]*$/, '').trim(), at = result.search(/^Result of /m);
+        return { icon: flow[2] === 'completed' ? 'check' : 'close', bad: flow[2] === 'failed', label: 'Workflow ' + flow[1] + (flow[2] === 'completed' ? ' finished' : flow[2] === 'cancelled' ? ' stopped' : ' failed'), text: (at < 0 ? result : result.slice(at).replace(/^Result of .*\n/, '')) || 'No result' };
       }
       var warning = /^\[warning\]\s*([\s\S]+)$/i.exec(text);
       if (!warning) return null;

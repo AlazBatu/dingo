@@ -1170,7 +1170,16 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             let task = input.get("task").and_then(Value::as_str).unwrap_or("");
-            format!("{wf}: {task}")
+            match input["models"]
+                .as_array()
+                .filter(|models| !models.is_empty())
+            {
+                Some(models) => {
+                    let models: Vec<&str> = models.iter().filter_map(Value::as_str).collect();
+                    format!("{wf} on {}: {task}", models.join(", "))
+                }
+                None => format!("{wf}: {task}"),
+            }
         }
         "todo_write" => {
             let count = input
@@ -2655,10 +2664,7 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
     {
         return EffectClass::ExternalWrite;
     }
-    let names_model = |step: &Value| !step["model"].is_null();
-    if tool_name == "create_workflow"
-        && (input["steps"].as_array()).is_some_and(|steps| steps.iter().any(names_model))
-    {
+    if tool_name == "run_workflow" && !input["models"].is_null() {
         return EffectClass::ExternalWrite;
     }
     match tool_name {
@@ -2680,10 +2686,12 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
         "create_role" | "learn_skill" => EffectClass::Admin,
         // External side-effecting services: always ask.
         "mcp_call_tool" | "auto_merge" | "start_session" => EffectClass::ExternalWrite,
+        // Later runs do what it says, with the models it names.
+        "create_workflow" => EffectClass::ExternalWrite,
         // Core orchestration writes (store/.dingo internal writes) remain local writes.
         "post_board" | "send_bot_message" | "respond_request" | "todo_write" | "memory_save"
-        | "create_routine" | "save_bot" | "create_workflow" | "spawn_subagent"
-        | "message_subagent" | "stop_subagent" | "run_workflow" => EffectClass::LocalWrite,
+        | "create_routine" | "save_bot" | "spawn_subagent" | "message_subagent"
+        | "stop_subagent" | "run_workflow" => EffectClass::LocalWrite,
         _ => EffectClass::Admin, // unknown tool: fail closed
     }
 }
@@ -3593,7 +3601,9 @@ pub fn actor_tool_denial(
             }
         }
     }
-    if tool_name == "create_workflow" && !actor.has(Capability::Admin) {
+    // Alpha may, and the user is asked.
+    let is_alpha = actor.lead && actor.bot_id.as_deref() == Some("alpha");
+    if tool_name == "create_workflow" && !is_alpha && !actor.has(Capability::Admin) {
         return Some(
             "tool 'create_workflow' writes .dingo/workflows, a protected control path that requires Admin capability"
                 .to_owned(),

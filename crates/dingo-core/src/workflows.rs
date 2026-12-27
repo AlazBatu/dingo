@@ -430,9 +430,87 @@ fn parse_provider_spec(raw: &str) -> Option<(ProviderId, Option<String>)> {
     Some((kind, model))
 }
 
-/// Distributes `council` seats (`a`/`b`/`c` and `vote_a`/`vote_b`/`vote_c`) across distinct
-/// configured backends when the step has no explicit `provider` override, honoring role routing
-/// overrides (for example persisted `role-routing.json` entries) and role markdown files.
+/// Distributes the seats of `council` (`a`/`b`/`c` and `vote_a`/`vote_b`/`vote_c`) over what the
+/// user has configured, honoring role routing overrides (for example persisted
+/// `role-routing.json` entries) and role markdown files: every provider once, then further
+/// models of a provider, so that the seats differ as long as there is something to choose from.
+fn council_seat(
+    spec_name: &str,
+    step: &WorkflowStep,
+    config: &ProjectConfig,
+    project_root: &Path,
+    role_overrides: &HashMap<String, RoleModelConfig>,
+) -> Option<(ProviderId, Option<String>)> {
+    if spec_name != "council" || step.provider.is_some() {
+        return None;
+    }
+    let seat_idx = COUNCIL_SEATS
+        .iter()
+        .position(|seat| step.id.strip_prefix("vote_").unwrap_or(&step.id) == *seat)?;
+    let of_role =
+        |name: &str| resolve_role_with_overrides(config, project_root, role_overrides, name);
+    let mut role_names: std::collections::BTreeSet<String> = config.roles.keys().cloned().collect();
+    role_names.extend(role_overrides.keys().map(|k| k.to_ascii_lowercase()));
+    let configured: Vec<_> = role_names.iter().map(|name| of_role(name)).collect();
+
+    let mut pool = vec![of_role("scout")];
+    let defaults = [config.defaults.provider(), config.defaults.watchdog()];
+    let others = defaults.into_iter().map(|provider| (provider, None));
+    for choice in others.chain(configured.iter().cloned()) {
+        if pool.iter().all(|(provider, _)| *provider != choice.0) {
+            pool.push(choice);
+        }
+    }
+    for choice in configured {
+        if choice.1.is_some() && !pool.contains(&choice) {
+            pool.push(choice);
+        }
+    }
+    (pool.len() > 1).then(|| pool.swap_remove(seat_idx % pool.len()))
+}
+
+const COUNCIL_SEATS: [&str; 3] = ["a", "b", "c"];
+
+/// Gives the steps that run side by side the `models` somebody named, in their order and from the
+/// start again when there are more steps. A step on its own, such as the last one that joins the
+/// results, keeps the model of its role.
+pub(crate) fn name_models(spec: &mut WorkflowSpec, models: &[String]) -> Result<(), String> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    let waves = topological_waves(&spec.steps).map_err(|e| e.to_string())?;
+    let widest = waves.iter().map(Vec::len).max().unwrap_or(0);
+    if widest < 2 {
+        return Err(format!(
+            "no steps of '{}' run side by side, so it cannot ask several models. `council` does.",
+            spec.name
+        ));
+    }
+    if models.len() > widest {
+        return Err(format!(
+            "'{}' asks at most {widest} models, and {} were named",
+            spec.name,
+            models.len()
+        ));
+    }
+    let mut chosen: HashMap<String, String> = HashMap::new();
+    for wave in waves.iter().filter(|wave| wave.len() > 1) {
+        // A wave has no order of its own, and `vote_a` belongs to `a`.
+        let in_order = spec.steps.iter().filter(|step| wave.contains(step));
+        for (step, model) in in_order.zip(models.iter().cycle()) {
+            chosen.insert(step.id.clone(), model.clone());
+        }
+    }
+    for step in &mut spec.steps {
+        if let Some(model) = chosen.get(&step.id) {
+            step.provider = None;
+            step.model = Some(model.clone());
+        }
+    }
+    Ok(())
+}
+
+/// The provider of a `council` seat, or the one the step itself names.
 pub fn resolve_council_step_provider_with_routing(
     spec_name: &str,
     step: &WorkflowStep,
@@ -440,36 +518,9 @@ pub fn resolve_council_step_provider_with_routing(
     project_root: &Path,
     role_overrides: &HashMap<String, RoleModelConfig>,
 ) -> Option<ProviderId> {
-    if step.provider.is_some() {
-        return step.provider;
-    }
-    if spec_name != "council" {
-        return None;
-    }
-    let seat_idx = match step.id.as_str() {
-        "a" | "vote_a" => 0,
-        "b" | "vote_b" => 1,
-        "c" | "vote_c" => 2,
-        _ => return None,
-    };
-    let mut pool: Vec<ProviderId> = Vec::new();
-    let mut push_unique = |kind: ProviderId| {
-        if !pool.contains(&kind) {
-            pool.push(kind);
-        }
-    };
-    push_unique(resolve_role_with_overrides(config, project_root, role_overrides, "scout").0);
-    push_unique(config.defaults.provider());
-    push_unique(config.defaults.watchdog());
-    let mut role_names: std::collections::BTreeSet<String> = config.roles.keys().cloned().collect();
-    role_names.extend(role_overrides.keys().map(|k| k.to_ascii_lowercase()));
-    for name in role_names {
-        push_unique(resolve_role_with_overrides(config, project_root, role_overrides, &name).0);
-    }
-    if pool.len() <= 1 {
-        return None;
-    }
-    Some(pool[seat_idx % pool.len()])
+    let seat = || council_seat(spec_name, step, config, project_root, role_overrides);
+    step.provider
+        .or_else(|| seat().map(|(provider, _)| provider))
 }
 
 /// Backwards-compatible council resolver for callers without project/override context.
@@ -512,19 +563,9 @@ pub fn resolve_workflow_step_provider(
             (explicit == role_provider).then_some(role_model).flatten(),
         );
     }
-    if let Some(seat_provider) = resolve_council_step_provider_with_routing(
-        spec_name,
-        step,
-        config,
-        project_root,
-        role_overrides,
-    ) {
-        return (
-            seat_provider,
-            (seat_provider == role_provider)
-                .then_some(role_model)
-                .flatten(),
-        );
+    let seat = council_seat(spec_name, step, config, project_root, role_overrides);
+    if let Some(seat) = seat {
+        return seat;
     }
     (role_provider, role_model)
 }
@@ -716,6 +757,22 @@ fn preflight_with_routes(
         }
     }
 
+    if spec.name == "council" {
+        let views: Vec<_> = COUNCIL_SEATS
+            .iter()
+            .filter_map(|id| seats.iter().find(|seat| seat.step_id == *id))
+            .map(|seat| (seat.provider, seat.model.as_deref()))
+            .collect();
+        let differ: std::collections::HashSet<_> = views.iter().collect();
+        if differ.len() < views.len() {
+            warnings.push(format!(
+                "Only {} of the {} proposals come from different models, because the roles use no others.",
+                differ.len(),
+                views.len()
+            ));
+        }
+    }
+
     let runnable = seats
         .iter()
         .any(|seat| seat.action != WorkflowSeatAction::Skip);
@@ -733,6 +790,16 @@ pub fn preflight_workflow_live(
     data_dir: &Path,
     workflow_name: Option<&str>,
 ) -> Result<WorkflowPreflight, WorkflowError> {
+    preflight_with_models_live(project_root, data_dir, workflow_name, &[])
+}
+
+/// [`preflight_workflow_live`] for a start with [named models](name_models).
+pub(crate) fn preflight_with_models_live(
+    project_root: &Path,
+    data_dir: &Path,
+    workflow_name: Option<&str>,
+    models: &[String],
+) -> Result<WorkflowPreflight, WorkflowError> {
     let config = ProjectConfig::load_from_dir(project_root)
         .map_err(|e| WorkflowError::ExecutionFailed(e.to_string()))?
         .unwrap_or_default();
@@ -741,8 +808,9 @@ pub fn preflight_workflow_live(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config.default_workflow_name())
         .to_owned();
-    let spec = load_workflow(project_root, &resolved_name)
+    let mut spec = load_workflow(project_root, &resolved_name)
         .ok_or_else(|| WorkflowError::NotFound(resolved_name.clone()))?;
+    name_models(&mut spec, models).map_err(WorkflowError::InvalidStep)?;
     let role_overrides = load_persisted_role_overrides(data_dir);
     preflight_with_profiles(&config, project_root, &spec, &role_overrides, data_dir)
 }
@@ -3645,6 +3713,101 @@ mod tests {
             resolve_council_step_provider("council", &pinned, &cfg),
             Some(ProviderId::AGY)
         );
+    }
+
+    fn council() -> WorkflowSpec {
+        let mut all = builtin_workflows().into_iter();
+        all.find(|spec| spec.name == "council").expect("council")
+    }
+
+    #[test]
+    fn named_models_sit_side_by_side_and_the_last_step_keeps_its_role() {
+        let names = |models: &[&str]| models.iter().map(|m| (*m).to_owned()).collect::<Vec<_>>();
+        let cfg = ProjectConfig::default();
+        let mut spec = council();
+        name_models(
+            &mut spec,
+            &names(&["gemini-4-neon-high", "gpt-6.3-astra", "claude-opus-5-6"]),
+        )
+        .unwrap();
+        let seats: Vec<_> = spec
+            .steps
+            .iter()
+            .map(|step| {
+                resolve_workflow_step_provider(
+                    "council",
+                    step,
+                    &cfg,
+                    Path::new("."),
+                    &HashMap::new(),
+                )
+            })
+            .collect();
+        let expected = [
+            (ProviderId::AGY, "gemini-4-neon-high"),
+            (ProviderId::CODEX, "gpt-6.3-astra"),
+            (ProviderId::CLAUDE, "claude-opus-5-6"),
+        ];
+        for (at, (provider, model)) in expected.iter().chain(&expected).enumerate() {
+            assert_eq!(seats[at], (*provider, Some((*model).to_owned())), "{at}");
+        }
+        assert!(spec.steps[6].model.is_none(), "the synthesis");
+
+        let mut spec = council();
+        name_models(&mut spec, &names(&["one", "two"])).unwrap();
+        let used: Vec<_> = spec
+            .steps
+            .iter()
+            .filter_map(|step| step.model.as_deref())
+            .collect();
+        assert_eq!(used, ["one", "two", "one", "one", "two", "one"]);
+
+        assert!(name_models(&mut council(), &names(&["a", "b", "c", "d"]))
+            .unwrap_err()
+            .contains("at most 3"));
+        let mut egm = builtin_workflows().remove(0);
+        assert!(name_models(&mut egm, &names(&["a"]))
+            .unwrap_err()
+            .contains("side by side"));
+        assert!(name_models(&mut egm, &[]).is_ok());
+    }
+
+    #[test]
+    fn council_takes_other_models_of_one_provider_and_says_when_there_are_too_few() {
+        let route = |model: &str| RoleModelConfig {
+            provider: Some(ProviderId::CLAUDE),
+            model: Some(model.to_owned()),
+            effort: None,
+        };
+        let mut cfg = ProjectConfig::default();
+        cfg.defaults.provider = Some(ProviderId::CLAUDE);
+        cfg.defaults.watchdog = Some(ProviderId::CLAUDE);
+        let ready = |kind, _: Option<&str>| ProviderAuthState::available(kind, "ready");
+        let plan = |overrides: &HashMap<String, RoleModelConfig>| {
+            let plan =
+                preflight_with_routes(&cfg, Path::new("."), &council(), overrides, &ready).unwrap();
+            let models: Vec<_> = plan
+                .seats
+                .iter()
+                .map(|seat| seat.model.clone().unwrap())
+                .collect();
+            (models, plan.warnings)
+        };
+        let mut overrides = HashMap::from([
+            ("scout".to_owned(), route("sonnet")),
+            ("hunter".to_owned(), route("opus")),
+            ("watchdog".to_owned(), route("opus")),
+        ]);
+        let (models, warnings) = plan(&overrides);
+        assert_eq!(
+            models[..6],
+            ["sonnet", "opus", "sonnet", "sonnet", "opus", "sonnet"]
+        );
+        assert!(warnings[0].contains("Only 2 of the 3"), "{warnings:?}");
+        overrides.insert("watchdog".to_owned(), route("haiku"));
+        let (models, warnings) = plan(&overrides);
+        assert_eq!(models[..3], ["sonnet", "opus", "haiku"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
