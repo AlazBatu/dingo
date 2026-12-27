@@ -1087,7 +1087,7 @@ mod tests {
     fn run_event() -> NotificationEvent {
         NotificationEvent::RunCompleted {
             run_id: "run-42".to_owned(),
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             status: "completed".to_owned(),
             summary: "All tests passed.".to_owned(),
         }
@@ -1377,7 +1377,7 @@ webhook_env = "CUSTOM_DISCORD_HOOK"
     fn discord_payload_is_truncated_below_content_limit() {
         let event = NotificationEvent::RunCompleted {
             run_id: "run".to_owned(),
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             status: "failed".to_owned(),
             summary: "x".repeat(5_000),
         };

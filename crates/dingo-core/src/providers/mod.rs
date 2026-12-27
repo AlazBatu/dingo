@@ -402,10 +402,10 @@ mod tests {
         assert!("was-here-once".parse::<ProviderId>().is_err());
         assert_eq!(ProviderId::stored("codex"), ProviderId::CODEX);
         // The choices for the other roles stay.
-        let routes = r#"{"hunter":{"worker":"was-here-once"},"scout":{"worker":"codex"}}"#;
+        let routes = r#"{"hunter":{"provider":"was-here-once"},"scout":{"provider":"codex"}}"#;
         type Routes = BTreeMap<String, crate::config::RoleModelConfig>;
         let routes: Routes = serde_json::from_str(routes).unwrap();
-        assert_eq!(routes["hunter"].worker, Some(gone));
-        assert_eq!(routes["scout"].worker, Some(ProviderId::CODEX));
+        assert_eq!(routes["hunter"].provider, Some(gone));
+        assert_eq!(routes["scout"].provider, Some(ProviderId::CODEX));
     }
 }

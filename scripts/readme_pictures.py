@@ -47,12 +47,12 @@ NOW = at(22, 21, 9)
 # ---- Sessions ---------------------------------------------------------------
 
 
-def run(run_id, name, prompt, status, role, worker, model, tokens, context_pct,
+def run(run_id, name, prompt, status, role, provider, model, tokens, context_pct,
         parent=None, cost=0.2, project=PROJECT):
     row = ui.session("X", prompt, status, parent)
     row.update(
-        id=run_id, name=name, role=role, worker=worker, project_root=project,
-        branch=f"dingo/{run_id}", routing=dict(worker=worker, model=model, effort="high"),
+        id=run_id, name=name, role=role, provider=provider, project_root=project,
+        branch=f"dingo/{run_id}", routing=dict(provider=provider, model=model, effort="high"),
         created_at_ms=NOW - 180_000, updated_at_ms=NOW, cost_usd=cost,
         tokens={"in": tokens * 88 // 100, "out": tokens - tokens * 88 // 100},
         context=dict(used=context_pct * 2000, window=200_000),

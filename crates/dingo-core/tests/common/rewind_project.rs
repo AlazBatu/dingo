@@ -60,7 +60,7 @@ impl Project {
         }
     }
 
-    /// Starts a run in `dir`. `alpha` works in the checkout itself, `worker` in a worktree.
+    /// Starts a run in `dir`. `alpha` works in the checkout itself, `provider` in a worktree.
     pub fn start(
         &self,
         dir: &Path,
@@ -75,15 +75,15 @@ impl Project {
             parent_run_id: parent.map(str::to_owned),
             role_name: role.to_owned(),
             prompt: "work".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
@@ -96,14 +96,14 @@ impl Project {
         let options = ContinueOptions {
             data_dir: self.data.clone(),
             follow_up_prompt: prompt.to_owned(),
-            reviewer: None,
+            watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,

@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_wrapped_line_is_copied_as_one_line() {
         let rows = [
-            ("The worker took a job off", false),
+            ("The provider took a job off", false),
             ("the queue before it sent it.", true),
             ("", false),
             ("• next", false),
@@ -317,7 +317,7 @@ mod tests {
             to: place(3, 80),
             dragging: false,
         };
-        let text = "worker took a job off the queue before it sent it.\n\n• next";
+        let text = "provider took a job off the queue before it sent it.\n\n• next";
         assert_eq!(selected_text(&selection, row_at), text);
         // Dragging upwards selects the same.
         std::mem::swap(&mut selection.from, &mut selection.to);

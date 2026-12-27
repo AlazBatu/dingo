@@ -572,8 +572,8 @@ fn status_spans(state: &mut AttachState, selected: Option<&str>) -> Spans {
     match &run {
         Some(run) => {
             let route = run.routing.clone().unwrap_or_default();
-            let worker = route.worker.unwrap_or(run.worker);
-            parts.push(route.model.unwrap_or_else(|| worker.to_string()));
+            let provider = route.provider.unwrap_or(run.provider);
+            parts.push(route.model.unwrap_or_else(|| provider.to_string()));
             parts.extend(route.effort.map(|effort| effort.as_str().to_owned()));
         }
         None => {

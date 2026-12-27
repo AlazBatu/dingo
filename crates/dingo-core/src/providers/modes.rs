@@ -168,6 +168,12 @@ pub(crate) fn for_run(ctx: &ToolRunContext, cli: ProviderId) -> Mode {
     }
 }
 
+/// `ctx` with the user's choice for `cli` applied to the tools that Dingo itself gives it.
+pub(crate) fn with_choice(mut ctx: ToolRunContext, cli: ProviderId) -> ToolRunContext {
+    ctx.permission_policy.never_asks = for_run(&ctx, cli) == Mode::Full;
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -426,15 +426,15 @@ fn run_turn(
         parent_run_id: None,
         role_name: role.to_owned(),
         prompt: "work".to_owned(),
-        worker: ProviderId::OPENCODE,
-        reviewer: None,
+        provider: ProviderId::OPENCODE,
+        watchdog: None,
         merge_policy,
         isolated_worktree: false,
         max_retries: 0,
         max_tool_calls: 80,
         verify: Default::default(),
         role_instructions: None,
-        reviewer_instructions: None,
+        watchdog_instructions: None,
         cancel_flag: Some(cancel.clone()),
         permission_policy: Default::default(),
         approval_handler: None,
@@ -458,7 +458,7 @@ fn an_edit_after_the_run_shows_its_end_is_the_users() {
         ("alpha", RunStatus::Completed),
         ("alpha", RunStatus::Failed),
         ("alpha", RunStatus::Cancelled),
-        ("worker", RunStatus::ReadyForMerge),
+        ("hunter", RunStatus::ReadyForMerge),
     ] {
         let project = project();
         let place = std::sync::Mutex::new(PathBuf::new());
@@ -494,9 +494,9 @@ fn an_edit_after_the_run_shows_its_end_is_the_users() {
 fn what_an_on_finish_hook_writes_belongs_to_the_turn() {
     for (role, policy) in [
         ("alpha", MergePolicy::ManualApproval),
-        ("worker", MergePolicy::ManualApproval),
+        ("hunter", MergePolicy::ManualApproval),
         // The checkout is dirty, so the merge fails after the run was ready for it.
-        ("worker", MergePolicy::AutoMerge),
+        ("hunter", MergePolicy::AutoMerge),
     ] {
         let project = project();
         let script = "printf 'formatted\\n' > app.txt\nprintf 'report\\n' > report.txt\n";
@@ -757,7 +757,7 @@ fn a_turn_of_every_kind(project: &Project) -> (RunRecord, PathBuf) {
     write(&project.repo, "file-to-be/one.txt", "one\r\n");
     write(&project.repo, "gone.txt", "gone\n");
     commit_all(&project.repo, "files");
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "app.txt", "agent\n");
         write(dir, "packages/app/lib.txt", "agent\n");
         fs::remove_file(dir.join("gone.txt")).expect("remove");

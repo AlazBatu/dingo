@@ -242,8 +242,8 @@ pub(crate) struct AttachState {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) preferred_run_id: Option<String>,
     pub(crate) effort: Option<dingo_core::config::EffortLevel>,
-    pub(crate) default_worker: ProviderId,
-    pub(crate) worker_override: Option<ProviderId>,
+    pub(crate) default_provider: ProviderId,
+    pub(crate) provider_override: Option<ProviderId>,
     pub(crate) role_models: HashMap<String, (Option<ProviderId>, Option<String>)>,
     pub(crate) slash_selected_idx: usize,
     pub(crate) slash_dismissed: bool,
@@ -379,7 +379,7 @@ pub(crate) struct AttachState {
 }
 
 impl AttachState {
-    pub(crate) fn new(project_root: PathBuf, default_worker: ProviderId) -> Self {
+    pub(crate) fn new(project_root: PathBuf, default_provider: ProviderId) -> Self {
         let skills = discover_skills(&project_root);
         let context_window_tokens = ProjectConfig::load_from_dir(&project_root)
             .ok()
@@ -392,8 +392,8 @@ impl AttachState {
             data_dir: None,
             preferred_run_id: None,
             effort: None,
-            default_worker,
-            worker_override: None,
+            default_provider,
+            provider_override: None,
             role_models: HashMap::new(),
             slash_selected_idx: 0,
             slash_dismissed: false,
@@ -948,15 +948,15 @@ impl AttachState {
 
     /// Backend and model the next new Alpha session will use.
     pub(crate) fn new_session_target_label(&self) -> String {
-        let (worker, model) = self
+        let (provider, model) = self
             .role_models
             .get("alpha")
             .cloned()
             .unwrap_or((None, None));
-        let worker = worker.unwrap_or(self.default_worker);
+        let provider = provider.unwrap_or(self.default_provider);
         match model {
-            Some(model) => format!("{worker}/{model}"),
-            None => worker.to_string(),
+            Some(model) => format!("{provider}/{model}"),
+            None => provider.to_string(),
         }
     }
 
@@ -1372,19 +1372,19 @@ impl AttachState {
             }
             ServerMessage::RoleModelChanged {
                 role,
-                worker,
+                provider,
                 model,
             } => {
                 let role_key = dingo_core::role_id_for_name(&role).to_ascii_lowercase();
                 self.role_models
-                    .insert(role_key.clone(), (worker, model.clone()));
+                    .insert(role_key.clone(), (provider, model.clone()));
                 if role_key == "alpha" {
-                    if let Some(w) = worker {
-                        self.default_worker = w;
-                        self.worker_override = None;
+                    if let Some(w) = provider {
+                        self.default_provider = w;
+                        self.provider_override = None;
                     }
                 }
-                let w = worker
+                let w = provider
                     .map(|k| k.to_string())
                     .unwrap_or_else(|| "default".to_owned());
                 let m = model.as_deref().unwrap_or("default");
@@ -1664,8 +1664,8 @@ impl AttachState {
             RunProgress::RunStarted {
                 parent_run_id,
                 role_name,
-                worker,
-                reviewer,
+                provider,
+                watchdog,
                 prompt,
                 name,
                 ..
@@ -1696,8 +1696,8 @@ impl AttachState {
                         parent_run_id: parent_run_id.clone(),
                         role_name: role_name.clone(),
                         prompt: prompt.clone(),
-                        worker: *worker,
-                        reviewer: *reviewer,
+                        provider: *provider,
+                        watchdog: *watchdog,
                         status: RunStatus::Running,
                         merge_policy: dingo_core::workspace::MergePolicy::ManualApproval,
                         input_tokens: 0,
@@ -1734,13 +1734,13 @@ impl AttachState {
                     self.sync_draft_key();
                 } else {
                     if let Some(run) = self.all_runs.iter_mut().find(|r| r.id == run_id) {
-                        run.worker = *worker;
-                        run.reviewer = *reviewer;
+                        run.provider = *provider;
+                        run.watchdog = *watchdog;
                         run.status = RunStatus::Running;
                     }
                     if let Some(run) = self.runs.iter_mut().find(|r| r.id == run_id) {
-                        run.worker = *worker;
-                        run.reviewer = *reviewer;
+                        run.provider = *provider;
+                        run.watchdog = *watchdog;
                         run.status = RunStatus::Running;
                     }
                 }

@@ -302,7 +302,7 @@ pub fn prepare_issue_draft(title: &str, summary: &str, diagnostics: &str) -> Con
 /// Builds a pull-request draft from the current branch of `repo_root`.
 ///
 /// The body records the branch, commits, changed files, and diff stat so a
-/// reviewer can judge the change without opening the terminal. No network call
+/// Watchdog can judge the change without opening the terminal. No network call
 /// is made and nothing is pushed.
 pub fn prepare_pr_draft(repo_root: &Path) -> Result<ContributeDraft, String> {
     git_capture(repo_root, &["rev-parse", "--is-inside-work-tree"])

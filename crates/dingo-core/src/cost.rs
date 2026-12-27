@@ -2,7 +2,7 @@
 //!
 //! Converts persisted [`RunRecord`] token counters (`input_tokens`, `output_tokens`,
 //! `cache_read_tokens`, `cache_write_tokens`) into estimated USD costs, then aggregates
-//! runs by project, model, agent role, and worker backend. [`crate::model_catalog`] prices
+//! runs by project, model, agent role, and provider backend. [`crate::model_catalog`] prices
 //! the models it knows; the table here covers other names by family, then by [`ProviderId`].
 
 use std::collections::HashMap;
@@ -374,27 +374,27 @@ pub fn lookup_model_pricing(model: &str) -> Option<ModelPricing> {
     None
 }
 
-/// Resolves the effective pricing and source for a `(model, worker)` pair, reading the catalog
+/// Resolves the effective pricing and source for a `(model, agent)` pair, reading the catalog
 /// files under `home`. Without a home only built-in prices apply.
 ///
 /// A model on this computer costs nothing.
 pub(crate) fn resolve_pricing(
     home: Option<&Path>,
     model: &str,
-    worker: ProviderId,
+    provider: ProviderId,
 ) -> (ModelPricing, PricingSource) {
-    let provider = worker.provider();
-    if matches!(provider.sign_in, SignIn::Server(_)) {
+    let entry = provider.provider();
+    if matches!(entry.sign_in, SignIn::Server(_)) {
         return (ModelPricing::ZERO, PricingSource::ProviderDefault);
     }
-    let listed = model_info_with_home(home, worker, model).and_then(|info| info.pricing());
+    let listed = model_info_with_home(home, provider, model).and_then(|info| info.pricing());
     match listed.or_else(|| lookup_model_pricing(model)) {
         Some(pricing) => (pricing, PricingSource::ModelMatch),
-        None => (provider.price, PricingSource::ProviderDefault),
+        None => (entry.price, PricingSource::ProviderDefault),
     }
 }
 
-/// Resolves the model name for a run, preferring `record.routing.model` over `worker.name()`.
+/// Resolves the model name for a run, preferring `record.routing.model` over `provider.name()`.
 pub fn resolve_model_name(record: &RunRecord) -> String {
     record
         .routing
@@ -403,7 +403,7 @@ pub fn resolve_model_name(record: &RunRecord) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| record.worker.name().to_owned())
+        .unwrap_or_else(|| record.provider.name().to_owned())
 }
 
 /// Per-run cost estimate derived from persisted token usage and model/provider pricing.
@@ -412,7 +412,7 @@ pub struct RunCostEstimate {
     pub run_id: String,
     pub display_name: String,
     pub project_root: PathBuf,
-    pub worker: ProviderId,
+    pub provider: ProviderId,
     pub model: String,
     pub role_name: String,
     pub input_tokens: u64,
@@ -441,9 +441,9 @@ pub(crate) fn estimate_run_cost_with_home(
 
     let model = resolve_model_name(record);
     let (pricing, pricing_source) = match explicit_model {
-        Some(explicit) => resolve_pricing(home, explicit, record.worker),
+        Some(explicit) => resolve_pricing(home, explicit, record.provider),
         None => (
-            record.worker.provider().price,
+            record.provider.provider().price,
             PricingSource::ProviderDefault,
         ),
     };
@@ -468,7 +468,7 @@ pub(crate) fn estimate_run_cost_with_home(
         run_id: record.id.clone(),
         display_name: record.display_name(),
         project_root: record.project_root.clone(),
-        worker: record.worker,
+        provider: record.provider,
         model,
         role_name,
         input_tokens: record.input_tokens,
@@ -506,7 +506,7 @@ pub struct CostDashboardReport {
     pub by_project: Vec<CostBucket>,
     pub by_model: Vec<CostBucket>,
     pub by_agent: Vec<CostBucket>,
-    pub by_worker: Vec<CostBucket>,
+    pub by_provider: Vec<CostBucket>,
     pub top_runs: Vec<RunCostEstimate>,
 }
 
@@ -579,7 +579,7 @@ fn build_cost_dashboard_with_home(
     let mut by_project: HashMap<String, CostBucket> = HashMap::new();
     let mut by_model: HashMap<String, CostBucket> = HashMap::new();
     let mut by_agent: HashMap<String, CostBucket> = HashMap::new();
-    let mut by_worker: HashMap<String, CostBucket> = HashMap::new();
+    let mut by_provider: HashMap<String, CostBucket> = HashMap::new();
     let mut estimates = Vec::with_capacity(runs.len());
 
     for record in runs {
@@ -609,9 +609,9 @@ fn build_cost_dashboard_with_home(
         let agent_label = est.role_name.clone();
         accumulate_bucket(&mut by_agent, agent_key, agent_label, &est);
 
-        let worker_key = est.worker.name().to_owned();
-        let worker_label = worker_key.clone();
-        accumulate_bucket(&mut by_worker, worker_key, worker_label, &est);
+        let provider_key = est.provider.name().to_owned();
+        let provider_label = provider_key.clone();
+        accumulate_bucket(&mut by_provider, provider_key, provider_label, &est);
 
         estimates.push(est);
     }
@@ -634,7 +634,7 @@ fn build_cost_dashboard_with_home(
         by_project: finalize_buckets(by_project),
         by_model: finalize_buckets(by_model),
         by_agent: finalize_buckets(by_agent),
-        by_worker: finalize_buckets(by_worker),
+        by_provider: finalize_buckets(by_provider),
         top_runs: estimates,
     }
 }
@@ -684,7 +684,7 @@ mod tests {
     fn make_run(
         id: &str,
         project_root: &str,
-        worker: ProviderId,
+        provider: ProviderId,
         model: Option<&str>,
         role_name: &str,
         tokens: (u64, u64, u64, u64),
@@ -695,7 +695,7 @@ mod tests {
             project_id: None,
             trigger: None,
             routing: model.map(|m| RoleModelConfig {
-                worker: Some(worker),
+                provider: Some(provider),
                 model: Some(m.to_owned()),
                 effort: None,
             }),
@@ -704,8 +704,8 @@ mod tests {
             role_name: role_name.to_owned(),
             project_root: PathBuf::from(project_root),
             prompt: format!("run {id}"),
-            worker,
-            reviewer: None,
+            provider,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: tokens.0,
@@ -821,13 +821,13 @@ mod tests {
         ];
         for (names, [input, cache_write, cache_read, output]) in published {
             for name in names {
-                for worker in [
+                for provider in [
                     ProviderId::CLAUDE_OAUTH,
                     ProviderId::AGY,
                     ProviderId::OPENROUTER,
                 ] {
                     assert_eq!(
-                        resolve_pricing(None, name, worker),
+                        resolve_pricing(None, name, provider),
                         (
                             ModelPricing {
                                 input_per_mtok: input,
@@ -837,7 +837,7 @@ mod tests {
                             },
                             PricingSource::ModelMatch
                         ),
-                        "{name} on {worker}"
+                        "{name} on {provider}"
                     );
                 }
             }
@@ -860,7 +860,7 @@ mod tests {
             }"#,
         );
         let tokens = (1_000_000, 100_000, 50_000_000, 1_000_000);
-        for (worker, model, expected) in [
+        for (provider, model, expected) in [
             // 1*0.2 + 0.1*0.8 + 50*0.004 + 1*0.2; without a listed write price, writes are input.
             (
                 ProviderId::OPENCODE,
@@ -881,7 +881,7 @@ mod tests {
             // Listed without a price, so the family rule: 0.15 + 0.06 + 0.15 + 0.15
             (ProviderId::OPENCODE, "opencode-go/deepseek-unpriced", 0.51),
         ] {
-            let run = make_run("r", "/repo", worker, Some(model), "worker", tokens);
+            let run = make_run("r", "/repo", provider, Some(model), "hunter", tokens);
             let est = estimate_run_cost_with_home(Some(&home.0), &run);
             assert_close(est.estimated_usd, expected);
             assert_eq!(est.pricing_source, PricingSource::ModelMatch, "{model}");
@@ -892,7 +892,7 @@ mod tests {
             "/repo",
             ProviderId::OPENCODE,
             Some("opencode-go/unlisted"),
-            "worker",
+            "hunter",
             tokens,
         );
         assert_eq!(
@@ -909,7 +909,7 @@ mod tests {
             "/repo",
             ProviderId::OPENCODE,
             Some("opencode-go/deepseek-v4.1-flash"),
-            "worker",
+            "hunter",
             (1_000_000, 100_000, 50_000_000, 0),
         );
         for home in [Some(empty.as_path()), None] {
@@ -927,13 +927,13 @@ mod tests {
             "/repo/a",
             ProviderId::CLAUDE_OAUTH,
             Some("  claude-opus-5-5  "),
-            "planner",
+            "scout",
             (0, 0, 0, 0),
         );
         assert_eq!(resolve_model_name(&with_model), "claude-opus-5-5");
 
         with_model.routing = Some(RoleModelConfig {
-            worker: Some(ProviderId::CLAUDE_OAUTH),
+            provider: Some(ProviderId::CLAUDE_OAUTH),
             model: Some("   ".to_owned()),
             effort: None,
         });
@@ -951,7 +951,7 @@ mod tests {
             "/repo/a",
             ProviderId::OLLAMA,
             Some("deepseek-r1:14b"),
-            "worker",
+            "hunter",
             (500_000, 200_000, 100_000, 0),
         );
         let est_ollama = estimate_run_cost(&ollama_run);
@@ -967,7 +967,7 @@ mod tests {
             "/repo/alpha",
             ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
-            "worker",
+            "hunter",
             (100_000, 50_000, 1_000_000, 200_000),
         );
         let uncached_equivalent = make_run(
@@ -975,7 +975,7 @@ mod tests {
             "/repo/alpha",
             ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
-            "worker",
+            "hunter",
             (1_300_000, 50_000, 0, 0),
         );
 
@@ -1002,19 +1002,19 @@ mod tests {
         assert!(report.by_project.is_empty());
         assert!(report.by_model.is_empty());
         assert!(report.by_agent.is_empty());
-        assert!(report.by_worker.is_empty());
+        assert!(report.by_provider.is_empty());
         assert!(report.top_runs.is_empty());
     }
 
     #[test]
-    fn aggregates_by_project_model_agent_worker_and_sorts_deterministically() {
+    fn aggregates_by_project_model_agent_provider_and_sorts_deterministically() {
         let runs = vec![
             make_run(
                 "run-b",
                 "/work/proj-a",
                 ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
-                "reviewer",
+                "watchdog",
                 (5_000_000, 0, 0, 0), // $20.00
             ),
             make_run(
@@ -1022,7 +1022,7 @@ mod tests {
                 "/work/proj-a",
                 ProviderId::CLAUDE_OAUTH,
                 Some("claude-opus-5-5"),
-                "worker",
+                "hunter",
                 (5_000_000, 0, 0, 0), // $20.00 (tie on USD & tokens -> run-a before run-b)
             ),
             make_run(
@@ -1030,7 +1030,7 @@ mod tests {
                 "/work/proj-b",
                 ProviderId::AGY,
                 Some("gemini-4-neon-high"),
-                "planner",
+                "scout",
                 (1_000_000, 0, 0, 0), // $3.00
             ),
             make_run(
@@ -1038,7 +1038,7 @@ mod tests {
                 "/work/proj-b",
                 ProviderId::CODEX,
                 None, // provider default: codex ($1.50 in, $6.00 out)
-                "worker",
+                "hunter",
                 (1_000_000, 500_000, 0, 0), // $1.50 + $3.00 = $4.50
             ),
         ];
@@ -1064,19 +1064,19 @@ mod tests {
         assert_eq!(report.by_model[1].key, "codex");
         assert_eq!(report.by_model[2].key, "gemini-4-neon-high");
 
-        // by_agent: worker ($24.50 = $20 + $4.50), reviewer ($20.00), planner ($3.00)
+        // by_agent: agent ($24.50 = $20 + $4.50), Watchdog ($20.00), scout ($3.00)
         assert_eq!(report.by_agent.len(), 3);
-        assert_eq!(report.by_agent[0].key, "worker");
+        assert_eq!(report.by_agent[0].key, "hunter");
         assert_eq!(report.by_agent[0].runs, 2);
         assert_close(report.by_agent[0].estimated_usd, 24.50);
-        assert_eq!(report.by_agent[1].key, "reviewer");
-        assert_eq!(report.by_agent[2].key, "planner");
+        assert_eq!(report.by_agent[1].key, "watchdog");
+        assert_eq!(report.by_agent[2].key, "scout");
 
-        // by_worker: claude-oauth ($40.00), codex ($4.50), agy ($3.00)
-        assert_eq!(report.by_worker.len(), 3);
-        assert_eq!(report.by_worker[0].key, "claude-oauth");
-        assert_eq!(report.by_worker[1].key, "codex");
-        assert_eq!(report.by_worker[2].key, "agy");
+        // by_provider: claude-oauth ($40.00), codex ($4.50), agy ($3.00)
+        assert_eq!(report.by_provider.len(), 3);
+        assert_eq!(report.by_provider[0].key, "claude-oauth");
+        assert_eq!(report.by_provider[1].key, "codex");
+        assert_eq!(report.by_provider[2].key, "agy");
 
         // top_runs: truncated to 2; tie between run-a and run-b broken deterministically by run_id asc.
         assert_eq!(report.top_runs.len(), 2);
@@ -1092,7 +1092,7 @@ mod tests {
                 "/work/z-proj",
                 ProviderId::OLLAMA,
                 None,
-                "worker",
+                "hunter",
                 (100, 0, 0, 0),
             ),
             make_run(
@@ -1100,7 +1100,7 @@ mod tests {
                 "/work/a-proj",
                 ProviderId::OLLAMA,
                 None,
-                "worker",
+                "hunter",
                 (100, 0, 0, 0),
             ),
             make_run(
@@ -1108,7 +1108,7 @@ mod tests {
                 "/work/m-proj",
                 ProviderId::OLLAMA,
                 None,
-                "worker",
+                "hunter",
                 (500, 0, 0, 0),
             ),
         ];
@@ -1128,7 +1128,7 @@ mod tests {
             "/work/dingo",
             ProviderId::CLAUDE_OAUTH,
             Some("claude-sonnet-5-5"),
-            "worker",
+            "hunter",
             (10_000, 2_000, 50_000, 1_000),
         )];
         let report = build_cost_dashboard(&runs, 5);
@@ -1161,13 +1161,13 @@ mod tests {
             ProviderId::CODEX,
         ];
 
-        for worker in providers {
-            let p = worker.provider().price;
+        for provider in providers {
+            let p = provider.provider().price;
             assert!(p.input_per_mtok.is_finite() && p.input_per_mtok >= 0.0);
             assert!(p.output_per_mtok.is_finite() && p.output_per_mtok >= p.input_per_mtok);
             assert!(p.cache_read_per_mtok.is_finite() && p.cache_read_per_mtok >= 0.0);
             assert!(p.cache_write_per_mtok.is_finite() && p.cache_write_per_mtok >= 0.0);
-            if worker == ProviderId::OLLAMA {
+            if provider == ProviderId::OLLAMA {
                 assert_eq!(p, ModelPricing::ZERO);
             } else {
                 assert!(p.input_per_mtok > 0.0);

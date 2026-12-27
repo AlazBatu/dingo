@@ -42,7 +42,7 @@ use crate::store::{
 use crate::transport::{LocalListener, LocalStream};
 use crate::workflows::{
     execute_workflow_with_policy_and_model, load_workflow, load_workflow_retry_context,
-    planned_workflow_steps, preflight_with_profiles, resolve_workflow_step_worker,
+    planned_workflow_steps, preflight_with_profiles, resolve_workflow_step_provider,
     retry_workflow_step_with_policy_and_model, workflow_retry_final_status, WorkflowError,
     WorkflowSeatAction, WorkflowStepEvent,
 };
@@ -156,8 +156,8 @@ pub enum ClientRequest {
         trigger: Option<String>,
         project_root: PathBuf,
         prompt: String,
-        worker: Option<ProviderId>,
-        reviewer: Option<ProviderId>,
+        provider: Option<ProviderId>,
+        watchdog: Option<ProviderId>,
         no_review: bool,
         auto_merge: bool,
         #[serde(default)]
@@ -235,7 +235,7 @@ pub enum ClientRequest {
     },
     SetRunModel {
         run_id: String,
-        worker: ProviderId,
+        provider: ProviderId,
         model: Option<String>,
     },
     SetRunEffort {
@@ -244,7 +244,7 @@ pub enum ClientRequest {
     },
     SetRoleModel {
         role: String,
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         model: Option<String>,
     },
     Fork {
@@ -286,7 +286,7 @@ pub enum ClientRequest {
         #[serde(default)]
         parent_run_id: Option<String>,
         #[serde(default)]
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         #[serde(default)]
         model: Option<String>,
     },
@@ -365,8 +365,8 @@ pub enum ClientRequest {
         id: i64,
         reply: crate::store::decisions::DecisionReply,
     },
-    /// Enables or disables automatic reviewer runs in the daemon (`/reviewer off|on`).
-    SetReviewerEnabled {
+    /// Enables or disables automatic Watchdog runs in the daemon (`/watchdog off|on`).
+    SetWatchdogEnabled {
         enabled: bool,
     },
     /// Sets live tool profile overrides (`/tools`).
@@ -480,7 +480,7 @@ pub enum ServerMessage {
     },
     RoleModelChanged {
         role: String,
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         model: Option<String>,
     },
     CompactThresholdChanged {
@@ -646,7 +646,7 @@ struct Broker {
     role_overrides: HashMap<String, RoleModelConfig>,
     compact_threshold_override: Option<u8>,
     effort_override: Option<EffortLevel>,
-    reviewer_disabled: bool,
+    watchdog_disabled: bool,
     enabled_tools_override: Option<Vec<String>>,
     disabled_tools_override: Vec<String>,
     cached_quota: Option<QuotaSnapshot>,
@@ -670,7 +670,7 @@ impl Broker {
             role_overrides: HashMap::new(),
             compact_threshold_override: None,
             effort_override: None,
-            reviewer_disabled: false,
+            watchdog_disabled: false,
             enabled_tools_override: None,
             disabled_tools_override: Vec::new(),
             cached_quota: None,
@@ -1334,8 +1334,8 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
         return dispatched;
     }
     let start = |project_root: &Path, job: &crate::schedule::Job| {
-        let worker = job
-            .worker
+        let provider = job
+            .provider
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1345,7 +1345,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             broker,
             project_root.to_path_buf(),
             job.prompt.clone(),
-            worker,
+            provider,
             None,
             false,
             false,
@@ -1666,8 +1666,8 @@ fn handle_client(
                 trigger,
                 project_root,
                 prompt,
-                worker,
-                reviewer,
+                provider,
+                watchdog,
                 no_review,
                 auto_merge,
                 parent_run_id,
@@ -1681,8 +1681,8 @@ fn handle_client(
                 broker,
                 project_root,
                 prompt,
-                worker,
-                reviewer,
+                provider,
+                watchdog,
                 no_review,
                 auto_merge,
                 parent_run_id,
@@ -1884,11 +1884,11 @@ fn handle_client(
             }
             ClientRequest::SetRunModel {
                 run_id,
-                worker,
+                provider,
                 model,
             } => {
                 if let Err(message) = update_run_routing(data_dir, broker, &run_id, |route| {
-                    route.worker = Some(worker);
+                    route.provider = Some(provider);
                     route.model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
                 }) {
                     send_reply(
@@ -1911,7 +1911,7 @@ fn handle_client(
             }
             ClientRequest::SetRoleModel {
                 role,
-                worker,
+                provider,
                 model,
             } => {
                 let role_key = crate::role_id_for_name(&role).to_ascii_lowercase();
@@ -1929,7 +1929,7 @@ fn handle_client(
                     b.role_overrides.insert(
                         role_key.clone(),
                         RoleModelConfig {
-                            worker,
+                            provider,
                             model: model.clone(),
                             effort,
                         },
@@ -1937,7 +1937,7 @@ fn handle_client(
                     let _ = save_persisted_role_overrides(data_dir, &b.role_overrides);
                     b.broadcast(&ServerMessage::RoleModelChanged {
                         role: role_key,
-                        worker,
+                        provider,
                         model,
                     });
                 }
@@ -2011,7 +2011,7 @@ fn handle_client(
                 allow_no_verify,
                 max_iterations,
                 parent_run_id,
-                worker,
+                provider,
                 model,
             } => {
                 if let Err(message) = spawn_goal_run(
@@ -2023,7 +2023,7 @@ fn handle_client(
                     allow_no_verify,
                     max_iterations,
                     parent_run_id,
-                    worker,
+                    provider,
                     model,
                 ) {
                     send_reply(
@@ -2209,9 +2209,9 @@ fn handle_client(
                 };
                 send_reply(&mut writer, req_id.as_deref(), &response);
             }
-            ClientRequest::SetReviewerEnabled { enabled } => {
+            ClientRequest::SetWatchdogEnabled { enabled } => {
                 if let Ok(mut b) = broker.lock() {
-                    b.reviewer_disabled = !enabled;
+                    b.watchdog_disabled = !enabled;
                 }
                 send_reply(&mut writer, req_id.as_deref(), &ServerMessage::Pong);
             }
@@ -2624,8 +2624,8 @@ fn prepare_start_run_options(
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
     prompt: String,
-    worker: Option<ProviderId>,
-    reviewer: Option<ProviderId>,
+    provider: Option<ProviderId>,
+    watchdog: Option<ProviderId>,
     no_review: bool,
     auto_merge: bool,
     parent_run_id: Option<String>,
@@ -2665,31 +2665,31 @@ fn prepare_start_run_options(
     )?;
     let mut policy = load_role_permission_policy(&project_root, data_dir, &active_role);
     let role_limit = role_mode_limit(&project_root, &active_role);
-    let (role_overrides, reviewer_disabled) = if let Ok(b) = broker.lock() {
+    let (role_overrides, watchdog_disabled) = if let Ok(b) = broker.lock() {
         b.apply_policy(&mut policy, role_limit);
-        (b.role_overrides.clone(), b.reviewer_disabled)
+        (b.role_overrides.clone(), b.watchdog_disabled)
     } else {
         (HashMap::new(), false)
     };
 
-    let (role_worker, mut worker_model) =
+    let (role_provider, mut provider_model) =
         resolve_role_backend(&config, &project_root, &role_overrides, &active_role);
-    let active_worker = worker.unwrap_or(role_worker);
-    if worker.is_some_and(|w| w != role_worker) {
-        worker_model = None;
+    let active_provider = provider.unwrap_or(role_provider);
+    if provider.is_some_and(|w| w != role_provider) {
+        provider_model = None;
     }
-    worker_model = apply_model_override(worker_model, model.as_deref());
+    provider_model = apply_model_override(provider_model, model.as_deref());
 
-    let (rev_role_worker, reviewer_model) =
+    let (rev_role_provider, watchdog_model) =
         resolve_role_backend(&config, &project_root, &role_overrides, "watchdog");
-    let active_reviewer = if no_review || reviewer_disabled {
+    let active_watchdog = if no_review || watchdog_disabled {
         None
-    } else if let Some(explicit) = reviewer {
+    } else if let Some(explicit) = watchdog {
         Some(explicit)
     } else if crate::workspace::detect_git_repo(&project_root).is_none() {
         None
     } else {
-        Some(rev_role_worker)
+        Some(rev_role_provider)
     };
     let merge_policy = if auto_merge {
         MergePolicy::AutoMerge
@@ -2709,12 +2709,12 @@ fn prepare_start_run_options(
     let options = RunOptions {
         actor,
         role_instructions,
-        reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
+        watchdog_instructions: load_role_instructions(&project_root, "watchdog"),
         project_root,
         data_dir: data_dir.to_path_buf(),
         prompt,
-        worker: active_worker,
-        reviewer: active_reviewer,
+        provider: active_provider,
+        watchdog: active_watchdog,
         merge_policy,
         isolated_worktree,
         max_retries: config.defaults.max_retries,
@@ -2726,7 +2726,7 @@ fn prepare_start_run_options(
         permission_policy: policy,
         approval_handler: Some(approval_handler),
     };
-    Ok((options, worker_model, reviewer_model))
+    Ok((options, provider_model, watchdog_model))
 }
 
 /// Bounds the live payload of a progress event before it reaches socket clients.
@@ -3051,9 +3051,9 @@ fn execute_daemon_run_sync(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     options: RunOptions,
-    worker_model: Option<&str>,
+    provider_model: Option<&str>,
     explicit_effort: Option<EffortLevel>,
-    reviewer_model: Option<&str>,
+    watchdog_model: Option<&str>,
     started_tx: Option<mpsc::SyncSender<Result<String, String>>>,
 ) -> Result<RunRecord, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
@@ -3069,24 +3069,24 @@ fn execute_daemon_run_sync(
             .routing
             .effort
     };
-    let worker_effort = explicit_effort
+    let provider_effort = explicit_effort
         .or_else(bot_effort)
         .or_else(|| live_effort_for_role(broker, &options.project_root, &options.role_name));
-    let reviewer_effort = live_effort_for_role(broker, &options.project_root, "watchdog");
+    let watchdog_effort = live_effort_for_role(broker, &options.project_root, "watchdog");
     let timeouts = ProjectConfig::load_from_dir(&options.project_root)
         .ok()
         .flatten()
         .unwrap_or_default()
         .timeouts;
-    let worker_adapter = crate::adapter::adapter_for_with_effort(
-        options.worker,
-        worker_model,
-        worker_effort,
+    let provider_adapter = crate::adapter::adapter_for_with_effort(
+        options.provider,
+        provider_model,
+        provider_effort,
         &timeouts,
     );
-    let reviewer_adapter = options
-        .reviewer
-        .map(|k| adapter_for_with_model_effort(k, reviewer_model, reviewer_effort));
+    let watchdog_adapter = options
+        .watchdog
+        .map(|k| adapter_for_with_model_effort(k, watchdog_model, watchdog_effort));
     let cancel_flag = options
         .cancel_flag
         .clone()
@@ -3097,9 +3097,9 @@ fn execute_daemon_run_sync(
     let mut on_record = false;
 
     let routing = RoleModelConfig {
-        worker: Some(options.worker),
-        model: worker_model.map(str::to_owned),
-        effort: worker_effort,
+        provider: Some(options.provider),
+        model: provider_model.map(str::to_owned),
+        effort: provider_effort,
     };
     let mut on_progress = |progress| {
         let is_started = matches!(progress, RunProgress::RunStarted { .. });
@@ -3132,8 +3132,8 @@ fn execute_daemon_run_sync(
         on_record = true;
         execute_queued_run_with_routing(
             &store,
-            worker_adapter.as_ref(),
-            reviewer_adapter.as_deref(),
+            provider_adapter.as_ref(),
+            watchdog_adapter.as_deref(),
             &options,
             initial,
             &mut on_progress,
@@ -3216,8 +3216,8 @@ fn spawn_start_run(
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
     prompt: String,
-    worker: Option<ProviderId>,
-    reviewer: Option<ProviderId>,
+    provider: Option<ProviderId>,
+    watchdog: Option<ProviderId>,
     no_review: bool,
     auto_merge: bool,
     parent_run_id: Option<String>,
@@ -3246,7 +3246,7 @@ fn spawn_start_run(
 
     if let Some(parent) = &parent_run_id {
         let chosen = crate::tools::ChosenRouting {
-            worker,
+            provider,
             model: model.clone(),
             effort,
         };
@@ -3303,8 +3303,8 @@ fn spawn_start_run(
         broker,
         project_root,
         prompt,
-        worker.or_else(|| bot.as_ref()?.profile.routing.worker),
-        reviewer,
+        provider.or_else(|| bot.as_ref()?.profile.routing.provider),
+        watchdog,
         no_review,
         auto_merge,
         parent_run_id,
@@ -3331,7 +3331,7 @@ fn spawn_start_run(
     }) {
         options_tuple.0.actor.trigger = Some(kind);
     }
-    let (options, worker_model, reviewer_model) = options_tuple;
+    let (options, provider_model, watchdog_model) = options_tuple;
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
     let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
@@ -3340,9 +3340,9 @@ fn spawn_start_run(
             &thread_data_dir,
             &thread_broker,
             options,
-            worker_model.as_deref(),
+            provider_model.as_deref(),
             effort,
-            reviewer_model.as_deref(),
+            watchdog_model.as_deref(),
             Some(started_tx),
         );
     });
@@ -3458,9 +3458,9 @@ fn spawn_workflow_run(
             &execution_policy,
             &|step, model, prompt, parent| {
                 let mut effective_step = step.clone();
-                if effective_step.worker.is_none() {
-                    effective_step.worker = Some(
-                        resolve_workflow_step_worker(
+                if effective_step.provider.is_none() {
+                    effective_step.provider = Some(
+                        resolve_workflow_step_provider(
                             runner_spec_name,
                             step,
                             runner_config,
@@ -3470,12 +3470,12 @@ fn spawn_workflow_run(
                         .0,
                     );
                 }
-                let (mut options, worker_model, reviewer_model) = prepare_start_run_options(
+                let (mut options, provider_model, watchdog_model) = prepare_start_run_options(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
                     prompt,
-                    effective_step.worker,
+                    effective_step.provider,
                     None,
                     effective_step.no_review,
                     false,
@@ -3496,9 +3496,9 @@ fn spawn_workflow_run(
                     &thread_data_dir,
                     &thread_broker,
                     options,
-                    worker_model.as_deref(),
+                    provider_model.as_deref(),
                     None,
-                    reviewer_model.as_deref(),
+                    watchdog_model.as_deref(),
                     None,
                 )
             },
@@ -3642,9 +3642,9 @@ fn spawn_retry_workflow_step(
             &execution_policy,
             &|step, model, prompt, parent| {
                 let mut effective_step = step.clone();
-                if effective_step.worker.is_none() {
-                    effective_step.worker = Some(
-                        resolve_workflow_step_worker(
+                if effective_step.provider.is_none() {
+                    effective_step.provider = Some(
+                        resolve_workflow_step_provider(
                             &spec.name,
                             step,
                             &config,
@@ -3654,12 +3654,12 @@ fn spawn_retry_workflow_step(
                         .0,
                     );
                 }
-                let (mut options, worker_model, reviewer_model) = prepare_start_run_options(
+                let (mut options, provider_model, watchdog_model) = prepare_start_run_options(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
                     prompt,
-                    effective_step.worker,
+                    effective_step.provider,
                     None,
                     effective_step.no_review,
                     false,
@@ -3677,9 +3677,9 @@ fn spawn_retry_workflow_step(
                     &thread_data_dir,
                     &thread_broker,
                     options,
-                    worker_model.as_deref(),
+                    provider_model.as_deref(),
                     None,
-                    reviewer_model.as_deref(),
+                    watchdog_model.as_deref(),
                     None,
                 )
             },
@@ -3773,7 +3773,7 @@ fn spawn_goal_run(
     allow_no_verify: bool,
     max_iterations: Option<u32>,
     parent_run_id: Option<String>,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<String>,
 ) -> Result<(), String> {
     let trimmed_goal = goal.trim().to_owned();
@@ -3804,7 +3804,7 @@ fn spawn_goal_run(
         verify_command: cleaned_verify,
         allow_no_verify,
         max_iterations: max_iterations.unwrap_or(8).max(1),
-        worker,
+        provider,
         model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
         ..GoalOptions::default()
     };
@@ -3848,20 +3848,20 @@ fn spawn_goal_run(
                                 .ok()
                                 .and_then(|s| s.get_run(pid).ok().flatten())
                         });
-                let (resolved_worker, resolved_model) = resolve_goal_backend(
+                let (resolved_provider, resolved_model) = resolve_goal_backend(
                     &iter_config,
                     &role_overrides,
                     parent_run.as_ref(),
                     &goal_opts.role,
-                    goal_opts.worker,
+                    goal_opts.provider,
                     goal_opts.model.as_deref(),
                 );
-                let (mut options, _, reviewer_model) = prepare_start_run_options(
+                let (mut options, _, watchdog_model) = prepare_start_run_options(
                     &thread_data_dir,
                     &thread_broker,
                     project_root.clone(),
                     prompt,
-                    Some(resolved_worker),
+                    Some(resolved_provider),
                     None,
                     true,
                     false,
@@ -3871,7 +3871,7 @@ fn spawn_goal_run(
                     resolved_model.clone(),
                     None,
                 )?;
-                options.worker = resolved_worker;
+                options.provider = resolved_provider;
                 options.verify = Default::default();
                 // Its workflow starts it, so nothing else may let it go on.
                 options.actor.trigger = Some("workflow".to_owned());
@@ -3882,7 +3882,7 @@ fn spawn_goal_run(
                     options,
                     resolved_model.as_deref(),
                     None,
-                    reviewer_model.as_deref(),
+                    watchdog_model.as_deref(),
                     None,
                 )
             },
@@ -4133,7 +4133,7 @@ fn update_run_routing(
 fn follow_routing(run: &RunRecord) -> (ProviderId, Option<String>, Option<EffortLevel>) {
     let route = run.routing.clone().unwrap_or_default();
     (
-        route.worker.unwrap_or(run.worker),
+        route.provider.unwrap_or(run.provider),
         route.model,
         route.effort,
     )
@@ -4189,9 +4189,9 @@ fn spawn_follow_run(
         config.defaults.effective_max_concurrent_runs(),
     )?;
 
-    let active_reviewer = if no_review { None } else { run.reviewer };
+    let active_watchdog = if no_review { None } else { run.watchdog };
     // Role defaults only select new sessions. Old rows retain the provider owning their CLI session.
-    let (mut role_worker, mut worker_model, mut worker_effort) = follow_routing(&run);
+    let (mut role_provider, mut provider_model, mut provider_effort) = follow_routing(&run);
     if let Some(id) = run.bot_id.as_deref() {
         let snapshot = store.bot_snapshot(id, None).map_err(|e| e.to_string())?;
         snapshot
@@ -4201,34 +4201,35 @@ fn spawn_follow_run(
             let settings = &snapshot.profile.routing;
             let defaults =
                 resolve_role_backend(&config, &run.project_root, &role_overrides, &run.role_name);
-            role_worker = settings.worker.unwrap_or(defaults.0);
-            worker_model = settings
-                .model
-                .clone()
-                .or_else(|| (role_worker == defaults.0).then_some(defaults.1).flatten());
-            worker_effort = settings.effort.or_else(|| {
+            role_provider = settings.provider.unwrap_or(defaults.0);
+            provider_model = settings.model.clone().or_else(|| {
+                (role_provider == defaults.0)
+                    .then_some(defaults.1)
+                    .flatten()
+            });
+            provider_effort = settings.effort.or_else(|| {
                 resolve_effort_with_overrides(&config, &role_overrides, live_effort, &run.role_name)
             });
             store
                 .update_routing(&run.id, |r| {
-                    r.worker = Some(role_worker);
-                    r.model.clone_from(&worker_model);
-                    r.effort = worker_effort;
+                    r.provider = Some(role_provider);
+                    r.model.clone_from(&provider_model);
+                    r.effort = provider_effort;
                 })
                 .map_err(|e| e.to_string())?;
         }
     }
-    let (_, reviewer_model) =
+    let (_, watchdog_model) =
         resolve_role_backend(&config, &run.project_root, &role_overrides, "watchdog");
 
-    let reviewer_effort =
+    let watchdog_effort =
         resolve_effort_with_overrides(&config, &role_overrides, live_effort, "watchdog");
 
     // An explicit session change can select a different backend for the next turn.
     // A session id is only valid for the CLI that issued it, so compact the history into
-    // `compacted_context`, drop the stale id and persist the new worker before continuing.
-    if role_worker != run.worker {
-        switch_run_backend(&store, &run.id, role_worker, None).map_err(|e| e.to_string())?;
+    // `compacted_context`, drop the stale id and persist the new agent before continuing.
+    if role_provider != run.provider {
+        switch_run_backend(&store, &run.id, role_provider, None).map_err(|e| e.to_string())?;
     }
 
     let approval_handler = make_approval_handler(
@@ -4239,7 +4240,7 @@ fn spawn_follow_run(
     let options = ContinueOptions {
         data_dir: data_dir.to_path_buf(),
         follow_up_prompt: prompt,
-        reviewer: active_reviewer,
+        watchdog: active_watchdog,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
         context_window_tokens: config.defaults.context_window_tokens,
@@ -4252,14 +4253,14 @@ fn spawn_follow_run(
         }),
         verify: config.verify,
         role_instructions: load_run_role_instructions(&run.project_root, &run.role_name),
-        reviewer_instructions: load_role_instructions(&run.project_root, "watchdog"),
+        watchdog_instructions: load_role_instructions(&run.project_root, "watchdog"),
         cancel_flag: Some(Arc::clone(&cancel_flag)),
         permission_policy: policy,
         approval_handler: Some(approval_handler),
     };
 
     let run_id = run.id.clone();
-    let worker_kind = role_worker;
+    let provider_kind = role_provider;
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
 
@@ -4277,20 +4278,20 @@ fn spawn_follow_run(
             }
         };
 
-        let worker_adapter = crate::adapter::adapter_for_with_effort(
-            worker_kind,
-            worker_model.as_deref(),
-            worker_effort,
+        let provider_adapter = crate::adapter::adapter_for_with_effort(
+            provider_kind,
+            provider_model.as_deref(),
+            provider_effort,
             &config.timeouts,
         );
-        let reviewer_adapter = options
-            .reviewer
-            .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
+        let watchdog_adapter = options
+            .watchdog
+            .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
         let res = continue_run(
             &thread_store,
             &run_id,
-            worker_adapter.as_ref(),
-            reviewer_adapter.as_deref(),
+            provider_adapter.as_ref(),
+            watchdog_adapter.as_deref(),
             &options,
             &mut |progress| {
                 if let Ok(mut b) = thread_broker.lock() {
@@ -5538,15 +5539,15 @@ mod tests {
             r#"{"cmd":"snapshot","limit":20}"#,
             r#"{"cmd":"get_events","run_id":"abc"}"#,
             r#"{"cmd":"get_diff","run_id":"abc"}"#,
-            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false}"#,
-            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"parent_run_id":"p1","role_name":"alpha","isolated_worktree":true}"#,
+            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":"claude","watchdog":null,"no_review":true,"auto_merge":false}"#,
+            r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":"claude","watchdog":null,"no_review":true,"auto_merge":false,"parent_run_id":"p1","role_name":"alpha","isolated_worktree":true}"#,
             r#"{"cmd":"fork","run_id":"abc"}"#,
             r#"{"cmd":"search","query":"theme","limit":10}"#,
             r#"{"cmd":"rename","run_id":"abc","name":"Kestrel"}"#,
             r#"{"cmd":"run_workflow","project_root":"/tmp/repo","workflow_name":"egm","task":"Add auth"}"#,
             r#"{"cmd":"retry_workflow_step","run_id":"abc","step_id":"vote_b"}"#,
             r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","verify_command":"cargo test","max_iterations":5}"#,
-            r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","allow_no_verify":true,"max_iterations":3,"parent_run_id":"p1","worker":"agy","model":"gemini-4-neon-high"}"#,
+            r#"{"cmd":"run_goal","project_root":"/tmp/repo","goal":"Finish auth","allow_no_verify":true,"max_iterations":3,"parent_run_id":"p1","provider":"agy","model":"gemini-4-neon-high"}"#,
             r#"{"cmd":"get_todos","run_id":"abc"}"#,
             r#"{"cmd":"search_memory","project_root":"/tmp/repo","query":"oauth","limit":10}"#,
             r#"{"cmd":"add_memory","project_root":"/tmp/repo","kind":"decision","title":"Use PKCE","body":"CLI cannot store secrets","tags":["auth"],"pinned":true}"#,
@@ -5566,7 +5567,7 @@ mod tests {
             r#"{"cmd":"delete_run","run_id":"abc"}"#,
             r#"{"cmd":"approve","request_id":"req-1","approved":true}"#,
             r#"{"cmd":"set_permission_mode","mode":"ask"}"#,
-            r#"{"cmd":"set_role_model","role":"worker","worker":"claude-oauth","model":"claude-sonnet-5-5"}"#,
+            r#"{"cmd":"set_role_model","role":"hunter","provider":"claude-oauth","model":"claude-sonnet-5-5"}"#,
         ];
         for raw in cases {
             let parsed: ClientRequest = serde_json::from_str(raw).expect("parse ClientRequest");
@@ -5606,7 +5607,7 @@ mod tests {
 
     #[test]
     fn start_request_effort_is_optional_in_both_directions() {
-        let base = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":null,"reviewer":null,"no_review":true,"auto_merge":false"#;
+        let base = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":null,"watchdog":null,"no_review":true,"auto_merge":false"#;
         for (extra, expected) in [
             ("}", None),
             (r#","effort":null}"#, None),
@@ -5625,14 +5626,14 @@ mod tests {
 
     #[test]
     fn start_request_model_is_optional() {
-        let legacy = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false}"#;
+        let legacy = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":"claude","watchdog":null,"no_review":true,"auto_merge":false}"#;
         let parsed: ClientRequest = serde_json::from_str(legacy).expect("parse legacy start");
         match parsed {
             ClientRequest::Start { model, .. } => assert_eq!(model, None),
             other => panic!("expected Start, got {other:?}"),
         }
 
-        let with_model = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"model":"claude-opus-5-5"}"#;
+        let with_model = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":"claude","watchdog":null,"no_review":true,"auto_merge":false,"model":"claude-opus-5-5"}"#;
         let parsed: ClientRequest = serde_json::from_str(with_model).expect("parse start model");
         match parsed {
             ClientRequest::Start { model, .. } => {
@@ -5641,7 +5642,7 @@ mod tests {
             other => panic!("expected Start, got {other:?}"),
         }
 
-        let with_soul = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","worker":"claude","reviewer":null,"no_review":true,"auto_merge":false,"role_name":"visual-designer","soul":"mentor"}"#;
+        let with_soul = r#"{"cmd":"start","project_root":"/tmp/repo","prompt":"hi","provider":"claude","watchdog":null,"no_review":true,"auto_merge":false,"role_name":"visual-designer","soul":"mentor"}"#;
         let parsed: ClientRequest = serde_json::from_str(with_soul).expect("parse start soul");
         match parsed {
             ClientRequest::Start {
@@ -5813,9 +5814,9 @@ mod tests {
             RunProgress::RunStarted {
                 run_id: "r1".to_owned(),
                 parent_run_id: Some("p1".to_owned()),
-                role_name: "worker".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: Some(ProviderId::OPENCODE),
+                role_name: "hunter".to_owned(),
+                provider: ProviderId::CLAUDE,
+                watchdog: Some(ProviderId::OPENCODE),
                 prompt: "hello".to_owned(),
                 name: Some("Atlas".to_owned()),
                 exec_dir: Some(PathBuf::from("/tmp/wt")),
@@ -5831,7 +5832,7 @@ mod tests {
                 branch: "dingo/r1".to_owned(),
             },
             RunProgress::Agent {
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::TextDelta {
                     text: "OK".to_owned(),
                 },
@@ -5902,8 +5903,8 @@ mod tests {
                 label: "turn 1".to_owned(),
             },
             ServerMessage::RoleModelChanged {
-                role: "worker".to_owned(),
-                worker: Some(ProviderId::CLAUDE),
+                role: "hunter".to_owned(),
+                provider: Some(ProviderId::CLAUDE),
                 model: Some("claude-opus-5-5".to_owned()),
             },
             ServerMessage::SearchResults {
@@ -5923,8 +5924,8 @@ mod tests {
                     role_name: "alpha".to_owned(),
                     project_root: PathBuf::from("/tmp/p"),
                     prompt: "fork".to_owned(),
-                    worker: ProviderId::OPENCODE,
-                    reviewer: None,
+                    provider: ProviderId::OPENCODE,
+                    watchdog: None,
                     status: RunStatus::ReadyForMerge,
                     merge_policy: MergePolicy::ManualApproval,
                     input_tokens: 0,
@@ -6133,7 +6134,7 @@ mod tests {
         let conn = rusqlite::Connection::open(data.join("state.db")).expect("open raw");
         conn.execute(
             "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 10001)
-             INSERT INTO runs (id, project_root, prompt, worker, status, merge_policy, created_at_ms, updated_at_ms)
+             INSERT INTO runs (id, project_root, prompt, provider, status, merge_policy, created_at_ms, updated_at_ms)
              SELECT printf('run-%05d', i), ?1, 'p', 'claude', 'completed', 'manual_approval', i, i FROM n",
             [repo.to_string_lossy()],
         )
@@ -6251,8 +6252,8 @@ mod tests {
             role_name: "alpha".to_owned(),
             project_root: dir.clone(),
             prompt: "running job".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6359,10 +6360,10 @@ mod tests {
         broker.lock().unwrap().add_client(ClientWriter {
             tx: Arc::new(probe_tx),
         });
-        let worker = thread::spawn(move || handler(req));
+        let provider = thread::spawn(move || handler(req));
         probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            !worker.is_finished(),
+            !provider.is_finished(),
             "handler must keep waiting without a decision"
         );
         let store = SqliteStore::open(&dir.join("state.db")).unwrap();
@@ -6384,7 +6385,7 @@ mod tests {
 
         execute_approve(&dir, &broker, "req-late", true).unwrap();
         assert!(
-            worker.join().unwrap(),
+            provider.join().unwrap(),
             "approval must be delivered to the waiting run"
         );
         assert!(broker.lock().unwrap().pending_approvals.is_empty());
@@ -6483,10 +6484,10 @@ mod tests {
         broker.lock().unwrap().add_client(ClientWriter {
             tx: Arc::new(probe_tx),
         });
-        let worker = thread::spawn(move || handler(req));
+        let provider = thread::spawn(move || handler(req));
         probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         cancel.store(true, Ordering::Relaxed);
-        assert!(!worker.join().unwrap());
+        assert!(!provider.join().unwrap());
         assert!(broker.lock().unwrap().pending_approvals.is_empty());
     }
 
@@ -6760,11 +6761,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "do work".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6873,20 +6874,20 @@ mod tests {
         {
             let store = SqliteStore::open(&db).unwrap();
             let mut a = sample_run("a", &dir);
-            a.worker = ProviderId::OPENCODE;
+            a.provider = ProviderId::OPENCODE;
             a.session_id = Some("old-session".into());
             a.status = RunStatus::Running;
             store.insert_run(&a).unwrap();
             let mut b = sample_run("b", &dir);
             b.routing = Some(RoleModelConfig {
-                worker: Some(ProviderId::CLAUDE),
+                provider: Some(ProviderId::CLAUDE),
                 model: Some("other".into()),
                 effort: None,
             });
             store.insert_run(&b).unwrap();
             update_run_routing(&dir, &broker, "a", |r| r.effort = Some(EffortLevel::High)).unwrap();
             update_run_routing(&dir, &broker, "a", |r| {
-                r.worker = Some(ProviderId::CODEX);
+                r.provider = Some(ProviderId::CODEX);
                 r.model = Some("gpt-6.3-astra".into());
             })
             .unwrap();
@@ -6894,7 +6895,7 @@ mod tests {
         drop(broker);
         let store = SqliteStore::open(&db).unwrap();
         let a = store.get_run("a").unwrap().unwrap();
-        assert_eq!(a.worker, ProviderId::OPENCODE);
+        assert_eq!(a.provider, ProviderId::OPENCODE);
         assert_eq!(a.session_id.as_deref(), Some("old-session"));
         assert_eq!(a.status, RunStatus::Running);
         assert!(store.list_events("a").unwrap().is_empty());
@@ -6923,7 +6924,7 @@ mod tests {
     #[test]
     fn legacy_session_keeps_its_provider_instead_of_project_default() {
         let mut run = sample_run("legacy", Path::new("/tmp"));
-        run.worker = ProviderId::CODEX;
+        run.provider = ProviderId::CODEX;
         assert_eq!(follow_routing(&run), (ProviderId::CODEX, None, None));
     }
 
@@ -7675,12 +7676,12 @@ mod tests {
         fs::create_dir_all(repo.join(".dingo/workflows")).expect("create .dingo");
         fs::write(
             repo.join(".dingo/schedules.toml"),
-            "[[job]]\nname = \"tick\"\ncron = \"* * * * *\"\nprompt = \"scheduled\"\nworker = \"opencode\"\n",
+            "[[job]]\nname = \"tick\"\ncron = \"* * * * *\"\nprompt = \"scheduled\"\nprovider = \"opencode\"\n",
         )
         .expect("write schedules");
         fs::write(
             repo.join(".dingo/workflows/solo.toml"),
-            "name = \"solo\"\ndescription = \"\"\n[[steps]]\nid = \"only\"\nrole = \"hunter\"\nworker = \"opencode\"\nprompt_template = \"{task}\"\n",
+            "name = \"solo\"\ndescription = \"\"\n[[steps]]\nid = \"only\"\nrole = \"hunter\"\nprovider = \"opencode\"\nprompt_template = \"{task}\"\n",
         )
         .expect("write workflow");
         fs::create_dir_all(&data).expect("create data dir");
@@ -7694,7 +7695,7 @@ mod tests {
         .expect("approve schedules");
         let store = SqliteStore::open(&data.join("state.db")).expect("store");
         let mut run = sample_run("parent", &repo);
-        run.worker = ProviderId::OPENCODE;
+        run.provider = ProviderId::OPENCODE;
         run.worktree_path = None;
         run.branch_name = None;
         store.insert_run(&run).expect("insert run");
@@ -7737,7 +7738,7 @@ mod tests {
             let err = result.expect_err("started without the user's rules");
             assert!(err.contains("permissions.toml"), "{err}");
         }
-        assert!(!home.join("opencode.log").exists(), "a worker started");
+        assert!(!home.join("opencode.log").exists(), "a provider started");
         fs::remove_file(&settings).expect("fix settings");
         for result in start_all() {
             result.expect("starts once the settings work");

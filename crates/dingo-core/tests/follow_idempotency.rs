@@ -138,8 +138,8 @@ fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatu
         role_name: "alpha".to_owned(),
         project_root: project_root.to_path_buf(),
         prompt: "initial prompt".to_owned(),
-        worker: ProviderId::OPENCODE,
-        reviewer: None,
+        provider: ProviderId::OPENCODE,
+        watchdog: None,
         status,
         merge_policy: MergePolicy::ManualApproval,
         input_tokens: 0,
@@ -347,7 +347,7 @@ fn follow_once_retry_with_same_message_id_after_response_loss_is_idempotent() {
     assert_eq!(
         invocation_count(&h.invocations_log),
         1,
-        "worker adapter must only be invoked once"
+        "provider adapter must only be invoked once"
     );
     assert_eq!(
         store.list_runs(10).expect("list runs").len(),

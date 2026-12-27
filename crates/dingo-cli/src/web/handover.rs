@@ -99,8 +99,8 @@ mod unix {
     /// Lets `fd` survive `exec` in this thread. Returns whether a child process
     /// still cannot inherit it.
     ///
-    /// Other threads start worker CLIs at any time, and `exec` takes long enough
-    /// for one to inherit a socket that is merely not close-on-exec. The worker
+    /// Other threads start agent CLIs at any time, and `exec` takes long enough
+    /// for one to inherit a socket that is merely not close-on-exec. The agent
     /// would then hold the port for as long as it lives. Sending the socket as a
     /// message avoids that too, but macOS can break a socket in such a message.
     ///

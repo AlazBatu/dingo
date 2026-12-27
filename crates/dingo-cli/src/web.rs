@@ -1948,7 +1948,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
             if let Ok(run) = resolve_run(data_dir, &req.run_id) {
                 item["owner"] = serde_json::json!({
                     "name": run.display_name(), "project_root": run.project_root,
-                    "role": run.role_name, "worker": run.worker.name()
+                    "role": run.role_name, "provider": run.provider.name()
                 });
             }
             item
@@ -1970,7 +1970,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
                     if let Ok(run) = resolve_run(data_dir, &req.run_id) {
                         item["owner"] = serde_json::json!({
                             "name": run.display_name(), "project_root": run.project_root,
-                            "role": run.role_name, "worker": run.worker.name()
+                            "role": run.role_name, "provider": run.provider.name()
                         });
                     }
                     item
@@ -2017,7 +2017,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
             serde_json::json!({
                 "name": r.name,
                 "description": r.description,
-                "worker": r.worker.map(|w| w.name()),
+                "provider": r.provider.map(|w| w.name()),
                 "model": r.model,
             })
         })
@@ -2038,7 +2038,7 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         .collect();
 
     let providers = dingo_core::providers::all();
-    let workers: Vec<&str> = providers.iter().map(|p| p.id.name()).collect();
+    let provider_ids: Vec<&str> = providers.iter().map(|p| p.id.name()).collect();
     let provider_names: Vec<serde_json::Value> = providers
         .iter()
         .map(|p| {
@@ -2080,20 +2080,20 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         role_routing.insert(
             role_name.to_owned(),
             serde_json::json!({
-                "worker": rw.name(),
+                "provider": rw.name(),
                 "model": rm,
                 "effort": eff,
             }),
         );
     }
-    let (default_worker, default_model) = cfg.resolve_role_with_file(&project_root, "alpha");
+    let (default_provider, default_model) = cfg.resolve_role_with_file(&project_root, "alpha");
     let cached_providers = cached_providers_snapshot();
 
     let souls = dingo_core::souls::discover_souls(&project_root);
 
-    let recommended_worker = cached_providers
+    let recommended_provider = cached_providers
         .as_ref()
-        .and_then(|snap| snap.get("recommended_worker"))
+        .and_then(|snap| snap.get("recommended_provider"))
         .and_then(|v| v.as_str())
         .map(str::to_owned);
 
@@ -2101,13 +2101,13 @@ fn api_config(data_dir: &Path, query: &str) -> String {
         "cwd_is_home": is_home(&project_root),
         "cwd": project_root,
         "daemon_running": is_daemon_running(data_dir),
-        "default_worker": default_worker.name(),
-        "recommended_worker": recommended_worker,
+        "default_provider": default_provider.name(),
+        "recommended_provider": recommended_provider,
         "default_model": default_model,
         "role_routing": role_routing,
         "providers": cached_providers,
         "default_workflow": cfg.default_workflow_name(),
-        "workers": workers,
+        "provider_ids": provider_ids,
         "roles": roles,
         "workflows": workflows,
         "skills": skills,
@@ -2455,7 +2455,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
 
     // The list begins with what Dingo recommends.
     let ready = entries.iter().find(|entry| entry["available"] == true);
-    let recommended_worker = ready.map(|entry| entry["id"].clone());
+    let recommended_provider = ready.map(|entry| entry["id"].clone());
     let ready_count = entries
         .iter()
         .filter(|entry| entry["available"].as_bool() == Some(true))
@@ -2463,7 +2463,7 @@ fn provider_catalog(data_dir: &Path, live: bool) -> serde_json::Value {
 
     serde_json::json!({
         "providers": entries,
-        "recommended_worker": recommended_worker,
+        "recommended_provider": recommended_provider,
         "ready_count": ready_count,
     })
 }
@@ -2687,7 +2687,7 @@ fn windows_login_args(command: &str) -> Vec<&str> {
 fn run_json(run: &RunRecord) -> serde_json::Value {
     let context = run.context_used.map(|used| {
         let model = run.routing.as_ref().and_then(|r| r.model.as_deref());
-        let info = model.and_then(|model| model_catalog::model_info(run.worker, model));
+        let info = model.and_then(|model| model_catalog::model_info(run.provider, model));
         serde_json::json!({ "used": used, "window": info.and_then(|i| i.context) })
     });
     serde_json::json!({
@@ -2699,9 +2699,9 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
         "generated_name": run.has_generated_name(),
         "status": run.status.as_str(),
         "role": run.role_name,
-        "worker": run.worker.name(),
+        "provider": run.provider.name(),
         "routing": run.routing,
-        "reviewer": run.reviewer.map(|r| r.name()),
+        "watchdog": run.watchdog.map(|r| r.name()),
         "project_root": run.project_root,
         "prompt": run.prompt,
         "tokens": {
@@ -2726,7 +2726,7 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
 fn known_run_cost(run: &RunRecord) -> Option<f64> {
     let cost = estimate_run_cost(run);
     let known =
-        cost.pricing_source == PricingSource::ModelMatch || run.worker == ProviderId::OLLAMA;
+        cost.pricing_source == PricingSource::ModelMatch || run.provider == ProviderId::OLLAMA;
     known.then_some(cost.estimated_usd)
 }
 
@@ -3875,12 +3875,12 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         let message = format!("Folder not found: {}", project_root.display());
         return (400, json_error(&message));
     }
-    let worker = val
-        .get("worker")
+    let provider = val
+        .get("provider")
         .and_then(|v| v.as_str())
         .and_then(parse_cli_kind);
-    let reviewer = val
-        .get("reviewer")
+    let watchdog = val
+        .get("watchdog")
         .and_then(|v| v.as_str())
         .and_then(parse_cli_kind);
     let no_review = val
@@ -3932,8 +3932,8 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         trigger,
         project_root,
         prompt,
-        worker,
-        reviewer,
+        provider,
+        watchdog,
         no_review,
         auto_merge,
         parent_run_id,
@@ -4593,8 +4593,8 @@ fn api_run_goal(data_dir: &Path, body: &str) -> (u16, String) {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    let worker = val
-        .get("worker")
+    let provider = val
+        .get("provider")
         .and_then(|v| v.as_str())
         .and_then(parse_cli_kind);
     let model = val
@@ -4613,7 +4613,7 @@ fn api_run_goal(data_dir: &Path, body: &str) -> (u16, String) {
             allow_no_verify,
             max_iterations,
             parent_run_id,
-            worker,
+            provider,
             model,
         },
         Duration::from_secs(10),
@@ -4890,15 +4890,15 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
         applied.push("effort");
     }
 
-    if let Some(enabled) = val.get("reviewer_enabled").and_then(|v| v.as_bool()) {
+    if let Some(enabled) = val.get("watchdog_enabled").and_then(|v| v.as_bool()) {
         if let Err(err) = daemon_call(
             data_dir,
-            ClientRequest::SetReviewerEnabled { enabled },
+            ClientRequest::SetWatchdogEnabled { enabled },
             Duration::from_secs(5),
         ) {
             return (500, json_error(&err));
         }
-        applied.push("reviewer_enabled");
+        applied.push("watchdog_enabled");
     }
 
     if let Some(rm) = val.get("role_model").and_then(|v| v.as_object()) {
@@ -4908,11 +4908,11 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
             .map(dingo_core::role_id_for_name)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "alpha".to_owned());
-        let worker = rm
-            .get("worker")
+        let provider = rm
+            .get("provider")
             .and_then(|v| v.as_str())
             .and_then(parse_cli_kind);
-        if rm.get("worker").is_some_and(|v| !v.is_null()) && worker.is_none() {
+        if rm.get("provider").is_some_and(|v| !v.is_null()) && provider.is_none() {
             return (400, json_error("Unknown model backend"));
         }
         let model = rm
@@ -4928,18 +4928,18 @@ fn api_settings(data_dir: &Path, body: &str) -> (u16, String) {
                     if dingo_core::role_id_for_name(&role)
                         == dingo_core::role_id_for_name(&run.role_name) =>
                 {
-                    let Some(worker) = worker else {
+                    let Some(provider) = provider else {
                         return (400, json_error("invalid backend"));
                     };
                     ClientRequest::SetRunModel {
                         run_id: run.id.clone(),
-                        worker,
+                        provider,
                         model,
                     }
                 }
                 _ => ClientRequest::SetRoleModel {
                     role,
-                    worker,
+                    provider,
                     model,
                 },
             },
@@ -6683,7 +6683,7 @@ mod tests {
     fn unknown_role_backend_is_rejected_before_contacting_daemon() {
         let (status, _) = api_settings(
             Path::new("."),
-            r#"{"role_model":{"role":"worker","worker":"not-a-backend"}}"#,
+            r#"{"role_model":{"role":"hunter","provider":"not-a-backend"}}"#,
         );
         assert_eq!(status, 400);
     }
@@ -6697,7 +6697,7 @@ mod tests {
             serde_json::from_str(&api_config(&data, &query)).expect("config json");
         let learner = &body["role_routing"]["learner"];
         assert!(learner.is_object(), "learner routing missing: {body}");
-        assert!(learner["worker"].is_string(), "learner worker: {body}");
+        assert!(learner["provider"].is_string(), "learner provider: {body}");
         assert!(
             learner.get("model").is_some(),
             "learner model key missing: {body}"
@@ -6706,12 +6706,12 @@ mod tests {
 
         std::fs::write(
             data.join("role-routing.json"),
-            r#"{"learner":{"worker":"codex","model":"gpt-6.3-astra"}}"#,
+            r#"{"learner":{"provider":"codex","model":"gpt-6.3-astra"}}"#,
         )
         .expect("write role overrides");
         let body: serde_json::Value =
             serde_json::from_str(&api_config(&data, &query)).expect("config json");
-        assert_eq!(body["role_routing"]["learner"]["worker"], "codex");
+        assert_eq!(body["role_routing"]["learner"]["provider"], "codex");
         assert_eq!(body["role_routing"]["learner"]["model"], "gpt-6.3-astra");
     }
 
@@ -6738,7 +6738,7 @@ mod tests {
         #[derive(Debug, PartialEq, Eq)]
         struct SeenRoleModel {
             role: String,
-            worker: Option<String>,
+            provider: Option<String>,
             model: Option<String>,
         }
         let seen: Arc<Mutex<Vec<SeenRoleModel>>> = Arc::new(Mutex::new(Vec::new()));
@@ -6763,12 +6763,12 @@ mod tests {
                         ClientRequest::Ping => ServerMessage::Pong,
                         ClientRequest::SetRoleModel {
                             ref role,
-                            worker,
+                            provider,
                             ref model,
                         } => {
                             seen.lock().expect("lock").push(SeenRoleModel {
                                 role: role.clone(),
-                                worker: worker.map(|w| w.name().to_owned()),
+                                provider: provider.map(|w| w.name().to_owned()),
                                 model: model.clone(),
                             });
                             ServerMessage::Pong
@@ -6801,7 +6801,7 @@ mod tests {
 
         let (status, body) = api_settings(
             &data,
-            r#"{"role_model":{"role":"learner","worker":"codex","model":"gpt-6.3-astra"}}"#,
+            r#"{"role_model":{"role":"learner","provider":"codex","model":"gpt-6.3-astra"}}"#,
         );
         assert_eq!(status, 200, "body: {body}");
         let body: serde_json::Value = serde_json::from_str(&body).expect("settings json");
@@ -6812,7 +6812,7 @@ mod tests {
             seen.as_slice(),
             &[SeenRoleModel {
                 role: "learner".to_owned(),
-                worker: Some("codex".to_owned()),
+                provider: Some("codex".to_owned()),
                 model: Some("gpt-6.3-astra".to_owned()),
             }]
         );
@@ -7064,11 +7064,11 @@ mod tests {
             trigger: None,
             id: "run1234567890abcd".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/dummy"),
             prompt: "test prompt".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 10,
@@ -7118,7 +7118,7 @@ mod tests {
             .append_event(
                 &ids[0],
                 1,
-                "worker",
+                "hunter",
                 &AgentEvent::TextDelta {
                     text: "zanzibar quartz telemetry".to_owned(),
                 },
@@ -7848,7 +7848,7 @@ mod tests {
 
         let cfg = raw_request(addr, &host, "/api/config");
         assert!(cfg.starts_with("HTTP/1.1 200"), "cfg: {cfg}");
-        assert!(cfg.contains("\"workers\""), "cfg: {cfg}");
+        assert!(cfg.contains("\"providers\""), "cfg: {cfg}");
         assert!(cfg.contains("\"workflows\""), "cfg: {cfg}");
     }
 
@@ -8066,7 +8066,7 @@ mod tests {
             .set_session_id(&run.id, "sess-http")
             .expect("set session id");
         store
-            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .save_conversation_history(&run.id, "hunter", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conversation history");
         drop(store);
 
@@ -8096,7 +8096,7 @@ mod tests {
         let reloaded = store.get_run(&run.id).expect("get run").expect("exists");
         assert!(reloaded.session_id.is_none());
         assert!(store
-            .load_conversation_history(&run.id, "worker")
+            .load_conversation_history(&run.id, "hunter")
             .expect("load conversation")
             .is_none());
         assert_eq!(
@@ -8108,7 +8108,7 @@ mod tests {
             .set_session_id(&run.id, "sess-http-2")
             .expect("set session id");
         store
-            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"again"}]"#)
+            .save_conversation_history(&run.id, "hunter", r#"[{"role":"user","content":"again"}]"#)
             .expect("save conversation history");
         drop(store);
 
@@ -8267,7 +8267,7 @@ mod tests {
         assert!(post("save", &edit).starts_with("HTTP/1.1 400"));
         assert_eq!(detail(), before);
         edit["spec"]["steps"][0]["depends_on"] = serde_json::json!([]);
-        edit["spec"]["steps"][0]["worker"] = "codex".into();
+        edit["spec"]["steps"][0]["provider"] = "codex".into();
         edit["spec"]["steps"][0]["prompt_template"] = "Plan {task}".into();
         let blocked = raw_post(
             addr,
@@ -8284,7 +8284,7 @@ mod tests {
         assert_eq!(after["spec"], edit["spec"]);
         assert!(post("save", &edit).starts_with("HTTP/1.1 409 Conflict"));
         let loaded = workflows::load_workflow(&project, "test-flow").unwrap();
-        assert_eq!(loaded.steps[0].worker, Some(ProviderId::CODEX));
+        assert_eq!(loaded.steps[0].provider, Some(ProviderId::CODEX));
         assert_eq!(after["versions"].as_array().unwrap().len(), 1);
         let mut revert = serde_json::json!({
             "project_root": project, "expected_revision": before["revision"], "version": after["versions"][0]["id"]
@@ -8846,28 +8846,28 @@ mod tests {
         let steps = vec![
             dingo_core::store::NewWorkflowStep {
                 step_id: "plan".into(),
-                role: "planner".into(),
+                role: "scout".into(),
                 depends_on: vec![],
                 wave: 0,
                 ord: 0,
             },
             dingo_core::store::NewWorkflowStep {
                 step_id: "audit_a".into(),
-                role: "reviewer".into(),
+                role: "watchdog".into(),
                 depends_on: vec!["plan".into()],
                 wave: 1,
                 ord: 1,
             },
             dingo_core::store::NewWorkflowStep {
                 step_id: "audit_b".into(),
-                role: "reviewer".into(),
+                role: "watchdog".into(),
                 depends_on: vec!["plan".into()],
                 wave: 1,
                 ord: 2,
             },
             dingo_core::store::NewWorkflowStep {
                 step_id: "merge".into(),
-                role: "worker".into(),
+                role: "hunter".into(),
                 depends_on: vec!["audit_a".into(), "audit_b".into()],
                 wave: 2,
                 ord: 3,
@@ -9140,7 +9140,7 @@ mod tests {
         run_a.id = "costruna12345678".to_owned();
         run_a.project_root = PathBuf::from("/tmp/proj-alpha");
         run_a.prompt = "Fix bug in parser".to_owned();
-        run_a.worker = ProviderId::CLAUDE;
+        run_a.provider = ProviderId::CLAUDE;
         run_a.status = RunStatus::Completed;
         run_a.input_tokens = 2_000;
         run_a.output_tokens = 1_000;
@@ -9152,7 +9152,7 @@ mod tests {
         run_b.id = "costrunb12345678".to_owned();
         run_b.project_root = PathBuf::from("/tmp/proj-beta");
         run_b.prompt = "Implement feature X".to_owned();
-        run_b.worker = ProviderId::CODEX;
+        run_b.provider = ProviderId::CODEX;
         run_b.status = RunStatus::Failed;
         run_b.input_tokens = 5_000;
         run_b.output_tokens = 2_500;
@@ -9342,7 +9342,7 @@ mod tests {
             .append_event(
                 &run.id,
                 1,
-                "worker",
+                "hunter",
                 &AgentEvent::ToolResult {
                     name: "bash".to_owned(),
                     output: "exit code 101: test failed".to_owned(),
@@ -9433,25 +9433,25 @@ mod tests {
             "steps": [
                 {
                     "id": "plan",
-                    "role": "planner",
+                    "role": "scout",
                     "prompt_template": "Plan {{task}}",
                     "depends_on": []
                 },
                 {
                     "id": "impl_a",
-                    "role": "worker",
+                    "role": "hunter",
                     "prompt_template": "Build A for {{task}}",
                     "depends_on": ["plan"]
                 },
                 {
                     "id": "impl_b",
-                    "role": "worker",
+                    "role": "hunter",
                     "prompt_template": "Build B for {{task}}",
                     "depends_on": ["plan"]
                 },
                 {
                     "id": "review",
-                    "role": "reviewer",
+                    "role": "watchdog",
                     "prompt_template": "Review {{task}}",
                     "depends_on": ["impl_a", "impl_b"]
                 }
@@ -9490,13 +9490,13 @@ mod tests {
                 "steps": [
                     {
                         "id": "a",
-                        "role": "worker",
+                        "role": "hunter",
                         "prompt_template": "Step A",
                         "depends_on": ["b"]
                     },
                     {
                         "id": "b",
-                        "role": "worker",
+                        "role": "hunter",
                         "prompt_template": "Step B",
                         "depends_on": ["a"]
                     }
@@ -9587,7 +9587,7 @@ mod tests {
     #[test]
     fn run_json_reports_context_and_only_known_costs() {
         let mut run = make_run();
-        run.worker = ProviderId::CLAUDE;
+        run.provider = ProviderId::CLAUDE;
         run.context_used = None;
         run.input_tokens = 1_000_000;
         run.output_tokens = 0;
@@ -9618,7 +9618,7 @@ mod tests {
             Some(estimate_run_cost(&run).estimated_usd)
         );
 
-        run.worker = ProviderId::OPENCODE;
+        run.provider = ProviderId::OPENCODE;
         run.routing.as_mut().unwrap().model = Some("opencode-go/unpriced-model".to_owned());
         assert!(run_json(&run)["cost_usd"].is_null());
     }
@@ -9921,7 +9921,7 @@ mod tests {
                 .append_event(
                     &make_run().id,
                     seq,
-                    "worker",
+                    "hunter",
                     &AgentEvent::TextDelta {
                         text: format!("event {seq}"),
                     },
@@ -10021,7 +10021,7 @@ mod tests {
         assert_eq!(rows[0]["id"], "req-expired");
         assert_eq!(rows[0]["status"], "expired");
         assert_eq!(rows[0]["response_capability"], "not_resumable");
-        assert_eq!(rows[0]["owner"]["role"], "worker");
+        assert_eq!(rows[0]["owner"]["role"], "hunter");
     }
 
     struct HomeEnvGuard {
@@ -10519,7 +10519,7 @@ mod tests {
         std::fs::create_dir_all(project.join(".dingo")).expect("create .dingo");
         std::fs::write(
             project.join(".dingo").join("config.toml"),
-            "[defaults]\nworker = \"ollama\"\nfallback_workers = []\n",
+            "[defaults]\nprovider = \"ollama\"\nfallback_providers = []\n",
         )
         .expect("write config");
         let addr = start_server(&data);
@@ -10545,7 +10545,7 @@ mod tests {
         assert_eq!(seats.len(), 3);
         for seat in seats {
             assert!(seat["step_id"].is_string());
-            assert!(seat["worker"].is_string());
+            assert!(seat["provider"].is_string());
             assert!(matches!(
                 seat["action"].as_str(),
                 Some("run" | "substitute" | "skip")

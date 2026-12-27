@@ -130,16 +130,16 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<ReaderMsg>();
     spawn_reader(stream, tx.clone());
 
-    let default_worker = ProjectConfig::load_from_dir(project_root)
+    let default_provider = ProjectConfig::load_from_dir(project_root)
         .ok()
         .flatten()
-        .map(|cfg| cfg.defaults.worker())
-        .unwrap_or_else(dingo_core::config::default_worker);
+        .map(|cfg| cfg.defaults.provider())
+        .unwrap_or_else(dingo_core::config::default_provider);
 
     // Install the terminal-restoring panic hook before raw mode is enabled.
     let _panic_hook = PanicHookGuard::install();
     let mut guard = TerminalGuard::enter().map_err(|e| format!("TUI init error: {e}"))?;
-    let mut state = AttachState::new(project_root.to_path_buf(), default_worker)
+    let mut state = AttachState::new(project_root.to_path_buf(), default_provider)
         .with_data_dir(data_dir.to_path_buf());
 
     if !state.send_or_warn(

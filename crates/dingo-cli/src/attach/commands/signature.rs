@@ -4,12 +4,15 @@ pub(crate) const TRACK_USAGE: &str = "usage: /track <sembol|hata>";
 pub(crate) const PACK_USAGE: &str = "usage: /pack <task>";
 pub(crate) const ADVISE_USAGE: &str = "usage: /advise [backend] <soru>";
 
-/// Picks a second-opinion backend that is never equal to `default_worker`.
+/// Picks a second-opinion backend that is never equal to `default_provider`.
 ///
 /// Takes the next one in the list of providers, so the result is stable.
-pub(crate) fn pick_adviser_backend(default_worker: ProviderId) -> ProviderId {
+pub(crate) fn pick_adviser_backend(default_provider: ProviderId) -> ProviderId {
     let all = dingo_core::providers::all();
-    let at = all.iter().position(|p| p.id == default_worker).unwrap_or(0);
+    let at = all
+        .iter()
+        .position(|p| p.id == default_provider)
+        .unwrap_or(0);
     all[(at + 1) % all.len()].id
 }
 

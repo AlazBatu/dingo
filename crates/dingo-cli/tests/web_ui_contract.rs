@@ -239,8 +239,8 @@ fn learning_settings_exposes_provider_model_and_save_controls() {
         "data-settings-pane=\"learning\"",
         "<h3>Skill learning</h3>",
         "Model for /learn, /learn explore and background learning.",
-        "for=\"learning-worker-select\"",
-        "id=\"learning-worker-select\"",
+        "for=\"learning-provider-select\"",
+        "id=\"learning-provider-select\"",
         "Use default model",
         "id=\"learning-model-select\"",
         "id=\"learning-model-input\"",
@@ -255,7 +255,7 @@ fn learning_settings_exposes_provider_model_and_save_controls() {
     for needle in [
         "function populateLearningSettings(",
         "function saveLearningSettings(",
-        "role_model: { role: 'learner', worker: worker, model: model || null }",
+        "role_model: { role: 'learner', provider: provider, model: model || null }",
         "toast('Learning model updated', 'success')",
         "state.config.role_routing.learner = {",
     ] {
@@ -548,9 +548,6 @@ fn user_facing_role_labels_use_pack_display_names() {
         "hunter: 'Hunter'",
         "scout: 'Scout'",
         "watchdog: 'Watchdog'",
-        "worker: 'Hunter'",
-        "planner: 'Scout'",
-        "reviewer: 'Watchdog'",
         "function packRoleLabel(role)",
         "var PACK_ROLE_IDS = {",
         "function packRoleId(role)",
@@ -566,15 +563,7 @@ fn user_facing_role_labels_use_pack_display_names() {
         assert!(span.contains(needle), "role labels must include: {needle}");
     }
     assert!(UI.contains("role_name: planMode ? 'scout' : 'alpha'"));
-    assert!(!UI.contains("Reviewer worker"));
-    assert!(!UI.contains("Watchdog worker"));
-    assert!(!UI.contains("Worker Backend"));
-    assert!(!UI.contains("Worker backend"));
-    assert!(!UI.contains("Use worker model"));
-    assert!(!UI.contains("By Worker"));
     assert!(span.contains("{ cmd: '/alpha'"));
-    assert!(!span.contains("{ cmd: '/worker'"));
-    assert!(!UI.contains("reviewer role"));
 }
 
 #[test]

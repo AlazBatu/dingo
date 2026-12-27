@@ -625,7 +625,7 @@ fn fetch_opencode_status(
 }
 
 /// Returns `true` when `snapshot` indicates that `cli`'s provider quota is completely exhausted.
-pub fn is_worker_exhausted(snapshot: &QuotaSnapshot, cli: ProviderId) -> bool {
+pub fn is_provider_exhausted(snapshot: &QuotaSnapshot, cli: ProviderId) -> bool {
     match cli {
         ProviderId::CLAUDE | ProviderId::CLAUDE_OAUTH => {
             let Some(p) = snapshot.provider("claude") else {
@@ -675,15 +675,15 @@ pub fn is_worker_exhausted(snapshot: &QuotaSnapshot, cli: ProviderId) -> bool {
     }
 }
 
-/// Returns the first worker in `candidates` that is not marked exhausted in `snapshot`.
-pub fn select_available_worker(
+/// Returns the first agent in `candidates` that is not marked exhausted in `snapshot`.
+pub fn select_available_provider(
     snapshot: &QuotaSnapshot,
     candidates: &[ProviderId],
 ) -> Option<ProviderId> {
     candidates
         .iter()
         .copied()
-        .find(|&cli| !is_worker_exhausted(snapshot, cli))
+        .find(|&cli| !is_provider_exhausted(snapshot, cli))
 }
 
 pub fn local_snapshot(store: &SqliteStore) -> Result<QuotaSnapshot, crate::store::StoreError> {
@@ -758,7 +758,7 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
             summary: None,
             local_5h: LocalWindowStats::default(),
             local_7d: LocalWindowStats::default(),
-            error: Some("antigravity worker panicked".to_owned()),
+            error: Some("antigravity provider panicked".to_owned()),
         }),
         cl_handle.join().unwrap_or_else(|_| ProviderQuotaStatus {
             provider: "claude".to_owned(),
@@ -767,7 +767,7 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
             summary: None,
             local_5h: LocalWindowStats::default(),
             local_7d: LocalWindowStats::default(),
-            error: Some("claude worker panicked".to_owned()),
+            error: Some("claude provider panicked".to_owned()),
         }),
         oc_handle.join().unwrap_or_else(|_| ProviderQuotaStatus {
             provider: "opencode".to_owned(),
@@ -776,7 +776,7 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
             summary: None,
             local_5h: LocalWindowStats::default(),
             local_7d: LocalWindowStats::default(),
-            error: Some("opencode worker panicked".to_owned()),
+            error: Some("opencode provider panicked".to_owned()),
         }),
         agy_handle.join().unwrap_or_else(|_| ProviderQuotaStatus {
             provider: "agy".to_owned(),
@@ -785,7 +785,7 @@ pub fn collect_quota_snapshot(store: &SqliteStore) -> QuotaSnapshot {
             summary: None,
             local_5h: LocalWindowStats::default(),
             local_7d: LocalWindowStats::default(),
-            error: Some("agy worker panicked".to_owned()),
+            error: Some("agy provider panicked".to_owned()),
         }),
     ];
 
@@ -1119,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_exhaustion_helper_detects_exhausted_providers() {
+    fn provider_exhaustion_helper_detects_exhausted_providers() {
         let snapshot = QuotaSnapshot {
             fetched_at_ms: 0,
             providers: vec![
@@ -1167,12 +1167,12 @@ mod tests {
             ],
         };
 
-        assert!(is_worker_exhausted(&snapshot, ProviderId::CLAUDE));
-        assert!(is_worker_exhausted(&snapshot, ProviderId::CLAUDE_OAUTH));
-        assert!(!is_worker_exhausted(&snapshot, ProviderId::ANTIGRAVITY));
-        assert!(!is_worker_exhausted(&snapshot, ProviderId::AGY));
+        assert!(is_provider_exhausted(&snapshot, ProviderId::CLAUDE));
+        assert!(is_provider_exhausted(&snapshot, ProviderId::CLAUDE_OAUTH));
+        assert!(!is_provider_exhausted(&snapshot, ProviderId::ANTIGRAVITY));
+        assert!(!is_provider_exhausted(&snapshot, ProviderId::AGY));
         assert_eq!(
-            select_available_worker(
+            select_available_provider(
                 &snapshot,
                 &[ProviderId::CLAUDE_OAUTH, ProviderId::ANTIGRAVITY]
             ),

@@ -92,7 +92,7 @@ impl Turn {
         }
     }
 
-    fn reviewer(&self) -> &'static str {
+    fn watchdog(&self) -> &'static str {
         if self.ask.mode == Mode::Auto {
             "auto_review"
         } else {
@@ -122,7 +122,7 @@ impl Turn {
         }
         self.send(json!({"id":3,"method":"turn/start","params":{
             "threadId":self.thread,"cwd":self.cwd,"approvalPolicy":self.policy(),
-            "approvalsReviewer":self.reviewer(),
+            "approvalsWatchdog":self.watchdog(),
             "model":self.ask.model,"effort":self.ask.effort,"input":input
         }}))
     }
@@ -170,7 +170,7 @@ impl Turn {
                     Mode::Full => "danger-full-access",
                 };
                 let mut params = json!({"cwd":self.cwd,
-                    "approvalPolicy":self.policy(),"approvalsReviewer":self.reviewer(),"model":self.ask.model,
+                    "approvalPolicy":self.policy(),"approvalsWatchdog":self.watchdog(),"model":self.ask.model,
                     "developerInstructions":self.instructions});
                 // This older setting would replace the profile.
                 if !self.profile {

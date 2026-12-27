@@ -2336,11 +2336,11 @@
             <div class="settings-card">
               <div class="settings-row">
                 <div class="settings-row-text">
-                  <label class="settings-row-title" id="learning-worker-label" for="learning-worker-select">Provider</label>
+                  <label class="settings-row-title" id="learning-provider-label" for="learning-provider-select">Provider</label>
                   <span class="settings-row-desc">Backend used to extract and explore reusable skills.</span>
                 </div>
                 <div class="settings-row-control">
-                  <select id="learning-worker-select" class="toolbar-select" aria-labelledby="learning-worker-label" title="Learning provider">
+                  <select id="learning-provider-select" class="toolbar-select" aria-labelledby="learning-provider-label" title="Learning provider">
                     <option value="">Use default model</option>
                   </select>
                 </div>
@@ -3713,10 +3713,10 @@
       return svg;
     }
     var WINDOW_NAMES = { '5h': '5 hours', '7d': 'week', month: 'month' };
-    function quotaFor(worker) {
+    function quotaFor(provider) {
       var limits = ((state.quota && state.quota.providers) || []).filter(function (p) { return (p.windows || []).length; });
       function of(id) { return limits.find(function (p) { return p.provider === id; }); }
-      return of(worker) || of(providerInfo(worker).same_as) || null;
+      return of(provider) || of(providerInfo(provider).same_as) || null;
     }
     function windowLeft(w) {
       var left = w.remaining_pct != null ? Number(w.remaining_pct) : 100 - Number(w.used_pct || 0);
@@ -3754,8 +3754,8 @@
       }
       var route = composerRoute();
       /* OpenCode also runs models from other accounts; the Go limit is not theirs. */
-      var elsewhere = route.worker === 'opencode' && /\//.test(route.model || '') && route.model.indexOf('opencode-go/') !== 0;
-      var q = elsewhere ? null : quotaFor(route.worker);
+      var elsewhere = route.provider === 'opencode' && /\//.test(route.model || '') && route.model.indexOf('opencode-go/') !== 0;
+      var q = elsewhere ? null : quotaFor(route.provider);
       if (q) {
         var tight = q.windows.slice().sort(function (a, b) { return windowLeft(a) - windowLeft(b); })[0];
         var left = windowLeft(tight);
@@ -3803,7 +3803,7 @@
           var fill = contextFill(run);
           if (run) {
             list.append(el('h3', 'pop-head', 'Context window'));
-            if (fill && fill.pct != null) list.append(quotaLine(modelLabel(composerRoute().worker, composerRoute().model), fill.pct, formatTokens(fill.used) + ' of ' + formatTokens(fill.window).replace('.0', ''), fill.pct >= 85));
+            if (fill && fill.pct != null) list.append(quotaLine(modelLabel(composerRoute().provider, composerRoute().model), fill.pct, formatTokens(fill.used) + ' of ' + formatTokens(fill.window).replace('.0', ''), fill.pct >= 85));
             else list.append(el('p', 'pop-note', fill ? formatTokens(fill.used) + ' tokens. This model does not report its limit.' : 'No reading yet for this session.'));
           }
           list.append(el('h3', 'pop-head', 'Provider limits'));
@@ -5744,7 +5744,7 @@
     /* Single lowercased searchable string per run, built once per render pass. */
     function runHaystack(r) {
       return [
-        r.name, r.id, r.role, packRoleLabel(r.role), r.worker, r.reviewer, r.status,
+        r.name, r.id, r.role, packRoleLabel(r.role), r.provider, r.watchdog, r.status,
         r.branch, r.base_branch, r.prompt, r.summary, r.error, r.project_root
       ].map(function (v) {
         return v === null || v === undefined ? '' : String(v).toLowerCase();
@@ -5823,7 +5823,7 @@
         Array.from(state.searchHits).sort().join(','),
         Math.floor(Date.now() / 60000),
         state.runs.map(function (r) {
-          return [r.id, r.status, r.updated_at_ms || 0, r.name || '', r.worker || '', r.role || '', r.bot_id || '', r.trigger || '',
+          return [r.id, r.status, r.updated_at_ms || 0, r.name || '', r.provider || '', r.role || '', r.bot_id || '', r.trigger || '',
             (r.tokens && r.tokens.in) || 0, (r.tokens && r.tokens.out) || 0].join(':');
         }).join('|')
       ].join('~');
@@ -6066,7 +6066,7 @@
       } else {
         row.appendChild(stateNode(run));
       }
-      row.title = [runName(run), packRoleLabel(run.role), modelLabel((run.routing || {}).worker || run.worker, (run.routing || {}).model), statusLabel(run.status), taskSummary(run)].filter(Boolean).join('\n');
+      row.title = [runName(run), packRoleLabel(run.role), modelLabel((run.routing || {}).provider || run.provider, (run.routing || {}).model), statusLabel(run.status), taskSummary(run)].filter(Boolean).join('\n');
       /* The first click opens the session, the next one hides or shows its agents. The second
          half of a double click does nothing, or a session would open without them. */
       function choose(again) {
@@ -6100,36 +6100,30 @@
         document.getElementById('run-summary').__sig = null;
         return;
       }
-      var active = run.worker;
+      var active = run.provider;
       for (var i = state.events.length - 1; i >= 0; --i) {
         var ev = state.events[i], info = ev.event || {};
         if ((info.type || ev.event_type) !== 'started' || packRoleId(ev.role) === 'watchdog') continue;
-        active = modelLabel(info.cli || run.worker, info.model || '');
+        active = modelLabel(info.cli || run.provider, info.model || '');
         break;
       }
       renderRunSummary(run, active);
     }
 
     /* Single source of truth for user-facing and canonical Pack role IDs,
-       mirroring dingo_core::role_names. Legacy aliases normalize to canonical
-       Pack IDs so the UI never emits or stores old terminology. */
+       mirroring dingo_core::role_names. Unknown names stay as they are,
+       so a role of the user keeps its name. */
     var PACK_ROLE_LABELS = {
       alpha: 'Alpha',
       hunter: 'Hunter',
       scout: 'Scout',
-      watchdog: 'Watchdog',
-      worker: 'Hunter',
-      planner: 'Scout',
-      reviewer: 'Watchdog'
+      watchdog: 'Watchdog'
     };
     var PACK_ROLE_IDS = {
       alpha: 'alpha',
       hunter: 'hunter',
       scout: 'scout',
-      watchdog: 'watchdog',
-      worker: 'hunter',
-      planner: 'scout',
-      reviewer: 'watchdog'
+      watchdog: 'watchdog'
     };
     function packRoleLabel(role) {
       var raw = String(role == null ? '' : role);
@@ -6165,7 +6159,7 @@
       deepseek: ['deepseek-reasoner', 'deepseek-chat']
     };
     /* Each role lists its candidates in order; the first one that is connected wins. */
-    function on(worker, model) { return { worker: worker, model: model || '' }; }
+    function on(provider, model) { return { provider: provider, model: model || '' }; }
     var PACK_PRESETS = [
       {
         id: 'fast', label: 'Fast', desc: 'Quick answers, low cost',
@@ -6200,8 +6194,8 @@
     ];
     var packDrawerState = { providers: [], loadingProviders: false, providersError: null };
 
-    function availableWorkers() {
-      var list = (state.config && state.config.workers) || [];
+    function availableProviders() {
+      var list = (state.config && state.config.provider_ids) || [];
       if (list.length) return list;
       return ['claude', 'codex', 'opencode'];
     }
@@ -6210,7 +6204,7 @@
       if (packDrawerState.providers && packDrawerState.providers.length) {
         return packDrawerState.providers;
       }
-      return availableWorkers().map(function (w) {
+      return availableProviders().map(function (w) {
         return {
           id: w,
           label: w,
@@ -6237,7 +6231,7 @@
       if (run && packRoleId(run.role || 'alpha') === cid) {
         var r = run.routing || {};
         return {
-          worker: r.worker || run.worker || (state.config && state.config.default_worker) || availableWorkers()[0],
+          provider: r.provider || run.provider || (state.config && state.config.default_provider) || availableProviders()[0],
           model: r.model || '',
           effort: r.effort || ''
         };
@@ -6249,8 +6243,8 @@
       var cfgMap = (state.config && state.config.role_routing) || {};
       var entry = cfgMap[cid] || cfgMap[roleName] || {};
       return {
-        worker: entry.worker || (state.config && state.config.default_worker) || availableWorkers()[0],
-        model: entry.model || (entry.worker ? '' : (state.config && state.config.default_model) || ''),
+        provider: entry.provider || (state.config && state.config.default_provider) || availableProviders()[0],
+        model: entry.model || (entry.provider ? '' : (state.config && state.config.default_model) || ''),
         effort: entry.effort || ''
       };
     }
@@ -6364,9 +6358,9 @@
         return f.id === id || (f.efforts && Object.keys(f.efforts).some(function (k) { return f.efforts[k] === id; }));
       }) || null;
     }
-    function modelLabel(worker, id) {
+    function modelLabel(provider, id) {
       if (!id) return 'Default model';
-      var meta = providerMeta(worker);
+      var meta = providerMeta(provider);
       var info = (meta.model_info || {})[id];
       if (info && info.name && /claude/.test(id)) return info.name.replace(/^Claude /, '');
       var claude = /^claude-([a-z]+)-(\d+)-(\d+)$/.exec(id);
@@ -6377,12 +6371,12 @@
     /* Where a model comes from, when one provider resells several sources. */
     function modelSource(id) { return id.indexOf('/') < 0 ? '' : id.replace(/\/[^/]*$/, ''); }
     function routeEffort(route) {
-      var family = route.model && familyOf(providerMeta(route.worker), route.model);
+      var family = route.model && familyOf(providerMeta(route.provider), route.model);
       if (family && family.efforts) return EFFORT_SUFFIX.exec(route.model)[1];
       return route.effort || '';
     }
     function effortChoices(route) {
-      var meta = providerMeta(route.worker);
+      var meta = providerMeta(route.provider);
       var family = route.model && familyOf(meta, route.model);
       var all = (state.config && state.config.effort_levels) || ['low', 'medium', 'high', 'xhigh'];
       if (family && family.efforts) return all.filter(function (e) { return family.efforts[e]; });
@@ -6390,7 +6384,7 @@
       return [''].concat(known && known.length ? all.filter(function (e) { return known.indexOf(e) >= 0; }) : all);
     }
     function withEffort(route, effort) {
-      var family = route.model && familyOf(providerMeta(route.worker), route.model);
+      var family = route.model && familyOf(providerMeta(route.provider), route.model);
       return Object.assign({}, route, {
         effort: effort,
         model: family && family.efforts && family.efforts[effort] ? family.efforts[effort] : route.model
@@ -6425,10 +6419,10 @@
         if (!state.config.role_routing) state.config.role_routing = {};
         state.config.role_routing[role] = value;
       }
-      apply({ worker: route.worker, model: route.model || null, effort: route.effort || null });
+      apply({ provider: route.provider, model: route.model || null, effort: route.effort || null });
       paintRoutes();
       var payload = {
-        role_model: { role: role, worker: route.worker, model: route.model || null },
+        role_model: { role: role, provider: route.provider, model: route.model || null },
         effort: route.effort || null,
         effort_role: role
       };
@@ -6446,8 +6440,8 @@
     function paintRoutes() {
       var route = composerRoute();
       var model = document.querySelector('#pick-model .pick-text');
-      model.textContent = modelLabel(route.worker, route.model);
-      document.getElementById('pick-model').title = providerMeta(route.worker).label + (route.model ? ', ' + route.model : '');
+      model.textContent = modelLabel(route.provider, route.model);
+      document.getElementById('pick-model').title = providerMeta(route.provider).label + (route.model ? ', ' + route.model : '');
       document.getElementById('pick-model').setAttribute('aria-label', 'Model: ' + model.textContent);
       var effort = effortText(routeEffort(route));
       document.querySelector('#pick-effort .pick-text').textContent = effort === 'Default' ? 'Effort' : effort;
@@ -6502,7 +6496,7 @@
         var list = el('div', 'pop-list');
         box.append(find, list);
         var hits = [], at = 0;
-        var currentFamily = route.model ? familyOf(providerMeta(route.worker), route.model) : null;
+        var currentFamily = route.model ? familyOf(providerMeta(route.provider), route.model) : null;
         function mark(scroll) {
           hits.forEach(function (b, i) { b.classList.toggle('on', i === at); });
             if (scroll && at === 0) list.scrollTop = 0;
@@ -6513,10 +6507,10 @@
           hits.push(b);
           list.appendChild(b);
         }
-        function pick(worker, family) {
+        function pick(provider, family) {
           while (popovers.length && popovers[popovers.length - 1].el !== box) closePopover(false);
           closePopover(true);
-          var base = worker === route.worker ? route : { worker: worker, model: '', effort: route.effort };
+          var base = provider === route.provider ? route : { provider: provider, model: '', effort: route.effort };
           choose(withModel(base, family));
         }
         function paint() {
@@ -6527,7 +6521,7 @@
           providerCatalogList().filter(function (p) {
             if (only) return p.id === only;
             var twin = sameModels(p.id);
-            return p.available !== false && !(twin && p.id !== route.worker && providerMeta(twin).available);
+            return p.available !== false && !(twin && p.id !== route.provider && providerMeta(twin).available);
           }).forEach(function (p) {
             var families = modelFamilies(p).filter(function (f) {
               var info = (p.model_info || {})[f.id] || {};
@@ -6539,7 +6533,7 @@
             head.append(el('span', '', p.label || p.id));
             if (families.some(function (f) { return perMillion((p.model_info || {})[f.id]); })) head.append(el('span', '', 'per million tokens, in / out'));
             list.appendChild(head);
-            var mine = p.id === route.worker;
+            var mine = p.id === route.provider;
             var sources = new Set((p.models || []).map(modelSource)).size;
             if (!words.length) {
               if (mine && !route.model) selected = hits.length;
@@ -6562,7 +6556,7 @@
           var typed = input.value.trim();
           if (typed && !hits.length) {
             push(optionButton(el('span', 'cut', 'Use "' + typed + '"'), '', false, function () {
-              pick(only || route.worker, { id: typed, base: typed, efforts: null });
+              pick(only || route.provider, { id: typed, base: typed, efforts: null });
             }));
           }
           at = words.length ? 0 : Math.max(0, selected);
@@ -6583,7 +6577,7 @@
       });
     }
     function openEffortMenu(anchor, route, choose) {
-      var info = (providerMeta(route.worker).model_info || {})[route.model] || {};
+      var info = (providerMeta(route.provider).model_info || {})[route.model] || {};
       openPopover(anchor, { width: 300, label: 'Choose the effort' }, function (box) {
         var list = el('div', 'pop-list');
         effortChoices(route).forEach(function (id) {
@@ -6614,7 +6608,7 @@
       PACK_ROLES.forEach(function (r) {
         var own = run && r.id === leadRole ? run : null;
         var route = own ? currentRouteForRole(r.id) : defaultRouteForRole(r.id);
-        var meta = providerMeta(route.worker);
+        var meta = providerMeta(route.provider);
         var line = el('div', 'pack-line');
         line.dataset.packRole = r.id;
         var bot = el('span', 'pack-bot');
@@ -6632,21 +6626,21 @@
           b.addEventListener('click', function () { open(b); });
           return b;
         }
-        var provider = cell('provider', meta.label || route.worker, function (b) {
-          openProviderMenu(b, route.worker, function (id) {
-            if (id === route.worker) return;
+        var provider = cell('provider', meta.label || route.provider, function (b) {
+          openProviderMenu(b, route.provider, function (id) {
+            if (id === route.provider) return;
             var kept = lastModelFor[r.id + ':' + id] || '';
-            lastModelFor[r.id + ':' + route.worker] = route.model;
-            saveRoute(r.id, { worker: id, model: kept, effort: route.effort }, own);
+            lastModelFor[r.id + ':' + route.provider] = route.model;
+            saveRoute(r.id, { provider: id, model: kept, effort: route.effort }, own);
           });
         });
         if (meta.available === false) {
           provider.setAttribute('aria-invalid', 'true');
-          provider.title = (meta.label || route.worker) + ' is not connected';
+          provider.title = (meta.label || route.provider) + ' is not connected';
         }
         line.append(bot, provider,
-          cell('model', modelLabel(route.worker, route.model), function (b) {
-            openModelMenu(b, route, function (next) { saveRoute(r.id, next, own); }, route.worker);
+          cell('model', modelLabel(route.provider, route.model), function (b) {
+            openModelMenu(b, route, function (next) { saveRoute(r.id, next, own); }, route.provider);
           }),
           cell('effort', effortText(routeEffort(route)), function (b) {
             openEffortMenu(b, route, function (next) { saveRoute(r.id, next, own); });
@@ -6664,7 +6658,7 @@
         b.setAttribute('aria-pressed', String(PACK_ROLES.every(function (r) {
           var want = presetRoute(preset, r.id);
           var have = run && r.id === leadRole ? currentRouteForRole(r.id) : defaultRouteForRole(r.id);
-          return have.worker === want.worker && have.model === want.model && routeEffort(have) === routeEffort(want);
+          return have.provider === want.provider && have.model === want.model && routeEffort(have) === routeEffort(want);
         })));
         b.addEventListener('click', function () { applyPackPreset(preset, run); });
         group.append(b);
@@ -6689,15 +6683,15 @@
     var PACK_ROLE_JOBS = { alpha: 'Leads and merges', hunter: 'Writes the code', watchdog: 'Reviews and tests', scout: 'Explores and plans' };
     function botForRole(id) { return botForRun({ role: id, trigger: 'subagent' }); }
     function presetRoute(preset, role) {
-      var ready = function (id) { return providerMeta(id).available !== false && availableWorkers().indexOf(id) >= 0; };
+      var ready = function (id) { return providerMeta(id).available !== false && availableProviders().indexOf(id) >= 0; };
       var spec = (preset.roles[role] || []).find(function (s) {
-        return ready(s.worker) && (!s.model || !(providerMeta(s.worker).models || []).length || providerMeta(s.worker).models.indexOf(s.model) >= 0);
+        return ready(s.provider) && (!s.model || !(providerMeta(s.provider).models || []).length || providerMeta(s.provider).models.indexOf(s.model) >= 0);
       });
       if (!spec) {
         var fallback = defaultRouteForRole(role);
-        return { worker: fallback.worker, model: fallback.model, effort: preset.effort[role] || '' };
+        return { provider: fallback.provider, model: fallback.model, effort: preset.effort[role] || '' };
       }
-      return { worker: spec.worker, model: spec.model || '', effort: preset.effort[role] || '' };
+      return { provider: spec.provider, model: spec.model || '', effort: preset.effort[role] || '' };
     }
     function applyPackPreset(preset, run) {
       var leadRole = run ? packRoleId(run.role || 'alpha') : '';
@@ -7002,12 +6996,12 @@
       return [];
     }
 
-    function preferredReadyWorker() {
+    function preferredReadyProvider() {
       var list = detectedProviderList();
       /* The list begins with what Dingo recommends. */
       var ready = list.find(function (p) { return p && p.id && p.available === true; });
       if (ready) return ready.id;
-      var rec = state.config && state.config.recommended_worker;
+      var rec = state.config && state.config.recommended_provider;
       return rec || '';
     }
 
@@ -7018,19 +7012,19 @@
       var byId = {};
       list.forEach(function (p) { if (p && p.id) byId[p.id] = p; });
       sel.textContent = '';
-      var defWorker = cfg.default_worker || 'auto';
-      var defInfo = byId[defWorker];
-      var defLabel = 'Default (' + defWorker + (defInfo && defInfo.available ? ' · ready' : '') + ')';
+      var defProvider = cfg.default_provider || 'auto';
+      var defInfo = byId[defProvider];
+      var defLabel = 'Default (' + defProvider + (defInfo && defInfo.available ? ' · ready' : '') + ')';
       var defOpt = el('option', '', defLabel);
       defOpt.value = '';
       sel.appendChild(defOpt);
-      var workers = (cfg.workers || []).slice();
-      workers.sort(function (a, b) {
+      var providers = (cfg.provider_ids || []).slice();
+      providers.sort(function (a, b) {
         var ar = byId[a] && byId[a].available ? 0 : (byId[a] && byId[a].cli_installed ? 1 : 2);
         var br = byId[b] && byId[b].available ? 0 : (byId[b] && byId[b].cli_installed ? 1 : 2);
         return ar - br;
       });
-      workers.forEach(function (w) {
+      providers.forEach(function (w) {
         var info = byId[w];
         var label = info && info.label ? info.label : w;
         if (info && info.available) label += ' · ready';
@@ -7873,7 +7867,7 @@
       row.title = 'Open the conversation with ' + runName(run);
       var who = el('span', 'cut');
       var route = run.routing || {};
-      who.append(el('strong', '', runName(run)), el('small', '', packRoleLabel(run.role) + ', ' + modelLabel(route.worker || run.worker, route.model)), el('span', 'task', taskSummary(run)));
+      who.append(el('strong', '', runName(run)), el('small', '', packRoleLabel(run.role) + ', ' + modelLabel(route.provider || run.provider, route.model)), el('span', 'task', taskSummary(run)));
       row.append(runAvatar(run, 28), who, stateNode(run));
       row.addEventListener('click', function () { openAgent(run.id); });
       return row;
@@ -10576,7 +10570,7 @@
         tr.appendChild(scoreTd);
 
         tr.appendChild(el('td', '', e.task_kind || 'all'));
-        tr.appendChild(el('td', 'mono', (e.worker || '') + ' / ' + (e.model || 'default')));
+        tr.appendChild(el('td', 'mono', (e.provider || '') + ' / ' + (e.model || 'default')));
         tr.appendChild(el('td', '', formatPct(e.success_rate) + ' (' + (e.succeeded_runs || 0) + '/' + (e.total_runs || 0) + ')'));
         tr.appendChild(el('td', '', formatDurationMs(e.median_duration_ms || 0)));
         tr.appendChild(el('td', '', formatTokens(e.avg_tokens || 0)));
@@ -10636,7 +10630,7 @@
       cost = cost || {
         total_runs: 0, total_input_tokens: 0, total_output_tokens: 0,
         total_cache_read_tokens: 0, total_cache_write_tokens: 0, total_estimated_usd: 0,
-        by_project: [], by_model: [], by_agent: [], by_worker: [], top_runs: []
+        by_project: [], by_model: [], by_agent: [], by_provider: [], top_runs: []
       };
 
       var kpi = el('div', 'costs-kpi-grid');
@@ -10660,7 +10654,7 @@
       if ((cost.by_project || []).length > 1) grid.appendChild(renderCostBreakdownCard('By Project', cost.by_project));
       grid.appendChild(renderCostBreakdownCard('By Model', cost.by_model));
       grid.appendChild(renderCostBreakdownCard('By Agent', cost.by_agent, true));
-      grid.appendChild(renderCostBreakdownCard('By Backend', cost.by_worker));
+      grid.appendChild(renderCostBreakdownCard('By Backend', cost.by_provider));
       stack.appendChild(grid);
 
       var topCard = el('div', 'section-card');
@@ -10690,7 +10684,7 @@
           }
           tr.appendChild(nameTd);
           tr.appendChild(el('td', '', packRoleLabel(r.role_name || 'hunter')));
-          tr.appendChild(el('td', 'mono', (r.worker || '') + ' / ' + (r.model || '')));
+          tr.appendChild(el('td', 'mono', (r.provider || '') + ' / ' + (r.model || '')));
           var tokSum = (r.input_tokens || 0) + (r.output_tokens || 0) + (r.cache_read_tokens || 0) + (r.cache_write_tokens || 0);
           tr.appendChild(el('td', '', formatTokens(tokSum)));
           tr.appendChild(el('td', '', formatUsd(r.estimated_usd)));
@@ -11963,7 +11957,7 @@
         var r = m.run;
         parts.push([r.id, r.status, r.updated_at_ms || 0,
           (r.tokens && r.tokens.in) || 0, (r.tokens && r.tokens.out) || 0,
-          r.name || '', r.prompt || '', r.worker || '', r.role || '', r.branch || ''].join(':'));
+          r.name || '', r.prompt || '', r.provider || '', r.role || '', r.branch || ''].join(':'));
       });
       var history = workflowSnapshotsFor(state.selectedId);
       if (history.length) {
@@ -12265,10 +12259,10 @@
       var tokens = run.tokens || {};
       var rows = [
         ['Agent', agentName(run) + ', ' + packRoleLabel(run.role)],
-        ['Model', modelLabel(route.worker || run.worker, route.model)],
-        ['Provider', providerMeta(route.worker || run.worker).label || run.worker],
-        ['Effort', effortText(routeEffort({ worker: route.worker || run.worker, model: route.model || '', effort: route.effort || '' }))],
-        ['Last turn ran on', reported || run.worker],
+        ['Model', modelLabel(route.provider || run.provider, route.model)],
+        ['Provider', providerMeta(route.provider || run.provider).label || run.provider],
+        ['Effort', effortText(routeEffort({ provider: route.provider || run.provider, model: route.model || '', effort: route.effort || '' }))],
+        ['Last turn ran on', reported || run.provider],
         ['Tokens', formatTokens(tokens.in || 0) + ' in, ' + formatTokens(tokens.out || 0) + ' out'],
         ['Read from cache', formatTokens(tokens.cache_read || 0)],
         ['Cost', formatCost(run.cost_usd) || 'Not known for this model'],
@@ -12635,7 +12629,7 @@
 
         var foot = el('div', 'map-node-foot');
         var metaParts = [];
-        if (linkedRun && linkedRun.worker) metaParts.push(linkedRun.worker);
+        if (linkedRun && linkedRun.provider) metaParts.push(linkedRun.provider);
         if (linkedRun && linkedRun.branch) metaParts.push(linkedRun.branch);
         var footMeta = el('span', 'map-node-foot-meta', metaParts.length ? metaParts.join(' · ') : packRoleLabel(step.role));
         if (linkedRun && linkedRun.branch) footMeta.title = linkedRun.branch;
@@ -13092,10 +13086,10 @@
       nodesEl.textContent = '';
 
       /* Audit Territory hull when a watchdog is active alongside sibling hunters. */
-      var reviewers = family.members.filter(function (m) {
+      var watchdogs = family.members.filter(function (m) {
         return m.run.id !== family.root.id && packRoleId(m.run.role) === 'watchdog';
       });
-      if (reviewers.length) {
+      if (watchdogs.length) {
         var audited = family.members.filter(function (m) {
           return m.run.id !== family.root.id && positions[m.run.id];
         });
@@ -13109,14 +13103,14 @@
             if (p.y + p.h > maxY2) maxY2 = p.y + p.h;
           });
           var hull = el('div', 'scent-territory');
-          hull.setAttribute('data-audit-territory', reviewers[0].run.id);
+          hull.setAttribute('data-audit-territory', watchdogs[0].run.id);
           hull.style.left = (minX - 18) + 'px';
           hull.style.top = (minY - 22) + 'px';
           hull.style.width = (maxX2 - minX + 36) + 'px';
           hull.style.height = (maxY2 - minY + 40) + 'px';
           var pill = el('div', 'scent-territory-pill');
           pill.appendChild(el('span', 'scent-territory-dot'));
-          pill.appendChild(document.createTextNode('Reviewed by ' + (reviewers[0].run.name || 'Watchdog')));
+          pill.appendChild(document.createTextNode('Reviewed by ' + (watchdogs[0].run.name || 'Watchdog')));
           hull.appendChild(pill);
           nodesEl.appendChild(hull);
         }
@@ -13144,7 +13138,7 @@
           cHead.appendChild(runAvatar(r, 40));
           var cName = el('div', 'map-node-name');
           cName.appendChild(el('strong', 'alpha-core-name', r.name || r.id.slice(0, 8)));
-          var leadSub = r.branch || r.worker || 'Session lead';
+          var leadSub = r.branch || r.provider || 'Session lead';
           var cSub = el('span', '', leadSub);
           cSub.title = leadSub;
           cName.appendChild(cSub);
@@ -13158,7 +13152,7 @@
           }
 
           var cFoot = el('div', 'map-node-foot');
-          cFoot.appendChild(el('span', 'map-node-foot-meta alpha-core-meta tabular', formatTokens(tok) + (r.worker ? ' · ' + r.worker : '')));
+          cFoot.appendChild(el('span', 'map-node-foot-meta alpha-core-meta tabular', formatTokens(tok) + (r.provider ? ' · ' + r.provider : '')));
           cFoot.appendChild(el('span', 'map-node-pill' + (pillCls ? ' ' + pillCls : ''), statusLabel(r.status)));
           core.appendChild(cFoot);
 
@@ -13191,7 +13185,7 @@
         head.appendChild(runAvatar(r, 40));
         var nameWrap = el('div', 'map-node-name');
         nameWrap.appendChild(el('strong', '', r.name || r.id.slice(0, 8)));
-        var nodeSub = r.branch || r.worker || packRoleLabel(r.role);
+        var nodeSub = r.branch || r.provider || packRoleLabel(r.role);
         var subEl = el('span', '', nodeSub);
         subEl.title = nodeSub;
         nameWrap.appendChild(subEl);
@@ -13212,8 +13206,8 @@
         card.appendChild(meter);
 
         var foot = el('div', 'map-node-foot');
-        var metaText = r.worker || packRoleLabel(r.role);
-        if (r.branch && r.worker) metaText = r.worker + ' · ' + r.branch;
+        var metaText = r.provider || packRoleLabel(r.role);
+        if (r.branch && r.provider) metaText = r.provider + ' · ' + r.branch;
         var fMeta = el('span', 'map-node-foot-meta', metaText);
         if (r.branch) fMeta.title = r.branch;
         foot.appendChild(fMeta);
@@ -13421,7 +13415,7 @@
       }
       document.getElementById('subagent-input').placeholder = 'Message ' + runName(sel);
       /* The face and the state follow the run on their own; the buttons keep their focus. */
-      var key = JSON.stringify([sel.id, runName(sel), sel.role, sel.worker, sel.routing, others.length > 1]);
+      var key = JSON.stringify([sel.id, runName(sel), sel.role, sel.provider, sel.routing, others.length > 1]);
       if (head.key === key) return;
       head.key = key;
       head.textContent = '';
@@ -13439,7 +13433,7 @@
       }
       var who = el('span', 'grow');
       var route = sel.routing || {};
-      who.append(el('strong', '', runName(sel)), el('small', '', packRoleLabel(sel.role || 'hunter') + ', ' + modelLabel(route.worker || sel.worker, route.model)));
+      who.append(el('strong', '', runName(sel)), el('small', '', packRoleLabel(sel.role || 'hunter') + ', ' + modelLabel(route.provider || sel.provider, route.model)));
       who.title = sel.prompt || '';
       var openBtn = el('button', 'btn-secondary', 'Open');
       openBtn.type = 'button';
@@ -13856,10 +13850,10 @@
     /* Those of the agent that gets the message. Where Dingo has the same name, its own command runs. */
     function agentCommands() {
       var run = getRun(state.selectedId);
-      var worker = (!run && state.draftRoute && state.draftRoute.worker) || currentRouteForRole((run && run.role) || 'alpha').worker;
+      var provider = (!run && state.draftRoute && state.draftRoute.provider) || currentRouteForRole((run && run.role) || 'alpha').provider;
       var own = SLASH_COMMANDS.map(function (c) { return c.cmd; });
-      return (agentCommandLists.byAgent[worker] || []).map(function (c) {
-        return { cmd: '/' + c.name, insert: '/' + c.name + ' ', desc: providerShortName(worker) + ': ' + c.description };
+      return (agentCommandLists.byAgent[provider] || []).map(function (c) {
+        return { cmd: '/' + c.name, insert: '/' + c.name + ' ', desc: providerShortName(provider) + ': ' + c.description };
       }).filter(function (c) { return own.indexOf(c.cmd) < 0; });
     }
     function slashCommands() {
@@ -13872,7 +13866,7 @@
 
     function computeWebSuggestions(raw) {
       var skills = (state.config && state.config.skills) ? state.config.skills : [];
-      var workers = (state.config && state.config.workers) || [];
+      var providers = (state.config && state.config.provider_ids) || [];
 
       /* Inline @file autocomplete anywhere in input */
       if (raw && !/\s$/.test(raw)) {
@@ -13951,7 +13945,7 @@
         var trailing = /\s$/.test(rest);
         if (parts.length === 0 || (parts.length === 1 && !trailing)) {
           var q = (parts[0] || '').toLowerCase();
-          var opts = workers.map(function (w) { return { label: w, insert: '/model ' + w + ' ', desc: 'Backend' }; })
+          var opts = providers.map(function (w) { return { label: w, insert: '/model ' + w + ' ', desc: 'Backend' }; })
             .concat(['alpha', 'hunter', 'scout', 'watchdog'].map(function (r) {
               var display = packRoleLabel(r);
               return { label: display + ' role', search: display + ' role ' + r, insert: '/model ' + display.toLowerCase() + ' ', desc: 'Configure role backend/model' };
@@ -13964,7 +13958,7 @@
             var q2 = (parts[1] || '').toLowerCase();
             return {
               title: 'Backends for ' + packRoleLabel(p0),
-              items: workers.filter(function (w) { return !q2 || w.indexOf(q2) >= 0; })
+              items: providers.filter(function (w) { return !q2 || w.indexOf(q2) >= 0; })
                 .map(function (w) { return { label: w, insert: '/model ' + parts[0] + ' ' + w + ' ', desc: 'Backend' }; })
             };
           }
@@ -13976,7 +13970,7 @@
         var qw = raw.slice(7).trim().toLowerCase();
         return {
           title: 'Backends',
-          items: workers.filter(function (w) { return !qw || w.indexOf(qw) >= 0; })
+          items: providers.filter(function (w) { return !qw || w.indexOf(qw) >= 0; })
             .map(function (w) { return { label: w, insert: '/alpha ' + w, desc: 'Set Alpha backend' }; })
         };
       }
@@ -14384,25 +14378,25 @@
           }
           var knownRoles = ['alpha', 'hunter', 'scout', 'watchdog'];
           var selected = getRun(state.selectedId);
-          var role = packRoleId((selected && selected.role) || 'alpha'), workerName = mp[0], modelName = mp.slice(1).join(' ');
+          var role = packRoleId((selected && selected.role) || 'alpha'), providerName = mp[0], modelName = mp.slice(1).join(' ');
           var requestedRole = packRoleId(mp[0]);
           if (cmd === '/model' && knownRoles.indexOf(requestedRole) >= 0) {
             role = requestedRole;
-            workerName = mp[1] || '';
+            providerName = mp[1] || '';
             modelName = mp.slice(2).join(' ');
           }
-          if (!workerName) {
+          if (!providerName) {
             slashNotice('Usage', '`/model ' + packRoleLabel(role) + ' <backend> [model]`', false);
             return;
           }
-          apiPost('/api/settings', { run_id: state.selectedId, role_model: { role: role, worker: workerName, model: modelName || null } })
+          apiPost('/api/settings', { run_id: state.selectedId, role_model: { role: role, provider: providerName, model: modelName || null } })
             .then(function () {
-              var desc = packRoleLabel(role) + ' → `' + workerName + (modelName ? ' / ' + modelName : '') + '`';
+              var desc = packRoleLabel(role) + ' → `' + providerName + (modelName ? ' / ' + modelName : '') + '`';
               appendLocalNotice('Model Updated', desc, false);
               toast('Model updated', 'success');
               pollRuns();
               if (selected) return;
-              if (role === 'alpha') { state.draftRoute = { worker: workerName, model: modelName || '', effort: '' }; paintRoutes(); }
+              if (role === 'alpha') { state.draftRoute = { provider: providerName, model: modelName || '', effort: '' }; paintRoutes(); }
             })
             .catch(function (e) { recoverDraft(); toast(e.message, 'error'); });
           return;
@@ -14489,7 +14483,7 @@
           project_root: getProjectRoot(),
           prompt: text,
           role_name: planMode ? 'scout' : 'alpha',
-          worker: draft.worker || null,
+          provider: draft.provider || null,
           model: draft.model || null,
           effort: draft.effort || null,
           no_review: noReview
@@ -14814,18 +14808,18 @@
         box.appendChild(fPrompt);
 
         var row1 = el('div', 'field-row');
-        var fWorker = el('div', 'field');
-        fWorker.appendChild(el('label', '', 'Backend'));
+        var fProvider = el('div', 'field');
+        fProvider.appendChild(el('label', '', 'Backend'));
         var wSel = el('select');
         wSel.setAttribute('aria-label', 'Backend');
         var dOpt = el('option', '', 'default');
         dOpt.value = '';
         wSel.appendChild(dOpt);
-        ((state.config && state.config.workers) || []).forEach(function (w) {
+        ((state.config && state.config.provider_ids) || []).forEach(function (w) {
           var o = el('option', '', w); o.value = w; wSel.appendChild(o);
         });
-        fWorker.appendChild(wSel);
-        row1.appendChild(fWorker);
+        fProvider.appendChild(wSel);
+        row1.appendChild(fProvider);
 
         var fRole = el('div', 'field');
         fRole.appendChild(el('label', '', 'Role'));
@@ -14886,7 +14880,7 @@
           apiPost('/api/runs', {
             project_root: rootInp.value.trim() || state.cwd,
             prompt: prompt,
-            worker: wSel.value || null,
+            provider: wSel.value || null,
             role_name: rSel.value || null,
             model: mInp.value.trim() || null,
             parent_run_id: parentRunId || null,
@@ -14965,7 +14959,7 @@
             role: String(step.role || ''),
             prompt_template: String(step.prompt_template || ''),
             depends_on: Array.isArray(step.depends_on) ? step.depends_on.map(String) : [],
-            worker: step.worker ? String(step.worker) : null,
+            provider: step.provider ? String(step.provider) : null,
             no_review: step.no_review !== false,
             isolated: !!step.isolated
           };
@@ -14989,7 +14983,7 @@
             role: String(step.role || '').trim(),
             prompt_template: String(step.prompt_template || ''),
             depends_on: deps,
-            worker: step.worker ? String(step.worker) : null,
+            provider: step.provider ? String(step.provider) : null,
             no_review: !!step.no_review,
             isolated: !!step.isolated
           };
@@ -15286,15 +15280,15 @@
               var badge = el('span', 'wf-seat-badge', badgeText);
               row.appendChild(badge);
 
-              var provider = el('div', 'wf-seat-provider');
+              var seatLine = el('div', 'wf-seat-provider');
               if (action === 'substitute' && seat.substituted_from) {
-                provider.textContent = String(seat.substituted_from) + ' → ' + String(seat.worker || '')
+                seatLine.textContent = String(seat.substituted_from) + ' → ' + String(seat.provider || '')
                   + (seat.model ? ' · ' + seat.model : '');
               } else {
-                provider.textContent = 'backend ' + String(seat.worker || seat.requested_worker || '')
+                seatLine.textContent = 'backend ' + String(seat.provider || seat.requested_provider || '')
                   + (seat.model ? ' · ' + seat.model : '');
               }
-              row.appendChild(provider);
+              row.appendChild(seatLine);
 
               var detailBits = [];
               if (Array.isArray(seat.blocked_by) && seat.blocked_by.length) {
@@ -15646,7 +15640,7 @@
               role: 'hunter',
               prompt_template: '',
               depends_on: [],
-              worker: null,
+              provider: null,
               no_review: true,
               isolated: false
             });
@@ -15934,7 +15928,7 @@
           editorHost.appendChild(stepsWrap);
 
           var stepRefs = [];
-          var workers = availableWorkers();
+          var providers = availableProviders();
 
           function nextStepId() {
             var used = {};
@@ -16033,31 +16027,31 @@
               wrap.appendChild(head);
 
               var grid = el('div', 'wf-step-grid');
-              var fWorker = el('div', 'field');
-              var workerLabel = el('label', '', 'Backend');
-              workerLabel.htmlFor = 'wf-step-' + index + '-worker';
-              fWorker.appendChild(workerLabel);
-              var workerSel = el('select');
-              workerSel.id = 'wf-step-' + index + '-worker';
-              workerSel.setAttribute('aria-label', 'Step ' + (index + 1) + ' backend');
-              workerSel.setAttribute('data-testid', 'workflow-step-' + (index + 1) + '-worker');
+              var fProvider = el('div', 'field');
+              var providerLabel = el('label', '', 'Backend');
+              providerLabel.htmlFor = 'wf-step-' + index + '-provider';
+              fProvider.appendChild(providerLabel);
+              var providerSel = el('select');
+              providerSel.id = 'wf-step-' + index + '-provider';
+              providerSel.setAttribute('aria-label', 'Step ' + (index + 1) + ' backend');
+              providerSel.setAttribute('data-testid', 'workflow-step-' + (index + 1) + '-provider');
               var inherit = el('option', '', 'Inherit (default)');
               inherit.value = '';
-              workerSel.appendChild(inherit);
-              workers.forEach(function (worker) {
-                var option = el('option', '', worker);
-                option.value = worker;
-                workerSel.appendChild(option);
+              providerSel.appendChild(inherit);
+              providers.forEach(function (provider) {
+                var option = el('option', '', provider);
+                option.value = provider;
+                providerSel.appendChild(option);
               });
-              if (step.worker && workers.indexOf(step.worker) < 0) {
-                var extra = el('option', '', step.worker);
-                extra.value = step.worker;
-                workerSel.appendChild(extra);
+              if (step.provider && providers.indexOf(step.provider) < 0) {
+                var extra = el('option', '', step.provider);
+                extra.value = step.provider;
+                providerSel.appendChild(extra);
               }
-              workerSel.value = step.worker || '';
-              workerSel.addEventListener('change', function () { step.worker = workerSel.value || null; });
-              fWorker.appendChild(workerSel);
-              grid.appendChild(fWorker);
+              providerSel.value = step.provider || '';
+              providerSel.addEventListener('change', function () { step.provider = providerSel.value || null; });
+              fProvider.appendChild(providerSel);
+              grid.appendChild(fProvider);
 
               var fDeps = el('div', 'field');
               var depsLabel = el('label', '', 'Dependencies');
@@ -16141,7 +16135,7 @@
                 step: step,
                 legend: legend,
                 idInput: idInput,
-                workerSel: workerSel,
+                providerSel: providerSel,
                 depSelect: depSelect,
                 depHint: depHint,
                 promptEl: promptEl,
@@ -18543,13 +18537,13 @@
       return (state.config && state.config.cwd) || state.cwd || state.draftProject || getProjectRoot() || '.';
     }
 
-    function learningWorkerRoute() {
+    function learningProviderRoute() {
       var cfg = state.config || {};
       var routing = cfg.role_routing || {};
-      var workerRoute = routing.hunter || routing.worker || {};
+      var providerRoute = routing.hunter || routing.provider || {};
       return {
-        worker: workerRoute.worker || cfg.default_worker || availableWorkers()[0] || '',
-        model: workerRoute.model || ''
+        provider: providerRoute.provider || cfg.default_provider || availableProviders()[0] || '',
+        model: providerRoute.model || ''
       };
     }
 
@@ -18559,7 +18553,7 @@
         if (p && p.id && ids.indexOf(p.id) < 0) ids.push(p.id);
       });
       if (!ids.length) {
-        availableWorkers().forEach(function (id) {
+        availableProviders().forEach(function (id) {
           if (id && ids.indexOf(id) < 0) ids.push(id);
         });
       }
@@ -18613,57 +18607,57 @@
     }
 
     function populateLearningSettings() {
-      var workerSel = document.getElementById('learning-worker-select');
-      if (!workerSel) return;
+      var providerSel = document.getElementById('learning-provider-select');
+      if (!providerSel) return;
       var cfg = state.config || {};
       var routing = cfg.role_routing || {};
       var learner = routing.learner || {};
       var providerIds = learningProviderIds();
-      var currentWorker = learner.worker ? String(learner.worker) : '';
+      var currentProvider = learner.provider ? String(learner.provider) : '';
       var currentModel = learner.model ? String(learner.model) : '';
-      workerSel.textContent = '';
+      providerSel.textContent = '';
       var useOpt = el('option', '', 'Use default model');
       useOpt.value = '';
-      workerSel.appendChild(useOpt);
+      providerSel.appendChild(useOpt);
       providerIds.forEach(function (id) {
         var meta = providerMeta(id);
         var labelText = meta && meta.label && meta.label !== id ? (meta.label + ' (' + id + ')') : id;
         var opt = el('option', '', labelText);
         opt.value = id;
-        workerSel.appendChild(opt);
+        providerSel.appendChild(opt);
       });
-      if (!currentWorker || providerIds.indexOf(currentWorker) < 0) {
-        currentWorker = '';
+      if (!currentProvider || providerIds.indexOf(currentProvider) < 0) {
+        currentProvider = '';
         currentModel = '';
       }
-      workerSel.value = currentWorker;
-      populateLearningModelControl(currentWorker, currentModel);
+      providerSel.value = currentProvider;
+      populateLearningModelControl(currentProvider, currentModel);
     }
 
     function saveLearningSettings() {
       var btn = document.getElementById('learning-save-btn');
-      var workerSel = document.getElementById('learning-worker-select');
+      var providerSel = document.getElementById('learning-provider-select');
       if (btn) btn.disabled = true;
-      var provider = workerSel ? (workerSel.value || '') : '';
+      var provider = providerSel ? (providerSel.value || '') : '';
       var providerIds = learningProviderIds();
-      var useWorkerModel = !provider || providerIds.indexOf(provider) < 0;
-      var route = learningWorkerRoute();
-      var worker = useWorkerModel
-        ? (route.worker || availableWorkers()[0] || '')
+      var useProviderModel = !provider || providerIds.indexOf(provider) < 0;
+      var route = learningProviderRoute();
+      var provider = useProviderModel
+        ? (route.provider || availableProviders()[0] || '')
         : provider;
-      if (!worker) {
+      if (!provider) {
         if (btn) btn.disabled = false;
         toast('Default model unavailable', 'error');
         return;
       }
-      var model = useWorkerModel ? null : (currentLearningModel() || null);
-      apiPost('/api/settings', { role_model: { role: 'learner', worker: worker, model: model || null } })
+      var model = useProviderModel ? null : (currentLearningModel() || null);
+      apiPost('/api/settings', { role_model: { role: 'learner', provider: provider, model: model || null } })
         .then(function () {
           if (!state.config) state.config = {};
           if (!state.config.role_routing) state.config.role_routing = {};
           var prev = state.config.role_routing.learner || {};
           state.config.role_routing.learner = {
-            worker: worker,
+            provider: provider,
             model: model || null,
             effort: prev.effort || null
           };
@@ -19874,11 +19868,11 @@
         /* The agent picked here is the Pack's provider, not one draft's. */
         ['alpha', 'hunter', 'scout', 'watchdog'].forEach(function (role) {
           var current = ((state.config || {}).role_routing || {})[role] || {};
-          saveRoute(role, { worker: opts.agent, model: null, effort: current.effort || null });
+          saveRoute(role, { provider: opts.agent, model: null, effort: current.effort || null });
         });
         state.draftRoute = null;
       } else if (opts.agent !== undefined) {
-        state.draftRoute = opts.agent ? { worker: opts.agent, model: '', effort: '' } : null;
+        state.draftRoute = opts.agent ? { provider: opts.agent, model: '', effort: '' } : null;
         paintRoutes();
       }
       onboardingState.firstRun = false;
@@ -19905,11 +19899,11 @@
       var cfg = state.config || {};
       var list = detectedProviderList();
       if (!list.length || list.some(function (p) { return p && p.id === onboardingState.agent && p.available === true; })) return;
-      var defWorker = cfg.default_worker || '';
-      var defReady = list.some(function (p) { return p && p.id === defWorker && p.available === true; });
+      var defProvider = cfg.default_provider || '';
+      var defReady = list.some(function (p) { return p && p.id === defProvider && p.available === true; });
       /* On first run the default is the built-in fallback, not a choice. */
       if (defReady && !onboardingState.firstRun) return;
-      var best = preferredReadyWorker();
+      var best = preferredReadyProvider();
       if (best) onboardingState.agent = best;
     }
 
@@ -19919,7 +19913,7 @@
       onboardingState.banners = {};
       onboardingState.project = needsFolder() ? '' : getProjectRoot();
       onboardingState.projectTouched = false;
-      onboardingState.agent = state.draftRoute ? state.draftRoute.worker : '';
+      onboardingState.agent = state.draftRoute ? state.draftRoute.provider : '';
       onboardingState.agentTouched = !!onboardingState.agent;
       onboardingState.connectionsTouched = false;
       onboardingState.connectionsOpen = !onboardingReadiness().ready;
@@ -20000,11 +19994,11 @@
         var installedNeedAuth = allProvs.filter(function (p) { return p && !p.available && p.cli_installed === true && authKind(p) === 'cli_oauth'; });
         var det = el('div', 'onboarding-detected');
         det.id = 'onboarding-detected';
-        var activeWorker = onboardingState.agent || ((state.config && state.config.default_worker) || '');
+        var activeProvider = onboardingState.agent || ((state.config && state.config.default_provider) || '');
         if (readyProvs.length || installedNeedAuth.length) {
           det.appendChild(el('span', 'onboarding-detected-label', 'Found:'));
           readyProvs.forEach(function (p) {
-            var chip = el('button', 'onboarding-detected-chip' + (activeWorker === p.id ? ' is-selected' : ''));
+            var chip = el('button', 'onboarding-detected-chip' + (activeProvider === p.id ? ' is-selected' : ''));
             chip.type = 'button';
             chip.title = (p.cli_path ? p.cli_path + ' · ' : '') + (p.status || 'Ready');
             chip.appendChild(el('span', 'onboarding-detected-dot'));
@@ -20294,10 +20288,10 @@
           btns[next].click();
         });
       }
-      var learningWorkerSel = document.getElementById('learning-worker-select');
-      if (learningWorkerSel) {
-        learningWorkerSel.addEventListener('change', function () {
-          populateLearningModelControl(learningWorkerSel.value || '', '');
+      var learningProviderSel = document.getElementById('learning-provider-select');
+      if (learningProviderSel) {
+        learningProviderSel.addEventListener('change', function () {
+          populateLearningModelControl(learningProviderSel.value || '', '');
         });
       }
       var learningSaveBtn = document.getElementById('learning-save-btn');
@@ -20821,7 +20815,7 @@
           });
 
           (packDrawerState.providers || []).forEach(function (p) {
-            var providerId = p.worker || p.id || '';
+            var providerId = p.id || '';
             var models = Array.isArray(p.models) ? p.models : [];
             models.forEach(function (m) {
               var mid = typeof m === 'string' ? m : (m.id || m.name || '');
@@ -20833,7 +20827,7 @@
                 sub: (p.label || providerId) + (providerId ? ' (' + providerId + ')' : ''),
                 badge: providerId || 'model',
                 run: function () {
-                  saveRoute('alpha', { worker: providerId, model: mid, effort: (((state.config || {}).role_routing || {}).alpha || {}).effort || null }).then(function (ok) {
+                  saveRoute('alpha', { provider: providerId, model: mid, effort: (((state.config || {}).role_routing || {}).alpha || {}).effort || null }).then(function (ok) {
                     if (ok) toast('Alpha now uses ' + providerId + ' / ' + mid, 'success');
                   });
                 }

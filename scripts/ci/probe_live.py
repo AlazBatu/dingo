@@ -108,7 +108,7 @@ def try_cli(base: Path, dingo: Path, links: dict, cli: str, mode: str, show: boo
         user.start()
         forms.start()
         try:
-            probe.last = probe.call("dispatch", f"Look at this [image: {picture}] and go", "--worker", cli, "--no-review", "--json", "--wait")
+            probe.last = probe.call("dispatch", f"Look at this [image: {picture}] and go", "--provider", cli, "--no-review", "--json", "--wait")
         except subprocess.TimeoutExpired:
             probe.last = subprocess.CompletedProcess([], 1, "", "no end in time")
         finally:
@@ -159,7 +159,7 @@ def goes_on_in_the_background(base: Path, dingo: Path, links: dict, cli: str, sh
         model.script = [[ "shell", {"command": work, "description": "d", "background": True}] for work in (command, "sleep 5; echo LATER")]
     count = lambda: len(ticks.read_text()) if ticks.exists() else 0
     with probe.serving():
-        probe.call("dispatch", "Start it", "--worker", cli, "--no-review", "--json", "--wait")
+        probe.call("dispatch", "Start it", "--provider", cli, "--no-review", "--json", "--wait")
         with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
             run = conn.execute("select id from runs").fetchone()[0]
         first = count()
@@ -219,7 +219,7 @@ def takes_a_message_while_it_works(base: Path, dingo: Path, links: dict, cli: st
         model.script[0][1]["yield_time_ms"] = 6000
     with probe.serving():
         started = time.time()
-        turn = threading.Thread(target=probe.call, args=("dispatch", "Go", "--worker", cli, "--no-review", "--json", "--wait"))
+        turn = threading.Thread(target=probe.call, args=("dispatch", "Go", "--provider", cli, "--no-review", "--json", "--wait"))
         turn.start()
         while not (probe.data / "state.db").exists() or not any(k == "tool_call" for k, _ in events(probe)[0]):
             time.sleep(0.2)
@@ -258,7 +258,7 @@ def stops_what_was_detached(base: Path, dingo: Path, links: dict, cli: str, show
     model.script = [shell(cli, f"nohup sh -c '{loop}' >/dev/null 2>&1 &"), shell(cli, f'nohup node -e "{other}" >/dev/null 2>&1 &')]
     count = lambda: [len(path.read_text()) if path.exists() else 0 for path in ticks.values()]
     with probe.serving():
-        probe.call("dispatch", "Start it", "--worker", cli, "--no-review", "--json", "--wait")
+        probe.call("dispatch", "Start it", "--provider", cli, "--no-review", "--json", "--wait")
         with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
             run = conn.execute("select id from runs").fetchone()[0]
         time.sleep(1)
@@ -305,7 +305,7 @@ def runs_its_own_commands(base: Path, dingo: Path, links: dict, cli: str, show: 
         return model.seen[before:]
 
     with probe.serving():
-        probe.call("dispatch", "Say hi", "--worker", cli, "--no-review", "--json", "--wait")
+        probe.call("dispatch", "Say hi", "--provider", cli, "--no-review", "--json", "--wait")
         with contextlib.closing(sqlite3.connect(f"file:{probe.data}/state.db?mode=ro", uri=True)) as conn:
             run = conn.execute("select id from runs").fetchone()[0]
         later = follow(run, command)
@@ -314,7 +314,7 @@ def runs_its_own_commands(base: Path, dingo: Path, links: dict, cli: str, show: 
             checks["reviews"] = any("current code changes" in one for one in follow(run, "/review"))
         if expected:
             before = len(model.seen)
-            probe.call("dispatch", command, "--worker", cli, "--no-review", "--json", "--wait")
+            probe.call("dispatch", command, "--provider", cli, "--no-review", "--json", "--wait")
             checks["runs it first"] = any(expected in one for one in model.seen[before:])
     server.shutdown()
     if show:
@@ -349,7 +349,7 @@ def says_that_it_waits(base: Path, dingo: Path, links: dict, cli: str, show: boo
     probe.data.mkdir(exist_ok=True)
     started = time.time()
     with probe.serving():
-        probe.call("dispatch", "Say hi", "--worker", cli, "--no-review", "--json", "--wait")
+        probe.call("dispatch", "Say hi", "--provider", cli, "--no-review", "--json", "--wait")
     seconds = time.time() - started
     server.shutdown()
     log, runs = events(probe)

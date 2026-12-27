@@ -426,6 +426,7 @@ pub(crate) fn attachment_folders(ctx: &crate::tools::ToolRunContext) -> Vec<Path
 /// `delegate-tools` endpoint, which runs tracked `dingo dispatch --parent` calls.
 fn delegate_session_server(
     working_dir: &std::path::Path,
+    cli: ProviderId,
 ) -> Option<(
     Option<crate::session_tools::Registration>,
     crate::mcp::McpServerConfig,
@@ -435,6 +436,7 @@ fn delegate_session_server(
             || (c.actor.bot_id.is_some() && c.approval_handler.is_some())
             || crate::browser::available(c)
     })?;
+    let ctx = crate::providers::modes::with_choice(ctx, cli);
     let exe = std::env::current_exe().ok()?;
     delegate_endpoint(&ctx, &exe, working_dir)
 }
@@ -1157,7 +1159,7 @@ fn converse(
     limits: Limits,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<(), AdapterError> {
-    // A reviewer judges with fresh eyes, once, and leaves the agent of the session alone.
+    // A Watchdog judges with fresh eyes, once, and leaves the agent of the session alone.
     let context = crate::tools::current_run_context()
         .filter(|ctx| ctx.approval_handler.is_some() && !ctx.actor.reviews);
     let scope = belongings.tools.as_ref().map(|tools| tools.0.clone());

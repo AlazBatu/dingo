@@ -349,7 +349,7 @@ fn workspace_write_allows_dependency_caches() {
         ".gradle/.tmp/a",
         ".gradle/caches/modules-2/a.jar",
         ".gradle/daemon/9/registry.bin",
-        ".gradle/workers/a",
+        ".gradle/providers/a",
         gradle_lock,
         ".m2/repository/org/a.jar",
         "Library/Caches/go-build/00/a",

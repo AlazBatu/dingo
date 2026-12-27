@@ -74,7 +74,7 @@ pub mod version;
 pub mod workflows;
 pub mod workspace;
 
-pub use role_names::{legacy_role_alias, role_display_name, role_id_for_name};
+pub use role_names::{role_display_name, role_id_for_name};
 pub use workspace::shared_cargo_target_dir;
 
 #[cfg(test)]

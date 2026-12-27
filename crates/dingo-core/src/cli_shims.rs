@@ -1,6 +1,6 @@
 //! PATH shims that stop agents from launching other agent CLIs behind Dingo's back.
 //!
-//! A worker that runs `claude -p ...` (or `opencode`, `agy`, `codex`) from its shell starts an
+//! An agent that runs `claude -p ...` (or `opencode`, `agy`, `codex`) from its shell starts an
 //! untracked agent: no run record, no events, invisible in the TUI and Web UI. Instructions alone
 //! do not prevent this, so every process Dingo spawns inside a run gets a `PATH` whose first entry
 //! is a shim directory. Each shim refuses to run when `DINGO_RUN_ID` is set and prints the

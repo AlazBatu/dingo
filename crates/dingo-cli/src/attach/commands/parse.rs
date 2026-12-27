@@ -5,7 +5,7 @@ pub enum InputAction {
     Ignore,
     /// Open an empty new-session draft that waits for the first message.
     NewDraft,
-    SetWorker(ProviderId),
+    SetProvider(ProviderId),
     ToggleDiff,
     ToggleCommits,
     /// `/effort <level|default> [role]`: live effort for all roles, or for one role.
@@ -27,9 +27,9 @@ pub enum InputAction {
     /// `/web stop`: shut down the background web UI server.
     StopWeb,
     RetryRun,
-    SetReviewer {
+    SetWatchdog {
         enabled: bool,
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         model: Option<String>,
     },
     SetToolProfile {
@@ -47,7 +47,7 @@ pub enum InputAction {
     Start {
         project_root: PathBuf,
         prompt: String,
-        worker: ProviderId,
+        provider: ProviderId,
         parent_run_id: Option<String>,
         role_name: String,
         no_review: bool,
@@ -56,7 +56,7 @@ pub enum InputAction {
         parent_run_id: Option<String>,
         project_root: PathBuf,
         prompt: String,
-        worker: ProviderId,
+        provider: ProviderId,
         role_name: String,
     },
     ListRoles,
@@ -124,7 +124,7 @@ pub enum InputAction {
     SetPermissionMode(PermissionMode),
     SetRoleModel {
         role: String,
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         model: Option<String>,
     },
     Rewind {
@@ -136,13 +136,13 @@ pub enum InputAction {
         run_id: String,
     },
     Compare {
-        workers: Vec<ProviderId>,
+        providers: Vec<ProviderId>,
         prompt: String,
     },
     Advise {
         project_root: PathBuf,
         prompt: String,
-        worker: ProviderId,
+        provider: ProviderId,
     },
     ListMcp,
     McpEnable {
@@ -186,7 +186,7 @@ pub fn parse_input_action(
     raw: &str,
     selected_run_id: Option<&str>,
     project_root: &Path,
-    default_worker: ProviderId,
+    default_provider: ProviderId,
 ) -> InputAction {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -230,20 +230,20 @@ pub fn parse_input_action(
         }
         "/web stop" => return InputAction::StopWeb,
         "/retry" => return InputAction::RetryRun,
-        "/reviewer" => {
-            return InputAction::Notice("usage: /reviewer <off|on|backend> [model]".to_owned());
+        "/watchdog" => {
+            return InputAction::Notice("usage: /watchdog <off|on|backend> [model]".to_owned());
         }
-        "/reviewer off" | "/reviewer none" => {
-            return InputAction::SetReviewer {
+        "/watchdog off" | "/watchdog none" => {
+            return InputAction::SetWatchdog {
                 enabled: false,
-                worker: None,
+                provider: None,
                 model: None,
             };
         }
-        "/reviewer on" => {
-            return InputAction::SetReviewer {
+        "/watchdog on" => {
+            return InputAction::SetWatchdog {
                 enabled: true,
-                worker: None,
+                provider: None,
                 model: None,
             };
         }
@@ -400,34 +400,34 @@ pub fn parse_input_action(
         return InputAction::ExportReplay { path };
     }
 
-    if let Some(rest) = trimmed.strip_prefix("/reviewer ") {
+    if let Some(rest) = trimmed.strip_prefix("/watchdog ") {
         let mut parts = rest.split_whitespace();
         let Some(first) = parts.next() else {
-            return InputAction::Notice("usage: /reviewer <off|on|backend> [model]".to_owned());
+            return InputAction::Notice("usage: /watchdog <off|on|backend> [model]".to_owned());
         };
         if matches!(first.to_ascii_lowercase().as_str(), "off" | "none") {
-            return InputAction::SetReviewer {
+            return InputAction::SetWatchdog {
                 enabled: false,
-                worker: None,
+                provider: None,
                 model: None,
             };
         }
         if first.eq_ignore_ascii_case("on") {
-            return InputAction::SetReviewer {
+            return InputAction::SetWatchdog {
                 enabled: true,
-                worker: None,
+                provider: None,
                 model: None,
             };
         }
-        let Ok(worker) = first.parse::<ProviderId>() else {
+        let Ok(provider) = first.parse::<ProviderId>() else {
             return InputAction::Notice(format!(
-                "unknown reviewer backend '{first}'; expected off, on, claude, opencode, claude-oauth, antigravity, agy"
+                "unknown watchdog backend '{first}'; expected off, on, claude, opencode, claude-oauth, antigravity, agy"
             ));
         };
         let model = parts.next().map(ToOwned::to_owned);
-        return InputAction::SetReviewer {
+        return InputAction::SetWatchdog {
             enabled: true,
-            worker: Some(worker),
+            provider: Some(provider),
             model,
         };
     }
@@ -490,14 +490,14 @@ pub fn parse_input_action(
 
     if let Some(rest) = trimmed
         .strip_prefix("/alpha")
-        .or_else(|| trimmed.strip_prefix("/worker"))
+        .or_else(|| trimmed.strip_prefix("/provider"))
     {
         let arg = rest.trim();
         if arg.is_empty() {
-            return InputAction::Notice(format!("active backend: {default_worker}"));
+            return InputAction::Notice(format!("active backend: {default_provider}"));
         }
         return match arg.parse::<ProviderId>() {
-            Ok(kind) => InputAction::SetWorker(kind),
+            Ok(kind) => InputAction::SetProvider(kind),
             Err(err) => InputAction::Notice(err.to_string()),
         };
     }
@@ -546,7 +546,7 @@ pub fn parse_input_action(
             };
             return InputAction::SetRoleModel {
                 role: "alpha".to_owned(),
-                worker: Some(kind),
+                provider: Some(kind),
                 model,
             };
         }
@@ -554,7 +554,7 @@ pub fn parse_input_action(
             return InputAction::Notice("usage: /model [role] <backend> [model]".to_owned());
         }
         let role = dingo_core::role_id_for_name(parts[0]).to_ascii_lowercase();
-        let worker = match parts[1].parse::<ProviderId>() {
+        let provider = match parts[1].parse::<ProviderId>() {
             Ok(k) => Some(k),
             Err(err) => return InputAction::Notice(err.to_string()),
         };
@@ -565,7 +565,7 @@ pub fn parse_input_action(
         };
         return InputAction::SetRoleModel {
             role,
-            worker,
+            provider,
             model,
         };
     }
@@ -582,24 +582,24 @@ pub fn parse_input_action(
         if prompt.is_empty() {
             return InputAction::Notice("usage: /compare <w1>,<w2> <prompt>".to_owned());
         }
-        let mut workers = Vec::new();
+        let mut providers = Vec::new();
         for tok in list_raw.split(',') {
             let t = tok.trim();
             if t.is_empty() {
                 continue;
             }
             match t.parse::<ProviderId>() {
-                Ok(kind) => workers.push(kind),
+                Ok(kind) => providers.push(kind),
                 Err(err) => return InputAction::Notice(err.to_string()),
             }
         }
-        if workers.len() < 2 {
+        if providers.len() < 2 {
             return InputAction::Notice(
                 "provide at least 2 comma-separated backends for /compare".to_owned(),
             );
         }
         return InputAction::Compare {
-            workers,
+            providers,
             prompt: prompt.to_owned(),
         };
     }
@@ -754,7 +754,7 @@ pub fn parse_input_action(
             parent_run_id: selected_run_id.map(str::to_owned),
             project_root: project_root.to_path_buf(),
             prompt: task.to_owned(),
-            worker: default_worker,
+            provider: default_provider,
             role_name,
         };
     }
@@ -770,7 +770,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: prompt.to_owned(),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -785,7 +785,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: prompt.to_owned(),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -824,7 +824,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: hunt_prompt(None),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -835,7 +835,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: hunt_prompt((!target.is_empty()).then_some(target)),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -846,7 +846,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: sniff_prompt(),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -864,7 +864,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: track_prompt(symbol),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "scout".to_owned(),
             no_review: true,
@@ -882,7 +882,7 @@ pub fn parse_input_action(
         return InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: pack_prompt(task),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -896,7 +896,7 @@ pub fn parse_input_action(
         .strip_prefix("/advise ")
         .or_else(|| trimmed.strip_prefix("/get-advise "))
     {
-        return parse_advise(rest, project_root, default_worker);
+        return parse_advise(rest, project_root, default_provider);
     }
 
     match selected_run_id {
@@ -907,7 +907,7 @@ pub fn parse_input_action(
         None => InputAction::Start {
             project_root: project_root.to_path_buf(),
             prompt: trimmed.to_owned(),
-            worker: default_worker,
+            provider: default_provider,
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             no_review: true,
@@ -972,7 +972,7 @@ fn parse_mcp_command(trimmed: &str) -> InputAction {
     }
 }
 
-fn parse_advise(rest: &str, project_root: &Path, default_worker: ProviderId) -> InputAction {
+fn parse_advise(rest: &str, project_root: &Path, default_provider: ProviderId) -> InputAction {
     let arg = rest.trim();
     if arg.is_empty() {
         return InputAction::Notice(ADVISE_USAGE.to_owned());
@@ -988,13 +988,13 @@ fn parse_advise(rest: &str, project_root: &Path, default_worker: ProviderId) -> 
         return InputAction::Advise {
             project_root: project_root.to_path_buf(),
             prompt: advise_prompt(remainder),
-            worker: kind,
+            provider: kind,
         };
     }
     InputAction::Advise {
         project_root: project_root.to_path_buf(),
         prompt: advise_prompt(arg),
-        worker: pick_adviser_backend(default_worker),
+        provider: pick_adviser_backend(default_provider),
     }
 }
 

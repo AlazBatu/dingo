@@ -270,14 +270,14 @@ enum Commands {
     },
     /// Reads one document for the file preview and prints it as JSON.
     #[command(hide = true)]
-    PreviewWorker {
+    PreviewHelper {
         format: String,
         path: PathBuf,
         #[arg(long, default_value_t = 0)]
         part: usize,
         #[arg(long, default_value_t = 0)]
         from: usize,
-        #[arg(long, default_value_t = preview::WORKER_MEMORY_MB)]
+        #[arg(long, default_value_t = preview::HELPER_MEMORY_MB)]
         memory_mb: u64,
     },
     /// Daemon-less delegation MCP endpoint for a delegate-only Alpha run.
@@ -309,14 +309,14 @@ enum Commands {
         prompt: Option<String>,
         /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         /// Model name override for the backend.
         #[arg(long)]
         model: Option<String>,
-        /// Reviewer CLI backend (defaults to `.dingo/config.toml` or claude).
+        /// Watchdog CLI backend (defaults to `.dingo/config.toml` or claude).
         #[arg(long)]
-        reviewer: Option<ProviderId>,
-        /// Skip the reviewer step after verification.
+        watchdog: Option<ProviderId>,
+        /// Skip the Watchdog step after verification.
         #[arg(long)]
         no_review: bool,
         /// Has no effect any more: the output is always plain.
@@ -398,8 +398,8 @@ enum Commands {
         prompt: String,
         /// Comma-separated list of backends (e.g. `claude,opencode`).
         #[arg(long, value_delimiter = ',')]
-        workers: Vec<ProviderId>,
-        /// Skip the reviewer step for comparison runs.
+        providers: Vec<ProviderId>,
+        /// Skip the Watchdog step for comparison runs.
         #[arg(long)]
         no_review: bool,
         /// Emit a machine-readable JSON object.
@@ -415,7 +415,7 @@ enum Commands {
         parent: Option<String>,
         /// CLI backend (defaults to `.dingo/config.toml`, else the first of claude, codex, opencode and agy with a login).
         #[arg(long)]
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         /// Model name override for the dispatched run.
         #[arg(long)]
         model: Option<String>,
@@ -425,7 +425,7 @@ enum Commands {
         /// Soul/persona name for the dispatched run (built-in or `.dingo/souls/<name>.md`).
         #[arg(long)]
         soul: Option<String>,
-        /// Skip the reviewer step after verification.
+        /// Skip the Watchdog step after verification.
         #[arg(long)]
         no_review: bool,
         /// Wait for daemon-dispatched run completion instead of returning once started.
@@ -606,7 +606,7 @@ enum Commands {
         parent: Option<String>,
         /// Optional backend override (defaults to active/parent session or role config).
         #[arg(long)]
-        worker: Option<ProviderId>,
+        provider: Option<ProviderId>,
         /// Optional explicit model override.
         #[arg(long)]
         model: Option<String>,
@@ -774,7 +774,7 @@ struct RoleMutationArgs {
     instructions: Option<String>,
     /// Optional backend override for this role.
     #[arg(long)]
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     /// Optional model override for this role.
     #[arg(long)]
     model: Option<String>,
@@ -1173,7 +1173,17 @@ fn main() -> ExitCode {
 }
 
 fn run_cli() -> Result<ExitCode, String> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        let replaced =
+            env::args().find_map(|arg| dingo_core::store::old_names::replaced_option(&arg));
+        match replaced.filter(|_| err.kind() == clap::error::ErrorKind::UnknownArgument) {
+            Some(hint) => {
+                eprintln!("error: {hint}");
+                std::process::exit(2)
+            }
+            None => err.exit(),
+        }
+    });
     let base_data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
     let effective_profile = cli
         .profile
@@ -1204,7 +1214,7 @@ fn run_cli() -> Result<ExitCode, String> {
             session_tools::serve(&socket, &turn, browser)?;
             Ok(ExitCode::SUCCESS)
         }
-        Some(Commands::PreviewWorker {
+        Some(Commands::PreviewHelper {
             format,
             path,
             part,
@@ -1212,7 +1222,7 @@ fn run_cli() -> Result<ExitCode, String> {
             memory_mb,
         }) => {
             preview::limit_memory(memory_mb * 1024 * 1024);
-            println!("{}", preview::run_worker(&format, &path, part, from)?);
+            println!("{}", preview::run_helper(&format, &path, part, from)?);
             Ok(ExitCode::SUCCESS)
         }
         Some(Commands::DelegateTools { parent }) => {
@@ -1235,9 +1245,9 @@ fn run_cli() -> Result<ExitCode, String> {
         }) => handle_init(&cwd, &data_dir, force, with_docs, json),
         Some(Commands::Run {
             prompt,
-            worker,
+            provider,
             model,
-            reviewer,
+            watchdog,
             no_review,
             no_tui,
             auto_merge,
@@ -1249,9 +1259,9 @@ fn run_cli() -> Result<ExitCode, String> {
             &cwd,
             &data_dir,
             prompt,
-            worker,
+            provider,
             model,
-            reviewer,
+            watchdog,
             no_review,
             no_tui,
             auto_merge,
@@ -1277,14 +1287,14 @@ fn run_cli() -> Result<ExitCode, String> {
         }) => handle_rewind(&data_dir, &run_id, steps, keep_files, json),
         Some(Commands::Compare {
             prompt,
-            workers,
+            providers,
             no_review,
             json,
-        }) => handle_compare(&cwd, &data_dir, prompt, workers, no_review, json),
+        }) => handle_compare(&cwd, &data_dir, prompt, providers, no_review, json),
         Some(Commands::Dispatch {
             prompt,
             parent,
-            worker,
+            provider,
             model,
             role,
             soul,
@@ -1292,7 +1302,7 @@ fn run_cli() -> Result<ExitCode, String> {
             wait,
             json,
         }) => handle_dispatch_with_soul(
-            &cwd, &data_dir, prompt, parent, worker, model, role, soul, no_review, wait, json,
+            &cwd, &data_dir, prompt, parent, provider, model, role, soul, no_review, wait, json,
         ),
         Some(Commands::Skills { command, json }) => handle_skills(&cwd, command, json),
         Some(Commands::Learn { action }) => handle_learn(&cwd, &data_dir, action),
@@ -1345,7 +1355,7 @@ fn run_cli() -> Result<ExitCode, String> {
             allow_no_verify,
             max_iter,
             parent,
-            worker,
+            provider,
             model,
             json,
         }) => handle_goal(
@@ -1356,7 +1366,7 @@ fn run_cli() -> Result<ExitCode, String> {
             allow_no_verify,
             max_iter,
             parent,
-            worker,
+            provider,
             model,
             json,
         ),
@@ -1838,8 +1848,8 @@ fn handle_init(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let config_path = init_project(cwd, force).map_err(|e| e.to_string())?;
-    let worker_role = cwd.join(".dingo/roles/hunter.md");
-    let reviewer_role = cwd.join(".dingo/roles/watchdog.md");
+    let provider_role = cwd.join(".dingo/roles/hunter.md");
+    let watchdog_role = cwd.join(".dingo/roles/watchdog.md");
     let docs_report = if with_docs {
         Some(init_project_docs(cwd, None, force)?)
     } else {
@@ -1857,8 +1867,8 @@ fn handle_init(
             "initialized": true,
             "config": config_path.display().to_string(),
             "roles": [
-                worker_role.display().to_string(),
-                reviewer_role.display().to_string(),
+                provider_role.display().to_string(),
+                watchdog_role.display().to_string(),
             ],
             "docs": docs_report.as_ref().map(|report| serde_json::json!({
                 "wiki_dir": report.wiki_dir.display().to_string(),
@@ -1871,8 +1881,8 @@ fn handle_init(
     } else {
         println!("Initialized Dingo configuration:");
         println!("  {}", config_path.display());
-        println!("  {}", worker_role.display());
-        println!("  {}", reviewer_role.display());
+        println!("  {}", provider_role.display());
+        println!("  {}", watchdog_role.display());
         if let Some(ref report) = docs_report {
             println!(
                 "Initialized optional knowledge base at {} ({} created, {} skipped)",
@@ -1897,9 +1907,9 @@ fn handle_run(
     cwd: &Path,
     data_dir: &Path,
     prompt_arg: Option<String>,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<String>,
-    reviewer: Option<ProviderId>,
+    watchdog: Option<ProviderId>,
     no_review: bool,
     no_tui: bool,
     auto_merge: bool,
@@ -1911,22 +1921,22 @@ fn handle_run(
     let prompt = resolve_prompt_input(prompt_arg)?;
     let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
 
-    let (role_worker, mut worker_model) = config.resolve_role_with_file(cwd, "hunter");
+    let (role_provider, mut provider_model) = config.resolve_role_with_file(cwd, "hunter");
     // `--effort` applies to this run only and beats the role/default effort from config.
-    let worker_effort = effort.or_else(|| config.resolve_effort("hunter"));
-    let reviewer_effort = effort.or_else(|| config.resolve_effort("watchdog"));
-    let active_worker = worker.unwrap_or(role_worker);
-    if worker.is_some_and(|w| w != role_worker) {
-        worker_model = None;
+    let provider_effort = effort.or_else(|| config.resolve_effort("hunter"));
+    let watchdog_effort = effort.or_else(|| config.resolve_effort("watchdog"));
+    let active_provider = provider.unwrap_or(role_provider);
+    if provider.is_some_and(|w| w != role_provider) {
+        provider_model = None;
     }
     if model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-        worker_model = model;
+        provider_model = model;
     }
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
-    let active_reviewer = if no_review {
+    let (rev_provider, watchdog_model) = config.resolve_role_with_file(cwd, "watchdog");
+    let active_watchdog = if no_review {
         None
     } else {
-        reviewer.or(Some(rev_worker))
+        watchdog.or(Some(rev_provider))
     };
     let merge_policy = if auto_merge {
         MergePolicy::AutoMerge
@@ -1935,7 +1945,7 @@ fn handle_run(
     };
 
     let role_instructions = load_role_instructions(cwd, "hunter");
-    let reviewer_instructions = load_role_instructions(cwd, "watchdog");
+    let watchdog_instructions = load_role_instructions(cwd, "watchdog");
     let parent_run_id = env::var("DINGO_RUN_ID")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -1969,15 +1979,15 @@ fn handle_run(
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         prompt,
-        worker: active_worker,
-        reviewer: active_reviewer,
+        provider: active_provider,
+        watchdog: active_watchdog,
         merge_policy,
         isolated_worktree: false,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
         verify: config.verify,
         role_instructions,
-        reviewer_instructions,
+        watchdog_instructions,
         parent_run_id,
         role_name: "hunter".to_owned(),
         cancel_flag: None,
@@ -1989,22 +1999,25 @@ fn handle_run(
     let _ = no_tui;
     let record = {
         let store = open_store(data_dir)?;
-        let worker_adapter =
-            adapter_for_with_model_effort(active_worker, worker_model.as_deref(), worker_effort);
-        let reviewer_adapter = active_reviewer
-            .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
+        let provider_adapter = adapter_for_with_model_effort(
+            active_provider,
+            provider_model.as_deref(),
+            provider_effort,
+        );
+        let watchdog_adapter = active_watchdog
+            .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
 
         let mut json_stream = JsonEventStream::new();
         let mut current_run_id: Option<String> = None;
         dingo_core::engine::execute_run_with_routing(
             &store,
-            worker_adapter.as_ref(),
-            reviewer_adapter.as_deref(),
+            provider_adapter.as_ref(),
+            watchdog_adapter.as_deref(),
             &options,
             Some(dingo_core::config::RoleModelConfig {
-                worker: Some(options.worker),
-                model: worker_model,
-                effort: worker_effort,
+                provider: Some(options.provider),
+                model: provider_model,
+                effort: provider_effort,
             }),
             &mut |progress| {
                 if json_output {
@@ -2033,7 +2046,7 @@ fn handle_run(
         println!("Run summary:");
         println!("  run_id: {}", record.id);
         println!("  status: {}", record.status.as_str());
-        println!("  backend: {}", record.worker);
+        println!("  backend: {}", record.provider);
         if let Some(ref branch) = record.branch_name {
             println!("  branch: {branch}");
         }
@@ -2202,7 +2215,7 @@ fn print_progress(progress: &RunProgress) {
             run_id,
             parent_run_id,
             role_name,
-            worker,
+            provider,
             prompt,
             name,
             ..
@@ -2214,11 +2227,11 @@ fn print_progress(progress: &RunProgress) {
                 .unwrap_or_default();
             if let Some(parent) = parent_run_id {
                 println!(
-                    "[run_started] id={run_id}{tag} parent={parent} role={role_name} backend={worker} prompt={prompt}"
+                    "[run_started] id={run_id}{tag} parent={parent} role={role_name} backend={provider} prompt={prompt}"
                 );
             } else {
                 println!(
-                    "[run_started] id={run_id}{tag} role={role_name} backend={worker} prompt={prompt}"
+                    "[run_started] id={run_id}{tag} role={role_name} backend={provider} prompt={prompt}"
                 );
             }
         }
@@ -2309,7 +2322,7 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
                     "id": run.id,
                     "name": run.display_name(),
                     "status": run.status,
-                    "worker": run.worker,
+                    "provider": run.provider,
                     "branch": run.branch_name,
                     "input_tokens": run.input_tokens,
                     "output_tokens": run.output_tokens,
@@ -2356,7 +2369,7 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
             short_id,
             callsign,
             run.status.as_str(),
-            run.worker.name(),
+            run.provider.name(),
             branch,
             tokens,
             cache,
@@ -2616,22 +2629,22 @@ fn handle_compare(
     cwd: &Path,
     data_dir: &Path,
     prompt: String,
-    workers: Vec<ProviderId>,
+    providers: Vec<ProviderId>,
     no_review: bool,
     json_output: bool,
 ) -> Result<ExitCode, String> {
-    let backends = if workers.is_empty() {
+    let backends = if providers.is_empty() {
         vec![ProviderId::CLAUDE, ProviderId::OPENCODE]
     } else {
-        workers
+        providers
     };
 
     let config = ProjectConfig::load_for_new_run(cwd, data_dir).map_err(|e| e.to_string())?;
     let policy = load_role_permission_policy(cwd, data_dir, "hunter");
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
-    let active_reviewer = if no_review { None } else { Some(rev_worker) };
+    let (rev_provider, watchdog_model) = config.resolve_role_with_file(cwd, "watchdog");
+    let active_watchdog = if no_review { None } else { Some(rev_provider) };
     let role_instructions = load_role_instructions(cwd, "hunter");
-    let reviewer_instructions = load_role_instructions(cwd, "watchdog");
+    let watchdog_instructions = load_role_instructions(cwd, "watchdog");
 
     let mut handles = Vec::with_capacity(backends.len());
     for kind in backends {
@@ -2641,18 +2654,18 @@ fn handle_compare(
         let verify = config.verify.clone();
         let policy_owned = policy.clone();
         let role_inst = role_instructions.clone();
-        let rev_inst = reviewer_instructions.clone();
-        let rev_model = reviewer_model.clone();
+        let rev_inst = watchdog_instructions.clone();
+        let rev_model = watchdog_model.clone();
         let max_retries = config.defaults.max_retries;
         let max_tool_calls = config.defaults.max_tool_calls;
-        let worker_effort = config.resolve_effort("hunter");
-        let reviewer_effort = config.resolve_effort("watchdog");
+        let provider_effort = config.resolve_effort("hunter");
+        let watchdog_effort = config.resolve_effort("watchdog");
 
         handles.push(thread::spawn(move || {
             let store = open_store(&data_owned)?;
-            let worker_adapter = adapter_for_with_model_effort(kind, None, worker_effort);
-            let reviewer_adapter = active_reviewer
-                .map(|k| adapter_for_with_model_effort(k, rev_model.as_deref(), reviewer_effort));
+            let provider_adapter = adapter_for_with_model_effort(kind, None, provider_effort);
+            let watchdog_adapter = active_watchdog
+                .map(|k| adapter_for_with_model_effort(k, rev_model.as_deref(), watchdog_effort));
             let options = RunOptions {
                 actor: dingo_core::actor::ActorContext::user(),
                 project_root: cwd_owned,
@@ -2660,23 +2673,23 @@ fn handle_compare(
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
                 prompt: prompt_owned,
-                worker: kind,
-                reviewer: active_reviewer,
+                provider: kind,
+                watchdog: active_watchdog,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: true,
                 max_retries,
                 max_tool_calls,
                 verify,
                 role_instructions: role_inst,
-                reviewer_instructions: rev_inst,
+                watchdog_instructions: rev_inst,
                 cancel_flag: None,
                 permission_policy: policy_owned,
                 approval_handler: None,
             };
             execute_run(
                 &store,
-                worker_adapter.as_ref(),
-                reviewer_adapter.as_deref(),
+                provider_adapter.as_ref(),
+                watchdog_adapter.as_deref(),
                 &options,
                 &mut |_| {},
             )
@@ -2729,7 +2742,7 @@ fn handle_compare(
                 if json_output {
                     json_results.push(serde_json::json!({
                         "run_id": run.id,
-                        "worker": run.worker,
+                        "provider": run.provider,
                         "status": run.status,
                         "input_tokens": run.input_tokens,
                         "output_tokens": run.output_tokens,
@@ -2740,7 +2753,7 @@ fn handle_compare(
                     println!(
                         "{:<10} {:<14} {:<16} {:<14} {}",
                         short,
-                        run.worker,
+                        run.provider,
                         run.status.as_str(),
                         tokens,
                         truncate_single_line(&stat, 64)
@@ -2783,7 +2796,7 @@ fn handle_dispatch(
     data_dir: &Path,
     prompt: String,
     parent: Option<String>,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<String>,
     role: Option<String>,
     no_review: bool,
@@ -2795,7 +2808,7 @@ fn handle_dispatch(
         data_dir,
         prompt,
         parent,
-        worker,
+        provider,
         model,
         role,
         None,
@@ -2811,7 +2824,7 @@ fn handle_dispatch_with_soul(
     data_dir: &Path,
     prompt: String,
     parent: Option<String>,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<String>,
     role: Option<String>,
     soul: Option<String>,
@@ -2836,7 +2849,7 @@ fn handle_dispatch_with_soul(
     let mut detached_args: Vec<String> = vec!["dispatch".to_owned()];
     for (flag, value) in [
         ("--parent", raw_parent.clone()),
-        ("--worker", worker.map(|w| w.to_string())),
+        ("--provider", provider.map(|w| w.to_string())),
         ("--model", model.clone()),
         ("--role", role.clone()),
         ("--soul", soul.clone()),
@@ -2849,7 +2862,7 @@ fn handle_dispatch_with_soul(
     detached_args.extend(["--".to_owned(), prompt.clone()]);
     let wait = wait || queued_run_id.is_some();
 
-    if raw_parent.is_some() && (worker.is_some() || model.is_some()) {
+    if raw_parent.is_some() && (provider.is_some() || model.is_some()) {
         return Err("delegated tasks must use role routing".into());
     }
     let requested_role = role
@@ -2873,13 +2886,13 @@ fn handle_dispatch_with_soul(
     )?;
     let selected_soul_name = selected_soul.as_ref().map(|soul| soul.name.clone());
     let overrides = dingo_core::config::load_persisted_role_overrides(data_dir);
-    let (role_worker, mut role_model) =
+    let (role_provider, mut role_model) =
         dingo_core::config::resolve_role_with_overrides(&config, cwd, &overrides, &active_role);
-    let worker_effort =
+    let provider_effort =
         dingo_core::config::resolve_effort_with_overrides(&config, &overrides, None, &active_role);
-    let reviewer_effort = config.resolve_effort("watchdog");
-    let active_worker = worker.unwrap_or(role_worker);
-    if worker.is_some_and(|w| w != role_worker) {
+    let watchdog_effort = config.resolve_effort("watchdog");
+    let active_provider = provider.unwrap_or(role_provider);
+    if provider.is_some_and(|w| w != role_provider) {
         role_model = None;
     }
     let explicit_model = model
@@ -2917,8 +2930,8 @@ fn handle_dispatch_with_soul(
             trigger: None,
             project_root: cwd.to_path_buf(),
             prompt: prompt.clone(),
-            worker,
-            reviewer: None,
+            provider,
+            watchdog: None,
             no_review,
             auto_merge: false,
             parent_run_id: raw_parent,
@@ -2963,7 +2976,7 @@ fn handle_dispatch_with_soul(
                                     "type": "dispatched",
                                     "run_id": run_id,
                                     "role": active_role,
-                                    "worker": active_worker,
+                                    "provider": active_provider,
                                 })
                             );
                         } else {
@@ -2986,7 +2999,7 @@ fn handle_dispatch_with_soul(
                                             "type": "dispatched",
                                             "run_id": run_id,
                                             "role": active_role,
-                                            "worker": active_worker,
+                                            "provider": active_provider,
                                         })
                                     );
                                 } else {
@@ -3038,15 +3051,15 @@ fn handle_dispatch_with_soul(
         None => None,
     };
 
-    let (rev_worker, reviewer_model) = config.resolve_role_with_file(cwd, "watchdog");
-    let active_reviewer = if no_review
+    let (rev_provider, watchdog_model) = config.resolve_role_with_file(cwd, "watchdog");
+    let active_watchdog = if no_review
         || matches!(
             dingo_core::role_id_for_name(&active_role).as_str(),
             "alpha" | "scout"
         ) {
         None
     } else {
-        Some(rev_worker)
+        Some(rev_provider)
     };
     let role_instructions = apply_soul_to_instructions(
         load_run_role_instructions(cwd, &active_role),
@@ -3061,15 +3074,15 @@ fn handle_dispatch_with_soul(
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
         prompt,
-        worker: active_worker,
-        reviewer: active_reviewer,
+        provider: active_provider,
+        watchdog: active_watchdog,
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: false,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
         verify: config.verify,
         role_instructions,
-        reviewer_instructions: load_role_instructions(cwd, "watchdog"),
+        watchdog_instructions: load_role_instructions(cwd, "watchdog"),
         parent_run_id: resolved_parent,
         role_name: active_role,
         cancel_flag: None,
@@ -3079,9 +3092,9 @@ fn handle_dispatch_with_soul(
 
     let store = open_store(data_dir)?;
     let routing = dingo_core::config::RoleModelConfig {
-        worker: Some(options.worker),
+        provider: Some(options.provider),
         model: role_model.clone(),
-        effort: worker_effort,
+        effort: provider_effort,
     };
     let queued_initial = if let Some(qid) = queued_run_id {
         Some(
@@ -3118,7 +3131,7 @@ fn handle_dispatch_with_soul(
                     "type": "dispatched",
                     "run_id": initial.id,
                     "role": options.role_name,
-                    "worker": options.worker,
+                    "provider": options.provider,
                 })
             );
         } else {
@@ -3129,11 +3142,11 @@ fn handle_dispatch_with_soul(
     } else {
         None
     };
-    let worker_adapter =
-        adapter_for_with_model_effort(options.worker, role_model.as_deref(), worker_effort);
-    let reviewer_adapter = options
-        .reviewer
-        .map(|k| adapter_for_with_model_effort(k, reviewer_model.as_deref(), reviewer_effort));
+    let provider_adapter =
+        adapter_for_with_model_effort(options.provider, role_model.as_deref(), provider_effort);
+    let watchdog_adapter = options
+        .watchdog
+        .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
     let mut json_stream = JsonEventStream::new();
     let mut current_run_id: Option<String> = None;
     let mut on_progress = |progress: RunProgress| {
@@ -3150,8 +3163,8 @@ fn handle_dispatch_with_soul(
     let record = if let Some(initial) = queued_initial {
         dingo_core::engine::execute_queued_run_with_routing(
             &store,
-            worker_adapter.as_ref(),
-            reviewer_adapter.as_deref(),
+            provider_adapter.as_ref(),
+            watchdog_adapter.as_deref(),
             &options,
             initial,
             &mut on_progress,
@@ -3159,8 +3172,8 @@ fn handle_dispatch_with_soul(
     } else {
         dingo_core::engine::execute_run_with_routing(
             &store,
-            worker_adapter.as_ref(),
-            reviewer_adapter.as_deref(),
+            provider_adapter.as_ref(),
+            watchdog_adapter.as_deref(),
             &options,
             Some(routing),
             &mut on_progress,
@@ -3578,7 +3591,7 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
             .map(|role| {
                 serde_json::json!({
                     "name": role.name,
-                    "worker": role.worker,
+                    "provider": role.provider,
                     "model": role.model,
                     "path": role.path.display().to_string(),
                     "description": role.description,
@@ -3616,14 +3629,14 @@ fn handle_roles_list(cwd: &Path, json_output: bool) -> Result<ExitCode, String> 
         "ROLE", "BACKEND", "PATH"
     );
     for role in roles {
-        let worker_label = role
-            .worker
+        let provider_label = role
+            .provider
             .map(|w| w.to_string())
             .unwrap_or_else(|| "-".to_owned());
         println!(
             "{:<20} {:<14} {:<40} {}",
             dingo_core::role_display_name(&role.name),
-            worker_label,
+            provider_label,
             role.path.display(),
             truncate_single_line(&role.description, 48)
         );
@@ -3651,7 +3664,7 @@ fn role_output_json(status: &str, def: &RoleDefinition, path: &Path) -> serde_js
         "name": def.name,
         "path": path.display().to_string(),
         "description": def.description,
-        "worker": def.worker,
+        "provider": def.provider,
         "model": def.model,
         "skills": def.skills,
         "default_soul": def.default_soul,
@@ -3679,7 +3692,7 @@ fn handle_role_create(cwd: &Path, args: RoleMutationArgs) -> Result<ExitCode, St
             .instructions
             .filter(|i| !i.trim().is_empty())
             .unwrap_or_else(|| format!("Act as the {valid_name} role.")),
-        worker: args.worker,
+        provider: args.provider,
         model: args.model,
         skills: args.skills,
         default_soul: args.soul,
@@ -3704,8 +3717,8 @@ fn handle_role_edit(cwd: &Path, args: RoleMutationArgs) -> Result<ExitCode, Stri
     if let Some(instructions) = args.instructions {
         def.instructions = instructions;
     }
-    if args.worker.is_some() {
-        def.worker = args.worker;
+    if args.provider.is_some() {
+        def.provider = args.provider;
     }
     if let Some(model) = args.model {
         def.model = Some(model)
@@ -3998,7 +4011,7 @@ fn handle_search(
             truncate_single_line(&run.display_name(), 14),
             run.status.as_str(),
             truncate_single_line(&dingo_core::role_display_name(&run.role_name), 14),
-            run.worker,
+            run.provider,
             truncate_single_line(&run.prompt, 56),
         );
     }
@@ -4565,7 +4578,7 @@ fn handle_workflow(
                     "- {} [{}] backend={} model={} action={}{}",
                     seat.step_id,
                     dingo_core::role_display_name(&seat.role),
-                    seat.worker,
+                    seat.provider,
                     seat.model.as_deref().unwrap_or("-"),
                     action,
                     warning
@@ -4772,7 +4785,7 @@ fn handle_goal(
     allow_no_verify: bool,
     max_iter: u32,
     parent: Option<String>,
-    worker: Option<ProviderId>,
+    provider: Option<ProviderId>,
     model: Option<String>,
     json_output: bool,
 ) -> Result<ExitCode, String> {
@@ -4812,7 +4825,7 @@ fn handle_goal(
                 allow_no_verify,
                 max_iterations: Some(max_iter.max(1)),
                 parent_run_id: resolved_parent.clone(),
-                worker,
+                provider,
                 model: model.clone(),
             },
         )
@@ -4907,7 +4920,7 @@ fn handle_goal(
             .filter(|v| !v.is_empty()),
         allow_no_verify,
         max_iterations: max_iter.max(1),
-        worker,
+        provider,
         model: model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
         ..GoalOptions::default()
     };
@@ -6817,7 +6830,7 @@ mod tests {
                 name: "visual-designer".into(),
                 description: Some("Visual UI specialist".into()),
                 instructions: Some("Polish layout and contrast.".into()),
-                worker: None,
+                provider: None,
                 model: Some("claude-sonnet-5-5".into()),
                 skills: vec!["impeccable".into(), "frontend-design".into()],
                 soul: Some("mentor".into()),
@@ -6839,7 +6852,7 @@ mod tests {
             name: "visual-designer".into(),
             description: None,
             instructions: None,
-            worker: None,
+            provider: None,
             model: None,
             skills: vec![],
             soul: None,
@@ -6858,7 +6871,7 @@ mod tests {
                 name: "visual-designer".into(),
                 description: Some("Updated visual role".into()),
                 instructions: None,
-                worker: None,
+                provider: None,
                 model: None,
                 skills: vec![],
                 soul: Some("bold".into()),
@@ -6959,7 +6972,7 @@ mod tests {
             None,
             None,
             None,
-            Some("worker".into()),
+            Some("hunter".into()),
             Some("missing-soul".into()),
             false,
             false,
@@ -7059,7 +7072,7 @@ mod tests {
             "cargo test",
             "--max-iter",
             "4",
-            "--worker",
+            "--provider",
             "opencode",
             "--model",
             "opencode-go/deepseek-v4.1-flash",
@@ -7072,7 +7085,7 @@ mod tests {
                 max_iter: 4,
                 verify: Some(_),
                 allow_no_verify: false,
-                worker: Some(ProviderId::OPENCODE),
+                provider: Some(ProviderId::OPENCODE),
                 model: Some(_),
                 ..
             })
@@ -7210,9 +7223,9 @@ mod tests {
         let progress = RunProgress::RunStarted {
             run_id: "run-1".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            role_name: "hunter".to_owned(),
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             prompt: "do work".to_owned(),
             name: Some("Atlas".to_owned()),
             exec_dir: Some(std::path::PathBuf::from("/tmp/wt/run-1")),
@@ -7221,27 +7234,27 @@ mod tests {
         let envelope = progress_envelope("run-1", 1, &progress);
         assert_eq!(envelope["type"], "run_started");
         assert_eq!(envelope["run_id"], "run-1");
-        assert_eq!(envelope["role"], "worker");
+        assert_eq!(envelope["role"], "hunter");
         assert_eq!(envelope["seq"], 1);
         assert!(envelope["timestamp_ms"].as_i64().is_some());
         assert_eq!(envelope["payload"]["exec_dir"], "/tmp/wt/run-1");
         assert_eq!(envelope["payload"]["worktree_path"], "/tmp/wt/run-1");
 
         let event = RunProgress::Agent {
-            role: "reviewer".to_owned(),
+            role: "watchdog".to_owned(),
             event: AgentEvent::TextDelta {
                 text: "hello".to_owned(),
             },
         };
         let envelope = progress_envelope("run-1", 2, &event);
         assert_eq!(envelope["type"], "event");
-        assert_eq!(envelope["role"], "reviewer");
+        assert_eq!(envelope["role"], "watchdog");
         assert_eq!(envelope["seq"], 2);
         assert_eq!(envelope["event"]["type"], "text_delta");
 
         let stored = StoredEvent {
             seq: 7,
-            role: "worker".to_owned(),
+            role: "hunter".to_owned(),
             event: AgentEvent::TextDelta {
                 text: "chunk".to_owned(),
             },
@@ -7250,7 +7263,7 @@ mod tests {
         let value = stored_event_json("run-2", &stored);
         assert_eq!(value["run_id"], "run-2");
         assert_eq!(value["seq"], 7);
-        assert_eq!(value["role"], "worker");
+        assert_eq!(value["role"], "hunter");
         assert_eq!(value["timestamp_ms"], 1234);
         assert_eq!(value["event"]["type"], "text_delta");
     }
@@ -7264,11 +7277,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: std::path::PathBuf::from("/tmp/project"),
             prompt: "task".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             status,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -7411,11 +7424,11 @@ mod tests {
             trigger: None,
             id: "run-3".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: std::path::PathBuf::from("/tmp/project"),
             prompt: "task".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 10,

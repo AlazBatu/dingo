@@ -373,7 +373,7 @@ mod tests {
         let mut out = String::new();
         for i in 0..12 {
             out.push_str(&format!(
-                "Step {i}: the reviewer checked module {i} and approved change {i}. "
+                "Step {i}: the watchdog checked module {i} and approved change {i}. "
             ));
         }
         out.push_str("Nothing here repeats verbatim, so the degeneration guard stays quiet.");

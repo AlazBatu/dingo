@@ -2136,7 +2136,7 @@ fn tool_load_skill(working_dir: &Path, input: &Value) -> Result<String, String> 
 /// The backend, model and effort that somebody named for one agent instead of those of its role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ChosenRouting {
-    pub worker: Option<ProviderId>,
+    pub provider: Option<ProviderId>,
     pub model: Option<String>,
     pub effort: Option<crate::config::EffortLevel>,
 }
@@ -2151,10 +2151,12 @@ impl ChosenRouting {
                 .map(str::to_owned)
         };
         let model = text("model");
-        let named = text("worker").map(|s| s.parse::<ProviderId>()).transpose();
+        let named = text("provider")
+            .map(|s| s.parse::<ProviderId>())
+            .transpose();
         let effort = text("effort").map(|s| s.parse()).transpose();
         Ok(Self {
-            worker: named
+            provider: named
                 .map_err(|e| e.to_string())?
                 .or_else(|| model.as_deref().and_then(vendor_of)),
             model,
@@ -2199,7 +2201,7 @@ pub(crate) fn take_allowed_routing(parent_run_id: &str, routing: &ChosenRouting)
 }
 
 /// Descriptions of what an agent may choose only for the user.
-pub(crate) const CHOSEN_MODEL: &str = "Leave out unless the user named a model for this work. The user is asked before it runs. Examples: claude-opus-5-6, gpt-6.3-astra, opencode-go/glm-5.";
+pub(crate) const CHOSEN_MODEL: &str = "Leave out unless the user named a model for this work. Unless the user gave full access, they are asked first. Examples: claude-opus-5-6, gpt-6.3-astra, opencode-go/glm-5.";
 pub(crate) const CHOSEN_EFFORT: &str = "Leave out unless the user named an effort for this work.";
 
 /// Starts a session of its own next to this one. The user is always asked first.
@@ -2337,24 +2339,24 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     let config =
         ProjectConfig::load_for_new_run(&project_root, &data_dir).map_err(|e| e.to_string())?;
     let overrides = crate::config::load_persisted_role_overrides(&data_dir);
-    let (role_worker, model) =
+    let (role_provider, model) =
         crate::config::resolve_role_with_overrides(&config, &project_root, &overrides, &role_name);
-    let active_worker = routing.worker.unwrap_or(role_worker);
+    let active_provider = routing.provider.unwrap_or(role_provider);
     let model = routing
         .model
-        .or(model.filter(|_| active_worker == role_worker));
+        .or(model.filter(|_| active_provider == role_provider));
     let effort = routing.effort.or_else(|| {
         crate::config::resolve_effort_with_overrides(&config, &overrides, None, &role_name)
     });
     let routing = crate::config::RoleModelConfig {
-        worker: Some(active_worker),
+        provider: Some(active_provider),
         model: model.clone(),
         effort,
     };
-    let active_reviewer = if no_review {
+    let active_watchdog = if no_review {
         None
     } else {
-        Some(config.defaults.reviewer())
+        Some(config.defaults.watchdog())
     };
     let mut permission_policy = load_role_permission_policy(&project_root, &data_dir, &role_name);
     // A bot or the live switch may have raised the parent's mode above what the files say.
@@ -2364,7 +2366,7 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     let options = RunOptions {
         actor: child_actor,
         role_instructions: load_run_role_instructions(&project_root, &role_name),
-        reviewer_instructions: load_role_instructions(&project_root, "watchdog"),
+        watchdog_instructions: load_role_instructions(&project_root, "watchdog"),
         permission_policy,
         approval_handler: active_approval,
         project_root,
@@ -2372,8 +2374,8 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         parent_run_id,
         role_name,
         prompt,
-        worker: active_worker,
-        reviewer: active_reviewer,
+        provider: active_provider,
+        watchdog: active_watchdog,
         merge_policy: MergePolicy::ManualApproval,
         isolated_worktree: isolated,
         max_retries: config.defaults.max_retries,
@@ -2390,17 +2392,17 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
         let thread_data_dir = data_dir.clone();
         thread::spawn(move || {
             if let Ok(store) = SqliteStore::open(&thread_data_dir.join("state.db")) {
-                let worker_adapter = crate::adapter::adapter_for_with_effort(
-                    options.worker,
+                let provider_adapter = crate::adapter::adapter_for_with_effort(
+                    options.provider,
                     model.as_deref(),
                     effort,
                     &config.timeouts,
                 );
-                let reviewer_adapter = options.reviewer.map(adapter_for);
+                let watchdog_adapter = options.watchdog.map(adapter_for);
                 let _ = crate::engine::execute_queued_run_with_routing(
                     &store,
-                    worker_adapter.as_ref(),
-                    reviewer_adapter.as_deref(),
+                    provider_adapter.as_ref(),
+                    watchdog_adapter.as_deref(),
                     &options,
                     initial,
                     &mut |_| {},
@@ -2416,17 +2418,17 @@ fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, Stri
     }
 
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-    let worker_adapter = crate::adapter::adapter_for_with_effort(
-        options.worker,
+    let provider_adapter = crate::adapter::adapter_for_with_effort(
+        options.provider,
         model.as_deref(),
         effort,
         &config.timeouts,
     );
-    let reviewer_adapter = options.reviewer.map(adapter_for);
+    let watchdog_adapter = options.watchdog.map(adapter_for);
     let record = crate::engine::execute_run_with_routing(
         &store,
-        worker_adapter.as_ref(),
-        reviewer_adapter.as_deref(),
+        provider_adapter.as_ref(),
+        watchdog_adapter.as_deref(),
         &options,
         Some(routing),
         &mut |_| {},
@@ -2513,8 +2515,8 @@ fn spawn_via_daemon_now(
         trigger: None,
         project_root: project_root.to_path_buf(),
         prompt: prompt.clone(),
-        worker: routing.worker,
-        reviewer: None,
+        provider: routing.provider,
+        watchdog: None,
         no_review,
         auto_merge: false,
         parent_run_id: parent_run_id.clone(),
@@ -2626,7 +2628,7 @@ pub(crate) fn format_run_inspection(run: &RunRecord) -> Value {
         "parent_run_id": run.parent_run_id,
         "role_name": crate::role_display_name(&run.role_name),
         "status": run.status.as_str(),
-        "worker": run.worker.name(),
+        "provider": run.provider.name(),
         "branch": run.branch_name,
         "summary": run.summary,
         "error": run.error,
@@ -3438,7 +3440,7 @@ fn tool_create_role(working_dir: &Path, input: &Value) -> Result<String, String>
     let name = get_str(input, "name")?;
     let description = get_str(input, "description")?;
     let instructions = get_str(input, "instructions")?;
-    let worker = parse_optional_cli_kind(input.get("worker").and_then(Value::as_str))?;
+    let provider = parse_optional_cli_kind(input.get("provider").and_then(Value::as_str))?;
     let model = input.get("model").and_then(Value::as_str);
     let global = input
         .get("scope")
@@ -3454,7 +3456,7 @@ fn tool_create_role(working_dir: &Path, input: &Value) -> Result<String, String>
         name,
         description,
         instructions,
-        worker,
+        provider,
         model,
     )
     .map_err(|e| e.to_string())?;
@@ -3810,7 +3812,7 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
                 step.role.clone(),
                 prompt,
                 ChosenRouting {
-                    worker: step.worker,
+                    provider: step.provider,
                     ..Default::default()
                 },
                 step.no_review,
@@ -4229,7 +4231,7 @@ fn tool_session_search(working_dir: &Path, input: &Value) -> Result<String, Stri
             "name": run.display_name(),
             "role": crate::role_display_name(&run.role_name),
             "status": run.status.as_str(),
-            "worker": run.worker,
+            "provider": run.provider,
             "updated_at": crate::clock::format_timestamp_with_relative(run.updated_at_ms),
             "prompt": clip_snippet(&run.prompt, 180),
             "summary": run.summary.as_deref().map(|s| clip_snippet(s, 260)),
@@ -4463,7 +4465,7 @@ pub fn tool_schemas() -> Vec<Value> {
                     "name": { "type": "string", "description": "Short role slug (letters, digits, '-' or '_'), e.g. designer or tester." },
                     "description": { "type": "string", "description": "One-line summary of when to use this role." },
                     "instructions": { "type": "string", "description": "System prompt body for the role." },
-                    "worker": { "type": "string", "description": "Optional CLI backend: claude, opencode, claude-oauth, antigravity." },
+                    "provider": { "type": "string", "description": "Optional CLI backend: claude, opencode, claude-oauth, antigravity." },
                     "model": { "type": "string", "description": "Optional default model name for this role." },
                     "scope": { "type": "string", "description": "Optional target scope: 'project' (default) or 'global'." }
                 },
@@ -4525,7 +4527,7 @@ pub fn tool_schemas() -> Vec<Value> {
                     "scope": { "type": "string", "description": "'project' (default) or 'global'." },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional worker backend, optional no_review (default true), optional isolated (default false).",
+                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional provider backend, optional no_review (default true), optional isolated (default false).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -4533,7 +4535,7 @@ pub fn tool_schemas() -> Vec<Value> {
                                 "role": { "type": "string" },
                                 "prompt_template": { "type": "string" },
                                 "depends_on": { "type": "array", "items": { "type": "string" } },
-                                "worker": { "type": "string" },
+                                "provider": { "type": "string" },
                                 "no_review": { "type": "boolean" },
                                 "isolated": { "type": "boolean" }
                             },
@@ -5076,10 +5078,10 @@ mod tests {
         let dir = TempDirGuard::new("dingo-tools-control-paths");
         let data_dir = dir.0.join("data");
         fs::create_dir_all(&data_dir).expect("data dir");
-        let worker = ActorContext::child_of(&ActorContext::alpha());
-        assert!(worker.is_bot());
+        let provider = ActorContext::child_of(&ActorContext::alpha());
+        assert!(provider.is_bot());
         {
-            let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, worker));
+            let _guard = enter_run_context(run_ctx_for(&dir.0, &data_dir, provider));
             for path in [
                 ".dingo/config.toml".to_owned(),
                 ".dingo/permissions.toml".to_owned(),
@@ -5167,7 +5169,7 @@ mod tests {
             "spawn_subagent",
             &json!({
                 "prompt": "background task",
-                "role": "worker",
+                "role": "hunter",
                 "wait": false
             }),
         );
@@ -5224,8 +5226,8 @@ mod tests {
             refuse_to_pass_on(&store, parent, role, prompt).is_ok()
         };
         let part = "Add tests for the login form in tests/login.rs";
-        assert!(may("child", "worker", part));
-        assert!(!may("child", "worker", &format!("{task}. Report briefly.")));
+        assert!(may("child", "hunter", part));
+        assert!(!may("child", "hunter", &format!("{task}. Report briefly.")));
         assert!(may("child", "scout", task));
         assert!(!may("part", "hunter", part));
         assert!(may("part", "scout", part));
@@ -5540,8 +5542,8 @@ mod tests {
             role_name: "alpha".to_owned(),
             project_root: dir.0.clone(),
             prompt: "coordinate".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -5568,11 +5570,11 @@ mod tests {
             trigger: None,
             id: "child-run-5678".to_owned(),
             parent_run_id: Some(parent.id.clone()),
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: dir.0.clone(),
             prompt: "implement feature".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::OPENCODE,
+            watchdog: Some(ProviderId::CLAUDE),
             status: RunStatus::Queued,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6007,7 +6009,7 @@ for line in sys.stdin:
                 "name": "designer",
                 "description": "UI/UX designer role",
                 "instructions": "Craft crisp accessible interfaces.",
-                "worker": "claude-oauth",
+                "provider": "claude-oauth",
                 "model": "claude-sonnet-4-5"
             }),
         );
@@ -6143,11 +6145,11 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             "create_workflow",
             &json!({
                 "name": "design-ship",
-                "description": "Planner -> UI -> Reviewer",
+                "description": "Scout -> UI -> Watchdog",
                 "steps": [
-                    { "id": "plan", "role": "planner", "prompt_template": "Plan: {task}" },
-                    { "id": "ui", "role": "worker", "prompt_template": "Build: {dep.plan}", "depends_on": ["plan"] },
-                    { "id": "qa", "role": "reviewer", "prompt_template": "Test: {dep.ui}", "depends_on": ["ui"] }
+                    { "id": "plan", "role": "scout", "prompt_template": "Plan: {task}" },
+                    { "id": "ui", "role": "hunter", "prompt_template": "Build: {dep.plan}", "depends_on": ["plan"] },
+                    { "id": "qa", "role": "watchdog", "prompt_template": "Test: {dep.ui}", "depends_on": ["ui"] }
                 ]
             }),
         );
@@ -6166,8 +6168,8 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
                 "name": "bad-cycle",
                 "description": "Cycle",
                 "steps": [
-                    { "id": "a", "role": "worker", "prompt_template": "a", "depends_on": ["b"] },
-                    { "id": "b", "role": "worker", "prompt_template": "b", "depends_on": ["a"] }
+                    { "id": "a", "role": "hunter", "prompt_template": "a", "depends_on": ["b"] },
+                    { "id": "b", "role": "hunter", "prompt_template": "b", "depends_on": ["a"] }
                 ]
             }),
         );
@@ -6269,8 +6271,8 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             role_name: "alpha".to_owned(),
             project_root: dir.0.clone(),
             prompt: "top".to_owned(),
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6297,7 +6299,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             trigger: None,
             id: "todo-child-1".to_owned(),
             parent_run_id: Some(parent.id.clone()),
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             ..parent.clone()
         };
         store.insert_run(&parent).expect("insert parent");
@@ -6488,13 +6490,13 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             trigger: None,
             id: "sess-past-1".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: dir.0.clone(),
             worktree_path: None,
             branch_name: None,
             base_branch: None,
-            worker: ProviderId::CLAUDE,
-            reviewer: None,
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
             merge_policy: crate::workspace::MergePolicy::ManualApproval,
             prompt: "Fix flaky landlock sandbox test".to_owned(),
             status: RunStatus::Completed,
@@ -6516,7 +6518,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             .append_event(
                 &run.id,
                 1,
-                "worker",
+                "hunter",
                 &crate::adapter::AgentEvent::TextDelta {
                     text: "Resolved by using landlock_create_ruleset syscall wrapper.".to_owned(),
                 },
@@ -7641,7 +7643,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         }
 
         let routing = ChosenRouting::from_input(&chosen).unwrap();
-        assert_eq!(routing.worker, Some(ProviderId::CLAUDE));
+        assert_eq!(routing.provider, Some(ProviderId::CLAUDE));
         assert!(!take_allowed_routing("parent", &routing));
         ALLOWED_ROUTINGS
             .lock()
@@ -7664,7 +7666,7 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
         fs::create_dir_all(repo.join(".dingo")).expect("create repo");
         fs::write(
             repo.join(".dingo/config.toml"),
-            "[defaults]\nworker = \"opencode\"\n",
+            "[defaults]\nprovider = \"opencode\"\n",
         )
         .expect("write config");
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));

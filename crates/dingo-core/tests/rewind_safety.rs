@@ -53,7 +53,7 @@ fn files_the_agent_ignored_keep_what_the_user_put_in_them() {
 #[test]
 fn files_ignored_by_a_committed_worktree_turn_survive() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, ".gitignore", ".env\n")
     });
     let worktree = project.worktree(&run);
@@ -314,7 +314,7 @@ fn a_run_cannot_be_undone_while_it_works() {
 #[test]
 fn an_undo_waits_for_a_sibling_that_is_about_to_finish() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n")
     });
     let worktree = project.worktree(&run);
@@ -363,12 +363,12 @@ fn a_recreated_worktree_keeps_the_next_childs_work() {
     let project = Project::new();
     let alpha = project.start(&project.repo, "alpha", None, no_op);
     let parent = Some(alpha.id.as_str());
-    let first = project.start(&project.repo, "worker", parent, |dir| {
+    let first = project.start(&project.repo, "hunter", parent, |dir| {
         write(dir, "first.txt", "first\n")
     });
     let old_path = project.worktree(&alpha);
     project.merge(&alpha);
-    project.start(&project.repo, "worker", parent, |dir| {
+    project.start(&project.repo, "hunter", parent, |dir| {
         write(dir, "second.txt", "second\n")
     });
     let shared = project.worktree(&alpha);
@@ -382,7 +382,7 @@ fn a_recreated_worktree_keeps_the_next_childs_work() {
 #[test]
 fn a_directory_that_is_no_work_tree_any_more_is_refused() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n")
     });
     let worktree = project.worktree(&run);
@@ -401,10 +401,10 @@ fn a_shared_worktree_keeps_a_siblings_work() {
     let project = Project::new();
     let alpha = project.start(&project.repo, "alpha", None, no_op);
     let parent = Some(alpha.id.as_str());
-    let first = project.start(&project.repo, "worker", parent, |dir| {
+    let first = project.start(&project.repo, "hunter", parent, |dir| {
         write(dir, "first.txt", "first\n")
     });
-    let second = project.start(&project.repo, "worker", parent, |dir| {
+    let second = project.start(&project.repo, "hunter", parent, |dir| {
         write(dir, "second.txt", "second\n")
     });
     let shared = project.worktree(&alpha);
@@ -430,7 +430,7 @@ fn a_shared_worktree_keeps_a_siblings_work() {
 fn a_parents_checkpoints_survive_the_merge_of_a_childs_work() {
     let project = Project::new();
     let alpha = project.start(&project.repo, "alpha", None, no_op);
-    let child = project.start(&project.repo, "worker", Some(&alpha.id), |dir| {
+    let child = project.start(&project.repo, "hunter", Some(&alpha.id), |dir| {
         write(dir, "child.txt", "child\n")
     });
     project.merge(&alpha);
@@ -563,7 +563,7 @@ fn staged_changes_of_the_user_stay_staged_and_the_agents_do_not() {
 #[test]
 fn a_runs_own_worktree_commits_are_undone() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n")
     });
     let worktree = project.worktree(&run);
@@ -595,7 +595,7 @@ fn a_runs_own_worktree_commits_are_undone() {
 #[test]
 fn a_users_commit_in_a_worktree_is_never_dropped() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n")
     });
     let worktree = project.worktree(&run);
@@ -618,7 +618,7 @@ fn a_users_commit_in_a_worktree_is_never_dropped() {
 #[test]
 fn uncommitted_edits_in_a_worktree_survive() {
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n")
     });
     let worktree = project.worktree(&run);
@@ -638,7 +638,7 @@ fn uncommitted_edits_in_a_worktree_survive() {
 fn a_branch_that_cannot_move_puts_every_file_back() {
     use std::os::unix::fs::PermissionsExt;
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "one.txt", "one\n");
         write(dir, "app.txt", "agent\n");
     });
@@ -941,7 +941,7 @@ fn a_project_in_a_subdirectory_rewinds() {
 fn a_file_that_cannot_be_replaced_leaves_everything_as_it_was() {
     use std::os::unix::fs::PermissionsExt;
     let project = Project::new();
-    let run = project.start(&project.repo, "worker", None, |dir| {
+    let run = project.start(&project.repo, "hunter", None, |dir| {
         write(dir, "app.txt", "agent\n");
         fs::create_dir(dir.join("locked")).expect("mkdir");
         write(dir, "locked/file.txt", "stuck\n");
@@ -1009,7 +1009,7 @@ fn checkpoint_refs_are_deleted_with_their_rows() {
         refs.lines().count()
     };
     let alpha = project.start(&project.repo, "alpha", None, no_op);
-    project.start(&project.repo, "worker", Some(&alpha.id), |dir| {
+    project.start(&project.repo, "hunter", Some(&alpha.id), |dir| {
         write(dir, "child.txt", "child\n")
     });
     assert_eq!(refs(), 2);

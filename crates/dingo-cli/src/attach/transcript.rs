@@ -1208,7 +1208,7 @@ mod tests {
 
     #[test]
     fn markdown_table_falls_back_to_vertical_list_when_too_narrow() {
-        let text = "| Ad | Yaş | Şehir | Rol |\n|---|---|---|---|\n| Ali | 30 | Ankara | Worker |\n| Veli | 25 | İzmir | Planner |";
+        let text = "| Ad | Yaş | Şehir | Rol |\n|---|---|---|---|\n| Ali | 30 | Ankara | Hunter |\n| Veli | 25 | İzmir | Scout |";
         let lines = rendered(text, 20);
 
         assert!(
@@ -1217,7 +1217,7 @@ mod tests {
         );
         assert!(lines.iter().any(|line| line == "Ad: Ali"));
         assert!(lines.iter().any(|line| line == "Şehir: Ankara"));
-        assert!(lines.iter().any(|line| line == "Rol: Worker"));
+        assert!(lines.iter().any(|line| line == "Rol: Hunter"));
         assert!(
             lines.iter().any(|line| line.trim().is_empty()),
             "rows in a vertical fallback are separated by a blank line"

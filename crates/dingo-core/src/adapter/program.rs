@@ -102,7 +102,7 @@ impl ProgramAgent {
     ) -> Result<(), AdapterError> {
         let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
         let mut belongings = kept::Belongings::default();
-        let tools = delegate_session_server(&request.working_dir);
+        let tools = delegate_session_server(&request.working_dir, self.provider.id);
         let has_tools = tools.is_some();
         if let Some((registration, server)) = tools {
             mcp_servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
@@ -279,6 +279,7 @@ impl ProgramAgent {
         }
 
         if let Some(context) = ctx.as_ref().filter(|_| is_live) {
+            let context = &crate::providers::modes::with_choice(context.clone(), ProviderId::CODEX);
             let scope = crate::session_tools::register(context, &request.working_dir)
                 .or_else(|| crate::session_tools::register_board(context, &request.working_dir))
                 .or_else(|| crate::session_tools::register_browser(context, &request.working_dir));
@@ -349,7 +350,7 @@ impl ProgramAgent {
         }
         // Nobody can answer a question here, so Codex refuses what it would ask about. The
         // settings of the user may name a model to answer instead.
-        cmd.args(["-c", "approvals_reviewer=\"user\""])
+        cmd.args(["-c", "approvals_watchdog=\"user\""])
             .args(["exec", "--json"]);
         // This older setting would replace the profile from above.
         if !crate::sandbox::needs_database_guard() {
@@ -421,7 +422,9 @@ impl ProgramAgent {
         let mode = live::mode(id);
         let mut servers = runnable_mcp_servers(&request.working_dir);
         let mut belongings = kept::Belongings::default();
-        if let Some((registration, server)) = delegate_session_server(&request.working_dir) {
+        if let Some((registration, server)) =
+            delegate_session_server(&request.working_dir, self.provider.id)
+        {
             servers.insert(DELEGATE_SESSION_SERVER.to_owned(), server);
             belongings.tools = registration;
         }

@@ -811,12 +811,12 @@ mod tests {
 
     fn question(reversible: bool) -> Value {
         json!({
-            "title":"Where should files be converted?","recommended":"worker","reversible":reversible,
+            "title":"Where should files be converted?","recommended":"helper","reversible":reversible,
             "options":[
-                {"id":"worker","label":"In its own process","outcomes":{"If a file is damaged":"Only the preview closes"},"parts":{"w":"converts here"}},
+                {"id":"helper","label":"In its own process","outcomes":{"If a file is damaged":"Only the preview closes"},"parts":{"w":"converts here"}},
                 {"id":"inside","label":"Inside Dingo","outcomes":{"If a file is damaged":"Dingo may stop"},"parts":{"d":"converts here"}}
             ],
-            "diagram":{"parts":[{"id":"d","label":"Dingo"},{"id":"w","label":"Worker"}],"links":[{"from":"d","to":"w"}]}
+            "diagram":{"parts":[{"id":"d","label":"Dingo"},{"id":"w","label":"Provider"}],"links":[{"from":"d","to":"w"}]}
         })
     }
 
@@ -883,7 +883,7 @@ mod tests {
         assert_ne!(late.inbox_id, first.inbox_id);
         db.decision_sent(&late).unwrap();
         assert!(db.unsent_decisions().unwrap().is_empty());
-        assert!(db.reply_decision(1, &answer(&["worker"], ""), 2).is_err());
+        assert!(db.reply_decision(1, &answer(&["helper"], ""), 2).is_err());
     }
 
     #[test]
@@ -909,7 +909,7 @@ mod tests {
             0,
         )
         .unwrap();
-        db.reply_decision(1, &answer(&["worker"], ""), 1).unwrap();
+        db.reply_decision(1, &answer(&["helper"], ""), 1).unwrap();
         db.reply_decision(2, &DecisionReply::Accept, 1).unwrap();
         assert!(db.unsent_decisions().unwrap().is_empty());
         assert!(db.waiting_decisions().unwrap().is_empty());
@@ -971,7 +971,7 @@ mod tests {
             db.decision_tool(run, "ask_user", question(false), &f, 0)
                 .unwrap();
         }
-        let both = answer(&["worker", "inside"], "");
+        let both = answer(&["helper", "inside"], "");
         db.reply_decision(1, &both, 1).unwrap();
         assert!(db.unsent_decisions().unwrap()[0]
             .body
@@ -986,7 +986,7 @@ mod tests {
         let f = Features::default();
         let broken = [
             ("/recommended", json!("nope")),
-            ("/options/1/id", json!("worker")),
+            ("/options/1/id", json!("helper")),
             ("/options/1/outcomes", json!({"Size":"small"})),
             ("/options/0/parts", json!({"ghost":"x"})),
             ("/diagram/links/0/to", json!("ghost")),

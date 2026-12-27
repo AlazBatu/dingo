@@ -143,7 +143,7 @@ const DEPENDENCY_CACHES: &[(&str, &[&str])] = &[
     (".npm", &["_cacache", "_logs"]),
     (
         ".gradle",
-        &[".tmp", "caches", "daemon", "notifications", "workers"],
+        &[".tmp", "caches", "daemon", "notifications", "providers"],
     ),
     (".m2", &["repository"]),
     (".cache/pypoetry", &["artifacts", "cache"]),

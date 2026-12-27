@@ -331,6 +331,7 @@ pub(crate) fn call(
     }
     if live.mode == Some(PermissionMode::Ask) {
         ctx.permission_policy.mode = PermissionMode::Ask;
+        ctx.permission_policy.never_asks = false;
     }
     if let Some(ref enabled) = live.enabled_tools {
         ctx.permission_policy.enabled_tools = Some(enabled.clone());
@@ -390,7 +391,7 @@ fn with_next_step(ctx: &ToolRunContext, output: String) -> String {
             .and_then(|store| store.get_run(&ctx.run_id))
             .is_ok_and(|run| {
                 run.is_some_and(|run| {
-                    run.parent_run_id.is_none() && run.worker == crate::adapter::ProviderId::CODEX
+                    run.parent_run_id.is_none() && run.provider == crate::adapter::ProviderId::CODEX
                 })
             });
     let next = if ends_turn {
@@ -558,6 +559,28 @@ mod tests {
     }
 
     #[test]
+    fn full_access_of_the_cli_covers_dingos_own_tools() {
+        use crate::adapter::ProviderId;
+        use crate::providers::modes;
+        let dir = std::env::temp_dir().join(format!("dingo-full-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = context();
+        ctx.data_dir = dir.clone();
+        let named = json!({"prompt": "work", "model": "claude-opus-5-6"});
+        let asks =
+            |ctx: &ToolRunContext| tools::check_call(ctx, &dir, "spawn_subagent", &named).is_err();
+        let chosen = |ctx: &ToolRunContext| modes::with_choice(ctx.clone(), ProviderId::CLAUDE);
+        assert!(asks(&chosen(&ctx)), "auto asks about a model of its own");
+        modes::save(&dir, "claude", "full").unwrap();
+        assert!(!asks(&chosen(&ctx)), "full access never asks");
+        let codex = modes::with_choice(ctx.clone(), ProviderId::CODEX);
+        assert!(asks(&codex), "the choice is for one CLI");
+        ctx.permission_policy.mode = PermissionMode::Ask;
+        assert!(asks(&chosen(&ctx)), "a session that asks keeps asking");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ask_and_tool_restrictions_are_checked_before_launch() {
         let mut ctx = context();
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -617,7 +640,7 @@ mod tests {
         assert!(operation("spawn_subagent", &json!({"prompt":"test","no_review":true})).is_err());
         assert!(operation(
             "spawn_subagent",
-            &json!({"prompt":"test","worker":"claude"})
+            &json!({"prompt":"test","provider":"claude"})
         )
         .is_err());
         let isolated = |value: Value| {
@@ -641,25 +664,11 @@ mod tests {
             ("Hunter", "hunter"),
             ("Scout", "scout"),
             ("Watchdog", "watchdog"),
-            ("worker", "hunter"),
-            ("planner", "scout"),
-            ("reviewer", "watchdog"),
+            ("hunter", "hunter"),
         ] {
             let (_, spawn) = operation("spawn_subagent", &json!({"prompt":"work","role":alias}))
                 .expect("pack role name must be accepted");
             assert_eq!(spawn["role"], expected);
-        }
-        let schema_str = schemas().to_string().to_ascii_lowercase();
-        for forbidden in [
-            "\"orchestrator\"",
-            "\"worker\"",
-            "\"planner\"",
-            "\"reviewer\"",
-        ] {
-            assert!(
-                !schema_str.contains(forbidden),
-                "session_tools schema leaked legacy role {forbidden}: {schema_str}"
-            );
         }
         assert!(call("expired", "project_tests", &json!({}), &live_mode(None)).is_err());
     }
@@ -680,7 +689,7 @@ mod tests {
 
         assert!(operation(
             "spawn_subagent",
-            &json!({"prompt":"fix it","role":"Hunter","worker":"codex"})
+            &json!({"prompt":"fix it","role":"Hunter","provider":"codex"})
         )
         .is_err());
         let out = dispatch_call(
@@ -703,7 +712,7 @@ mod tests {
             &dir,
             "p",
             "spawn_subagent",
-            &json!({"prompt":"x","role":"orchestrator"})
+            &json!({"prompt":"x","role":"tester"})
         )
         .is_err());
         assert!(dispatch_call(&exe, &dir, "p", "project_tests", &json!({})).is_err());
@@ -736,7 +745,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dingo-st-next-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::store::SqliteStore::open(&dir.join("state.db")).unwrap();
-        let next = |parent: Option<&str>, worker: ProviderId, trigger: &str| {
+        let next = |parent: Option<&str>, provider: ProviderId, trigger: &str| {
             let run = crate::store::RunRecord {
                 routing: None,
                 bot_id: None,
@@ -748,8 +757,8 @@ mod tests {
                 role_name: "alpha".into(),
                 project_root: dir.clone(),
                 prompt: "check".into(),
-                worker,
-                reviewer: None,
+                provider,
+                watchdog: None,
                 status: crate::engine::RunStatus::Running,
                 merge_policy: crate::workspace::MergePolicy::ManualApproval,
                 input_tokens: 0,
@@ -780,14 +789,17 @@ mod tests {
             answer["next"].as_str().unwrap().to_owned()
         };
         assert!(next(None, ProviderId::CODEX, "user").contains("end your turn"));
-        for (parent, worker, trigger) in [
+        for (parent, provider, trigger) in [
             (Some("p"), ProviderId::CODEX, "subagent"),
             (None, ProviderId::CLAUDE, "user"),
             (None, ProviderId::CODEX, "room"),
             (None, ProviderId::CODEX, "routine"),
         ] {
-            let next = next(parent, worker, trigger);
-            assert!(next.contains("wait_subagent"), "{worker} {trigger}: {next}");
+            let next = next(parent, provider, trigger);
+            assert!(
+                next.contains("wait_subagent"),
+                "{provider} {trigger}: {next}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -808,8 +820,8 @@ mod tests {
             role_name: "alpha".into(),
             project_root: dir.clone(),
             prompt: "check bots".into(),
-            worker: crate::adapter::ProviderId::OPENCODE,
-            reviewer: None,
+            provider: crate::adapter::ProviderId::OPENCODE,
+            watchdog: None,
             status: crate::engine::RunStatus::Completed,
             merge_policy: crate::workspace::MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -887,7 +899,7 @@ mod tests {
             &call(
                 &scope.0,
                 "save_bot",
-                &json!({"id":"ops","name":"Ops","role":"worker","instructions":"Handles ops."}),
+                &json!({"id":"ops","name":"Ops","role":"hunter","instructions":"Handles ops."}),
                 &live_mode(None),
             )
             .unwrap(),

@@ -1,6 +1,6 @@
 //! Persona (`soul.md`) definitions, discovery, prompt trigger matching, and prompt injection.
 //!
-//! Roles define *permissions and tools* (`worker`, `reviewer`, `planner`).
+//! Roles define *permissions and tools* (`provider`, `watchdog`, `scout`).
 //! Souls define *working style, risk appetite, depth, and communication tone*
 //! (for example `sprinter`, `deepdiver`, `literal`, `mentor`, `bold`).
 

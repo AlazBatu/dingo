@@ -248,7 +248,7 @@ fn run_with_offline_opencode_stub_works_in_space_and_non_ascii_paths() {
         .args([
             "run",
             "say hello",
-            "--worker",
+            "--provider",
             "opencode",
             "--no-review",
             "--no-tui",
@@ -302,7 +302,7 @@ fn run_with_offline_opencode_stub_works_in_space_and_non_ascii_paths() {
     assert_eq!(status["count"], 1);
     assert_eq!(status["runs"][0]["prompt"], "say hello");
     assert_eq!(status["runs"][0]["status"], "completed");
-    assert_eq!(status["runs"][0]["worker"], "opencode");
+    assert_eq!(status["runs"][0]["provider"], "opencode");
     assert!(
         !fake_home.join(".local/share/dingo").exists(),
         "isolated HOME must not receive default data dir writes"
@@ -534,7 +534,7 @@ fn a_document_that_needs_too_much_memory_ends_its_reader_only() {
     fs::write(&file, "a,b,c,d,e,f,g,h\n".repeat(1_500_000)).unwrap();
     let read = |limit: &str| {
         dingo_command(&dir.0, &dir.0)
-            .args(["preview-worker", "--memory-mb", limit, "csv"])
+            .args(["preview-helper", "--memory-mb", limit, "csv"])
             .arg(&file)
             .output()
             .unwrap()
@@ -551,7 +551,7 @@ fn a_sheet_with_only_colors_is_not_empty() {
     let dir = TempDir::new("dingo-preview-colors");
     let sheet = |part: &str| -> serde_json::Value {
         let read = dingo_command(&dir.0, &dir.0)
-            .args(["preview-worker", "--part", part, "sheet"])
+            .args(["preview-helper", "--part", part, "sheet"])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/drawing.xlsx"

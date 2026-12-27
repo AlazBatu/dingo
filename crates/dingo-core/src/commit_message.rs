@@ -13,7 +13,7 @@ pub struct CommitContext<'a> {
     pub run_id: &'a str,
     pub attempt: u32,
     pub role: &'a str,
-    pub worker: &'a str,
+    pub provider: &'a str,
 }
 
 /// Maximum subject length, leaving room for `type(scope): ` within a 72-char header.
@@ -68,7 +68,7 @@ pub fn build_commit_message(ctx: &CommitContext<'_>) -> String {
         ctx.run_id,
         ctx.attempt,
         crate::role_display_name(ctx.role),
-        ctx.worker
+        ctx.provider
     ));
     body.push(format!("Files: {} changed", ctx.changed_paths.len()));
     for path in ctx.changed_paths.iter().take(MAX_LISTED_FILES) {
@@ -198,7 +198,7 @@ fn commit_type(ctx: &CommitContext<'_>, subject: &str, docs_only: bool) -> &'sta
     }
 
     // Scan the summary when there is one; the raw task prompt is a noisy fallback ("... and run
-    // the tests") and only used when the worker produced no summary at all.
+    // the tests") and only used when the agent produced no summary at all.
     let mut context = subject.to_lowercase();
     match ctx.summary {
         Some(summary) => {
@@ -501,7 +501,7 @@ mod tests {
             run_id: "run-1234",
             attempt,
             role: "primary",
-            worker: "claude",
+            provider: "claude",
         })
     }
 
@@ -668,8 +668,8 @@ mod tests {
             verified_commands: &verified,
             run_id: "run-1234",
             attempt: 1,
-            role: "worker",
-            worker: "claude",
+            role: "hunter",
+            provider: "claude",
         });
         assert!(message.contains("Verified (4): "), "{message}");
         assert!(message.contains("`cargo test -p dingo-core`"), "{message}");

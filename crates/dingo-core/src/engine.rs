@@ -30,7 +30,7 @@ use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, Hoo
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
-use crate::quota::{collect_quota_snapshot, is_worker_exhausted, QuotaSnapshot};
+use crate::quota::{collect_quota_snapshot, is_provider_exhausted, QuotaSnapshot};
 use crate::rewind::{TurnRecorder, Writes};
 use crate::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
@@ -46,7 +46,7 @@ use crate::workspace::{
 };
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
-const MAX_REVIEW_WORKER_OUTPUT_BYTES: usize = 4 * 1024;
+const MAX_REVIEW_PROVIDER_OUTPUT_BYTES: usize = 4 * 1024;
 const MAX_COMPACT_BYTES: usize = 3 * 1024;
 
 /// Default staleness threshold (milliseconds) before a stuck direct CLI run is recovered as failed.
@@ -63,7 +63,7 @@ const DEFAULT_BACKOFF_CAP_MS: u64 = 30_000;
 #[cfg(test)]
 const DEFAULT_BACKOFF_CAP_MS: u64 = 50;
 
-fn default_worker_role() -> String {
+fn default_provider_role() -> String {
     "hunter".to_owned()
 }
 
@@ -184,14 +184,14 @@ impl FromStr for RunStatus {
     }
 }
 
-/// Outcome parsed from a reviewer agent's response.
+/// Outcome parsed from a Watchdog agent's response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewVerdict {
     Approve,
     Reject(String),
 }
 
-/// JSON Schema (`additionalProperties: false`) for structured reviewer verdicts.
+/// JSON Schema (`additionalProperties: false`) for structured Watchdog verdicts.
 pub const REVIEW_VERDICT_JSON_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
@@ -234,7 +234,7 @@ pub fn parse_structured_review_verdict(raw_json: &str) -> Result<ReviewVerdict, 
                         Some(parsed.issues.join("; "))
                     }
                 })
-                .unwrap_or_else(|| "reviewer rejected changes".to_owned());
+                .unwrap_or_else(|| "watchdog rejected changes".to_owned());
             Ok(ReviewVerdict::Reject(reason))
         }
         other => Err(format!(
@@ -275,7 +275,7 @@ fn extract_verdict_json_candidate(output: &str) -> Option<&str> {
 }
 
 /// Parses either a strict JSON [`StructuredReviewVerdict`] (`additionalProperties: false`)
-/// or `VERDICT: APPROVE(D)` / `VERDICT: REJECT(ED)[: - — <reason>]` from reviewer output.
+/// or `VERDICT: APPROVE(D)` / `VERDICT: REJECT(ED)[: - — <reason>]` from Watchdog output.
 pub fn parse_review_verdict(output: &str) -> ReviewVerdict {
     if let Some(json_candidate) = extract_verdict_json_candidate(output) {
         return match parse_structured_review_verdict(json_candidate) {
@@ -310,7 +310,7 @@ pub fn parse_review_verdict(output: &str) -> ReviewVerdict {
             .trim_end_matches(['*', '_', '`', ' ', '\t'])
             .trim();
         let reason = if suffix.is_empty() || suffix == "." || suffix == "!" {
-            "reviewer rejected changes".to_owned()
+            "watchdog rejected changes".to_owned()
         } else {
             suffix.to_owned()
         };
@@ -318,7 +318,7 @@ pub fn parse_review_verdict(output: &str) -> ReviewVerdict {
     }
 
     ReviewVerdict::Reject(
-        "reviewer did not emit an explicit VERDICT: APPROVE or VERDICT: REJECT".to_owned(),
+        "watchdog did not emit an explicit VERDICT: APPROVE or VERDICT: REJECT".to_owned(),
     )
 }
 
@@ -330,10 +330,10 @@ pub enum RunProgress {
         run_id: String,
         #[serde(default)]
         parent_run_id: Option<String>,
-        #[serde(default = "default_worker_role")]
+        #[serde(default = "default_provider_role")]
         role_name: String,
-        worker: ProviderId,
-        reviewer: Option<ProviderId>,
+        provider: ProviderId,
+        watchdog: Option<ProviderId>,
         prompt: String,
         #[serde(default)]
         name: Option<String>,
@@ -371,15 +371,15 @@ pub struct RunOptions {
     pub parent_run_id: Option<String>,
     pub role_name: String,
     pub prompt: String,
-    pub worker: ProviderId,
-    pub reviewer: Option<ProviderId>,
+    pub provider: ProviderId,
+    pub watchdog: Option<ProviderId>,
     pub merge_policy: MergePolicy,
     pub isolated_worktree: bool,
     pub max_retries: u32,
     pub max_tool_calls: u32,
     pub verify: VerifyConfig,
     pub role_instructions: Option<String>,
-    pub reviewer_instructions: Option<String>,
+    pub watchdog_instructions: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub permission_policy: PermissionPolicy,
     pub approval_handler: Option<ApprovalCallback>,
@@ -392,8 +392,8 @@ impl std::fmt::Debug for RunOptions {
             .field("data_dir", &self.data_dir)
             .field("parent_run_id", &self.parent_run_id)
             .field("role_name", &self.role_name)
-            .field("worker", &self.worker)
-            .field("reviewer", &self.reviewer)
+            .field("provider", &self.provider)
+            .field("watchdog", &self.watchdog)
             .field("isolated_worktree", &self.isolated_worktree)
             .field("permission_mode", &self.permission_policy.mode)
             .field("has_approval_handler", &self.approval_handler.is_some())
@@ -406,14 +406,14 @@ impl std::fmt::Debug for RunOptions {
 pub struct ContinueOptions {
     pub data_dir: PathBuf,
     pub follow_up_prompt: String,
-    pub reviewer: Option<ProviderId>,
+    pub watchdog: Option<ProviderId>,
     pub max_retries: u32,
     pub max_tool_calls: u32,
     pub context_window_tokens: u64,
     pub auto_compact_threshold_pct: u8,
     pub verify: VerifyConfig,
     pub role_instructions: Option<String>,
-    pub reviewer_instructions: Option<String>,
+    pub watchdog_instructions: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub permission_policy: PermissionPolicy,
     pub approval_handler: Option<ApprovalCallback>,
@@ -423,7 +423,7 @@ impl std::fmt::Debug for ContinueOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContinueOptions")
             .field("data_dir", &self.data_dir)
-            .field("reviewer", &self.reviewer)
+            .field("watchdog", &self.watchdog)
             .field("permission_mode", &self.permission_policy.mode)
             .field("has_approval_handler", &self.approval_handler.is_some())
             .finish()
@@ -623,34 +623,34 @@ fn sleep_with_cancel(duration: Duration, cancel_flag: Option<&Arc<AtomicBool>>) 
     cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-/// Selects the next healthy, untried fallback worker from `fallback_workers`
-/// (accepting `"<worker>"` or `"<worker>:<model>"` entries), skipping workers marked
+/// Selects the next healthy, untried fallback agent from `fallback_providers`
+/// (accepting `"<agent>"` or `"<agent>:<model>"` entries), skipping agents marked
 /// exhausted in `quota_snapshot`.
-pub fn select_fallback_worker(
-    fallback_workers: &[String],
+pub fn select_fallback_provider(
+    fallback_providers: &[String],
     tried: &HashSet<ProviderId>,
     quota_snapshot: Option<&QuotaSnapshot>,
 ) -> Option<(ProviderId, Option<String>)> {
-    for raw in fallback_workers {
+    for raw in fallback_providers {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let (worker_str, model_opt) = match trimmed.split_once(':') {
+        let (provider_str, model_opt) = match trimmed.split_once(':') {
             Some((w, m)) => {
                 let m = m.trim();
                 (w.trim(), (!m.is_empty()).then(|| m.to_owned()))
             }
             None => (trimmed, None),
         };
-        let Ok(kind) = ProviderId::from_str(worker_str) else {
+        let Ok(kind) = ProviderId::from_str(provider_str) else {
             continue;
         };
         if tried.contains(&kind) {
             continue;
         }
         if let Some(snap) = quota_snapshot {
-            if is_worker_exhausted(snap, kind) {
+            if is_provider_exhausted(snap, kind) {
                 continue;
             }
         }
@@ -666,7 +666,9 @@ fn next_approved_route(
 ) -> Option<(ProviderId, Option<String>)> {
     routes
         .iter()
-        .filter_map(|raw| select_fallback_worker(std::slice::from_ref(raw), &HashSet::new(), quota))
+        .filter_map(|raw| {
+            select_fallback_provider(std::slice::from_ref(raw), &HashSet::new(), quota)
+        })
         .find(|pair| !tried.contains(pair))
 }
 
@@ -861,15 +863,15 @@ impl<'a> RunContext<'a> {
     }
 
     /// Tells the user, once per run, that a run which normally works on a copy does not.
-    fn warn_about_missing_worktree(&mut self, reason: &NoRepo, has_reviewer: bool) {
+    fn warn_about_missing_worktree(&mut self, reason: &NoRepo, has_watchdog: bool) {
         let lead = "no separate copy for this run: ";
         let start = format!("{WARNING_PREFIX}{lead}");
         let mut said = warnings_of(self.store, self.run_id).into_iter();
         if said.any(|text| text.starts_with(&start)) {
             return;
         }
-        let review = if has_reviewer {
-            "the reviewer sees no diff"
+        let review = if has_watchdog {
+            "the watchdog sees no diff"
         } else {
             "nothing reviews the changes"
         };
@@ -1006,7 +1008,7 @@ impl<'a> RunContext<'a> {
         let mut active_request = request.clone();
         let mut current_resume = resume_session_id.map(ToOwned::to_owned);
 
-        'worker_loop: loop {
+        'provider_loop: loop {
             let current_kind = owned_fallback
                 .as_deref()
                 .map_or_else(|| adapter.kind(), CliAdapter::kind);
@@ -1316,8 +1318,8 @@ impl<'a> RunContext<'a> {
                         ) {
                             tried_routes.insert((next_kind, explicit_model.clone()));
                             let effective_model = explicit_model.or_else(|| {
-                                let (cfg_worker, cfg_model) = self.config.resolve_role(role);
-                                if cfg_worker == next_kind {
+                                let (cfg_provider, cfg_model) = self.config.resolve_role(role);
+                                if cfg_provider == next_kind {
                                     cfg_model
                                 } else {
                                     None
@@ -1348,7 +1350,7 @@ impl<'a> RunContext<'a> {
                             if let Some(full_prompt) = fallback_full_prompt {
                                 active_request.prompt = full_prompt.to_owned();
                             }
-                            continue 'worker_loop;
+                            continue 'provider_loop;
                         }
                     }
                 }
@@ -1382,7 +1384,7 @@ impl<'a> RunContext<'a> {
                 });
             }
 
-            break 'worker_loop;
+            break 'provider_loop;
         }
 
         Ok(AgentPhaseResult {
@@ -1456,7 +1458,7 @@ struct AgentPhaseResult {
 struct LoopParams<'a> {
     initial_status: RunStatus,
     primary_role: &'a str,
-    /// Raw task prompt without dynamic turn-context preamble (used in reviewer prompts).
+    /// Raw task prompt without dynamic turn-context preamble (used in Watchdog prompts).
     raw_task_prompt: &'a str,
     /// User-turn body without the dynamic `<dingo-turn-context>` preamble. The preamble is
     /// rebuilt before every attempt so the current time never goes stale.
@@ -1468,22 +1470,22 @@ struct LoopParams<'a> {
     exec_dir: &'a Path,
     worktree_handle: Option<&'a WorktreeHandle>,
     owns_worktree: bool,
-    /// `git status --porcelain` snapshot taken before a worktree-less non-direct worker runs.
+    /// `git status --porcelain` snapshot taken before a worktree-less non-direct agent runs.
     /// If `project_root` becomes dirtier by the end of the attempt, the run fails instead of
     /// completing or becoming `ready_for_merge`.
     initial_project_porcelain: Option<&'a str>,
     verify: &'a VerifyConfig,
     role_instructions: Option<&'a str>,
-    reviewer_instructions: Option<&'a str>,
+    watchdog_instructions: Option<&'a str>,
 }
 
-/// Builds the worker prompt for an attempt.
+/// Builds the agent prompt for an attempt.
 ///
 /// When `has_active_session` is `true` (whether resuming a CLI session via `--resume`/`--session`/
 /// `--conversation` or continuing a native API adapter session stored under
 /// `<data_dir>/sessions/<session_id>.json` by `providers.rs`), retry turns send ONLY the concise
 /// verification/review delta feedback instead of re-sending the entire initial prompt.
-fn build_worker_turn_prompt(
+fn build_provider_turn_prompt(
     initial_turn_prompt: &str,
     retry_feedback: Option<&str>,
     has_active_session: bool,
@@ -1582,11 +1584,11 @@ fn mark_run_failed(store: &SqliteStore, run_id: &str, err_msg: &str) -> RunStatu
 
 fn run_execution_loop(
     ctx: &mut RunContext<'_>,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     params: &LoopParams<'_>,
 ) -> Result<LoopOutcome, EngineError> {
-    match run_execution_loop_inner(ctx, worker_adapter, reviewer_adapter, params) {
+    match run_execution_loop_inner(ctx, provider_adapter, watchdog_adapter, params) {
         Ok(outcome) => {
             if outcome.status == RunStatus::Failed {
                 record_failure_diagnostics(ctx, params.worktree_handle);
@@ -1611,8 +1613,8 @@ fn run_execution_loop(
 
 fn run_execution_loop_inner(
     ctx: &mut RunContext<'_>,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     params: &LoopParams<'_>,
 ) -> Result<LoopOutcome, EngineError> {
     let short_id: String = ctx.run_id.chars().take(8).collect();
@@ -1691,7 +1693,7 @@ fn run_execution_loop_inner(
         let resume = ctx.session_id.clone();
         let feedback = retry_feedback.take();
         let time_line = crate::clock::iso8601_at(crate::clock::now_ms());
-        let mut worker_prompt = build_worker_turn_prompt(
+        let mut provider_prompt = build_provider_turn_prompt(
             &turn_prompt,
             feedback.as_deref(),
             resume.is_some(),
@@ -1701,40 +1703,40 @@ fn run_execution_loop_inner(
             && resume.is_some()
             && crate::role_id_for_name(params.primary_role) == "alpha"
         {
-            worker_prompt = alpha_lock_prompt(&worker_prompt);
+            provider_prompt = alpha_lock_prompt(&provider_prompt);
         }
         // A CLI knows its command only when nothing stands before it.
         let command = params.said.filter(|text| {
-            let cli = worker_adapter.kind();
+            let cli = provider_adapter.kind();
             crate::agent_commands::called(ctx.data_dir, ctx.project_root, cli, text).is_some()
         });
         if let Some(command) = command.filter(|_| feedback.is_none()) {
-            worker_prompt = command.trim().to_owned();
+            provider_prompt = command.trim().to_owned();
         }
         let fallback_full_prompt = feedback
             .as_deref()
             .filter(|_| resume.is_some())
-            .map(|fb| build_worker_turn_prompt(&turn_prompt, Some(fb), false, &time_line));
+            .map(|fb| build_provider_turn_prompt(&turn_prompt, Some(fb), false, &time_line));
 
-        let worker_req = AdapterRequest {
-            prompt: worker_prompt,
+        let provider_req = AdapterRequest {
+            prompt: provider_prompt,
             working_dir: params.exec_dir.to_path_buf(),
             role_instructions: params.role_instructions.map(ToOwned::to_owned),
         };
 
-        let worker_res = ctx.run_agent(
+        let provider_res = ctx.run_agent(
             params.primary_role,
-            worker_adapter,
-            &worker_req,
+            provider_adapter,
+            &provider_req,
             fallback_full_prompt.as_deref(),
             resume.as_deref(),
         )?;
 
-        if worker_res.summary.is_some() {
-            final_summary = worker_res.summary.clone();
+        if provider_res.summary.is_some() {
+            final_summary = provider_res.summary.clone();
         }
 
-        if let Some(err_msg) = worker_res.error {
+        if let Some(err_msg) = provider_res.error {
             let (terminal, err_msg) = if ctx.is_cancelled() || err_msg == "cancelled by user" {
                 (RunStatus::Cancelled, err_msg)
             } else {
@@ -1863,13 +1865,13 @@ fn run_execution_loop_inner(
                 task: params.raw_task_prompt,
                 summary: final_summary
                     .as_deref()
-                    .or(Some(worker_res.output_text.as_str())),
+                    .or(Some(provider_res.output_text.as_str())),
                 changed_paths: &changed_paths,
                 verified_commands: &verified_commands,
                 run_id: &short_id,
                 attempt,
                 role: params.primary_role,
-                worker: worker_adapter.kind().name(),
+                provider: provider_adapter.kind().name(),
             });
             let _ = commit_worktree_changes(handle, &commit_msg)?;
         }
@@ -1887,7 +1889,7 @@ fn run_execution_loop_inner(
             });
         }
 
-        if let Some(reviewer) = reviewer_adapter {
+        if let Some(watchdog) = watchdog_adapter {
             if ctx.is_cancelled() {
                 status = ctx.transition(
                     status,
@@ -1922,7 +1924,7 @@ fn run_execution_loop_inner(
             if skip_empty_review {
                 (ctx.on_progress)(RunProgress::ReviewOutcome {
                     approved: true,
-                    feedback: Some("skipped reviewer (no code changes)".to_owned()),
+                    feedback: Some("skipped watchdog (no code changes)".to_owned()),
                 });
             } else {
                 status = ctx.transition(
@@ -1935,21 +1937,21 @@ fn run_execution_loop_inner(
 
                 let review_prompt = build_review_prompt(
                     params.raw_task_prompt,
-                    &worker_res.output_text,
+                    &provider_res.output_text,
                     &verifications,
                     &diff_text,
                 );
                 let review_req = AdapterRequest {
                     prompt: review_prompt,
                     working_dir: params.exec_dir.to_path_buf(),
-                    role_instructions: build_reviewer_instructions(
+                    role_instructions: build_watchdog_instructions(
                         ctx.project_root,
-                        params.reviewer_instructions,
+                        params.watchdog_instructions,
                     ),
                 };
 
                 ctx.actor.reviews = true;
-                let review_res = ctx.run_agent("watchdog", reviewer, &review_req, None, None);
+                let review_res = ctx.run_agent("watchdog", watchdog, &review_req, None, None);
                 ctx.actor.reviews = false;
                 let review_res = review_res?;
 
@@ -1982,7 +1984,7 @@ fn run_execution_loop_inner(
                             feedback: Some(reason.clone()),
                         });
                         if attempt < ctx.max_attempts {
-                            retry_feedback = Some(format!("Reviewer rejected changes: {reason}"));
+                            retry_feedback = Some(format!("Watchdog rejected changes: {reason}"));
                             continue;
                         }
                         let err_msg = format!("review rejected: {reason}");
@@ -2102,7 +2104,7 @@ const ALPHA_WORKS: &str = "- You have the full tools of your CLI. Do the work yo
 
 const ALPHA_DELEGATES: &str = "- Delegate-only: the user switched off your own work in this project, so you cannot edit files. Answer questions yourself, and hand every change to one agent, or to several for independent parts.\n";
 
-/// What Alpha cannot find out by itself: which Dingo it runs in, and what its workers have that it
+/// What Alpha cannot find out by itself: which Dingo it runs in, and what its agents have that it
 /// has not. Without this it looks for the answer in source code, which may be of another version.
 fn about_this_dingo(data_dir: Option<&Path>) -> String {
     let browser = match data_dir.map(crate::browser::readiness) {
@@ -2113,7 +2115,7 @@ fn about_this_dingo(data_dir: Option<&Path>) -> String {
     format!(
         "- This is Dingo {}. Your tools and these instructions say what it can do. Source code does not, not even Dingo's own: it may be of another version.\n\
          - {browser}\n\
-         - When the user names a model or an effort for some work, pass `model` and `effort` to `spawn_subagent`. When they ask for a new or separate session, use `start_session`. The user is asked before either runs.\n",
+         - When the user names a model or an effort for some work, pass `model` and `effort` to `spawn_subagent`. When they ask for a new or separate session, use `start_session`. Unless the user gave full access, they are asked first.\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -2151,7 +2153,7 @@ pub fn build_effective_role_instructions_with_data_dir(
              - For work of several steps keep a checklist with your todo tool, if you have one.\n\
              - Use `list_workflows` / `create_workflow` when the user describes a reusable multi-step pipeline, and use `run_workflow` (defaults to `default_workflow` / built-in `egm` if `name` is omitted) to execute multi-stage pipelines.\n\
              - Delegate to child subagents using `spawn_subagent` (pass `role=\"<name>\"` when a specialized role fits; if its answer has `next`, do that, and never call `read_subagent` in a loop).\n\
-             - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--worker` and `--model`. Role routing is enforced for every delegation.\n\
+             - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--provider` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
              - By default `spawn_subagent` shares this session's single worktree branch so multiple steps and subagents build on each other's changes and merge once when the job is done; children that share it write one after another, so pass `isolated: true` for independent tasks that should run at the same time and for competing experiments.\n\
              - The user can follow the subagents you start with `spawn_subagent` or `dingo dispatch --parent $DINGO_RUN_ID`, and review what they change. A subagent tool of your own CLI is fine for looking something up.\n\
@@ -2166,7 +2168,7 @@ pub fn build_effective_role_instructions_with_data_dir(
             "You are Dingo's Read-Only Architect/{display} inside this repository.\n\
              - Inspect the codebase using read-only tools (`read`, `grep`, `glob`, `load_skill`, `read_subagent`). Do NOT attempt to edit files or run shell commands.\n\
              - Output a concrete, ordered implementation plan naming exact file paths, key functions, edge cases, and verification commands.\n\
-             - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`worker`, `planner`, `reviewer`) in replies.\n"
+             - Pack terminology: always refer to built-in roles/bots as `Alpha`, `Hunter`, `Scout`, and `Watchdog` — never use legacy terms (`provider`, `scout`, `watchdog`) in replies.\n"
         ));
     } else {
         out.push_str(
@@ -2230,9 +2232,9 @@ pub fn build_effective_role_instructions_with_data_dir(
     }
 }
 
-/// The reviewer's role instructions with the project's own rules, which a vendor CLI does not
+/// The Watchdog's role instructions with the project's own rules, which a vendor CLI does not
 /// read by itself while the repository's settings are off.
-fn build_reviewer_instructions(project_root: &Path, role: Option<&str>) -> Option<String> {
+fn build_watchdog_instructions(project_root: &Path, role: Option<&str>) -> Option<String> {
     let mut out = role.map(str::trim).unwrap_or_default().to_owned();
     push_project_context(&mut out, project_root);
     (!out.is_empty()).then_some(out)
@@ -2309,16 +2311,14 @@ fn resolve_pack_role_backend(
     role_name: &str,
 ) -> (ProviderId, Option<String>) {
     let canonical = crate::role_id_for_name(role_name).to_ascii_lowercase();
-    let (mut worker, mut model) = cfg.resolve_role_with_file(project_root, &canonical);
-    let override_cfg = overrides
-        .get(&canonical)
-        .or_else(|| crate::legacy_role_alias(&canonical).and_then(|alias| overrides.get(alias)));
+    let (mut provider, mut model) = cfg.resolve_role_with_file(project_root, &canonical);
+    let override_cfg = overrides.get(&canonical);
     if let Some(ov) = override_cfg {
-        if let Some(w) = ov.worker {
-            if w != worker && ov.model.is_none() {
+        if let Some(w) = ov.provider {
+            if w != provider && ov.model.is_none() {
                 model = None;
             }
-            worker = w;
+            provider = w;
         }
         if let Some(raw_model) = ov.model.as_deref() {
             let trimmed = raw_model.trim();
@@ -2329,7 +2329,7 @@ fn resolve_pack_role_backend(
             };
         }
     }
-    (worker, model)
+    (provider, model)
 }
 
 fn build_turn_context_preamble_with_config(
@@ -2350,7 +2350,7 @@ fn build_turn_context_preamble_with_config(
     }
 
     // Pack routing must be the first delegation guidance the model reads: it pins the user's
-    // configured backend/model for worker / planner / reviewer ahead of any custom role catalog
+    // configured backend/model for agent / scout / Watchdog ahead of any custom role catalog
     // or skill-suggested model.
     let overrides = data_dir
         .map(crate::server::load_persisted_role_overrides)
@@ -2455,11 +2455,11 @@ pub fn latest_role_context_tokens(events: &[StoredEvent], role: &str) -> u64 {
 }
 
 /// Returns the latest turn's active context footprint (`input + cache_read + cache_write`)
-/// for `run.role_name` (ignoring reviewer usage and cumulative billing totals).
+/// for `run.role_name` (ignoring Watchdog usage and cumulative billing totals).
 pub fn latest_context_tokens(events: &[StoredEvent], run: &RunRecord) -> u64 {
     // Codex turn.completed sums every model call, not the active context.
     // Leave automatic compaction to Codex until it reports a per-call footprint.
-    if run.worker == ProviderId::CODEX {
+    if run.provider == ProviderId::CODEX {
         return 0;
     }
     latest_role_context_tokens(events, &run.role_name)
@@ -2500,7 +2500,7 @@ pub fn resolve_auto_compact_params(
                 .resolve_role_with_file(&run.project_root, &run.role_name)
                 .1
         })
-        .or_else(|| resolve_provider_default_model(run.worker));
+        .or_else(|| resolve_provider_default_model(run.provider));
     let base_window = if fallback_window > 0 {
         fallback_window
     } else {
@@ -2663,12 +2663,12 @@ fn build_compaction_digest(
     Ok(clipped)
 }
 
-/// Switches a run to a different worker backend mid-conversation.
+/// Switches a run to a different provider backend mid-conversation.
 ///
 /// A provider `session_id` is only meaningful to the CLI that issued it, so the old one is
 /// never reused across backends. The conversation is compacted into `compacted_context`
 /// (an existing digest is folded in, never replaced by an empty one) and the digest, the new
-/// `worker` and the cleared `session_id` are written in a single atomic update.
+/// `provider` and the cleared `session_id` are written in a single atomic update.
 ///
 /// Returns `true` when the backend actually changed; calling it with the run's current
 /// backend is a no-op that keeps the live `session_id`, so normal session continuation is
@@ -2676,18 +2676,18 @@ fn build_compaction_digest(
 pub fn switch_run_backend(
     store: &SqliteStore,
     run_id: &str,
-    new_worker: ProviderId,
+    new_provider: ProviderId,
     summarizer: Option<&dyn CliAdapter>,
 ) -> Result<bool, EngineError> {
     let run = store
         .get_run(run_id)?
         .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
-    if run.worker == new_worker {
+    if run.provider == new_provider {
         return Ok(false);
     }
 
     let clipped = build_compaction_digest(store, &run, summarizer)?;
-    store.switch_run_backend(&run.id, new_worker, &clipped)?;
+    store.switch_run_backend(&run.id, new_provider, &clipped)?;
     let _ = crate::memory::capture_compaction_memory(store, &run.id, &clipped);
     let seq = store.next_event_seq(&run.id)?;
     store.append_event(
@@ -2697,7 +2697,7 @@ pub fn switch_run_backend(
         &AgentEvent::Completed {
             summary: Some(format!(
                 "[backend switched: {} -> {}; earlier turns compacted]",
-                run.worker, new_worker
+                run.provider, new_provider
             )),
         },
     )?;
@@ -3016,7 +3016,7 @@ fn git_status_porcelain(dir: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Checks whether a worktree-less non-direct worker introduced new or modified entries in
+/// Checks whether a worktree-less non-direct agent introduced new or modified entries in
 /// `project_root` compared to `before` (`git status --porcelain`).
 fn detect_project_root_pollution(project_root: &Path, before: &str) -> Option<String> {
     let after = git_status_porcelain(project_root)?;
@@ -3046,7 +3046,7 @@ fn detect_project_root_pollution(project_root: &Path, before: &str) -> Option<St
 /// Rejects a run whose execution directory fell back to the project checkout while the session
 /// root still owns a worktree.
 ///
-/// Without this guard a worker silently edits `main` instead of its `dingo/<id>` branch: tool
+/// Without this guard an agent silently edits `main` instead of its `dingo/<id>` branch: tool
 /// path checks only reject writes that escape `exec_dir`, so they cannot notice that `exec_dir`
 /// itself is the wrong tree.
 fn ensure_exec_dir_matches_session_worktree(
@@ -3088,18 +3088,18 @@ fn same_exec_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Executes a full orchestration run: session worktree resolution, worker, verification, review/retries, and optional auto-merge.
+/// Executes a full orchestration run: session worktree resolution, agent, verification, review/retries, and optional auto-merge.
 pub fn execute_run(
     store: &SqliteStore,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     options: &RunOptions,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
     execute_run_with_routing(
         store,
-        worker_adapter,
-        reviewer_adapter,
+        provider_adapter,
+        watchdog_adapter,
         options,
         None,
         on_progress,
@@ -3129,11 +3129,11 @@ pub fn create_queued_run(
         role_name: options.role_name.clone(),
         project_root: options.project_root.clone(),
         prompt: options.prompt.clone(),
-        worker: options.worker,
-        reviewer: if is_direct_mode {
+        provider: options.provider,
+        watchdog: if is_direct_mode {
             None
         } else {
-            options.reviewer
+            options.watchdog
         },
         status: RunStatus::Queued,
         merge_policy: options.merge_policy,
@@ -3160,8 +3160,8 @@ pub fn create_queued_run(
 
 pub fn execute_run_with_routing(
     store: &SqliteStore,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     options: &RunOptions,
     routing: Option<crate::config::RoleModelConfig>,
     on_progress: &mut dyn FnMut(RunProgress),
@@ -3169,8 +3169,8 @@ pub fn execute_run_with_routing(
     let initial = create_queued_run(store, options, routing)?;
     execute_queued_run_with_routing(
         store,
-        worker_adapter,
-        reviewer_adapter,
+        provider_adapter,
+        watchdog_adapter,
         options,
         initial,
         on_progress,
@@ -3180,8 +3180,8 @@ pub fn execute_run_with_routing(
 /// Executes a run whose queued record was already inserted by [`create_queued_run`].
 pub fn execute_queued_run_with_routing(
     store: &SqliteStore,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     options: &RunOptions,
     initial: RunRecord,
     on_progress: &mut dyn FnMut(RunProgress),
@@ -3298,11 +3298,11 @@ pub fn execute_queued_run_with_routing(
         run_id: run_id.clone(),
         parent_run_id: options.parent_run_id.clone(),
         role_name: options.role_name.clone(),
-        worker: options.worker,
-        reviewer: if is_direct_mode {
+        provider: options.provider,
+        watchdog: if is_direct_mode {
             None
         } else {
-            options.reviewer
+            options.watchdog
         },
         prompt: options.prompt.clone(),
         name: Some(run_name),
@@ -3378,17 +3378,17 @@ pub fn execute_queued_run_with_routing(
     };
 
     if let Some(reason) = &no_repo {
-        ctx.warn_about_missing_worktree(reason, reviewer_adapter.is_some());
+        ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&options.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
-        worker_adapter,
+        provider_adapter,
         if is_direct_mode {
             None
         } else {
-            reviewer_adapter
+            watchdog_adapter
         },
         &LoopParams {
             initial_status: RunStatus::Queued,
@@ -3407,7 +3407,7 @@ pub fn execute_queued_run_with_routing(
                 &options.verify
             },
             role_instructions: frozen_system_instructions.as_deref(),
-            reviewer_instructions: options.reviewer_instructions.as_deref(),
+            watchdog_instructions: options.watchdog_instructions.as_deref(),
         },
     );
     let outcome = match outcome {
@@ -3739,8 +3739,8 @@ fn reset_session_when_exec_dir_changes(
 pub fn continue_run(
     store: &SqliteStore,
     run_id: &str,
-    worker_adapter: &dyn CliAdapter,
-    reviewer_adapter: Option<&dyn CliAdapter>,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
     options: &ContinueOptions,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
@@ -3836,7 +3836,7 @@ pub fn continue_run(
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
     // The first subagent creates the session's worktree, so a lead moves there with its next
     // turn. Codex takes a thread along to another directory.
-    let moves_with_its_session = run.worker == ProviderId::CODEX
+    let moves_with_its_session = run.provider == ProviderId::CODEX
         && crate::role_id_for_name(&run.role_name) == "alpha"
         && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
     if !moves_with_its_session {
@@ -3895,7 +3895,7 @@ pub fn continue_run(
             role: "system".to_owned(),
             event: compact_start,
         });
-        if compact_run_with_adapter(store, &run.id, Some(worker_adapter)).is_ok() {
+        if compact_run_with_adapter(store, &run.id, Some(provider_adapter)).is_ok() {
             if let Some(updated) = store.get_run(&run.id)? {
                 run = updated;
             }
@@ -4003,11 +4003,11 @@ pub fn continue_run(
         run_id: run.id.clone(),
         parent_run_id: run.parent_run_id.clone(),
         role_name: run.role_name.clone(),
-        worker: run.worker,
-        reviewer: if is_direct_mode {
+        provider: run.provider,
+        watchdog: if is_direct_mode {
             None
         } else {
-            options.reviewer
+            options.watchdog
         },
         prompt: started_prompt,
         name: run.name.clone(),
@@ -4057,17 +4057,17 @@ pub fn continue_run(
     };
 
     if let Some(reason) = &no_repo {
-        ctx.warn_about_missing_worktree(reason, reviewer_adapter.is_some());
+        ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&run.role_name);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
-        worker_adapter,
+        provider_adapter,
         if is_direct_mode {
             None
         } else {
-            reviewer_adapter
+            watchdog_adapter
         },
         &LoopParams {
             initial_status: run.status,
@@ -4086,7 +4086,7 @@ pub fn continue_run(
                 &options.verify
             },
             role_instructions: frozen_system_instructions.as_deref(),
-            reviewer_instructions: options.reviewer_instructions.as_deref(),
+            watchdog_instructions: options.watchdog_instructions.as_deref(),
         },
     );
     let outcome = match outcome {
@@ -4120,7 +4120,7 @@ pub fn continue_run(
 
 fn build_review_prompt(
     task_prompt: &str,
-    worker_output: &str,
+    provider_output: &str,
     verifications: &[VerificationResult],
     diff_text: &str,
 ) -> String {
@@ -4128,12 +4128,12 @@ fn build_review_prompt(
     let _ = writeln!(prompt, "Review the completed task changes.");
     let _ = writeln!(prompt, "\nOriginal task:\n{task_prompt}");
 
-    if worker_output.trim().is_empty() {
+    if provider_output.trim().is_empty() {
         let _ = writeln!(prompt, "\nBackend output:\n(no backend text output)");
     } else {
         let clipped_output = clip_with_marker(
-            worker_output.trim(),
-            MAX_REVIEW_WORKER_OUTPUT_BYTES,
+            provider_output.trim(),
+            MAX_REVIEW_PROVIDER_OUTPUT_BYTES,
             "output",
         );
         let _ = writeln!(prompt, "\nBackend output:\n{clipped_output}");
@@ -4167,7 +4167,7 @@ fn build_review_prompt(
 ///
 /// The cut lands on a UTF-8 boundary; for multi-line text it is pulled back to the last full
 /// line so hunks are never split mid-line. The marker states the kept and total byte counts, so
-/// the reviewer knows the input is partial and identical inputs always yield identical prompts.
+/// the Watchdog knows the input is partial and identical inputs always yield identical prompts.
 fn clip_with_marker(input: &str, max_bytes: usize, what: &str) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();
@@ -4357,11 +4357,11 @@ mod tests {
                     trigger: None,
                     id: id.to_owned(),
                     parent_run_id: None,
-                    role_name: "worker".to_owned(),
+                    role_name: "hunter".to_owned(),
                     project_root: PathBuf::from("/tmp/repo"),
                     prompt: "Task".to_owned(),
-                    worker: ProviderId::OPENCODE,
-                    reviewer: None,
+                    provider: ProviderId::OPENCODE,
+                    watchdog: None,
                     status: seed,
                     merge_policy: MergePolicy::ManualApproval,
                     input_tokens: 0,
@@ -4443,11 +4443,11 @@ mod tests {
         );
         assert_eq!(
             parse_review_verdict("VERDICT: REJECT"),
-            ReviewVerdict::Reject("reviewer rejected changes".to_owned())
+            ReviewVerdict::Reject("watchdog rejected changes".to_owned())
         );
         assert_eq!(
             parse_review_verdict("VERDICT: REJECTED"),
-            ReviewVerdict::Reject("reviewer rejected changes".to_owned())
+            ReviewVerdict::Reject("watchdog rejected changes".to_owned())
         );
         assert_eq!(
             parse_review_verdict("Missing edge case.\nVERDICT: REJECT: add null check"),
@@ -4499,12 +4499,12 @@ mod tests {
     }
 
     #[test]
-    fn execute_run_with_reviewer_approves_and_persists() {
+    fn execute_run_with_watchdog_approves_and_persists() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let data_dir = TempDirGuard::new("dingo-eng-data");
         let work_dir = TempDirGuard::new("dingo-eng-work");
 
-        let worker = ScriptedAdapter::new(
+        let provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![
                 AgentEvent::Started {
@@ -4526,7 +4526,7 @@ mod tests {
             ]],
         );
 
-        let reviewer = ScriptedAdapter::new(
+        let watchdog = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
@@ -4553,24 +4553,24 @@ mod tests {
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Build feature".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::OPENCODE,
+            watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
             verify: vec!["echo ok".to_owned()].into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
 
         let mut saw_approved = false;
-        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |p| {
+        let record = execute_run(&store, &provider, Some(&watchdog), &options, &mut |p| {
             if let RunProgress::ReviewOutcome { approved: true, .. } = p {
                 saw_approved = true;
             }
@@ -4584,12 +4584,12 @@ mod tests {
     }
 
     #[test]
-    fn execute_run_retries_after_reviewer_rejection_then_approves() {
+    fn execute_run_retries_after_watchdog_rejection_then_approves() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let data_dir = TempDirGuard::new("dingo-retry-data");
         let work_dir = TempDirGuard::new("dingo-retry-work");
 
-        let worker = ScriptedAdapter::new(
+        let provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![
                 vec![AgentEvent::TextDelta {
@@ -4600,7 +4600,7 @@ mod tests {
                 }],
             ],
         );
-        let reviewer = ScriptedAdapter::new(
+        let watchdog = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![
                 vec![AgentEvent::TextDelta {
@@ -4617,23 +4617,23 @@ mod tests {
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Fix bug".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::OPENCODE,
+            watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
             verify: vec!["echo ok".to_owned()].into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
 
-        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |_| {})
+        let record = execute_run(&store, &provider, Some(&watchdog), &options, &mut |_| {})
             .expect("retry run");
         assert_eq!(record.status, RunStatus::Completed);
         assert_eq!(record.summary.as_deref(), Some("Attempt 2"));
@@ -4675,7 +4675,7 @@ mod tests {
             }
         }
 
-        let worker = CreateFileOnSecondCall {
+        let provider = CreateFileOnSecondCall {
             calls: RefCell::new(0),
         };
 
@@ -4684,24 +4684,24 @@ mod tests {
             project_root: work_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Create pass.flag".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 1,
             max_tool_calls: 80,
             verify: vec![verify_file_exists_command("pass.flag")].into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
 
         let record =
-            execute_run(&store, &worker, None, &options, &mut |_| {}).expect("verify retry run");
+            execute_run(&store, &provider, None, &options, &mut |_| {}).expect("verify retry run");
         assert_eq!(record.status, RunStatus::Completed);
         assert_eq!(record.summary.as_deref(), Some("Fixed"));
         let verifications = store
@@ -4735,35 +4735,35 @@ mod tests {
                 "init",
             ],
         );
-        let mut worker = ScriptedAdapter::new(
+        let mut provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Created hello.txt".to_owned()),
             }]],
         );
-        worker.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
+        provider.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
         let options = RunOptions {
             actor,
             project_root: repo_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Add hello.txt".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
             verify: vec![verify_file_exists_command("hello.txt")].into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler,
         };
         let record =
-            execute_run(&store, &worker, None, &options, &mut |_| {}).expect("auto merge run");
+            execute_run(&store, &provider, None, &options, &mut |_| {}).expect("auto merge run");
         let merged = repo_dir.0.join("hello.txt").exists();
         (record, merged)
     }
@@ -4779,11 +4779,11 @@ mod tests {
             &repo.0,
             &[&who[..], &["commit", "--allow-empty", "-m", "init"]].concat(),
         );
-        let worker = |file: &'static str| {
+        let provider = |file: &'static str| {
             let done = AgentEvent::Completed { summary: None };
-            let mut worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![vec![done]]);
-            worker.write_file_on_call = Some((file, "from the worktree\n"));
-            worker
+            let mut provider = ScriptedAdapter::new(ProviderId::OPENCODE, vec![vec![done]]);
+            provider.write_file_on_call = Some((file, "from the worktree\n"));
+            provider
         };
         let unapproved = crate::config::VerifyConfig {
             unapproved: vec!["true".to_owned()],
@@ -4796,20 +4796,20 @@ mod tests {
             parent_run_id: None,
             role_name: "hunter".to_owned(),
             prompt: "Add first.txt".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
             verify: unapproved.clone(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
-        let first = execute_run(&store, &worker("first.txt"), None, &options, &mut |_| {})
+        let first = execute_run(&store, &provider("first.txt"), None, &options, &mut |_| {})
             .expect("first turn");
         assert_eq!(first.status, RunStatus::ReadyForMerge);
         assert!(!repo.0.join("first.txt").exists(), "merged unchecked work");
@@ -4818,19 +4818,19 @@ mod tests {
             continue_run(
                 &store,
                 &first.id,
-                &worker(file),
+                &provider(file),
                 None,
                 &ContinueOptions {
                     data_dir: data_dir.0.clone(),
                     follow_up_prompt: "Go on".to_owned(),
-                    reviewer: None,
+                    watchdog: None,
                     max_retries: 0,
                     max_tool_calls: 80,
                     context_window_tokens: 200_000,
                     auto_compact_threshold_pct: 80,
                     verify,
                     role_instructions: None,
-                    reviewer_instructions: None,
+                    watchdog_instructions: None,
                     cancel_flag: None,
                     permission_policy: PermissionPolicy::default(),
                     approval_handler: None,
@@ -4914,15 +4914,15 @@ mod tests {
             ],
         );
 
-        let mut worker = ScriptedAdapter::new(
+        let mut provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Created hello.txt".to_owned()),
             }]],
         );
-        worker.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
+        provider.write_file_on_call = Some(("hello.txt", "hi from worktree\n"));
 
-        let reviewer = ScriptedAdapter::new(
+        let watchdog = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![vec![AgentEvent::TextDelta {
                 text: "VERDICT: APPROVE".to_owned(),
@@ -4934,23 +4934,23 @@ mod tests {
             project_root: repo_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Add hello.txt".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::OPENCODE,
+            watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::AutoMerge,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
             verify: vec![verify_file_exists_command("hello.txt")].into(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
 
-        let record = execute_run(&store, &worker, Some(&reviewer), &options, &mut |_| {})
+        let record = execute_run(&store, &provider, Some(&watchdog), &options, &mut |_| {})
             .expect("auto merge run");
 
         assert_eq!(record.status, RunStatus::Completed);
@@ -4984,29 +4984,29 @@ mod tests {
         // Block `<data_dir>/worktrees` so worktree creation fails before the execution loop starts.
         fs::write(data_dir.0.join("worktrees"), "not a directory").expect("block worktrees dir");
 
-        let worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
+        let provider = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
         let options = RunOptions {
             actor: crate::actor::ActorContext::user(),
             project_root: repo_dir.0.clone(),
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             prompt: "Do work".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 8,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
 
-        let err = execute_run(&store, &worker, None, &options, &mut |_| {})
+        let err = execute_run(&store, &provider, None, &options, &mut |_| {})
             .expect_err("worktree creation must fail startup");
         assert!(!err.to_string().is_empty());
 
@@ -5067,22 +5067,22 @@ mod tests {
     }
 
     #[test]
-    fn review_prompt_includes_and_truncates_worker_output() {
+    fn review_prompt_includes_and_truncates_provider_output() {
         let short = build_review_prompt("Reply OK", "OK", &[], "");
         assert!(short.contains("Backend output:\nOK"));
 
-        let long_output = "a".repeat(MAX_REVIEW_WORKER_OUTPUT_BYTES + 256);
+        let long_output = "a".repeat(MAX_REVIEW_PROVIDER_OUTPUT_BYTES + 256);
         let prompt = build_review_prompt("Task", &long_output, &[], "");
         let section = prompt
             .split("Backend output:\n")
             .nth(1)
             .and_then(|rest| rest.split("\n\nGit diff:").next())
-            .expect("worker output section present");
+            .expect("provider output section present");
         // Single-line input has no line boundary to pull back to, so it keeps the full budget.
-        assert!(section.starts_with(&"a".repeat(MAX_REVIEW_WORKER_OUTPUT_BYTES)));
+        assert!(section.starts_with(&"a".repeat(MAX_REVIEW_PROVIDER_OUTPUT_BYTES)));
         assert!(section.ends_with(&format!(
-            "[output truncated: showing {MAX_REVIEW_WORKER_OUTPUT_BYTES} of {} bytes]",
-            MAX_REVIEW_WORKER_OUTPUT_BYTES + 256
+            "[output truncated: showing {MAX_REVIEW_PROVIDER_OUTPUT_BYTES} of {} bytes]",
+            MAX_REVIEW_PROVIDER_OUTPUT_BYTES + 256
         )));
     }
 
@@ -5136,7 +5136,7 @@ mod tests {
                 on_event(AgentEvent::Started {
                     cli: ProviderId::CLAUDE,
                     model: Some("sonnet".to_owned()),
-                    session_id: Some("sess-worker-1".to_owned()),
+                    session_id: Some("sess-provider-1".to_owned()),
                 });
                 for (text, again) in [("Slow.", true), ("Slow.", true), ("Old.", false)] {
                     let text = text.to_owned();
@@ -5160,30 +5160,30 @@ mod tests {
         let data_dir = TempDirGuard::new("dingo-cont-data");
         let work_dir = TempDirGuard::new("dingo-cont-work");
 
-        let worker = RecordingAdapter {
+        let provider = RecordingAdapter {
             seen_sessions: RefCell::new(Vec::new()),
         };
 
         let first = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Initial".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5191,25 +5191,25 @@ mod tests {
             &mut |_| {},
         )
         .expect("initial run");
-        assert_eq!(first.session_id.as_deref(), Some("sess-worker-1"));
+        assert_eq!(first.session_id.as_deref(), Some("sess-provider-1"));
         assert_eq!(first.status, RunStatus::Completed);
 
         let second = continue_run(
             &store,
             &first.id,
-            &worker,
+            &provider,
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Continue".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5222,8 +5222,8 @@ mod tests {
         assert_eq!(second.input_tokens, 20);
         assert_eq!(second.cache_read_tokens, 180);
 
-        let seen = worker.seen_sessions.borrow();
-        assert_eq!(*seen, vec![None, Some("sess-worker-1".to_owned())]);
+        let seen = provider.seen_sessions.borrow();
+        assert_eq!(*seen, vec![None, Some("sess-provider-1".to_owned())]);
 
         let events = store.list_events(&first.id).expect("list events");
         // The first one says that this folder has no repository, and is not repeated.
@@ -5287,30 +5287,30 @@ mod tests {
         git_ok(&work_dir.0, &["config", "user.name", "tester"]);
         git_ok(&work_dir.0, &["config", "user.email", "tester@local"]);
         git_ok(&work_dir.0, &["commit", "--allow-empty", "-m", "init"]);
-        let worker = RecordingAdapter {
+        let provider = RecordingAdapter {
             seen_sessions: RefCell::new(Vec::new()),
         };
 
         let first = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Build the parser".to_owned(),
-                worker: ProviderId::CODEX,
-                reviewer: None,
+                provider: ProviderId::CODEX,
+                watchdog: None,
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5331,19 +5331,19 @@ mod tests {
         let second = continue_run(
             &store,
             &first.id,
-            &worker,
+            &provider,
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Continue".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5353,7 +5353,7 @@ mod tests {
         .expect("continue run");
         assert_eq!(second.status, RunStatus::Completed);
 
-        let seen = worker.seen_sessions.borrow();
+        let seen = provider.seen_sessions.borrow();
         assert_eq!(seen[0], None, "first turn starts a fresh session");
         assert_eq!(
             seen[1], None,
@@ -5381,7 +5381,7 @@ mod tests {
         // A lead that moves into the worktree its first subagent made keeps its thread.
         let lead = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &alpha_options(&data_dir, &work_dir, ProviderId::CODEX),
             &mut |_| {},
@@ -5394,20 +5394,20 @@ mod tests {
         let options = ContinueOptions {
             data_dir: data_dir.0.clone(),
             follow_up_prompt: "Continue".to_owned(),
-            reviewer: None,
+            watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
             context_window_tokens: 200_000,
             auto_compact_threshold_pct: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
-        continue_run(&store, &lead.id, &worker, None, &options, &mut |_| {}).expect("lead again");
-        let seen = worker.seen_sessions.borrow();
+        continue_run(&store, &lead.id, &provider, None, &options, &mut |_| {}).expect("lead again");
+        let seen = provider.seen_sessions.borrow();
         assert_eq!(seen[2..], [None, Some("sess-3".to_owned())]);
         assert_eq!(
             store.last_exec_dir(&lead.id).unwrap(),
@@ -5444,18 +5444,18 @@ mod tests {
                 text: "Let me plan this.".to_owned(),
             }]],
         );
-        let mut child_worker = ScriptedAdapter::new(
+        let mut child_provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Child finished.".to_owned(),
             }]],
         );
-        child_worker.write_file_on_call = Some(("shared.txt", "step1\n"));
+        child_provider.write_file_on_call = Some(("shared.txt", "step1\n"));
 
         let orch_run = execute_run(
             &store,
             &alpha,
-            Some(&child_worker),
+            Some(&child_provider),
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
@@ -5463,15 +5463,15 @@ mod tests {
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Discuss architecture".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: Some(ProviderId::OPENCODE),
+                provider: ProviderId::CLAUDE,
+                watchdog: Some(ProviderId::OPENCODE),
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 80,
                 verify: vec![verify_fail_command()].into(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5489,24 +5489,24 @@ mod tests {
 
         let child_run = execute_run(
             &store,
-            &child_worker,
+            &child_provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Implement change".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5536,7 +5536,7 @@ mod tests {
             "step1\n"
         );
 
-        let child2_worker = ScriptedAdapter::new(
+        let child2_provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Second child finished.".to_owned(),
@@ -5544,24 +5544,24 @@ mod tests {
         );
         let child2_run = execute_run(
             &store,
-            &child2_worker,
+            &child2_provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Verify shared file".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: vec![verify_file_exists_command("shared.txt")].into(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5572,33 +5572,33 @@ mod tests {
         assert!(child2_run.worktree_path.is_none());
         assert_eq!(child2_run.status, RunStatus::Completed);
 
-        let mut isolated_worker = ScriptedAdapter::new(
+        let mut isolated_provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Isolated edit.".to_owned(),
             }]],
         );
-        isolated_worker.write_file_on_call = Some(("isolated.txt", "solo\n"));
+        isolated_provider.write_file_on_call = Some(("isolated.txt", "solo\n"));
         let isolated_run = execute_run(
             &store,
-            &isolated_worker,
+            &isolated_provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Experimental isolated branch".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: true,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5664,15 +5664,15 @@ mod tests {
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Plan the work".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5696,17 +5696,17 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Implement step".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5729,17 +5729,17 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Fail a step".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5758,17 +5758,17 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Cancel a step".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: Some(Arc::new(AtomicBool::new(true))),
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5817,14 +5817,14 @@ mod tests {
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: String::new(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5886,15 +5886,15 @@ mod tests {
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Initial".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5922,14 +5922,14 @@ mod tests {
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Next user task".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -5982,13 +5982,13 @@ mod tests {
         let store = SqliteStore::open_in_memory().expect("open store");
         let data_dir = TempDirGuard::new("dingo-cmp-data");
         let work_dir = TempDirGuard::new("dingo-cmp-work");
-        let worker = PromptCaptureAdapter {
+        let provider = PromptCaptureAdapter {
             seen_prompts: RefCell::new(Vec::new()),
         };
 
         let first = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
@@ -5997,15 +5997,15 @@ mod tests {
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Build auth".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6028,19 +6028,19 @@ mod tests {
         let _ = continue_run(
             &store,
             &first.id,
-            &worker,
+            &provider,
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Add rate limiting".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6049,7 +6049,7 @@ mod tests {
         )
         .expect("continue after compact");
 
-        let prompts = worker.seen_prompts.borrow();
+        let prompts = provider.seen_prompts.borrow();
         assert_eq!(prompts.len(), 2);
         assert!(prompts[1].contains("Compacted context from earlier turns:"));
         assert!(prompts[1].contains("Implemented auth handler."));
@@ -6057,7 +6057,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_mode_is_read_only_and_skips_worktree() {
+    fn scout_mode_is_read_only_and_skips_worktree() {
         struct PlanToolCheckAdapter;
 
         impl CliAdapter for PlanToolCheckAdapter {
@@ -6100,26 +6100,26 @@ mod tests {
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "planner".to_owned(),
+                role_name: "scout".to_owned(),
                 prompt: "Design refactor".to_owned(),
-                worker: ProviderId::CLAUDE_OAUTH,
-                reviewer: Some(ProviderId::CLAUDE),
+                provider: ProviderId::CLAUDE_OAUTH,
+                watchdog: Some(ProviderId::CLAUDE),
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 20,
                 verify: vec![verify_fail_command()].into(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
             },
             &mut |_| {},
         )
-        .expect("planner run");
+        .expect("scout run");
 
-        assert_eq!(record.role_name, "planner");
+        assert_eq!(record.role_name, "scout");
         assert!(record.worktree_path.is_none());
         assert_eq!(record.status, RunStatus::Completed);
         assert_eq!(record.summary.as_deref(), Some("Step 1: inspect files."));
@@ -6160,17 +6160,17 @@ mod tests {
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Fail fast".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6193,28 +6193,28 @@ mod tests {
         let data_dir = TempDirGuard::new("dingo-cancel-data");
         let work_dir = TempDirGuard::new("dingo-cancel-work");
         let flag = Arc::new(AtomicBool::new(true));
-        let worker = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
+        let provider = ScriptedAdapter::new(ProviderId::OPENCODE, vec![]);
 
         let record = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Should abort".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 2,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: Some(flag),
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6231,9 +6231,9 @@ mod tests {
     fn effective_instructions_include_project_context_prefix() {
         let dir = TempDirGuard::new("dingo-eff-ctx");
         fs::write(dir.0.join("AGENTS.md"), "Always run cargo test.").expect("write AGENTS.md");
-        let text = build_effective_role_instructions(&dir.0, "planner", Some("Role note"))
+        let text = build_effective_role_instructions(&dir.0, "scout", Some("Role note"))
             .expect("instructions");
-        let role_pos = text.find("Read-Only Architect/Scout").expect("planner");
+        let role_pos = text.find("Read-Only Architect/Scout").expect("scout");
         let base_pos = text.find("Role note").expect("base");
         let ctx_pos = text.find("Always run cargo test.").expect("ctx");
         assert!(role_pos < base_pos && base_pos < ctx_pos);
@@ -6285,15 +6285,15 @@ mod tests {
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Explore repo".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6312,14 +6312,14 @@ mod tests {
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Now finalize".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6371,7 +6371,7 @@ mod tests {
             ],
         );
 
-        let mut worker = ScriptedAdapter::new(
+        let mut provider = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
@@ -6384,28 +6384,28 @@ mod tests {
                 },
             ]],
         );
-        worker.write_file_on_call = Some(("app.txt", "changed\n"));
+        provider.write_file_on_call = Some(("app.txt", "changed\n"));
 
         let run = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Modify app".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -6417,7 +6417,7 @@ mod tests {
         let wt = run.worktree_path.as_ref().expect("worktree");
         assert_eq!(fs::read_to_string(wt.join("app.txt")).unwrap(), "changed\n");
         store
-            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .save_conversation_history(&run.id, "hunter", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conversation history");
 
         // Chat-only rewind clears provider context but preserves worktree files and checkpoints.
@@ -6432,7 +6432,7 @@ mod tests {
         );
         assert!(
             store
-                .load_conversation_history(&run.id, "worker")
+                .load_conversation_history(&run.id, "hunter")
                 .expect("load conv")
                 .is_none(),
             "conversation history must be cleared after chat-only rewind"
@@ -6479,9 +6479,9 @@ mod tests {
         crate::role_names::assert_alpha_label(&text);
         crate::role_names::assert_alpha_label(ALPHA_DELEGATE_ONLY_LOCK);
         assert!(text.contains("dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>]"));
-        assert!(text.contains("Omit `--worker` and `--model`"));
+        assert!(text.contains("Omit `--provider` and `--model`"));
         assert!(text.contains("Role routing is enforced for every delegation"));
-        assert!(!text.contains("map it to `--worker`"));
+        assert!(!text.contains("map it to `--provider`"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
         assert!(text.contains("Do the work yourself when it takes a few steps"));
     }
@@ -6493,7 +6493,7 @@ mod tests {
         let toml = "[defaults]\nalpha_solo = false\n";
         let config = ProjectConfig::from_toml_str(toml).expect("parse alpha_solo");
         assert!(alpha_delegate_only_for("alpha", &config));
-        assert!(!alpha_delegate_only_for("worker", &config));
+        assert!(!alpha_delegate_only_for("hunter", &config));
     }
 
     #[test]
@@ -6553,11 +6553,11 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: parent.map(ToOwned::to_owned),
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "Work".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             status: RunStatus::Running,
             merge_policy: MergePolicy::ManualApproval,
             input_tokens: 0,
@@ -6701,9 +6701,9 @@ mod tests {
 
         let mut cfg = ProjectConfig::default();
         cfg.roles.insert(
-            "worker".to_owned(),
+            "hunter".to_owned(),
             RoleModelConfig {
-                worker: Some(ProviderId::CLAUDE_OAUTH),
+                provider: Some(ProviderId::CLAUDE_OAUTH),
                 model: Some("claude-sonnet-5-5".to_owned()),
                 ..RoleModelConfig::default()
             },
@@ -6723,7 +6723,7 @@ mod tests {
         assert!(preamble.contains("- Hunter: "));
         assert!(preamble.contains("- Scout: "));
         assert!(preamble.contains("- Watchdog: "));
-        assert!(!preamble.contains("(worker)"));
+        assert!(!preamble.contains("(provider)"));
         assert!(preamble.contains("claude-sonnet-5-5"));
         assert!(preamble.contains("Custom roles (ONLY use when the user explicitly names one"));
 
@@ -6759,7 +6759,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
 
         let marker_path = project_dir.0.join("finish_marker.txt");
         let run_once = || {
-            let worker = ScriptedAdapter::new(
+            let provider = ScriptedAdapter::new(
                 ProviderId::OPENCODE,
                 vec![vec![AgentEvent::TextDelta {
                     text: "Done".to_owned(),
@@ -6767,7 +6767,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             );
             execute_run(
                 &store,
-                &worker,
+                &provider,
                 None,
                 &RunOptions {
                     actor: crate::actor::ActorContext::user(),
@@ -6776,15 +6776,15 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     parent_run_id: None,
                     role_name: "alpha".to_owned(),
                     prompt: "Say hi".to_owned(),
-                    worker: ProviderId::OPENCODE,
-                    reviewer: None,
+                    provider: ProviderId::OPENCODE,
+                    watchdog: None,
                     merge_policy: MergePolicy::ManualApproval,
                     isolated_worktree: false,
                     max_retries: 0,
                     max_tool_calls: 20,
                     verify: Default::default(),
                     role_instructions: None,
-                    reviewer_instructions: None,
+                    watchdog_instructions: None,
                     cancel_flag: None,
                     permission_policy: PermissionPolicy::default(),
                     approval_handler: None,
@@ -6838,26 +6838,26 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let store = SqliteStore::open_in_memory().expect("open store");
         let project = TempDirGuard::new("dingo-chatty-proj");
         let data = TempDirGuard::new("dingo-chatty-data");
-        let worker = Chatty(RefCell::new(0));
+        let provider = Chatty(RefCell::new(0));
         let options = alpha_options(&data, &project, ProviderId::AGY);
-        let run = execute_run(&store, &worker, None, &options, &mut |_| {}).expect("run");
+        let run = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("run");
         for _ in 0..2 {
             let options = ContinueOptions {
                 data_dir: data.0.clone(),
                 follow_up_prompt: "More".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
             };
-            continue_run(&store, &run.id, &worker, None, &options, &mut |_| {}).expect("turn");
+            continue_run(&store, &run.id, &provider, None, &options, &mut |_| {}).expect("turn");
         }
         let events = store.list_events(&run.id).expect("events");
         let warnings: Vec<_> = events
@@ -6902,7 +6902,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             "hooks.toml",
             "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"true\"\n",
         );
-        let worker = || {
+        let provider = || {
             let done = AgentEvent::TextDelta {
                 text: "Done".to_owned(),
             };
@@ -6915,20 +6915,20 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             prompt: "Say hi".to_owned(),
-            worker: ProviderId::OPENCODE,
-            reviewer: None,
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 20,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
         };
-        let run = execute_run(&store, &worker(), None, &options, &mut |_| {}).expect("run");
+        let run = execute_run(&store, &provider(), None, &options, &mut |_| {}).expect("run");
         let warned_files = || {
             let events = store.list_events(&run.id).expect("events");
             let texts = events.into_iter().filter_map(|e| match e.event {
@@ -6950,19 +6950,19 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             let options = ContinueOptions {
                 data_dir: data.0.clone(),
                 follow_up_prompt: "More".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
             };
-            continue_run(&store, &run.id, &worker(), None, &options, &mut |_| {}).expect("turn");
+            continue_run(&store, &run.id, &provider(), None, &options, &mut |_| {}).expect("turn");
         };
 
         assert_eq!(warned_files(), [".dingo/hooks.toml"]);
@@ -6995,7 +6995,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             ],
         );
 
-        let mut worker = ScriptedAdapter::new(
+        let mut provider = ScriptedAdapter::new(
             ProviderId::CLAUDE,
             vec![vec![
                 AgentEvent::Started {
@@ -7008,28 +7008,28 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 },
             ]],
         );
-        worker.write_file_on_call = Some(("app.txt", "v2\n"));
+        provider.write_file_on_call = Some(("app.txt", "v2\n"));
 
         let run = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Modify app".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -7040,7 +7040,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
 
         assert_eq!(run.session_id.as_deref(), Some("sess-before-rewind"));
         store
-            .save_conversation_history(&run.id, "worker", r#"[{"role":"user","content":"hi"}]"#)
+            .save_conversation_history(&run.id, "hunter", r#"[{"role":"user","content":"hi"}]"#)
             .expect("save conversation history");
 
         let cp = crate::rewind::rewind_run_with_options(&store, &run.id, 1, true).expect("rewind");
@@ -7053,7 +7053,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         );
         assert!(
             store
-                .load_conversation_history(&run.id, "worker")
+                .load_conversation_history(&run.id, "hunter")
                 .expect("load conv")
                 .is_none(),
             "conversation history must be cleared after rewind"
@@ -7075,14 +7075,14 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let cfg = ProjectConfig::from_toml_str(
             r#"
             [defaults]
-            fallback_workers = ["claude"]
+            fallback_providers = ["claude"]
             [defaults.role_fallbacks]
             Hunter = ["claude", "openai:@local/primary", "openai:@local/backup", "opencode:last"]
             Alpha = []
         "#,
         )
         .unwrap();
-        let routes = cfg.defaults.approved_fallbacks("worker");
+        let routes = cfg.defaults.approved_fallbacks("hunter");
         assert!(cfg.defaults.approved_fallbacks("alpha").is_empty());
         let mut tried = HashSet::from([(ProviderId::OPENAI, Some("@local/primary".to_owned()))]);
         let backup = next_approved_route(&routes, &tried, None).unwrap();
@@ -7099,7 +7099,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
     }
 
     #[test]
-    fn retry_backoff_and_fallback_worker_selection_on_rate_limit() {
+    fn retry_backoff_and_fallback_provider_selection_on_rate_limit() {
         // 1. Backoff computation & Retry-After clamping.
         let rl_with_after = AdapterError::RateLimited {
             retry_after: Some(Duration::from_secs(12)),
@@ -7131,7 +7131,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             Duration::from_secs(4)
         );
 
-        // 2. Quota-aware fallback candidate selection skips tried and exhausted workers.
+        // 2. Quota-aware fallback candidate selection skips tried and exhausted providers.
         let snapshot = QuotaSnapshot {
             fetched_at_ms: now_ms(),
             providers: vec![
@@ -7172,7 +7172,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         ];
         let mut tried = HashSet::new();
         tried.insert(ProviderId::OPENCODE);
-        let chosen = select_fallback_worker(&fallbacks, &tried, Some(&snapshot));
+        let chosen = select_fallback_provider(&fallbacks, &tried, Some(&snapshot));
         assert_eq!(
             chosen,
             Some((ProviderId::ANTIGRAVITY, Some("gemini-2.5-pro".to_owned())))
@@ -7241,11 +7241,11 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 trigger: None,
                 id: run_id.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 project_root: work_dir.0.clone(),
                 prompt: "Task".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 status: RunStatus::Running,
                 merge_policy: MergePolicy::ManualApproval,
                 input_tokens: 0,
@@ -7281,7 +7281,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             store: &store,
             config: &cfg,
             run_id: &run_id,
-            role_name: "worker",
+            role_name: "hunter",
             data_dir: &data_dir.0,
             project_root: &work_dir.0,
             seq: 0,
@@ -7308,7 +7308,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             role_instructions: None,
         };
         let res = ctx
-            .run_agent("worker", &retry_adapter, &req, None, None)
+            .run_agent("hunter", &retry_adapter, &req, None, None)
             .expect("retry succeeds");
         assert!(res.error.is_none());
         assert_eq!(res.output_text, "Recovered on retry");
@@ -7319,8 +7319,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
 
         drop(ctx);
 
-        // 3b. Exhausted retries fail over to healthy fallback worker and switch to full prompt.
-        cfg.defaults.fallback_workers = vec!["claude-oauth".to_owned(), "antigravity".to_owned()];
+        // 3b. Exhausted retries fail over to healthy fallback agent and switch to full prompt.
+        cfg.defaults.fallback_providers = vec!["claude-oauth".to_owned(), "antigravity".to_owned()];
         let always_rl = AlwaysRateLimitedAdapter {
             kind: ProviderId::OPENCODE,
             calls: RefCell::new(0),
@@ -7371,7 +7371,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             store: &store,
             config: &cfg,
             run_id: &run_id,
-            role_name: "worker",
+            role_name: "hunter",
             data_dir: &data_dir.0,
             project_root: &work_dir.0,
             seq: store.next_event_seq(&run_id).unwrap(),
@@ -7399,7 +7399,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         };
         let fb_res = ctx_fb
             .run_agent(
-                "worker",
+                "hunter",
                 &always_rl,
                 &delta_req,
                 Some("FULL TASK + feedback"),
@@ -7483,15 +7483,15 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Turn one question".to_owned(),
-                worker: ProviderId::CLAUDE,
-                reviewer: None,
+                provider: ProviderId::CLAUDE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
                 verify: Default::default(),
                 role_instructions: Some("Custom role body".to_owned()),
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -7538,14 +7538,14 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Turn two follow-up".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: Some("Custom role body".to_owned()),
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -7636,17 +7636,17 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 project_root: work_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "UNIQUE_ORIGINAL_TASK_MARKER create delta.flag".to_owned(),
-                worker: ProviderId::CLAUDE_OAUTH,
-                reviewer: None,
+                provider: ProviderId::CLAUDE_OAUTH,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 1,
                 max_tool_calls: 20,
                 verify: vec![verify_file_exists_command("delta.flag")].into(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -7680,11 +7680,11 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             trigger: None,
             id: "run-ac-role".to_owned(),
             parent_run_id: None,
-            role_name: "worker".to_owned(),
+            role_name: "hunter".to_owned(),
             project_root: PathBuf::from("/tmp/proj"),
             prompt: "Work".to_owned(),
-            worker: ProviderId::ANTIGRAVITY,
-            reviewer: Some(ProviderId::CLAUDE),
+            provider: ProviderId::ANTIGRAVITY,
+            watchdog: Some(ProviderId::CLAUDE),
             status: RunStatus::Completed,
             merge_policy: MergePolicy::ManualApproval,
             // Cumulative billing sum across turns intentionally huge: must NOT be used.
@@ -7710,11 +7710,11 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         // When no events exist for the role, never fall back to cumulative billing totals.
         assert_eq!(latest_context_tokens(&[], &run), 0);
 
-        // Reviewer usage after worker usage must be ignored (R-E9).
+        // Watchdog usage after agent usage must be ignored (R-E9).
         let events = vec![
             StoredEvent {
                 seq: 0,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Started {
                     cli: ProviderId::ANTIGRAVITY,
                     model: Some("gemini-2.5-pro".to_owned()),
@@ -7724,7 +7724,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
             StoredEvent {
                 seq: 1,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Usage {
                     input_tokens: 100_000,
                     output_tokens: 1_000,
@@ -7736,7 +7736,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
             StoredEvent {
                 seq: 2,
-                role: "reviewer".to_owned(),
+                role: "watchdog".to_owned(),
                 event: AgentEvent::Started {
                     cli: ProviderId::CLAUDE,
                     model: Some("claude-sonnet-5-5".to_owned()),
@@ -7746,7 +7746,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
             StoredEvent {
                 seq: 3,
-                role: "reviewer".to_owned(),
+                role: "watchdog".to_owned(),
                 event: AgentEvent::Usage {
                     input_tokens: 195_000,
                     output_tokens: 500,
@@ -7761,12 +7761,12 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let (used, window, threshold) =
             resolve_auto_compact_params(&events, &run, &cfg, 200_000, 99);
         let mut codex = run.clone();
-        codex.worker = ProviderId::CODEX;
+        codex.provider = ProviderId::CODEX;
         let (total, limit, pct) = resolve_auto_compact_params(&events, &codex, &cfg, 200_000, 80);
         assert_eq!(total, 0, "Codex turn totals are not a context measurement");
         assert!(!should_auto_compact(total, limit, pct));
 
-        assert_eq!(used, 170_000, "must ignore reviewer usage and billing sum");
+        assert_eq!(used, 170_000, "must ignore watchdog usage and billing sum");
         assert!(
             window >= 1_000_000,
             "gemini-2.5-pro has >=1M context window, got {window}"
@@ -7781,7 +7781,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let deepseek_events = vec![
             StoredEvent {
                 seq: 0,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Started {
                     cli: ProviderId::OPENCODE,
                     model: Some("opencode-go/deepseek-v4-pro".to_owned()),
@@ -7791,7 +7791,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
             StoredEvent {
                 seq: 1,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Usage {
                     input_tokens: 170_000,
                     output_tokens: 500,
@@ -7803,7 +7803,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
         ];
         let mut opencode_run = run.clone();
-        opencode_run.worker = ProviderId::OPENCODE;
+        opencode_run.provider = ProviderId::OPENCODE;
         let (used_ds, window_ds, threshold_ds) =
             resolve_auto_compact_params(&deepseek_events, &opencode_run, &cfg, 200_000, 80);
         assert_eq!(used_ds, 170_000);
@@ -7817,7 +7817,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let claude_events = vec![
             StoredEvent {
                 seq: 0,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Started {
                     cli: ProviderId::CLAUDE,
                     model: Some("claude-opus-4-5-20251101".to_owned()),
@@ -7827,7 +7827,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             },
             StoredEvent {
                 seq: 1,
-                role: "worker".to_owned(),
+                role: "hunter".to_owned(),
                 event: AgentEvent::Usage {
                     input_tokens: 170_000,
                     output_tokens: 500,
@@ -7904,15 +7904,15 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
                 prompt: "Check PID".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -7939,11 +7939,11 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 trigger: None,
                 id: crashed_id.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 project_root: work_dir.0.clone(),
                 prompt: "Crashed run".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 status: RunStatus::Running,
                 merge_policy: MergePolicy::ManualApproval,
                 input_tokens: 0,
@@ -8015,34 +8015,34 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         )
         .expect("approve project config");
 
-        let mut worker = ScriptedAdapter::new(
+        let mut provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::Completed {
                 summary: Some("Added merged.txt".to_owned()),
             }]],
         );
-        worker.write_file_on_call = Some(("merged.txt", "from worktree\n"));
+        provider.write_file_on_call = Some(("merged.txt", "from worktree\n"));
 
         let record = execute_run(
             &store,
-            &worker,
+            &provider,
             None,
             &RunOptions {
                 actor: crate::actor::ActorContext::user(),
                 project_root: repo_dir.0.clone(),
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
-                role_name: "worker".to_owned(),
+                role_name: "hunter".to_owned(),
                 prompt: "Add merged.txt".to_owned(),
-                worker: ProviderId::OPENCODE,
-                reviewer: None,
+                provider: ProviderId::OPENCODE,
+                watchdog: None,
                 merge_policy: MergePolicy::AutoMerge,
                 isolated_worktree: false,
                 max_retries: 0,
                 max_tool_calls: 20,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -8061,7 +8061,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
 
         // Verify continue_run also executes on_finish hooks consistently.
         fs::remove_file(repo_dir.0.join("hook_cwd.txt")).expect("remove marker");
-        let cont_worker = ScriptedAdapter::new(
+        let cont_provider = ScriptedAdapter::new(
             ProviderId::OPENCODE,
             vec![vec![AgentEvent::TextDelta {
                 text: "Continued".to_owned(),
@@ -8070,19 +8070,19 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         let cont = continue_run(
             &store,
             &record.id,
-            &cont_worker,
+            &cont_provider,
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Follow up".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
@@ -8115,7 +8115,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
         (store, run, data_dir, work_dir)
     }
 
-    fn alpha_options(data: &TempDirGuard, work: &TempDirGuard, worker: ProviderId) -> RunOptions {
+    fn alpha_options(data: &TempDirGuard, work: &TempDirGuard, provider: ProviderId) -> RunOptions {
         RunOptions {
             actor: crate::actor::ActorContext::user(),
             project_root: work.0.clone(),
@@ -8123,15 +8123,15 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             parent_run_id: None,
             role_name: "alpha".to_owned(),
             prompt: "Build auth".to_owned(),
-            worker,
-            reviewer: None,
+            provider,
+            watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
             isolated_worktree: false,
             max_retries: 0,
             max_tool_calls: 80,
             verify: Default::default(),
             role_instructions: None,
-            reviewer_instructions: None,
+            watchdog_instructions: None,
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
@@ -8236,14 +8236,14 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
                 follow_up_prompt: "Add rate limiting".to_owned(),
-                reviewer: None,
+                watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
                 context_window_tokens: 200_000,
                 auto_compact_threshold_pct: 80,
                 verify: Default::default(),
                 role_instructions: None,
-                reviewer_instructions: None,
+                watchdog_instructions: None,
                 cancel_flag: None,
                 permission_policy: PermissionPolicy::default(),
                 approval_handler: None,
