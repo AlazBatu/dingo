@@ -1740,6 +1740,15 @@ impl SqliteStore {
     }
 
     /// Lists all runs for a project, newest `updated_at_ms` first.
+    /// Every run whose work waits to be merged.
+    pub fn runs_ready_to_merge(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE status = ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([RunStatus::ReadyForMerge.as_str()], map_run_row)?;
+        rows.map(|row| row.map_err(StoreError::from)).collect()
+    }
+
     pub fn list_runs_for_project(&self, project_root: &Path) -> Result<Vec<RunRecord>, StoreError> {
         let target = canonical_project_key(project_root);
         let conn = self.lock_conn()?;

@@ -496,29 +496,32 @@ pub fn resolve_diff_base(
             missing: None,
         });
     }
-    // Runs merge into local branches, which may be far ahead of `origin`, so the local copy of
-    // the default branch gives the smaller, true diff.
-    let remote_default = run_git(
-        repo_root,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-    )
-    .unwrap_or_else(|_| "main".to_owned());
-    let local_default = remote_default.strip_prefix("origin/").unwrap_or("main");
-    let stand_in = [local_default, &remote_default, "main", "master"]
+    let stand_in = default_branches(repo_root)
         .into_iter()
         .find(|name| resolves(name));
     match stand_in {
         Some(name) => Ok(DiffBase {
-            name: name.to_owned(),
+            name,
             missing: Some(recorded.to_owned()),
         }),
         None => Err(DiffBaseError::BaseMissing(recorded.to_owned())),
     }
+}
+
+/// What the default branch of a repository can be called, the likeliest first. Not all exist.
+///
+/// Runs merge into local branches, which may be far ahead of `origin`, so the local copy of the
+/// default branch comes first: it gives the smaller, true diff.
+pub(crate) fn default_branches(repo_root: &Path) -> Vec<String> {
+    let args = [
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ];
+    let remote = run_git(repo_root, &args).unwrap_or_else(|_| "main".to_owned());
+    let local = remote.strip_prefix("origin/").unwrap_or("main").to_owned();
+    vec![local, remote, "main".to_owned(), "master".to_owned()]
 }
 
 /// Returns the `git diff` (or `--stat`) between `base_ref` and `branch_name`.
