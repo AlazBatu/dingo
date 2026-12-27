@@ -191,8 +191,7 @@ fn collect_mentions(events: &[StoredEvent], out: &mut Mentions) {
 /// Files that differ from the branch the session started on, or are new.
 fn changed_in(root: &Path, base: Option<&str>) -> Option<HashSet<PathBuf>> {
     let git = |args: &[&str]| {
-        let mut cmd = dingo_core::workspace::git_command().ok()?;
-        let out = cmd.arg("-C").arg(root).args(args).output().ok()?;
+        let out = dingo_core::git::command(root, args).ok()?.output().ok()?;
         out.status.success().then_some(out.stdout)
     };
     let mut names = git(&[
@@ -422,8 +421,8 @@ fn media_before(
         .filter(|_| !base.starts_with('-'))
         .ok_or(NONE)?;
     let object = format!("{base}:./{}", inside.replace('\\', "/"));
-    let out = dingo_core::workspace::git_command()
-        .and_then(|mut git| git.arg("-C").arg(root).args(["show", &object]).output())
+    let out = dingo_core::git::command(root, &["show", &object])
+        .and_then(|mut git| git.output())
         .map_err(|e| e.to_string())?;
     if !out.status.success() || out.stdout.len() as u64 > MAX_MEDIA_BYTES {
         return Err(NONE.into());
@@ -508,13 +507,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dingo-before-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("img")).unwrap();
         let git = |args: &[&str]| {
-            let mut cmd = dingo_core::workspace::git_command().unwrap();
             let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
-            let out = cmd
-                .arg("-C")
-                .arg(&dir)
-                .args(who)
-                .args(args)
+            let args = [&who[..], args].concat();
+            let out = dingo_core::git::command(&dir, &args)
+                .unwrap()
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{args:?}");

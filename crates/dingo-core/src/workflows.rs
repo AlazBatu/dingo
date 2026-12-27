@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -1325,16 +1324,18 @@ struct DepExecutionMeta {
     base_branch: Option<String>,
 }
 
-fn capture_worktree_diff_summary(dir: &Path, base_branch: Option<&str>) -> Option<String> {
+pub(crate) fn capture_worktree_diff_summary(
+    dir: &Path,
+    base_branch: Option<&str>,
+) -> Option<String> {
     if !dir.exists() {
         return None;
     }
     let mut parts = Vec::new();
     if let Some(base) = base_branch.map(str::trim).filter(|b| !b.is_empty()) {
-        if let Ok(out) = Command::new("git")
-            .args(["diff", "--stat", &format!("{base}...HEAD")])
-            .current_dir(dir)
-            .output()
+        let range = format!("{base}...HEAD");
+        if let Ok(out) =
+            crate::git::command(dir, &["diff", "--stat", &range]).and_then(|mut git| git.output())
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -1344,10 +1345,8 @@ fn capture_worktree_diff_summary(dir: &Path, base_branch: Option<&str>) -> Optio
             }
         }
     }
-    if let Ok(out) = Command::new("git")
-        .args(["status", "--short"])
-        .current_dir(dir)
-        .output()
+    if let Ok(out) =
+        crate::git::command(dir, &["status", "--short"]).and_then(|mut git| git.output())
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
