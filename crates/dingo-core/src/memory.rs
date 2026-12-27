@@ -517,6 +517,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             summary: summary.map(str::to_owned),

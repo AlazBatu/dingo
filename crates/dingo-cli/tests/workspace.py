@@ -4510,6 +4510,57 @@ def check_claude_steps(page):
         page.reload()
 
 
+def check_run_end(page):
+    """A run that broke off says why in one sentence. What else is known is under Diagnostics."""
+    get = page.locator
+    saved_events, card = list(events), get("#timeline .err-card")
+    run = session("Sirius-2", "Tidy the release notes", "failed")
+    end = dict(at_ms=NOW - 60000, exit_code=None, signal=None, last_error=None,
+               stopped_by="daemon_shutdown", reason="Dingo closed while it was working.")
+    run["end"] = end
+
+    def show(error=None, status="failed", **fields):
+        end.update(fields)
+        run["status"] = status
+        events[:] = [
+            dict(seq=1, role="alpha", event=dict(type="started", cli="claude", model=""), created_at_ms=NOW - 90000),
+            dict(seq=2, role="alpha", event=dict(type="text_delta", text="I am reading the notes."), created_at_ms=NOW - 80000),
+        ]
+        if error:
+            events.append(dict(seq=3, role="alpha", event=dict(type="failed", message=error), created_at_ms=NOW - 60000))
+        page.reload()
+        get("#run-list .run-row[data-run-id='sirius-2']").click()
+        expect(get("#timeline")).to_contain_text("reading the notes")
+
+    runs.append(run)
+    try:
+        # Nothing in the conversation tells that Dingo went away.
+        show()
+        expect(card).to_have_count(1)
+        expect(card.locator(".err-title")).to_have_text("Dingo closed while it was working.")
+        # The program has a text of its own, which nobody has to read first.
+        show("'claude' exited with status None: panic", stopped_by="unknown", signal=9, last_error="panic",
+             reason="The agent’s program was ended from outside. It is not known by whom.")
+        expect(card).to_have_count(1)
+        expect(card.locator(".err-title")).to_have_text("The agent’s program was ended from outside. It is not known by whom.")
+        expect(card.locator(".err-raw")).to_be_hidden()
+        card.locator("summary").click()
+        for known in ("exited with status None", "Stopped by: not known", "Signal: 9", "Last error: panic"):
+            expect(card.locator(".err-raw")).to_contain_text(known)
+        expect(card.locator(".err-raw")).not_to_contain_text("Exit code")
+        # An advice says more than the text of the error.
+        show("HTTP 429", signal=None, last_error="HTTP 429", reason="HTTP 429")
+        expect(card.locator(".err-title")).to_contain_text("Request limit reached")
+        # A stop is no error.
+        show(status="cancelled", stopped_by="alpha", last_error=None, reason="Alpha stopped it.")
+        expect(card).to_have_count(0)
+        expect(get("#timeline .tl-meta")).to_have_text("Alpha stopped it.")
+    finally:
+        runs.remove(run)
+        events[:] = saved_events
+        page.reload()
+
+
 def check_thinking_and_titles(page):
     """Thinking streams, folds to one line, and says so when a provider keeps it private."""
     get = page.locator
@@ -5170,6 +5221,7 @@ def test_workspace():
         check_desktop_welcome_and_composer(page)
         check_first_run_with_little(page)
         check_claude_steps(page)
+        check_run_end(page)
         check_thinking_and_titles(page)
         assert not errors, errors
         browser.close()

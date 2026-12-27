@@ -108,8 +108,10 @@ impl Process {
                     Ok(n) => {
                         active.store(super::now_epoch_ms(), Ordering::Relaxed);
                         let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
-                        let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
-                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                        kept.extend_from_slice(&chunk[..n]);
+                        // The last words say why it ended.
+                        let extra = kept.len().saturating_sub(MAX_STDERR_BYTES);
+                        kept.drain(..extra);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -135,7 +137,20 @@ impl Process {
         })
     }
 
-    /// Everything the CLI wrote to stderr, once it has ended.
+    /// How the CLI ended. `None` when it has only closed its output and goes on.
+    pub(super) fn status_at_the_end(&mut self) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + DEFAULT_KILL_GRACE;
+        loop {
+            match self.guard.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                status => return status.ok().flatten(),
+            }
+        }
+    }
+
+    /// What the CLI wrote to stderr last, once it has ended.
     pub(super) fn stderr_text(&mut self) -> String {
         if let Some(errors) = self.errors.take() {
             let _ = errors.join();

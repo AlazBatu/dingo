@@ -5032,13 +5032,13 @@ fn execute_cancel(
         .cloned()
         .or_else(|| b.active_goals.get(&resolved_id).cloned())
         .or_else(|| b.active_workflows.get(&resolved_id).cloned());
-    if let Some(flag) = flag {
-        flag.store(true, Ordering::Relaxed);
-    }
     drop(b);
-    // Before anybody hears of it: they may close Dingo at once.
+    // Before the run or anybody else hears of it: they may close Dingo at once.
     if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
         let _ = store.note_cancel(&resolved_id);
+    }
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
     }
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::Cancelled {
@@ -5935,6 +5935,7 @@ mod tests {
                     session_id: None,
                     compacted_context: None,
                     context_used: None,
+                    end: None,
                     created_at_ms: 0,
                     updated_at_ms: 0,
                     summary: None,
@@ -6263,6 +6264,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -6752,6 +6754,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_subagent_that_was_cut_off_goes_on_by_itself() {
+        let dir = std::env::temp_dir().join(format!("dingo-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let add = |id: &str, change: &dyn Fn(&mut RunRecord)| {
+            let mut run = sample_run(id, &dir);
+            run.status = RunStatus::Running;
+            change(&mut run);
+            store.insert_run(&run).unwrap();
+            store.touch_run_heartbeat(id).unwrap();
+        };
+        add("lead", &|_| {});
+        add("child", &|run| {
+            run.parent_run_id = Some("lead".into());
+            run.trigger = Some("subagent".into());
+        });
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        let mut woken = crate::inbox::list_wake_on_restart_runs(&dir).unwrap();
+        woken.sort();
+        assert_eq!(woken, ["child", "lead"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn sample_run(id: &str, project_root: &Path) -> RunRecord {
         RunRecord {
             routing: None,
@@ -6775,6 +6802,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,

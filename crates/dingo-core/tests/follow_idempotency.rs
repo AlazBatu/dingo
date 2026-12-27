@@ -149,6 +149,7 @@ fn seed_run(store: &SqliteStore, id: &str, project_root: &Path, status: RunStatu
         session_id: None,
         compacted_context: None,
         context_used: None,
+        end: None,
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_000_000,
         summary: None,

@@ -157,6 +157,8 @@ pub enum AdapterError {
     ProcessFailed {
         binary: String,
         exit_code: Option<i32>,
+        /// Set when a signal ended the program, which then has no exit code.
+        signal: Option<i32>,
         stderr: String,
     },
 
@@ -992,8 +994,24 @@ pub fn classify_cli_failure(
     AdapterError::ProcessFailed {
         binary: binary.to_owned(),
         exit_code,
+        signal: None,
         stderr: stderr.trim().to_owned(),
     }
+}
+
+/// Classifies the end of a CLI, with the signal that ended it.
+fn classify_cli_end(
+    binary: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr: &str,
+    failed_event_msg: Option<&str>,
+) -> AdapterError {
+    let code = status.and_then(|status| status.code());
+    let mut err = classify_cli_failure(binary, code, stderr, failed_event_msg);
+    if let AdapterError::ProcessFailed { signal, .. } = &mut err {
+        *signal = status.and_then(crate::process::signal_of);
+    }
+    err
 }
 
 /// Longest text that goes to a CLI as one argument. Windows holds 32,767 characters for the whole
@@ -1122,28 +1140,23 @@ fn run_cli_stream(
     let status = process.guard.wait()?;
     let stderr = process.stderr_text();
     if matches!(stream, Stream::Dialog(_)) {
-        return Err(ended_early(binary, status.code(), &stderr, end.failure));
+        return Err(ended_early(binary, Some(status), &stderr, end.failure));
     }
     if !status.success() {
         let failure = end.failure.as_deref();
-        return Err(classify_cli_failure(
-            binary,
-            status.code(),
-            &stderr,
-            failure,
-        ));
+        return Err(classify_cli_end(binary, Some(status), &stderr, failure));
     }
     Ok(stderr)
 }
 
 fn ended_early(
     binary: &str,
-    code: Option<i32>,
+    status: Option<std::process::ExitStatus>,
     stderr: &str,
     failure: Option<String>,
 ) -> AdapterError {
     let said = format!("{binary} ended in the middle of its turn. {stderr}");
-    classify_cli_failure(binary, code, &said, failure.as_deref())
+    classify_cli_end(binary, status, &said, failure.as_deref())
 }
 
 /// One turn of a CLI that stays open for the next message of the session. `cmd` starts it when it
@@ -1190,8 +1203,10 @@ fn converse(
             // It ended since the last message. A new one takes up the session.
             Ok(_) if !said => {}
             Ok(end) => {
+                let status = process.status_at_the_end();
+                process.guard.terminate_and_wait();
                 let stderr = process.stderr_text();
-                return Err(ended_early(binary, None, &stderr, end.failure));
+                return Err(ended_early(binary, status, &stderr, end.failure));
             }
             Err(err) => return Err(err),
         }
@@ -1217,9 +1232,9 @@ fn converse(
         );
         return Ok(());
     }
-    let code = process.guard.wait()?.code();
+    let status = process.guard.wait()?;
     let stderr = process.stderr_text();
-    Err(ended_early(binary, code, &stderr, end.failure))
+    Err(ended_early(binary, Some(status), &stderr, end.failure))
 }
 
 /// How a CLI is started, without what an open conversation can change or already has.

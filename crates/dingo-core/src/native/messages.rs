@@ -104,6 +104,7 @@ impl Talk for Messages {
                         .map_err(|e| AdapterError::ProcessFailed {
                             binary: ProviderId::CLAUDE_OAUTH.name().to_owned(),
                             exit_code: None,
+                            signal: None,
                             stderr: e.to_string(),
                         })?
                         .access_token()

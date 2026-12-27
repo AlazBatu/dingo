@@ -2718,6 +2718,7 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
         "updated_at_ms": run.updated_at_ms,
         "summary": run.summary,
         "error": run.error,
+        "end": run.end.as_ref().map(|end| end.to_json()),
     })
 }
 
@@ -7078,6 +7079,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,
@@ -7250,6 +7252,32 @@ mod tests {
             resp.contains("X-Content-Type-Options: nosniff"),
             "resp: {resp}"
         );
+    }
+
+    #[test]
+    fn api_runs_say_why_a_run_broke_off() {
+        let dir = temp_data_dir("run-end");
+        let store = SqliteStore::open(&dir.join("state.db")).expect("open store");
+        let mut run = make_run();
+        run.status = RunStatus::Running;
+        store.insert_run(&run).expect("insert run");
+        store
+            .transition_run_status(&run.id, RunStatus::Failed, None, Some("lost\nthe network"))
+            .expect("fail");
+        let first = || {
+            let list: serde_json::Value = serde_json::from_str(&api_runs(&dir, "")).unwrap();
+            list["runs"][0].clone()
+        };
+        let end = first()["end"].clone();
+        assert_eq!(end["stopped_by"], "unknown");
+        assert_eq!(end["exit_code"], serde_json::Value::Null);
+        assert_eq!(end["last_error"], "lost\nthe network");
+        assert_eq!(end["reason"], "lost");
+        store
+            .transition_run_status(&run.id, RunStatus::Running, None, None)
+            .expect("run again");
+        assert_eq!(first()["end"], serde_json::Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

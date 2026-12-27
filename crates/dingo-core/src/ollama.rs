@@ -65,6 +65,7 @@ pub(crate) fn first_model(
     pick_ollama_model(models).ok_or_else(|| AdapterError::ProcessFailed {
         binary: ProviderId::OLLAMA.name().to_owned(),
         exit_code: None,
+        signal: None,
         stderr: format!("no model is installed; run `{OLLAMA_PULL_COMMAND}`"),
     })
 }

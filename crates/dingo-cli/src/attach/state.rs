@@ -1707,6 +1707,7 @@ impl AttachState {
                         session_id: None,
                         compacted_context: None,
                         context_used: None,
+                        end: None,
                         created_at_ms: dingo_core::store::now_ms(),
                         updated_at_ms: dingo_core::store::now_ms(),
                         summary: None,

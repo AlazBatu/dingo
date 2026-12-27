@@ -970,6 +970,7 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: Some(format!("done {id}")),

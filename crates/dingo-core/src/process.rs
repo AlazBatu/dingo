@@ -32,6 +32,17 @@ pub struct CommandOutput {
     pub duration: Duration,
 }
 
+/// The signal that ended a process, if one did.
+#[cfg(unix)]
+pub(crate) fn signal_of(status: ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(&status)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn signal_of(_status: ExitStatus) -> Option<i32> {
+    None
+}
+
 impl CommandOutput {
     pub fn success(&self) -> bool {
         !self.timed_out && !self.idle_timed_out && !self.cancelled && self.exit_code == Some(0)
