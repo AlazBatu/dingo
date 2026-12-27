@@ -189,6 +189,8 @@ fn show_masked(report: &Report) -> ExitCode {
 
 fn show_unmasked(report: &Report) -> ExitCode {
     println!("Files with real values: {}", report.written);
+    println!("Pseudonyms turned back: {}", report.turned_back);
+    println!("Numbers are only turned back in columns with the rule multiply.");
     if !report.unknown.is_empty() {
         println!("The vault does not know these. They stayed as they are:");
         for pseudonym in &report.unknown {

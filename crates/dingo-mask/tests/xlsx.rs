@@ -179,7 +179,7 @@ fn workbook() -> Parts {
              <dataValidations count=\"1\"><dataValidation type=\"list\" promptTitle=\"İpucu İlhan\" prompt=\"Seçen Seda\" sqref=\"B2\"><formula1>\"Ayşe Yılmaz,Liste Leyla\"</formula1></dataValidation></dataValidations>\
              <hyperlinks><hyperlink ref=\"A2\" r:id=\"rId1\" tooltip=\"Köprü Kerim\"/><hyperlink ref=\"A3\" location=\"'Mehmet Kaya'!A1\" display=\"Gör Gülay\"/></hyperlinks>\
              <pageSetup paperSize=\"9\" r:id=\"rId2\"/><headerFooter><oddHeader>&amp;LÜst Ülkü</oddHeader><oddFooter>&amp;CAlt Alper</oddFooter></headerFooter>\
-             <drawing r:id=\"rId3\"/><legacyDrawing r:id=\"rId4\"/><yeni yer=\"Bilinmeyen Bülent\">Bambaşka Barış</yeni><tableParts count=\"1\"><tablePart r:id=\"rId6\"/></tableParts></worksheet>"
+             <drawing r:id=\"rId3\"/><legacyDrawing r:id=\"rId4\"/><yeni yer=\"Bilinmeyen Bülent\">Bambaşka Barış<alt>Asci Engin</alt></yeni><tableParts count=\"1\"><tablePart r:id=\"rId6\"/></tableParts></worksheet>"
         ),
     );
     add(
@@ -302,7 +302,7 @@ fn workbook() -> Parts {
 const REAL: &str = "Hale Tunç Örnek Tarım Ayşe Yılmaz İpek Işık Kaan Uslu Selim Rana Berna \
     Yavuz Asuman Adnan Serpil Tülay Metin Şahin Oya Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
     Dağıtım Yok Fikret Taner Sabiha Sönmez Sami Kenan İlhan Seda Leyla Kerim Gülay Ülkü Alper emre \
-    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Gonca \
+    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Engin Gonca \
     Esra Yasin Özlem Kadir Vedat Aliye Ömer Tolga 1234.5 45678 98765 31415 7.0000000000000007E-2 \
     1481.48 136079 73500 1.37 8642.5";
 
