@@ -214,7 +214,7 @@ fn load_souls_from_dir(dir: &Path, source: &str, out: &mut BTreeMap<String, Soul
         if validate_role_name(&name).is_err() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::sandbox::read_text(&path) else {
             continue;
         };
         if let Some(spec) = parse_soul_markdown(&name, &raw, source) {
@@ -402,7 +402,7 @@ pub fn create_soul_with(
     let mut normalized_draft = draft.clone();
     normalized_draft.name = normalized.clone();
     let path = souls_dir.join(format!("{normalized}.md"));
-    fs::write(&path, render_soul_markdown(&normalized_draft))?;
+    crate::sandbox::write_file(&path, render_soul_markdown(&normalized_draft))?;
     Ok(path)
 }
 

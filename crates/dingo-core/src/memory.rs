@@ -403,7 +403,7 @@ fn append_now_md_section(
     let remember_dir = project_root.join(".remember");
     fs::create_dir_all(&remember_dir).map_err(|e| e.to_string())?;
     let now_path = remember_dir.join("now.md");
-    let existing = fs::read_to_string(&now_path).unwrap_or_default();
+    let existing = crate::sandbox::read_text(&now_path).unwrap_or_default();
 
     let mut sections: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -429,7 +429,7 @@ fn append_now_md_section(
     }
 
     let content = format!("# Session Handoff\n\n{}\n", sections.join("\n\n"));
-    fs::write(&now_path, content).map_err(|e| e.to_string())
+    crate::sandbox::write_file(&now_path, content).map_err(|e| e.to_string())
 }
 
 /// Validates a memory write against the strict promptware scanner.

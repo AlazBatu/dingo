@@ -411,7 +411,7 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
 
 /// Hashes a file's contents. Read errors are propagated unchanged.
 pub fn hash_file(path: &Path) -> io::Result<String> {
-    Ok(sha256_hex(&fs::read(path)?))
+    Ok(sha256_hex(&crate::sandbox::read_file(path)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +434,7 @@ pub fn load_trust_entries(data_dir: &Path) -> io::Result<Vec<TrustEntry>> {
 /// knows. Those must not hide the others, or get lost when the store is written.
 fn read_store(data_dir: &Path) -> io::Result<(Vec<TrustEntry>, Vec<serde_json::Value>)> {
     let path = trust_path(data_dir);
-    let bytes = match fs::read(&path) {
+    let bytes = match crate::sandbox::read_file(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(err) => return Err(err),
@@ -631,7 +631,7 @@ pub fn approve_project_file(
             format!("{kind:?} approvals do not cover a project file"),
         )
     })?;
-    let content = fs::read(project_root.join(rel))?;
+    let content = crate::sandbox::read_file(project_root.join(rel))?;
     approve_trust(
         data_dir,
         kind,
@@ -670,7 +670,7 @@ pub fn read_approved_project_file(
         return Ok(None);
     };
     let path = project_root.join(rel);
-    let raw = match fs::read_to_string(&path) {
+    let raw = match crate::sandbox::read_text(&path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot read {}: {err}", path.display())),

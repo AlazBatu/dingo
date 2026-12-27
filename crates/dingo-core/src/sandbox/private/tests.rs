@@ -298,6 +298,112 @@ fn no_tool_of_dingo_shows_what_is_private() {
 }
 
 #[test]
+fn dingo_reads_and_writes_no_file_through_a_link() {
+    use crate::sandbox::{read_file, read_text, write_file};
+    let place = Place::new();
+    let (file, new) = (
+        place.private().join("liste.csv"),
+        place.private().join("new"),
+    );
+    let (link, dangling) = (place.0.join("link"), place.0.join("dangling"));
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    std::os::unix::fs::symlink(&new, &dangling).unwrap();
+    assert_eq!(read_text(&link).unwrap(), SECRET);
+    let _closed = enter_private_folders(place.closed());
+    for path in [&file, &link] {
+        assert!(read_file(path).is_err() && read_text(path).is_err());
+        assert!(write_file(path, "x").is_err());
+    }
+    for path in [&new, &dangling] {
+        assert!(write_file(path, "x").is_err());
+        assert!(!new.exists(), "{}", path.display());
+    }
+    let open = place.0.join("maskeli.csv");
+    write_file(&open, "kısa").unwrap();
+    assert_eq!(read_text(&open).unwrap(), "kısa");
+    write_file(place.0.join("fresh"), "x").unwrap();
+    drop(_closed);
+    assert_eq!(fs::read_to_string(file).unwrap(), SECRET);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dingo_reads_no_role_skill_or_workflow_through_a_link() {
+    let place = Place::new();
+    let secret = place.private().join("gizli.md");
+    let text = format!("---\nname: gizli\ndescription: {SECRET}\n---\n{SECRET}\n");
+    fs::write(&secret, text).unwrap();
+    let links = [
+        ".dingo/roles/gizli.md",
+        ".dingo/skills/gizli/SKILL.md",
+        "CLAUDE.md",
+    ];
+    for link in links {
+        let link = place.0.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, link).unwrap();
+    }
+    let read = || {
+        let role = crate::config::load_role_instructions(&place.0, "gizli");
+        let skill = crate::skills::load_skill(&place.0, "gizli").map(|skill| skill.body);
+        [role, skill, crate::config::load_project_context(&place.0)]
+    };
+    for (link, text) in links.iter().zip(read()) {
+        assert!(text.is_some_and(|text| text.contains(SECRET)), "{link}");
+    }
+    let _closed = enter_private_folders(place.closed());
+    for (link, text) in links.iter().zip(read()) {
+        assert!(!text.is_some_and(|text| text.contains(SECRET)), "{link}");
+    }
+}
+
+/// These read files of the project, which an agent can turn into links at any time.
+#[test]
+fn files_of_the_project_are_read_in_one_way() {
+    const FILES: [&str; 20] = [
+        "adapter/kept.rs",
+        "adapter/live.rs",
+        "cli_settings.rs",
+        "cli_settings/rules.rs",
+        "config.rs",
+        "docs.rs",
+        "goals.rs",
+        "hooks.rs",
+        "maintenance.rs",
+        "mcp.rs",
+        "memory.rs",
+        "permissions.rs",
+        "repomap.rs",
+        "skills.rs",
+        "skipped.rs",
+        "souls.rs",
+        "tools.rs",
+        "trust.rs",
+        "workflows.rs",
+        "worktree_setup.rs",
+    ];
+    let direct = [
+        "fs::read(",
+        "fs::read_to_string(",
+        "fs::write(",
+        "fs::copy(",
+    ];
+    for name in FILES {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name);
+        let text = fs::read_to_string(file).unwrap();
+        let code = text.split("mod tests {").next().unwrap();
+        for (at, line) in code.lines().enumerate() {
+            let known = line.contains("/proc/");
+            assert!(
+                known || !direct.iter().any(|call| line.contains(call)),
+                "{name}:{}: use sandbox::read_file, read_text or write_file: {line}",
+                at + 1
+            );
+        }
+    }
+}
+
+#[test]
 fn a_command_that_nobody_confined_does_not_start() {
     let place = Place::new();
     let _closed = enter_private_folders(place.closed());

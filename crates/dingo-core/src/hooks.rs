@@ -30,7 +30,6 @@
 //! [`crate::skipped`] reports it. Global hooks that cannot be loaded block the run.
 
 use std::fmt;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -241,7 +240,7 @@ pub fn approve_project_hooks(
     label: Option<String>,
     now_ms: i64,
 ) -> io::Result<TrustEntry> {
-    let content = fs::read(project_dir.join(PROJECT_HOOKS_REL_PATH))?;
+    let content = crate::sandbox::read_file(project_dir.join(PROJECT_HOOKS_REL_PATH))?;
     approve_trust(
         data_dir,
         TrustKind::Hook,
@@ -372,7 +371,7 @@ impl HooksConfig {
 
 /// Reads `path`, treating a missing file as `None`.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, HooksConfigError> {
-    match fs::read(path) {
+    match crate::sandbox::read_file(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(HooksConfigError::Io {
@@ -715,6 +714,7 @@ fn clip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use uuid::Uuid;
 
     struct TempDirGuard(PathBuf);

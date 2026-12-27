@@ -461,7 +461,7 @@ fn ensure_cached_model_catalog<'a>(
         None => true,
     };
     if needs_reload {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::sandbox::read_text(&path) else {
             *guard = None;
             return None;
         };
@@ -672,7 +672,7 @@ pub fn resolve_provider_default_model_with_home(kind: ProviderId, home: &Path) -
         ProviderId::OPENCODE => {
             for name in ["opencode.json", "opencode.jsonc"] {
                 let cfg_path = home.join(".config").join("opencode").join(name);
-                if let Ok(raw) = fs::read_to_string(cfg_path) {
+                if let Ok(raw) = crate::sandbox::read_text(cfg_path) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                         if let Some(m) = val
                             .get("model")
@@ -690,7 +690,7 @@ pub fn resolve_provider_default_model_with_home(kind: ProviderId, home: &Path) -
                 .join("state")
                 .join("opencode")
                 .join("model.json");
-            let raw = fs::read_to_string(state_path).ok()?;
+            let raw = crate::sandbox::read_text(state_path).ok()?;
             let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
             let first = val.get("recent")?.as_array()?.first()?;
             let provider = first.get("providerID")?.as_str()?.trim();
@@ -701,7 +701,7 @@ pub fn resolve_provider_default_model_with_home(kind: ProviderId, home: &Path) -
             Some(format!("{provider}/{model}"))
         }
         ProviderId::CODEX => {
-            let raw = fs::read_to_string(home.join(".codex").join("config.toml")).ok()?;
+            let raw = crate::sandbox::read_text(home.join(".codex").join("config.toml")).ok()?;
             for line in raw.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with('[') {
@@ -813,7 +813,7 @@ pub struct RoleModelConfig {
 /// an entry already in that form taking precedence.
 pub fn load_persisted_role_overrides(data_dir: &Path) -> HashMap<String, RoleModelConfig> {
     let path = data_dir.join("role-routing.json");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::sandbox::read_text(path) else {
         return HashMap::new();
     };
     let Ok(parsed) = serde_json::from_str::<HashMap<String, RoleModelConfig>>(&raw) else {
@@ -1060,7 +1060,7 @@ impl RoleDefinition {
     pub fn load(project_root: &Path, role_name: &str) -> Option<Self> {
         let valid = validate_role_name(role_name).ok()?;
         let summary = load_role_summary(project_root, &valid)?;
-        let raw = fs::read_to_string(&summary.path).ok()?;
+        let raw = crate::sandbox::read_text(&summary.path).ok()?;
         let fm = parse_role_frontmatter(&raw);
         let body = strip_markdown_frontmatter(&raw).trim();
         let instructions = if !body.is_empty() {
@@ -1299,7 +1299,9 @@ fn is_logged_in(kind: ProviderId) -> bool {
     match kind {
         // `opencode` starts without a login too, with fewer models.
         ProviderId::OPENCODE => user_home_dir()
-            .and_then(|home| fs::read(home.join(".local/share/opencode/auth.json")).ok())
+            .and_then(|home| {
+                crate::sandbox::read_file(home.join(".local/share/opencode/auth.json")).ok()
+            })
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
             .is_some_and(|auth| auth.as_object().is_some_and(|entries| !entries.is_empty())),
         // Dingo does not hand a stored OpenAI key to `codex`, so only its own login counts.
@@ -1657,7 +1659,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 /// link that points nowhere, that is an error, since the user meant to have settings there.
 pub(crate) fn read_user_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let points_nowhere = |path: &Path| path.is_symlink() && !path.exists();
-    match fs::read(path) {
+    match crate::sandbox::read_file(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let link = [Some(path), path.parent()]
@@ -1748,7 +1750,7 @@ impl ProjectConfig {
         data_dir: &Path,
     ) -> (Self, Vec<&'static str>) {
         let repo_path = project_root.join(PROJECT_CONFIG_REL_PATH);
-        let repo = fs::read_to_string(&repo_path).ok().and_then(|raw| {
+        let repo = crate::sandbox::read_text(&repo_path).ok().and_then(|raw| {
             let config = Self::from_toml_str(&raw).ok()?;
             let layer = toml::from_str::<SafetyLayer>(&raw).ok()?;
             Some((config, layer, raw))
@@ -1831,7 +1833,7 @@ impl ProjectConfig {
         if !config_path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(config_path)?;
+        let raw = crate::sandbox::read_text(config_path)?;
         Ok(Some(Self::from_toml_str(&raw)?))
     }
 
@@ -1870,9 +1872,9 @@ pub fn init_project(project_dir: &Path, force: bool) -> Result<PathBuf, ConfigEr
     }
 
     fs::create_dir_all(&roles_dir)?;
-    fs::write(&config_path, ProjectConfig::default_toml(project_dir))?;
-    fs::write(roles_dir.join("hunter.md"), DEFAULT_HUNTER_ROLE)?;
-    fs::write(roles_dir.join("watchdog.md"), DEFAULT_WATCHDOG_ROLE)?;
+    crate::sandbox::write_file(&config_path, ProjectConfig::default_toml(project_dir))?;
+    crate::sandbox::write_file(roles_dir.join("hunter.md"), DEFAULT_HUNTER_ROLE)?;
+    crate::sandbox::write_file(roles_dir.join("watchdog.md"), DEFAULT_WATCHDOG_ROLE)?;
 
     Ok(config_path)
 }
@@ -1960,7 +1962,7 @@ fn open_role_file(
 
     let candidates = [(!repo_is_user_dir, Some(repo_dir)), (false, user_dir)];
     candidates.into_iter().find_map(|(from_repo, dir)| {
-        let raw = fs::read_to_string(dir?.join(&file_name)).ok()?;
+        let raw = crate::sandbox::read_text(dir?.join(&file_name)).ok()?;
         let fm = parse_role_frontmatter(&raw);
         let body = strip_markdown_frontmatter(&raw).trim();
         let mut instructions = if !body.is_empty() {
@@ -2192,7 +2194,7 @@ fn read_roles_in_dir(dir: &Path) -> Vec<RoleSummary> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::sandbox::read_text(&path) else {
             continue;
         };
         let fm = parse_role_frontmatter(&raw);
@@ -2428,7 +2430,7 @@ pub fn create_role_with(
     doc.push('\n');
 
     let path = roles_dir.join(format!("{valid_name}.md"));
-    fs::write(&path, doc)?;
+    crate::sandbox::write_file(&path, doc)?;
     Ok(path)
 }
 
@@ -2590,7 +2592,7 @@ pub fn write_role_definition_with(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, render_role_markdown(&normalized))?;
+    crate::sandbox::write_file(&path, render_role_markdown(&normalized))?;
     Ok(path)
 }
 
@@ -2657,7 +2659,7 @@ pub fn load_project_context(project_root: &Path) -> Option<String> {
 pub(crate) fn join_instruction_files(dir: &Path, files: &[String]) -> Option<String> {
     let mut sections = Vec::new();
     for rel in files {
-        let Ok(raw) = fs::read_to_string(dir.join(rel)) else {
+        let Ok(raw) = crate::sandbox::read_text(dir.join(rel)) else {
             continue;
         };
         let (sanitized, _) = crate::security::strip_invisible_unicode(&raw);

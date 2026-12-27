@@ -1,7 +1,6 @@
 //! What Dingo leaves out of a project's files because the user has not approved them or they
 //! are broken. The run transcript and `dingo doctor` both report from here.
 
-use std::fs;
 use std::path::Path;
 
 use crate::cli_settings::held_back;
@@ -186,7 +185,7 @@ fn find(
         let Some(rel) = kind.project_file() else {
             continue;
         };
-        let reason = match fs::read(project_root.join(rel)) {
+        let reason = match crate::sandbox::read_file(project_root.join(rel)) {
             Ok(raw) => match check_trust(data_dir, kind, Some(project_root), rel, &raw) {
                 Ok(TrustDecision::Trusted) => None,
                 Ok(TrustDecision::Changed { .. }) => Some(Reason::ChangedSinceApproval),

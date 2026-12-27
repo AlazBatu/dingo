@@ -5297,6 +5297,98 @@ mod tests {
         assert_eq!(record.output_tokens, 15);
     }
 
+    /// A command of the agent can make links while it works. What Dingo reads and writes itself
+    /// after that must not follow them into a private folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn links_made_during_a_run_do_not_lead_dingo_into_a_private_folder() {
+        use crate::sandbox::{enter_private_folders, PrivateFolders};
+        const SECRET: &str = "## Uydurma-4711";
+        struct Agent {
+            links: Option<PathBuf>,
+            heard: RefCell<String>,
+        }
+        impl CliAdapter for Agent {
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
+            }
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let told = request.role_instructions.clone().unwrap_or_default();
+                *self.heard.borrow_mut() += &(told + &request.prompt);
+                if let Some(secret) = &self.links {
+                    for name in ["AGENTS.md", ".dingo/CONTEXT.md", ".remember/now.md"] {
+                        let link = request.working_dir.join(name);
+                        fs::create_dir_all(link.parent().unwrap())?;
+                        let _ = fs::remove_file(&link);
+                        std::os::unix::fs::symlink(secret, link)?;
+                    }
+                }
+                let text = "VERDICT: APPROVE".to_owned();
+                on_event(AgentEvent::TextDelta { text });
+                Ok(())
+            }
+        }
+        let run = |closed: bool| {
+            let store = SqliteStore::open_in_memory().expect("open store");
+            let data_dir = TempDirGuard::new("dingo-links-data");
+            let project = TempDirGuard::new("dingo-links-work");
+            let private = TempDirGuard::new("dingo-links-private");
+            let secret = private.0.join("list.md");
+            fs::write(&secret, SECRET).unwrap();
+            let heard = RefCell::default;
+            let links = Some(secret.clone());
+            let (agent, watchdog) = (
+                Agent {
+                    links,
+                    heard: heard(),
+                },
+                Agent {
+                    links: None,
+                    heard: heard(),
+                },
+            );
+            let folders = closed.then(|| private.0.clone());
+            let folders = PrivateFolders::close(folders.as_slice()).expect("close");
+            let _closed = enter_private_folders(folders);
+            let options = RunOptions {
+                actor: ActorContext::user(),
+                project_root: project.0.clone(),
+                data_dir: data_dir.0.clone(),
+                parent_run_id: None,
+                role_name: "hunter".to_owned(),
+                prompt: "Make the report".to_owned(),
+                provider: ProviderId::OPENCODE,
+                watchdog: Some(ProviderId::OPENCODE),
+                merge_policy: MergePolicy::ManualApproval,
+                isolated_worktree: false,
+                max_retries: 0,
+                max_tool_calls: 80,
+                verify: Vec::new().into(),
+                role_instructions: None,
+                watchdog_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            };
+            execute_run(&store, &agent, Some(&watchdog), &options, &mut |_| {}).expect("run");
+            let heard = watchdog.heard.take();
+            assert!(heard.contains("Make the report"), "{heard}");
+            (heard, fs::read_to_string(&secret).unwrap())
+        };
+        let (heard, _) = run(false);
+        assert!(
+            heard.contains(SECRET),
+            "the link itself does nothing: {heard}"
+        );
+        let (heard, file) = run(true);
+        assert!(!heard.contains(SECRET), "{heard}");
+        assert_eq!(file, SECRET);
+    }
+
     /// The agent never hears of the task when Dingo cannot keep it out of a private folder.
     #[cfg(target_os = "macos")]
     #[test]

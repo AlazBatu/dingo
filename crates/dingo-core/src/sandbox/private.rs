@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -165,6 +165,35 @@ impl PrivateFolders {
         Ok(())
     }
 
+    /// The content of the file at `path`, for Dingo itself.
+    pub(crate) fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::File::open(path)?;
+        self.check_open(&file)?;
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)?;
+        Ok(content)
+    }
+
+    fn write(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+        if self.is_empty() {
+            return fs::write(path, content);
+        }
+        // Through a link to a file that is not there, a new one would come to be.
+        let leads_nowhere = path.is_symlink() && !path.exists();
+        if leads_nowhere || self.holds(path) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, CLOSED));
+        }
+        let mut options = fs::OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        self.check_open(&file)?;
+        file.set_len(0)?;
+        file.write_all(content)
+    }
+
     /// Refuses `path` for one of Dingo's own tools.
     pub(crate) fn check_path(&self, path: &Path) -> Result<(), String> {
         if self.holds(path) {
@@ -310,6 +339,39 @@ fn rules_for(closed: &[Closed]) -> Result<String, String> {
 }
 
 const CLOSED: &str = "this lies in a private folder, which is closed for this session";
+
+/// Like [`fs::read`], for a file that an agent can have replaced with a link: every file of a project.
+pub(crate) fn read_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    super::global_sandbox().private.read(path.as_ref())
+}
+
+/// Like [`fs::read_to_string`], for the files of [`read_file`].
+pub(crate) fn read_text(path: impl AsRef<Path>) -> io::Result<String> {
+    String::from_utf8(read_file(path)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the file is not valid UTF-8"))
+}
+
+/// Like [`fs::write`], for the files of [`read_file`].
+pub(crate) fn write_file(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> io::Result<()> {
+    let private = super::global_sandbox().private;
+    private.write(path.as_ref(), content.as_ref())
+}
+
+/// Like [`fs::copy`], when `from` is one of the files of [`read_file`].
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
+    let private = super::global_sandbox().private;
+    if private.is_empty() {
+        return fs::copy(from, to);
+    }
+    let mut file = fs::File::open(from)?;
+    private.check_open(&file)?;
+    if private.holds(to) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, CLOSED));
+    }
+    let mut copy = fs::File::create(to)?;
+    copy.set_permissions(file.metadata()?.permissions())?;
+    io::copy(&mut file, &mut copy)
+}
 
 /// `cmd` so that it keeps out of the private folders of this thread. For a command that has no
 /// other sandbox. Call it before anything but the arguments, the folder and single variables are

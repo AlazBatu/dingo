@@ -316,12 +316,12 @@ pub(super) fn keep_picture(made: &Path) -> Option<PathBuf> {
     let folder = run.data_dir.join("attachments").join(&run.run_id);
     let kept = folder.join(format!("made-{}.{kind}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&folder).ok()?;
-    std::fs::copy(made, &kept).ok()?;
+    crate::sandbox::copy_file(made, &kept).ok()?;
     Some(kept)
 }
 
 pub(crate) fn as_base64(picture: &Path) -> Option<String> {
-    let bytes = std::fs::read(picture).ok()?;
+    let bytes = crate::sandbox::read_file(picture).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 

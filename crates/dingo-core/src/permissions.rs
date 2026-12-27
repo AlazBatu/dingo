@@ -525,7 +525,7 @@ pub(crate) fn resolve_permission_policy(
         return (policy, None);
     }
 
-    let raw = match fs::read(&repo_path) {
+    let raw = match crate::sandbox::read_file(&repo_path) {
         Ok(raw) => Ok(raw),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (policy, None),
         Err(err) => Err(err.to_string()),
