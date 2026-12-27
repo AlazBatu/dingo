@@ -88,7 +88,8 @@ impl fmt::Debug for Suspect {
 }
 
 /// What the user has called harmless. It is never asked about again, in capitals or small letters,
-/// with or without endings.
+/// or with an ending after an apostrophe. Without the apostrophe it is another entry: when `Can` is
+/// harmless, `Candan` can still be a person, and so can `Can Kaya` when both words are.
 #[derive(Default)]
 pub struct Harmless(HashSet<String>);
 
@@ -100,15 +101,7 @@ impl<'a> FromIterator<&'a str> for Harmless {
 
 impl Harmless {
     fn has(&self, name: &str) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        let key = fold::same_value_key(name);
-        let cuts = key.char_indices().map(|(at, _)| at).skip(1);
-        self.0.contains(&key)
-            || cuts
-                .into_iter()
-                .any(|at| self.0.contains(&key[..at]) && words::adds_endings(&key, &key[..at]))
+        !self.0.is_empty() && self.0.contains(&fold::same_value_key(name))
     }
 }
 
@@ -129,7 +122,6 @@ pub fn list<'a>(
             }
         }
     }
-    found.join_endings();
     let mut all: Vec<_> = found.0.into_values().collect();
     all.sort_by_key(|(order, one)| (one.reason, std::cmp::Reverse(one.places), *order));
     all.into_iter().map(|(_, one)| one).collect()
@@ -139,7 +131,8 @@ pub fn list<'a>(
 /// without them: `musteri` is meant to be `müşteri`.
 fn letters_of(text: &str) -> Letters {
     let words = || text.split_whitespace();
-    let is_english = |word: &&str| context::has(context::ENGLISH, &word.to_lowercase());
+    let is_english =
+        |word: &&str| context::has(context::ENGLISH, &word.to_lowercase(), Letters::English);
     let turkish = |c: char| "çğışöüÇĞİŞÖÜ".contains(c);
     if words().filter(is_english).count() * 10 > words().count() {
         Letters::English
@@ -150,7 +143,8 @@ fn letters_of(text: &str) -> Letters {
     }
 }
 
-/// The suspects by [`fold::same_value_key`], each with the order of its first place.
+/// The suspects by [`fold::same_value_key`], each with the order of its first place. Nothing looser
+/// joins two of them, because the user would see only one: `Aliye` is not `Ali` with an ending.
 #[derive(Default)]
 struct Found(HashMap<String, (usize, Suspect)>);
 
@@ -171,30 +165,6 @@ impl Found {
         if reason < one.reason {
             one.reason = reason;
             one.example = Example::of(line, range);
-        }
-    }
-
-    /// Makes `Vestellden` a place of `Vestell`, if that is there too.
-    fn join_endings(&mut self) {
-        let mut keys: Vec<String> = self.0.keys().cloned().collect();
-        keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
-        for long in keys {
-            let cuts = long.char_indices().map(|(at, _)| at).skip(2);
-            let short = cuts
-                .map(|at| &long[..at])
-                .find(|short| self.0.contains_key(*short) && words::adds_endings(&long, short));
-            let Some(short) = short else { continue };
-            let Some((order, more)) = self.0.remove(&long) else {
-                continue;
-            };
-            if let Some((first, one)) = self.0.get_mut(short) {
-                one.places += more.places;
-                *first = order.min(*first);
-                if more.reason < one.reason {
-                    one.reason = more.reason;
-                    one.example = more.example;
-                }
-            }
         }
     }
 }

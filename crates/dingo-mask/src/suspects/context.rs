@@ -1,8 +1,27 @@
 //! Little words that say what stands beside them.
 
+use super::endings::Letters;
+use super::words;
+use crate::fold;
+
 /// Whether `word`, in small letters, is in one of the lists below.
-pub fn has(list: &str, word: &str) -> bool {
-    list.split_whitespace().any(|other| other == word)
+pub fn has(list: &str, word: &str, letters: Letters) -> bool {
+    list.split_whitespace().any(|other| match letters {
+        Letters::Plain => other
+            .chars()
+            .flat_map(fold::plain)
+            .eq(word.chars().flat_map(fold::plain)),
+        _ => other == word,
+    })
+}
+
+/// The same for a word that can have endings.
+pub fn has_with_endings(list: &str, word: &str, letters: Letters) -> bool {
+    let adds = |other: &str| match letters {
+        Letters::Plain => words::adds_endings(&fold::loose(word), &fold::loose(other), letters),
+        _ => words::adds_endings(word, other, letters),
+    };
+    has(list, word, letters) || list.split_whitespace().any(adds)
 }
 
 /// Words that stand beside the name of a person: before it, and after it.
@@ -14,6 +33,9 @@ pub const AFTER_A_PERSON: &str = "bey hanım beyefendi hanımefendi efendi usta 
 pub const LEGAL: &str =
     "aş ş ltd şti san tic limited anonim şirketi holding inc gmbh llc corp ortaklığı kooperatifi \
     vakfı";
+
+/// Those that are no ordinary words.
+pub const SURELY_LEGAL: &str = "aş ltd holding gmbh llc";
 
 /// What a company does, as the name of one says it.
 pub const TRADES: &str =

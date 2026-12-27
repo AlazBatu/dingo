@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use super::context::{
-    self, AFTER_A_PERSON, BEFORE_A_PERSON, DAYS, LEGAL, MONTHS, ROLES, STARTERS, STREET, TRADES,
+    self, AFTER_A_PERSON, BEFORE_A_PERSON, DAYS, LEGAL, MONTHS, ROLES, STARTERS, STREET,
+    SURELY_LEGAL, TRADES,
 };
 use super::endings::Letters;
 use super::{words, Harmless, Reason};
@@ -23,27 +24,31 @@ struct Token<'a> {
     /// An ending follows after an apostrophe; the text stops before it.
     has_ending: bool,
     known: bool,
+    letters: Letters,
     /// What stands between this word and the last one.
     gap: &'a str,
 }
 
 impl Token<'_> {
     fn is(&self, list: &str) -> bool {
-        context::has(list, &self.small)
+        context::has(list, &self.small, self.letters)
     }
 
     /// The same with endings.
     fn is_with_endings(&self, list: &str) -> bool {
-        let mut words = list.split_whitespace();
-        self.is(list) || words.any(|word| words::adds_endings(&self.small, word))
+        context::has_with_endings(list, &self.small, self.letters)
     }
 
     fn is_letter(&self) -> bool {
         self.capital && self.text.chars().count() == 1
     }
 
-    fn is_also_a_name(&self) -> bool {
-        words::is_also_a_name(self.text)
+    fn is_a_name(&self) -> bool {
+        words::is_a_name(self.text, self.letters) && !self.is(STARTERS)
+    }
+
+    fn is_place(&self) -> bool {
+        words::is_place(self.text, self.letters)
     }
 }
 
@@ -91,19 +96,21 @@ impl<'a> Line<'a> {
                 starts_sentence: last.is_none_or(|last| can_start_sentence(last, gap)),
                 has_ending: false,
                 known: words::is_known(text, letters),
+                letters,
                 gap,
                 end: range.end,
                 range,
             });
         }
+        let no_capitals = !tokens.iter().any(|token| token.capital);
         let small = |token: &Token| token.text.contains(char::is_lowercase);
         let long = |token: &&Token| token.text.chars().count() > 3;
         let heading = tokens.len() > 2 && tokens.iter().filter(long).all(|token| token.capital);
         Self {
             text: line,
             is_english: letters == Letters::English,
-            capitals_count: tokens.iter().any(small) && !heading,
-            no_capitals: !tokens.iter().any(|token| token.capital),
+            capitals_count: tokens.iter().any(small) && !no_capitals && !heading,
+            no_capitals,
             tokens,
         }
     }
@@ -122,10 +129,8 @@ impl<'a> Line<'a> {
             let point = last.is("ş şti ltd tic san inc corp")
                 && self.text[last.range.end..].starts_with('.');
             let range = run[0].range.start..last.range.end + usize::from(point);
-            let whole = run.iter().map(|token| token.text);
-            if !whole.clone().all(|word| harmless.has(word))
-                && !harmless.has(&whole.collect::<Vec<_>>().join(" "))
-            {
+            let whole = run.iter().map(|token| token.text).collect::<Vec<_>>();
+            if !harmless.has(&whole.join(" ")) && !harmless.has(&self.text[range.clone()]) {
                 found.push((range, reason));
             }
             at = end;
@@ -135,7 +140,10 @@ impl<'a> Line<'a> {
 
     /// The name that starts at token `at`: where it ends, and the reason for it.
     fn run(&self, at: usize) -> Option<(usize, Reason)> {
-        let context = || self.can_start(at).then_some(Reason::Capital);
+        let context = || {
+            let company = self.is_before_legal(at).then_some(Reason::Company);
+            company.or_else(|| self.can_start(at).then_some(Reason::Capital))
+        };
         let mut reason = self.reason(at).or_else(context)?;
         let mut end = at + 1;
         while end < self.tokens.len() && self.joins(end) {
@@ -161,7 +169,7 @@ impl<'a> Line<'a> {
                 && token.text.chars().count() < 5
                 && !token.text.contains(char::is_lowercase)
         };
-        let telling = |token: &Token| !token.known && !short_form(token) || token.is_also_a_name();
+        let telling = |token: &Token| !token.known && !short_form(token) || token.is_a_name();
         let in_a_row = run.iter().filter(|token| token.capital).count() > 1;
         if is_company {
             reason = reason.min(Reason::Company);
@@ -195,9 +203,31 @@ impl<'a> Line<'a> {
         }
         if self.capitals_count {
             last.capital && token.capital
+                || !last.capital && !token.capital && last.is_a_name() && token.is_a_name()
         } else {
-            self.reason(at).is_some()
+            self.reason(at).is_some() || self.is_before_legal(at)
         }
+    }
+
+    /// Whether token `at` is one of the last three words before `A.Ş.` or `Ltd.` in a line whose
+    /// capitals say nothing, as in `AKDENİZ BİLİŞİM A.Ş.`
+    fn is_before_legal(&self, at: usize) -> bool {
+        let is_part = |token: &Token| {
+            token.text.chars().count() > 1
+                && !token.has_ending
+                && !token.is(ROLES)
+                && !token.is(STARTERS)
+                && (!token.known || words::is_root(token.text))
+        };
+        let mut pairs = self.tokens[at..].windows(2).take(3).enumerate();
+        !self.capitals_count
+            && pairs
+                .by_ref()
+                .take_while(|(_, pair)| is_part(&pair[0]) && pair[1].gap == " ")
+                .any(|(count, pair)| {
+                    let next = at + count + 1;
+                    pair[1].is(SURELY_LEGAL) || pair[1].is("a") && self.is_legal(next)
+                })
     }
 
     /// Whether a name can start with token `at` although nothing about it says so: with the letter
@@ -210,7 +240,7 @@ impl<'a> Line<'a> {
         if token.is_letter() {
             return token.gap != "." && next.capital && !self.is_legal(at + 1);
         }
-        let plain_name = |token: &Token| token.known && !token.is_also_a_name();
+        let plain_name = |token: &Token| token.known && !token.is_a_name();
         self.capitals_count
             && token.capital
             && !token.is(ROLES)
@@ -224,8 +254,7 @@ impl<'a> Line<'a> {
     fn is_legal(&self, at: usize) -> bool {
         let next = self.tokens.get(at + 1);
         self.tokens[at].is(LEGAL)
-            || self.tokens[at].text == "A"
-                && next.is_some_and(|next| next.text == "Ş" && next.gap == ".")
+            || self.tokens[at].is("a") && next.is_some_and(|next| next.is("ş") && next.gap == ".")
     }
 
     /// Why token `at` alone can be a name.
@@ -240,7 +269,7 @@ impl<'a> Line<'a> {
         {
             return None;
         }
-        let also_a_name = token.is_also_a_name();
+        let also_a_name = token.is_a_name();
         if self.has_title(at) && (!token.known || also_a_name || self.is_capital(token)) {
             return Some(Reason::Title);
         }
@@ -259,26 +288,30 @@ impl<'a> Line<'a> {
             return None;
         }
         let beside = |other: Option<&Token>, gap: &str| {
-            gap == " " && other.is_some_and(|other| other.capital && !words::is_place(other.text))
+            gap == " " && other.is_some_and(|other| other.capital && !other.is_place())
         };
         let next = self.tokens.get(at + 1);
         let before_capital = self.is_capital(token)
             && !token.has_ending
             && beside(next, next.map_or("", |next| next.gap));
-        if !also_a_name && words::is_place(token.text) {
+        if !also_a_name && token.is_place() {
             // `Bursa` says nothing, `Bursa Devlet Hastanesi` does.
             return before_capital.then_some(Reason::Capital);
         }
         if token.capital && token.has_ending && !in_capitals {
             return Some(Reason::EndingAfterApostrophe);
         }
-        if also_a_name && token.capital || self.no_capitals && words::starts_with_a_name(token.text)
+        if also_a_name && token.capital
+            || self.no_capitals && words::starts_with_a_name(token.text, token.letters)
+            || !token.capital && words::is_common_first_name(token.text, token.letters)
         {
-            return Some(if self.is_capital(token) && !token.starts_sentence {
-                Reason::AlsoAName
-            } else {
-                Reason::PerhapsAName
-            });
+            return Some(
+                if self.is_capital(token) && !token.starts_sentence && !token.is_place() {
+                    Reason::AlsoAName
+                } else {
+                    Reason::PerhapsAName
+                },
+            );
         }
         let says_so = self.is_capital(token) && !token.starts_sentence && !in_capitals;
         // A name takes its endings after an apostrophe. `Kişilerin` is only written large.
