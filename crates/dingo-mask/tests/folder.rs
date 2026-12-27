@@ -151,10 +151,22 @@ fn pseudonyms_stay_the_same_across_runs_and_capitals() {
         Some(name),
         "another spelling is another value"
     );
-    assert!(
-        said.contains("1 of them come back in another spelling"),
-        "{said}"
+    assert!(said.contains("for all capitals: 1"), "{said}");
+}
+
+#[test]
+fn a_cell_to_multiply_that_is_no_number_is_hidden() {
+    let desk = Desk::new(RULES);
+    let table = "Tutar;Maaş\n12 TL;yok\n;\n007;5\n12,50;\n";
+    desk.write("real/a.csv", table);
+    let said = desk.mask();
+    assert!(said.contains("and were hidden: 2"), "{said}");
+    assert_eq!(
+        holds(&desk.read("masked/a.csv"), &["12", "TL", "yok", "007"]),
+        None
     );
+    desk.unmask();
+    assert_eq!(desk.text("back/a.csv"), table);
 }
 
 #[test]

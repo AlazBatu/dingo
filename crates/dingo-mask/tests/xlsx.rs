@@ -171,15 +171,15 @@ fn workbook() -> Parts {
              <row r=\"4\"><c r=\"A4\" t=\"str\"><f>IF(B2=\"Ayşe Yılmaz\",A3,\"Yok\")</f><v>Işık Dağıtım</v></c>\
              <c r=\"B4\" t=\"str\"><f>INDEX('Mehmet Kaya'!A:A,2)</f><v>Formül Fikret</v></c>\
              <c r=\"C4\"><f>SUM(C2:C3)*1.2+Tablo_Taner[Tutar]</f><v>1481.4840000000002</v></c>\
-             <c r=\"D4\"><f>D2*1.37+73500</f><v>136079.20250000001</v></c><c r=\"E4\"><f>E2+E3</f><v>17</v></c>\
+             <c r=\"D4\"><f>D2*1.37+73500</f><v>136079.20250000001</v></c><c r=\"E4\"><f>E2+E3</f><v>17</v></c><c r=\"I4\"><f>LET(_xlpm.Değişken_Dilek,2,_xlpm.Değişken_Dilek*2)</f><v>4</v></c>\
              <c r=\"F4\" t=\"str\"><f>TEXT(TODAY(),\"gg.aa.yyyy\")&amp;\" Ayşe Yılmaz\"</f><v>01.10.2025 Ayşe Yılmaz</v></c>\
              <c r=\"G4\" t=\"e\"><f>VLOOKUP(\"Sabiha Sönmez\",A:B,2,0)</f><v>#N/A</v></c></row>\
-             </sheetData><autoFilter ref=\"A1:G4\"><filterColumn colId=\"1\"><filters><filter val=\"Süzülen Sami\"/></filters></filterColumn></autoFilter>\
+             </sheetData><autoFilter ref=\"A1:G4\"><filterColumn colId=\"1\"><filters><filter val=\"Süzülen Sami\"/></filters></filterColumn><sortState ref=\"A1\"><sortCondition ref=\"A1\" customList=\"Sıra Sıla,Can\"/></sortState></autoFilter>\
              <conditionalFormatting sqref=\"B2\"><cfRule type=\"containsText\" text=\"Koşul Kenan\"><formula>NOT(ISERROR(SEARCH(\"Koşul Kenan\",B2)))</formula></cfRule></conditionalFormatting>\
              <dataValidations count=\"1\"><dataValidation type=\"list\" promptTitle=\"İpucu İlhan\" prompt=\"Seçen Seda\" sqref=\"B2\"><formula1>\"Ayşe Yılmaz,Liste Leyla\"</formula1></dataValidation></dataValidations>\
              <hyperlinks><hyperlink ref=\"A2\" r:id=\"rId1\" tooltip=\"Köprü Kerim\"/><hyperlink ref=\"A3\" location=\"'Mehmet Kaya'!A1\" display=\"Gör Gülay\"/></hyperlinks>\
              <pageSetup paperSize=\"9\" r:id=\"rId2\"/><headerFooter><oddHeader>&amp;LÜst Ülkü</oddHeader><oddFooter>&amp;CAlt Alper</oddFooter></headerFooter>\
-             <drawing r:id=\"rId3\"/><legacyDrawing r:id=\"rId4\"/><tableParts count=\"1\"><tablePart r:id=\"rId6\"/></tableParts></worksheet>"
+             <drawing r:id=\"rId3\"/><legacyDrawing r:id=\"rId4\"/><yeni yer=\"Bilinmeyen Bülent\">Bambaşka Barış</yeni><tableParts count=\"1\"><tablePart r:id=\"rId6\"/></tableParts></worksheet>"
         ),
     );
     add(
@@ -249,7 +249,7 @@ fn workbook() -> Parts {
     );
     add(
         "xl/drawings/vmlDrawing1.vml",
-        "<xml xmlns:v=\"v\" xmlns:x=\"x\"><v:shape id=\"_x0000_s1025\" alt=\"Eski Ercan\"><v:textbox><div style=\"a\"><font>Vml Vildan</font></div></v:textbox>\
+        "<xml xmlns:v=\"v\" xmlns:x=\"x\"><v:shape id=\"_x0000_s1025\" alt=\"Eski Ercan\"><v:textbox><div style=\"a\"><font>Vml Vildan</font>Karışık Kaan<br/>Karma Kazım</div></v:textbox>\
          <x:ClientData ObjectType=\"Note\"><x:Row>1</x:Row></x:ClientData></v:shape></xml>"
             .into(),
     );
@@ -265,7 +265,7 @@ fn workbook() -> Parts {
              <c:cat><c:strRef><c:f>Satış!$B$2:$B$3</c:f><c:strCache><c:pt idx=\"0\"><c:v>Ayşe Yılmaz</c:v></c:pt><c:pt idx=\"1\"><c:v>Eskiden Esra</c:v></c:pt></c:strCache></c:strRef></c:cat>\
              <c:val><c:numRef><c:f>Satış!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:pt idx=\"0\"><c:v>1234.5</c:v></c:pt></c:numCache></c:numRef></c:val>\
              <c:val><c:numRef><c:f>Satış!$D$2:$D$3</c:f><c:numCache><c:pt idx=\"0\"><c:v>45678.25</c:v></c:pt></c:numCache></c:numRef></c:val>\
-             </c:ser></c:chart></c:chartSpace>"
+             <c15:sqref xmlns:c15=\"c15\">'Mehmet Kaya'!$A$1:$A$2</c15:sqref></c:ser><c:pivotSource><c:name>[Kitap Kamil.xlsx]Satış!Özet</c:name></c:pivotSource></c:chart></c:chartSpace>"
         ),
     );
     add(
@@ -302,7 +302,7 @@ fn workbook() -> Parts {
 const REAL: &str = "Hale Tunç Örnek Tarım Ayşe Yılmaz İpek Işık Kaan Uslu Selim Rana Berna \
     Yavuz Asuman Adnan Serpil Tülay Metin Şahin Oya Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
     Dağıtım Yok Fikret Taner Sabiha Sönmez Sami Kenan İlhan Seda Leyla Kerim Gülay Ülkü Alper emre \
-    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Gonca \
+    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Gonca \
     Esra Yasin Özlem Kadir Vedat Aliye Ömer Tolga 1234.5 45678 98765 31415 7.0000000000000007E-2 \
     1481.48 136079 73500 1.37 8642.5";
 
@@ -632,7 +632,11 @@ fn what_cannot_be_masked_is_refused() {
         // A place that nothing in this program knows, with a name that the vault knows.
         (
             "real value is left in xl/styles.xml",
-            changed("xl/styles.xml", "<fonts", "<neu wo=\"Ayşe Yılmaz\"/><fonts"),
+            changed(
+                "xl/styles.xml",
+                "<fonts",
+                "<neu wo=\"Isik Dagitim\"/><fonts",
+            ),
         ),
         (
             "property in it is a number",

@@ -28,7 +28,7 @@ fn pattern(pattern: &str) -> Regex {
 /// Names that the program gives by itself. They tell nothing.
 static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"^(?i:_xl.*|(?:sheet|sayfa|table|tablo|chart|grafik|pivottable|textbox|comment|picture|resim) ?[0-9]*)$",
+        r"^(?i:_xl(?:nm|fn|ws|eta)\..*|(?:sheet|sayfa|table|tablo|chart|grafik|pivottable|textbox|comment|picture|resim) ?[0-9]*)$",
     )
 });
 static CELL: LazyLock<Regex> =
@@ -237,6 +237,13 @@ impl<'a> Parser<'a> {
                 && !matches!(c, '_' | '.' | '$' | '\\' | '?' | '\u{300}'..='\u{36f}')
         };
         let name = self.take_until(end);
+        // A parameter of LAMBDA or LET, which the user named.
+        if let Some(own) = name.strip_prefix("_xlpm.") {
+            let turned = self.turn.whole(NAME, own);
+            self.out.push_str("_xlpm.");
+            self.out.push_str(turned.as_deref().unwrap_or(own));
+            return;
+        }
         let turned = if self.rest.starts_with('!') {
             self.names.sheet(self.turn, name).map(|sheet| {
                 let simple = |c: char| c.is_alphanumeric() || c == '_';

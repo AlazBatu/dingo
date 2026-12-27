@@ -154,13 +154,13 @@ fn show_masked(report: &Report) -> ExitCode {
     }
     if report.other_spelling > 0 {
         println!(
-            "{} of them come back in another spelling: one pseudonym stands for all capitals.",
+            "Values that come back in another spelling, as one pseudonym stands for all capitals: {}",
             report.other_spelling
         );
     }
     if report.not_numbers > 0 {
         println!(
-            "{} cells to multiply were no number. They were hidden.",
+            "Cells to multiply that are no number, and were hidden: {}",
             report.not_numbers
         );
     }

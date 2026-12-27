@@ -62,7 +62,7 @@ impl Runs {
             ));
         }
         let pieces = xml.below(at, "t");
-        let pieces = pieces.map(|t| Ok((xml.inner(t), xml.inner_text(t)?.into_owned())));
+        let pieces = pieces.map(|t| Ok((xml.inner(t)?, xml.inner_text(t)?.into_owned())));
         let pieces = pieces.collect::<Result<Vec<_>, Refusal>>()?;
         let text = pieces.iter().map(|(_, text)| text.as_str()).collect();
         Ok(Self { pieces, text })
@@ -262,7 +262,8 @@ impl Cells<'_, '_> {
                 Place::Header => None,
                 Place::Data(rule) => *rule,
             };
-            if let Some(range) = formula.and_then(|at| self.xml.inner(at)) {
+            let range = formula.map(|at| self.xml.inner(at)).transpose()?;
+            if let Some(range) = range.flatten() {
                 let text = self.xml.decoded(&range)?;
                 if let Some(new) = self.names.formula(turn, rule, &text)? {
                     self.edits.text(range, &new);
@@ -283,7 +284,24 @@ impl Cells<'_, '_> {
         let kind = xml.attr(cell.open, "t")?.unwrap_or("n".into());
         let inline = child(xml, cell, "is");
         let value = child(xml, cell, "v");
+        let known = |at: usize| ["f", "v", "is"].iter().any(|name| xml.is_open(at, name));
+        let mut children = Vec::new();
+        let mut at = cell.open + 1;
+        while at < cell.close {
+            children.push(at);
+            at = xml.close(at) + 1;
+        }
+        let blank = |at: usize| xml.text[xml.tokens[at].range.clone()].trim().is_empty();
+        let odd = children.iter().any(|at| !known(*at) && !blank(*at));
+        if turn.masking()
+            && (odd
+                || inline.is_some() != (kind == "inlineStr")
+                || inline.is_some() && value.is_some())
+        {
+            return Err(Refusal::new("a cell in it is built in an unknown way"));
+        }
         let raw = value.map_or(Ok("".into()), |at| xml.inner_text(at))?;
+        let content_at = value.map(|at| xml.inner(at)).transpose()?.flatten();
         let runs = inline.map(|at| Runs::below(xml, at)).transpose()?;
         let shared = match &*kind {
             "s" => {
@@ -326,7 +344,7 @@ impl Cells<'_, '_> {
         match new {
             Some(Turned::Number(number)) => {
                 let prefix = xml.prefix(cell.open);
-                if let Some(at) = value.and_then(|at| xml.inner(at)) {
+                if let Some(at) = content_at {
                     self.edits.text(at, &number);
                 } else if let Some(at) = inline {
                     let whole = xml.tokens[at].range.start..xml.tokens[xml.close(at)].range.end;
@@ -354,7 +372,7 @@ impl Cells<'_, '_> {
             Some(Turned::Text(new)) => {
                 if let Some(runs) = &runs {
                     runs.set(turn, self.edits, &new);
-                } else if let Some(at) = value.and_then(|at| xml.inner(at)) {
+                } else if let Some(at) = content_at {
                     self.edits.text(at, &new);
                     if &*kind != "str" {
                         self.set_type(cell, "str");
