@@ -1787,7 +1787,7 @@
             <button id="run-workflow-btn" class="icon-btn" type="button" title="Run workflow" aria-label="Run workflow"><i data-icon="flow"></i></button>
           </div>
           <button id="cmd-palette-btn" class="nav-row" type="button" aria-label="Search"><i data-icon="search"></i><span>Search</span><kbd class="btn-label">⌘K</kbd></button>
-          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><i id="decided-news" class="status-dot" title="New: decided without asking you" hidden><span class="sr-only">New: decided without asking you</span></i><small id="count-waiting"></small></button>
+          <button id="tab-waiting" class="nav-row" data-tab="waiting" aria-controls="pane-waiting" type="button"><i data-icon="bell"></i><span>Needs you</span><i id="decided-news" class="status-dot" title="New assumptions" hidden><span class="sr-only">New assumptions</span></i><small id="count-waiting"></small></button>
           <button id="tab-routines" class="nav-row" data-tab="routines" aria-controls="pane-routines" type="button"><i data-icon="routine"></i><span>Routines</span><small id="count-routines"></small></button>
           <button id="tab-meetings" class="nav-row" data-tab="meetings" aria-controls="pane-meetings" type="button"><i data-icon="mic"></i><span>Meetings</span><small id="count-meetings"></small></button>
           <button id="tab-skills" class="nav-row" data-tab="skills" aria-controls="pane-skills" type="button"><i data-icon="skills"></i><span>Skills</span><small id="count-skills"></small></button>
@@ -4903,7 +4903,7 @@
     }
 
     /* The name of the list, here as in Settings and in the terminal. */
-    var DECIDED = 'Decided without asking you';
+    var DECIDED = 'Assumptions';
     /* What the user has had on the screen. Anything else is news at the menu. */
     var DECIDED_KEY = 'dingo.seenDecided';
     var decidedInView = new IntersectionObserver(function (changes) {

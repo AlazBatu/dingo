@@ -58,7 +58,7 @@ impl PageKind {
     const fn about(self) -> &'static str {
         match self {
             Self::Index => "",
-            Self::Decided => "What agents chose on their own",
+            Self::Decided => "What agents decided without asking you",
             Self::Routines => "Tasks that start by themselves",
             Self::Bots => "Agents with a name, a role and a character",
             Self::Rooms => "Several bots discuss one question",
@@ -91,9 +91,6 @@ impl PageKind {
         let name = command.strip_prefix('/')?;
         if name == "pages" {
             return Some(Self::Index);
-        }
-        if name == "decided" {
-            return Some(Self::Decided);
         }
         Self::ALL
             .into_iter()
