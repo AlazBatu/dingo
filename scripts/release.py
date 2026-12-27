@@ -35,6 +35,7 @@ PLACES = [
     ("Cargo.toml", rf'(?m)^version = "({NUMBER})"$'),
     ("Cargo.lock", rf'name = "dingo-cli"\nversion = "({NUMBER})"'),
     ("Cargo.lock", rf'name = "dingo-core"\nversion = "({NUMBER})"'),
+    ("Cargo.lock", rf'name = "dingo-mask"\nversion = "({NUMBER})"'),
     ("desktop/Cargo.toml", rf'(?m)^version = "({NUMBER})"$'),
     ("desktop/Cargo.lock", rf'name = "dingo-desktop"\nversion = "({NUMBER})"'),
     ("desktop/tauri.conf.json", rf'"version": "({NUMBER})"'),

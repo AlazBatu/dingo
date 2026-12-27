@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dingo-core",
     "crates/dingo-cli",
+    "crates/dingo-mask",
 ]
 exclude = ["desktop"]
 

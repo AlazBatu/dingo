@@ -1,0 +1,35 @@
+# What the columns of your files hold. dingo-mask reads it for mask and unmask.
+#
+# A column that no rule names is hidden and reported. The names of columns and sheets that you
+# write here are shown to the agent.
+#
+#   "person", "company"   every cell is one name           Kişi_014, Firma_271
+#   { kind = "Sicil" }    every cell is one other value    Sicil_803
+#   "text"                free text; only known names and patterns are replaced
+#   "keep"                numbers stay as they are
+#   "multiply"            numbers times a secret factor; sums, order and ratios stay right
+#   "code"                the agent sees Sayı_442 and writes a formula or a program
+#
+# The first rule that names a column counts.
+
+# [[file]]
+# match = "satis*.xlsx"      # * and ? stand for signs; with a / it is the path in the folder
+# sheet = "Satış"            # only this sheet; leave it out for all
+# header_row = 1             # the row with the names of the columns
+# other_text = "text"        # show comments, titles and text boxes as free text, not hidden
+#
+# [file.columns]
+# "Müşteri" = "company"
+# "Yetkili" = "person"
+# "Tutar" = "multiply"
+# "Maaş" = "code"
+# "Adet" = "keep"
+# "Açıklama" = "text"
+
+# [[file]]
+# match = "*.csv"
+# decimal = ","              # 1.234,50
+# delimiter = ";"            # guessed when it is not here
+#
+# [file.columns]
+# "Müşteri" = "company"
