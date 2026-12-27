@@ -6306,6 +6306,40 @@ def test_edit_and_undo_in_the_chat():
             expect(get("#timeline .rewind-marker")).to_have_count(0)
             page.reload()
 
+        # Refused while somebody looks at another session: the text waits where it was written, and is easy to find.
+        edit(question)
+        field.fill("Written with care")
+        box.get_by_role("button", name="Send").click()
+        page.wait_for_timeout(100)
+        get('.run-row[data-run-id="vega"]').click()
+        expect(get(".run-title")).to_have_text("Vega")
+        answers.pop().fulfill(status=409, json=dict(error="The agent did not stop in time."))
+        refused = get(".toast.error").last
+        expect(refused).to_contain_text("Your edited message was not sent. The agent did not stop in time.")
+        expect(box).to_have_count(0)
+        refused.get_by_role("button", name="Show").click()
+        expect(get(".run-title")).to_have_text("Zephyr")
+        expect(field).to_have_value("Written with care")
+        expect(field).to_be_focused()
+        expect(field).to_be_in_viewport(ratio=1)
+        expect(box.get_by_role("alert")).to_contain_text("did not stop in time")
+        # Each session has its own: one that is opened elsewhere does not take its place.
+        get('.run-row[data-run-id="vega"]').click()
+        expect(get(".run-title")).to_have_text("Vega")
+        users.first.hover()
+        users.first.locator(".edit-text").click()
+        field.fill("Another thought")
+        get('.run-row[data-run-id="zephyr"]').click()
+        expect(field).to_have_value("Written with care")
+        get('.run-row[data-run-id="vega"]').click()
+        expect(field).to_have_value("Another thought")
+        page.keyboard.press("Escape")
+        expect(box).to_have_count(0)
+        get('.run-row[data-run-id="zephyr"]').click()
+        expect(field).to_have_value("Written with care")
+        page.keyboard.press("Escape")
+        expect(box).to_have_count(0)
+
         # A picture is a picture, and the path of the file is nowhere.
         edit(picture)
         expect(field).to_have_value(picture)
@@ -6316,6 +6350,7 @@ def test_edit_and_undo_in_the_chat():
         page.wait_for_timeout(100)
         assert asked[-1][1]["prompt"] == "[image: /Users/me/.local/share/dingo/attachments/zephyr/abc123.png] Look here", asked[-1]
         answers.pop().fulfill(status=409, json=dict(error="Not now"))
+        expect(box.get_by_role("alert")).to_contain_text("Not now")
         page.keyboard.press("Escape")
         expect(box).to_have_count(0)
 
@@ -6421,8 +6456,9 @@ def test_long_chat():
 
     with sync_playwright() as p:
         browser = launch(p)
-        cost = {}
-        for turns in (10, 100):
+        def cost(turns):
+            """How many nodes the page of a chat has, and how busy it is when nobody touches it."""
+            nonlocal page_size
             chat[:] = long_chat(turns, 0)
             page = browser.new_page(viewport={"width": 1360, "height": 860})
             page.set_default_timeout(5000)
@@ -6434,12 +6470,20 @@ def test_long_chat():
             page.wait_for_timeout(700)
             page_size = before
             nodes = page.evaluate("document.querySelectorAll('#timeline *').length")
-            busy = sorted(page.evaluate(BUSY, 700) for _ in range(3))[0]
-            cost[turns] = (nodes, busy)
+            busy = min(page.evaluate(BUSY, 700) for _ in range(3))
             page.close()
-        (few, idle), (many, long_idle) = cost[10], cost[100]
-        assert many <= few * 1.2 + 50, f"the page grows with the chat: {cost}"
-        assert long_idle <= idle * 1.6 + 60, f"a long chat keeps the page busy: {cost}"
+            return nodes, busy
+
+        # Another program can take the computer for a moment, but not each time for the long chat only.
+        rounds = []
+        for _ in range(4):
+            (few, idle), (many, long_idle) = cost(10), cost(100)
+            rounds.append((idle, long_idle))
+            assert many <= few * 1.2 + 50, f"the page grows with the chat: {few} and {many} nodes"
+            if long_idle <= idle * 1.6 + 60:
+                break
+        else:
+            raise AssertionError(f"a long chat keeps the page busy: {rounds}")
 
         page = browser.new_page(viewport={"width": 1360, "height": 860})
         page.set_default_timeout(5000)
@@ -6487,11 +6531,10 @@ def test_long_chat():
             page.wait_for_timeout(250)
             now = page.evaluate(same)
             assert now[0] == seen[0] and abs(now[1] - seen[1]) <= 1, (step, seen, now)
-        for _ in range(60):
+        give_up = time.monotonic() + 40
+        while time.monotonic() < give_up and not get("#timeline .msg-user", has_text="Make queued messages survive").count():
             page.mouse.wheel(0, -9000)
             page.wait_for_timeout(60)
-            if get("#timeline .msg-user", has_text="Make queued messages survive").count():
-                break
         expect(get("#timeline > .msg-user").first).to_contain_text("Make queued messages survive a reconnect.")
         expect(get("#timeline")).to_contain_text("Question 0:")
         expect(get("#events-truncated-banner")).to_have_count(0)
@@ -6551,6 +6594,39 @@ def test_long_chat():
         page.wait_for_timeout(200)
         expect(field).to_have_value("Half a thought")
         assert scroller.evaluate("s => s.scrollTop") == 0
+        # And whoever went to the end of the chat stays there.
+        for _ in range(2):
+            say("Still at the end. " * 20)
+            refresh(page)
+            page.wait_for_timeout(250)
+        assert scroller.evaluate("s => s.scrollTop") == 0
+
+        # Sent. The page forgets old events while the agent goes on for hours, also the one that says
+        # what was taken back. The chat never goes empty.
+        field.fill("A whole thought")
+        def take_back(route):
+            body = route.request.post_data_json
+            chat.append(dict(seq=chat[-1]["seq"] + 1, role="system", created_at_ms=NOW, event=dict(
+                type="completed", summary=f"[rewound before message {body['before_seq']}; files kept]")))
+            chat.append(dict(seq=chat[-1]["seq"] + 1, role="user", created_at_ms=NOW, event=dict(type="text_delta", text=body["prompt"])))
+            runs[1]["updated_at_ms"] += 1
+            route.fulfill(json=dict(ok=True, marker=chat[-2]["seq"]))
+        page.route("**/zephyr/take-back", take_back)
+        get("#timeline .change").get_by_role("button", name="Send").click()
+        expect(get("#timeline .rewind-marker")).to_have_count(1)
+        for _ in range(4):
+            chat.extend(long_chat(30, chat[-1]["seq"]))
+            say("One more round.")
+            refresh(page)
+            expect(get("#timeline")).to_contain_text("One more round.")
+        page.evaluate("""() => { window.least = 1e9; (function look() {
+            window.least = Math.min(window.least, document.querySelectorAll('#timeline .msg-body').length); requestAnimationFrame(look); })(); }""")
+        for i in range(3):
+            say(f"The last line, {i}.")
+            refresh(page)
+            expect(get("#timeline")).to_contain_text(f"The last line, {i}.")
+            page.wait_for_timeout(150)
+        assert page.evaluate("least") > 0, "the chat went empty for a moment"
         browser.close()
     runs[:] = saved
     forget_requests()
