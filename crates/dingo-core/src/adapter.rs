@@ -29,6 +29,7 @@ mod claude_live;
 mod codex_app;
 mod codex_items;
 pub mod kept;
+mod limits;
 pub(crate) mod live;
 mod program;
 
@@ -170,6 +171,11 @@ pub enum AdapterError {
         retry_after: Option<Duration>,
         message: String,
     },
+
+    /// The subscription is used up until a known time. Trying again before that is useless, and
+    /// another backend can help.
+    #[error("{message}")]
+    UsageLimit { resets_at_ms: i64, message: String },
 
     #[error("transient provider error: {0}")]
     Transient(String),
@@ -955,6 +961,10 @@ pub fn classify_cli_failure(
         Some(msg) => format!("{}\n{msg}", stderr.trim()),
         None => stderr.trim().to_owned(),
     };
+    let resets_at = limits::in_the_words_of_codex(&combined);
+    if let Some(limit) = limits::used_up(resets_at, &combined) {
+        return limit;
+    }
     let lower = combined.to_ascii_lowercase();
 
     let is_rate_limited = lower.contains("429")
@@ -1564,6 +1574,8 @@ pub struct ClaudeStreamParser {
     seen_assistant_usage: bool,
     pending_msg_id: Option<String>,
     pending_usage: Option<AgentEvent>,
+    /// Set while Claude refuses requests until a time it knows.
+    pub(crate) limit_resets_at: Option<i64>,
 }
 
 impl ClaudeStreamParser {
@@ -1576,6 +1588,10 @@ impl ClaudeStreamParser {
         };
 
         match event_type {
+            "rate_limit_event" => {
+                self.limit_resets_at = limits::of_claude(&val["rate_limit_info"]);
+                Vec::new()
+            }
             "assistant" => {
                 let mut events = Vec::new();
                 let msg = val.get("message");

@@ -959,6 +959,24 @@ impl<'a> RunContext<'a> {
         }
     }
 
+    /// Lets the run wait until its subscription works again. `false` when it cannot, and fails:
+    /// nobody would start it again, or it has waited too often without finishing anything.
+    fn wait_for_the_limit(&mut self, until_ms: i64, error: &str) -> Result<bool, EngineError> {
+        // Somebody in a room waits for this answer now.
+        let is_room = matches!(self.actor.trigger.as_deref(), Some("room" | "room_chat"));
+        if self.is_cancelled() || is_room {
+            return Ok(false);
+        }
+        let error = crate::security::redact_secrets(error);
+        if !self.store.wait_until(self.run_id, until_ms, Some(&error))? {
+            return Ok(false);
+        }
+        // The work is not finished, so its hooks wait for the turn that finishes it.
+        self.turn_end.hook_dir = None;
+        self.close_turn(RunStatus::Waiting);
+        Ok(true)
+    }
+
     /// Runs the `on_finish` hooks and ends the record of the turn, once.
     fn close_turn(&mut self, status: RunStatus) {
         let end = std::mem::take(&mut self.turn_end);
@@ -985,6 +1003,7 @@ impl<'a> RunContext<'a> {
                 output_text: String::new(),
                 summary: None,
                 error: Some("cancelled by user".to_owned()),
+                limit_resets_at: None,
             });
         }
 
@@ -1033,6 +1052,7 @@ impl<'a> RunContext<'a> {
                     output_text: String::new(),
                     summary: None,
                     error: Some(text),
+                    limit_resets_at: None,
                 });
             }
         }
@@ -1053,6 +1073,7 @@ impl<'a> RunContext<'a> {
                         output_text: String::new(),
                         summary: None,
                         error: Some("cancelled by user".to_owned()),
+                        limit_resets_at: None,
                     });
                 }
 
@@ -1266,6 +1287,7 @@ impl<'a> RunContext<'a> {
                             output_text,
                             summary: final_summary,
                             error: Some("cancelled by user".to_owned()),
+                            limit_resets_at: None,
                         });
                     }
                     return Ok(AgentPhaseResult {
@@ -1282,6 +1304,7 @@ impl<'a> RunContext<'a> {
                                         .map_or(true, |changes| changes.trim().is_empty())
                                 })
                         }),
+                        limit_resets_at: None,
                     });
                 };
 
@@ -1291,11 +1314,15 @@ impl<'a> RunContext<'a> {
                         output_text,
                         summary: final_summary,
                         error: Some("cancelled by user".to_owned()),
+                        limit_resets_at: None,
                     });
                 }
 
-                let is_refused = matches!(err, AdapterError::NotApproved(_));
-                if err.is_retryable() || is_refused {
+                let retry_is_useless = matches!(
+                    err,
+                    AdapterError::NotApproved(_) | AdapterError::UsageLimit { .. }
+                );
+                if err.is_retryable() || retry_is_useless {
                     let has_fallbacks = !fallbacks.is_empty();
                     let skip_retry_for_long_rate_limit = has_fallbacks
                         && matches!(
@@ -1308,7 +1335,7 @@ impl<'a> RunContext<'a> {
 
                     if retry_idx < self.adapter_retry_max
                         && !skip_retry_for_long_rate_limit
-                        && !is_refused
+                        && !retry_is_useless
                     {
                         let delay = compute_retry_delay(
                             &err,
@@ -1330,6 +1357,7 @@ impl<'a> RunContext<'a> {
                                 output_text,
                                 summary: final_summary,
                                 error: Some("cancelled by user".to_owned()),
+                                limit_resets_at: None,
                             });
                         }
                         if crate::role_id_for_name(role) != "watchdog" && self.session_id.is_some()
@@ -1412,10 +1440,18 @@ impl<'a> RunContext<'a> {
                     message
                 };
                 self.note_end(&err, current_kind, &msg);
+                // Another backend has no part of the session, so there is nothing to go on with.
+                let limit_resets_at = match err {
+                    AdapterError::UsageLimit { resets_at_ms, .. } if owned_fallback.is_none() => {
+                        Some(resets_at_ms)
+                    }
+                    _ => None,
+                };
                 return Ok(AgentPhaseResult {
                     output_text,
                     summary: final_summary,
                     error: Some(msg),
+                    limit_resets_at,
                 });
             }
 
@@ -1426,6 +1462,7 @@ impl<'a> RunContext<'a> {
             output_text: String::new(),
             summary: None,
             error: Some("adapter retry loop exited unexpectedly".to_owned()),
+            limit_resets_at: None,
         })
     }
 }
@@ -1488,6 +1525,8 @@ struct AgentPhaseResult {
     output_text: String,
     summary: Option<String>,
     error: Option<String>,
+    /// When the subscription that ended this turn works again.
+    limit_resets_at: Option<i64>,
 }
 
 struct LoopParams<'a> {
@@ -1771,6 +1810,20 @@ fn run_execution_loop_inner(
             final_summary = provider_res.summary.clone();
         }
 
+        if let (Some(until), Some(err_msg)) = (provider_res.limit_resets_at, &provider_res.error) {
+            if ctx.wait_for_the_limit(until, err_msg)? {
+                (ctx.on_progress)(RunProgress::StatusChanged {
+                    status: RunStatus::Waiting,
+                    attempt,
+                    max_attempts: ctx.max_attempts,
+                });
+                return Ok(LoopOutcome {
+                    status: RunStatus::Waiting,
+                    final_summary,
+                    ready_for_merge: false,
+                });
+            }
+        }
         if let Some(err_msg) = provider_res.error {
             let (terminal, err_msg) = if ctx.is_cancelled() || err_msg == "cancelled by user" {
                 (RunStatus::Cancelled, err_msg)
@@ -3457,6 +3510,11 @@ pub fn execute_queued_run_with_routing(
     };
 
     drop(writer);
+    if outcome.status == RunStatus::Waiting {
+        return Ok(store
+            .get_run(&run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.clone()))?);
+    }
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -4147,6 +4205,11 @@ pub fn continue_run(
     };
 
     drop(writer);
+    if outcome.status == RunStatus::Waiting {
+        return Ok(store
+            .get_run(&run.id)?
+            .ok_or_else(|| StoreError::RunNotFound(run.id.clone()))?);
+    }
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -7376,6 +7439,29 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             vec![None, Some("sess-preserve-me".to_owned())]
         );
 
+        // Trying a used-up subscription again is useless. The run hears when it works again.
+        struct UsedUp(RefCell<u32>);
+        impl CliAdapter for UsedUp {
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
+            }
+            fn run(
+                &self,
+                _: &AdapterRequest,
+                _: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                *self.0.borrow_mut() += 1;
+                Err(AdapterError::UsageLimit {
+                    resets_at_ms: 77,
+                    message: "session limit".to_owned(),
+                })
+            }
+        }
+        let used_up = UsedUp(RefCell::new(0));
+        let res = ctx.run_agent("hunter", &used_up, &req, None, None).unwrap();
+        assert_eq!(res.limit_resets_at, Some(77));
+        assert_eq!(*used_up.0.borrow(), 1);
+
         drop(ctx);
 
         // 3b. Exhausted retries fail over to healthy fallback agent and switch to full prompt.
@@ -7474,9 +7560,15 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             .session_id
             .is_none());
         assert_eq!(fb_res.output_text, "Completed via antigravity");
+        // An approved fallback comes before waiting.
+        let res = ctx_fb
+            .run_agent("hunter", &used_up, &delta_req, Some("FULL"), None)
+            .unwrap();
+        assert_eq!(res.output_text, "Completed via antigravity");
+        assert_eq!((res.error, res.limit_resets_at), (None, None));
         drop(ctx_fb);
         let captured = captured_fallback_prompts.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].0, ProviderId::ANTIGRAVITY);
         assert_eq!(captured[0].1, "FULL TASK + feedback");
         assert!(progress_fb.iter().any(|p| matches!(
