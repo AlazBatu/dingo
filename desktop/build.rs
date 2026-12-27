@@ -73,16 +73,11 @@ fn main() {
     }
 
     if target.ends_with("-apple-darwin") {
-        println!("cargo:rerun-if-changed=voice");
         println!("cargo:rerun-if-changed=meeting-capture");
         println!("cargo:rerun-if-changed=Info.plist");
-        let destination = binaries_dir.join(format!("dictation-{target}"));
         let mc_dest = binaries_dir.join(format!("meeting-capture-{target}"));
         if env::var("PROFILE").as_deref() == Ok("debug") {
-            // Never package a placeholder as a working transcription helper.
-            if !destination.exists() {
-                std::fs::write(destination, []).expect("dictation placeholder");
-            }
+            // Never package a placeholder as a working helper.
             if !mc_dest.exists() {
                 std::fs::write(mc_dest, []).expect("meeting-capture placeholder");
             }
@@ -92,26 +87,6 @@ fn main() {
             } else {
                 "x86_64"
             };
-            let status = std::process::Command::new("swift")
-                .current_dir(desktop_dir)
-                .args([
-                    "build",
-                    "--package-path",
-                    "voice",
-                    "--scratch-path",
-                    "target/voice",
-                    "--only-use-versions-from-resolved-file",
-                    "-c",
-                    "release",
-                    "--arch",
-                    arch,
-                ])
-                .status()
-                .expect("Swift is required to build local dictation");
-            assert!(status.success(), "Failed to build local dictation");
-            let binary = desktop_dir.join("target/voice/release/dictation");
-            std::fs::copy(binary, destination).expect("bundle dictation");
-
             let mc_status = std::process::Command::new("swift")
                 .current_dir(desktop_dir)
                 .args([

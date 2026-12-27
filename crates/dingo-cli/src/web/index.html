@@ -21695,17 +21695,29 @@
       transformFn: function (text) { return resolveRoomDictationMentions(text, currentRoom); },
       defaultLabel: 'Dictate room message'
     };
-    function setDictationButtonsHidden(hidden) {
-      if (mic) mic.hidden = hidden;
-      if (roomMic) roomMic.hidden = hidden;
+    /* The button is there when this install can turn speech into text. Until a language is
+       downloaded it leads to the place where one is. */
+    var dictationReady = false;
+    async function refreshDictation() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.AudioWorkletNode || !window.OfflineAudioContext) return;
+      try {
+        var info = await apiGet('/api/dictation');
+        dictationReady = !!info.ready;
+        canQuiet = !!info.can_quiet;
+        [mainDictationTarget, roomDictationTarget].forEach(function (target) {
+          if (!target.btn) return;
+          target.btn.hidden = !info.available;
+          if (!dictation) micState(target, false, dictationReady ? target.defaultLabel : 'Set up dictation');
+        });
+      } catch (_) { /* The buttons stay as they are. */ }
     }
-
-    if (navigator.mediaDevices &&
-        navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
-      apiGet('/api/dictation').then(function (info) {
-        setDictationButtonsHidden(!info.available); canQuiet = !!info.can_quiet;
-      }).catch(function () { /* Optional local helper. */ });
+    async function pressDictation(target) {
+      // A language may have arrived since the last look.
+      if (!dictation && !dictationReady) await refreshDictation();
+      if (dictation || dictationReady) toggleDictation(target);
+      else openSettingsPage('voice');
     }
+    refreshDictation();
 
     function micState(target, recording, label, status) {
       if (!target || !target.btn) return;
@@ -22044,8 +22056,8 @@
         }
       }
     }
-    if (mic) mic.onclick = function () { toggleDictation(mainDictationTarget); };
-    if (roomMic) roomMic.onclick = function () { toggleDictation(roomDictationTarget); };
+    if (mic) mic.onclick = function () { pressDictation(mainDictationTarget); };
+    if (roomMic) roomMic.onclick = function () { pressDictation(roomDictationTarget); };
     window.addEventListener('pagehide', function () {
       // A page that closes does not live to see an answer, so these do not wait for one.
       if (dictation && dictation.live.sent) {
@@ -22148,11 +22160,7 @@
     var voicePackQuery = '';
     var voiceAddLangOpen = false;
     function refreshVoiceCapabilities() {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.AudioWorkletNode && window.OfflineAudioContext) {
-        apiGet('/api/dictation').then(function (info) {
-          setDictationButtonsHidden(!info.available); canQuiet = !!info.can_quiet;
-        }).catch(function () {});
-      }
+      refreshDictation();
       apiGet('/api/tts').then(function (info) {
         ttsAvailable = !!info.available;
         document.querySelectorAll('.speak-text').forEach(function (btn) { btn.hidden = !ttsAvailable; });
@@ -22298,7 +22306,7 @@
         var emptyLang = el('div', 'settings-row');
         emptyLang.appendChild(el('span', 'settings-row-desc', canDictate
           ? 'No speech language installed yet.'
-          : 'Dictation needs the Dingo desktop app. This is the command line version.'));
+          : 'Dictation needs the Dingo app for macOS or Windows.'));
         langCard.appendChild(emptyLang);
       }
 

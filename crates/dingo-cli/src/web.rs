@@ -686,11 +686,10 @@ fn handle_connection(
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Dictation) => {
-            let engine = dictation::engine();
             respond_json(
                 &mut stream,
                 200,
-                &serde_json::json!({"available": engine.is_some(), "engine": engine, "can_quiet": dictation::CAN_QUIET}).to_string(),
+                &serde_json::json!({"available": dictation::bundled(), "ready": dictation::ready(), "can_quiet": dictation::CAN_QUIET}).to_string(),
             );
         }
         ("POST", Route::DictationQuiet) => {
