@@ -98,6 +98,34 @@ pub(super) fn convert_database(tx: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Keeps the database as it is before version 25, which older versions of Dingo cannot read. The
+/// conversion is one transaction, so without the space for a copy it goes on.
+pub(super) fn keep_a_copy(conn: &Connection, database: &Path) {
+    let Some(data_dir) = database.parent() else {
+        return;
+    };
+    let folder = data_dir.join("backups");
+    // Two processes can open the database at once, and one copy is enough.
+    let minute = super::now_ms() / 60_000;
+    let copy = folder.join(format!("before-v25-{minute}.db"));
+    if copy.exists() {
+        return;
+    }
+    let part = folder.join(format!("before-v25-{minute}-{}.part", std::process::id()));
+    let made = std::fs::create_dir_all(&folder)
+        .map_err(StoreError::from)
+        .and_then(|()| {
+            conn.execute("VACUUM INTO ?1", [part.to_string_lossy()])?;
+            Ok(std::fs::rename(&part, &copy)?)
+        });
+    if let Err(err) = made {
+        let _ = std::fs::remove_file(&part);
+        eprintln!("dingo: no copy of the database was made before its conversion: {err}");
+    }
+    let routing = data_dir.join("role-routing.json");
+    let _ = std::fs::copy(routing, copy.with_extension("role-routing.json"));
+}
+
 /// Converts `role-routing.json` next to the database.
 pub(super) fn convert_routing_file(data_dir: &Path) {
     let path = data_dir.join("role-routing.json");
@@ -269,7 +297,8 @@ mod tests {
 
     #[test]
     fn an_old_database_gets_the_new_names() {
-        let db_path = env::temp_dir().join(format!("dingo-v13-roles-{}.db", Uuid::new_v4()));
+        let dir = env::temp_dir().join(format!("dingo-v13-{}", Uuid::new_v4()));
+        let db_path = dir.join("state.db");
         {
             let store = SqliteStore::open(&db_path).unwrap();
             let conn = store.lock_conn().unwrap();
@@ -397,6 +426,12 @@ mod tests {
         assert_eq!(tags, "[\"role:alpha\",\"keep\"]");
         drop(conn);
         drop(store);
-        let _ = fs::remove_file(&db_path);
+        // The old one is still there, for the version before.
+        let copies: Vec<_> = fs::read_dir(dir.join("backups")).unwrap().collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = Connection::open(copies[0].as_ref().unwrap().path()).unwrap();
+        assert_eq!(super::super::read_user_version(&copy).unwrap(), 13);
+        assert!(table_columns(&copy, "runs").unwrap().contains("worker"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -787,6 +787,9 @@ impl SqliteStore {
         match read_user_version(&conn)? {
             CURRENT_SCHEMA_VERSION => {}
             older if older < CURRENT_SCHEMA_VERSION => {
+                if (1..25).contains(&older) {
+                    old_names::keep_a_copy(&conn, path);
+                }
                 migrate_schema(&mut conn)?;
                 if let Some(data_dir) = path.parent() {
                     old_names::convert_routing_file(data_dir);
