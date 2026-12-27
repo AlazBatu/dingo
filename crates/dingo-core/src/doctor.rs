@@ -66,7 +66,7 @@ fn is_shim_block(inside_run: bool, shimmed: bool, exit_code: Option<i32>) -> boo
 }
 
 fn probe_cli_version(binary: &str, args: &[&str]) -> DoctorCheck {
-    let inside_run = std::env::var_os("DINGO_RUN_ID").is_some();
+    let inside_run = crate::trust::inside_run();
     let shimmed = crate::cli_shims::is_shimmed(binary);
     let mut cmd = crate::cli_shims::probe_command(binary);
     cmd.args(args);

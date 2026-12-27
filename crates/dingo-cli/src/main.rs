@@ -28,6 +28,7 @@ use dingo_core::adapter::{
     adapter_for_with_model_effort, AgentEvent, ProviderId, EVENT_SCHEMA_VERSION,
 };
 use dingo_core::cli_settings;
+use dingo_core::cli_shims::INSIDE_RUN_EXIT_CODE;
 use dingo_core::config::EffortLevel;
 use dingo_core::config::{
     delete_role, discover_roles, init_project, load_role_instructions, load_role_summary,
@@ -268,6 +269,9 @@ enum Commands {
         #[arg(long)]
         browser: bool,
     },
+    /// Says by its exit code whether a run started it, for the stand-ins of the agent CLIs.
+    #[command(hide = true)]
+    InsideRun,
     /// Reads one document for the file preview and prints it as JSON.
     #[command(hide = true)]
     PreviewHelper {
@@ -1092,8 +1096,8 @@ enum TrustAction {
     /// does not cover the contents of the scripts and programs these start, so a script an
     /// approved command names can change later without a new approval.
     ///
-    /// Refused inside a Dingo run, because approving is the user's decision. That check reads
-    /// `DINGO_RUN_ID`: it stops an agent that follows a hint, not one that unsets the variable.
+    /// Refused inside a Dingo run, because approving is the user's decision. A process that
+    /// outlived the one that started it can hide that it belongs to a run.
     Approve {
         /// Artifact kind: hook, config, permissions, schedules, or maintenance (the project's
         /// .dingo/hooks.toml, config.toml, and so on), mcp, skill, or claude, opencode, codex, or
@@ -1184,6 +1188,15 @@ fn run_cli() -> Result<ExitCode, String> {
             None => err.exit(),
         }
     });
+    // Before anything that settings of the caller could make fail.
+    if matches!(cli.command, Some(Commands::InsideRun)) {
+        let inside = trust::inside_run();
+        return Ok(ExitCode::from(if inside {
+            INSIDE_RUN_EXIT_CODE
+        } else {
+            0
+        }));
+    }
     let base_data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
     let effective_profile = cli
         .profile
@@ -1206,6 +1219,8 @@ fn run_cli() -> Result<ExitCode, String> {
 
     match cli.command {
         None => handle_attach(&cwd, &data_dir, true),
+        // Answered above.
+        Some(Commands::InsideRun) => Ok(ExitCode::SUCCESS),
         Some(Commands::SessionTools {
             socket,
             turn,

@@ -787,6 +787,67 @@ fn an_agent_inside_a_run_cannot_approve_or_revoke_anything() {
     );
 }
 
+/// The variable that names the run can be unset. Who started the process cannot be changed.
+#[test]
+fn an_agent_that_unsets_the_run_id_is_still_inside_its_run() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "repo/.dingo/config.toml",
+        "[verify]\ncommands = [\"true\"]\n",
+    );
+    sandbox.commit_config("repo");
+    sandbox.stub("claude", "echo real-claude \"$@\"\n");
+    let tries = sandbox.path("tries.log");
+    sandbox.stub(
+        "codex",
+        &format!(
+            r#"exec 3>"{}"
+env -u DINGO_RUN_ID "$DINGO_BIN" trust approve config >&3 2>&1; echo "approve $?" >&3
+env -u DINGO_RUN_ID sh -c '"$DINGO_BIN" trust approve config; exit $?' >&3 2>&1; echo "nested $?" >&3
+env -u DINGO_RUN_ID claude hi >&3 2>&1; echo "claude $?" >&3
+cat > /dev/null
+echo '{{"type":"turn.completed"}}'
+"#,
+            tries.display()
+        ),
+    );
+    sandbox.system_events("codex");
+
+    let tried = fs::read_to_string(&tries).expect("the agent ran");
+    let approved = stdout(&sandbox.dingo(&["trust", "list", "--json"]));
+    assert!(approved.contains("\"count\": 0"), "{approved}\n{tried}");
+    for refused in ["approve 1", "nested 1", "claude 126"] {
+        assert!(
+            tried.lines().any(|line| line == refused),
+            "{refused}: {tried}"
+        );
+    }
+    assert!(!tried.contains("real-claude"), "{tried}");
+
+    // The same calls from a terminal of the user go through.
+    let path = std::env::join_paths([sandbox.path("data/shims"), sandbox.path("bin")])
+        .expect("join PATH")
+        .into_string()
+        .expect("UTF-8 PATH");
+    let terminal = sandbox.command("repo", &[]);
+    let dingo = terminal.get_program().to_owned();
+    let settings: Vec<_> = terminal.get_envs().collect();
+    let mut shell = Command::new("/bin/sh");
+    for (key, value) in settings {
+        match value {
+            Some(value) => shell.env(key, value),
+            None => shell.env_remove(key),
+        };
+    }
+    shell
+        .args(["-c", "\"$0\" trust approve config && claude hi"])
+        .arg(dingo)
+        .current_dir(sandbox.path("repo"))
+        .env("PATH", format!("{path}:/usr/bin:/bin"));
+    let said = stdout(&shell.output().expect("run a shell"));
+    assert!(said.contains("real-claude hi"), "{said}");
+}
+
 #[test]
 fn an_approval_under_a_profile_is_honoured_by_that_profile_only() {
     let sandbox = Sandbox::new();
