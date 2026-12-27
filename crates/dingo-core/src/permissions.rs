@@ -2534,6 +2534,12 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
     {
         return EffectClass::ExternalWrite;
     }
+    let names_model = |step: &Value| !step["model"].is_null();
+    if tool_name == "create_workflow"
+        && (input["steps"].as_array()).is_some_and(|steps| steps.iter().any(names_model))
+    {
+        return EffectClass::ExternalWrite;
+    }
     match tool_name {
         // Provably read-only. The decision tools only put something in front of the user.
         "ask_user" | "note_assumption" | "read_decisions" => EffectClass::Read,

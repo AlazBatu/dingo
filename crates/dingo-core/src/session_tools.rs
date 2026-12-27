@@ -84,6 +84,49 @@ pub(crate) fn names() -> Vec<String> {
         .collect()
 }
 
+/// The tools of Dingo in a session of Alpha. Its instructions name no other.
+pub(crate) fn names_in_session(
+    provider: crate::adapter::ProviderId,
+    has_daemon: bool,
+    read_only: bool,
+    delegate_only: bool,
+) -> Vec<String> {
+    let of = |tools: Vec<Value>| -> Vec<String> {
+        let name = |tool: &Value| tool["name"].as_str().map(str::to_owned);
+        tools.iter().filter_map(name).collect()
+    };
+    if provider.provider().program().is_none() {
+        of(tools::tool_schemas())
+    } else if has_daemon && read_only {
+        of(chat_schemas())
+    } else if has_daemon {
+        names()
+    } else if delegate_only {
+        of(dispatch_schemas().as_array().cloned().unwrap_or_default())
+    } else {
+        Vec::new()
+    }
+}
+
+const WORKFLOW_TOOLS: [&str; 3] = ["list_workflows", "run_workflow", "create_workflow"];
+
+/// The workflow tools of the API models, for a CLI. A CLI does not wait hours for one answer,
+/// so there a workflow goes on in the background.
+fn workflow_schemas() -> impl Iterator<Item = Value> {
+    let tools = tools::tool_schemas().into_iter();
+    tools
+        .filter(|tool| WORKFLOW_TOOLS.iter().any(|name| tool["name"] == *name))
+        .map(|mut tool| {
+            let mut input = tool["input_schema"].take();
+            input["additionalProperties"] = json!(false);
+            let mut said = tool["description"].as_str().unwrap_or_default().to_owned();
+            if tool["name"] == "run_workflow" {
+                said.push_str(" Answers at once with its ID and with the model of every step. wait_subagent and stop_subagent take that ID too.");
+            }
+            json!({"name": tool["name"], "description": said, "inputSchema": input})
+        })
+}
+
 /// Tools every bot gets: talking to other bots, and to the user.
 pub fn chat_schemas() -> Vec<Value> {
     let mut out = crate::store::board::schemas("inputSchema");
@@ -155,6 +198,7 @@ pub fn schemas() -> Value {
         {"name":"project_tests","description":"Run the project's locked offline Cargo workspace tests under Dingo permission checks. Includes local TCP and sandbox tests.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
     ]);
+    schemas.as_array_mut().unwrap().extend(workflow_schemas());
     schemas.as_array_mut().unwrap().extend(chat_schemas());
     schemas
         .as_array_mut()
@@ -229,6 +273,23 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
         }
         "stop_subagent" if fields.keys().all(|k| k == "run_id") => {
             Ok(("stop_subagent", args.clone()))
+        }
+        "list_workflows" if fields.is_empty() => Ok(("list_workflows", json!({}))),
+        "run_workflow" if fields.keys().all(|k| matches!(k.as_str(), "name" | "task")) => {
+            let task = args["task"].as_str().unwrap_or_default();
+            if task.trim().is_empty() {
+                return Err("missing task".into());
+            }
+            let mut input = args.clone();
+            input["wait"] = json!(false);
+            Ok(("run_workflow", input))
+        }
+        "create_workflow"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "name" | "description" | "scope" | "steps")) =>
+        {
+            Ok(("create_workflow", args.clone()))
         }
         "list_bots" if fields.is_empty() => Ok(("list_bots", json!({}))),
         "delete_bot"
@@ -381,14 +442,14 @@ pub(crate) fn call(
     let result = tools::execute_tool(&session.cwd, tool, &input);
     if result.is_error {
         Err(result.output)
-    } else if tool == "spawn_subagent" {
+    } else if matches!(tool, "spawn_subagent" | "run_workflow") {
         Ok(with_next_step(&session.ctx, result.output))
     } else {
         Ok(result.output)
     }
 }
 
-/// Tells the lead how to get the result of the subagent it just started. Codex runs its model
+/// Tells the lead how to get the result of the subagent or workflow it just started. Codex runs its model
 /// again every few seconds during one long tool call, and each time reads the whole context, so
 /// a chat on Codex ends its turn and the daemon wakes it. Whoever reports to somebody at the end
 /// of the turn has to stay in it.
@@ -409,9 +470,9 @@ fn with_next_step(ctx: &ToolRunContext, output: String) -> String {
                 })
             });
     let next = if ends_turn {
-        "Unless you have other work to do now, end your turn with one short sentence to the user. Dingo starts your next turn with the result when the subagent finishes. Do not wait for it or check on it."
+        "Unless you have other work to do now, end your turn with one short sentence to the user. Dingo starts your next turn with the result when it is finished. Do not wait for it or check on it."
     } else {
-        "Call wait_subagent when you need the result."
+        "Call wait_subagent with this ID when you need the result."
     };
     answer.insert("next".to_owned(), json!(next));
     Value::Object(answer).to_string()
@@ -644,6 +705,46 @@ mod tests {
         )
         .unwrap_err()
         .contains("disabled"));
+    }
+
+    #[test]
+    fn workflow_tools_keep_the_rules_of_the_permission_policy() {
+        let dir = std::env::temp_dir().join(format!("dingo-st-wf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = context();
+        ctx.data_dir = dir.clone();
+        ctx.project_root = dir.clone();
+        ctx.max_tool_calls = 0;
+        let answer = |ctx: &ToolRunContext, name: &str, args: &Value| {
+            let scope = register(ctx, &dir).unwrap();
+            call(&scope.0, name, args, &live_mode(None))
+        };
+        let step = json!({"id":"a","role":"scout","prompt_template":"{task}"});
+        let keep = json!({"name":"mine","description":"One step","steps":[step]});
+        let mut with_model = keep.clone();
+        with_model["steps"][0]["model"] = json!("claude-opus-5-6");
+        let saved = dir.join(".dingo/workflows/mine.toml");
+
+        let mut alpha = ctx.clone();
+        alpha.actor = crate::actor::ActorContext::alpha();
+        let listed = answer(&alpha, "list_workflows", &json!({})).unwrap();
+        assert!(listed.contains("council"), "{listed}");
+        let err = answer(&alpha, "create_workflow", &keep).unwrap_err();
+        assert!(err.contains("Admin"), "{err}");
+        let err = answer(&ctx, "create_workflow", &with_model).unwrap_err();
+        assert!(err.contains("denied by user"), "a model costs money: {err}");
+        assert!(!saved.exists());
+        answer(&ctx, "create_workflow", &keep).unwrap();
+        assert!(saved.exists());
+
+        let run = json!({"name":"mine","task":"look"});
+        alpha.permission_policy.mode = PermissionMode::Ask;
+        let err = answer(&alpha, "run_workflow", &run).unwrap_err();
+        assert!(err.contains("denied by user"), "{err}");
+        for bad in [json!({"name":"mine"}), json!({"task":"look","parent":"x"})] {
+            assert!(operation("run_workflow", &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
