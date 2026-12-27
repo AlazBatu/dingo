@@ -42,9 +42,9 @@ use crate::store::{
 use crate::transport::{LocalListener, LocalStream};
 use crate::workflows::{
     execute_workflow_with_policy_and_model, load_workflow, load_workflow_retry_context,
-    planned_workflow_steps, preflight_with_profiles, resolve_workflow_step_provider,
-    retry_workflow_step_with_policy_and_model, workflow_retry_final_status, WorkflowError,
-    WorkflowSeatAction, WorkflowStepEvent,
+    load_workflow_snapshot_by_id, planned_workflow_steps, preflight_with_profiles,
+    resolve_workflow_step_provider, retry_workflow_step_with_policy_and_model,
+    workflow_retry_final_status, WorkflowError, WorkflowSeatAction, WorkflowStepEvent,
 };
 use crate::workspace::{
     diff_worktree_branch, merge_worktree_branch_with_options, process_merge_queue, MergePolicy,
@@ -3379,6 +3379,25 @@ fn combined_role_overrides(
     overrides
 }
 
+/// Hands the result of a workflow to the run that started it, if one did.
+fn tell_who_started_it(data_dir: &Path, broker: &Arc<Mutex<Broker>>, workflow_run_id: &str) {
+    let Some(ended) = load_workflow_snapshot_by_id(data_dir, workflow_run_id) else {
+        return;
+    };
+    let Some(parent) = ended.parent_run_id.as_deref() else {
+        return;
+    };
+    let told = SqliteStore::open(&data_dir.join("state.db"))
+        .map_err(std::io::Error::other)
+        .and_then(|store| {
+            crate::parent_notify::notify_parent_of_workflow_end(&store, data_dir, &ended)
+        });
+    match told {
+        Ok(()) => wake_or_warn(data_dir, broker, parent),
+        Err(err) => eprintln!("dingo: the end of workflow {workflow_run_id} reached nobody: {err}"),
+    }
+}
+
 fn spawn_workflow_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -3417,10 +3436,13 @@ fn spawn_workflow_run(
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let max_groups = config.defaults.effective_max_concurrent_runs();
+    let wf_run_id = uuid::Uuid::new_v4().to_string();
+    let mut cancel_keys = group_cancel_keys(&parent_run_id);
+    cancel_keys.push(wf_run_id.clone());
     let group_guard = ActiveGroupGuard::try_reserve(
         Arc::clone(broker),
         GroupCancelKind::Workflow,
-        group_cancel_keys(&parent_run_id),
+        cancel_keys,
         Arc::clone(&cancel_flag),
         max_groups,
     )?;
@@ -3428,7 +3450,6 @@ fn spawn_workflow_run(
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
     let op_guard = ActiveOpGuard::try_enter(broker)?;
-    let wf_run_id = uuid::Uuid::new_v4().to_string();
     let planned_steps = planned_workflow_steps(&spec).map_err(|e| e.to_string())?;
     if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
         let _ = store.create_workflow_run(
@@ -3443,7 +3464,6 @@ fn spawn_workflow_run(
     }
     thread::spawn(move || {
         let _op_guard = op_guard;
-        let _group_guard = group_guard;
         let hook_data_dir = thread_data_dir.clone();
         let hook_wf_id = wf_run_id.clone();
         let runner_config = &config;
@@ -3546,6 +3566,9 @@ fn spawn_workflow_run(
         if let Ok(store) = SqliteStore::open(&thread_data_dir.join("state.db")) {
             let _ = store.finish_workflow_run(&wf_run_id, final_wf_status, now_ms());
         }
+        // Nothing wakes a run while it has an active workflow.
+        drop(group_guard);
+        tell_who_started_it(&thread_data_dir, &thread_broker, &wf_run_id);
 
         match res {
             Ok(outcome) => {
@@ -7666,6 +7689,284 @@ mod tests {
         assert!(broker.lock().unwrap().active_workflows.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon with a lead, its subagent, one below that, and the session of somebody else.
+    /// Every subagent ends the way a real one does when its flag is set.
+    struct Pack {
+        dir: PathBuf,
+        store: SqliteStore,
+        flags: HashMap<&'static str, Arc<AtomicBool>>,
+        _tools: crate::session_tools::Registration,
+    }
+
+    impl Pack {
+        fn new() -> Self {
+            let short = Uuid::new_v4().to_string()[..8].to_owned();
+            let dir = std::env::temp_dir().join(format!("dg-pack-{short}"));
+            fs::create_dir_all(&dir).expect("mkdir");
+            let store = SqliteStore::open(&dir.join("state.db")).expect("store");
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            let mut flags = HashMap::new();
+            for (id, parent) in [
+                ("lead", None),
+                ("child", Some("lead")),
+                ("below", Some("child")),
+                ("stranger", None),
+                ("foreign", Some("stranger")),
+            ] {
+                let mut run = sample_run(id, &dir);
+                run.parent_run_id = parent.map(str::to_owned);
+                run.status = RunStatus::Running;
+                store.insert_run(&run).expect("insert run");
+                let flag = Arc::new(AtomicBool::new(false));
+                let mut b = broker.lock().unwrap();
+                b.active_runs.insert(id.to_owned());
+                b.active_cancels.insert(id.to_owned(), Arc::clone(&flag));
+                drop(b);
+                let (ends, data) = (Arc::clone(&flag), dir.clone());
+                thread::spawn(move || {
+                    while !ends.load(Ordering::Relaxed) && data.exists() {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let Ok(store) = SqliteStore::open(&data.join("state.db")) else {
+                        return;
+                    };
+                    let _ = store.update_run_status(id, RunStatus::Cancelled, None, None);
+                    let _ = crate::parent_notify::notify_parent_for_run(&store, &data, id);
+                });
+                flags.insert(id, flag);
+            }
+            let listener = LocalListener::bind(socket_path(&dir)).expect("bind");
+            let data = dir.clone();
+            thread::spawn(move || {
+                while let Ok(stream) = listener.accept() {
+                    let writer = spawn_client_writer(stream.try_clone().expect("clone"));
+                    handle_client(stream, writer, &data, &broker);
+                }
+            });
+            let ctx = crate::tools::ToolRunContext {
+                run_id: "lead".to_owned(),
+                data_dir: dir.clone(),
+                project_root: dir.clone(),
+                read_only: false,
+                max_tool_calls: 0,
+                cancel_flag: None,
+                permission_policy: Default::default(),
+                approval_handler: Some(Arc::new(|_| false)),
+                actor: ActorContext::alpha(),
+            };
+            let tools = crate::session_tools::register(&ctx, &dir).expect("session tools");
+            Self {
+                dir,
+                store,
+                flags,
+                _tools: tools,
+            }
+        }
+
+        fn call(&self, tool: &str, input: serde_json::Value) -> Result<String, String> {
+            crate::session_tools::call(&self._tools.0, tool, &input, &Default::default())
+        }
+
+        fn stopped(&self, id: &str) -> bool {
+            self.flags[id].load(Ordering::Relaxed)
+        }
+
+        fn inbox(&self, id: &str) -> Vec<crate::inbox::InboxMessage> {
+            crate::inbox::load_inbox(&self.dir, id).unwrap().messages
+        }
+    }
+
+    impl Drop for Pack {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_lead_writes_to_its_own_working_subagents_only() {
+        let pack = Pack::new();
+        let write = |id: &str| {
+            let input = serde_json::json!({ "run_id": id, "message": "Leave the tests alone." });
+            pack.call("message_subagent", input)
+        };
+        for id in ["child", "below"] {
+            write(id).unwrap_or_else(|err| panic!("{id}: {err}"));
+            let heard = crate::inbox::take_from_user(&pack.dir, id);
+            assert_eq!(heard.len(), 1, "{id} hears it while it works");
+            assert!(heard[0].body.contains("Leave the tests alone."));
+            assert!(
+                heard[0].wake_on_restart,
+                "it is not lost at the end of the turn"
+            );
+        }
+        for id in ["foreign", "stranger", "lead", "nobody"] {
+            let err = write(id).expect_err(id);
+            assert!(
+                err.contains("not a subagent of this session"),
+                "{id}: {err}"
+            );
+            assert!(pack.inbox(id).is_empty(), "{id}");
+        }
+
+        pack.store
+            .update_run_status("child", RunStatus::Completed, Some("done"), None)
+            .unwrap();
+        let err = write("child").expect_err("it has ended");
+        assert!(err.contains("completed"), "{err}");
+        assert!(pack.inbox("child").is_empty());
+    }
+
+    #[test]
+    fn a_lead_stops_its_own_subagents_only_and_hears_of_it_once() {
+        let pack = Pack::new();
+        let stop = |id: &str| pack.call("stop_subagent", serde_json::json!({ "run_id": id }));
+        for id in ["foreign", "stranger", "lead", "nobody"] {
+            let err = stop(id).expect_err(id);
+            assert!(
+                err.contains("not a subagent of this session"),
+                "{id}: {err}"
+            );
+        }
+        for id in ["foreign", "stranger", "lead"] {
+            assert!(!pack.stopped(id), "{id}");
+        }
+
+        // The run between hears that its own subagent is gone, since nobody else tells it.
+        let answer = stop("below").expect("stop one further down");
+        assert!(answer.contains("cancelled"), "{answer}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pack.inbox("child").is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pack.inbox("child").len(), 1);
+
+        assert!(!pack.stopped("child"));
+        let answer = stop("child").expect("stop");
+        assert!(pack.stopped("child"));
+        assert!(answer.contains("cancelled"), "{answer}");
+        // Its own end may come after the answer.
+        thread::sleep(Duration::from_millis(100));
+        crate::parent_notify::notify_parent_for_run(&pack.store, &pack.dir, "child").unwrap();
+        assert!(pack.inbox("lead").is_empty(), "{:?}", pack.inbox("lead"));
+
+        let again = stop("child").expect("one that has ended");
+        assert!(again.contains("cancelled"), "{again}");
+    }
+
+    /// The answers of an API model that says these one after the other.
+    fn says(texts: &[&str]) -> (String, thread::JoinHandle<Vec<String>>) {
+        let answer = |text: &&str| {
+            let message = serde_json::json!({ "message": { "content": text } });
+            (200, serde_json::json!({ "choices": [message] }).to_string())
+        };
+        crate::native::tests::server(texts.iter().map(answer).collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_of_alpha_runs_with_the_models_of_its_steps_and_reports_once() {
+        let name =
+            "server::tests::a_workflow_of_alpha_runs_with_the_models_of_its_steps_and_reports_once";
+        let Some(_home) = crate::test_home::enter(name) else {
+            return;
+        };
+        let pack = Pack::new();
+        let (address, asked) = says(&["first idea", "the verdict", "first again", "last word"]);
+        let endpoint = |id: &str, model: &str| {
+            let endpoint = crate::store::endpoints::Endpoint {
+                id: id.to_owned(),
+                base_url: format!("{address}/v1"),
+                model: model.to_owned(),
+            };
+            pack.store.save_endpoint(&endpoint).expect("endpoint");
+            endpoint.route()
+        };
+        let of_step = endpoint("one", "step-model");
+        let scout = RoleModelConfig {
+            provider: Some(ProviderId::OPENAI),
+            model: Some(endpoint("two", "role-model")),
+            effort: None,
+        };
+        save_persisted_role_overrides(&pack.dir, &HashMap::from([("scout".to_owned(), scout)]))
+            .expect("routing");
+        let folder = pack.dir.join(".dingo/workflows");
+        fs::create_dir_all(&folder).expect("mkdir");
+        let file = format!(
+            r#"
+            name = "duo"
+            description = "An idea and a verdict"
+            [[steps]]
+            id = "idea"
+            role = "scout"
+            prompt_template = "{{task}}"
+            model = "{of_step}"
+            [[steps]]
+            id = "verdict"
+            role = "scout"
+            prompt_template = "{{prev_outputs}}"
+            depends_on = ["idea"]
+            "#
+        );
+        fs::write(folder.join("duo.toml"), file).expect("workflow");
+
+        let start = || -> serde_json::Value {
+            let input = serde_json::json!({ "name": "duo", "task": "Rank them" });
+            let answer = pack.call("run_workflow", input).expect("start");
+            serde_json::from_str(&answer).expect("JSON")
+        };
+        let started = start();
+        assert_eq!(started["steps"][0]["model"], of_step.as_str());
+        assert!(started["next"].as_str().unwrap().contains("wait_subagent"));
+        let id = started["workflow_run_id"].clone();
+        let input = serde_json::json!({ "run_id": id, "timeout_secs": 30 });
+        let ended = pack.call("wait_subagent", input).expect("wait");
+        assert!(
+            ended.contains("completed") && ended.contains("the verdict"),
+            "{ended}"
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !pack
+                .inbox("lead")
+                .iter()
+                .any(|message| message.wake_on_restart),
+            "a result that was waited for starts no other turn: {:?}",
+            pack.inbox("lead")
+        );
+
+        let id = start()["workflow_run_id"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let has_ended = |message: &crate::inbox::InboxMessage| message.id.ends_with(&id);
+        while !pack.inbox("lead").iter().any(has_ended) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let told = pack.inbox("lead");
+        assert_eq!(told.len(), 1, "one notice, not one per step: {told:?}");
+        assert!(told[0].body.contains("last word"), "{}", told[0].body);
+
+        let models: Vec<_> = asked
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                body["model"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            models,
+            ["step-model", "role-model", "step-model", "role-model"]
+        );
+        // A step that has ended is not woken by the next one, which would ask the model again.
+        thread::sleep(Duration::from_millis(300));
+        let runs = pack.store.list_runs(100).expect("runs");
+        for step in runs.iter().filter(|run| run.role_name == "scout") {
+            assert_eq!(step.status, RunStatus::Completed, "{step:?}");
+            assert!(pack.inbox(&step.id).is_empty(), "{}", step.id);
+        }
     }
 
     /// A project under `home` with an approved every-minute job, and its data directory

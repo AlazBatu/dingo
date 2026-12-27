@@ -47,8 +47,8 @@ use crate::server::{is_daemon_running, socket_path, ClientRequest, ServerMessage
 use crate::skills::{discover_skills, load_skill};
 use crate::store::{MemoryKind, RunRecord, SqliteStore, TodoItem, TodoStatus};
 use crate::workflows::{
-    create_workflow, discover_workflows, execute_workflow_direct, execute_workflow_with_runner,
-    load_workflow, WorkflowSpec, WorkflowStep,
+    create_workflow, discover_workflows, execute_workflow_direct, load_workflow_snapshot_by_id,
+    preflight_workflow_live, WorkflowSpec, WorkflowStep,
 };
 use crate::workspace::{diff_worktree_branch, MergePolicy};
 
@@ -836,6 +836,8 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "start_session" => tool_start_session(input),
             "read_subagent" => tool_read_subagent(input),
             "wait_subagent" => tool_wait_subagent(input),
+            "message_subagent" => tool_message_subagent(input),
+            "stop_subagent" => tool_stop_subagent(input),
             name if crate::store::board::TOOLS.contains(&name) => tool_board(name, input),
             name if crate::store::decisions::TOOLS.contains(&name) => tool_decision(name, input),
             "list_bots" => tool_list_bots(),
@@ -2170,8 +2172,12 @@ impl ChosenRouting {
 }
 
 /// The CLI that runs a model with this name. `provider/model` is how OpenCode writes them.
-fn vendor_of(model: &str) -> Option<ProviderId> {
+pub(crate) fn vendor_of(model: &str) -> Option<ProviderId> {
     let model = model.to_ascii_lowercase();
+    // The saved address of a compatible service.
+    if model.starts_with('@') {
+        return Some(ProviderId::OPENAI);
+    }
     if model.contains('/') {
         return Some(ProviderId::OPENCODE);
     }
@@ -2717,6 +2723,129 @@ fn tool_read_subagent(input: &Value) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+pub(crate) const MESSAGE_SUBAGENT: &str = "Write to a subagent of yours while it works: a correction, a new fact, a narrower goal. It hears it after its present step and goes on. One that has ended does not hear you.";
+pub(crate) const STOP_SUBAGENT: &str = "Stop a subagent of yours that works on the wrong thing or is no longer needed, and get its state. What it changed so far stays. You get no other notice of its end.";
+
+/// The subagent that `run_id` names, when the present run started it or one above it.
+fn own_subagent(input: &Value) -> Result<(ToolRunContext, SqliteStore, RunRecord), String> {
+    let wanted = get_str(input, "run_id")?.trim();
+    let ctx = current_run_context().ok_or("only an agent has subagents")?;
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(wanted)
+        .map_err(|e| e.to_string())?;
+    let mut above = run.as_ref().and_then(|run| run.parent_run_id.clone());
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = above.filter(|id| seen.insert(id.clone())) {
+        if id == ctx.run_id {
+            if let Some(run) = run {
+                return Ok((ctx, store, run));
+            }
+            break;
+        }
+        let next = store.get_run(&id).map_err(|e| e.to_string())?;
+        above = next.and_then(|run| run.parent_run_id);
+    }
+    Err(format!(
+        "'{wanted}' is not a subagent of this session. read_subagent lists yours."
+    ))
+}
+
+fn tool_message_subagent(input: &Value) -> Result<String, String> {
+    let message = get_str(input, "message")?.trim();
+    if message.is_empty() {
+        return Err("the message is empty".to_owned());
+    }
+    let (ctx, _, run) = own_subagent(input)?;
+    if crate::parent_notify::is_child_completion_status(run.status) {
+        return Err(format!(
+            "it does not work any more, its state is {}. Give what is left to do to a new one with spawn_subagent.",
+            run.status.as_str()
+        ));
+    }
+    crate::inbox::enqueue_message(
+        &ctx.data_dir,
+        &run.id,
+        &format!("{}{}", crate::inbox::FROM_LEAD, Uuid::new_v4()),
+        crate::inbox::DeliveryLane::Steer,
+        &format!("From the agent that gave you this task:\n{message}"),
+        true,
+        crate::store::now_ms(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({"run_id": run.id, "status": run.status.as_str(), "sent": true}).to_string())
+}
+
+fn tool_stop_subagent(input: &Value) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if let Some((ctx, run_id)) = own_workflow(get_str(input, "run_id")?.trim()) {
+        let stop = ClientRequest::Cancel {
+            run_id: run_id.clone(),
+        };
+        // One that has ended is not active, and its result says so.
+        let _ = tell_daemon(&ctx.data_dir, stop);
+        return wait_for_workflow(&ctx, &run_id, Some(deadline));
+    }
+    let (ctx, store, run) = own_subagent(input)?;
+    let present = || match store.get_run(&run.id) {
+        Ok(Some(run)) => Ok(run),
+        Ok(None) => Err(format!("run '{}' is gone", run.id)),
+        Err(err) => Err(err.to_string()),
+    };
+    let ended = |run: &RunRecord| crate::parent_notify::is_child_completion_status(run.status);
+    let stop = ClientRequest::Cancel {
+        run_id: run.id.clone(),
+    };
+    let asked = tell_daemon(&ctx.data_dir, stop);
+    let mut now = present()?;
+    if !ended(&now) {
+        asked?;
+    }
+    // The answer says how it ended. A notice about that would only start another turn.
+    if now.parent_run_id.as_deref() == Some(ctx.run_id.as_str()) {
+        let child = std::slice::from_ref(&now.id);
+        let _ = crate::inbox::expect_no_notice(&ctx.data_dir, &ctx.run_id, child);
+    }
+    while !ended(&now) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        now = present()?;
+    }
+    serde_json::to_string_pretty(&format_run_inspection(&now)).map_err(|e| e.to_string())
+}
+
+/// Sends a request that the daemon answers only when it refuses. It works off a connection in
+/// order, so the answer to the ping means that the request went through.
+fn tell_daemon(data_dir: &Path, request: ClientRequest) -> Result<(), String> {
+    let sock = socket_path(data_dir);
+    let mut stream = LocalStream::connect(&sock)
+        .map_err(|e| format!("cannot connect to daemon at {}: {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let (req_id, ping_id) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    for (id, request) in [(&req_id, request), (&ping_id, ClientRequest::Ping)] {
+        let envelope = crate::server::ClientEnvelope {
+            req_id: Some(id.clone()),
+            protocol_version: Some(crate::server::PROTOCOL_VERSION),
+            request,
+        };
+        let line = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+        writeln!(stream, "{line}").map_err(|e| format!("cannot write to daemon: {e}"))?;
+    }
+    for line in BufReader::new(stream).lines() {
+        let line = line.map_err(|e| format!("daemon read error: {e}"))?;
+        let Ok(answer) = serde_json::from_str::<crate::server::ServerEnvelope>(line.trim()) else {
+            continue;
+        };
+        match answer.message {
+            ServerMessage::Error { message } if answer.req_id.as_ref() == Some(&req_id) => {
+                return Err(message);
+            }
+            ServerMessage::Pong if answer.req_id.as_ref() == Some(&ping_id) => return Ok(()),
+            _ => {}
+        }
+    }
+    Err("daemon closed the connection".to_owned())
+}
+
 fn tool_board(name: &str, input: &Value) -> Result<String, String> {
     let ctx = current_run_context().ok_or("missing run context")?;
     let bot = ctx
@@ -3073,6 +3202,9 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
     let data_dir = resolve_data_dir_for_tool()?;
     let db_path = data_dir.join("state.db");
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    if let Some((ctx, id)) = own_workflow(run_id) {
+        return wait_for_workflow(&ctx, &id, Some(deadline));
+    }
 
     loop {
         if is_run_cancelled() {
@@ -3828,42 +3960,92 @@ fn tool_run_workflow(working_dir: &Path, input: &Value) -> Result<String, String
         .unwrap_or_else(|| cfg.default_workflow_name())
         .to_owned();
 
-    let result = if is_daemon_running(&data_dir) {
-        let spec = load_workflow(&project_root, &wf_name)
-            .ok_or_else(|| format!("workflow '{wf_name}' was not found"))?;
-        execute_workflow_with_runner(&spec, task, parent_run_id, &|step, prompt, step_parent| {
-            let raw = spawn_via_daemon(
-                &data_dir,
-                &project_root,
-                step_parent,
-                step.role.clone(),
-                prompt,
-                ChosenRouting {
-                    provider: step.provider,
-                    ..Default::default()
-                },
-                step.no_review,
-                step.isolated,
-                true,
-            )?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            let child_id = val
-                .get("child_run_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "daemon did not return child_run_id".to_owned())?;
-            let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-            store
-                .get_run(child_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("child run '{child_id}' missing from store"))
-        })
-        .map_err(|e| e.to_string())?
-    } else {
-        execute_workflow_direct(&project_root, &data_dir, &wf_name, task, parent_run_id)
-            .map_err(|e| e.to_string())?
+    let Some(ctx) = ctx.filter(|_| is_daemon_running(&data_dir)) else {
+        let result =
+            execute_workflow_direct(&project_root, &data_dir, &wf_name, task, parent_run_id)
+                .map_err(|e| e.to_string())?;
+        return serde_json::to_string_pretty(&result).map_err(|e| e.to_string());
     };
+    let plan = preflight_workflow_live(&project_root, &data_dir, Some(&wf_name))
+        .map_err(|e| e.to_string())?;
+    if !plan.runnable {
+        return Err(format!(
+            "no step of '{wf_name}' can run. {}",
+            plan.warnings.join(" ")
+        ));
+    }
+    let start = ClientRequest::RunWorkflow {
+        project_root,
+        workflow_name: Some(wf_name),
+        task: task.to_owned(),
+        parent_run_id,
+    };
+    tell_daemon(&data_dir, start)?;
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let started = store
+        .find_workflow_run_for_session(&ctx.run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("the workflow is not on record")?;
+    if input["wait"] != false {
+        return wait_for_workflow(&ctx, &started.id, None);
+    }
+    let seats: Vec<Value> = plan
+        .seats
+        .iter()
+        .map(|seat| {
+            json!({
+                "step": seat.step_id,
+                "provider": seat.provider.name(),
+                "model": seat.model,
+                "warning": seat.warning,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "workflow_run_id": started.id,
+        "workflow": plan.workflow_name,
+        "status": started.status,
+        "steps": seats,
+    })
+    .to_string())
+}
 
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
+/// A workflow that the present run started.
+fn own_workflow(id: &str) -> Option<(ToolRunContext, String)> {
+    let ctx = current_run_context()?;
+    let workflow = load_workflow_snapshot_by_id(&ctx.data_dir, id)?;
+    (workflow.parent_run_id.as_ref() == Some(&ctx.run_id)).then_some((ctx, workflow.id))
+}
+
+/// Waits for the end of a workflow and returns its result, which then comes in no notice.
+fn wait_for_workflow(
+    ctx: &ToolRunContext,
+    id: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    loop {
+        if is_run_cancelled() {
+            return Err("run cancelled by user".to_owned());
+        }
+        let workflow = load_workflow_snapshot_by_id(&ctx.data_dir, id)
+            .ok_or_else(|| format!("workflow '{id}' is gone"))?;
+        let works = workflow.status == "running";
+        if works && deadline.map_or(true, |deadline| Instant::now() < deadline) {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if !works {
+            let ended = [workflow.id.clone()];
+            let _ = crate::inbox::expect_no_notice(&ctx.data_dir, &ctx.run_id, &ended);
+        }
+        return Ok(json!({
+            "timed_out": works,
+            "status": workflow.status,
+            "result": crate::parent_notify::describe_workflow(&store, &workflow),
+        })
+        .to_string());
+    }
 }
 
 fn resolve_todo_session_target() -> Result<(SqliteStore, String), String> {
@@ -4449,6 +4631,29 @@ pub fn tool_schemas() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "message_subagent",
+            "description": MESSAGE_SUBAGENT,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Child run ID or unique prefix." },
+                    "message": { "type": "string" }
+                },
+                "required": ["run_id", "message"],
+            }
+        }),
+        json!({
+            "name": "stop_subagent",
+            "description": STOP_SUBAGENT,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Child run ID or unique prefix." }
+                },
+                "required": ["run_id"],
+            }
+        }),
+        json!({
             "name": "mcp_list_tools",
             "description": "Search or list tools exposed by configured MCP servers. Supports deferred discovery: when full schemas exceed the token budget, returns compact summaries until narrowed by query or server.",
             "input_schema": {
@@ -4554,7 +4759,7 @@ pub fn tool_schemas() -> Vec<Value> {
                     "scope": { "type": "string", "description": "'project' (default) or 'global'." },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional provider backend, optional no_review (default true), optional isolated (default false).",
+                        "description": "Ordered DAG steps with id, role, prompt_template (may use {task}, {dep.<id>}, {prev_outputs}), optional depends_on array, optional provider backend, optional model that goes before the one of the role, optional no_review (default true), optional isolated (default false).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -4563,6 +4768,7 @@ pub fn tool_schemas() -> Vec<Value> {
                                 "prompt_template": { "type": "string" },
                                 "depends_on": { "type": "array", "items": { "type": "string" } },
                                 "provider": { "type": "string" },
+                                "model": { "type": "string" },
                                 "no_review": { "type": "boolean" },
                                 "isolated": { "type": "boolean" }
                             },

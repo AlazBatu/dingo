@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::adapter::AgentEvent;
 use crate::engine::RunStatus;
 use crate::inbox::{enqueue_message_with_status, DeliveryLane, InboxMessage};
-use crate::store::{now_ms, RunRecord, SqliteStore};
+use crate::store::{now_ms, RunRecord, SqliteStore, WorkflowRunSnapshot};
 
 /// Maximum characters of child summary/error copied into a parent notice.
 const MAX_DETAIL_CHARS: usize = 1200;
@@ -108,7 +108,17 @@ pub fn notify_parent_of_child_terminal(
         .get_run(parent_id)
         .map_err(|err| io::Error::other(format!("load parent run '{parent_id}': {err}")))?
         .is_some();
-    if !parent_exists {
+    // The workflow itself hands the result of a step to the next one. A step that has ended
+    // must not go on because of it.
+    let is_ended_step = store
+        .find_workflow_run_for_session(parent_id)
+        .is_ok_and(|workflow| {
+            workflow.is_some_and(|workflow| {
+                let mut steps = workflow.steps.iter();
+                steps.any(|step| step.run_id.as_deref() == Some(parent_id))
+            })
+        });
+    if !parent_exists || is_ended_step {
         return Ok(None);
     }
 
@@ -140,6 +150,69 @@ pub fn notify_parent_of_child_terminal(
         .map_err(|err| io::Error::other(format!("append parent event for '{parent_id}': {err}")))?;
 
     Ok(Some(message))
+}
+
+/// How a workflow stands: its steps, and what the last ones said.
+pub(crate) fn describe_workflow(store: &SqliteStore, workflow: &WorkflowRunSnapshot) -> String {
+    const MAX_RESULT_CHARS: usize = 8000;
+    let mut text = format!(
+        "Workflow {} ({}): {}.",
+        workflow.workflow_name, workflow.id, workflow.status
+    );
+    for step in &workflow.steps {
+        let role = crate::role_display_name(&step.role);
+        text.push_str(&format!("\n- {} ({role}): {}", step.step_id, step.status));
+        if let Some(run) = &step.run_id {
+            text.push_str(&format!(", run {run}"));
+        }
+        if let Some(error) = step.error.as_deref().map(str::trim) {
+            text.push_str(&format!(", {}", truncate_chars(error, MAX_DETAIL_CHARS)));
+        }
+    }
+    let is_last = |id: &String| {
+        let mut others = workflow.steps.iter();
+        !others.any(|step| step.depends_on.contains(id))
+    };
+    for step in workflow.steps.iter().filter(|step| is_last(&step.step_id)) {
+        let run = step.run_id.as_deref();
+        let run = run.and_then(|id| store.get_run(id).ok().flatten());
+        if let Some(said) = run.and_then(|run| run.summary) {
+            let said = truncate_chars(said.trim(), MAX_RESULT_CHARS);
+            text.push_str(&format!("\n\nResult of {}:\n{said}", step.step_id));
+        }
+    }
+    text
+}
+
+/// Tells the run that started a workflow how it ended, in one notice instead of one per step.
+/// Whoever stopped it knows, so that does not wake the run.
+pub(crate) fn notify_parent_of_workflow_end(
+    store: &SqliteStore,
+    data_dir: &Path,
+    workflow: &WorkflowRunSnapshot,
+) -> io::Result<()> {
+    let Some(parent) = workflow.parent_run_id.as_deref() else {
+        return Ok(());
+    };
+    let steps: Vec<String> = workflow
+        .steps
+        .iter()
+        .filter_map(|step| step.run_id.clone())
+        .collect();
+    crate::inbox::acknowledge_child_completions(data_dir, parent, &steps)?;
+    enqueue_message_with_status(
+        data_dir,
+        parent,
+        &child_completion_message_id(&workflow.id),
+        DeliveryLane::Steer,
+        &format!(
+            "[workflow notification] {}\n\nContinue the task with this result. read_run_logs shows what a step did.",
+            describe_workflow(store, workflow)
+        ),
+        workflow.status != "cancelled",
+        now_ms(),
+    )
+    .map(drop)
 }
 
 /// Loads `run_id` from `store` and notifies its parent if it is terminal.
