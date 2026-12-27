@@ -2333,6 +2333,7 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
                     ),
                     "prompt": run.prompt,
                     "end": run.end.as_ref().map(|end| end.to_json()),
+                    "waits_until_ms": run.waits_until_ms,
                 })
             })
             .collect();
@@ -2378,6 +2379,13 @@ fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<Exi
         );
         if let Some(end) = &run.end {
             println!("{:<10} {}", "", end_line(end));
+        }
+        if let Some(until) = run.waits_until_ms {
+            println!(
+                "{:<10} waits until {}",
+                "",
+                dingo_core::clock::iso8601_at(until)
+            );
         }
     }
 
@@ -7310,6 +7318,7 @@ mod tests {
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,
@@ -7479,6 +7488,7 @@ mod tests {
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             summary: None,

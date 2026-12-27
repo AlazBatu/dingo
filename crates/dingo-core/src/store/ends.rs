@@ -1,4 +1,5 @@
-//! Why the last turn of a run broke off. A run that finished its work has no such record.
+//! Why the last turn of a run broke off, and which runs go on by themselves after that. A run that
+//! finished its work has no such record.
 use super::*;
 
 pub(super) const COLUMNS: [&str; 8] = [
@@ -13,6 +14,13 @@ pub(super) const COLUMNS: [&str; 8] = [
     "resumes INTEGER NOT NULL DEFAULT 0",
     "waits_until_ms INTEGER",
 ];
+
+/// How often Dingo lets a run go on by itself before it finishes something or the user writes. The
+/// run may be what stops Dingo.
+pub(crate) const MAX_RESUMES: u32 = 3;
+
+/// Codex names the minute of a reset only, and a clock can be a little ahead.
+const AFTER_THE_RESET_MS: i64 = 60_000;
 
 /// Who ended a turn before the agent was done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,19 +153,29 @@ pub(super) fn follow_status(
     status: RunStatus,
     error: Option<&str>,
 ) -> Result<(), StoreError> {
+    if status != RunStatus::Waiting {
+        conn.execute(
+            "UPDATE runs SET waits_until_ms = NULL WHERE id = ?1 AND waits_until_ms IS NOT NULL",
+            [run_id],
+        )?;
+    }
     match status {
         RunStatus::Failed | RunStatus::Cancelled => {
             let error = error
                 .filter(|_| status == RunStatus::Failed)
                 .and_then(last_lines);
             conn.execute(
-                "UPDATE runs SET ended_at_ms = ?2, last_error = COALESCE(last_error, ?3),
+                "UPDATE runs SET ended_at_ms = COALESCE(ended_at_ms, ?2), last_error = COALESCE(last_error, ?3),
                     stopped_by = COALESCE(stopped_by, 'unknown') WHERE id = ?1",
                 params![run_id, now_ms(), error],
             )?;
         }
         // Somebody can stop a turn before it says that it runs.
-        RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing => {
+        RunStatus::Waiting
+        | RunStatus::Queued
+        | RunStatus::Running
+        | RunStatus::Verifying
+        | RunStatus::Reviewing => {
             conn.execute(
                 "UPDATE runs SET ended_at_ms = NULL, exit_code = NULL, signal = NULL,
                     last_error = NULL, stopped_by = NULL
@@ -196,6 +214,73 @@ impl SqliteStore {
             params![run_id, by.as_str()],
         )?;
         Ok(())
+    }
+
+    /// Notes at the start of a turn whether the daemon leads it.
+    pub(crate) fn note_turn(&self, run_id: &str, by_daemon: bool) -> Result<(), StoreError> {
+        self.lock_conn()?.execute(
+            "UPDATE runs SET led_by_daemon = ?2 WHERE id = ?1",
+            params![run_id, by_daemon],
+        )?;
+        Ok(())
+    }
+
+    /// Lets a run whose turn broke off go on by itself at `until_ms`. `false` when it may not: the
+    /// daemon did not lead it, somebody stopped it, or it did so too often.
+    pub(crate) fn wait_until(
+        &self,
+        run_id: &str,
+        until_ms: i64,
+        error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock_conn()?.execute(
+            "UPDATE runs SET status = 'waiting', waits_until_ms = ?2, error = ?3, updated_at_ms = ?4,
+                resumes = resumes + 1, ended_at_ms = NULL, exit_code = NULL, signal = NULL,
+                last_error = NULL, stopped_by = NULL
+             WHERE id = ?1 AND led_by_daemon AND resumes < ?5
+               AND status IN ('running', 'verifying', 'reviewing', 'failed')
+               AND COALESCE(stopped_by, '') NOT IN ('user', 'alpha')",
+            params![run_id, until_ms, error, now_ms(), MAX_RESUMES],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Whether the daemon led the last turn of the run, and how often it went on by itself.
+    pub(crate) fn resumes(&self, run_id: &str) -> Result<(bool, u32), StoreError> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT led_by_daemon, resumes FROM runs WHERE id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    pub(crate) fn forget_resumes(&self, run_id: &str) -> Result<(), StoreError> {
+        self.lock_conn()?
+            .execute("UPDATE runs SET resumes = 0 WHERE id = ?1", [run_id])?;
+        Ok(())
+    }
+
+    /// The runs whose time to go on has come.
+    pub(crate) fn runs_to_resume(&self, now: i64) -> Result<Vec<RunRecord>, StoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE status = 'waiting'
+               AND waits_until_ms <= ?1 - CASE WHEN error IS NULL THEN 0 ELSE ?2 END
+             ORDER BY waits_until_ms"
+        ))?;
+        let runs = stmt.query_map([now, AFTER_THE_RESET_MS], map_run_row)?;
+        Ok(runs.collect::<Result<_, _>>()?)
+    }
+
+    /// Stops a run that waits. `false` when it does not wait.
+    pub fn stop_waiting(&self, run_id: &str, by: StoppedBy) -> Result<bool, StoreError> {
+        let changed = self.lock_conn()?.execute(
+            "UPDATE runs SET status = 'cancelled', error = 'cancelled by user', stopped_by = ?2,
+                ended_at_ms = ?3, updated_at_ms = ?3, waits_until_ms = NULL
+             WHERE id = ?1 AND status = 'waiting'",
+            params![run_id, by.as_str(), now_ms()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Remembers how the agent of a run ended, just before the run takes its final status.

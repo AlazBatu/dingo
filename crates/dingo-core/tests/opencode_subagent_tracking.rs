@@ -55,6 +55,7 @@ fn make_run(
         compacted_context: None,
         context_used: None,
         end: None,
+        waits_until_ms: None,
         created_at_ms: 1_700_000_000_000,
         updated_at_ms: 1_700_000_000_000,
         summary: None,

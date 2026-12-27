@@ -2719,6 +2719,7 @@ fn run_json(run: &RunRecord) -> serde_json::Value {
         "summary": run.summary,
         "error": run.error,
         "end": run.end.as_ref().map(|end| end.to_json()),
+        "waits_until_ms": run.waits_until_ms,
     })
 }
 
@@ -7080,6 +7081,7 @@ mod tests {
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,
