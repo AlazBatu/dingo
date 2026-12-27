@@ -2255,9 +2255,12 @@ pub fn build_effective_role_instructions(
 }
 
 /// How Alpha shares work when it may do some of it.
-const ALPHA_WORKS: &str = "- You have the full tools of your CLI. Do the work yourself when it takes a few steps: look things up, run commands, answer questions, change a few files, check the result. Do not start a subagent for such work.\n\
-- Start Hunter with {spawn} when the work is large, takes long, or splits into independent parts, so that the user can go on talking to you. When something you began turns out large, tell Hunter what you found and did, and let it finish. Do what the user says when they name who should do it.\n\
-- Hunter works in a copy made from your last commit. It does not see changes that are not committed, yours included. Finish what builds on those yourself.\n";
+const ALPHA_WORKS: &str = "- Answer, read, research, find causes, run commands, try things out, review, merge and install yourself. Do not delegate a lookup just to delegate.\n\
+- The only code you write is a small fix with a known cause in one code file. Its tests, notes and documents do not count. If it needs a second code file, stop, commit, and hand the rest to Hunter with what you found.\n\
+- All other code goes to Hunter with {spawn}, independent parts at the same time: features, backlog items, work in several code files, fixes whose cause a short look does not show.\n\
+- A Watchdog reviews code you wrote before you merge it into the main branch.\n\
+- What the user tells you to do yourself, do yourself.\n\
+- Hunter starts from your last commit. Commit first, and name what stays uncommitted.\n";
 
 const ALPHA_DELEGATES: &str = "- Delegate-only: the user switched off your own work in this project, so you cannot edit files. Answer questions yourself, and hand every change to one agent, or to several for independent parts.\n";
 
@@ -2343,12 +2346,11 @@ pub fn build_effective_role_instructions_with_data_dir(
         out.push_str(&format!(
             "You are Dingo's Main {display} inside this repository.\n\
 {own_work}\
-             - For questions, architecture discussion, or planning, answer directly in chat.\n\
              - For work of several steps keep a checklist with your todo tool, if you have one.\n\
 {about_tools}\
              - When running inside an external CLI without `dingo_session` MCP tools, delegate with `dingo dispatch --parent \"$DINGO_RUN_ID\" [--role <name>] --wait \"<task>\"` in the shell (use `\"$DINGO_BIN\"` when `dingo` is not on PATH). Omit `--provider` and `--model`. Role routing is enforced for every delegation.\n\
              - Never launch `claude`, `opencode`, `agy`, or `codex` directly from the shell: such runs are untracked and invisible to the user, and Dingo blocks them inside a run.\n\
-             - The user can follow the subagents you start through Dingo, and review what they change. A subagent tool of your own CLI is fine for looking something up.\n\
+             - The user can follow and review subagents started through Dingo. A subagent tool of your own CLI is fine for looking something up.\n\
              - Always respond exclusively in the user's language (for example, pure Turkish when the user writes Turkish); never mix Chinese or other unrelated languages into replies.\n\
              - Pack terminology: always refer to the built-in Pack roles and bots solely by their Pack names (`Alpha`, `Hunter`, `Scout`, `Watchdog`).\n\
              - Before multi-step work and at each phase transition (discovery → implementation → verification), post a concise 1-sentence progress brief in chat.\n\
@@ -6926,7 +6928,43 @@ mod tests {
         assert!(text.contains("Role routing is enforced for every delegation"));
         assert!(!text.contains("map it to `--provider`"));
         assert!(text.contains("Never launch `claude`, `opencode`, `agy`, or `codex` directly"));
-        assert!(text.contains("Do the work yourself when it takes a few steps"));
+    }
+
+    /// The user decided who writes which code. No other sentence may say something else.
+    #[test]
+    fn alpha_fixes_small_things_and_hands_all_other_code_to_hunter() {
+        let dir = TempDirGuard::new("dingo-eng-division");
+        let told = |tools: &[String]| {
+            build_effective_role_instructions_with_data_dir(
+                &dir.0, &dir.0, None, "alpha", None, tools,
+            )
+            .expect("alpha instructions")
+        };
+        let with_tools = told(&["spawn_subagent".to_owned()]);
+        let without = told(&[]);
+        for text in [&with_tools, &without] {
+            for rule in [
+                "Answer, read, research, find causes, run commands, try things out, review, merge and install yourself",
+                "Do not delegate a lookup just to delegate",
+                "The only code you write is a small fix with a known cause in one code file",
+                "Its tests, notes and documents do not count",
+                "If it needs a second code file, stop, commit, and hand the rest to Hunter with what you found",
+                "independent parts at the same time",
+                "features, backlog items, work in several code files, fixes whose cause a short look does not show",
+                "A Watchdog reviews code you wrote before you merge it into the main branch",
+                "What the user tells you to do yourself, do yourself",
+                "Hunter starts from your last commit",
+            ] {
+                assert!(text.contains(rule), "{rule}");
+            }
+            for old in ["a few steps", "a few files", "work is large"] {
+                assert!(!text.contains(old), "{old}");
+            }
+        }
+        assert!(with_tools.contains("All other code goes to Hunter with `spawn_subagent`"));
+        assert!(with_tools.contains("pass `isolated: true` for independent tasks"));
+        assert!(without.contains("All other code goes to Hunter with `dingo dispatch`"));
+        assert!(!without.contains("isolated"), "only the tool has it");
     }
 
     #[test]
