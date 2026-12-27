@@ -136,6 +136,68 @@ fn a_column_without_a_rule_is_hidden_and_reported() {
 }
 
 #[test]
+fn a_name_from_a_column_without_a_rule_is_known_in_later_runs() {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", "Bölge Sorumlusu\nMehmet Kaya\n");
+    desk.mask();
+    std::fs::remove_file(desk.path("real/a.csv")).unwrap();
+    desk.write("real/b.txt", "Mehmet Kaya'nın notu");
+    desk.mask();
+    let note = desk.text("masked/b.txt");
+    assert_eq!(holds(note.as_bytes(), &["Mehmet", "Kaya"]), None, "{note}");
+
+    // A rule for the column shows its heading again, but not the name in it.
+    let rules = RULES.replace("\"Adet\"", "\"Bölge Sorumlusu\" = \"keep\"\n\"Adet\"");
+    desk.write("rules.toml", rules);
+    desk.write("real/a.csv", "Bölge Sorumlusu\nMehmet Kaya\n");
+    desk.mask();
+    let table = desk.text("masked/a.csv");
+    assert!(table.starts_with("Bölge Sorumlusu\nDeğer_"), "{table}");
+}
+
+#[test]
+fn the_key_never_gets_into_a_copy() {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.txt", "iş");
+    desk.write_private("real/key.txt", common::KEY);
+    let run = |command: &str, from: &str| {
+        let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_dingo-mask"));
+        run.args([
+            command,
+            from,
+            "out",
+            "--vault",
+            "safe/vault",
+            "--rules",
+            "rules.toml",
+        ]);
+        run.args(["--key-file", "real/key.txt"]);
+        run.current_dir(desk.path("")).output().unwrap()
+    };
+    for command in ["mask", "unmask"] {
+        let said = printed(&run(command, "real"), 1);
+        assert!(
+            said.contains("the key file is inside one of the folders"),
+            "{said}"
+        );
+        assert!(!desk.path("out").exists());
+    }
+    // A copy of the key that nobody named.
+    desk.write(
+        "real/kopya.md",
+        format!("anahtar: {}\n", common::KEY.to_uppercase()),
+    );
+    desk.write("real/kopya.csv", format!("Not\n{}\n", common::KEY));
+    let said = printed(&desk.run(&["mask", "real", "masked"]), 3);
+    assert_eq!(
+        said.matches("it holds the key of the vault").count(),
+        3,
+        "{said}"
+    );
+    assert_eq!(desk.files("masked"), ["a.txt"]);
+}
+
+#[test]
 fn pseudonyms_stay_the_same_across_runs_and_capitals() {
     let desk = Desk::new(RULES);
     desk.write("real/a.csv", "Yetkili\nİpek Işık\n");

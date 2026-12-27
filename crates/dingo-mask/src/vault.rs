@@ -72,6 +72,7 @@ pub struct Vault {
     path: PathBuf,
     id: [u8; ID_BYTES],
     key: Key,
+    key_file: Option<PathBuf>,
     contents: Contents,
     by_value: HashMap<String, usize>,
     by_name: HashMap<(String, String), usize>,
@@ -108,6 +109,7 @@ impl Vault {
             entries: Vec::new(),
         };
         let mut vault = Self::new(path, id, key, contents, Some(lock));
+        vault.key_file = keys.file();
         vault.changed = true;
         vault.save().inspect_err(|_| keys.discard(&to_hex(&id)))?;
         Ok(vault)
@@ -153,7 +155,9 @@ impl Vault {
         if Factor::from_stored(contents.factor).is_none() {
             return Err(Error::VaultClosed);
         }
-        Ok(Self::new(path, id, key, contents, lock))
+        let mut vault = Self::new(path, id, key, contents, lock);
+        vault.key_file = keys.file();
+        Ok(vault)
     }
 
     fn new(
@@ -167,6 +171,7 @@ impl Vault {
             path: path.to_owned(),
             id,
             key,
+            key_file: None,
             by_value: HashMap::new(),
             by_name: HashMap::new(),
             per_label: HashMap::new(),
@@ -304,15 +309,29 @@ impl Vault {
         Factor::from_stored(self.contents.factor).expect("it was checked when the vault was opened")
     }
 
-    /// A search for every value that has a name, and for those in `also`.
-    pub(crate) fn finder(&self, also: &HashSet<String>) -> Finder {
+    /// A search for the values in the vault, also those of earlier runs. `shown` are names of
+    /// columns and sheets that the rules name now. They do not count as long as nothing said that
+    /// they are more than a name.
+    pub(crate) fn finder(&self, shown: &HashSet<String>) -> Finder {
         let mut finder = Finder::default();
         for entry in &self.contents.entries {
-            if entry.named || also.contains(&fold::same_value_key(&entry.value)) {
+            let is_shown = || shown.contains(&fold::same_value_key(&entry.value));
+            if entry.named || is_distinct(&entry.value) && !is_shown() {
                 finder.add(&entry.value, &entry.label);
             }
         }
         finder
+    }
+
+    /// Whether the key is in `text`.
+    pub(crate) fn has_key_in(&self, text: &str) -> bool {
+        let key = self.key.to_hex();
+        let mut windows = text.as_bytes().windows(key.len());
+        windows.any(|part| part.eq_ignore_ascii_case(key.as_bytes()))
+    }
+
+    pub(crate) fn key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
     }
 
     pub fn status(&self) -> Status {
@@ -327,6 +346,13 @@ impl Vault {
         }
         Status { kinds, too_short }
     }
+}
+
+/// Whether a value that nothing named is worth a search. A single word such as "Evet" would make
+/// every text unreadable.
+fn is_distinct(value: &str) -> bool {
+    let is_number = value.bytes().all(|byte| byte.is_ascii_digit());
+    fold::words(value).len() > 1 || is_number && value.len() >= 5
 }
 
 fn cipher(key: &Key) -> Result<LessSafeKey> {

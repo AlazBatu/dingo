@@ -388,6 +388,12 @@ impl<'a, 'r> Book<'a, 'r> {
                     Some(What::Style) if xml.attr(at, "builtinId")?.is_some() => None,
                     Some(what) => Some(what),
                     None if is_fixed(attr) => None,
+                    None if attr.name == "typeface" => Some(What::Known),
+                    None if NAMING.contains(&attr.name.as_str())
+                        && !NAMED_BY_FORMAT.contains(&element) =>
+                    {
+                        Some(What::Unknown)
+                    }
                     None if part.starts_with("xl/pivotCache/")
                         && data::is_copy(element, &attr.name) =>
                     {
@@ -494,11 +500,13 @@ impl<'a, 'r> Book<'a, 'r> {
             What::Person => turn.whole(PERSON, text),
             What::Outside => turn.whole(LINK, text),
             What::Format if turn.masking() => hide_in_format(turn, text),
-            What::Text if turn.masking() && formula::is_generic(text) => None,
+            What::Text | What::Unknown if turn.masking() && formula::is_generic(text) => None,
             What::Unknown if turn.masking() => turn.whole(VALUE, text),
             What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Style if turn.masking() => turn.whole(VALUE, text),
-            What::Text | What::Style | What::Format | What::Unknown => turn.free(text),
+            What::Text | What::Style | What::Format | What::Unknown | What::Known => {
+                turn.free(text)
+            }
         })
     }
 }
@@ -531,6 +539,8 @@ enum What {
     Text,
     /// A place that is in no list.
     Unknown,
+    /// The name of a font. Other fonts have to keep theirs, so only known values are hidden.
+    Known,
 }
 
 /// Whether somebody could have written this text: the formats write numbers, True and False.
@@ -544,7 +554,7 @@ fn has_accents(text: &str) -> bool {
 }
 
 /// Attributes with words of the formats themselves, such as addresses of schemas and names of
-/// fonts.
+/// features.
 fn is_fixed(attr: &Attr) -> bool {
     let names = [
         "Type",
@@ -552,7 +562,6 @@ fn is_fixed(attr: &Attr) -> bool {
         "Ignorable",
         "Requires",
         "uri",
-        "typeface",
         "xmlns",
     ];
     attr.prefix == "xmlns" || names.contains(&attr.name.as_str())
@@ -565,6 +574,15 @@ fn leads_out(xml: &Xml<'_>, at: usize, target: &str) -> Result<bool, Refusal> {
 
 /// Attributes with content, by element. Several names are separated by spaces.
 const ATTRS: &[(&str, &str, What)] = &[
+    ("name", "val", What::Known),
+    ("rFont", "val", What::Known),
+    ("slicerStyles", "defaultSlicerStyle", What::Unknown),
+    ("timelineStyles", "defaultTimelineStyle", What::Unknown),
+    (
+        "tableStyles",
+        "defaultTableStyle defaultPivotStyle",
+        What::Unknown,
+    ),
     ("absPath", "url", What::Text),
     ("cNvPr", "name descr title", What::Text),
     ("cacheField", "name", What::Column),
@@ -625,6 +643,31 @@ const ATTRS: &[(&str, &str, What)] = &[
     ("worksheetSource", "name", What::Table),
     ("worksheetSource", "sheet", What::Sheet),
 ];
+
+/// Attributes that hold a name or a note in whatever element they stand.
+const NAMING: [&str; 18] = [
+    "alt",
+    "altText",
+    "altTextSummary",
+    "author",
+    "caption",
+    "comment",
+    "descr",
+    "description",
+    "displayName",
+    "label",
+    "macro",
+    "name",
+    "tag",
+    "title",
+    "tooltip",
+    "url",
+    "user",
+    "userName",
+];
+
+/// Elements whose `name` is a word of the format: points of shapes and kinds of metadata.
+const NAMED_BY_FORMAT: [&str; 4] = ["gd", "metadataType", "futureMetadata", "feature"];
 
 /// Elements with content.
 const TEXTS: &[(&str, What)] = &[
@@ -761,6 +804,9 @@ fn check(turn: &dyn Turn, part: &Part) -> Result<(), Refusal> {
     let Some(text) = part.text() else {
         return Ok(());
     };
+    if turn.has_key_in(text) {
+        return Err(crate::folder::holds_key());
+    }
     let xml = Xml::parse(text)?;
     let leak = || Refusal(format!("a real value is left in {}", part.name));
     for at in 0..xml.tokens.len() {

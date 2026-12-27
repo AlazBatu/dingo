@@ -55,6 +55,13 @@ pub enum KeySource {
 }
 
 impl KeySource {
+    pub(crate) fn file(&self) -> Option<PathBuf> {
+        match self {
+            Self::File(path) => Some(path.clone()),
+            Self::System | Self::Given(_) => None,
+        }
+    }
+
     pub(crate) fn load(&self, vault: &Path, id: &str) -> Result<Key> {
         match self {
             Self::System => Key::from_hex(&key_store::read(id)?),

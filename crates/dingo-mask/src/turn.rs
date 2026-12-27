@@ -55,14 +55,21 @@ pub(crate) trait Turn {
     fn whole(&mut self, label: &'static str, text: &str) -> Option<String>;
     /// Free text.
     fn free(&mut self, text: &str) -> Option<String>;
+    /// Notes that the user wrote this name into the rules, which shows it to the agent.
+    fn show(&mut self, _name: &str) {}
+    /// Whether the key of the vault is in `text`.
+    fn has_key_in(&self, _text: &str) -> bool {
+        false
+    }
     /// Whether masked `text` still has a real value in it. Numbers are not looked at.
     fn leaks(&self, text: &str) -> bool;
 }
 
 /// The heading of a column. One that a rule names is shown, unless it has something to hide.
 pub(crate) fn header(turn: &mut dyn Turn, has_rule: bool, text: &str) -> Option<String> {
-    if has_rule && turn.free(text).is_none() {
-        return None;
+    if has_rule {
+        turn.show(text);
+        turn.free(text)?;
     }
     turn.whole(crate::pseudonym::COLUMN, text)
 }
@@ -96,6 +103,8 @@ pub(crate) struct Masker<'a> {
     /// Values that nothing named: cells without a rule, titles, comments. They wait until all
     /// named ones have their label.
     unnamed: HashMap<String, (String, &'static str, Form)>,
+    /// Names of columns and sheets that the rules name.
+    shown: HashSet<String>,
     finder: Finder,
     pub counts: Counts,
 }
@@ -106,22 +115,17 @@ impl<'a> Masker<'a> {
             vault,
             learning: true,
             unnamed: HashMap::new(),
+            shown: HashSet::new(),
             finder: Finder::default(),
             counts: Counts::default(),
         }
     }
 
     pub fn finish_learning(&mut self) {
-        let mut searched = HashSet::new();
-        for (key, (value, label, form)) in std::mem::take(&mut self.unnamed) {
+        for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
             self.vault.pseudonym(&value, label, false, form);
-            // A single word such as "Evet" would make every text unreadable.
-            let words = fold::words(&value);
-            if words.len() > 1 || value.len() >= 5 && value.bytes().all(|b| b.is_ascii_digit()) {
-                searched.insert(key);
-            }
         }
-        self.finder = self.vault.finder(&searched);
+        self.finder = self.vault.finder(&self.shown);
         self.learning = false;
         self.counts = Counts::default();
     }
@@ -255,6 +259,16 @@ impl Turn for Masker<'_> {
             end = span.range.end;
         }
         (end > 0).then(|| turned + &text[end..])
+    }
+
+    fn show(&mut self, name: &str) {
+        if self.learning {
+            self.shown.insert(fold::same_value_key(name));
+        }
+    }
+
+    fn has_key_in(&self, text: &str) -> bool {
+        self.vault.has_key_in(text)
     }
 
     fn leaks(&self, text: &str) -> bool {
