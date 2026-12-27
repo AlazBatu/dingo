@@ -1,20 +1,85 @@
-//! Two ways to compare text: one that decides whether two spellings are the same value, and a
-//! looser one that only searches.
+//! Ways to compare text, from the strictest to the one that only searches.
 
 use std::ops::Range;
 
 use icu_normalizer::properties::{CanonicalDecompositionBorrowed, Decomposed};
 use icu_normalizer::ComposingNormalizerBorrowed;
 
-/// What two spellings of one value share: the outer spaces, the capitals and the way accents are
-/// stored do not count. `I` belongs to `ı` and `İ` to `i`, as in Turkish, so a name written in
-/// English capitals counts as another value. That costs a pseudonym, and never joins two people.
+/// What does not count in names that programs give, and in values of few letters: the outer spaces,
+/// the capitals and the way accents are stored. `I` belongs to `ı` and `İ` to `i`, as in Turkish.
 pub fn same_value_key(text: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc()
         .normalize(text.trim())
         .chars()
         .flat_map(turkish_lower)
         .collect()
+}
+
+/// What all spellings of one value share: `Ayşe Yılmaz`, `AYSE YILMAZ` and `ayse.yilmaz`. Accents
+/// do not count, nor which signs stand between two words. A sign that can tell two values apart
+/// stays: `A+` and `A-`, `R&D` and `RD`, `1.5` and `15`, and every sign of an e-mail address.
+pub fn identity_key(value: &str) -> String {
+    let value = value.trim();
+    if value.contains('@') {
+        return loose(value);
+    }
+    if value.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+        return same_value_key(value);
+    }
+    let mut key = String::new();
+    let mut between = String::new();
+    let mut last = None;
+    let mut rest = value.chars().peekable();
+    while let Some(c) = rest.next() {
+        if is_silent(c) {
+            continue;
+        }
+        if !c.is_alphanumeric() {
+            // `A-`, and `-1` where no number stands before it.
+            let is_minus = c == '-'
+                && match rest.peek() {
+                    Some(next) => next.is_numeric() && (last.is_none() || !between.is_empty()),
+                    None => true,
+                };
+            if is_minus || !separates(c) {
+                key.extend(plain(c));
+                between.clear();
+                last = None;
+            } else {
+                between.push(if c.is_whitespace() { ' ' } else { c });
+            }
+            continue;
+        }
+        let in_number = last.is_some_and(char::is_numeric) && c.is_numeric();
+        if in_number {
+            key.push_str(&between);
+        } else if !between.is_empty() && last.is_some() {
+            key.push(' ');
+        }
+        between.clear();
+        key.extend(plain(c));
+        last = Some(c);
+    }
+    key
+}
+
+/// Whether a sign only stands between words.
+fn separates(c: char) -> bool {
+    c.is_whitespace() || ".,-_/\\'\u{2019}\"\u{201c}\u{201d}\u{2013}\u{2014}()[]*:;|".contains(c)
+}
+
+/// `Ayşe Yılmaz` for `AyşeYılmaz`, or nothing when no word is glued to another one.
+pub fn unglued(value: &str) -> Option<String> {
+    let mut apart = String::new();
+    let mut last = None::<char>;
+    for c in value.chars() {
+        if last.is_some_and(char::is_lowercase) && c.is_uppercase() {
+            apart.push(' ');
+        }
+        apart.push(c);
+        last = Some(c).filter(|c| !is_silent(*c)).or(last);
+    }
+    (apart.len() > value.len()).then_some(apart)
 }
 
 fn turkish_lower(c: char) -> impl Iterator<Item = char> {
@@ -112,6 +177,34 @@ mod tests {
             same_value_key("Ayşe  Yılmaz"),
             same_value_key("Ayşe Yılmaz")
         );
+    }
+
+    #[test]
+    fn an_identity_forgets_accents_and_the_signs_between_words() {
+        let same = identity_key("Ayşe Yılmaz");
+        for other in [
+            "AYSE YILMAZ",
+            " ayse.yilmaz",
+            "Ayşe -- YILMAZ",
+            "(Ayşe) Yılmaz",
+        ] {
+            assert_eq!(identity_key(other), same, "{other}");
+        }
+        assert_eq!(identity_key("Kadır"), identity_key("KADİR"));
+        for (one, other) in [
+            ("Ürün A+", "Ürün A-"),
+            ("Ürün A-", "Ürün A"),
+            ("Depo 1.5", "Depo 15"),
+            ("Depo 1.5", "Depo 1-5"),
+            ("Depo -1", "Depo 1"),
+            ("Can Er", "Caner"),
+            ("a.yse@ornek.com", "ayse@ornek.com"),
+            ("45.000", "45000"),
+        ] {
+            assert_ne!(identity_key(one), identity_key(other), "{one} {other}");
+        }
+        assert_eq!(unglued("AyşeYılmaz").as_deref(), Some("Ayşe Yılmaz"));
+        assert_eq!(unglued("AYŞE Yılmaz"), None);
     }
 
     #[test]

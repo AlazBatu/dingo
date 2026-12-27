@@ -490,6 +490,27 @@ fn the_copy_stays_a_workbook_that_makes_sense() {
     assert!((chart / 1234.5 - factor).abs() < 1e-6 && (pivot / 8642.5 - factor).abs() < 1e-6);
 }
 
+/// A program finds a sheet, a name and a column whatever their capitals, so the copy must too.
+#[test]
+fn a_formula_with_other_capitals_points_to_the_same_name() {
+    let desk = Desk::new(RULES);
+    let mut parts = workbook();
+    let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+    assert!(sheet.contains("INDEX('Mehmet Kaya'!A:A,2)"));
+    *sheet = sheet.replace("INDEX('Mehmet Kaya'!A:A,2)", "INDEX('MEHMET KAYA'!A:A,2)");
+    desk.write("real/a.xlsx", pack(&parts));
+    desk.mask();
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let book = &masked["xl/workbook.xml"];
+    let start = book.find("sheet name=\"Sayfa_").unwrap() + "sheet name=\"".len();
+    let tab = &book[start..start + book[start..].find('"').unwrap()];
+    let sheet = &masked["xl/worksheets/sheet1.xml"];
+    assert!(
+        sheet.contains(&format!("INDEX('{tab}'!A:A,2)")),
+        "{tab}: {sheet}"
+    );
+}
+
 #[test]
 fn a_workbook_comes_back_as_it_was() {
     let desk = Desk::new(RULES);

@@ -10,6 +10,9 @@
 #   "multiply"            numbers times a secret factor; sums, order and ratios stay right
 #   "code"                the agent sees Sayı_442 and writes a formula or a program
 #
+# Kişi_014v2 is Kişi_014 in another spelling, such as AYSE YILMAZ for Ayşe Yılmaz. Tell the agent
+# that both are the same person, and that it must not write such numbers itself.
+#
 # The first rule that names a column counts.
 
 # [[file]]

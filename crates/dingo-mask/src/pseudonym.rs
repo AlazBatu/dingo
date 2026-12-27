@@ -29,6 +29,37 @@ pub struct Found {
     pub range: Range<usize>,
     /// The label as [`fold::loose`] writes it, and the digits.
     pub name: (String, String),
+    /// 1 for the first spelling of the value, 2 for `Label_014v2`.
+    pub spelling: usize,
+}
+
+/// The pseudonym of a value, `Kişi_014`, and of its second spelling, `Kişi_014v2`.
+///
+/// The number of the spelling cannot follow a `_`: people and agents name files `Kişi_014_2.xlsx`,
+/// and nothing would tell the two apart. No Turkish ending starts with a `v` and a digit, `\w+`
+/// takes the pseudonym as one word, and an agent that drops the `v2` still names the right value.
+pub fn name(label: &str, digits: &str, spelling: usize) -> String {
+    match spelling {
+        1 => format!("{label}_{digits}"),
+        _ => format!("{label}_{digits}v{spelling}"),
+    }
+}
+
+/// The number of the spelling at the start of `text`, which stands after the digits of a
+/// pseudonym, and how long it is. One that is too large gives 0, which no spelling has.
+fn spelling(text: &str) -> (usize, usize) {
+    let Some(number) = text.strip_prefix(['v', 'V']) else {
+        return (1, 0);
+    };
+    match number.bytes().take_while(u8::is_ascii_digit).count() {
+        0 => (1, 0),
+        length => (number[..length].parse().unwrap_or(0), 1 + length),
+    }
+}
+
+/// Whether a pseudonym before `text` would take in its start.
+pub fn goes_on(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit()) || spelling(text).1 > 0
 }
 
 /// The labels that make `Label_014` a pseudonym.
@@ -76,13 +107,19 @@ impl Labels {
                 continue;
             }
             let start = last_end + before.len() - run.len() + word.range.start;
-            let range = start..line + 1 + digits;
-            let digits = text[line + 1..range.end].to_owned();
+            let end = line + 1 + digits;
+            let digits = text[line + 1..end].to_owned();
+            let (spelling, length) = spelling(&text[end..]);
+            let range = start..end + length;
             if self.0.contains(&word.folded) {
                 last_end = range.end;
                 if !glued {
                     let name = (word.folded, digits);
-                    found.push(Found { range, name });
+                    found.push(Found {
+                        range,
+                        name,
+                        spelling,
+                    });
                 }
             } else if glued {
                 let labels = self.0.iter();
@@ -90,6 +127,7 @@ impl Labels {
                 found.extend(ends.map(|label| Found {
                     range: range.clone(),
                     name: (label.clone(), digits.clone()),
+                    spelling,
                 }));
             }
         }
@@ -130,6 +168,17 @@ mod tests {
         assert_eq!(found("Kis\u{327}i_014"), ["Kis\u{327}i_014"]);
         assert_eq!(found(r"**Firma\_07**ten"), [r"Firma\_07"]);
         assert_eq!(found("rapor_Sicil_003_v2.csv"), ["Sicil_003"]);
+        assert_eq!(
+            found("Kişi_014v2'ye KİŞİ_014V12ten Kişi_014ve Kişi_014v Kişi_1v2Firma_7"),
+            [
+                "Kişi_014v2",
+                "KİŞİ_014V12",
+                "Kişi_014",
+                "Kişi_014",
+                "Kişi_1v2",
+                "Firma_7"
+            ]
+        );
         assert_eq!(
             found("Kişi_014Firma_07Kişi_1"),
             ["Kişi_014", "Firma_07", "Kişi_1"]

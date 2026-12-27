@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::number::Style;
-use crate::pseudonym::{LINK, NAME, PERSON, TABLE, VALUE};
+use crate::pseudonym::{COLUMN, LINK, NAME, PERSON, SHEET, TABLE, VALUE};
 use crate::rules::{header_key, Rules};
 use crate::turn::{Refusal, Turn};
 use formula::Names;
@@ -211,6 +211,7 @@ impl<'a, 'r> Book<'a, 'r> {
             let target = target
                 .and_then(|target| target.part.clone())
                 .ok_or_else(unknown)?;
+            names.made(SHEET, &name);
             let real = turn.real(&name);
             let table = rules.table(path, Some(&real));
             if table.names_sheet(&real) {
@@ -249,6 +250,7 @@ impl<'a, 'r> Book<'a, 'r> {
         }
         for at in workbook.all("definedName") {
             let name = workbook.attr(at, "name")?.unwrap_or_default();
+            names.made(NAME, &name);
             names.defined.insert(header_key(&name));
         }
         let mut tables = BTreeMap::new();
@@ -259,10 +261,15 @@ impl<'a, 'r> Book<'a, 'r> {
                 };
                 for at in xml.all("table") {
                     for attr in ["name", "displayName"] {
-                        let name = header_key(&xml.attr(at, attr)?.unwrap_or_default());
+                        let name = xml.attr(at, attr)?.unwrap_or_default();
+                        names.made(NAME, &name);
+                        let name = header_key(&name);
                         names.defined.insert(name.clone());
                         tables.insert(name, index);
                     }
+                }
+                for at in xml.all("tableColumn") {
+                    names.made(COLUMN, &xml.attr(at, "name")?.unwrap_or_default());
                 }
             }
         }
@@ -494,8 +501,8 @@ impl<'a, 'r> Book<'a, 'r> {
                 _ => self.names.formula(turn, None, text)?,
             },
             What::Sheet => self.names.sheet(turn, text),
-            What::Name => formula::named(turn, NAME, text),
-            What::Table => formula::named(turn, TABLE, text),
+            What::Name => self.names.name(turn, NAME, text),
+            What::Table => self.names.name(turn, TABLE, text),
             What::Column => self.names.column(turn, text),
             What::Person => turn.whole(PERSON, text),
             What::Outside => turn.whole(LINK, text),

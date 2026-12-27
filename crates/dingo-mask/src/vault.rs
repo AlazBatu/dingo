@@ -13,10 +13,13 @@ use crate::detect::Finder;
 use crate::key::{random_bytes, to_hex, Key, KeySource};
 use crate::leak::{Care, Search};
 use crate::number::Factor;
-use crate::pseudonym::{Found, Labels};
-use crate::{files, fold, Error, Result};
+use crate::pseudonym::{Found, Labels, IBAN, PHONE, TCKN};
+use crate::{files, fold, pseudonym, Error, Result};
 
-const MAGIC: &[u8] = b"dingo-mask vault 1\n";
+const MAGIC: &[u8] = b"dingo-mask vault 2\n";
+/// Before a value had several spellings. A program that only knows this one must not write a newer
+/// vault, because it would drop them.
+const MAGIC_1: &[u8] = b"dingo-mask vault 1\n";
 const ID_BYTES: usize = 16;
 const HEADER: usize = MAGIC.len() + ID_BYTES;
 
@@ -45,7 +48,11 @@ impl Form {
 struct Entry {
     label: String,
     digits: String,
+    /// The first spelling.
     value: String,
+    /// The second one and the ones after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spellings: Vec<String>,
     form: Form,
     /// The rules or a pattern said what the value is, so it is searched for in free text.
     named: bool,
@@ -75,8 +82,12 @@ pub struct Vault {
     key: Key,
     key_file: Option<PathBuf>,
     contents: Contents,
-    by_value: HashMap<String, usize>,
-    by_name: HashMap<(String, String), usize>,
+    by_value: HashMap<String, u32>,
+    /// The number of each spelling after the first.
+    by_spelling: HashMap<(u32, String), usize>,
+    /// Values of the first version that are another spelling of an earlier one.
+    joined: HashSet<u32>,
+    by_name: HashMap<(String, String), u32>,
     per_label: HashMap<String, u64>,
     labels: Labels,
     changed: bool,
@@ -136,7 +147,9 @@ impl Vault {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoVault),
             Err(err) => return Err(err.into()),
         };
-        if file.len() < HEADER + NONCE_LEN || !file.starts_with(MAGIC) {
+        if file.len() < HEADER + NONCE_LEN
+            || !(file.starts_with(MAGIC) || file.starts_with(MAGIC_1))
+        {
             return Err(Error::VaultClosed);
         }
         let (header, sealed) = file.split_at(HEADER);
@@ -174,6 +187,8 @@ impl Vault {
             key,
             key_file: None,
             by_value: HashMap::new(),
+            by_spelling: HashMap::new(),
+            joined: HashSet::new(),
             by_name: HashMap::new(),
             per_label: HashMap::new(),
             labels: Labels::new(contents.entries.iter().map(|entry| entry.label.as_str())),
@@ -190,9 +205,24 @@ impl Vault {
     fn index(&mut self, at: usize) {
         let entry = &self.contents.entries[at];
         let label = fold::loose(&entry.label);
-        self.by_value.insert(fold::same_value_key(&entry.value), at);
+        let key = value_key(&entry.value, &entry.label);
+        let (named, form) = (entry.named, entry.form);
         *self.per_label.entry(label.clone()).or_default() += 1;
-        self.by_name.insert((label, entry.digits.clone()), at);
+        self.by_name
+            .insert((label, entry.digits.clone()), at as u32);
+        for (number, spelling) in entry.spellings.iter().enumerate() {
+            self.by_spelling
+                .insert((at as u32, spelling.clone()), number + 2);
+        }
+        // The first version gave `AYSE YILMAZ` a pseudonym of its own. That one can still be turned
+        // back, and new copies use the one of the first spelling.
+        let first = *self.by_value.entry(key).or_insert(at as u32) as usize;
+        if first != at {
+            self.joined.insert(at as u32);
+            let first = &mut self.contents.entries[first];
+            first.named |= named;
+            first.form = first.form.and(form);
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -226,20 +256,17 @@ impl Vault {
         Ok(())
     }
 
-    /// The pseudonym of `value`, a new one when the vault does not know it. The flag tells that
-    /// the vault keeps another spelling, which is the one that comes back.
-    pub(crate) fn pseudonym(
-        &mut self,
-        value: &str,
-        label: &str,
-        named: bool,
-        form: Form,
-    ) -> (String, bool) {
+    /// The place of `value` in the vault, a new one when no spelling of it is known.
+    pub(crate) fn place(&mut self, value: &str, label: &str, named: bool, form: Form) -> u32 {
         let value = value.trim();
-        let key = fold::same_value_key(value);
-        let at = match self.by_value.get(&key) {
-            Some(&at) => {
-                let entry = &mut self.contents.entries[at];
+        let key = value_key(value, label);
+        let known = self.by_value.get(&key).copied().or_else(|| {
+            let apart = fold::unglued(value)?;
+            self.by_value.get(&value_key(&apart, label)).copied()
+        });
+        match known {
+            Some(at) => {
+                let entry = &mut self.contents.entries[at as usize];
                 let form = entry.form.and(form);
                 if form != entry.form || (named && !entry.named) {
                     entry.form = form;
@@ -255,20 +282,34 @@ impl Vault {
                     label: label.to_owned(),
                     digits,
                     value: value.to_owned(),
+                    spellings: Vec::new(),
                     form,
                     named,
                 });
                 self.changed = true;
                 let at = self.contents.entries.len() - 1;
                 self.index(at);
-                at
+                at as u32
             }
+        }
+    }
+
+    /// The pseudonym of the value at `at` when it is spelled like `text`. The flag tells that this
+    /// is not its first spelling.
+    pub(crate) fn pseudonym(&mut self, at: u32, text: &str) -> (String, bool) {
+        let entry = &mut self.contents.entries[at as usize];
+        let spelling = if entry.value == text {
+            1
+        } else {
+            let known = self.by_spelling.entry((at, text.to_owned()));
+            *known.or_insert_with(|| {
+                entry.spellings.push(text.to_owned());
+                self.changed = true;
+                entry.spellings.len() + 1
+            })
         };
-        let entry = &self.contents.entries[at];
-        (
-            format!("{}_{}", entry.label, entry.digits),
-            entry.value != value,
-        )
+        let name = pseudonym::name(&entry.label, &entry.digits, spelling);
+        (name, spelling > 1)
     }
 
     /// Digits that no other value with this label has. At most half of the numbers of a length are
@@ -298,8 +339,12 @@ impl Vault {
 
     /// The real value behind a pseudonym.
     pub(crate) fn real(&self, found: &Found) -> Option<(&str, Form)> {
-        let entry = &self.contents.entries[*self.by_name.get(&found.name)?];
-        Some((&entry.value, entry.form))
+        let entry = &self.contents.entries[*self.by_name.get(&found.name)? as usize];
+        let value = match found.spelling {
+            1 => &entry.value,
+            number => entry.spellings.get(number.checked_sub(2)?)?,
+        };
+        Some((value, entry.form))
     }
 
     pub(crate) fn labels(&self) -> &Labels {
@@ -315,9 +360,9 @@ impl Vault {
     /// they are more than a name.
     pub(crate) fn finder(&self, shown: &HashSet<String>) -> Finder {
         let mut finder = Finder::default();
-        for (entry, care) in self.cared_for(shown) {
+        for (at, entry, care) in self.cared_for(shown) {
             if care == Care::Hide {
-                finder.add(&entry.value, &entry.label);
+                finder.add(&entry.value, &entry.label, at);
             }
         }
         finder
@@ -326,16 +371,18 @@ impl Vault {
     /// The last check of a copy, for the same values and for those that are only counted.
     pub(crate) fn search(&self, shown: &HashSet<String>) -> Search {
         let values = self.cared_for(shown);
-        Search::new(values.map(|(entry, care)| (entry.value.as_str(), care)))
+        Search::new(values.map(|(_, entry, care)| (entry.value.as_str(), care)))
     }
 
     fn cared_for<'a>(
         &'a self,
         shown: &'a HashSet<String>,
-    ) -> impl Iterator<Item = (&'a Entry, Care)> {
-        self.contents.entries.iter().filter_map(|entry| {
+    ) -> impl Iterator<Item = (u32, &'a Entry, Care)> {
+        let entries = self.contents.entries.iter().zip(0..);
+        let entries = entries.filter(|(_, at)| !self.joined.contains(at));
+        entries.filter_map(|(entry, at)| {
             if entry.named {
-                return Some((entry, Care::Hide));
+                return Some((at, entry, Care::Hide));
             }
             let is_shown = shown.contains(&fold::same_value_key(&entry.value));
             let care = if is_distinct(&entry.value) {
@@ -343,7 +390,7 @@ impl Vault {
             } else {
                 Care::Count
             };
-            (!is_shown).then_some((entry, care))
+            (!is_shown).then_some((at, entry, care))
         })
     }
 
@@ -364,11 +411,25 @@ impl Vault {
         let mut too_short = 0;
         for entry in &self.contents.entries {
             *kinds.entry(entry.label.clone()).or_default() += 1;
-            if entry.named && !finder.add(&entry.value, &entry.label) {
+            if entry.named && !finder.add(&entry.value, &entry.label, 0) {
                 too_short += 1;
             }
         }
         Status { kinds, too_short }
+    }
+}
+
+/// What the spellings of a value with this label share. A phone number, an IBAN and an identity
+/// number are the same however their digits are grouped.
+fn value_key(value: &str, label: &str) -> String {
+    if ![PHONE, IBAN, TCKN].contains(&label) {
+        return fold::identity_key(value);
+    }
+    let signs = fold::loose(value).replace(|c: char| !c.is_alphanumeric(), "");
+    let number = signs.trim_start_matches('0');
+    match number.strip_prefix("90") {
+        Some(turkish) if label == PHONE && turkish.len() == 10 => turkish.to_owned(),
+        _ => number.to_owned(),
     }
 }
 

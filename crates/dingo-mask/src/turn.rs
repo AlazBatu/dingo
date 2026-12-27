@@ -88,7 +88,7 @@ pub(crate) fn column_letters(column: u32) -> String {
 pub(crate) struct Counts {
     /// Replaced values by the label of their pseudonym.
     pub replaced: BTreeMap<String, u64>,
-    /// Values that come back in the first spelling the vault saw.
+    /// Values in another spelling than their first, such as `Kişi_014v2`.
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
@@ -130,10 +130,10 @@ impl<'a> Masker<'a> {
     /// Gives every value its pseudonym, and the search that looks through the finished copies.
     pub fn finish_learning(&mut self) -> Search {
         for (value, label) in std::mem::take(&mut self.patterns) {
-            self.vault.pseudonym(&value, &label, true, Form::Unknown);
+            self.vault.place(&value, &label, true, Form::Unknown);
         }
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
-            self.vault.pseudonym(&value, label, false, form);
+            self.vault.place(&value, label, false, form);
         }
         self.finder = self.vault.finder(&self.shown);
         self.learning = false;
@@ -158,7 +158,7 @@ impl<'a> Masker<'a> {
         }
         let value = text.trim();
         if !value.is_empty() {
-            let known = self.unnamed.entry(fold::same_value_key(value));
+            let known = self.unnamed.entry(fold::identity_key(value));
             let entry = known.or_insert_with(|| (value.to_owned(), label, form));
             entry.2 = entry.2.and(form);
         }
@@ -171,19 +171,26 @@ impl<'a> Masker<'a> {
         if value.is_empty() {
             return None;
         }
-        let (pseudonym, other_spelling) = self.vault.pseudonym(value, label, named, form);
+        let at = self.vault.place(value, label, named, form);
         if self.learning {
             return None;
         }
+        Some(self.replace_with(at, text, label))
+    }
+
+    /// The pseudonym of the value at `at` in the vault, for one of its spellings.
+    fn replace_with(&mut self, at: u32, text: &str, label: &str) -> String {
+        let value = text.trim();
+        let (pseudonym, other_spelling) = self.vault.pseudonym(at, value);
         let shown = pseudonym.split('_').next().unwrap_or(label);
         *self.counts.replaced.entry(shown.to_owned()).or_default() += 1;
         self.counts.other_spelling += u64::from(other_spelling);
         let start = text.len() - text.trim_start().len();
-        Some(format!(
+        format!(
             "{}{pseudonym}{}",
             &text[..start],
             &text[start + value.len()..]
-        ))
+        )
     }
 
     fn spans(&self, text: &str) -> Vec<Span> {
@@ -194,6 +201,7 @@ impl<'a> Masker<'a> {
         let as_value = |found: Found| Span {
             range: found.range,
             label: VALUE.to_owned(),
+            known: None,
         };
         let labels = self.vault.labels();
         // Text that only looks like a pseudonym would be turned into another value later.
@@ -296,7 +304,10 @@ impl Turn for Masker<'_> {
         for span in self.spans(text) {
             turned.push_str(&text[end..span.range.start]);
             let part = &text[span.range.clone()];
-            turned.push_str(&self.replace(part, &span.label, true, Form::Unknown)?);
+            turned.push_str(&match span.known {
+                Some(at) => self.replace_with(at, part, &span.label),
+                None => self.replace(part, &span.label, true, Form::Unknown)?,
+            });
             end = span.range.end;
         }
         (end > 0).then(|| turned + &text[end..])

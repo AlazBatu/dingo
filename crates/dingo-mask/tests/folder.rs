@@ -207,13 +207,11 @@ fn pseudonyms_stay_the_same_across_runs_and_capitals() {
     let said = desk.mask();
     let second = desk.text("masked/a.csv");
     let name = first.lines().nth(1).unwrap();
-    assert_eq!(second.lines().nth(1), Some(format!(" {name} ").as_str()));
-    assert_ne!(
-        second.lines().nth(2),
-        Some(name),
-        "another spelling is another value"
-    );
-    assert!(said.contains("for all capitals: 1"), "{said}");
+    let rows: Vec<_> = second.lines().skip(1).collect();
+    assert_eq!(rows, [format!(" {name}v2 "), format!("{name}v3")]);
+    assert!(said.contains("another spelling: 2"), "{said}");
+    desk.unmask();
+    assert_eq!(desk.text("back/a.csv"), desk.text("real/a.csv"));
 }
 
 #[test]
