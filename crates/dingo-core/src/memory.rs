@@ -398,6 +398,7 @@ fn append_now_md_section(
     heading: &str,
     summary_line: &str,
 ) -> Result<(), String> {
+    let summary_line = &crate::security::redact_secrets(summary_line);
     crate::workspace::ensure_git_info_exclude(project_root, ".remember/now.md");
     let remember_dir = project_root.join(".remember");
     fs::create_dir_all(&remember_dir).map_err(|e| e.to_string())?;

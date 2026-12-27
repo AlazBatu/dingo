@@ -86,20 +86,47 @@ fn is_token_char(b: u8) -> bool {
 /// Redacts common bearer tokens and API/OAuth credentials from logs and error messages.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = redact_bearer_tokens(input);
-    for prefix in [
-        "sk-ant-",
-        "sk-proj-",
-        "ya29.",
-        "GOCSPX-",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
+    for (prefix, min_suffix_len) in [
+        ("sk-ant-", 10),
+        ("sk-proj-", 10),
+        ("sk-svcacct-", 10),
+        ("sk-or-", 10),
+        ("ya29.", 10),
+        ("GOCSPX-", 10),
+        ("ghp_", 10),
+        ("gho_", 10),
+        ("ghs_", 10),
+        ("github_pat_", 10),
+        ("glpat-", 10),
+        ("xoxb-", 10),
+        ("xoxp-", 10),
+        ("AKIA", 16),
+        ("AIza", 30),
+        ("hf_", 30),
+        ("npm_", 30),
     ] {
-        out = redact_prefixed_token(&out, prefix, 10);
+        out = redact_prefixed_token(&out, prefix, min_suffix_len);
     }
-    out
+    redact_private_keys(out)
+}
+
+/// Takes out what stands in a PEM block, up to the end of the text when the block has no end.
+fn redact_private_keys(mut text: String) -> String {
+    const MARK: &str = "PRIVATE KEY-----";
+    let mut from = 0;
+    while let Some(at) = text[from..].find(MARK) {
+        let start = from + at + MARK.len();
+        let end = text[start..]
+            .find("-----END")
+            .map_or(text.len(), |at| start + at);
+        text.replace_range(start..end, "[REDACTED]");
+        let rest = start + "[REDACTED]".len();
+        // Past the mark of the end line, which is no new block.
+        from = text[rest..]
+            .find(MARK)
+            .map_or(text.len(), |at| rest + at + MARK.len());
+    }
+    text
 }
 
 fn redact_bearer_tokens(input: &str) -> String {
@@ -114,7 +141,9 @@ fn redact_bearer_tokens(input: &str) -> String {
             while i < bytes.len() && is_token_char(bytes[i]) {
                 i += 1;
             }
-            if i - start >= 8 {
+            // "Bearer authentication" is a sentence, not a key.
+            let word = !bytes[start..i].iter().any(u8::is_ascii_digit) && i - start < 20;
+            if i - start >= 8 && !word {
                 out.push_str("[REDACTED]");
             } else {
                 out.push_str(&input[start..i]);
@@ -485,6 +514,14 @@ mod tests {
         assert!(!redacted.contains("sk-ant-api03"));
         assert!(!redacted.contains("ya29.a0AfH6"));
         assert!(redacted.contains("Bearer [REDACTED]"));
+
+        let pem = "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY----- then -----BEGIN PRIVATE KEY-----\nabc";
+        assert_eq!(
+            redact_secrets(pem),
+            "key: -----BEGIN RSA PRIVATE KEY-----[REDACTED]-----END RSA PRIVATE KEY----- then -----BEGIN PRIVATE KEY-----[REDACTED]"
+        );
+        let plain = "Use Bearer authentication; hf_hub and npm_config stay, so does çay";
+        assert_eq!(redact_secrets(plain), plain);
     }
 
     #[test]
