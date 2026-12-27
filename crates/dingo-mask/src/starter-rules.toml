@@ -7,8 +7,12 @@
 #   { kind = "Sicil" }    every cell is one other value    Sicil_803
 #   "text"                free text; only known names and patterns are replaced
 #   "keep"                numbers stay as they are
-#   "multiply"            numbers times a secret factor; sums, order and ratios stay right
+#   "multiply"            numbers times one secret factor; sums and order stay right
 #   "code"                the agent sees Sayı_442 and writes a formula or a program
+#
+# "multiply" blurs, it does not hide: a handful of exact amounts is enough to find the factor. Use
+# "code" for salaries. Do not multiply quantities, ratios and percents: an amount divided by such a
+# number is the real price, and a formula that multiplies two of them comes out wrong.
 #
 # What to tell the agent: the number says who it is.
 #
