@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::build_dirs::BuildDirs;
 use crate::config::resolve_data_dir;
 use crate::process::{
     configure_process_group, kill_process_group_immediate, spawn_command, ChildProcessGroupGuard,
@@ -905,9 +906,18 @@ struct StdioTransport {
 }
 
 impl StdioTransport {
-    fn spawn(cfg: &McpServerConfig, working_dir: &Path) -> Result<Self, McpError> {
+    fn spawn(
+        cfg: &McpServerConfig,
+        working_dir: &Path,
+        project_root: Option<&Path>,
+    ) -> Result<Self, McpError> {
         let mut cmd = Command::new(&cfg.command);
-        cmd.args(&cfg.args).envs(&cfg.env).current_dir(working_dir);
+        cmd.args(&cfg.args).current_dir(working_dir);
+        if let Some(project_root) = project_root {
+            BuildDirs::of(project_root, working_dir).set_on(&mut cmd);
+        }
+        // Last, so that what the user set for this server counts.
+        cmd.envs(&cfg.env);
         configure_process_group(&mut cmd);
 
         let child = spawn_command(cmd, Stdio::piped(), Stdio::piped(), Stdio::null())?;
@@ -1369,7 +1379,8 @@ impl McpClient {
         let timeout = options.timeout.unwrap_or_else(|| cfg.request_timeout());
         let transport = match cfg.resolved_transport()? {
             McpTransportKind::Stdio => {
-                McpTransport::Stdio(StdioTransport::spawn(cfg, working_dir)?)
+                let project_root = options.project_root.as_deref();
+                McpTransport::Stdio(StdioTransport::spawn(cfg, working_dir, project_root)?)
             }
             McpTransportKind::Http | McpTransportKind::Sse => {
                 McpTransport::Http(HttpTransport::new(cfg, timeout)?)

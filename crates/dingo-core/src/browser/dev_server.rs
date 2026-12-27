@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::build_dirs::BuildDirs;
 use crate::process::ChildProcessGroupGuard;
 use crate::sandbox::{self, SandboxMode};
 use crate::tools::ToolRunContext;
@@ -37,6 +38,8 @@ pub(super) fn start(
         config.extra_writable =
             sandbox::extra_writable_paths(&home, &ctx.data_dir, &[], config.mode);
     }
+    let build_dirs = BuildDirs::of(&ctx.project_root, working_dir);
+    build_dirs.allow_in(&mut config.extra_writable);
     let (shell, args) = crate::process::shell_program_and_args(command);
     let (shell, args) = sandbox::wrap_shell_command(
         config.mode,
@@ -57,6 +60,7 @@ pub(super) fn start(
         .env("PORT", port.to_string())
         .env("BROWSER", "none")
         .current_dir(working_dir);
+    build_dirs.set_on(&mut cmd);
     let path: Option<std::ffi::OsString> = path;
     crate::cli_shims::apply_run_child_env(&mut cmd, &ctx.run_id, &ctx.data_dir, path.as_deref())
         .map_err(|e| e.to_string())?;

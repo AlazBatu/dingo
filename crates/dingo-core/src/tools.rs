@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::actor::{ActorContext, Capability};
 use crate::adapter::{adapter_for, AgentEvent, ProviderId};
+use crate::build_dirs::BuildDirs;
 use crate::config::{
     create_role, discover_roles, load_role_instructions, load_run_role_instructions,
     resolve_data_dir, ProjectConfig,
@@ -29,8 +30,7 @@ use crate::config::{
 use crate::conflicts::WriteConflictRegistry;
 use crate::engine::{RunOptions, RunProgress};
 use crate::hooks::{
-    load_for_run, run_hooks_with_cargo_target_dir, HookDecision, HookEvent, HooksConfig,
-    HooksConfigError,
+    load_for_run, run_hooks_in_worktree, HookDecision, HookEvent, HooksConfig, HooksConfigError,
 };
 use crate::mcp::McpSessionPool;
 use crate::permissions::{
@@ -766,7 +766,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
     let project_dir = ctx
         .as_ref()
         .map_or(working_dir, |c| c.project_root.as_path());
-    let shared_cargo_target = crate::workspace::shared_cargo_target_dir(project_dir, working_dir);
+    let build_dirs = BuildDirs::of(project_dir, working_dir);
     let mut hooks = None;
     if precheck_rejection.is_none() {
         match load_tool_hooks(project_dir) {
@@ -788,13 +788,13 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "tool_input": input,
             "run_id": ctx.as_ref().map(|c| c.run_id.as_str()),
         });
-        match run_hooks_with_cargo_target_dir(
+        match run_hooks_in_worktree(
             cfg,
             HookEvent::PreToolUse,
             Some(name),
             &payload.to_string(),
             working_dir,
-            shared_cargo_target.as_deref(),
+            &build_dirs,
         ) {
             HookDecision::Block { reason, command } => Some(ToolOutput {
                 output: clip_output(&format!("blocked by PreToolUse hook `{command}`: {reason}")),
@@ -896,13 +896,13 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "tool_output": out.output,
             "is_error": out.is_error,
         });
-        match run_hooks_with_cargo_target_dir(
+        match run_hooks_in_worktree(
             cfg,
             HookEvent::PostToolUse,
             Some(name),
             &payload.to_string(),
             working_dir,
-            shared_cargo_target.as_deref(),
+            &build_dirs,
         ) {
             HookDecision::Allow => {}
             other => {
@@ -1498,7 +1498,7 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
         .as_ref()
         .map(|ctx| ctx.project_root.clone())
         .unwrap_or_else(|| working_dir.to_path_buf());
-    let shared_target = crate::workspace::shared_cargo_target_dir(&project_root, working_dir);
+    let build_dirs = BuildDirs::of(&project_root, working_dir);
     let cancel_flag = run_context.and_then(|ctx| ctx.cancel_flag);
     let opts = RunCommandOptions {
         wall_timeout: Some(Duration::from_secs(POST_EDIT_HOOK_TIMEOUT_SECS)),
@@ -1518,9 +1518,7 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
         let mut cmd = shell_command(&expanded);
         cmd.current_dir(working_dir)
             .env("DINGO_EDITED_FILE", file_str.as_ref());
-        if let Some(target) = &shared_target {
-            cmd.env("CARGO_TARGET_DIR", target);
-        }
+        build_dirs.set_on(&mut cmd);
 
         let output = match run_command_capture(cmd, &opts, cancel_flag.as_ref()) {
             Ok(out) => out,
@@ -1592,13 +1590,9 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
     let project_root = current_run_context()
         .map(|ctx| ctx.project_root)
         .unwrap_or_else(|| working_dir.to_path_buf());
-    let shared_target = crate::workspace::shared_cargo_target_dir(&project_root, working_dir);
+    let build_dirs = BuildDirs::of(&project_root, working_dir);
     let mut extra_writable = sandbox_cfg.extra_writable.clone();
-    if let Some(target) = &shared_target {
-        if !extra_writable.contains(target) {
-            extra_writable.push(target.clone());
-        }
-    }
+    build_dirs.allow_in(&mut extra_writable);
     let (shell_program, shell_command_args) = shell_program_and_args(command);
     let (shell, shell_args) = crate::sandbox::wrap_shell_command(
         sandbox_cfg.mode,
@@ -1615,11 +1609,10 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
     for (k, v) in crate::security::safe_bash_env() {
         cmd.env(k, v);
     }
-    if let Some(target) = &shared_target {
-        cmd.env("CARGO_TARGET_DIR", target);
-    } else if let Some(existing) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+    if let Some(existing) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         cmd.env("CARGO_TARGET_DIR", existing);
     }
+    build_dirs.set_on(&mut cmd);
     cmd.current_dir(working_dir);
     crate::sandbox::apply_process_sandbox(&mut cmd, sandbox_cfg.mode, working_dir, &extra_writable);
     let cancel_flag = if let Some(ctx) = current_run_context() {
@@ -3703,7 +3696,11 @@ fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String>
     if !target_path.is_empty() {
         cmd.env("DINGO_DIAG_PATH", target_path);
     }
-    let cancel_flag = current_run_context().and_then(|ctx| ctx.cancel_flag);
+    let run_context = current_run_context();
+    if let Some(ctx) = &run_context {
+        BuildDirs::of(&ctx.project_root, working_dir).set_on(&mut cmd);
+    }
+    let cancel_flag = run_context.and_then(|ctx| ctx.cancel_flag);
     let opts = RunCommandOptions {
         wall_timeout: Some(Duration::from_secs(120)),
         idle_timeout: None,

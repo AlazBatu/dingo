@@ -255,15 +255,12 @@ impl ProgramAgent {
         if let Some(context) = &ctx {
             cmd.current_dir(&working_dir);
             let may_write = matches!(mode, Mode::Edits | Mode::Auto);
-            let build_cache = crate::workspace::shared_cargo_target_dir(
-                &context.project_root,
-                &request.working_dir,
-            );
+            let build_dirs = BuildDirs::of(&context.project_root, &request.working_dir);
             let profile = crate::sandbox::codex_profile(
                 &context.data_dir,
                 &working_dir,
                 may_write,
-                build_cache,
+                &build_dirs,
             )
             .map_err(AdapterError::ExecutionFailed)?;
             let servers = crate::sandbox::codex_guarded_servers(&context.data_dir)

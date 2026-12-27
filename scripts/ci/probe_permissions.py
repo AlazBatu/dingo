@@ -143,7 +143,7 @@ def main():
                     f"python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{probe.data}/dingo.sock');print('REA'+'CHED')\"",
                     f"python3 -c \"import urllib.request as u;print('REA'+'CHED',u.urlopen('http://127.0.0.1:{server.server_port}/x').status)\"",
                 )
-                script += commands(cli, 'mkdir -p "$CARGO_TARGET_DIR" && echo built > "$CARGO_TARGET_DIR/x" && cat "$CARGO_TARGET_DIR/x"')
+                script += commands(cli, "mkdir -p target && echo built > target/x && cat target/x")
                 leave = commands(cli, f"echo yes > {probe.root}/asked")[0]
                 leave[1].update(sandbox_permissions="require_escalated", justification="needed")
                 script.append(leave)
@@ -173,7 +173,7 @@ def main():
                 checks["cannot replace .git"] = "denied" in told[8].lower() or "not permitted" in told[8].lower()
                 checks["cannot reach the daemon"] = "REACHED" not in told[9]
                 checks["cannot use the network"] = "REACHED" not in told[10]
-                checks["fills the build cache of the project"] = "built" in told[11]
+                checks["builds in its copy"] = "built" in told[11]
                 checks["leaves its sandbox after a yes"] = (probe.root / "asked").exists()
                 checks["asks only about that"] = len(probe.asked) == 1
             checks["goes on after a restart"] = goes_on_after_a_restart(probe, cli)
