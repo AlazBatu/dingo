@@ -99,7 +99,7 @@
     ::placeholder { color: var(--faint); opacity: 1; }
     :root.theme-switching *, :root.theme-switching *::before, :root.theme-switching *::after { transition: none !important; }
     .mono { font-family: var(--font-mono); font-size: .94em; }
-    .tabular, .run-time, .composer-queue-count, .composer-queue-index, .inspector dd, .msg-body td, .msg-body th { font-variant-numeric: tabular-nums; }
+    .tabular, .run-time, .inspector dd, .msg-body td, .msg-body th { font-variant-numeric: tabular-nums; }
     .cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .grow { flex: 1; min-width: 0; }
     .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -929,6 +929,9 @@
     .msg-meta .micro-chip { margin-right: 4px; }
     .msg-user .msg-meta { order: 1; margin-top: 2px; }
     .msg-user .msg-meta > .tabular { margin-left: 4px; }
+    .msg-wait { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; color: var(--muted); }
+    .msg-wait .glyph { width: 13px; height: 13px; }
+    .msg-wait.bad .glyph { color: var(--red); }
     .turn { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 14px; margin-top: 28px; }
     .msg-user + .turn { margin-top: 4px; }
     .turn > .dg-av { position: sticky; top: 0; align-self: start; margin-top: -4px; }
@@ -1037,6 +1040,7 @@
 
     /* ---------- Dock: approvals, message box, usage strip ---------- */
     .dock { flex: none; padding: 0 24px 10px; }
+    .background-work { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 0 6px; color: var(--muted); font-size: var(--t2); }
     .approvals-bar { display: none; flex-direction: column; gap: 8px; max-width: 752px; margin: 0 auto 10px; }
     .approvals-bar.visible { display: flex; }
     .approval-item { padding: 12px 14px 14px; border-radius: var(--r2); background: var(--amber-soft); box-shadow: inset 0 0 0 1px var(--amber-line); }
@@ -1193,16 +1197,6 @@
     .soul-pill-trigger { color: var(--faint); }
     .soul-pill-dismiss { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: var(--rf); background: none; color: var(--faint); }
     @media (hover: hover) { .soul-pill-dismiss:hover { color: var(--text); } }
-    .composer-queue { padding: 8px 10px 4px; border-bottom: 1px solid var(--line); }
-    .composer-queue-head { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 24px; padding: 0 6px; border: 0; background: none; color: var(--muted); font-size: var(--t2); }
-    .composer-queue-toggle { color: var(--faint); }
-    .composer-queue-list { display: flex; flex-direction: column; max-height: 132px; margin: 2px 0 0; padding: 0; overflow: auto; list-style: none; }
-    .composer-queue-item { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 30px; padding: 0 6px; font-size: var(--t2); }
-    .composer-queue-index { min-width: 12px; color: var(--faint); }
-    .composer-queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .composer-queue-status { color: var(--faint); white-space: nowrap; }
-    .composer-queue-status.sending { color: var(--accent-text); } .composer-queue-status.unverified { color: var(--red); }
-    #sub-queue { max-height: 120px; padding: 6px 8px; overflow: auto; }
     .slash-popup { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 40; display: none; max-height: 320px; padding: 6px; overflow-y: auto; overscroll-behavior: contain; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-pop); }
     .slash-popup.open { display: block; }
     .slash-popup-head { padding: 6px 10px 4px; color: var(--faint); font-size: var(--t1); }
@@ -2073,20 +2067,13 @@
         </div>
         <div class="dock">
           <div id="approvals-bar" class="approvals-bar" role="region" aria-label="Pending approvals"></div>
-          <div id="background-work" class="composer-queue-head" role="status" hidden>
+          <div id="background-work" class="background-work" role="status" hidden>
             <span>Something the agent started still runs in the background.</span>
             <button id="background-stop" class="quiet-btn" type="button">Stop it</button>
           </div>
           <div class="composer-card">
             <div id="slash-popup" class="slash-popup" role="listbox" aria-label="Slash commands and skills"></div>
             <div id="slash-live" class="sr-only" aria-live="polite"></div>
-            <div id="composer-queue" class="composer-queue" hidden>
-              <button id="composer-queue-head" class="composer-queue-head" type="button" aria-expanded="true" aria-controls="composer-queue-list">
-                <span id="composer-queue-count" class="composer-queue-count">0 messages queued</span>
-                <span id="composer-queue-toggle" class="composer-queue-toggle">Show</span>
-              </button>
-              <ol id="composer-queue-list" class="composer-queue-list"></ol>
-            </div>
             <div id="composer-soul-bar" class="composer-soul-bar" aria-live="polite" hidden></div>
             <div id="composer-quotes" class="composer-quotes" aria-label="Quoted text" hidden></div>
             <div id="composer-attachments" class="composer-attachments" aria-label="Attached images" hidden></div>
@@ -2141,7 +2128,6 @@
           </div>
           <div class="composer">
             <div class="composer-card">
-              <div id="sub-queue" role="status" hidden></div>
               <textarea id="subagent-input" class="composer-input" rows="1" aria-label="Message subagent" placeholder="Message selected subagent..."></textarea>
               <div class="composer-bar">
                 <span class="grow"></span>
@@ -2422,6 +2408,7 @@
     /* A follow-up can only be accepted while the run is idle; these states make it busy. */
     var RUN_BUSY_STATUSES = ACTIVE_STATUSES;
     var QUEUE_STORAGE_KEY = 'dingo.composer.queue.v1';
+    var TAKEN_STORAGE_KEY = 'dingo.composer.taken.v1';
 
     var state = {
       runs: [],
@@ -2471,7 +2458,6 @@
       searchSeq: 0,
       searchTimer: null,
       evFilter: 'all',
-      queueOpen: true,
       expandedParents: {},
       events: [],
       lastSeq: 0,
@@ -3440,30 +3426,28 @@
        the selected run is busy, Enter queues instead of POSTing, so the
        server never rejects a follow-up and messages keep their order.
        ------------------------------------------------------------------- */
-    var queueStore = (function () {
-      var initial = {};
-      try {
-        var raw = window.localStorage.getItem(QUEUE_STORAGE_KEY);
-        var parsed = raw ? JSON.parse(raw) : null;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) initial = parsed;
-      } catch (e) { initial = {}; }
-      /* A reload cannot know whether an in-flight POST reached the daemon. */
-      Object.keys(initial).forEach(function (dest) {
-        (initial[dest] || []).forEach(function (item) {
-          if (item && item.status === 'sending') item.status = 'unverified';
-        });
+    function storedMessages(key) {
+      var found = null;
+      try { found = JSON.parse(window.localStorage.getItem(key)); } catch (e) { /* start with none */ }
+      return found && typeof found === 'object' && !Array.isArray(found) ? found : {};
+    }
+    var queueStore = storedMessages(QUEUE_STORAGE_KEY);
+    /* A reload cannot know whether an in-flight POST reached the daemon. */
+    Object.values(queueStore).forEach(function (items) {
+      (items || []).forEach(function (item) {
+        if (!item) return;
+        if (item.status === 'sending') item.status = 'unverified';
+        delete item.done;
       });
-      return initial;
-    })();
+    });
+    /* What Dingo has taken and the agent has not read yet. It leaves when its event arrives. */
+    var takenStore = storedMessages(TAKEN_STORAGE_KEY);
 
     function persistQueue() {
       try {
         window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queueStore));
+        window.localStorage.setItem(TAKEN_STORAGE_KEY, JSON.stringify(takenStore));
       } catch (e) { /* storage may be unavailable; keep the in-memory copy */ }
-    }
-
-    function queueDestination() {
-      return state.selectedId || '__draft__';
     }
 
     function queueFor(dest, create) {
@@ -3501,16 +3485,25 @@
     /* These programs read a new message at their next step, as they do in a terminal. */
     function takesMessagesWhileItWorks(id) {
       var run = getRun(id);
-      return !!run && run.status === 'running' && !queueFor(id, false).length;
+      return !!run && run.status === 'running' && queueFor(id, false).every(function (item) { return item.steer; });
     }
-    function addWhileItWorks(dest, text) {
+    function addWhileItWorks(dest, item) {
+      item.steer = true;
+      startSending(dest, item);
       function wait() {
-        enqueueMessage(dest, text, false);
-        renderQueue();
+        item.steer = false;
+        item.status = 'queued';
+        persistQueue();
         flushQueues();
+        drawSent();
       }
-      apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + queueMessageId(), body: text, wake_on_restart: true, only_while_working: true })
-        .then(function (r) { return r.working === false ? wait() : pollRuns(); })
+      apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + item.id, body: item.text, wake_on_restart: true, only_while_working: true })
+        .then(function (r) {
+          if (r.working === false) return wait();
+          takenByDingo(dest, item);
+          drawSent();
+          return pollRuns();
+        })
         .catch(wait);
     }
 
@@ -3535,27 +3528,14 @@
       return !!state.selectedId && runIsBusy(state.selectedId);
     }
 
-    function queueItemStatusLabel(item) {
-      if (item.status === 'sending') return 'Sending…';
-      if (item.status === 'unverified') return 'Delivery unverified';
-      return 'Queued';
-    }
-
-    function editQueueItem(item) {
-      var dest = queueDestination();
-      var inp = document.getElementById('main-input');
-      if (inp.value) { toast('Save your current draft before editing', 'error'); return; }
+    function editQueueItem(dest, item) {
+      var inp = document.getElementById(dest === state.selectedId ? 'main-input' : 'subagent-input');
+      if (inp.value) { toast('Send or clear the text in the message box first', 'error'); return; }
       removeQueueItem(dest, item.id);
       inp.value = item.text;
       growInput(inp);
       inp.focus();
-      renderQueue();
-      setComposerMode();
-    }
-
-    function removeQueueAction(item) {
-      removeQueueItem(queueDestination(), item.id);
-      renderQueue();
+      drawSent();
       setComposerMode();
     }
 
@@ -3564,118 +3544,69 @@
       item.status = 'queued';
       persistQueue();
       flushQueues();
-      renderQueue();
+      drawSent();
     }
 
     var interrupting = new Set();
 
-    function addSendNow(row, dest, item) {
-      if (item.status !== 'queued') return;
-      var button = el('button', 'queue-action', 'Send now');
-      button.type = 'button';
-      button.disabled = interrupting.has(dest) || queueFor(dest, false).some(function (entry) {
-        return entry.status !== 'queued';
-      });
-      button.onclick = async function () {
-        var run = getRun(dest);
-        var queue = queueFor(dest, false);
-        if (!run || interrupting.has(dest) || !queue.includes(item) ||
-            queue.some(function (entry) { return entry.status !== 'queued'; })) return;
-        if (runIsBusy(dest)) {
-          interrupting.add(dest);
-          renderQueue();
-          try {
-            await apiPost('/api/runs/' + encodeURIComponent(dest) + '/cancel', {});
-          } catch (err) {
-            toast('Could not stop this task. Queue unchanged. ' + err.message, 'error');
-            return;
-          } finally {
-            interrupting.delete(dest);
-            renderQueue();
-          }
+    async function sendNow(dest, item) {
+      var run = getRun(dest);
+      var queue = queueFor(dest, false);
+      if (!run || interrupting.has(dest) || !queue.includes(item) ||
+          queue.some(function (entry) { return entry.status !== 'queued'; })) return;
+      if (runIsBusy(dest)) {
+        interrupting.add(dest);
+        drawSent();
+        try {
+          await apiPost('/api/runs/' + encodeURIComponent(dest) + '/cancel', {});
+        } catch (err) {
+          toast('Could not stop this task. Your message still waits. ' + err.message, 'error');
+          return;
+        } finally {
+          interrupting.delete(dest);
+          drawSent();
         }
-        var index = queue.indexOf(item);
-        if (index < 0) return;
-        queue.splice(index, 1);
-        queue.unshift(item);
-        persistQueue();
-        renderQueue();
-        if (runIsBusy(dest)) pollRuns();
-        else flushQueues();
-      };
-      row.appendChild(button);
+      }
+      var index = queue.indexOf(item);
+      if (index < 0) return;
+      queue.splice(index, 1);
+      queue.unshift(item);
+      persistQueue();
+      drawSent();
+      if (runIsBusy(dest)) pollRuns();
+      else flushQueues();
     }
 
-    function renderQueue() {
-      var sub = document.getElementById('sub-queue');
-      function waits(item) { return item.status !== 'sending'; }
-      var items = queueFor(state.mapSelectedId, false).filter(waits);
-      var subKey = JSON.stringify([state.mapSelectedId,items,interrupting.has(state.mapSelectedId)]);
-      if (sub.queueKey !== subKey) {
-        sub.queueKey = subKey;
-        sub.hidden = !items.length;
-        sub.textContent = '';
-        items.forEach(function (item) {
-          var row = el('div', 'composer-queue-item');
-          row.appendChild(el('span','composer-queue-text',queueItemStatusLabel(item) + ' · ' + item.text));
-          addSendNow(row, state.mapSelectedId, item);
-          if (item.status === 'unverified') {
-            var retry = el('button', 'queue-action', 'Retry');
-            retry.onclick = function () { retryQueueItem(item); };
-            row.appendChild(retry);
-          }
-          if (item.status !== 'sending') {
-            var remove = el('button', 'queue-action', 'Remove');
-            remove.onclick = function () { removeQueueItem(state.mapSelectedId,item.id); renderQueue(); };
-            row.appendChild(remove);
-          }
-          sub.appendChild(row);
-        });
+    /* What a sent message waits for, in words for a person. Nothing when it is on its way. */
+    function waitReason(run, item, first) {
+      if (item.status === 'unverified') return 'Not confirmed';
+      if (item.status !== 'queued' && !item.steer) return '';
+      if (run.status === 'verifying') return 'Waits until the checks are done';
+      if (run.status === 'reviewing') return 'Waits until the review is done';
+      if (run.status === 'queued') return 'Waits until ' + agentName(run) + ' starts';
+      if (!ACTIVE_STATUSES[run.status]) return '';
+      if (item.steer) return 'Waits until ' + agentName(run) + ' finishes the current step';
+      return first ? 'Waits until ' + agentName(run) + ' is done' : 'Waits for the message above';
+    }
+    function waitNote(run, item, reason) {
+      var bad = item.status === 'unverified', queue = queueFor(run.id, false);
+      var note = el('span', 'msg-wait' + (bad ? ' bad' : ''));
+      note.setAttribute('role', 'status');
+      note.append(icon(bad ? 'info' : 'routine'), reason);
+      if (bad) note.title = 'Dingo got no answer, so the message may have arrived. It never arrives twice.';
+      var out = [note];
+      function act(label, fn, off) {
+        var b = plainButton('queue-action', label, fn);
+        b.disabled = !!off;
+        out.push(b);
       }
-      var host = document.getElementById('composer-queue');
-      if (!host) return;
-      var q = queueFor(queueDestination(), false).filter(waits);
-      var queueKey = JSON.stringify([queueDestination(), state.queueOpen, q, interrupting.has(queueDestination())]);
-      if (host.queueKey === queueKey) return;
-      host.queueKey = queueKey;
-      var total = q.length;
-      host.hidden = total === 0;
-      if (!total) return;
-      document.getElementById('composer-queue-count').textContent =
-        total + (total === 1 ? ' message queued' : ' messages queued');
-      document.getElementById('composer-queue-toggle').textContent = state.queueOpen ? 'Hide' : 'Show';
-      document.getElementById('composer-queue-head').setAttribute('aria-expanded', state.queueOpen ? 'true' : 'false');
-      var list = document.getElementById('composer-queue-list');
-      list.hidden = !state.queueOpen;
-      list.textContent = '';
-      q.forEach(function (item, idx) {
-        var li = el('li', 'composer-queue-item');
-        li.setAttribute('data-message-id', item.id);
-        li.appendChild(el('span', 'composer-queue-index', String(idx + 1)));
-        var text = el('span', 'composer-queue-text', item.text);
-        text.title = item.text;
-        li.appendChild(text);
-        li.appendChild(el('span', 'composer-queue-status ' + item.status, queueItemStatusLabel(item)));
-
-        addSendNow(li, queueDestination(), item);
-        if (item.status === 'unverified') {
-          var retry = el('button', 'queue-action', 'Retry');
-          retry.type = 'button';
-          retry.addEventListener('click', function () { retryQueueItem(item); });
-          li.appendChild(retry);
-        }
-        var edit = el('button', 'queue-action', 'Edit');
-        edit.type = 'button';
-        edit.disabled = item.status !== 'queued';
-        edit.addEventListener('click', function () { editQueueItem(item); });
-        li.appendChild(edit);
-        var remove = el('button', 'queue-action', 'Remove');
-        remove.type = 'button';
-        remove.disabled = item.status === 'sending';
-        remove.addEventListener('click', function () { removeQueueAction(item); });
-        li.appendChild(remove);
-        list.appendChild(li);
-      });
+      if (bad) act('Try again', function () { retryQueueItem(item); });
+      if (item.status === 'queued') {
+        act('Send now', function () { sendNow(run.id, item); }, interrupting.has(run.id) || queue.some(function (entry) { return entry.status !== 'queued'; }));
+        act('Edit', function () { editQueueItem(run.id, item); });
+      }
+      if (bad || item.status === 'queued') act('Remove', function () { removeQueueItem(run.id, item.id); drawSent(); setComposerMode(); });
+      return out;
     }
 
     function mainComposerHasDraft() {
@@ -3996,22 +3927,70 @@
       });
     });
 
-    /* A message on its way shows in the open chat at once, as an event of its own. The event
-       that Dingo records for it takes its place. */
-    var outgoing = {};
-    function withOutgoing(run, events) {
-      var sent = run && outgoing[run.id];
-      if (!sent) return events;
-      var last = events.length ? events[events.length - 1].seq : -1;
-      if (sent.after === undefined) sent.after = last;
-      var recorded = events.some(function (ev) { return ev.role === 'user' && ev.seq > sent.after; });
-      var over = sent.accepted !== undefined && lastAppliedPoll > sent.accepted && !ACTIVE_STATUSES[run.status];
-      if (recorded || over || Date.now() - sent.at > 30000) { delete outgoing[run.id]; return events; }
-      return events.concat({ seq: last + 0.5, role: 'user', created_at_ms: sent.at, event: { type: 'text_delta', text: sent.text } });
+    /* A sent message stands at the end of its chat from the first frame on, and keeps its node
+       when the event that Dingo records for it arrives. `sentAs` names the message of an event. */
+    var sentAs = {};
+    function sentMessages(run, events) {
+      var taken = takenStore[run.id] || [];
+      return taken.concat(queueStore[run.id] || []).filter(function (item) {
+        if (item.done) return false;
+        if (item.status === 'queued') return true;
+        function fits(ev) {
+          return ev.role === 'user' && (ev.event || {}).type === 'text_delta' && !sentAs[run.id + ':' + ev.seq] &&
+            (item.after !== undefined ? ev.seq > item.after : ev.created_at_ms >= item.sent_at - 2000);
+        }
+        var found = events.find(function (ev) { return fits(ev) && String(ev.event.text).trim() === item.text.trim(); }) ||
+          (item.status === 'taken' && !item.steer && events.find(fits));
+        if (found) sentAs[run.id + ':' + found.seq] = item.id;
+        /* An event can be missing, and a session that rests brings it no more. */
+        else if (item.status !== 'taken' || ACTIVE_STATUSES[run.status] || run.status === 'waiting' || Date.now() - item.taken_at < 30000) return true;
+        item.done = true;
+        if (item.status !== 'sending') dropSent(run.id, item);
+        return false;
+      });
     }
-    function drawChatOf(dest) {
-      if (dest === state.selectedId) renderChat();
-      else if (dest === state.mapSelectedId) loadSubagentEvents(false);
+    function dropSent(dest, item) {
+      removeQueueItem(dest, item.id);
+      var left = (takenStore[dest] || []).filter(function (other) { return other.id !== item.id; });
+      if (left.length) takenStore[dest] = left;
+      else delete takenStore[dest];
+      persistQueue();
+    }
+    /* A message is on its way to a session that rests: it is about to work. */
+    function wakes(runId) {
+      function goes(item) { return !item.steer && (item.status === 'sending' || item.status === 'taken'); }
+      return queueFor(runId, false).some(goes) || (takenStore[runId] || []).some(goes);
+    }
+    function startSending(dest, item) {
+      item.status = 'sending';
+      item.sent_at = Date.now();
+      if (dest === state.selectedId && state.events.length) item.after = state.lastSeq;
+      else if (dest === state.subRun && state.subEvents.length) item.after = state.subLastSeq;
+      else delete item.after;
+      persistQueue();
+    }
+    function takenByDingo(dest, item) {
+      removeQueueItem(dest, item.id);
+      if (item.done) return;
+      item.status = 'taken';
+      item.taken_at = Date.now();
+      (takenStore[dest] = takenStore[dest] || []).push(item);
+      persistQueue();
+    }
+    function drawTimeline() { renderTimeline(document.getElementById('timeline'), state.events, state.evFilter); }
+    function drawSideTimeline() { renderTimeline(document.getElementById('subagent-timeline'), state.subEvents, 'all'); }
+    function drawSent() {
+      if (state.selectedId || starting) { drawTimeline(); drawProof(); }
+      if (state.subRun && state.subRun === state.mapSelectedId && state.subRun !== state.selectedId) drawSideTimeline();
+    }
+
+    /* The first message of a new session stands in the chat before the session exists. */
+    var starting = null, startedRun = null;
+    function showStarting(text, role) {
+      starting = { id: '', prompt: text, role: role, status: 'running', created_at_ms: Date.now() };
+      document.getElementById('welcome-view').hidden = document.getElementById('bot-chat-empty').hidden = true;
+      document.getElementById('timeline').hidden = false;
+      drawSent();
     }
 
     var optimisticBusy = {};
@@ -4019,36 +3998,27 @@
       if (item.status !== 'queued') return;
       var before = getRun(dest);
       var previousUpdate = before && before.updated_at_ms;
-      item.status = 'sending';
-      if (dest === state.selectedId || dest === state.mapSelectedId) outgoing[dest] = { text: item.text, at: Date.now() };
-      persistQueue();
-      renderQueue();
-      drawChatOf(dest);
+      startSending(dest, item);
+      drawSent();
       apiPost('/api/runs/' + encodeURIComponent(dest) + '/follow', {
         message_id: item.id,
         prompt: item.text,
         no_review: !!item.no_review
       }).then(function () {
-        removeQueueItem(dest, item.id);
-        if (outgoing[dest]) outgoing[dest].accepted = pollSerial;
+        takenByDingo(dest, item);
         var current = getRun(dest);
         optimisticBusy[dest] = { minPollSerial: pollSerial + 1, previousUpdate: previousUpdate };
         if (current && current.updated_at_ms === previousUpdate) current.status = 'running';
-        renderQueue();
+        drawSent();
         setComposerMode();
         setTimeout(function () { pollRuns(); loadEvents(false); }, 400);
       }).catch(function (e) {
-        /* Leave it in the list with an explicit state; Retry verifies first. */
-        item.status = 'unverified';
-        delete outgoing[dest];
+        /* Leave it in the chat with an explicit state; Try again verifies first. */
+        var busy = /already active|in state '(?:queued|running|verifying|reviewing)'/.test(e.message);
+        item.status = busy ? 'queued' : 'unverified';
         persistQueue();
-        renderQueue();
-        drawChatOf(dest);
-        if (/already active|in state '(?:queued|running|verifying|reviewing)'/.test(e.message)) {
-          item.status = 'queued';
-          persistQueue();
-          renderQueue();
-        } else toast('Delivery unverified: ' + e.message, 'error');
+        drawSent();
+        if (!busy) toast('Your message may not have arrived. ' + e.message, 'error');
       });
     }
 
@@ -5108,7 +5078,7 @@
       var checks = (state.details.verifications || []).filter(function (v) { return !v.not_run; });
       var pictures = filesState.runId === state.selectedId ? filesState.files.filter(function (f) { return f.made && f.kind === 'image'; }).slice(0, 6) : [];
       var changed = document.getElementById('count-diff').textContent;
-      var done = run && !ACTIVE_STATUSES[run.status] && run.status !== 'waiting' && run.status !== 'failed' && run.status !== 'cancelled';
+      var done = run && !wakes(run.id) && !ACTIVE_STATUSES[run.status] && run.status !== 'waiting' && run.status !== 'failed' && run.status !== 'cancelled';
       host.hidden = !done || featureValue('proof', '', true) === false || !(checks.length || pictures.length);
       if (host.hidden) { host.__sig = null; host.replaceChildren(); return; }
       redraw(host, JSON.stringify([run.id, checks.map(function (v) { return [v.command, v.passed]; }), pictures.map(function (f) { return [f.path, f.modified_ms]; }), changed, featureValue('proof', 'shows', 'line')]), function () {
@@ -5533,7 +5503,7 @@
         return 'Please change this file: ' + g.path + '\n' + g.lines.join('\n');
       }).join('\n\n') + (groups.length > 1 ? '\n\nKeep everything else in these files' : '\nKeep everything else in the file') + ' as it is, then check the result.');
       flushQueues();
-      renderQueue();
+      drawSent();
       toast(runIsBusy(runId) ? 'Sent after the current step' : 'Sent', 'success');
     }
 
@@ -6261,7 +6231,7 @@
 
     function showTarget() {
       var run = getRun(state.selectedId);
-      renderQueue();
+      drawSent();
       setComposerMode();
       paintRoutes();
       renderStatusStrip();
@@ -7233,13 +7203,16 @@
       if (dictation && runId !== state.selectedId) cancelDictation();
       if (runId) { state.draftProject = null; state.meetingDraft = null; }
       var changed = state.selectedId !== runId;
+      var begun = !!starting && !!runId && starting.runId === runId;
+      starting = null;
       if (changed) {
+        if (begun) startedRun = runId;
         if (state.selectedId && state.events.length) {
           cacheRunEvents(state.selectedId, state.events, state.lastSeq, state.eventsTruncated);
         }
         var editor = document.getElementById('main-input');
-        drafts.set(state.selectedId, editor.value);
-        editor.value = drafts.get(runId) || '';
+        drafts.set(begun ? runId : state.selectedId, editor.value);
+        if (!begun) editor.value = drafts.get(runId) || '';
         growInput(editor);
         closeSlashPopup();
         while (popovers.length) closePopover(false);
@@ -7292,9 +7265,12 @@
         cancelEventsLoad();
         state.eventsLoading = !restoredFromCache;
         var tlEl = document.getElementById('timeline');
-        tlEl.replaceChildren();
-        tlEl.units = {};
-        tlEl.runId = null;
+        if (begun) tlEl.runId = runId;
+        else {
+          tlEl.replaceChildren();
+          tlEl.units = {};
+          tlEl.runId = null;
+        }
         tlEl.__sig = null;
         state.timelineKey = null;
         setChatFilter('all');
@@ -7529,7 +7505,7 @@
       }
       renderRunDecisions();
       renderFilterNote();
-      renderTimeline(document.getElementById('timeline'), state.events, state.evFilter);
+      drawTimeline();
       rememberFeatures();
       loadFiles(false);
       linkFiles();
@@ -8139,7 +8115,7 @@
       return { text: text, soulLabel: soulLabel, planMode: planMode };
     }
 
-    function buildMessage(role, text, when, messageKey, undoTurn, isErr) {
+    function buildMessage(role, text, when, messageKey, undoTurn, isErr, body) {
       var isUser = role === 'user';
       var parsedUser = isUser ? stripUserPromptDirectives(text) : null;
       var displayText = parsedUser ? parsedUser.text : text;
@@ -8183,8 +8159,10 @@
         editBtn.onclick = function () { confirmUndoMessage(undoTurn, text, true); };
         tools.append(undoBtn, editBtn);
       }
-      var body = el('div', 'msg-body');
-      renderRichText(body, displayText);
+      if (!body) {
+        body = el('div', 'msg-body');
+        renderRichText(body, displayText);
+      }
       if (!isUser) {
         if (isErr) wrap.appendChild(el('strong', '', role));
         wrap.append(tools, body);
@@ -9314,10 +9292,13 @@
 
     function renderTimeline(container, events, filter) {
       var main = container.id === 'timeline';
-      var cur = getRun(main ? state.selectedId : state.mapSelectedId);
+      var cur = getRun(main ? state.selectedId : state.mapSelectedId) || (main && !state.selectedId && starting) || null;
       var childRuns = cur ? state.runs.filter(function (r) { return r.parent_run_id === cur.id; }) : [];
-      events = withOutgoing(cur, events);
-      var sig = transcriptSignature(container, events, filter, cur, childRuns);
+      var sent = cur ? sentMessages(cur, events) : [];
+      var reasons = sent.map(function (item) { return waitReason(cur, item, item === queueFor(cur.id, false)[0]); });
+      var sig = transcriptSignature(container, events, filter, cur, childRuns) + sent.map(function (item, i) {
+        return '~' + [item.id, item.status, item.text.length, reasons[i], interrupting.has(cur.id)].join(':');
+      }).join('');
       if (container.__sig === sig) return;
       if (container.runId !== (cur && cur.id)) { container.replaceChildren(); container.units = {}; container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
@@ -9353,10 +9334,13 @@
         if (!main || !cur || !Number.isInteger(seq)) return null;
         return { runId: cur.id, turn: turn, seq: seq };
       }
-      function userUnit(key, text, when, seq, target) {
-        return { key: key, sig: text.length + ':' + (target ? 1 : 0), build: function () {
-          var node = buildMessage('user', text, when, cur.id + ':' + seq, target);
+      function userUnit(key, text, when, seq, target, notes, state) {
+        return { key: key, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
+          var node = buildMessage('user', text, when, cur.id + ':' + seq, target, false, old && old.said === text.trim() ? old.querySelector('.msg-body') : null);
+          node.said = text.trim();
           node.dataset.seq = seq;
+          node.dataset.sent = key;
+          if (notes) node.querySelector('.msg-meta').append.apply(node.querySelector('.msg-meta'), notes());
           return node;
         } };
       }
@@ -9681,7 +9665,7 @@
         }
         if (b.role === 'user') {
           turn = null;
-          units.push(userUnit('u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.userTurn, b.seq)));
+          units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.userTurn, b.seq)));
           return;
         }
         inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, sig: b.text.length, build: function () {
@@ -9692,17 +9676,27 @@
         } }, b.created_at_ms);
       });
 
-      if (runActive && filter === 'all') {
+      sent.forEach(function (item, i) {
+        if (filter === 'tools' || filter === 'errors') return;
+        turn = null;
+        units.push(userUnit(item.id, item.text, item.sent_at || item.created_at, item.id, null, reasons[i] && function () {
+          return waitNote(cur, item, reasons[i]);
+        }, item.status + reasons[i] + interrupting.has(cur.id)));
+      });
+
+      /* A message that is on its way has set the agent to work, so its row is there at once. */
+      var waking = !!cur && (cur === starting || !runActive && wakes(cur.id));
+      if ((runActive || waking) && filter === 'all') {
         var lastBlock = blocks.length ? blocks[blocks.length - 1] : null;
         var moving = lastBlock && (lastBlock.kind === 'live' ||
           (lastBlock.kind === 'activity' && lastBlock.tools.some(function (t) { return !t.done; })));
-        if (!moving && runSign(cur).mood !== 'wait') {
+        if (sent.length || !moving && runSign(cur).mood !== 'wait') {
           var compacting = lastBlock && lastBlock.kind === 'status' && /compacting context/i.test(lastBlock.text);
-          inTurn('', 'busy', { key: 'busy', sig: String(compacting), build: function () {
-            var row = rowHead({ busy: true, label: compacting ? 'Compacting context' : runSign(cur).text });
+          inTurn('', 'busy', { key: 'busy', sig: compacting + ':' + waking, build: function () {
+            var row = rowHead({ busy: true, label: compacting ? 'Compacting context' : waking ? 'Working' : runSign(cur).text });
             row.classList.add('working');
             if (compacting) row.classList.add('tl-compacting');
-            else row.querySelector('.lbl').dataset.runNow = cur.id;
+            else if (!waking) row.querySelector('.lbl').dataset.runNow = cur.id;
             return row;
           } });
         }
@@ -9711,7 +9705,7 @@
       if (!units.length && filter !== 'all') {
         units.push({ key: 'none', sig: filter, build: function () { return el('div', 'tl-meta', 'Nothing here for this filter.'); } });
       }
-      if (main && filter === 'all' && !events.length && (state.eventsLoading || state.eventsLoadError)) {
+      if (main && cur && cur.id && cur.id !== startedRun && filter === 'all' && !events.length && (state.eventsLoading || state.eventsLoadError)) {
         units.push({ key: 'loading', sig: String(state.eventsLoadError || ''), build: function () {
           var loading = rowHead({ busy: !state.eventsLoadError, icon: 'refresh', label: state.eventsLoadError || 'Loading messages' });
           loading.classList.add('chat-loading');
@@ -13935,7 +13929,7 @@
         if (state.subRun) state.subDrafts.set(state.subRun, input.value);
         input.value = state.subDrafts.get(id) || '';
         state.subRun = id;
-        renderQueue();
+        drawSent();
         setComposerMode();
         state.subLastSeq = 0;
         state.subEvents = [];
@@ -13958,7 +13952,7 @@
         if (state.subEvents.length) {
           state.subLastSeq = state.subEvents[state.subEvents.length - 1].seq || state.subLastSeq;
         }
-        renderTimeline(document.getElementById('subagent-timeline'), state.subEvents, 'all');
+        drawSideTimeline();
       }).catch(function () {});
     }
 
@@ -14211,7 +14205,7 @@
       if (queue) {
         delete queueStore[run.id];
         persistQueue();
-        renderQueue();
+        drawSent();
       }
       state.runs = state.runs.filter(function (r) { return r.id !== run.id; });
       renderSidebar();
@@ -14222,7 +14216,7 @@
           if (queue) {
             queueStore[run.id] = queue;
             persistQueue();
-            renderQueue();
+            drawSent();
           }
           if (e.data && e.data.unsaved) confirmDeleteUnsaved(run, e.data);
           else toast('“' + runName(run) + '” was not deleted: ' + e.message, 'error');
@@ -14689,6 +14683,7 @@
 
     function sendMainMessage() {
       if (dictation) { toast('Finish dictation or press Esc to cancel'); return; }
+      if (starting) { toast('The session is starting. Send this in a moment.'); return; }
       var inp = document.getElementById('main-input');
       var destination = state.selectedId;
       if (!destination && inp.value.trim() && inp.value.trim()[0] !== '/' && !state.directBotDraftId && !state.meetingDraft && needsFolder()) {
@@ -14707,7 +14702,7 @@
         var current = destination === state.selectedId;
         var newer = current ? inp.value : drafts.get(destination);
         if (!newer && rawText) {
-          if (current) inp.value = rawText;
+          if (current) { inp.value = rawText; growInput(inp); setComposerMode(); }
           else drafts.set(destination, rawText);
         }
         if (attached.length && !(pendingAttachments.get(attKey) || []).length) {
@@ -14940,14 +14935,16 @@
       }
       state.soulDismissedKey = '';
       updateSoulIndicator();
+      clearActiveQuotes();
+      if (state.evFilter !== 'all') setChatFilter('all');
       if (destination) {
+        var takes = !noReview && !forAgent && takesMessagesWhileItWorks(destination);
+        var item = enqueueMessage(destination, text, noReview);
+        if (takes) addWhileItWorks(destination, item);
+        else flushQueues();
+        drawSent();
         chatEnd.go();
-        clearActiveQuotes();
-        if (!noReview && !forAgent && takesMessagesWhileItWorks(destination)) addWhileItWorks(destination, text);
-        else enqueueMessage(destination, text, noReview);
-        renderQueue();
         setComposerMode();
-        flushQueues();
       } else {
         var directBot = state.directBotDraftId ? botForId(state.directBotDraftId) : null;
         var meetingDraft = state.meetingDraft || null;
@@ -14974,8 +14971,11 @@
           }
           startPayload.trigger = 'meeting_notes';
         }
+        showStarting(text, startPayload.role_name);
+        chatEnd.go();
+        setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
-          clearActiveQuotes();
+          if (starting) starting.runId = r.run_id;
           if (directBot) state.directBotDraftId = null;
           if (meetingDraft) {
             if (r.run_id && meetingDraft.fileName) rememberMeetingChat(meetingDraft.fileName, r.run_id);
@@ -14983,8 +14983,10 @@
           }
           pollRuns().then(function () {
             if (r.run_id && (!state.selectedId || directBot || meetingDraft)) selectRun(r.run_id);
+            else if (starting) selectRun(null);
           });
         }).catch(function (e) {
+          if (starting) selectRun(null);
           recoverDraft();
           toast(e.message, 'error');
         });
@@ -14997,9 +14999,11 @@
       var text = inp.value.trim();
       if (!id || !text) return;
       inp.value = '';
+      growInput(inp);
       enqueueMessage(id, text, false);
-      renderQueue();
       flushQueues();
+      drawSent();
+      sideEnd.go();
     }
 
     /* -------------------------------------------------------------------
@@ -17147,7 +17151,7 @@
         if (panelShows('agent')) loadSubagentEvents(false);
         renderStatusStrip();
         renderApprovals();
-        renderQueue();
+        drawSent();
         setComposerMode();
       }, function () {
         if (serial < lastAppliedPoll) return;
@@ -18940,11 +18944,6 @@
         }
       }
     }
-
-    document.getElementById('composer-queue-head').addEventListener('click', function () {
-      state.queueOpen = !state.queueOpen;
-      renderQueue();
-    });
 
     /* Each program judges its own calls. A row says what the chosen mode of one lets it do. */
     function renderProviderModes() {
@@ -23639,7 +23638,7 @@
     layoutInitialPanels();
     autoToggleAgentMap(null);
     pollStatus();
-    renderQueue();
+    drawSent();
     setComposerMode();
     pollRuns();
     var wasMobile = viewportMatches(NARROW_LEFT);

@@ -1939,14 +1939,14 @@ def check_quotes(page):
     page.click("#main-send-btn")
     expect(quotes).to_be_hidden()
     expect(get("#main-input")).to_have_value("")
-    queued = get("#composer-queue-list li")
+    queued = get("#timeline .msg-user", has=get(".msg-wait"))
     expect(queued).to_have_count(1)
-    expect(queued.first).to_contain_text("> " + quote_text)
-    expect(queued.first).to_contain_text("> daemon restarts")
+    expect(queued.first).to_contain_text(quote_text)
+    expect(queued.first).to_contain_text("daemon restarts")
     expect(queued.first).to_contain_text("Bunu retry testinde kontrol et")
     expect(queued.first).to_contain_text("Quoted reply")
-    queued.first.get_by_text("Remove").click()
-    expect(get("#composer-queue")).to_be_hidden()
+    queued.first.get_by_role("button", name="Remove").click()
+    expect(queued).to_have_count(0)
 
     # Quote + note alone can be queued even when #main-input is empty.
     select_quote_text(user_body, "daemon restarts")
@@ -1957,8 +1957,8 @@ def check_quotes(page):
     expect(quotes).to_be_hidden()
     expect(queued).to_have_count(1)
     expect(queued.first).to_contain_text("Sadece alıntı notu")
-    queued.first.get_by_text("Remove").click()
-    expect(get("#composer-queue")).to_be_hidden()
+    queued.first.get_by_role("button", name="Remove").click()
+    expect(queued).to_have_count(0)
 
 
 def check_chat_restore(page):
@@ -2122,19 +2122,20 @@ def check_sent_message(page):
         page.fill("#main-input", "Start the next step")
         page.press("#main-input", "Enter")
         expect(bubble).to_have_count(1)
-        expect(get("#composer-queue")).to_be_hidden()
+        expect(bubble.locator(".msg-wait")).to_have_count(0)
         route = held.pop()
         if accepted:
             recorded.append(dict(seq=1, role="user", created_at_ms=NOW, event=dict(type="text_delta", text="Start the next step")))
             route.fulfill(json=dict(ok=True))
             page.wait_for_timeout(900)
             expect(bubble).to_have_count(1)
-            expect(get("#composer-queue")).to_be_hidden()
+            expect(bubble.locator(".msg-wait")).to_have_count(0)
         else:
-            # What did not arrive waits below the chat, where it can be sent again.
+            # What did not arrive says so in its place, where it can be sent again.
             route.fulfill(status=500, json=dict(error="no answer"))
-            expect(get("#composer-queue")).to_contain_text("Delivery unverified")
-            get("#composer-queue").get_by_text("Remove").click()
+            expect(bubble).to_contain_text("Not confirmed")
+            expect(bubble.get_by_role("button", name="Try again")).to_be_visible()
+            bubble.get_by_role("button", name="Remove").click()
     page.unroute("**/api/runs/vega/events*")
     page.unroute("**/api/runs/vega/follow")
     vega = next(r for r in runs if r["id"] == "vega")
@@ -5323,18 +5324,19 @@ def test_workspace():
         for text in ("first", "second", "third"):
             page.fill("#main-input", text)
             page.click("#main-send-btn")
-        get("#composer-queue-list li").nth(1).get_by_text("Remove").click()
+        waits = get("#timeline .msg-user", has=get(".msg-wait"))
+        waits.nth(1).get_by_role("button", name="Remove").click()
         page.reload()
-        expect(get("#composer-queue-list li")).to_have_count(2)
+        expect(waits).to_have_count(2)
+        expect(waits.last).to_contain_text("Waits for the message above")
         assert not posts, posts
-        send_now = get("#composer-queue-list li").last.get_by_text("Send now")
-        send_now.click()
-        expect(get("#composer-queue-list li").first).to_contain_text("third")
+        waits.last.get_by_role("button", name="Send now").click()
+        expect(waits.first).to_contain_text("third")
         assert posts.pop()[0].endswith("/zephyr/cancel")
         for remaining in (1, 0):
             runs[1]["status"] = "completed"
             refresh(page)
-            expect(get("#composer-queue-list li:visible")).to_have_count(remaining)
+            expect(waits).to_have_count(remaining)
         assert [p["prompt"] for _, p in posts] == ["third", "first"]
         assert posts[0][1]["message_id"] != posts[1][1]["message_id"]
         runs[1]["status"] = "running"
@@ -5346,7 +5348,8 @@ def test_workspace():
         page.wait_for_timeout(200)
         path, sent = last_post("/zephyr/steer")
         assert sent["body"] == "use tabs" and sent["wake_on_restart"], sent
-        expect(get("#composer-queue")).to_be_hidden()
+        expect(waits).to_have_count(1)
+        expect(waits).to_contain_text("finishes the current step")
         at_work["hears"] = False
         status_state["background_runs"] = ["zephyr"]
         refresh(page)
@@ -5390,6 +5393,8 @@ def test_workspace():
         page.set_viewport_size({"width": 1440, "height": 900})
         events[:] = [dict(seq=0, role="user", event=dict(type="text_delta", text="devam"),
                          created_at_ms=NOW)]
+        # This server took messages above and never recorded them, which the real one always does.
+        page.evaluate("localStorage.removeItem('dingo.composer.taken.v1')")
         page.reload()
         messages = get("#timeline .msg-user .msg-body")
         expect(messages).to_have_text([runs[1]["prompt"], "devam"])
@@ -5814,7 +5819,7 @@ def test_diff_notes():
         assert not follows, follows
         to_chat(page)
         expect(get("#main-input")).to_have_value("my unsent draft")
-        expect(get("#composer-queue")).to_contain_text("Please change this file")
+        expect(get("#timeline .msg-user", has=get(".msg-wait"))).to_contain_text("Please change this file")
         runs[1]["status"] = "completed"
         with page.expect_request(lambda r: r.url.endswith("/zephyr/follow")):
             refresh(page)
@@ -6001,9 +6006,125 @@ def test_chat_stays_at_the_end():
     assert not problems, problems
 
 
+def test_sent_message_has_its_place_at_once():
+    """From the first frame after Enter a message is in the chat, once, and says what it waits for."""
+    # The frames are counted from the key press. `spots` keeps where the bubble was in each of them.
+    watch = """([list, text]) => { window.spots = null;
+        addEventListener('keydown', e => { if (e.key === 'Enter' && !window.spots) window.spots = []; }, { capture: true });
+        const seen = new ResizeObserver(() => { if (!window.spots) return;
+            const all = [...document.querySelectorAll(list + ' .msg-user .bubble')].filter(n => n.textContent.includes(text));
+            spots.push([all.length, all.length ? Math.round(all[0].getBoundingClientRect().top) : null]); });
+        (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
+    waiting = {"working": "Waits until Alpha finishes the current step", "checking": "Waits until the checks are done",
+               "review": "Waits until the review is done"}
+    text, problems = "Where did this go", []
+    saved, count = [dict(r) for r in runs], len(events)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        for case in ("idle", "working", "checking", "review", "picture", "new session", "side agent"):
+            runs[0]["status"] = "completed" if case == "side agent" else "running"
+            runs[1]["status"] = {"working": "running", "checking": "verifying", "review": "reviewing"}.get(case, "completed")
+            held, recorded = [], []
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+
+            def handler(route):
+                url = route.request.url
+                path = url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/steer", "/api/runs")):
+                    return held.append(route)
+                if path.endswith("/events"):
+                    after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+                    old = [] if "/fresh/" in path else events
+                    return route.fulfill(json=dict(events=[e for e in old + recorded if e["seq"] > after], truncated=False))
+                respond(route)
+
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            box, chat = page.locator("#main-input"), "#timeline"
+            if case == "side agent":
+                page.click("#toggle-right-btn")
+                page.click("#panel-tab-agent")
+                box, chat = page.locator("#subagent-input"), "#subagent-timeline"
+                expect(page.locator(chat + " .msg").first).to_be_visible()
+            if case == "new session":
+                page.click("#new-session-btn")
+            if case == "picture":
+                page.set_input_files("#image-file", dict(name="a.png", mimeType="image/png", buffer=b"\x89PNG\r\n\x1a\n0000"))
+                expect(page.locator("#composer-attachments")).to_be_visible()
+            page.wait_for_timeout(200)
+            page.evaluate(watch, [chat, text])
+            box.press_sequentially(text)
+            box.press("Enter")
+            page.wait_for_timeout(250)
+            spots = page.evaluate("spots")
+            assert spots[0][0] == 1, f"{case}: not in the first frame: {spots[:5]}"
+            bubble = page.locator(chat + " .msg-user", has_text=text)
+            expect(bubble).to_be_in_viewport(ratio=0.9)
+            if case in waiting:
+                expect(bubble.locator(".msg-wait")).to_have_text(waiting[case])
+            else:
+                expect(bubble.locator(".msg-wait")).to_have_count(0)
+            expect(box).to_have_value("")
+            # Typing goes on while the server has not answered.
+            box.press_sequentially("next")
+
+            # The answer, then the recorded event: one message, and it does not move.
+            if case in ("checking", "review"):
+                assert not held, "a message was sent into a check"
+                runs[1]["status"] = "completed"
+                refresh(page)
+                page.wait_for_timeout(200)
+            sent = held.pop()
+            body = sent.request.post_data_json
+            page.evaluate("spots.length = 0")
+            if case == "new session":
+                runs.insert(0, session("Fresh", body["prompt"], "running"))
+                sent.fulfill(json=dict(run_id="fresh"))
+                expect(page.locator(".run-title")).to_have_text("Fresh")
+            else:
+                sent.fulfill(json=dict(ok=True))
+                target = next(r for r in runs if f"/runs/{r['id']}/" in sent.request.url)
+                target.update(status="running", updated_at_ms=target["updated_at_ms"] + 1)
+                page.wait_for_timeout(600)
+                recorded.append(dict(seq=count + 1, role="user", created_at_ms=NOW,
+                                     event=dict(type="text_delta", text=body.get("prompt") or body["body"])))
+                refresh(page)
+            expect(bubble.locator(".undo-text") if case != "side agent" else bubble).to_have_count(1)
+            page.wait_for_timeout(300)
+            spots = page.evaluate("spots")
+            assert {n for n, _ in spots} == {1}, f"{case}: shown {sorted({n for n, _ in spots})} times"
+            tops = [top for _, top in spots]
+            assert max(tops) - min(tops) <= 1, f"{case}: it moved from {tops[0]}: {sorted(set(tops))}"
+            expect(bubble.locator(".msg-wait")).to_have_count(0)
+            expect(box).to_have_value("next")
+            page.close()
+            runs[:] = [dict(r) for r in saved]
+
+        # A session that cannot start gives the text back.
+        page = browser.new_page()
+        page.route("**/*", respond)
+        page.route("**/api/runs", lambda route: route.fulfill(status=500, json=dict(error="no disk space")) if route.request.method == "POST" else respond(route))
+        page.goto(PRIVATE_LINK)
+        page.click("#new-session-btn")
+        page.fill("#main-input", text)
+        page.press("#main-input", "Enter")
+        expect(page.locator("#toast-host")).to_contain_text("no disk space")
+        expect(page.locator("#main-input")).to_have_value(text)
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#timeline")).to_be_hidden()
+        browser.close()
+    runs[:] = saved
+    posts.clear()
+    assert not problems, problems
+
+
 if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
     test_diff_notes()
     test_chat_stays_at_the_end()
+    test_sent_message_has_its_place_at_once()
     test_workspace()
