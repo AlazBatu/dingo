@@ -28,7 +28,7 @@ use crate::config::{
 use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{load_for_run, run_hooks_with_cargo_target_dir, HookEvent, HooksConfig};
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
-use crate::permissions::{ApprovalCallback, ApprovalRequest, PermissionPolicy};
+use crate::permissions::{ApprovalCallback, ApprovalRequest, EffectClass, PermissionPolicy};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_provider_exhausted, QuotaSnapshot};
 use crate::rewind::{TurnRecorder, Writes};
@@ -36,7 +36,7 @@ use crate::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
 };
 use crate::stacked::Stacked;
-use crate::store::{now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
+use crate::store::{decided, now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::tools::{enter_run_context, ToolRunContext};
 use crate::turn_context::{Heard, Listener, TurnContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
@@ -224,7 +224,8 @@ pub const REVIEW_VERDICT_JSON_SCHEMA: &str = r#"{
   "properties": {
     "verdict": { "type": "string", "enum": ["APPROVE", "REJECT"] },
     "reason": { "type": "string" },
-    "issues": { "type": "array", "items": { "type": "string" } }
+    "issues": { "type": "array", "items": { "type": "string" } },
+    "decisions": { "type": "array", "items": { "type": "string" } }
   }
 }"#;
 
@@ -237,6 +238,9 @@ pub struct StructuredReviewVerdict {
     pub reason: Option<String>,
     #[serde(default)]
     pub issues: Vec<String>,
+    /// Read by [`crate::store::decided`]. Whatever stands here, the verdict holds.
+    #[serde(default)]
+    pub decisions: serde_json::Value,
 }
 
 /// Validates and converts a strict JSON [`StructuredReviewVerdict`] payload.
@@ -268,7 +272,7 @@ pub fn parse_structured_review_verdict(raw_json: &str) -> Result<ReviewVerdict, 
     }
 }
 
-fn extract_verdict_json_candidate(output: &str) -> Option<&str> {
+pub(crate) fn extract_verdict_json_candidate(output: &str) -> Option<&str> {
     let trimmed = output.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains("\"verdict\"") {
         return Some(trimmed);
@@ -302,6 +306,7 @@ fn extract_verdict_json_candidate(output: &str) -> Option<&str> {
 /// Parses either a strict JSON [`StructuredReviewVerdict`] (`additionalProperties: false`)
 /// or `VERDICT: APPROVE(D)` / `VERDICT: REJECT(ED)[: - — <reason>]` from Watchdog output.
 pub fn parse_review_verdict(output: &str) -> ReviewVerdict {
+    let output = &decided::without_decisions(output);
     if let Some(json_candidate) = extract_verdict_json_candidate(output) {
         return match parse_structured_review_verdict(json_candidate) {
             Ok(verdict) => verdict,
@@ -1010,6 +1015,80 @@ impl<'a> RunContext<'a> {
         Ok(true)
     }
 
+    /// Gets the decisions of a turn that went well on the list. A Watchdog has named them in its
+    /// answer. A lead that changed files and recorded none is asked, once and before its turn is
+    /// over. When the user writes meanwhile, the turn goes on with their message.
+    fn list_decisions(
+        &mut self,
+        adapter: &dyn CliAdapter,
+        params: &LoopParams<'_>,
+        turn: &mut AgentPhaseResult,
+        began_ms: i64,
+    ) -> Result<(), EngineError> {
+        let role = crate::role_id_for_name(params.primary_role);
+        let is_watchdog = role == "watchdog";
+        let is_lead = role == "alpha"
+            && !matches!(self.actor.trigger.as_deref(), Some("room" | "room_chat"))
+            && (self.store.get_run(self.run_id)?).is_some_and(|run| run.parent_run_id.is_none());
+        if self.is_cancelled()
+            || !(is_watchdog || is_lead && turn.did > Did::Read)
+            || !decided::is_wanted(self.data_dir, self.project_root)
+        {
+            return Ok(());
+        }
+        let recorded = if is_watchdog {
+            let found = &turn.output_text;
+            self.store
+                .record_decisions_of_watchdog(self.run_id, found, now_ms())
+        } else {
+            let Some(session) = self.session_id.clone() else {
+                return Ok(());
+            };
+            // Without git nothing but the calls tells.
+            let has_changed = match &self.turn_end.recorder {
+                Some(recorder) => recorder.has_changes(),
+                None => {
+                    turn.did == Did::Edit
+                        && self.permission_policy.mode
+                            != crate::permissions::PermissionMode::ReadOnly
+                }
+            };
+            if !has_changed || self.store.has_decided_since(self.run_id, began_ms)? {
+                return Ok(());
+            }
+            let question = AdapterRequest {
+                prompt: self.store.ask_the_lead(self.run_id),
+                working_dir: params.exec_dir.to_path_buf(),
+                role_instructions: params.role_instructions.map(ToOwned::to_owned),
+            };
+            let last_seq = self.store.next_event_seq(self.run_id)? - 1;
+            let mut aside = Aside::begin(self.store, self.run_id, last_seq, &self.cancel_flag);
+            let role = params.primary_role;
+            let asked = self.run_agent(
+                role,
+                adapter,
+                &question,
+                None,
+                Some(&session),
+                Some(&mut aside),
+            )?;
+            if aside.is_open() {
+                turn.error = asked.error;
+                turn.limit_resets_at = asked.limit_resets_at;
+                if !asked.output_text.is_empty() {
+                    turn.output_text = asked.output_text;
+                    turn.summary = asked.summary;
+                }
+            }
+            self.store
+                .record_own_decisions(self.run_id, &aside.said, now_ms())
+        };
+        if let Err(err) = recorded {
+            eprintln!("dingo: decisions of {} are not listed: {err}", self.run_id);
+        }
+        Ok(())
+    }
+
     /// Runs the `on_finish` hooks and ends the record of the turn, once.
     fn close_turn(&mut self, status: RunStatus) {
         let end = std::mem::take(&mut self.turn_end);
@@ -1030,6 +1109,7 @@ impl<'a> RunContext<'a> {
         request: &AdapterRequest,
         fallback_full_prompt: Option<&str>,
         resume_session_id: Option<&str>,
+        mut aside: Option<&mut Aside>,
     ) -> Result<AgentPhaseResult, EngineError> {
         if self.is_cancelled() {
             return Ok(AgentPhaseResult {
@@ -1037,6 +1117,7 @@ impl<'a> RunContext<'a> {
                 summary: None,
                 error: Some("cancelled by user".to_owned()),
                 limit_resets_at: None,
+                did: Did::Read,
             });
         }
 
@@ -1051,7 +1132,10 @@ impl<'a> RunContext<'a> {
             read_only: is_read_only_role(role)
                 || self.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
             max_tool_calls: self.max_tool_calls,
-            cancel_flag: self.cancel_flag.clone(),
+            cancel_flag: match &aside {
+                Some(aside) => Some(Arc::clone(&aside.stop)),
+                None => self.cancel_flag.clone(),
+            },
             permission_policy: self.permission_policy.clone(),
             approval_handler: self.approval_handler.clone(),
             actor,
@@ -1086,6 +1170,7 @@ impl<'a> RunContext<'a> {
                     summary: None,
                     error: Some(text),
                     limit_resets_at: None,
+                    did: Did::Read,
                 });
             }
         }
@@ -1094,7 +1179,7 @@ impl<'a> RunContext<'a> {
         let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
         let mut active_request = request.clone();
         let mut current_resume = resume_session_id.map(ToOwned::to_owned);
-        self.shortened = false;
+        self.shortened &= aside.is_some();
         'provider_loop: loop {
             let current_kind = owned_fallback
                 .as_deref()
@@ -1107,6 +1192,7 @@ impl<'a> RunContext<'a> {
                         summary: None,
                         error: Some("cancelled by user".to_owned()),
                         limit_resets_at: None,
+                        did: Did::Read,
                     });
                 }
 
@@ -1155,6 +1241,11 @@ impl<'a> RunContext<'a> {
                                 }
                             }
                             return;
+                        }
+                        if let Some(aside) = aside.as_deref_mut() {
+                            if !aside.shows(&event, self.store, self.run_id) {
+                                return;
+                            }
                         }
                         match &event {
                             // One "thought, not shared" marker per stretch of thinking.
@@ -1254,8 +1345,10 @@ impl<'a> RunContext<'a> {
                                     output,
                                     is_error,
                                 } => work.note(name, output, *is_error),
+                                AgentEvent::ToolCall { name, input } => {
+                                    work.called(name, input, &active_request.working_dir);
+                                }
                                 AgentEvent::Thinking { .. }
-                                | AgentEvent::ToolCall { .. }
                                 | AgentEvent::Notice { .. }
                                 | AgentEvent::Unknown => {}
                             }
@@ -1322,6 +1415,7 @@ impl<'a> RunContext<'a> {
                             summary: final_summary,
                             error: Some("cancelled by user".to_owned()),
                             limit_resets_at: None,
+                            did: Did::Read,
                         });
                     }
                     return Ok(AgentPhaseResult {
@@ -1339,9 +1433,14 @@ impl<'a> RunContext<'a> {
                                 })
                         }),
                         limit_resets_at: None,
+                        did: work.did,
                     });
                 };
 
+                // Nobody knows of this question, so nobody has to hear that it failed.
+                if aside.as_ref().is_some_and(|aside| !aside.is_open()) && !self.is_cancelled() {
+                    return Ok(AgentPhaseResult::default());
+                }
                 let cancelled = matches!(err, AdapterError::Cancelled) || self.is_cancelled();
                 if cancelled {
                     return Ok(AgentPhaseResult {
@@ -1349,6 +1448,7 @@ impl<'a> RunContext<'a> {
                         summary: final_summary,
                         error: Some("cancelled by user".to_owned()),
                         limit_resets_at: None,
+                        did: Did::Read,
                     });
                 }
 
@@ -1356,7 +1456,7 @@ impl<'a> RunContext<'a> {
                     err,
                     AdapterError::NotApproved(_) | AdapterError::UsageLimit { .. }
                 );
-                if err.is_retryable() || retry_is_useless {
+                if aside.is_none() && (err.is_retryable() || retry_is_useless) {
                     let has_fallbacks = !fallbacks.is_empty();
                     let skip_retry_for_long_rate_limit = has_fallbacks
                         && matches!(
@@ -1392,6 +1492,7 @@ impl<'a> RunContext<'a> {
                                 summary: final_summary,
                                 error: Some("cancelled by user".to_owned()),
                                 limit_resets_at: None,
+                                did: Did::Read,
                             });
                         }
                         if crate::role_id_for_name(role) != "watchdog" && self.session_id.is_some()
@@ -1486,6 +1587,7 @@ impl<'a> RunContext<'a> {
                     summary: final_summary,
                     error: Some(msg),
                     limit_resets_at,
+                    did: work.did,
                 });
             }
 
@@ -1497,6 +1599,7 @@ impl<'a> RunContext<'a> {
             summary: None,
             error: Some("adapter retry loop exited unexpectedly".to_owned()),
             limit_resets_at: None,
+            did: Did::Read,
         })
     }
 }
@@ -1507,21 +1610,55 @@ struct WorkSeen {
     done: bool,
     refused: usize,
     first_refusal: String,
+    did: Did,
+}
+
+/// Whether this tool only says something to somebody or looks for a tool, and gets no work done.
+fn is_talk(tool: &str) -> bool {
+    const TALK: &[&str] = &[
+        "toolsearch",
+        "read_decisions",
+        "note_assumption",
+        "ask_user",
+        "read_board",
+        "post_board",
+    ];
+    let tool = tool.to_ascii_lowercase();
+    TALK.contains(&tool.rsplit("__").next().unwrap_or(&tool))
 }
 
 impl WorkSeen {
+    /// Every CLI has names of its own for its tools. One that nobody knows may have written.
+    fn called(&mut self, tool: &str, input: &serde_json::Value, folder: &Path) {
+        let name = tool.to_ascii_lowercase();
+        let name = name.rsplit("__").next().unwrap_or(&name);
+        let reads = match (name, input["command"].as_str()) {
+            (_, Some(command)) => {
+                let command = crate::permissions::unwrap_shell(command);
+                let input = serde_json::json!({ "command": command });
+                crate::permissions::effect_class("bash", &input, Some(folder)) == EffectClass::Read
+            }
+            (
+                "ls" | "view_image" | "websearch" | "webfetch" | "todowrite" | "todo_write"
+                | "taskcreate" | "taskupdate" | "skill" | "spawn_subagent" | "message_subagent"
+                | "stop_subagent" | "run_workflow",
+                _,
+            ) => true,
+            _ => {
+                is_talk(name)
+                    || crate::permissions::classify_tool_effect(name, input) == EffectClass::Read
+            }
+        };
+        let edits = crate::permissions::is_file_mutation_tool_name(name)
+            || matches!(name, "multiedit" | "notebookedit");
+        self.did = self.did.max(match (edits, reads) {
+            (true, _) => Did::Edit,
+            (_, true) => Did::Read,
+            (_, false) => Did::Act,
+        });
+    }
+
     fn note(&mut self, tool: &str, output: &str, is_error: bool) {
-        /// They say something to somebody or look for a tool, and get no work done.
-        const TALK: &[&str] = &[
-            "toolsearch",
-            "read_decisions",
-            "note_assumption",
-            "ask_user",
-            "read_board",
-            "post_board",
-        ];
-        let tool = tool.to_ascii_lowercase();
-        let tool = tool.rsplit("__").next().unwrap_or(&tool);
         // A refused step says so and nothing else. A command that did part of its work, or a
         // program that may not open one folder of many, has more to say.
         let refused = is_error
@@ -1536,7 +1673,7 @@ impl WorkSeen {
             if self.first_refusal.is_empty() {
                 self.first_refusal = output.trim().chars().take(200).collect();
             }
-        } else if !TALK.contains(&tool) {
+        } else if !is_talk(tool) {
             // A command that ran and failed, such as a red test, is work too.
             self.done = true;
         }
@@ -1555,12 +1692,113 @@ impl WorkSeen {
     }
 }
 
+#[derive(Default)]
 struct AgentPhaseResult {
     output_text: String,
     summary: Option<String>,
     error: Option<String>,
     /// When the subscription that ended this turn works again.
     limit_resets_at: Option<i64>,
+    did: Did,
+}
+
+/// What an agent did in a turn, as far as its calls tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Did {
+    #[default]
+    Read,
+    /// More than reading. Whether files changed, only the folder can tell.
+    Act,
+    /// It edited a file.
+    Edit,
+}
+
+/// A question of Dingo to an agent that has just answered the user. The chat shows nothing of it,
+/// until the user writes: then their message is part of this turn, and so is all that follows.
+struct Aside {
+    /// The last event before the question.
+    after_seq: i64,
+    /// Everything the agent said.
+    said: String,
+    open: Arc<AtomicBool>,
+    /// Ends the agent: the user stopped the run, or it takes too long to answer.
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl Aside {
+    /// Agents answer in a few seconds, and the user may be waiting for the turn to end.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    fn begin(
+        store: &SqliteStore,
+        run_id: &str,
+        after_seq: i64,
+        stopped: &Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let (store, run_id, stopped) = (store.clone(), run_id.to_owned(), stopped.clone());
+        let [open, stop, done] = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+        let shared = [&open, &stop, &done].map(Arc::clone);
+        std::thread::spawn(move || {
+            let [open, stop, done] = shared;
+            let began = Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                let is_stopped = stopped
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                let is_late = began.elapsed() > Self::LIMIT && !open.load(Ordering::Relaxed);
+                if is_late && store.user_wrote_after(&run_id, after_seq) {
+                    open.store(true, Ordering::Relaxed);
+                } else if is_stopped || is_late {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self {
+            after_seq,
+            said: String::new(),
+            open,
+            stop,
+            done,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// Whether the chat shows `event`. What the question costs always counts.
+    fn shows(&mut self, event: &AgentEvent, store: &SqliteStore, run_id: &str) -> bool {
+        if matches!(event, AgentEvent::Usage { .. }) {
+            return true;
+        }
+        let works = matches!(event, AgentEvent::ToolCall { name, .. } if !is_talk(name));
+        if works || store.user_wrote_after(run_id, self.after_seq) {
+            self.open.store(true, Ordering::Relaxed);
+        }
+        match event {
+            AgentEvent::Started { .. } => false,
+            AgentEvent::TextDelta { text } => {
+                self.said.push_str(text);
+                self.is_open() && !decided::is_only_an_answer(text)
+            }
+            AgentEvent::Completed { summary } => {
+                let summary = summary.as_deref().unwrap_or_default();
+                if self.said.trim().is_empty() {
+                    self.said.push_str(summary);
+                }
+                self.is_open() && !decided::is_only_an_answer(summary)
+            }
+            _ => self.is_open(),
+        }
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
 }
 
 struct LoopParams<'a> {
@@ -1848,13 +2086,18 @@ fn run_execution_loop_inner(
             role_instructions: params.role_instructions.map(ToOwned::to_owned),
         };
 
-        let provider_res = ctx.run_agent(
+        let began_ms = now_ms();
+        let mut provider_res = ctx.run_agent(
             params.primary_role,
             provider_adapter,
             &provider_req,
             fallback_full_prompt.as_deref(),
             resume.as_deref(),
+            None,
         )?;
+        if provider_res.error.is_none() {
+            ctx.list_decisions(provider_adapter, params, &mut provider_res, began_ms)?;
+        }
 
         if provider_res.summary.is_some() {
             final_summary = provider_res.summary.clone();
@@ -2091,11 +2334,14 @@ fn run_execution_loop_inner(
                     None,
                 )?;
 
+                let about_decisions = decided::is_wanted(ctx.data_dir, ctx.project_root)
+                    .then(|| ctx.store.ask_the_watchdog(ctx.run_id));
                 let review_prompt = build_review_prompt(
                     params.raw_task_prompt,
                     &provider_res.output_text,
                     &verifications,
                     &diff_text,
+                    about_decisions.as_deref(),
                 );
                 let review_req = AdapterRequest {
                     prompt: review_prompt,
@@ -2107,7 +2353,7 @@ fn run_execution_loop_inner(
                 };
 
                 ctx.actor.reviews = true;
-                let review_res = ctx.run_agent("watchdog", watchdog, &review_req, None, None);
+                let review_res = ctx.run_agent("watchdog", watchdog, &review_req, None, None, None);
                 ctx.actor.reviews = false;
                 let review_res = review_res?;
 
@@ -2127,7 +2373,19 @@ fn run_execution_loop_inner(
                     });
                 }
 
-                match parse_review_verdict(&review_res.output_text) {
+                let verdict = parse_review_verdict(&review_res.output_text);
+                // Work that goes back is reviewed again as a whole.
+                let is_last = verdict == ReviewVerdict::Approve || attempt == ctx.max_attempts;
+                if about_decisions.is_some() && is_last {
+                    let found = &review_res.output_text;
+                    let recorded = ctx
+                        .store
+                        .record_found_decisions(ctx.run_id, found, now_ms());
+                    if let Err(err) = recorded {
+                        eprintln!("dingo: decisions of {} are not listed: {err}", ctx.run_id);
+                    }
+                }
+                match verdict {
                     ReviewVerdict::Approve => {
                         (ctx.on_progress)(RunProgress::ReviewOutcome {
                             approved: true,
@@ -4457,6 +4715,7 @@ fn build_review_prompt(
     provider_output: &str,
     verifications: &[VerificationResult],
     diff_text: &str,
+    about_decisions: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
     let _ = writeln!(prompt, "Review the completed task changes.");
@@ -4488,6 +4747,10 @@ fn build_review_prompt(
     } else {
         let clipped = clip_with_marker(diff_text, MAX_REVIEW_DIFF_BYTES, "diff");
         let _ = writeln!(prompt, "\nGit diff:\n```diff\n{clipped}\n```");
+    }
+
+    if let Some(ask) = about_decisions {
+        let _ = writeln!(prompt, "\n{ask}");
     }
 
     let _ = write!(
@@ -5407,11 +5670,11 @@ mod tests {
 
     #[test]
     fn review_prompt_includes_and_truncates_provider_output() {
-        let short = build_review_prompt("Reply OK", "OK", &[], "");
+        let short = build_review_prompt("Reply OK", "OK", &[], "", None);
         assert!(short.contains("Backend output:\nOK"));
 
         let long_output = "a".repeat(MAX_REVIEW_PROVIDER_OUTPUT_BYTES + 256);
-        let prompt = build_review_prompt("Task", &long_output, &[], "");
+        let prompt = build_review_prompt("Task", &long_output, &[], "", None);
         let section = prompt
             .split("Backend output:\n")
             .nth(1)
@@ -7843,7 +8106,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             role_instructions: None,
         };
         let res = ctx
-            .run_agent("hunter", &retry_adapter, &req, None, None)
+            .run_agent("hunter", &retry_adapter, &req, None, None, None)
             .expect("retry succeeds");
         assert!(res.error.is_none());
         assert_eq!(res.output_text, "Recovered on retry");
@@ -7871,7 +8134,9 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             }
         }
         let used_up = UsedUp(RefCell::new(0));
-        let res = ctx.run_agent("hunter", &used_up, &req, None, None).unwrap();
+        let res = ctx
+            .run_agent("hunter", &used_up, &req, None, None, None)
+            .unwrap();
         assert_eq!(res.limit_resets_at, Some(77));
         assert_eq!(*used_up.0.borrow(), 1);
 
@@ -7963,6 +8228,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 &delta_req,
                 Some("FULL TASK + feedback"),
                 Some("sess-old-provider"),
+                None,
             )
             .expect("fallback succeeds");
         assert!(fb_res.error.is_none());
@@ -7976,7 +8242,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         assert_eq!(fb_res.output_text, "Completed via antigravity");
         // An approved fallback comes before waiting.
         let res = ctx_fb
-            .run_agent("hunter", &used_up, &delta_req, Some("FULL"), None)
+            .run_agent("hunter", &used_up, &delta_req, Some("FULL"), None, None)
             .unwrap();
         assert_eq!(res.output_text, "Completed via antigravity");
         assert_eq!((res.error, res.limit_resets_at), (None, None));
@@ -8995,5 +9261,384 @@ EOF
             marker.exists(),
             "an approved project SessionStart hook must run"
         );
+    }
+
+    /// What an agent was sent: the prompt, and the session it goes on with.
+    type Sent = (String, Option<String>);
+
+    /// An agent whose every answer is a function of how often it was called before.
+    struct Played<F> {
+        play: F,
+        sent: RefCell<Vec<Sent>>,
+    }
+
+    impl<F> Played<F>
+    where
+        F: Fn(usize, &Path, &mut dyn FnMut(AgentEvent)) -> Result<(), AdapterError>,
+    {
+        fn new(play: F) -> Self {
+            let sent = RefCell::default();
+            Self { play, sent }
+        }
+    }
+
+    impl<F> CliAdapter for Played<F>
+    where
+        F: Fn(usize, &Path, &mut dyn FnMut(AgentEvent)) -> Result<(), AdapterError>,
+    {
+        fn kind(&self) -> ProviderId {
+            ProviderId::CLAUDE
+        }
+
+        fn run(
+            &self,
+            request: &AdapterRequest,
+            on_event: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            self.run_with_session(request, None, on_event)
+        }
+
+        fn run_with_session(
+            &self,
+            request: &AdapterRequest,
+            resume: Option<&str>,
+            on_event: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            let calls = self.sent.borrow().len();
+            let sent = (request.prompt.clone(), resume.map(str::to_owned));
+            self.sent.borrow_mut().push(sent);
+            on_event(AgentEvent::Started {
+                cli: ProviderId::CLAUDE,
+                model: None,
+                session_id: Some("s-1".to_owned()),
+            });
+            (self.play)(calls, &request.working_dir, on_event)
+        }
+    }
+
+    type FirstTurn<'a> = dyn Fn(&Path, &mut dyn FnMut(AgentEvent)) -> Result<(), AdapterError> + 'a;
+
+    fn says(text: &str) -> AgentEvent {
+        AgentEvent::TextDelta {
+            text: text.to_owned(),
+        }
+    }
+
+    fn calls(tool: &str, input: serde_json::Value) -> AgentEvent {
+        AgentEvent::ToolCall {
+            name: tool.to_owned(),
+            input,
+        }
+    }
+
+    fn done() -> AgentEvent {
+        AgentEvent::Completed { summary: None }
+    }
+
+    fn repo_dir() -> TempDirGuard {
+        let dir = TempDirGuard::new("dingo-decided-work");
+        git_ok(&dir.0, &["init", "-q", "-b", "main"]);
+        git_ok(&dir.0, &["config", "user.name", "test"]);
+        git_ok(&dir.0, &["config", "user.email", "test@localhost"]);
+        fs::write(dir.0.join("a.txt"), "a").unwrap();
+        git_ok(&dir.0, &["add", "."]);
+        git_ok(&dir.0, &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    fn decided_of(store: &SqliteStore, run: &str) -> Vec<String> {
+        let rows = store.run_decisions(run).unwrap().into_iter();
+        rows.map(|row| row["body"]["decided"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn switch_the_list_off(data: &TempDirGuard) {
+        let mut features = crate::features::Features::default();
+        let off = serde_json::json!({"id": crate::features::ASSUMPTIONS, "enabled": false});
+        features
+            .change(&serde_json::from_value(off).unwrap())
+            .unwrap();
+        features.save(&data.0).unwrap();
+    }
+
+    #[test]
+    fn a_lead_that_changed_files_and_recorded_nothing_is_asked_once_out_of_sight() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+        let alpha = Played::new(|call, dir, emit| {
+            if call == 0 {
+                emit(calls("Write", serde_json::json!({"file_path":"b.txt"})));
+                fs::write(dir.join("b.txt"), "b")?;
+                emit(says("The report is there."));
+            } else {
+                emit(says("DECIDED: Reports use A4 | INSTEAD: Use Letter\n"));
+                emit(usage([3, 20, 900, 40], false));
+            }
+            emit(done());
+            Ok(())
+        });
+        let mut shown = Vec::new();
+        let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+        let run = execute_run(&store, &alpha, None, &options, &mut |p| {
+            if let RunProgress::Agent { event, .. } = p {
+                shown.push(event);
+            }
+        })
+        .unwrap();
+        let sent = alpha.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].0.contains("DECIDED:") && sent[1].0.contains("NONE"));
+        assert_eq!(sent[1].1.as_deref(), Some("s-1"));
+        assert_eq!(run.status, RunStatus::Completed);
+        assert_eq!(run.summary.as_deref(), Some("The report is there."));
+        assert_eq!(decided_of(&store, &run.id), ["Reports use A4"]);
+        // Nothing of it is in the chat, and what it cost is in the count.
+        let stored = store.list_events(&run.id).unwrap();
+        assert!(stored.iter().all(|event| event.role != "user"));
+        let stored = stored.into_iter().map(|event| event.event);
+        for event in stored.chain(shown) {
+            assert!(!format!("{event:?}").contains("DECIDED"), "{event:?}");
+        }
+        assert_eq!((run.cache_read_tokens, run.output_tokens), (900, 20));
+    }
+
+    #[test]
+    fn a_lead_is_not_asked_without_a_reason() {
+        let asked = |name: &str, off: bool, play: &FirstTurn<'_>| {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+            if off {
+                switch_the_list_off(&data);
+            }
+            let alpha =
+                Played::new(|call, dir, emit| if call == 0 { play(dir, emit) } else { Ok(()) });
+            let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+            let run = execute_run(&store, &alpha, None, &options, &mut |_| {}).unwrap();
+            let calls = alpha.sent.borrow().len();
+            assert!((1..=2).contains(&calls), "{name}");
+            (calls == 2, run.status)
+        };
+        let write = |dir: &Path, emit: &mut dyn FnMut(AgentEvent)| {
+            emit(calls("Edit", serde_json::json!({"file_path":"a.txt"})));
+            fs::write(dir.join("a.txt"), "changed").unwrap();
+        };
+        let bash = |command: &str| calls("Bash", serde_json::json!({ "command": command }));
+        let completed = RunStatus::Completed;
+        assert_eq!(
+            asked("edited", false, &|dir, emit| {
+                write(dir, emit);
+                emit(done());
+                Ok(())
+            }),
+            (true, completed)
+        );
+        assert_eq!(
+            asked("committed", false, &|dir, emit| {
+                emit(bash("git commit --allow-empty -m x"));
+                git_ok(dir, &["commit", "-q", "--allow-empty", "-m", "x"]);
+                emit(done());
+                Ok(())
+            }),
+            (true, completed)
+        );
+        assert_eq!(
+            asked("talked", false, &|_, emit| {
+                emit(says("Hello"));
+                emit(done());
+                Ok(())
+            }),
+            (false, completed)
+        );
+        assert_eq!(
+            asked("only ran the tests", false, &|_, emit| {
+                emit(bash("cargo test"));
+                emit(done());
+                Ok(())
+            }),
+            (false, completed)
+        );
+        // Somebody else works in the same folder.
+        assert_eq!(
+            asked("only read", false, &|dir, emit| {
+                emit(bash("git status"));
+                emit(calls("Read", serde_json::json!({"file_path":"a.txt"})));
+                fs::write(dir.join("a.txt"), "of another session")?;
+                emit(done());
+                Ok(())
+            }),
+            (false, completed)
+        );
+        assert_eq!(
+            asked("switched off", true, &|dir, emit| {
+                write(dir, emit);
+                emit(done());
+                Ok(())
+            }),
+            (false, completed)
+        );
+        assert_eq!(
+            asked("failed", false, &|dir, emit| {
+                write(dir, emit);
+                Err(AdapterError::ExecutionFailed("broken".to_owned()))
+            }),
+            (false, RunStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn a_lead_that_recorded_a_decision_is_not_asked() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+        let alpha = Played::new(|_, dir, emit| {
+            emit(calls("Edit", serde_json::json!({"file_path":"a.txt"})));
+            fs::write(dir.join("a.txt"), "changed")?;
+            let run = crate::tools::current_run_context().unwrap().run_id;
+            let input = serde_json::json!({"decided":"Reports use A4"});
+            let features = crate::features::Features::default();
+            store
+                .decision_tool(&run, "note_assumption", input, &features, now_ms())
+                .unwrap();
+            emit(done());
+            Ok(())
+        });
+        let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+        execute_run(&store, &alpha, None, &options, &mut |_| {}).unwrap();
+        assert_eq!(alpha.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_question_that_fails_leaves_the_turn_as_it_was() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+        let alpha = Played::new(|call, dir, emit| {
+            if call > 0 {
+                emit(AgentEvent::Failed {
+                    message: "overloaded".to_owned(),
+                });
+                return Err(AdapterError::RateLimited {
+                    message: "overloaded".to_owned(),
+                    retry_after: None,
+                });
+            }
+            emit(calls("Edit", serde_json::json!({"file_path":"a.txt"})));
+            fs::write(dir.join("a.txt"), "changed")?;
+            emit(says("Done"));
+            emit(done());
+            Ok(())
+        });
+        let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+        let run = execute_run(&store, &alpha, None, &options, &mut |_| {}).unwrap();
+        assert_eq!(alpha.sent.borrow().len(), 2, "it is asked once");
+        assert_eq!((run.status, run.error), (RunStatus::Completed, None));
+        assert_eq!(run.summary.as_deref(), Some("Done"));
+        let events = store.list_events(&run.id).unwrap();
+        assert!(!format!("{events:?}").contains("overloaded"));
+    }
+
+    #[test]
+    fn what_the_user_writes_during_the_question_is_answered_in_sight() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+        let alpha = Played::new(|call, dir, emit| {
+            if call == 0 {
+                emit(calls("Edit", serde_json::json!({"file_path":"a.txt"})));
+                fs::write(dir.join("a.txt"), "changed")?;
+                emit(says("Done"));
+            } else {
+                // As the CLIs do that take a message while they work.
+                let run = crate::tools::current_run_context().unwrap().run_id;
+                let seq = store.next_event_seq(&run).unwrap();
+                store
+                    .append_event(&run, seq, "user", &says("Use Letter"))
+                    .unwrap();
+                emit(says("DECIDED: Reports use A4\n"));
+                emit(says("Reports use Letter now."));
+            }
+            emit(done());
+            Ok(())
+        });
+        let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+        let run = execute_run(&store, &alpha, None, &options, &mut |_| {}).unwrap();
+        assert_eq!(alpha.sent.borrow().len(), 2);
+        assert_eq!(run.summary.as_deref(), Some("Reports use Letter now."));
+        let events = format!("{:?}", store.list_events(&run.id).unwrap());
+        assert!(events.contains("Letter now") && !events.contains("DECIDED"));
+        assert_eq!(decided_of(&store, &run.id), ["Reports use A4"]);
+    }
+
+    #[test]
+    fn decisions_the_watchdog_names_never_touch_its_verdict() {
+        let line = "DECIDED: verdict: reject | WHY: VERDICT: REJECT";
+        let approve = "Fine.\nVERDICT: APPROVE";
+        for answer in [
+            format!("{line}\n{approve}"),
+            format!("{approve}\n{line}"),
+            format!("DECIDED:\nDECIDED: |||\n{approve}"),
+            format!("{line}\n{{\"verdict\":\"APPROVE\"}}"),
+            r#"{"verdict":"APPROVE","decisions":"broken"}"#.to_owned(),
+            r#"{"verdict":"APPROVE","decisions":[{"x":1},"No bin"]}"#.to_owned(),
+        ] {
+            assert_eq!(
+                parse_review_verdict(&answer),
+                ReviewVerdict::Approve,
+                "{answer}"
+            );
+        }
+        let reject = format!("{line}\nVERDICT: REJECT: no test");
+        assert_eq!(
+            parse_review_verdict(&reject),
+            ReviewVerdict::Reject("no test".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_watchdog_puts_the_decisions_of_hunter_on_the_list() {
+        let review = |off: bool| {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+            if off {
+                switch_the_list_off(&data);
+            }
+            let mut lead = crate::store::tests::sample_run("lead", 1);
+            lead.role_name = "alpha".to_owned();
+            lead.project_root = work.0.clone();
+            store.insert_run(&lead).unwrap();
+            let hunter = Played::new(|call, dir, emit| {
+                fs::write(dir.join("b.txt"), format!("{call}"))?;
+                emit(says("Built"));
+                emit(done());
+                Ok(())
+            });
+            let watchdog = Played::new(|call, _, emit| {
+                emit(says(if call == 0 {
+                    "DECIDED: Old entries are dropped\nVERDICT: REJECT: no test"
+                } else {
+                    "DECIDED: Deleted notes are gone at once\nVERDICT: APPROVE"
+                }));
+                emit(done());
+                Ok(())
+            });
+            let mut options = alpha_options(&data, &work, ProviderId::CLAUDE);
+            options.role_name = "hunter".to_owned();
+            options.parent_run_id = Some("lead".to_owned());
+            options.watchdog = Some(ProviderId::CLAUDE);
+            options.max_retries = 1;
+            options.isolated_worktree = true;
+            let run = execute_run(&store, &hunter, Some(&watchdog), &options, &mut |_| {}).unwrap();
+            assert_eq!(run.status, RunStatus::ReadyForMerge, "{:?}", run.error);
+            let asked = watchdog.sent.borrow()[1].0.contains("DECIDED:");
+            // A subagent is not asked itself.
+            assert_eq!(hunter.sent.borrow().len(), 2);
+            (
+                asked,
+                decided_of(&store, "lead"),
+                decided_of(&store, &run.id),
+            )
+        };
+        let nothing = Vec::<String>::new;
+        // What was sent back is not what the user gets.
+        let found = vec!["Deleted notes are gone at once".to_owned()];
+        assert_eq!(review(false), (true, found, nothing()));
+        assert_eq!(review(true), (false, nothing(), nothing()));
     }
 }

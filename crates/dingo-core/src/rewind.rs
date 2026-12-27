@@ -133,6 +133,12 @@ impl<'a> TurnRecorder<'a> {
         started(checkpoint.id, turn)
     }
 
+    /// Whether the turn has changed files or committed something so far.
+    pub(crate) fn has_changes(&self) -> bool {
+        let turn = self.turn.as_ref();
+        turn.is_ok_and(|turn| turn.has_changes().unwrap_or(false))
+    }
+
     /// Ends the record. Returns what the user has to know about undoing this turn, if anything.
     pub fn finish(mut self) -> Option<String> {
         self.close()
