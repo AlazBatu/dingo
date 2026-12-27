@@ -836,6 +836,8 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "start_session" => tool_start_session(input),
             "read_subagent" => tool_read_subagent(input),
             "wait_subagent" => tool_wait_subagent(input),
+            "message_subagent" => tool_message_subagent(input),
+            "stop_subagent" => tool_stop_subagent(input),
             name if crate::store::board::TOOLS.contains(&name) => tool_board(name, input),
             name if crate::store::decisions::TOOLS.contains(&name) => tool_decision(name, input),
             "list_bots" => tool_list_bots(),
@@ -2690,6 +2692,124 @@ fn tool_read_subagent(input: &Value) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+pub(crate) const MESSAGE_SUBAGENT: &str = "Write to a subagent of yours while it works: a correction, a new fact, a narrower goal. It hears it after its present step and goes on. One that has ended does not hear you.";
+pub(crate) const STOP_SUBAGENT: &str = "Stop a subagent of yours that works on the wrong thing or is no longer needed, and get its state. What it changed so far stays. You get no other notice of its end.";
+
+/// The subagent that `run_id` names, when the present run started it or one above it.
+fn own_subagent(input: &Value) -> Result<(ToolRunContext, SqliteStore, RunRecord), String> {
+    let wanted = get_str(input, "run_id")?.trim();
+    let ctx = current_run_context().ok_or("only an agent has subagents")?;
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(wanted)
+        .map_err(|e| e.to_string())?;
+    let mut above = run.as_ref().and_then(|run| run.parent_run_id.clone());
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = above.filter(|id| seen.insert(id.clone())) {
+        if id == ctx.run_id {
+            if let Some(run) = run {
+                return Ok((ctx, store, run));
+            }
+            break;
+        }
+        let next = store.get_run(&id).map_err(|e| e.to_string())?;
+        above = next.and_then(|run| run.parent_run_id);
+    }
+    Err(format!(
+        "'{wanted}' is not a subagent of this session. read_subagent lists yours."
+    ))
+}
+
+fn tool_message_subagent(input: &Value) -> Result<String, String> {
+    let message = get_str(input, "message")?.trim();
+    if message.is_empty() {
+        return Err("the message is empty".to_owned());
+    }
+    let (ctx, _, run) = own_subagent(input)?;
+    if crate::parent_notify::is_child_completion_status(run.status) {
+        return Err(format!(
+            "it does not work any more, its state is {}. Give what is left to do to a new one with spawn_subagent.",
+            run.status.as_str()
+        ));
+    }
+    // Its workflow has gone on by the time a step has ended, so nothing may wake the step.
+    let wake = run.trigger.as_deref() != Some("workflow");
+    crate::inbox::enqueue_message(
+        &ctx.data_dir,
+        &run.id,
+        &format!("{}{}", crate::inbox::FROM_LEAD, Uuid::new_v4()),
+        crate::inbox::DeliveryLane::Steer,
+        &format!("From the agent that gave you this task:\n{message}"),
+        wake,
+        crate::store::now_ms(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({"run_id": run.id, "status": run.status.as_str(), "sent": true}).to_string())
+}
+
+fn tool_stop_subagent(input: &Value) -> Result<String, String> {
+    const FOR_ITS_END: Duration = Duration::from_secs(10);
+    let (ctx, store, run) = own_subagent(input)?;
+    let present = || match store.get_run(&run.id) {
+        Ok(Some(run)) => Ok(run),
+        Ok(None) => Err(format!("run '{}' is gone", run.id)),
+        Err(err) => Err(err.to_string()),
+    };
+    let ended = |run: &RunRecord| crate::parent_notify::is_child_completion_status(run.status);
+    let stop = ClientRequest::Cancel {
+        run_id: run.id.clone(),
+    };
+    let asked = tell_daemon(&ctx.data_dir, stop);
+    let mut now = present()?;
+    if !ended(&now) {
+        asked?;
+    }
+    // The answer says how it ended. A notice about that would only start another turn.
+    if now.parent_run_id.as_deref() == Some(ctx.run_id.as_str()) {
+        let child = std::slice::from_ref(&now.id);
+        let _ = crate::inbox::expect_no_notice(&ctx.data_dir, &ctx.run_id, child);
+    }
+    let deadline = Instant::now() + FOR_ITS_END;
+    while !ended(&now) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        now = present()?;
+    }
+    serde_json::to_string_pretty(&format_run_inspection(&now)).map_err(|e| e.to_string())
+}
+
+/// Sends a request that the daemon answers only when it refuses. It works off a connection in
+/// order, so the answer to the ping means that the request went through.
+fn tell_daemon(data_dir: &Path, request: ClientRequest) -> Result<(), String> {
+    let sock = socket_path(data_dir);
+    let mut stream = LocalStream::connect(&sock)
+        .map_err(|e| format!("cannot connect to daemon at {}: {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let (req_id, ping_id) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    for (id, request) in [(&req_id, request), (&ping_id, ClientRequest::Ping)] {
+        let envelope = crate::server::ClientEnvelope {
+            req_id: Some(id.clone()),
+            protocol_version: Some(crate::server::PROTOCOL_VERSION),
+            request,
+        };
+        let line = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+        writeln!(stream, "{line}").map_err(|e| format!("cannot write to daemon: {e}"))?;
+    }
+    for line in BufReader::new(stream).lines() {
+        let line = line.map_err(|e| format!("daemon read error: {e}"))?;
+        let Ok(answer) = serde_json::from_str::<crate::server::ServerEnvelope>(line.trim()) else {
+            continue;
+        };
+        match answer.message {
+            ServerMessage::Error { message } if answer.req_id.as_ref() == Some(&req_id) => {
+                return Err(message);
+            }
+            ServerMessage::Pong if answer.req_id.as_ref() == Some(&ping_id) => return Ok(()),
+            _ => {}
+        }
+    }
+    Err("daemon closed the connection".to_owned())
+}
+
 fn tool_board(name: &str, input: &Value) -> Result<String, String> {
     let ctx = current_run_context().ok_or("missing run context")?;
     let bot = ctx
@@ -4417,6 +4537,29 @@ pub fn tool_schemas() -> Vec<Value> {
                 "properties": {
                     "run_id": { "type": "string", "description": "Child run ID or unique prefix to wait for." },
                     "timeout_secs": { "type": "integer", "description": "Maximum seconds to wait (default 300, max 600)." }
+                },
+                "required": ["run_id"],
+            }
+        }),
+        json!({
+            "name": "message_subagent",
+            "description": MESSAGE_SUBAGENT,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Child run ID or unique prefix." },
+                    "message": { "type": "string" }
+                },
+                "required": ["run_id", "message"],
+            }
+        }),
+        json!({
+            "name": "stop_subagent",
+            "description": STOP_SUBAGENT,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Child run ID or unique prefix." }
                 },
                 "required": ["run_id"],
             }

@@ -189,6 +189,8 @@ pub fn enqueue_message_with_status(
 
 /// How the ID of a message begins that the user wrote while the agent was working.
 pub const FROM_USER: &str = "steer-";
+/// The same for what the lead of a subagent wrote, which takes the same way.
+pub(crate) const FROM_LEAD: &str = "steer-lead-";
 
 /// Removes and returns what the user wrote to a working agent, oldest first.
 pub(crate) fn take_from_user(data_dir: &Path, run_id: &str) -> Vec<InboxMessage> {
@@ -302,6 +304,15 @@ pub fn acknowledge_child_completions(
     if child_ids.is_empty() || !inbox_path(data_dir, parent_run_id)?.exists() {
         return Ok(0);
     }
+    expect_no_notice(data_dir, parent_run_id, child_ids)
+}
+
+/// The same for a notice that may come only later, when the parent has the result already.
+pub(crate) fn expect_no_notice(
+    data_dir: &Path,
+    parent_run_id: &str,
+    child_ids: &[String],
+) -> io::Result<usize> {
     let _lock = lock_inbox(data_dir, parent_run_id)?;
     let mut state = load_inbox(data_dir, parent_run_id)?;
     let mut acked = 0usize;
@@ -335,6 +346,23 @@ pub fn acknowledge_child_completions(
         persist(data_dir, &state)?;
     }
     Ok(acked)
+}
+
+/// Makes room for another notice about a child that goes on after its lead heard of its end.
+pub(crate) fn expect_child_again(
+    data_dir: &Path,
+    parent_run_id: &str,
+    child_id: &str,
+) -> io::Result<()> {
+    if !inbox_path(data_dir, parent_run_id)?.exists() {
+        return Ok(());
+    }
+    let _lock = lock_inbox(data_dir, parent_run_id)?;
+    let mut state = load_inbox(data_dir, parent_run_id)?;
+    let notice = crate::parent_notify::child_completion_message_id(child_id);
+    state.messages.retain(|message| message.id != notice);
+    state.delivered_children.remove(&notice);
+    persist(data_dir, &state)
 }
 
 /// Counts pending messages per lane, returned as `(steer_count, queue_count)`.

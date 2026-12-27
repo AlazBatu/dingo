@@ -1023,6 +1023,11 @@ pub fn summarize_tool_call(tool_name: &str, input: &Value) -> String {
                 false => format!("on {}: {prompt}", chosen.join(", ")),
             }
         }
+        "message_subagent" => {
+            let run = input["run_id"].as_str().unwrap_or("");
+            format!("{run}: {}", input["message"].as_str().unwrap_or(""))
+        }
+        "stop_subagent" => input["run_id"].as_str().unwrap_or("").to_owned(),
         "create_role" => input
             .get("name")
             .and_then(Value::as_str)
@@ -2550,9 +2555,8 @@ pub fn classify_tool_effect(tool_name: &str, input: &Value) -> EffectClass {
         "mcp_call_tool" | "auto_merge" | "start_session" => EffectClass::ExternalWrite,
         // Core orchestration writes (store/.dingo internal writes) remain local writes.
         "post_board" | "send_bot_message" | "respond_request" | "todo_write" | "memory_save"
-        | "create_routine" | "save_bot" | "create_workflow" | "spawn_subagent" | "run_workflow" => {
-            EffectClass::LocalWrite
-        }
+        | "create_routine" | "save_bot" | "create_workflow" | "spawn_subagent"
+        | "message_subagent" | "stop_subagent" | "run_workflow" => EffectClass::LocalWrite,
         _ => EffectClass::Admin, // unknown tool: fail closed
     }
 }
@@ -3378,7 +3382,7 @@ pub fn actor_tool_denial(
     }
     if matches!(
         tool_name,
-        "spawn_subagent" | "start_session" | "run_workflow"
+        "spawn_subagent" | "message_subagent" | "stop_subagent" | "start_session" | "run_workflow"
     ) && !actor.has(Capability::Spawn)
     {
         return Some(format!("tool '{tool_name}' requires the Spawn capability"));
