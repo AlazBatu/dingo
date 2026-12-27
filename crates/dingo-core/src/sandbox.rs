@@ -1316,7 +1316,8 @@ mod tests {
         assert_eq!(writes["extends"].as_str(), Some(":workspace"));
         assert_eq!(writes["network"]["enabled"].as_bool(), Some(false));
         assert_eq!(writes["filesystem"][&extra].as_str(), Some("write"));
-        let target = data.join("target").to_str().unwrap().to_owned();
+        let target = canonicalize(&data).join("target");
+        let target = target.to_str().unwrap().to_owned();
         assert_eq!(writes["filesystem"][&target].as_str(), Some("write"));
         let rights = canonicalize(&data).join(".mcp.json");
         let rights = rights.to_str().unwrap();
