@@ -3499,21 +3499,48 @@
     function addWhileItWorks(dest, item) {
       item.steer = true;
       startSending(dest, item);
-      function wait() {
-        item.steer = false;
-        item.status = 'queued';
-        persistQueue();
-        flushQueues();
-        drawSent();
-      }
       apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + item.id, body: item.text, wake_on_restart: true, only_while_working: true })
         .then(function (r) {
-          if (r.working === false) return wait();
-          takenByDingo(dest, item);
+          if (r.working === false) {
+            item.steer = false;
+            item.status = 'queued';
+            persistQueue();
+            flushQueues();
+          } else {
+            takenByDingo(dest, item);
+            pollRuns();
+          }
           drawSent();
-          return pollRuns();
         })
-        .catch(wait);
+        .catch(function (e) { noAnswer(dest, item, e); });
+    }
+    /* The answer to a sent message is lost. Its event can have come first, and then it arrived. */
+    function noAnswer(dest, item, e) {
+      if (item.done) {
+        dropSent(dest, item);
+        flushQueues();
+      } else {
+        item.status = 'unverified';
+        persistQueue();
+        toast('Your message may not have arrived. ' + e.message, 'error');
+      }
+      drawSent();
+    }
+    /* Whether the agent still has to read a message. Dingo keeps it until then, also after a stop. */
+    function unreadBy(dest) {
+      return apiGet('/api/runs/' + encodeURIComponent(dest) + '/inbox').then(function (box) {
+        return function (item) { return box.messages.some(function (m) { return m.id.endsWith(item.id); }); };
+      });
+    }
+    var askedInbox = {};
+    function lookForUnread(dest) {
+      var run = getRun(dest), open = (takenStore[dest] || []).filter(function (item) { return item.steer && !item.read_at; });
+      if (!run || ACTIVE_STATUSES[run.status] || !open.length || Date.now() - (askedInbox[dest] || 0) < 10000) return;
+      askedInbox[dest] = Date.now();
+      unreadBy(dest).then(function (unread) {
+        open.forEach(function (item) { if (!unread(item)) item.read_at = Date.now(); });
+        persistQueue();
+      }).catch(function () { /* the next look tells */ });
     }
 
     function removeQueueItem(dest, id) {
@@ -3548,7 +3575,17 @@
       setComposerMode();
     }
 
-    function retryQueueItem(item) {
+    function retryQueueItem(dest, item) {
+      if (item.steer) {
+        item.status = 'sending';
+        drawSent();
+        unreadBy(dest).then(function (unread) {
+          if (!item.done && !unread(item)) return addWhileItWorks(dest, item);
+          takenByDingo(dest, item);
+          drawSent();
+        }).catch(function (e) { noAnswer(dest, item, e); });
+        return;
+      }
       // The daemon checks the persistent receipt before starting another task.
       item.status = 'queued';
       persistQueue();
@@ -3593,6 +3630,8 @@
       if (run.status === 'verifying') return 'Waits until the checks are done';
       if (run.status === 'reviewing') return 'Waits until the review is done';
       if (run.status === 'queued') return 'Waits until ' + agentName(run) + ' starts';
+      if (item.steer && (run.status === 'cancelled' || run.status === 'failed')) return 'Goes with your next message';
+      if (item.steer && run.status === 'waiting') return 'Waits until ' + agentName(run) + ' goes on';
       if (!ACTIVE_STATUSES[run.status]) return '';
       if (item.steer) return 'Waits until ' + agentName(run) + ' finishes the current step';
       return first ? 'Waits until ' + agentName(run) + ' is done' : 'Waits for the message above';
@@ -3609,7 +3648,7 @@
         b.disabled = !!off;
         out.push(b);
       }
-      if (bad) act('Try again', function () { retryQueueItem(item); });
+      if (bad) act('Try again', function () { retryQueueItem(run.id, item); });
       if (item.status === 'queued') {
         act('Send now', function () { sendNow(run.id, item); }, interrupting.has(run.id) || queue.some(function (entry) { return entry.status !== 'queued'; }));
         act('Edit', function () { editQueueItem(run.id, item); });
@@ -3951,8 +3990,11 @@
         var found = events.find(function (ev) { return fits(ev) && String(ev.event.text).trim() === item.text.trim(); }) ||
           (item.status === 'taken' && !item.steer && events.find(fits));
         if (found) sentAs[run.id + ':' + found.seq] = item.id;
-        /* An event can be missing, and a session that rests brings it no more. */
-        else if (item.status !== 'taken' || ACTIVE_STATUSES[run.status] || run.status === 'waiting' || Date.now() - item.taken_at < 30000) return true;
+        /* An event can be missing, and a session that has read the message and rests brings it no more. */
+        else {
+          var read = item.steer ? item.read_at : item.taken_at;
+          if (item.status !== 'taken' || ACTIVE_STATUSES[run.status] || run.status === 'waiting' || !read || Date.now() - read < 30000) return true;
+        }
         item.done = true;
         if (item.status !== 'sending') dropSent(run.id, item);
         return false;
@@ -4064,12 +4106,10 @@
         setComposerMode();
         setTimeout(function () { pollRuns(); loadEvents(false); }, 400);
       }).catch(function (e) {
-        /* Leave it in the chat with an explicit state; Try again verifies first. */
-        var busy = /already active|in state '(?:queued|running|verifying|reviewing)'/.test(e.message);
-        item.status = busy ? 'queued' : 'unverified';
+        if (item.done || !/already active|in state '(?:queued|running|verifying|reviewing)'/.test(e.message)) return noAnswer(dest, item, e);
+        item.status = 'queued';
         persistQueue();
         drawSent();
-        if (!busy) toast('Your message may not have arrived. ' + e.message, 'error');
       });
     }
 
@@ -17206,6 +17246,8 @@
         if (panelShows('agent')) loadSubagentEvents(false);
         renderStatusStrip();
         renderApprovals();
+        lookForUnread(state.selectedId);
+        lookForUnread(state.mapSelectedId);
         drawSent();
         setComposerMode();
       }, function () {
