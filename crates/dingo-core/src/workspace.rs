@@ -281,6 +281,42 @@ pub fn find_git_repo(dir: &Path) -> Result<GitRepoInfo, NoRepo> {
     })
 }
 
+/// Where a copy starts that has what is committed in `worktree`, another worktree of `project`.
+pub(crate) fn start_from_worktree(project: &GitRepoInfo, worktree: &Path) -> Option<GitRepoInfo> {
+    let git_dir = |dir: &Path| {
+        let shared = run_git(dir, &["rev-parse", "--git-common-dir"]).ok()?;
+        dir.join(shared).canonicalize().ok()
+    };
+    let theirs = detect_git_repo(worktree)?;
+    (git_dir(worktree)? == git_dir(&project.repo_root)?).then(|| GitRepoInfo {
+        repo_root: project.repo_root.clone(),
+        ..theirs
+    })
+}
+
+pub(crate) fn branch_exists(repo_root: &Path, branch: &str) -> bool {
+    let name = format!("refs/heads/{branch}");
+    run_git(repo_root, &["show-ref", "--verify", "--quiet", &name]).is_ok()
+}
+
+/// Whether `target` has `commit`. Not when Git cannot tell.
+pub fn contains_commit(repo_root: &Path, target: &str, commit: &str) -> bool {
+    let (target, commit) = (
+        format!("{target}^{{commit}}"),
+        format!("{commit}^{{commit}}"),
+    );
+    run_git(
+        repo_root,
+        &["merge-base", "--is-ancestor", &commit, &target],
+    )
+    .is_ok()
+}
+
+/// Whether Dingo made `branch` for a run.
+fn is_run_branch(branch: &str) -> bool {
+    branch.starts_with("dingo/")
+}
+
 fn find_repo_root(dir: &Path) -> Result<PathBuf, NoRepo> {
     if git_is_apple_stub() {
         return Err(NoRepo::AppleToolsMissing);
@@ -586,7 +622,8 @@ const DETERMINISTIC_DIFF_FLAGS: &[&str] = &[
     "--dst-prefix=b/",
 ];
 
-/// Merges `branch_name` into `base_branch` in `repo_root`, then cleans up the worktree and branch.
+/// Merges `branch_name` into `base_branch`, then cleans up the worktree and branch. The base has to
+/// be checked out in `repo_root`, or be the branch of a session, which has a worktree of its own.
 pub fn merge_worktree_branch(
     repo_root: &Path,
     worktree_path: Option<&Path>,
@@ -668,6 +705,64 @@ pub fn merge_worktree_branch_with_options(
     merge_locked(repo_root, worktree_path, branch_name, base_branch, squash)
 }
 
+/// The folder in which `branch_name` is merged into `base_branch`: the project folder, or the
+/// worktree of the session that `base_branch` belongs to.
+fn folder_to_merge_in(
+    repo_root: &Path,
+    branch_name: &str,
+    base_branch: &str,
+) -> Result<PathBuf, WorkspaceError> {
+    let refused = |stderr: String| WorkspaceError::GitFailed {
+        action: "merge preflight".to_owned(),
+        stderr,
+    };
+    let current = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if current == base_branch {
+        return Ok(repo_root.to_path_buf());
+    }
+    if !branch_exists(repo_root, base_branch) {
+        let is_commit = contains_commit(repo_root, branch_name, base_branch);
+        return Err(refused(if is_commit {
+            format!("'{branch_name}' started from the commit {base_branch}, which no branch stands for any more; move its own commits with `git rebase --onto '{current}' {base_branch} {branch_name}` in its folder, then merge it with Git")
+        } else {
+            format!("the branch '{base_branch}' that '{branch_name}' started from no longer exists; merge it with Git into the branch that shall have it")
+        }));
+    }
+    if !is_run_branch(base_branch) {
+        return Err(refused(format!(
+            "checked-out branch is '{current}', expected '{base_branch}'; checkout '{base_branch}' before merging"
+        )));
+    }
+    let worktrees = run_git(repo_root, &["worktree", "list", "--porcelain"])?;
+    let wanted = format!("branch refs/heads/{base_branch}");
+    let folder = worktrees
+        .split("\n\n")
+        .find(|worktree| worktree.lines().any(|line| line == wanted))
+        .and_then(|worktree| worktree.lines().next()?.strip_prefix("worktree "))
+        .map(PathBuf::from);
+    folder.filter(|folder| folder.is_dir()).ok_or_else(|| {
+        refused(format!(
+            "'{branch_name}' belongs into '{base_branch}', the branch of the session that started it, but no folder has that branch checked out"
+        ))
+    })
+}
+
+/// Keeps agents out of the worktree of another session while something is merged there.
+fn lock_session_folder(folder: &Path) -> Result<fs::File, WorkspaceError> {
+    let file = open_git_lock(folder, WRITER_LOCK)?;
+    // Without waiting: the agent there can be the one that waits for this merge.
+    if crate::process::try_lock_file_exclusive(&file)? {
+        return Ok(file);
+    }
+    Err(WorkspaceError::GitFailed {
+        action: "merge preflight".to_owned(),
+        stderr: format!(
+            "an agent is working in {}; merge when it is done",
+            folder.display()
+        ),
+    })
+}
+
 fn merge_locked(
     repo_root: &Path,
     worktree_path: Option<&Path>,
@@ -675,12 +770,22 @@ fn merge_locked(
     base_branch: &str,
     squash: bool,
 ) -> Result<(), WorkspaceError> {
+    let folder = folder_to_merge_in(repo_root, branch_name, base_branch)?;
+    let in_session = folder != repo_root;
+    let _session = in_session
+        .then(|| lock_session_folder(&folder))
+        .transpose()?;
+    let repo_root = folder.as_path();
     let dirty = status_for_change(repo_root)?;
     if !dirty.trim().is_empty() {
+        let place = match in_session {
+            true => format!("the session's folder {}", repo_root.display()),
+            false => "repository working tree".to_owned(),
+        };
         return Err(WorkspaceError::GitFailed {
             action: "merge preflight".to_owned(),
             stderr: format!(
-                "repository working tree is dirty; commit or stash changes before merging ({})",
+                "{place} is dirty; commit or stash changes before merging ({})",
                 summarize_porcelain(&dirty)
             ),
         });
@@ -695,16 +800,6 @@ fn merge_locked(
                     .to_owned(),
             });
         }
-    }
-
-    let current_branch = run_git(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    if current_branch != base_branch {
-        return Err(WorkspaceError::GitFailed {
-            action: "merge preflight".to_owned(),
-            stderr: format!(
-                "checked-out branch is '{current_branch}', expected '{base_branch}'; checkout '{base_branch}' before merging"
-            ),
-        });
     }
 
     if squash {
@@ -822,6 +917,25 @@ pub(crate) fn missing_worktree(worktree_path: &Path, branch_name: &str) -> Optio
     })
 }
 
+/// The order in which to merge: what started from another branch goes into it before that one goes.
+fn innermost_first(items: &[MergeQueueItem]) -> Vec<&MergeQueueItem> {
+    let depth = |item: &MergeQueueItem| {
+        let mut base = &item.base_branch;
+        let mut depth = 0;
+        while let Some(below) = items.iter().find(|other| other.branch_name == *base) {
+            base = &below.base_branch;
+            depth += 1;
+            if depth > items.len() {
+                break;
+            }
+        }
+        depth
+    };
+    let mut order: Vec<_> = items.iter().collect();
+    order.sort_by_key(|item| std::cmp::Reverse(depth(item)));
+    order
+}
+
 /// Sequentially rebases each worktree onto `base_branch`, runs verification commands, and merges
 /// cleanly. A branch whose worktree is gone can be neither rebased nor verified, so it is not merged.
 pub fn process_merge_queue(
@@ -831,8 +945,11 @@ pub fn process_merge_queue(
     squash: bool,
 ) -> Vec<MergeQueueOutcome> {
     let mut outcomes = Vec::with_capacity(items.len());
-    for item in items {
-        let _locks = match merge_locks(repo_root, Some(&item.worktree_path)) {
+    for item in innermost_first(items) {
+        // Checked first, so that a branch which cannot be merged is not rebased either.
+        let ready = folder_to_merge_in(repo_root, &item.branch_name, &item.base_branch)
+            .and_then(|_| merge_locks(repo_root, Some(&item.worktree_path)));
+        let _locks = match ready {
             Ok(locks) => locks,
             Err(err) => {
                 outcomes.push(MergeQueueOutcome {
@@ -1078,18 +1195,25 @@ fn set_ignored_files_aside(wt_path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
-/// Returns `true` when `branch_name` has commits not reachable from `base_branch`, also when Git
-/// cannot tell.
-pub fn branch_has_unmerged_commits(repo_root: &Path, branch_name: &str, base_branch: &str) -> bool {
-    let ref_name = format!("refs/heads/{branch_name}");
-    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).is_err() {
-        return false;
-    }
-    let range = format!("{base_branch}..{branch_name}");
-    match run_git(repo_root, &["rev-list", "--count", &range]) {
-        Ok(count) => count.trim() != "0",
-        Err(_) => true,
-    }
+/// How many commits of `branch_name` neither the branch that the project folder has open nor `base`,
+/// the recorded one, has. `None` when Git cannot tell.
+fn unmerged_commits(repo: &GitRepoInfo, branch_name: &str, base: Option<&str>) -> Option<u64> {
+    let mut args = vec![
+        "rev-list",
+        "--count",
+        branch_name,
+        "--not",
+        &repo.base_branch,
+    ];
+    args.extend(base.filter(|base| contains_commit(&repo.repo_root, base, base)));
+    run_git(&repo.repo_root, &args).ok()?.parse().ok()
+}
+
+/// Why deleting `branch_name` would lose commits, or `None`.
+fn commits_in_the_way(repo: &GitRepoInfo, branch_name: &str, base: Option<&str>) -> Option<String> {
+    let merged = !branch_exists(&repo.repo_root, branch_name)
+        || unmerged_commits(repo, branch_name, base) == Some(0);
+    (!merged).then(|| base.unwrap_or(&repo.base_branch).to_owned())
 }
 
 /// Ends the refusal of [`cleanup_unshared_worktree_checked`] to delete work that is only there.
@@ -1106,15 +1230,16 @@ pub struct UnsavedWork {
     pub unreadable: bool,
 }
 
-pub fn unsaved_work(project_root: &Path, worktree_path: &Path, branch_name: &str) -> UnsavedWork {
+pub fn unsaved_work(
+    project_root: &Path,
+    worktree_path: &Path,
+    branch_name: &str,
+    base_branch: Option<&str>,
+) -> UnsavedWork {
     let files =
         files_only_here(worktree_path).map(|(changed, ignored)| [changed, ignored].concat());
-    let commits: Option<u64> = detect_git_repo(project_root)
-        .and_then(|repo| {
-            let range = format!("{}..{branch_name}", repo.base_branch);
-            run_git(&repo.repo_root, &["rev-list", "--count", &range]).ok()
-        })
-        .and_then(|count| count.trim().parse().ok());
+    let commits = detect_git_repo(project_root)
+        .and_then(|repo| unmerged_commits(&repo, branch_name, base_branch));
     UnsavedWork {
         unreadable: files.is_err() || commits.is_none(),
         files: files.unwrap_or_default(),
@@ -1157,6 +1282,7 @@ pub fn cleanup_unshared_worktree_checked(
     project_root: &Path,
     worktree_path: Option<&Path>,
     branch_name: Option<&str>,
+    base_branch: Option<&str>,
     is_shared: bool,
     force: bool,
 ) -> Result<bool, String> {
@@ -1166,7 +1292,7 @@ pub fn cleanup_unshared_worktree_checked(
     let (Some(wt_path), Some(branch)) = (worktree_path, branch_name) else {
         return Ok(false);
     };
-    if !branch.starts_with("dingo/") {
+    if !is_run_branch(branch) {
         return Ok(false);
     }
     let Some(repo_info) = detect_git_repo(project_root) else {
@@ -1182,10 +1308,9 @@ pub fn cleanup_unshared_worktree_checked(
                 wt_path.display()
             ));
         }
-        if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
+        if let Some(base) = commits_in_the_way(&repo_info, branch, base_branch) {
             return Err(format!(
-                "branch '{branch}' has unmerged commits relative to '{}'; merge it first or {FORCE_HINT}",
-                repo_info.base_branch
+                "branch '{branch}' has unmerged commits relative to '{base}'; merge it first or {FORCE_HINT}"
             ));
         }
     }
@@ -1193,18 +1318,6 @@ pub fn cleanup_unshared_worktree_checked(
     remove_worktree(&repo_info.repo_root, wt_path, branch)
         .map(|()| true)
         .map_err(|err| err.to_string())
-}
-
-/// Best-effort cleanup of a run's isolated dingo worktree and `dingo/*` branch
-/// when no other run shares the worktree path. Returns `true` if cleanup ran and succeeded.
-pub fn cleanup_unshared_worktree(
-    project_root: &Path,
-    worktree_path: Option<&Path>,
-    branch_name: Option<&str>,
-    is_shared: bool,
-) -> bool {
-    cleanup_unshared_worktree_checked(project_root, worktree_path, branch_name, is_shared, true)
-        .unwrap_or(false)
 }
 
 /// Result of evaluating a finished run's worktree for [`sweep_decision`].
@@ -1220,11 +1333,13 @@ pub enum SweepDecision {
 
 /// Decides, without touching anything, whether a finished run's isolated worktree and
 /// `dingo/*` branch can be deleted without losing work (clean worktree, branch merged
-/// into the base branch). Callers must skip active runs themselves.
+/// into the base branch or the one the project folder has open). Callers must skip active runs
+/// themselves.
 pub fn sweep_decision(
     project_root: &Path,
     worktree_path: Option<&Path>,
     branch_name: Option<&str>,
+    base_branch: Option<&str>,
     is_shared: bool,
 ) -> SweepDecision {
     if is_shared {
@@ -1233,7 +1348,7 @@ pub fn sweep_decision(
     let (Some(wt_path), Some(branch)) = (worktree_path, branch_name) else {
         return SweepDecision::Nothing;
     };
-    if !branch.starts_with("dingo/") {
+    if !is_run_branch(branch) {
         return SweepDecision::Nothing;
     }
     let Some(repo_info) = detect_git_repo(project_root) else {
@@ -1242,20 +1357,14 @@ pub fn sweep_decision(
     if branch == repo_info.base_branch {
         return SweepDecision::Nothing;
     }
-    let ref_name = format!("refs/heads/{branch}");
-    let branch_exists = run_git(
-        &repo_info.repo_root,
-        &["show-ref", "--verify", "--quiet", &ref_name],
-    )
-    .is_ok();
-    if !wt_path.exists() && !branch_exists {
+    if !wt_path.exists() && !branch_exists(&repo_info.repo_root, branch) {
         return SweepDecision::Nothing;
     }
     if let Some(files) = files_in_the_way(wt_path) {
         return SweepDecision::Blocked(files);
     }
-    if branch_has_unmerged_commits(&repo_info.repo_root, branch, &repo_info.base_branch) {
-        return SweepDecision::Blocked(format!("unmerged commits vs '{}'", repo_info.base_branch));
+    if let Some(base) = commits_in_the_way(&repo_info, branch, base_branch) {
+        return SweepDecision::Blocked(format!("unmerged commits vs '{base}'"));
     }
     SweepDecision::Removable
 }
@@ -2057,6 +2166,7 @@ mod tests {
             &repo_dir.0,
             Some(&wt.worktree_path),
             Some(&wt.branch_name),
+            None,
             false,
             false,
         );
@@ -2065,7 +2175,7 @@ mod tests {
         fs::create_dir(wt.worktree_path.join("çizim")).unwrap();
         fs::write(wt.worktree_path.join("çizim/a.txt"), "new\n").unwrap();
         assert_eq!(
-            unsaved_work(&repo_dir.0, &wt.worktree_path, &wt.branch_name),
+            unsaved_work(&repo_dir.0, &wt.worktree_path, &wt.branch_name, None),
             UnsavedWork {
                 files: vec!["README.md".to_owned(), "çizim/".to_owned()],
                 commits: 1,
@@ -2078,6 +2188,7 @@ mod tests {
             &repo_dir.0,
             Some(&wt.worktree_path),
             Some(&wt.branch_name),
+            None,
             false,
             true,
         );
@@ -2107,7 +2218,15 @@ mod tests {
     fn ignored_files_that_no_tool_makes_again_keep_a_worktree() {
         let (repo_dir, _data_dir, wt) = worktree_with_ignored_files();
         let folder = &wt.worktree_path;
-        let decide = || sweep_decision(&repo_dir.0, Some(folder), Some(&wt.branch_name), false);
+        let decide = || {
+            sweep_decision(
+                &repo_dir.0,
+                Some(folder),
+                Some(&wt.branch_name),
+                None,
+                false,
+            )
+        };
         fs::create_dir(folder.join("target")).unwrap();
         fs::write(folder.join("target/app"), "built").unwrap();
         assert_eq!(decide(), SweepDecision::Removable);
@@ -2119,12 +2238,12 @@ mod tests {
         );
         let delete = |force| {
             let branch = Some(wt.branch_name.as_str());
-            cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, false, force)
+            cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, None, false, force)
         };
         let refused = delete(false).unwrap_err();
         assert!(refused.contains(".env") && refused.ends_with(FORCE_HINT));
         assert!(folder.join(".env").exists());
-        let work = unsaved_work(&repo_dir.0, folder, &wt.branch_name);
+        let work = unsaved_work(&repo_dir.0, folder, &wt.branch_name, None);
         assert_eq!(work.files, [".env"]);
         assert_eq!(delete(true), Ok(true));
     }
@@ -2136,17 +2255,36 @@ mod tests {
         fs::write(folder.join("work.txt"), "important").unwrap();
         fs::write(folder.join(".git"), "gitdir: /nowhere").unwrap();
         let branch = Some(wt.branch_name.as_str());
-        let decided = sweep_decision(&repo_dir.0, Some(folder), branch, false);
+        let decided = sweep_decision(&repo_dir.0, Some(folder), branch, None, false);
         assert!(matches!(decided, SweepDecision::Blocked(why) if why.contains("cannot read")));
-        cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, false, false)
+        cleanup_unshared_worktree_checked(&repo_dir.0, Some(folder), branch, None, false, false)
             .unwrap_err();
         assert!(folder.join("work.txt").exists());
-        assert!(unsaved_work(&repo_dir.0, folder, &wt.branch_name).unreadable);
-        assert!(branch_has_unmerged_commits(
-            &repo_dir.0,
-            &wt.branch_name,
-            "no-such-branch"
-        ));
+        assert!(unsaved_work(&repo_dir.0, folder, &wt.branch_name, None).unreadable);
+        let mut repo = detect_git_repo(&repo_dir.0).unwrap();
+        repo.base_branch = "no-such-branch".to_owned();
+        assert!(commits_in_the_way(&repo, &wt.branch_name, None).is_some());
+    }
+
+    #[test]
+    fn a_merge_does_not_enter_a_session_folder_where_an_agent_works() {
+        let (repo_dir, data_dir, session) = worktree_with_ignored_files();
+        let start = detect_git_repo(&session.worktree_path).unwrap();
+        let child = create_worktree(&start, &data_dir.0, "chi11111").unwrap();
+        fs::write(child.worktree_path.join("work.txt"), "done").unwrap();
+        commit_worktree_changes(&child, "work").unwrap();
+        let merge = || {
+            let folder = Some(child.worktree_path.as_path());
+            merge_worktree_branch(&repo_dir.0, folder, &child.branch_name, &child.base_branch)
+        };
+        let agent = lock_writer(&session.worktree_path).unwrap();
+        let refused = merge().unwrap_err().to_string();
+        assert!(refused.contains("an agent is working"), "{refused}");
+        assert!(child.worktree_path.exists());
+        drop(agent);
+        merge().unwrap();
+        assert!(session.worktree_path.join("work.txt").exists());
+        assert!(!repo_dir.0.join("work.txt").exists());
     }
 
     #[test]
@@ -2203,6 +2341,7 @@ mod tests {
                 &repo_dir.0,
                 Some(&wt.worktree_path),
                 Some(&wt.branch_name),
+                None,
                 shared,
             )
         };
@@ -2244,12 +2383,13 @@ mod tests {
                 &repo_dir.0,
                 Some(&wt.worktree_path),
                 Some("feature/x"),
+                None,
                 false
             ),
             SweepDecision::Nothing
         );
         assert_eq!(
-            sweep_decision(&repo_dir.0, None, Some(&wt.branch_name), false),
+            sweep_decision(&repo_dir.0, None, Some(&wt.branch_name), None, false),
             SweepDecision::Nothing
         );
     }

@@ -71,6 +71,7 @@ use dingo_core::souls::{
     apply_soul_to_instructions, create_soul, discover_souls, resolve_soul_selection, SoulDraft,
     SoulRisk,
 };
+use dingo_core::stacked::Stacked;
 use dingo_core::store::{MemoryKind, RunRecord, SqliteStore, StoreError, StoredEvent};
 use dingo_core::tool_catalog::{apply_skill_budget, SkillBudgetInput};
 use dingo_core::transport::{endpoint_exists, LocalStream};
@@ -2508,6 +2509,12 @@ fn handle_merge(
         }
     }
 
+    let stacked = Stacked::on(
+        &store,
+        &run.project_root,
+        Some(branch_name),
+        Some(base_branch),
+    );
     merge_worktree_branch_with_options(
         &run.project_root,
         run.worktree_path.as_deref(),
@@ -2517,7 +2524,7 @@ fn handle_merge(
     )
     .map_err(|e| e.to_string())?;
 
-    store.clear_worktree(&run.id).map_err(|e| e.to_string())?;
+    stacked.forget(&store, &run.id).map_err(|e| e.to_string())?;
     store
         .transition_run_status(&run.id, RunStatus::Completed, None, None)
         .map_err(|e| e.to_string())?;
@@ -4143,6 +4150,7 @@ struct SweepItem {
     project_root: std::path::PathBuf,
     worktree_path: std::path::PathBuf,
     branch_name: String,
+    base_branch: Option<String>,
     /// `None` = removable; `Some(reason)` = kept because removing would lose work.
     blocked: Option<String>,
 }
@@ -4171,18 +4179,21 @@ fn plan_worktree_sweep(
                 project_root: run.project_root.clone(),
                 worktree_path: wt.clone(),
                 branch_name: branch.clone(),
+                base_branch: run.base_branch.clone(),
                 blocked: Some(format!("run '{active}' is still working in it")),
             });
             continue;
         }
         let is_shared = store.is_worktree_shared(&run.id, wt)?;
-        match sweep_decision(&run.project_root, Some(wt), Some(branch), is_shared) {
+        let base = run.base_branch.as_deref();
+        match sweep_decision(&run.project_root, Some(wt), Some(branch), base, is_shared) {
             SweepDecision::Nothing => {}
             SweepDecision::Removable => items.push(SweepItem {
                 run_id: run.id.clone(),
                 project_root: run.project_root.clone(),
                 worktree_path: wt.clone(),
                 branch_name: branch.clone(),
+                base_branch: run.base_branch.clone(),
                 blocked: None,
             }),
             SweepDecision::Blocked(reason) => items.push(SweepItem {
@@ -4190,6 +4201,7 @@ fn plan_worktree_sweep(
                 project_root: run.project_root.clone(),
                 worktree_path: wt.clone(),
                 branch_name: branch.clone(),
+                base_branch: run.base_branch.clone(),
                 blocked: Some(reason),
             }),
         }
@@ -4202,15 +4214,18 @@ fn plan_worktree_sweep(
 fn apply_worktree_sweep(store: &SqliteStore, items: &[SweepItem]) -> usize {
     let mut removed = 0usize;
     for item in items.iter().filter(|i| i.blocked.is_none()) {
+        let (branch, base) = (Some(item.branch_name.as_str()), item.base_branch.as_deref());
+        let stacked = Stacked::on(store, &item.project_root, branch, base);
         match dingo_core::workspace::cleanup_unshared_worktree_checked(
             &item.project_root,
             Some(&item.worktree_path),
-            Some(&item.branch_name),
+            branch,
+            base,
             false,
             false,
         ) {
             Ok(_) => {
-                let _ = store.clear_worktree(&item.run_id);
+                let _ = stacked.forget(store, &item.run_id);
                 removed += 1;
             }
             Err(err) => eprintln!("gc: kept {}: {err}", item.branch_name),
@@ -4482,15 +4497,19 @@ fn handle_delete(
     let is_shared = store
         .worktree_shared_for_delete(&run)
         .map_err(|e| e.to_string())?;
+    let (branch, base) = (run.branch_name.as_deref(), run.base_branch.as_deref());
+    let stacked = Stacked::on(&store, &run.project_root, branch, base);
     let removed_worktree = dingo_core::workspace::cleanup_unshared_worktree_checked(
         &run.project_root,
         run.worktree_path.as_deref(),
-        run.branch_name.as_deref(),
+        branch,
+        base,
         is_shared,
         force,
     )?;
 
     store.delete_run(&run.id).map_err(|e| e.to_string())?;
+    stacked.settle(&store).map_err(|e| e.to_string())?;
     let _ = attach::remove_run_attachments(data_dir, &run.id);
     if json_output {
         println!(
@@ -7353,6 +7372,7 @@ mod tests {
             project_root: std::path::PathBuf::from("/tmp/project"),
             worktree_path: std::path::PathBuf::from("/tmp/project/.wt"),
             branch_name: format!("dingo/{run_id}"),
+            base_branch: None,
             blocked: blocked.map(str::to_owned),
         }
     }

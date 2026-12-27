@@ -35,6 +35,7 @@ use crate::rewind::{TurnRecorder, Writes};
 use crate::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
 };
+use crate::stacked::Stacked;
 use crate::store::{now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::tools::{enter_run_context, ToolRunContext};
 use crate::turn_context::{Heard, Listener, TurnContext};
@@ -42,8 +43,8 @@ use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo,
     merge_worktree_branch, reconstruct_worktree_handle,
-    run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
-    MergePolicy, NoRepo, VerificationResult, WorkspaceError, WorktreeHandle,
+    run_verification_commands_with_options_in_project, start_from_worktree, worktree_changed_paths,
+    GitRepoInfo, MergePolicy, NoRepo, VerificationResult, WorkspaceError, WorktreeHandle,
 };
 use crate::worktree_setup::{
     copy_included_files, run_setup_command, setup_not_approved, NotInCopy,
@@ -2256,7 +2257,7 @@ pub fn build_effective_role_instructions(
 /// How Alpha shares work when it may do some of it.
 const ALPHA_WORKS: &str = "- You have the full tools of your CLI. Do the work yourself when it takes a few steps: look things up, run commands, answer questions, change a few files, check the result. Do not start a subagent for such work.\n\
 - Start Hunter with {spawn} when the work is large, takes long, or splits into independent parts, so that the user can go on talking to you. When something you began turns out large, tell Hunter what you found and did, and let it finish. Do what the user says when they name who should do it.\n\
-- Hunter works in a copy made from the last commit. It does not see changes that are not committed, yours included. Finish what builds on those yourself.\n";
+- Hunter works in a copy made from your last commit. It does not see changes that are not committed, yours included. Finish what builds on those yourself.\n";
 
 const ALPHA_DELEGATES: &str = "- Delegate-only: the user switched off your own work in this project, so you cannot edit files. Answer questions yourself, and hand every change to one agent, or to several for independent parts.\n";
 
@@ -3172,7 +3173,8 @@ fn resolve_session_worktree(
         }
     }
 
-    match find_git_repo(&options.project_root) {
+    let parent = options.parent_run_id.as_deref();
+    match starting_point(store, parent, &options.project_root) {
         Ok(repo) => {
             let handle = create_and_record_worktree(store, &repo, &options.data_dir, run_id)?;
             let created = (handle.worktree_path.clone(), handle.branch_name.clone());
@@ -3188,6 +3190,31 @@ fn folder_of(store: &SqliteStore, run_id: &str, project_root: &Path) -> PathBuf 
     let folder = store.last_exec_dir(run_id).ok().flatten();
     let folder = folder.filter(|dir| dir.is_dir());
     folder.unwrap_or_else(|| project_root.to_path_buf())
+}
+
+/// Where a worktree of its own starts for a run that `parent` starts: at the last commit of the
+/// folder in which the parent works, or of the session's worktree while the parent is still in the
+/// project folder. Everywhere else at the last commit of the project folder.
+fn starting_point(
+    store: &SqliteStore,
+    parent: Option<&str>,
+    project_root: &Path,
+) -> Result<GitRepoInfo, NoRepo> {
+    let project = find_git_repo(project_root)?;
+    let Some(parent) = parent else {
+        return Ok(project);
+    };
+    let session = resolve_root_session(store, parent).ok().flatten();
+    let folders = [
+        Some(folder_of(store, parent, project_root)),
+        session.and_then(|session| session.worktree_path),
+    ];
+    let start = folders
+        .into_iter()
+        .flatten()
+        .filter(|folder| !same_exec_dir(folder, project_root))
+        .find_map(|folder| start_from_worktree(&project, &folder));
+    Ok(start.unwrap_or(project))
 }
 
 /// The changes in `folder` that the worktree `copy` does not have.
@@ -3212,7 +3239,10 @@ pub(crate) fn changes_a_subagent_misses(
     let shared = root.and_then(|root| root.worktree_path);
     match shared.filter(|copy| shares && copy.exists()) {
         Some(copy) => changes_not_in(&copy, &folder),
-        None => NotInCopy::find(&folder, &detect_git_repo(project_root)?.base_commit),
+        None => {
+            let start = starting_point(store, Some(parent), project_root).ok()?;
+            NotInCopy::find(&folder, &start.base_commit)
+        }
     }
 }
 
@@ -3733,16 +3763,16 @@ fn finalize_run(
             if crate::diff_review::merge_objection(ctx.data_dir, &run).is_some())
         && auto_merge_approved(ctx, worktree_handle);
     let merge_result = merges.then(|| match worktree_handle {
-        Some(handle) => merge_worktree_branch(
-            &handle.repo_root,
-            Some(&handle.worktree_path),
-            &handle.branch_name,
-            &handle.base_branch,
-        ),
+        Some(handle) => {
+            let (branch, base) = (&handle.branch_name, &handle.base_branch);
+            let stacked = Stacked::on(ctx.store, &handle.repo_root, Some(branch), Some(base));
+            merge_worktree_branch(&handle.repo_root, Some(&handle.worktree_path), branch, base)?;
+            let _ = stacked.forget(ctx.store, ctx.run_id);
+            Ok::<(), WorkspaceError>(())
+        }
         None => Ok(()),
     });
     if let Some(Ok(())) = merge_result {
-        let _ = ctx.store.clear_worktree(ctx.run_id);
         if let Some(handle) = worktree_handle {
             // A child's row does not name the session worktree it merged.
             let _ = ctx.store.delete_checkpoints_in_dir(&handle.worktree_path);
