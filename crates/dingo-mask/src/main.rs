@@ -11,10 +11,16 @@ const SOME_REFUSED: u8 = 3;
 
 const STARTER_RULES: &str = include_str!("starter-rules.toml");
 
+const ABOUT_NUMBERS: &str = "\
+Numbers: the rule \"multiply\" blurs, it does not hide. All these numbers share one factor, and a \
+handful of exact amounts is enough to find it within a second, without knowing any of them. Use \
+\"code\" for salaries and for whatever nobody may see. Do not multiply quantities, ratios and \
+percents: an amount divided by a multiplied quantity is the real price.";
+
 /// Gives an agent a copy of office files without the real names and numbers, and turns its work
 /// back on this computer.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_help = ABOUT_NUMBERS)]
 struct Cli {
     /// The encrypted file with the real values [default: in your data folder]
     #[arg(long, global = true, value_name = "FILE")]
@@ -154,8 +160,15 @@ fn show_masked(report: &Report) -> ExitCode {
     }
     if report.other_spelling > 0 {
         println!(
-            "Values that come back in another spelling, as one pseudonym stands for all capitals: {}",
+            "Names in another spelling: {}. Kişi_014v2 is the same as Kişi_014, written another way.",
             report.other_spelling
+        );
+    }
+    if report.unclear > 0 {
+        println!(
+            "Names that fit several people or companies: {}. They start with Belirsiz (unclear), \
+             and their number belongs to nobody.",
+            report.unclear
         );
     }
     if report.not_numbers > 0 {
@@ -167,6 +180,24 @@ fn show_masked(report: &Report) -> ExitCode {
     if !report.unruled.is_empty() {
         println!("No rule for these. Their cells were hidden:");
         for (file, place) in &report.unruled {
+            println!("  {file}: {place}");
+        }
+    }
+    if !report.counted.is_empty() {
+        println!(
+            "These look like a quantity or a ratio, and are multiplied. An amount divided by such a \
+             number is the real price. Use keep or code for them:"
+        );
+        for (file, place) in &report.counted {
+            println!("  {file}: {place}");
+        }
+    }
+    if !report.crossed.is_empty() {
+        println!(
+            "Formulas here multiply or divide two multiplied numbers. A product comes out wrong in \
+             the copy, and a ratio is the real one:"
+        );
+        for (file, place) in &report.crossed {
             println!("  {file}: {place}");
         }
     }
@@ -183,6 +214,7 @@ fn show_masked(report: &Report) -> ExitCode {
                 (left.inside, "inside other words"),
                 (left.tiny, "too short"),
                 (left.unnamed, "from places without a rule"),
+                (left.alone, "one name alone, or an ordinary word"),
             ];
             let reasons = reasons.iter().filter(|(count, _)| *count > 0);
             let reasons = reasons.map(|(count, what)| format!("{count} {what}"));

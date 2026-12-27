@@ -5,6 +5,7 @@
 
 mod data;
 mod formula;
+mod header;
 mod package;
 mod sheet;
 mod xml;
@@ -14,9 +15,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::leak::Numbers;
 use crate::number::Style;
-use crate::pseudonym::{LINK, NAME, PERSON, TABLE, VALUE};
-use crate::rules::{header_key, Rules};
+use crate::pseudonym::{COLUMN, LINK, NAME, PERSON, SHEET, TABLE, VALUE};
+use crate::rules::{header_key, Rule, Rules};
 use crate::turn::{Refusal, Turn};
 use formula::Names;
 use package::{Content, Part};
@@ -28,6 +30,10 @@ use xml::{Attr, Edits, Kind, Xml};
 pub(crate) struct Notes {
     /// Where no rule says what the cells are.
     pub unruled: BTreeSet<String>,
+    /// Quantities and ratios that a rule multiplies.
+    pub counted: BTreeSet<String>,
+    /// Formulas with two multiplied numbers in one product.
+    pub crossed: BTreeSet<String>,
     /// What the copy does not have.
     pub dropped: BTreeSet<String>,
 }
@@ -211,6 +217,7 @@ impl<'a, 'r> Book<'a, 'r> {
             let target = target
                 .and_then(|target| target.part.clone())
                 .ok_or_else(unknown)?;
+            names.made(SHEET, &name);
             let real = turn.real(&name);
             let table = rules.table(path, Some(&real));
             if table.names_sheet(&real) {
@@ -223,6 +230,11 @@ impl<'a, 'r> Book<'a, 'r> {
                     let rule = table.rule(&turn.real(&header));
                     if rule.is_some() {
                         names.ruled_columns.insert(header_key(&header));
+                    }
+                    if rule == Some(&Rule::Multiply) {
+                        let sheet = header_key(&name);
+                        names.multiplied.insert((sheet, column));
+                        names.multiplied_headers.insert(header_key(&header));
                     }
                     columns.insert(column, rule);
                 }
@@ -249,6 +261,7 @@ impl<'a, 'r> Book<'a, 'r> {
         }
         for at in workbook.all("definedName") {
             let name = workbook.attr(at, "name")?.unwrap_or_default();
+            names.made(NAME, &name);
             names.defined.insert(header_key(&name));
         }
         let mut tables = BTreeMap::new();
@@ -259,10 +272,15 @@ impl<'a, 'r> Book<'a, 'r> {
                 };
                 for at in xml.all("table") {
                     for attr in ["name", "displayName"] {
-                        let name = header_key(&xml.attr(at, attr)?.unwrap_or_default());
+                        let name = xml.attr(at, attr)?.unwrap_or_default();
+                        names.made(NAME, &name);
+                        let name = header_key(&name);
                         names.defined.insert(name.clone());
                         tables.insert(name, index);
                     }
+                }
+                for at in xml.all("tableColumn") {
+                    names.made(COLUMN, &xml.attr(at, "name")?.unwrap_or_default());
                 }
             }
         }
@@ -298,7 +316,7 @@ impl<'a, 'r> Book<'a, 'r> {
                 names: &self.names,
                 strings: &mut self.strings,
                 edits: edits.entry(index).or_default(),
-                unruled: &mut notes.unruled,
+                notes,
             };
             formulas |= cells.turn(turn)?;
         }
@@ -440,13 +458,12 @@ impl<'a, 'r> Book<'a, 'r> {
         if text.trim().is_empty() || part.starts_with("xl/charts/chart") && parent == "v" {
             return Ok(());
         }
-        let listed = TEXTS.iter().find(|(name, _)| *name == parent);
         let what = match document_text(part) {
             Some(shown) if shown.contains(&parent) => return Ok(()),
             Some(_) => self.document_place(part, parent, &text),
             None if part.ends_with(".vml") && VML_TEXT.contains(&parent) => What::Text,
-            None => match listed {
-                Some((_, what)) => *what,
+            None => match listed_text(parent) {
+                Some(what) => what,
                 None if turn.masking() && !has_words(&text) => return Ok(()),
                 None => What::Unknown,
             },
@@ -494,8 +511,8 @@ impl<'a, 'r> Book<'a, 'r> {
                 _ => self.names.formula(turn, None, text)?,
             },
             What::Sheet => self.names.sheet(turn, text),
-            What::Name => formula::named(turn, NAME, text),
-            What::Table => formula::named(turn, TABLE, text),
+            What::Name => self.names.name(turn, NAME, text),
+            What::Table => self.names.name(turn, TABLE, text),
             What::Column => self.names.column(turn, text),
             What::Person => turn.whole(PERSON, text),
             What::Outside => turn.whole(LINK, text),
@@ -503,7 +520,17 @@ impl<'a, 'r> Book<'a, 'r> {
             What::Piece if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Text | What::Unknown if turn.masking() && formula::is_generic(text) => None,
             What::Unknown if turn.masking() => turn.whole(VALUE, text),
-            What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
+            What::Text | What::Header if turn.masking() && !self.other_text => {
+                turn.whole(VALUE, text)
+            }
+            What::Header => {
+                let mut new = String::new();
+                for (is_text, piece) in header::pieces(text) {
+                    let turned = if is_text { turn.free(piece) } else { None };
+                    new.push_str(turned.as_deref().unwrap_or(piece));
+                }
+                (new != text).then_some(new)
+            }
             What::Style if turn.masking() => turn.whole(VALUE, text),
             What::Piece | What::Text | What::Style | What::Format | What::Unknown | What::Known => {
                 turn.free(text)
@@ -538,6 +565,8 @@ enum What {
     /// The name of a cell style that the user made.
     Style,
     Text,
+    /// The text at the top or the bottom of a printed page, with codes such as `&L`.
+    Header,
     /// A piece of a text. Its neighbors touch it, so it is hidden whatever it says: a pseudonym
     /// after a word is not found again.
     Piece,
@@ -678,18 +707,18 @@ const TEXTS: &[(&str, What)] = &[
     ("author", What::Person),
     ("calculatedColumnFormula", What::Formula),
     ("definedName", What::Formula),
-    ("evenFooter", What::Text),
-    ("evenHeader", What::Text),
+    ("evenFooter", What::Header),
+    ("evenHeader", What::Header),
     ("f", What::Formula),
-    ("firstFooter", What::Text),
-    ("firstHeader", What::Text),
+    ("firstFooter", What::Header),
+    ("firstHeader", What::Header),
     ("formatCode", What::Format),
     ("formula", What::Formula),
     ("formula1", What::List),
     ("formula2", What::Formula),
     ("name", What::Text),
-    ("oddFooter", What::Text),
-    ("oddHeader", What::Text),
+    ("oddFooter", What::Header),
+    ("oddHeader", What::Header),
     ("sqref", What::Formula),
     ("t", What::Piece),
     ("text", What::Text),
@@ -806,8 +835,9 @@ fn recalculate(workbook: &Xml<'_>, edits: &mut Edits) {
 pub(crate) struct Place {
     pub part: String,
     pub text: String,
-    /// Whether numbers in it can be a value.
-    pub numbers: bool,
+    pub numbers: Numbers,
+    /// It looks like a color or an identifier, which has the letters of short names by chance.
+    pub is_id: bool,
     /// Whether a user wrote it, so that places with a short value are worth a look.
     pub counts: bool,
 }
@@ -820,12 +850,18 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
             return Err(Refusal::new("it has a part that dingo-mask does not know"));
         };
         let xml = Xml::parse(text)?;
-        let mut add = |text: &str, numbers: bool, counts: bool| {
+        let mut add = |text: &str, numbers: Numbers, counts: bool| {
             if text.contains(char::is_alphanumeric) && !formula::is_generic(text) {
+                let is_number = crate::number::is_number(text.trim(), Style::Xml);
                 places.push(Place {
                     part: part.name.clone(),
                     text: text.to_owned(),
-                    numbers: numbers && !crate::number::is_number(text.trim(), Style::Xml),
+                    numbers: match numbers {
+                        // The rule of the cell left it or changed it.
+                        Numbers::All if is_number => Numbers::None,
+                        numbers => numbers,
+                    },
+                    is_id: numbers == Numbers::Long && is_id(text),
                     counts,
                 });
             }
@@ -844,22 +880,23 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
                         let value = xml.decoded(&attr.value)?;
                         match listed(element, &attr.name) {
                             Some(What::Formula) => {
-                                add(&formula::without_places(&value), false, true);
+                                add(&formula::without_places(&value), Numbers::None, true);
                             }
-                            Some(_) => add(&value, true, true),
-                            None if NAMING.contains(&attr.name.as_str()) => add(&value, true, true),
+                            Some(_) => add(&value, Numbers::All, true),
+                            None if NAMING.contains(&attr.name.as_str()) => {
+                                add(&value, Numbers::All, true);
+                            }
                             None if PLACES.contains(&attr.name.as_str()) => {
-                                add(&formula::without_places(&value), false, false);
+                                add(&formula::without_places(&value), Numbers::None, false);
                             }
-                            None if is_id(&value) => {}
-                            None => add(&value, false, false),
+                            None => add(&value, Numbers::Long, false),
                         }
                     }
                     if at >= whole && matches!(element, "si" | "is" | "p" | "text") {
                         let runs = Runs::below(&xml, at)?;
                         if !runs.text.is_empty() {
                             whole = xml.close(at);
-                            add(&runs.text, true, true);
+                            add(&runs.text, Numbers::All, true);
                         }
                     }
                 }
@@ -867,18 +904,25 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
                 Kind::Text => {
                     let text = xml.decoded(&token.range)?;
                     let parent = parents.last().copied().unwrap_or_default();
-                    let is_formula = TEXTS.iter().any(|(name, what)| {
-                        *name == parent && matches!(what, What::Formula | What::List)
-                    });
+                    let is_formula =
+                        matches!(listed_text(parent), Some(What::Formula | What::List));
                     let own = document_text(&part.name).is_some_and(|own| own.contains(&parent));
                     // It says "Microsoft Excel", also when Microsoft is a customer.
                     if parent == "Application" {
                         continue;
                     }
-                    if is_formula {
-                        add(&formula::without_places(&text), false, true);
+                    let is_header = listed_text(parent) == Some(What::Header);
+                    if is_header {
+                        // Without the codes, because a name can go on after one.
+                        let pieces = header::pieces(&text);
+                        let texts = pieces.iter().filter(|(is_text, _)| *is_text);
+                        let words: String = texts.map(|(_, piece)| *piece).collect();
+                        add(&words, Numbers::All, true);
+                    } else if is_formula {
+                        add(&formula::without_places(&text), Numbers::None, true);
                     } else {
-                        add(&text, !own, !own && at >= whole);
+                        let numbers = if own { Numbers::None } else { Numbers::All };
+                        add(&text, numbers, !own && at >= whole);
                     }
                 }
                 Kind::Comment | Kind::Declaration => {}
@@ -886,6 +930,13 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
         }
     }
     Ok(places)
+}
+
+fn listed_text(element: &str) -> Option<What> {
+    let mut listed = TEXTS.iter();
+    listed
+        .find(|(name, _)| *name == element)
+        .map(|(_, what)| *what)
 }
 
 fn listed(element: &str, attr: &str) -> Option<What> {

@@ -1,12 +1,13 @@
 //! Formulas name sheets, tables and columns, and hold text and numbers of their own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::sheet::Sheet;
-use crate::pseudonym::{NAME, SHEET, TABLE};
+use super::sheet::{cell_place, Sheet};
+use crate::product;
+use crate::pseudonym::{COLUMN, NAME, SHEET, TABLE};
 use crate::rules::{header_key, Rule};
 use crate::turn::{header, Cell, Refusal, Turn, Turned};
 
@@ -19,6 +20,12 @@ pub struct Names {
     pub ruled_columns: HashSet<String>,
     /// Defined names and tables, in the spelling of [`header_key`].
     pub defined: HashSet<String>,
+    /// Columns with the rule `multiply`, by their sheet and by their heading.
+    pub multiplied: HashSet<(String, u32)>,
+    pub multiplied_headers: HashSet<String>,
+    /// How each sheet, column and other name is written where it is made, by its label and its
+    /// [`header_key`]. A formula can use other capitals, and has to find it all the same.
+    pub spelled: HashMap<(&'static str, String), String>,
 }
 
 fn pattern(pattern: &str) -> Regex {
@@ -62,7 +69,7 @@ pub fn without_places(formula: &str) -> String {
 }
 
 /// A name that is hidden unless the program gave it.
-pub fn named(turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<String> {
+fn named(turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<String> {
     if turn.masking() && is_generic(name) {
         return None;
     }
@@ -70,7 +77,50 @@ pub fn named(turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<Str
 }
 
 impl Names {
+    pub fn made(&mut self, label: &'static str, name: &str) {
+        let known = self.spelled.entry((label, header_key(name)));
+        known.or_insert_with(|| name.to_owned());
+    }
+
+    fn spelled<'a>(&'a self, turn: &dyn Turn, label: &'static str, name: &'a str) -> &'a str {
+        let made = self.spelled.get(&(label, header_key(name)));
+        made.filter(|_| turn.masking()).map_or(name, String::as_str)
+    }
+
+    /// Whether a formula in `sheet` multiplies or divides two numbers that have the secret factor.
+    pub fn crosses(&self, sheet: &str, formula: &str) -> bool {
+        static COLUMNS: LazyLock<Regex> = LazyLock::new(|| {
+            pattern(r"^\$?([A-Za-z]{1,3})\$?[0-9]{0,7}(?::\$?([A-Za-z]{1,3})\$?[0-9]{0,7})?$")
+        });
+        product::crosses(formula, &|place| {
+            if let Some((_, columns)) = place.split_once('[') {
+                let mut names = columns.split(['[', ']', '@', ',', ':']);
+                return names.any(|name| self.multiplied_headers.contains(&header_key(name)));
+            }
+            let (sheet, cells) = place.rsplit_once('!').unwrap_or((sheet, place));
+            let sheet = sheet.trim_matches('\'').replace("''", "'");
+            let Some(found) = COLUMNS.captures(cells) else {
+                return false;
+            };
+            let column = |at: usize| Some(cell_place(&format!("{}1", found.get(at)?.as_str()))?.1);
+            let Some(first) = column(1) else {
+                return false;
+            };
+            let last = column(2).unwrap_or(first);
+            let key = header_key(&sheet);
+            (first..=last.min(first + 1000))
+                .any(|column| self.multiplied.contains(&(key.clone(), column)))
+        })
+    }
+
+    /// A defined name or a table.
+    pub fn name(&self, turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<String> {
+        let name = self.spelled(turn, NAME, name);
+        named(turn, label, name)
+    }
+
     pub fn sheet(&self, turn: &mut dyn Turn, name: &str) -> Option<String> {
+        let name = self.spelled(turn, SHEET, name);
         if self.shown_sheets.contains(name) {
             turn.show(name);
             turn.free(name)?;
@@ -79,6 +129,7 @@ impl Names {
     }
 
     pub fn column(&self, turn: &mut dyn Turn, name: &str) -> Option<String> {
+        let name = self.spelled(turn, COLUMN, name);
         let ruled = self.ruled_columns.contains(&header_key(name));
         header(turn, ruled, name)
     }
@@ -274,7 +325,7 @@ impl<'a> Parser<'a> {
                 }
             })
         } else if self.names.defined.contains(&header_key(name)) || !self.turn.masking() {
-            named(self.turn, NAME, name)
+            self.names.name(self.turn, NAME, name)
         } else if self.rest.starts_with('(') || CELL.is_match(name) {
             None
         } else {
@@ -283,7 +334,7 @@ impl<'a> Parser<'a> {
             } else {
                 NAME
             };
-            named(self.turn, label, name)
+            self.names.name(self.turn, label, name)
         };
         self.out.push_str(turned.as_deref().unwrap_or(name));
     }

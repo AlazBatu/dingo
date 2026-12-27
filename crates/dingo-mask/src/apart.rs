@@ -6,7 +6,11 @@
 //! words 1,230 times per 100,000 words when they have four letters, 507 times with five and 14
 //! times with six, and most of those 14 were the name itself, as in `Karacabey`.
 
-use crate::fold::is_silent;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::fold::{self, is_silent};
 
 /// Letters and digits that make a value too long to be there by chance.
 const LONG: usize = 6;
@@ -59,6 +63,36 @@ pub fn touch(text: &str, at: usize) -> Touch {
     } else {
         Touch::Word
     }
+}
+
+/// Turkish endings without accents, for names that are written without an apostrophe.
+static ENDING: LazyLock<Regex> = LazyLock::new(|| {
+    let endings = r"^(?:[yns]?[aeiu]|[nd]?[dt][ae]n?|[yns]?[iu][nm]|y?l[ae]|l[ae]r|l[iu]k?|c[aeiu]|ki|[dt][iu]r|[iu]m[iu]z|gil|s[iu]z){1,4}$";
+    Regex::new(endings).expect("the pattern is constant")
+});
+
+/// Signs that are read after a name. No ending is longer, and a word can have a million.
+const REST: usize = 40;
+
+/// The rest of the word that has a letter before `at`, or the start of it when it is long.
+pub fn rest_of_word(text: &str, at: usize) -> &str {
+    let rest = &text[at..];
+    let end = rest
+        .char_indices()
+        .take(REST)
+        .find(|(_, c)| !fold::in_word(*c));
+    let end = end.or_else(|| rest.char_indices().nth(REST));
+    &rest[..end.map_or(rest.len(), |(end, _)| end)]
+}
+
+/// Whether `rest`, which touches the end of a name, is only a Turkish ending.
+pub fn is_ending(rest: &str) -> bool {
+    rest.chars().count() < REST && ENDING.is_match(&fold::loose(rest))
+}
+
+/// Whether the word that has a letter before `at` ends there or goes on with a Turkish ending.
+pub fn ends_word(text: &str, at: usize) -> bool {
+    touch(text, at) == Touch::Apart || is_ending(rest_of_word(text, at))
 }
 
 /// Whether what stands between two digits leaves them one number, as in `45.000` or `212 - 34`.

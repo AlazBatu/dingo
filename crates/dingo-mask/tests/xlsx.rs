@@ -105,7 +105,7 @@ fn workbook() -> Parts {
     add(
         "docProps/custom.xml",
         format!(
-            "{HEAD}<Properties xmlns:vt=\"vt\"><property fmtid=\"{{D5}}\" pid=\"2\" name=\"Onaylayan Oya\">\
+            "{HEAD}<Properties xmlns:vt=\"vt\"><property fmtid=\"{{D5}}\" pid=\"2\" name=\"Onaylayan Olcay\">\
              <vt:lpwstr>Özel Özge</vt:lpwstr></property></Properties>"
         ),
     );
@@ -312,7 +312,7 @@ fn workbook() -> Parts {
 
 /// One word of every name above, and the hidden numbers.
 const REAL: &str = "Hale Tunç Örnek Tarım Ayşe Yılmaz İpek Işık Kaan Uslu Selim Rana Berna \
-    Yavuz Asuman Adnan Serpil Tülay Metin Şahin Oya Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
+    Yavuz Asuman Adnan Serpil Tülay Metin Şahin Olcay Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
     Dağıtım Yok Fikret Taner Sabiha Sönmez Sami Kenan İlhan Seda Leyla Kerim Gülay Ülkü Alper emre \
     sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Engin Demet Zerrin Vural Temel Teoman Refik Bora Dagitim Gonca \
     Esra Yasin Özlem Kadir Vedat Aliye Ömer Tolga 1234.5 45678 98765 31415 7.0000000000000007E-2 \
@@ -488,6 +488,122 @@ fn the_copy_stays_a_workbook_that_makes_sense() {
         "maxValue=\"",
     );
     assert!((chart / 1234.5 - factor).abs() < 1e-6 && (pivot / 8642.5 - factor).abs() < 1e-6);
+}
+
+/// A program finds a sheet, a name and a column whatever their capitals, so the copy must too.
+#[test]
+fn a_formula_with_other_capitals_points_to_the_same_name() {
+    let desk = Desk::new(RULES);
+    let mut parts = workbook();
+    let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+    assert!(sheet.contains("INDEX('Mehmet Kaya'!A:A,2)"));
+    *sheet = sheet.replace("INDEX('Mehmet Kaya'!A:A,2)", "INDEX('MEHMET KAYA'!A:A,2)");
+    desk.write("real/a.xlsx", pack(&parts));
+    desk.mask();
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let book = &masked["xl/workbook.xml"];
+    let start = book.find("sheet name=\"Sayfa_").unwrap() + "sheet name=\"".len();
+    let tab = &book[start..start + book[start..].find('"').unwrap()];
+    let sheet = &masked["xl/worksheets/sheet1.xml"];
+    assert!(
+        sheet.contains(&format!("INDEX('{tab}'!A:A,2)")),
+        "{tab}: {sheet}"
+    );
+}
+
+#[test]
+fn the_row_of_a_note_says_whose_last_name_it_has() {
+    let desk = Desk::new(RULES);
+    let mut parts = workbook();
+    let strings = parts.get_mut("xl/sharedStrings.xml").unwrap();
+    let note = "<r><t xml:space=\"preserve\">Ayşe Yıl</t></r><r><rPr><i/></rPr><t>maz'ın siparişi, 0532 123 45 67</t></r>";
+    assert!(strings.contains(note));
+    *strings = strings
+        .replace(note, "<t>Yılmaz Hanım'ın siparişi</t>")
+        // Somebody else with the same last name, in another row.
+        .replace("<t>İpek Işık</t>", "<t>İpek Yılmaz</t>");
+    desk.write("real/a.xlsx", pack(&parts));
+    desk.mask();
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let strings = &masked["xl/sharedStrings.xml"];
+    let start = strings
+        .find("<b/></rPr><t xml:space=\"preserve\">Kişi_")
+        .unwrap();
+    let digits = &strings[start..][strings[start..].find("Kişi_").unwrap() + "Kişi_".len()..][..3];
+    let wanted = format!("<t>KişiSoyad_{digits} Hanım'ın siparişi</t>");
+    assert!(strings.contains(&wanted), "{wanted}: {strings}");
+}
+
+#[test]
+fn formulas_with_two_multiplied_numbers_are_reported() {
+    let rules = RULES.replace("\"Adet\" = \"keep\"", "\"Adet\" = \"multiply\"");
+    for (rules, formula, wanted) in [
+        (&*rules, "C2/E2", true),
+        (&*rules, "'SATIŞ'!C2*Satış!E2", true),
+        (&*rules, "C2+E2", false),
+        (RULES, "C2/E2", false),
+    ] {
+        let desk = Desk::new(rules);
+        let mut parts = workbook();
+        let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("<f>E2+E3</f>"));
+        *sheet = sheet.replace("<f>E2+E3</f>", &format!("<f>{formula}</f>"));
+        desk.write("real/a.xlsx", pack(&parts));
+        let said = desk.mask();
+        let part = "Formulas here multiply or divide two multiplied numbers";
+        assert_eq!(said.contains(part), wanted, "{formula}: {said}");
+        assert_eq!(
+            said.contains("quantity or a ratio"),
+            rules != RULES,
+            "{said}"
+        );
+    }
+}
+
+/// `&L` puts what follows to the left, `&12` sets its size and `&B` makes it bold.
+#[test]
+fn the_codes_of_a_header_stay_outside_the_names() {
+    let rules = RULES.replace("[file.columns]", "other_text = \"text\"\n[file.columns]");
+    let desk = Desk::new(&rules);
+    let header = "&amp;LAyşeYılmaz2&amp;C&amp;\"Arial,Bold\"&amp;12Ayşe Yılmaz&amp;R&amp;K00FF00Ayşe Yılmaz &amp;P&amp;&amp;&amp;N";
+    let with = |header: &str| {
+        let mut parts = workbook();
+        let sheet = parts.get_mut("xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("&amp;LÜst Ülkü"));
+        *sheet = sheet.replace("&amp;LÜst Ülkü", header);
+        parts
+    };
+    let real = with(header);
+    desk.write("real/a.xlsx", pack(&real));
+    desk.mask();
+    let part = "xl/worksheets/sheet1.xml";
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let sheet = &masked[part];
+    for kept in [
+        "<oddHeader>&amp;LKişi_",
+        "&amp;C&amp;\"Arial,Bold\"&amp;12Kişi_",
+        "&amp;R&amp;K00FF00Kişi_",
+        " &amp;P&amp;&amp;&amp;N</oddHeader>",
+    ] {
+        assert!(sheet.contains(kept), "{kept}: {sheet}");
+    }
+    desk.unmask();
+    let back = unpack(&desk.read("back/a.xlsx"));
+    assert!(back[part].contains(header), "{}", back[part]);
+
+    // The search does not see a name with a code in it, so the check has to.
+    desk.write(
+        "real/a.xlsx",
+        pack(&with("&amp;LÖrnek Gıda &amp;BTarım A.Ş.")),
+    );
+    let said = printed(&desk.run(&["mask", "real", "other"]), 3);
+    assert!(
+        said.contains("a real value is left in xl/worksheets/sheet1.xml"),
+        "{said}"
+    );
+    // The letter of a code is none of a name.
+    desk.write("real/a.xlsx", pack(&with("&amp;LAle &amp;Bu")));
+    desk.mask();
 }
 
 #[test]

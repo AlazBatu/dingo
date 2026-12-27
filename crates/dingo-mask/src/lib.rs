@@ -6,8 +6,10 @@
 //! the [`Report`], never copied. No error, report or `Debug` output contains a real value: files
 //! are named the way the masked copy names them.
 
+mod alias;
 mod apart;
 mod csv;
+mod decode;
 mod detect;
 mod files;
 mod fold;
@@ -16,6 +18,7 @@ mod key;
 pub mod key_store;
 mod leak;
 mod number;
+mod product;
 mod pseudonym;
 mod rules;
 pub mod suspects;

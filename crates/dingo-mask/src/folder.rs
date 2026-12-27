@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::leak::{Search, Seen, Text};
+use crate::leak::{Numbers, Search, Seen, Text};
 use crate::rules::Rules;
 use crate::turn::{Masker, Refusal, Turn, Unmasker};
 use crate::vault::Vault;
 use crate::xlsx::{self, Notes};
-use crate::{csv, files, Error, Result};
+use crate::{csv, decode, files, Error, Result};
 
 /// The name of the rules file, which is never copied.
 pub const RULES_FILE: &str = "dingo-mask.toml";
@@ -32,6 +32,8 @@ pub struct Left {
     pub tiny: u64,
     /// A single word that also stands where no rule names it.
     pub unnamed: u64,
+    /// A first or last name alone, far from the whole one, or an ordinary word that is also a name.
+    pub alone: u64,
 }
 
 /// What happened. Files are named as in the masked folder.
@@ -47,14 +49,20 @@ pub struct Report {
     pub left_out: Vec<String>,
     /// Where no rule says what the cells are. They were hidden.
     pub unruled: Vec<(String, String)>,
+    /// Columns with the rule `multiply` that look like a quantity or a ratio.
+    pub counted: Vec<(String, String)>,
+    /// Where a formula multiplies or divides two numbers of `multiply` columns.
+    pub crossed: Vec<(String, String)>,
     /// What the copy of a workbook does not have, because it cannot be masked.
     pub dropped: Vec<(String, String)>,
     /// Where a value of the vault can still be. Nothing else in the copies looks like one.
     pub left: Vec<Left>,
     /// Replaced values by kind.
     pub replaced: BTreeMap<String, u64>,
-    /// Values that come back in another spelling, because one pseudonym stands for all of them.
+    /// Values in another spelling than their first, such as `Kişi_014v2`.
     pub other_spelling: u64,
+    /// Names that fit several values, and so have a pseudonym that belongs to none of them.
+    pub unclear: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
     /// How many pseudonyms were turned back.
@@ -100,7 +108,8 @@ fn mask_with(
     check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
     let mut masker = Masker::new(vault);
-    for file in &walk.files {
+    for (number, file) in walk.files.iter().enumerate() {
+        masker.start_file(number);
         // What refuses the file refuses it again below.
         if let Ok(bytes) = fs::read(&file.path) {
             let _ = turn_file(
@@ -122,7 +131,8 @@ fn mask_with(
         let (shown, _) = look_at_name(&mut search, masker.vault, &parts);
         report.left_out.push(shown);
     }
-    for file in &walk.files {
+    for (number, file) in walk.files.iter().enumerate() {
+        masker.start_file(number);
         let parts = turned_parts(&mut masker, &file.parts);
         let (shown, in_name) = look_at_name(&mut search, masker.vault, &parts);
         masker.counts = Default::default();
@@ -149,6 +159,7 @@ fn mask_with(
                 inside: seen.inside,
                 tiny: seen.tiny,
                 unnamed: seen.unnamed,
+                alone: seen.alone,
             });
         }
         report.written += 1;
@@ -156,12 +167,19 @@ fn mask_with(
         for place in notes.unruled {
             report.unruled.push((shown.clone(), place));
         }
+        for place in notes.counted {
+            report.counted.push((shown.clone(), place));
+        }
+        for place in notes.crossed {
+            report.crossed.push((shown.clone(), place));
+        }
         for what in notes.dropped {
             report.dropped.push((shown.clone(), what));
         }
         for (label, count) in std::mem::take(&mut masker.counts.replaced) {
             *report.replaced.entry(label).or_default() += count;
         }
+        report.unclear += masker.counts.unclear;
         report.other_spelling += masker.counts.other_spelling;
         report.not_numbers += masker.counts.not_numbers;
     }
@@ -216,7 +234,7 @@ fn look_at_name(
     let (stem, ending) = path.split_at(path.len() - split_ending(name).1.len());
     let mut seen = Seen::default();
     for text in [stem, ending] {
-        seen += look(search, vault, text, true);
+        seen += look(search, vault, text, Numbers::All);
     }
     if seen.leaks > 0 {
         let why = Refusal::new("a real value is left in its name or its folders");
@@ -240,7 +258,12 @@ fn look_at(
     let mut seen = Seen::default();
     if matches!(Kind::of(parts), Some(Kind::Xlsx)) {
         for place in xlsx::places(bytes)? {
-            let mut found = look(search, vault, &place.text, place.numbers);
+            let mut found = Seen::default();
+            if !place.is_id {
+                found = look(search, vault, &place.text, place.numbers);
+            } else if search.is_value(&place.text) {
+                found.leaks = 1;
+            }
             if found.leaks > 0 {
                 return Err(Refusal(format!("a real value is left in {}", place.part)));
             }
@@ -255,10 +278,16 @@ fn look_at(
     if matches!(Kind::of(parts), Some(Kind::Csv)) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for cell in csv::cells(text, &rules.table(&parts.join("/"), None))? {
-            seen += look(search, vault, &cell, !csv::is_number(&cell));
+            let is_number = csv::is_number(&cell);
+            let numbers = if is_number {
+                Numbers::None
+            } else {
+                Numbers::All
+            };
+            seen += look(search, vault, &cell, numbers);
         }
     } else {
-        seen += look(search, vault, text, true);
+        seen += look(search, vault, text, Numbers::All);
     }
     if seen.leaks > 0 {
         return Err(Refusal::new("a real value is left in its text"));
@@ -266,11 +295,18 @@ fn look_at(
     Ok(seen)
 }
 
-fn look(search: &mut Search, vault: &Vault, text: &str, numbers: bool) -> Seen {
-    let known = vault.labels().find(text).into_iter();
-    let known = known.filter(|found| vault.real(found).is_some());
-    let pseudonyms: Vec<_> = known.map(|found| found.range).collect();
-    search.look(&Text { text, numbers }, &pseudonyms)
+fn look(search: &mut Search, vault: &Vault, text: &str, numbers: Numbers) -> Seen {
+    let mut look = |text: &str| {
+        let known = vault.labels().find(text).into_iter();
+        let known = known.filter(|found| vault.real(found).is_some());
+        let pseudonyms: Vec<_> = known.map(|found| found.range).collect();
+        search.look(&Text { text, numbers }, &pseudonyms)
+    };
+    let mut seen = look(text);
+    if let Some(decoded) = decode::decoded(text) {
+        seen.leaks += look(&decoded).leaks;
+    }
+    seen
 }
 
 enum Kind {
@@ -320,7 +356,7 @@ fn turn_file(
         None => ("", text),
     };
     let turned = match kind {
-        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), &mut notes.unruled)?,
+        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), notes)?,
         _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
     };
     Ok(format!("{mark}{turned}").into_bytes())
@@ -526,7 +562,7 @@ mod tests {
             fs::write(path, bytes).unwrap();
         };
         let write = |path: &str, text: &str| write_bytes(path, text.as_bytes());
-        write("adlar.csv", "Yetkili\nAyşe Yılmaz\nArçelik\nAli\nKaya\n");
+        write("adlar.csv", "Yetkili\nAyşe Yılmaz\nArçelik\nAli\nKaya\nDr. Selin Aksoy\nSelin Aksoy\n\"KARATAŞ, Elif\"\n");
         let spellings = [
             "Ayşe Yılmaz",
             "Arçelik2025 bütçesi",
@@ -546,6 +582,9 @@ mod tests {
             "(ali)",
             "ALİnin",
             "KAYA'dan",
+            // The table has another spelling of these first.
+            "Selin Aksoy",
+            "Elif Karataş",
         ];
         for (at, text) in spellings.iter().enumerate() {
             write(&format!("{at}.txt"), text);
