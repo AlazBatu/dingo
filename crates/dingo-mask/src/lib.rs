@@ -24,6 +24,7 @@ mod rules;
 pub mod suspects;
 mod turn;
 mod vault;
+mod whose;
 mod xlsx;
 
 pub use folder::{mask, unmask, Existing, Left, Report, RULES_FILE};

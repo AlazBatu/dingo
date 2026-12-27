@@ -6,12 +6,36 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use dingo_mask::{Existing, Key, KeySource, Report, Rules, Vault};
+
 pub const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+/// How many random cases a test goes through. `MASK_CASES=10` makes it ten times as many, for a
+/// wider search by hand.
+pub fn cases(usual: usize) -> usize {
+    let times = std::env::var("MASK_CASES").ok();
+    usual * times.and_then(|times| times.parse().ok()).unwrap_or(1)
+}
 
 pub struct Desk(PathBuf);
 
 impl Desk {
     pub fn new(rules: &str) -> Self {
+        let desk = Self::without_vault(rules);
+        let out = desk.run(&["init"]);
+        assert!(out.status.success(), "{out:?}");
+        desk
+    }
+
+    /// The same without a new process, for [`Desk::there_and_back`].
+    pub fn in_process(rules: &str) -> Self {
+        let desk = Self::without_vault(rules);
+        let keys = KeySource::Given(Key::from_hex(KEY).unwrap());
+        Vault::create(&desk.path("safe/vault"), &keys).unwrap();
+        desk
+    }
+
+    fn without_vault(rules: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "dingo-mask-{}-{}",
@@ -21,8 +45,6 @@ impl Desk {
         let desk = Self(fs::canonicalize(std::env::temp_dir()).unwrap().join(name));
         desk.write_private("key/key", KEY);
         desk.write("rules.toml", rules);
-        let out = desk.run(&["init"]);
-        assert!(out.status.success(), "{out:?}");
         desk
     }
 
@@ -75,6 +97,28 @@ impl Desk {
     /// Turns `masked` back to `back`.
     pub fn unmask(&self) -> String {
         printed(&self.run(&["unmask", "masked", "back", "--overwrite"]), 0)
+    }
+
+    /// Masks `real` to `masked` and that back to `back` without a new process, for tests with many
+    /// tables. The vault stays in `safe/vault`.
+    pub fn there_and_back(&self) -> Report {
+        let keys = || KeySource::Given(Key::from_hex(KEY).unwrap());
+        let rules = Rules::parse(&self.text("rules.toml")).unwrap();
+        let [real, masked, back] = ["real", "masked", "back"].map(|folder| self.path(folder));
+        let mut vault = Vault::open_to_write(&self.path("safe/vault"), &keys()).unwrap();
+        let over = Existing::Overwrite;
+        let report = dingo_mask::mask(&real, &masked, &rules, &mut vault, over).unwrap();
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        drop(vault);
+        let vault = Vault::open(&self.path("safe/vault"), &keys()).unwrap();
+        dingo_mask::unmask(&masked, &back, &rules, &vault, over).unwrap();
+        let files = self.files("real");
+        assert_eq!(self.files("back"), files);
+        for file in files {
+            let path = |folder: &str| self.read(&format!("{folder}/{file}"));
+            assert_eq!(path("back"), path("real"), "{file}");
+        }
+        report
     }
 
     /// Every file below `folder`, by its path inside it.
