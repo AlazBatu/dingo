@@ -6103,6 +6103,25 @@ def test_sent_message_has_its_place_at_once():
             page.close()
             runs[:] = [dict(r) for r in saved]
 
+        # The very first session, sent before the page knows of any: news of another one does not take its place.
+        late, runs[:] = list(runs), []
+        page = browser.new_page()
+        page.route("**/*", respond)
+        held = []
+        page.route("**/api/runs", lambda route: held.append(route) if route.request.method == "POST" else respond(route))
+        page.goto(PRIVATE_LINK)
+        page.fill("#main-input", text)
+        page.press("#main-input", "Enter")
+        bubble = page.locator("#timeline .msg-user", has_text=text)
+        expect(bubble).to_have_count(1)
+        runs[:] = late
+        refresh(page)
+        page.wait_for_timeout(300)
+        expect(bubble).to_be_visible()
+        held.pop().fulfill(json=dict(run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        page.close()
+
         # A session that cannot start gives the text back.
         page = browser.new_page()
         page.route("**/*", respond)
