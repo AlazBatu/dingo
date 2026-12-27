@@ -7,7 +7,9 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+use crate::clock::awake_ms;
 
 #[cfg(any(test, windows))]
 mod cmd_shim;
@@ -1074,13 +1076,6 @@ pub struct BoundedStreamResult {
     pub truncated: bool,
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     mut reader: R,
     max_bytes: usize,
@@ -1100,7 +1095,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    last_activity_ms.store(awake_ms(), Ordering::Relaxed);
                     let chunk = &buf[..n];
                     if !truncated && head.len() + chunk.len() <= head_budget {
                         head.extend_from_slice(chunk);
@@ -1192,7 +1187,7 @@ pub fn run_command_capture(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let last_activity_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+    let last_activity_ms = Arc::new(AtomicU64::new(awake_ms()));
     let stdout_handle = stdout_pipe
         .map(|r| spawn_bounded_reader(r, options.max_output_bytes, Arc::clone(&last_activity_ms)));
     let stderr_handle = stderr_pipe
@@ -1225,7 +1220,7 @@ pub fn run_command_capture(
         }
         if let Some(idle) = options.idle_timeout {
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
-            let elapsed_idle_ms = now_epoch_ms().saturating_sub(last_ms);
+            let elapsed_idle_ms = awake_ms().saturating_sub(last_ms);
             if Duration::from_millis(elapsed_idle_ms) >= idle {
                 idle_timed_out = true;
                 exit_status = guard.terminate_and_wait();

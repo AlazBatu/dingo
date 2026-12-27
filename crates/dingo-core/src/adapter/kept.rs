@@ -77,7 +77,7 @@ impl Process {
         let child = guard.child_mut().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;
         let mut stderr_pipe = child.stderr.take().ok_or_else(missing)?;
-        let active_ms = Arc::new(AtomicU64::new(super::now_epoch_ms()));
+        let active_ms = Arc::new(AtomicU64::new(crate::clock::awake_ms()));
         let (send, lines) = channel();
         let active = Arc::clone(&active_ms);
         std::thread::spawn(move || {
@@ -91,7 +91,7 @@ impl Process {
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) => Err(err),
                 };
-                active.store(super::now_epoch_ms(), Ordering::Relaxed);
+                active.store(crate::clock::awake_ms(), Ordering::Relaxed);
                 let failed = line.is_err();
                 if send.send(line).is_err() || failed {
                     break;
@@ -106,7 +106,7 @@ impl Process {
                 match stderr_pipe.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        active.store(super::now_epoch_ms(), Ordering::Relaxed);
+                        active.store(crate::clock::awake_ms(), Ordering::Relaxed);
                         let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
                         kept.extend_from_slice(&chunk[..n]);
                         // The last words say why it ended.

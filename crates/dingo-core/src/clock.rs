@@ -9,7 +9,15 @@
 //! its own thread.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+/// Milliseconds this process has been awake for. Unlike the wall clock it does not jump, and on
+/// macOS and Linux it stands still while the computer sleeps, so sleep is not taken for silence.
+pub(crate) fn awake_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// A source of wall-clock time plus the local timezone offset at that instant.
 pub trait TimeSource: Send + Sync {

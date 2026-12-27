@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::cli_settings::{codex_overrides, held_back_for_run, HeldBack};
+use crate::clock::awake_ms;
 use crate::config::{EffortLevel, TimeoutsConfig};
 use crate::permissions::{ApprovalRequest, PermissionMode};
 use crate::process::{
@@ -916,13 +917,6 @@ pub fn parse_codex_line(line: &str) -> Vec<AgentEvent> {
     events
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[derive(Debug, Clone)]
 enum WatchdogStop {
     Cancelled,
@@ -1411,7 +1405,7 @@ fn follow_turn(
 ) -> Result<TurnEnd, AdapterError> {
     let pid = process.pid;
     let last_activity_ms = Arc::clone(&process.active_ms);
-    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
+    last_activity_ms.store(awake_ms(), Ordering::Relaxed);
     let done = Arc::new(AtomicBool::new(false));
     let done_guard = DoneFlagGuard {
         done: Arc::clone(&done),
@@ -1446,7 +1440,7 @@ fn follow_turn(
                         .as_deref()
                         .is_some_and(crate::permissions::WaitingForUser::is_waiting)
                 {
-                    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    last_activity_ms.store(awake_ms(), Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -1457,11 +1451,11 @@ fn follow_turn(
                 // Long tools still count against the wall deadline, but silence while
                 // waiting for a tool result does not indicate a stalled model.
                 if pending_tools.load(Ordering::Relaxed) > 0 {
-                    last_activity_ms.store(now_epoch_ms(), Ordering::Relaxed);
+                    last_activity_ms.store(awake_ms(), Ordering::Relaxed);
                 }
                 if let Some(idle) = limits.idle {
                     let last = last_activity_ms.load(Ordering::Relaxed);
-                    let silent_ms = now_epoch_ms().saturating_sub(last);
+                    let silent_ms = awake_ms().saturating_sub(last);
                     if Duration::from_millis(silent_ms) >= idle {
                         return stop(WatchdogStop::IdleTimeout(idle.as_secs().max(1)));
                     }
