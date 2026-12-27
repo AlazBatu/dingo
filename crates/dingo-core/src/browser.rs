@@ -121,8 +121,10 @@ pub fn readiness(data_dir: &Path) -> Readiness {
 }
 
 /// Whether this run may use the browser: it is on, and a daemon owns the run and can clean up.
+/// Not with private folders: Chrome has a sandbox of its own, which cannot start inside another.
 pub fn available(ctx: &ToolRunContext) -> bool {
     ctx.approval_handler.is_some()
+        && crate::sandbox::global_sandbox().private.is_empty()
         && !ctx.read_only
         && !ctx.actor.delegate_only
         && Programs::load(&ctx.data_dir).is_some()

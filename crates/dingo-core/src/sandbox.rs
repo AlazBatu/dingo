@@ -9,6 +9,8 @@
 //!   when the host kernel does not support Landlock (`ENOSYS`/`EOPNOTSUPP`).
 //! - On other platforms commands are passed through unchanged.
 //!
+//! Reading is open to every command, except in the folders of [`PrivateFolders`].
+//!
 //! The mode is threaded process-wide via [`set_global_sandbox`] rather than through the
 //! (large) `RunOptions`/`ToolRunContext` structs. This keeps the change minimal at the
 //! cost of a single global value; the daemon re-sets it at the start of each run.
@@ -19,6 +21,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::build_dirs::BuildDirs;
+
+mod private;
+pub(crate) use private::confined;
+pub use private::PrivateFolders;
 
 /// Path to the macOS Seatbelt profile compiler/runner.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -67,6 +73,8 @@ pub struct SandboxConfig {
     pub mode: SandboxMode,
     pub extra_writable: Vec<PathBuf>,
     pub network: SandboxNetwork,
+    /// Closed whatever the mode is. Only [`enter_private_folders`] changes them.
+    pub private: PrivateFolders,
 }
 
 thread_local! {
@@ -76,18 +84,18 @@ thread_local! {
 }
 
 /// Sets the sandbox configuration applied to shells spawned from the current thread.
-/// Called at the start of every run, so a stale value never carries over between runs.
+/// Called at the start of every run, so a stale value never carries over between runs. Private
+/// folders stay closed: they belong to the session, not to the settings that are read here.
 pub fn set_global_sandbox(
     mode: SandboxMode,
     extra_writable: Vec<PathBuf>,
     network: SandboxNetwork,
 ) {
     THREAD_SANDBOX.with(|cell| {
-        *cell.borrow_mut() = SandboxConfig {
-            mode,
-            extra_writable,
-            network,
-        };
+        let mut config = cell.borrow_mut();
+        config.mode = mode;
+        config.extra_writable = extra_writable;
+        config.network = network;
     });
 }
 
@@ -112,16 +120,27 @@ pub fn enter_sandbox(
     extra_writable: Vec<PathBuf>,
     network: SandboxNetwork,
 ) -> SandboxGuard {
-    let previous = THREAD_SANDBOX.with(|cell| {
-        let prev = cell.borrow().clone();
-        *cell.borrow_mut() = SandboxConfig {
-            mode,
-            extra_writable,
-            network,
-        };
-        prev
-    });
+    enter_config(SandboxConfig {
+        mode,
+        extra_writable,
+        network,
+        private: global_sandbox().private,
+    })
+}
+
+/// Like [`enter_sandbox`], with everything another thread had.
+pub(crate) fn enter_config(config: SandboxConfig) -> SandboxGuard {
+    let previous = THREAD_SANDBOX.with(|cell| cell.replace(config));
     SandboxGuard { previous }
+}
+
+/// Closes `private` for everything that is started from the current thread, until the returned
+/// guard is dropped. Whoever runs a session enters it first, on each thread that works for it.
+pub fn enter_private_folders(private: PrivateFolders) -> SandboxGuard {
+    enter_config(SandboxConfig {
+        private,
+        ..global_sandbox()
+    })
 }
 
 /// Returns the current thread's sandbox configuration (defaults to [`SandboxMode::Off`]).
@@ -447,7 +466,9 @@ pub fn try_wrap_command_with_denied_exec(
     args: &[String],
     denied_process_exec: &[PathBuf],
 ) -> Result<(String, Vec<String>), String> {
-    if mode == SandboxMode::Off && !needs_database_guard() {
+    let private = global_sandbox().private;
+    let closed = private.rules()?;
+    if mode == SandboxMode::Off && !needs_database_guard() && closed.is_empty() {
         return Ok((program.to_owned(), args.to_vec()));
     }
     ensure_sandbox_supported(mode)?;
@@ -468,6 +489,7 @@ pub fn try_wrap_command_with_denied_exec(
             }
             protect_database(&mut profile, &ctx.data_dir)?;
         }
+        profile.push_str(closed);
         let mut wrapped = Vec::with_capacity(args.len() + 3);
         wrapped.push("-p".to_owned());
         wrapped.push(profile);
@@ -962,7 +984,8 @@ pub fn sandbox_external_cli_command(
         && crate::tools::current_run_context()
             .is_some_and(|ctx| crate::providers::modes::only_reads(&ctx))
         && can_confine();
-    if cfg.mode == SandboxMode::Off && !only_reads && !needs_database_guard() {
+    let has_private = !cfg.private.is_empty();
+    if cfg.mode == SandboxMode::Off && !only_reads && !needs_database_guard() && !has_private {
         return Ok(cmd);
     }
     let own_profile = std::ffi::OsString::from(format!("default_permissions=\"{CODEX_PROFILE}\""));
@@ -971,6 +994,11 @@ pub fn sandbox_external_cli_command(
         && first.next().is_some_and(|arg| arg == "-c")
         && first.next().is_some_and(|arg| arg == own_profile)
     {
+        // Its commands have a sandbox, but Codex itself has none, and macOS cannot start one
+        // sandbox in another.
+        if has_private {
+            return Err("Codex works with private folders only with full access. Then Dingo's own sandbox closes them. In its other modes Codex itself runs outside of a sandbox. Nothing was started. Choose full access for Codex, or another agent.".to_owned());
+        }
         return Ok(cmd);
     }
     ensure_sandbox_supported(cfg.mode)?;

@@ -620,6 +620,9 @@ pub fn spawn_command(
     stdout: Stdio,
     stderr: Stdio,
 ) -> io::Result<Child> {
+    crate::sandbox::global_sandbox()
+        .private
+        .check_command(&cmd)?;
     #[cfg(windows)]
     if let Some(wrapped) = windows_prepare_batch_command(&cmd)? {
         cmd = wrapped;

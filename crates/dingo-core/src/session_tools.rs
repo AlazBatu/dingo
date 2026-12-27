@@ -59,6 +59,11 @@ pub(crate) fn register_browser(ctx: &ToolRunContext, cwd: &Path) -> Option<Regis
 }
 
 fn register_scoped(ctx: &ToolRunContext, cwd: &Path, prefix: &str) -> Option<Registration> {
+    // Whoever reaches Dingo's socket can start an agent that knows no private folders, so it is
+    // closed for the CLI, and these tools with it.
+    if !sandbox::global_sandbox().private.is_empty() {
+        return None;
+    }
     let id = format!("{prefix}{}", uuid::Uuid::new_v4());
     sessions().lock().ok()?.insert(
         id.clone(),
@@ -441,8 +446,7 @@ pub(crate) fn call(
         }
     }
     let _guard = tools::enter_run_context(ctx);
-    let cfg = &session.sandbox;
-    let _sandbox_guard = sandbox::enter_sandbox(cfg.mode, cfg.extra_writable.clone(), cfg.network);
+    let _sandbox_guard = sandbox::enter_config(session.sandbox.clone());
     let result = tools::execute_tool(&session.cwd, tool, &input);
     if result.is_error {
         Err(result.output)

@@ -485,6 +485,10 @@ pub enum EngineError {
     )]
     FolderGone(PathBuf),
 
+    /// The session has private folders that Dingo cannot keep closed for it.
+    #[error("{0}")]
+    PrivateFolders(String),
+
     #[error("invalid run status transition from {from:?} to {to:?}")]
     InvalidTransition { from: RunStatus, to: RunStatus },
 
@@ -3349,6 +3353,13 @@ fn resolve_root_session(
 
 /// Marks a run that failed before the execution loop as `Failed`, emits the status change,
 /// and notifies its parent (best effort), so an aborted startup never leaves the row `Queued`.
+fn check_private_folders(folders: &[&Path]) -> Result<(), EngineError> {
+    let private = crate::sandbox::global_sandbox().private;
+    private
+        .check_session(folders)
+        .map_err(EngineError::PrivateFolders)
+}
+
 fn fail_run_before_loop(
     store: &SqliteStore,
     data_dir: &Path,
@@ -3821,6 +3832,17 @@ pub fn execute_queued_run_with_routing(
         extra_writable,
         config.defaults.sandbox_network,
     );
+    // Before a worktree is made of it.
+    if let Err(reason) = check_private_folders(&[&options.project_root]) {
+        return Err(fail_run_before_loop(
+            store,
+            &options.data_dir,
+            &run_id,
+            max_attempts,
+            reason,
+            on_progress,
+        ));
+    }
 
     let (worktree_handle, owns_worktree, created_worktree) =
         match resolve_session_worktree(store, options, &run_id, is_direct_mode) {
@@ -3855,6 +3877,16 @@ pub fn execute_queued_run_with_routing(
             &run_id,
             max_attempts,
             err,
+            on_progress,
+        ));
+    }
+    if let Err(reason) = check_private_folders(&[&exec_dir]) {
+        return Err(fail_run_before_loop(
+            store,
+            &options.data_dir,
+            &run_id,
+            max_attempts,
+            reason,
             on_progress,
         ));
     }
@@ -4218,14 +4250,17 @@ fn run_on_finish_hooks(ctx: &mut RunContext<'_>, work_dir: &Path) {
         if trimmed.is_empty() {
             continue;
         }
-        let mut cmd = crate::process::shell_command(trimmed);
-        cmd.current_dir(work_dir)
-            .env("DINGO_RUN_ID", ctx.run_id)
-            .env("DINGO_ROLE", role_name)
-            .env("DINGO_PROJECT_ROOT", ctx.project_root);
-        BuildDirs::of(ctx.project_root, work_dir).set_on(&mut cmd);
+        let cmd = crate::sandbox::confined(crate::process::shell_command(trimmed));
+        let ran = cmd.and_then(|mut cmd| {
+            cmd.current_dir(work_dir)
+                .env("DINGO_RUN_ID", ctx.run_id)
+                .env("DINGO_ROLE", role_name)
+                .env("DINGO_PROJECT_ROOT", ctx.project_root);
+            BuildDirs::of(ctx.project_root, work_dir).set_on(&mut cmd);
+            run_command_capture(cmd, &opts, ctx.cancel_flag.as_ref())
+        });
 
-        let notice = match run_command_capture(cmd, &opts, ctx.cancel_flag.as_ref()) {
+        let notice = match ran {
             Ok(out) if out.success() => None,
             Ok(out) if out.timed_out => Some(format!(
                 "[on_finish hook `{trimmed}` timed out after {}s]\n{}",
@@ -4457,6 +4492,7 @@ pub fn continue_run(
         .map(|h| h.worktree_path.clone())
         .or_else(|| run.worktree_path.clone().filter(|p| p.exists()))
         .unwrap_or_else(|| run.project_root.clone());
+    check_private_folders(&[&run.project_root, &exec_dir])?;
     ensure_exec_dir_matches_session_worktree(
         store,
         &run.id,
@@ -5259,6 +5295,71 @@ mod tests {
         assert_eq!(record.status, RunStatus::Completed);
         assert_eq!(record.input_tokens, 60);
         assert_eq!(record.output_tokens, 15);
+    }
+
+    /// The agent never hears of the task when Dingo cannot keep it out of a private folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_run_in_a_private_folder_does_not_start() {
+        use crate::sandbox::{enter_private_folders, PrivateFolders};
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let data_dir = TempDirGuard::new("dingo-private-data");
+        let project = TempDirGuard::new("dingo-private-work");
+        let says = |text: &str| vec![AgentEvent::TextDelta { text: text.into() }];
+        let provider = ScriptedAdapter::new(ProviderId::OPENCODE, vec![says("1"), says("2")]);
+        let options = RunOptions {
+            actor: ActorContext::user(),
+            project_root: project.0.clone(),
+            data_dir: data_dir.0.clone(),
+            parent_run_id: None,
+            role_name: "hunter".to_owned(),
+            prompt: "Read the list".to_owned(),
+            provider: ProviderId::OPENCODE,
+            watchdog: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 0,
+            max_tool_calls: 80,
+            verify: Vec::new().into(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let run = || execute_run(&store, &provider, None, &options, &mut |_| {});
+        let before = run().expect("nothing is private yet");
+        assert_eq!(provider.responses.borrow().len(), 1);
+
+        let private = PrivateFolders::close(std::slice::from_ref(&project.0)).expect("close");
+        let _closed = enter_private_folders(private);
+        let refused = run().expect_err("a new run");
+        assert!(
+            matches!(refused, EngineError::PrivateFolders(_)),
+            "{refused}"
+        );
+        let go_on = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Go on".to_owned(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 80,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Vec::new().into(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let refused = continue_run(&store, &before.id, &provider, None, &go_on, &mut |_| {})
+            .expect_err("the next turn");
+        assert!(
+            matches!(refused, EngineError::PrivateFolders(_)),
+            "{refused}"
+        );
+        assert_eq!(provider.responses.borrow().len(), 1);
     }
 
     #[test]
