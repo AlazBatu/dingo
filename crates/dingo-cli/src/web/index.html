@@ -959,7 +959,7 @@
     .msg-wait .glyph { width: 13px; height: 13px; }
     .msg-wait.bad .glyph { color: var(--red); }
     .turn { display: grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 14px; margin-top: 28px; }
-    .msg-user + .turn { margin-top: 4px; }
+    .turn.answers { margin-top: 4px; }
     .turn > .dg-av { position: sticky; top: 0; align-self: start; margin-top: -4px; }
     .turn-head { display: flex; align-items: baseline; gap: 8px; height: 24px; }
     .turn-head strong { font-size: var(--t4); font-weight: 600; }
@@ -1042,6 +1042,9 @@
     .tl-meta { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--faint); font-size: var(--t2); }
     .rewind-marker { display: flex; align-items: center; gap: 7px; margin-top: 20px; color: var(--muted); font-size: var(--t2); }
     .rewind-marker strong { color: var(--text); font-weight: 500; }
+    /* The part of a chat that is not on the page now. It is as tall as what belongs there. */
+    .chat-gap { position: relative; flex: none; }
+    .chat-gap .sr-only { inset: auto 0 0; margin: 0; }
     .events-truncated-banner { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 24px; color: var(--muted); font-size: var(--t2); }
     .err-card, .agent-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 8px 0 10px; padding: 12px 14px; border-radius: var(--r2); }
     .err-card .more-btn { margin: -2px 0 -4px -8px; }
@@ -2531,7 +2534,7 @@
       eventsTruncated: false,
       eventsLoading: false,
       eventsLoadError: null,
-      olderEventsUnavailable: false
+      olderFailed: false
     };
 
     /* -------------------------------------------------------------------
@@ -3374,7 +3377,7 @@
        stays where it is. The observer runs between layout and paint, so no frame shows a jump.
        Nothing else in this file scrolls a chat after it draws.
        ------------------------------------------------------------------- */
-    function keepEnd(scroller, left) {
+    function keepEnd(scroller, left, list) {
       var held = null, wasAway = false, put, kept = null;
       function above() { return scroller.scrollHeight - scroller.clientHeight + scroller.scrollTop; }
       function look() {
@@ -3406,8 +3409,17 @@
         held.above = above();
         look();
       }
+      function fill() {
+        if (!list) return;
+        fillChat(list);
+        /* They have come to a part that was not on the page: only now there is text to hold on to. */
+        if (held && !(held.node && held.node.isConnected)) stay();
+      }
       /* The event for our own correction comes a frame late, when the next line can have come already. */
-      scroller.addEventListener('scroll', function () { if (scroller.scrollTop !== put) stay(); }, { passive: true });
+      scroller.addEventListener('scroll', function () {
+        if (scroller.scrollTop !== put) stay();
+        fill();
+      }, { passive: true });
       /* What somebody opens by hand unfolds below the pointer instead of pushing it away. */
       scroller.addEventListener('click', function (e) {
         var head = e.target.closest('summary, [aria-expanded="false"]');
@@ -3416,17 +3428,21 @@
         /* It is open by then. When nothing unfolded, they still read the end. */
         setTimeout(function () { if (!look() && !kept) held = null; }, 400);
       }, true);
-      var sizes = new ResizeObserver(settle);
+      var sizes = new ResizeObserver(function () { settle(); if (list) requestAnimationFrame(fill); });
       sizes.observe(scroller);
       sizes.observe(scroller.firstElementChild);
-      return { go: function () { held = null; scroller.scrollTop = 0; look(); }, stay: stay,
+      document.addEventListener('selectionchange', function () {
+        var sel = window.getSelection();
+        if (list && !sel.isCollapsed && sel.containsNode(list, true)) fill();
+      });
+      return { go: function () { held = null; scroller.scrollTop = 0; look(); fill(); }, stay: stay,
         /* Somebody works on this part of the chat, so it stands still, also at the end. */
         keep: function (node) { kept = node; stay(); } };
     }
     var chatEnd = keepEnd(document.getElementById('chat-scroll'), function (away) {
       document.getElementById('jump-latest-btn').classList.toggle('visible', away && !!state.selectedId);
-    });
-    var sideEnd = keepEnd(document.getElementById('subagent-chat-scroll'));
+    }, document.getElementById('timeline'));
+    var sideEnd = keepEnd(document.getElementById('subagent-chat-scroll'), null, document.getElementById('subagent-timeline'));
     var roomEnd = keepEnd(document.getElementById('room-log'));
 
     /* A message box is as tall as its text. The card keeps its height while the text is measured,
@@ -7298,7 +7314,7 @@
     function cacheRunEvents(runId, events, lastSeq, truncated) {
       if (!runId || !events || !events.length) return;
       if (runEventsCache.has(runId)) runEventsCache.delete(runId);
-      runEventsCache.set(runId, { events: events.slice(), lastSeq: lastSeq || 0, truncated: !!truncated });
+      runEventsCache.set(runId, { events: events.slice(-EVENTS_KEPT), lastSeq: lastSeq || 0, truncated: !!truncated || events.length > EVENTS_KEPT });
       while (runEventsCache.size > 20) {
         var oldest = runEventsCache.keys().next().value;
         runEventsCache.delete(oldest);
@@ -7345,13 +7361,13 @@
           state.events = cached.events.slice();
           state.lastSeq = cached.lastSeq || 0;
           state.eventsTruncated = !!cached.truncated;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
           restoredFromCache = true;
         } else {
           state.events = [];
           state.lastSeq = 0;
           state.eventsTruncated = false;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
         }
         state.messages = [];
         state.diffText = '';
@@ -7373,8 +7389,7 @@
         var tlEl = document.getElementById('timeline');
         if (begun) tlEl.runId = runId;
         else {
-          tlEl.replaceChildren();
-          tlEl.units = {};
+          emptyChat(tlEl);
           tlEl.runId = null;
         }
         tlEl.__sig = null;
@@ -7630,49 +7645,43 @@
       note.replaceChildren(el('span', '', { messages: 'Only messages', tools: 'Only steps', errors: 'Only errors' }[state.evFilter]), all);
     }
 
-    /* The server caps a first page of events; make the gap explicit instead of
-       letting the transcript silently start mid-run. */
-    function buildEventsTruncatedBanner(events) {
-      var banner = el('div', 'events-truncated-banner');
-      banner.id = 'events-truncated-banner';
-      banner.appendChild(el('span', '', 'Earlier events hidden (showing latest ' + events.length + ')'));
-      if (state.olderEventsUnavailable) {
-        banner.appendChild(el('span', 'events-truncated-note', 'This server has no older event page.'));
-        return banner;
-      }
-      var btn = el('button', 'action-btn', 'Load older events');
-      btn.id = 'load-older-events-btn';
-      btn.type = 'button';
-      btn.addEventListener('click', function () { loadOlderEvents(btn); });
-      banner.appendChild(btn);
-      return banner;
+    /* The page holds the newest events. Older ones come when somebody scrolls to them, and go
+       again once they are back at the end. */
+    var EVENTS_KEPT = 2000;
+    function buildOlderRow() {
+      var row = el('div', 'events-truncated-banner'), failed = state.olderFailed;
+      row.id = 'events-truncated-banner';
+      row.setAttribute('role', 'status');
+      row.append(el('span', '', failed ? 'Could not load earlier messages.' : 'Loading earlier messages'));
+      if (failed) row.append(plainButton('btn-secondary', 'Try again', function () { state.olderFailed = false; loadOlderEvents(); }));
+      return row;
     }
-
-    function loadOlderEvents(btn) {
-      var runId = state.selectedId;
-      if (!runId || !state.events.length) return;
-      var firstSeq = state.events[0].seq;
-      if (firstSeq === undefined || firstSeq === null) return;
-      btn.disabled = true;
-      btn.textContent = 'Loading…';
-      apiGet('/api/runs/' + encodeURIComponent(runId) + '/events?before=' + encodeURIComponent(firstSeq)).then(function (data) {
-        if (state.selectedId !== runId) return;
-        var older = (data.events || []).filter(function (ev) {
-          return ev.seq !== undefined && ev.seq !== null && ev.seq < firstSeq;
-        });
-        if (!older.length) {
-          state.olderEventsUnavailable = true;
-          renderChat();
-          return;
-        }
+    var olderLoading = null;
+    function loadOlderEvents() {
+      var runId = state.selectedId, first = state.events[0];
+      if (!runId || !first || !state.eventsTruncated || state.olderFailed) return Promise.resolve();
+      if (olderLoading && olderLoading.runId === runId) return olderLoading.done;
+      var mine = olderLoading = { runId: runId };
+      mine.done = apiGet('/api/runs/' + encodeURIComponent(runId) + '/events?before=' + first.seq).then(function (data) {
+        olderLoading = null;
+        if (state.selectedId !== runId || state.events[0] !== first) return;
+        var older = (data.events || []).filter(function (ev) { return ev.seq < first.seq; });
         state.events = older.concat(state.events);
-        state.eventsTruncated = !!data.truncated;
-        renderChat();
-      }).catch(function (err) {
-        btn.disabled = false;
-        btn.textContent = 'Load older events';
-        toast('Could not load older events: ' + (err.message || 'request failed'), 'error');
+        state.eventsTruncated = !!data.truncated && older.length > 0;
+        drawTimeline();
+      }).catch(function () {
+        olderLoading = null;
+        if (state.selectedId !== runId) return;
+        state.olderFailed = true;
+        drawTimeline();
       });
+      return mine.done;
+    }
+    /* A session that works for hours does not fill the memory of the page. */
+    function dropOldEvents() {
+      if (state.events.length < EVENTS_KEPT * 1.5 || changing || document.getElementById('chat-scroll').scrollTop < -4) return;
+      state.events = state.events.slice(-EVENTS_KEPT);
+      state.eventsTruncated = true;
     }
 
     var eventsLoadToken = 0;
@@ -7725,9 +7734,10 @@
         if (reset) {
           state.events = evs;
           state.eventsTruncated = !!data.truncated;
-          state.olderEventsUnavailable = false;
+          state.olderFailed = false;
         } else if (evs.length) {
           state.events = state.events.concat(evs);
+          dropOldEvents();
         }
         if (state.events.length) {
           state.lastSeq = state.events[state.events.length - 1].seq || state.lastSeq;
@@ -8175,7 +8185,7 @@
 
     /* Keyed update: a row whose signature did not change keeps its node, so
        selection, focus, open folds and faces survive every poll. */
-    function reconcile(parent, units) {
+    function reconcile(parent, units, look) {
       var old = parent.units || {}, next = {}, cursor = parent.firstChild;
       units.forEach(function (u) {
         var was = old[u.key], node;
@@ -8187,13 +8197,136 @@
             was.node.replaceWith(node);
           }
         }
-        if (u.after) u.after(node);
+        if (u.after) u.after(node, look);
         next[u.key] = { sig: u.sig, node: node };
         if (node === cursor) cursor = cursor.nextSibling;
         else if (node.nextSibling !== cursor || node.parentNode !== parent) parent.insertBefore(node, cursor);
       });
       Object.keys(old).forEach(function (k) { if (!next[k] && old[k].node.parentNode === parent) old[k].node.remove(); });
       parent.units = next;
+    }
+
+    /* -------------------------------------------------------------------
+       The part of a chat that is on the page
+       A chat can hold a whole day. The page has only what is in view and `NEAR` pixels around
+       it, so the cost does not grow with the chat. The rest stands as gaps with the height it
+       had when it was last seen, or a guess. A list is filled by its units, and the turns in
+       it by their rows, in the same way.
+       What leaves or comes above the reader cannot move the text, since a chat is scrolled from
+       its end. What was guessed wrong below the reader is put right by `keepEnd`.
+       ------------------------------------------------------------------- */
+    var NEAR = 1000;
+    function emptyChat(list) {
+      list.replaceChildren();
+      list.units = {};
+      list.all = [];
+      list.shown = [];
+      list.tall = new Map();
+    }
+    function fillChat(list) {
+      var box = list.closest('.from-end'), view = box.getBoundingClientRect();
+      if (!view.height || !list.all) return;
+      if (list.wide !== list.clientWidth) { list.wide = list.clientWidth; list.tall = new Map(); }
+      var sel = window.getSelection(), range = sel.rangeCount ? sel.getRangeAt(0) : null;
+      if (range && !range.intersectsNode(list)) range = null;
+      var look = { list: list, tall: list.tall, want: list.want, range: range, reads: box.scrollTop < -4, top: view.top, bottom: view.bottom };
+      var changed = false, flow = box.firstElementChild;
+      /* While parts are on their way in, the chat is shorter, and the browser would cut the position. */
+      if (look.reads) flow.style.minHeight = flow.offsetHeight + 'px';
+      /* A guess that was too tall leaves room for more. */
+      for (var pass = 0; pass < 8; pass++) {
+        look.came = false;
+        fillPart(list, list.all, look);
+        if (!look.came) break;
+        changed = true;
+      }
+      flow.style.minHeight = '';
+      if (changed && list.filled) list.filled();
+      if (list.older && list.shown[0] && !list.shown[0].gap) list.older();
+    }
+    /* Shows what is wanted of `units` in `parent`, and sets `look.came` when something came or went. */
+    function fillPart(parent, units, look) {
+      var old = parent.units || {}, shown = parent.shown || [], tall = look.tall, at = {}, sums = [0], known = 0, count = 0;
+      shown.forEach(function (one, i) {
+        if (one.gap || !one.node.isConnected) return;
+        var next = shown[i + 1], end = next && next.node.isConnected ? next.node.offsetTop
+          : one.node.offsetParent === parent ? parent.offsetHeight : parent.offsetTop + parent.offsetHeight;
+        tall.set(one.key, Math.max(0, end - one.node.offsetTop));
+      });
+      units.forEach(function (u) { if (tall.has(u.key)) { known += tall.get(u.key); count++; } });
+      var guess = count ? known / count : parent === look.list ? 300 : 60;
+      units.forEach(function (u, i) { at[u.key] = i; sums.push(sums[i] + (tall.has(u.key) ? tall.get(u.key) : guess)); });
+      /* Where the units stand now: from the first one in view, or from the end that is known. */
+      var rect = parent.getBoundingClientRect(), base = null;
+      if (shown.length) shown.some(function (one) {
+        if (at[one.key] === undefined || !one.node.isConnected) return false;
+        var now = one.node.getBoundingClientRect();
+        if (now.bottom <= look.top) return false;
+        base = now.top - sums[at[one.key]];
+        return true;
+      });
+      if (base === null || !look.reads) base = look.reads && rect.top >= look.bottom ? rect.top : rect.bottom - sums[units.length];
+      var from = look.top - NEAR, to = look.bottom + NEAR, first = Infinity, last = -1;
+      function held(u) {
+        var node = old[u.key] && old[u.key].node;
+        return u.key === look.want || u.rows && u.rows.some(function (row) { return row.key === look.want; }) ||
+          node && (node.contains(document.activeElement) || changing && node === changing.node);
+      }
+      if (look.range) {
+        /* A selection can be copied only when all of it is there. It begins with a click, whose place stays too. */
+        if (!shown.length) { first = 0; last = units.length; }
+        shown.forEach(function (one, i) {
+          if (at[one.key] === undefined || !look.range.intersectsNode(one.node)) return;
+          first = Math.min(first, at[one.key]);
+          last = Math.max(last, one.gap && shown[i + 1] ? at[shown[i + 1].key] - 1 : one.gap ? units.length : at[one.key]);
+        });
+      }
+      var next = [], gap = null, came = false;
+      units.forEach(function (u, i) {
+        if (base + sums[i + 1] > from && base + sums[i] < to || i >= first && i <= last || held(u)) {
+          gap = null;
+          came = came || !old[u.key];
+          next.push(u);
+        } else {
+          came = came || !!old[u.key];
+          if (!gap) next.push(gap = chatGap(u.key));
+          gap.sig += sums[i + 1] - sums[i];
+        }
+      });
+      look.came = look.came || came;
+      reconcile(parent, next, look);
+      parent.shown = next.map(function (u) { return { key: u.gap || u.key, gap: !!u.gap, node: parent.units[u.key].node }; });
+    }
+    function chatGap(key) {
+      return { key: 'gap:' + key, gap: key, sig: 0, build: function (old) {
+        var node = old || el('div', 'chat-gap');
+        /* Somebody who goes from button to button, or a screen reader, comes to what is not there. */
+        if (!old) node.append(plainButton('sr-only', 'More messages', function () { node.scrollIntoView({ block: 'end' }); }));
+        node.style.height = this.sig + 'px';
+        return node;
+      } };
+    }
+    /* Shows one message of the chat, wherever it is. `end` is the `keepEnd` of the chat. */
+    function showUnit(list, seq, end) {
+      var target = null, there;
+      list.want = null;
+      list.all.forEach(function (u) {
+        /* Pieces of one answer stand in one message, which has the number of the first. */
+        (u.rows || [u]).forEach(function (row) { if (row.seq === seq || row.seq < seq) { list.want = row.key; there = row.seq; } });
+      });
+      if (!list.want) return null;
+      fillChat(list);
+      target = list.querySelector('[data-seq="' + there + '"]');
+      if (target) {
+        if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        /* What is around it is built where it stands now, and then it has its place. */
+        for (var n = 0; n < 3; n++) { target.scrollIntoView({ block: 'center' }); fillChat(list); }
+        end.stay(target);
+      }
+      list.want = null;
+      return target;
     }
 
     var expandedPrompts = new Set();
@@ -9384,7 +9517,7 @@
       var gap = '';
       if (container.id === 'timeline') {
         gap = state.eventsTruncated
-          ? 'T:' + (events.length ? events[0].seq : '') + ':' + (state.olderEventsUnavailable ? '1' : '0')
+          ? 'T:' + (events.length ? events[0].seq : '') + ':' + (state.olderFailed ? '1' : '0')
           : 'F';
         gap += '~' + (state.eventsLoading ? '1' : '0') + (state.eventsLoadError || '');
       }
@@ -9394,6 +9527,35 @@
         cur ? String(cur.prompt || '').length : 0,
         children.map(crewSign).join(','), cur && cur.workflow ? cur.workflow.id : ''
       ].join('~');
+    }
+
+    /* What is in the conversation now. The events stay as they were recorded, and a marker says
+       which messages an undo has taken or brought back. `going` was sent a moment ago: those are
+       gone for the person, whatever the agent still says before it stops. */
+    function conversation(events, prompt, going) {
+      var visible = [], undone = {};
+      function takeBack(target, seq, files) {
+        var cut = visible.findIndex(function (ev) { return ev.seq >= target; });
+        if (seq) undone[seq] = { prompt: prompt, visible: visible };
+        visible = cut < 0 ? visible.slice() : visible.slice(0, cut);
+        if (target === -1) prompt = false;
+        if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
+        if (files) visible.push({seq: seq, rewindFiles: files});
+      }
+      events.forEach(function (ev) {
+        var summary = ev.role === 'system' && (ev.event || {}).type === 'completed' && ev.event.summary || '';
+        var marker = /^\[rewound before message (-?\d+); files (kept|restored)/.exec(summary);
+        var back = !marker && /^\[brought back the messages of (\d+)\]$/.exec(summary);
+        if (marker) {
+          takeBack(Number(marker[1]), ev.seq, marker[2]);
+          if (going && ev.seq > going.seen) going = null;
+        } else if (back) {
+          var had = undone[back[1]];
+          if (had) { visible = had.visible.slice(); prompt = had.prompt; }
+        } else visible.push(ev);
+      });
+      if (going) takeBack(going.seq);
+      return { events: visible, prompt: prompt };
     }
 
     function renderTimeline(container, events, filter) {
@@ -9407,7 +9569,7 @@
       }).join('');
       if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changing && changing.runId === cur.id ? '~' + changing.kind + changing.seq : '');
       if (container.__sig === sig) return;
-      if (container.runId !== (cur && cur.id)) { container.replaceChildren(); container.units = {}; container.runId = cur && cur.id; }
+      if (container.runId !== (cur && cur.id)) { emptyChat(container); container.runId = cur && cur.id; }
       var keyPrefix = container.id + ':';
       var runActive = !!(cur && ACTIVE_STATUSES[cur.status]);
       var family = cur ? getFamilyForRun(cur.id) : null;
@@ -9415,43 +9577,21 @@
 
       /* The very first thing in the transcript is the gap notice. */
       if (main && state.eventsTruncated && events.length) {
-        units.push({ key: 'gap', sig: events.length + ':' + state.olderEventsUnavailable, build: function () { return buildEventsTruncatedBanner(events); } });
+        units.push({ key: 'older', sig: String(state.olderFailed), build: buildOlderRow });
       }
 
       // The original prompt lives on the run. Even event zero can be a follow-up
       // when the first turn was stopped before the agent emitted anything.
-      // Keep the original events for paging and audit. A completed undo cuts
-      // the active branch at an exact event, including the run prompt (-1).
-      var hasPrompt = cur && cur.prompt;
-      var visible = [], undone = {}, going = main && cur && leaving[cur.id];
-      function takeBack(target, seq, files) {
-        var cut = visible.findIndex(function (ev) { return ev.seq >= target; });
-        if (seq) undone[seq] = { prompt: hasPrompt, visible: visible };
-        visible = cut < 0 ? visible.slice() : visible.slice(0, cut);
-        if (target === -1) hasPrompt = false;
-        if (visible.length && visible[visible.length - 1].rewindFiles) visible.pop();
-        if (files) visible.push({seq: seq, rewindFiles: files});
-      }
-      events.forEach(function (ev) {
-        var summary = ev.role === 'system' && (ev.event || {}).type === 'completed' && ev.event.summary || '';
-        var marker = /^\[rewound before message (-?\d+); files (kept|restored)/.exec(summary);
-        var back = !marker && /^\[brought back the messages of (\d+)\]$/.exec(summary);
-        if (marker) {
-          takeBack(Number(marker[1]), ev.seq, marker[2]);
-          if (going && ev.seq > going.seen) going = null;
-        } else if (back) {
-          var had = undone[back[1]];
-          if (had) { visible = had.visible.slice(); hasPrompt = had.prompt; }
-        } else visible.push(ev);
-      });
-      /* Sent a moment ago: they are gone for the person, whatever the agent still says before it stops. */
-      if (going) takeBack(going.seq);
-      events = visible;
+      // With older events still on the server, the start of the chat is not here yet.
+      var hasPrompt = cur && cur.prompt && !(main && state.eventsTruncated);
+      var now = conversation(events, hasPrompt, main && cur && leaving[cur.id]);
+      hasPrompt = now.prompt;
+      events = now.events;
       function messageTarget(seq) {
         return main && cur && Number.isInteger(seq) ? { runId: cur.id, seq: seq } : null;
       }
       function userUnit(key, text, when, seq, target, notes, state) {
-        return { key: key, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
+        return { key: key, seq: seq, said: true, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
           var node = buildMessage('user', text, when, cur.id + ':' + seq, target, false, old && old.said === text.trim() ? old.querySelector('.msg-body') : null);
           node.said = text.trim();
           node.dataset.seq = seq;
@@ -9619,7 +9759,7 @@
 
       if (main) {
         state.messages = items.filter(function (entry) { return entry.kind === 'text'; });
-        if (hasPrompt) {
+        if (now.prompt) {
           state.messages.unshift({ role: 'user', seq: 'prompt', text: cur.prompt, created_at_ms: cur.created_at_ms });
         }
         renderFloatingTodo(events);
@@ -9680,18 +9820,21 @@
         turn.rows.push(unit);
       }
       function turnUnit(t) {
+        var answers = units.length && units[units.length - 1].said;
         return {
           key: t.key,
+          rows: t.rows,
           get sig() { return t.author + ':' + t.when; },
           build: function () { return buildTurn(t, cur); },
-          after: function (node) {
+          after: function (node, look) {
+            node.classList.toggle('answers', !!answers);
             var face = node.querySelector('.dg-av');
             if (face && t.author === 'self') {
               if (t === turn) face.dataset.dgRun = cur.id;
               else delete face.dataset.dgRun;
               dingoFaces.mood(face, t === turn ? runMood(cur) : 'idle');
             }
-            reconcile(node.querySelector('.turn-body'), t.rows);
+            fillPart(node.querySelector('.turn-body'), t.rows, look);
           }
         };
       }
@@ -9786,7 +9929,7 @@
           units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.seq)));
           return;
         }
-        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, sig: b.text.length, build: function () {
+        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, seq: b.seq, sig: b.text.length, build: function () {
           var msg = buildMessage(b.role, b.text, b.created_at_ms, cur && cur.id + ':' + b.seq, null);
           msg.dataset.seq = b.seq;
           linkAgentNames(msg.querySelector('.msg-body'), family);
@@ -9831,8 +9974,13 @@
           return loading;
         } });
       }
-      reconcile(container, units);
-      paintTurnTime(container, cur, events);
+      container.all = units;
+      container.older = main && state.eventsTruncated ? loadOlderEvents : null;
+      container.filled = function () {
+        paintTurnTime(container, cur, events);
+        if (main) linkFiles();
+      };
+      fillChat(container);
       container.__sig = sig;
     }
 
@@ -14052,8 +14200,7 @@
         state.subLastSeq = 0;
         state.subEvents = [];
         var subTimeline = document.getElementById('subagent-timeline');
-        subTimeline.replaceChildren();
-        subTimeline.units = {};
+        emptyChat(subTimeline);
         reset = true;
       }
       var url = '/api/runs/' + encodeURIComponent(id) + '/events';
@@ -15194,11 +15341,38 @@
     /* -------------------------------------------------------------------
        Modals (New Session, Spawn Subagent, Workflow, Goal, Rename, Memory)
        ------------------------------------------------------------------- */
+    /* Every message of a session, oldest first. Only the words are kept. */
+    async function allMessages(runId, wanted) {
+      var run = getRun(runId), kept = [], before = '', page;
+      do {
+        page = await apiGet('/api/runs/' + encodeURIComponent(runId) + '/events' + before);
+        if (!wanted()) return null;
+        var events = page.events || [];
+        kept = events.filter(function (ev) {
+          return ev.event && (ev.event.type === 'text_delta' && ev.event.text || ev.role === 'system' && ev.event.type === 'completed');
+        }).concat(kept);
+        before = events.length ? '?before=' + events[0].seq : '';
+      } while (page.truncated && before);
+      var now = conversation(kept, !!run.prompt), all = now.prompt ? [{ role: 'user', seq: 'prompt', text: run.prompt, created_at_ms: run.created_at_ms }] : [];
+      now.events.forEach(function (ev) {
+        if (ev.event && ev.event.type === 'text_delta') all.push({ role: ev.role, seq: ev.seq, text: ev.event.text, created_at_ms: ev.created_at_ms });
+      });
+      return all;
+    }
+    async function showMessage(seq) {
+      var runId = state.selectedId, first;
+      while (state.eventsTruncated && !state.olderFailed && state.selectedId === runId && (seq === 'prompt' || seq < state.events[0].seq)) {
+        first = state.events[0];
+        await loadOlderEvents();
+        if (state.events[0] === first && !olderLoading) break;
+      }
+      if (state.selectedId === runId) showUnit(document.getElementById('timeline'), seq, chatEnd);
+    }
     /* The transcript uses stable event numbers even as new messages arrive. */
     function findMessage() {
       var runId = state.selectedId;
       if (!runId) return;
-      var messages = (state.messages || []).slice().reverse();
+      var messages = (state.messages || []).slice().reverse(), complete = !state.eventsTruncated, failed = false;
       openModal('Find message', function (box) {
         var input = el('input', 'search-input');
         input.type = 'search';
@@ -15215,23 +15389,25 @@
           if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
           setActiveTab('chat');
           if (state.evFilter !== 'all') document.querySelector('[data-evfilter=all]').click();
-          var target = document.querySelector('#timeline [data-seq="' + entry.seq + '"]');
-          if (!target) return;
-          if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
-          target.tabIndex = -1;
-          target.focus({preventScroll:true});
-          target.scrollIntoView({block:'center'});
-          chatEnd.stay(target);
+          showMessage(entry.seq);
         }
+        /* The page has the newest part of a long chat. The words of the rest are fetched for the search. */
+        if (state.eventsTruncated) allMessages(runId, function () { return box.isConnected; }).then(function (all) {
+          if (!all || !box.isConnected) return;
+          messages = all.reverse();
+          complete = true;
+          update();
+        }).catch(function () { failed = true; update(); });
         function update() {
           var query = input.value.trim().toLowerCase();
           results.replaceChildren();
           var matches = messages.filter(function (m) {
             return query ? m.text.toLowerCase().includes(query) : m.role === 'user';
           });
-          note.textContent = matches.length
+          note.textContent = (matches.length
             ? (query ? 'Matches' : 'Your messages') + ' · ' + matches.length
-            : 'No messages found';
+            : complete ? 'No messages found' : 'Nothing in the newest part')
+            + (failed ? ' · Earlier messages could not be searched' : complete ? '' : ' · Searching earlier messages');
           var offset = 0;
           function more() {
             matches.slice(offset, offset + 40).forEach(function (m) {
@@ -15276,6 +15452,7 @@
         var list = el('div', 'keys-list');
         [
           ['⌘K', 'Search sessions, pages, models and messages'],
+          ['⌘F', 'Find a message in the open session'],
           ['/', 'Filter the session list'],
           ['↑ ↓', 'Move between sessions'],
           ['→ ←', 'Show or hide the agents of the open session'],
@@ -21329,6 +21506,12 @@
         openCommandPalette();
         return;
       }
+      /* The search of the browser sees only what is on the page, and the app has none. */
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f' && state.selectedId && state.activeTab === 'chat') {
+        e.preventDefault();
+        findMessage();
+        return;
+      }
       if (e.key === 'Escape' && !e.defaultPrevented) {
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
@@ -21504,13 +21687,7 @@
                   if (viewportMatches(NARROW_LEFT)) setPanel('left', false, false);
                   setActiveTab('chat');
                   if (state.evFilter !== 'all') document.querySelector('[data-evfilter=all]').click();
-                  var target = document.querySelector('#timeline [data-seq="' + m.seq + '"]');
-                  if (!target) return;
-                  if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
-                  target.tabIndex = -1;
-                  target.focus({ preventScroll: true });
-                  target.scrollIntoView({ block: 'center' });
-                  chatEnd.stay(target);
+                  showMessage(m.seq);
                 }
               });
             });

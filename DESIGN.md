@@ -87,6 +87,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | Words that are not final yet, in a text box | `.live-words` in `--muted` after the typed text, through `liveWords()`. They are not part of the value, and screen readers do not hear them | A value that changes by itself |
 | A sent message that has to wait | Its own bubble in the chat, with what it waits for under it. It stands there from the first frame, and it is the only copy | A list or a counter in another place |
 | A chat that is read from its newest line | A `.from-end` box with `keepEnd()`: position 0 is the newest line, and the browser holds it | Code that scrolls to the end after a redraw, or that guesses from the position whether somebody has scrolled |
+| A list that can hold a whole day | `fillChat()`: the page has what is in view and 1000 px around it, the rest are gaps of the same height. Reach a message with `showMessage()`, search with "Find message" (⌘F) | Every row on the page, or a "Load more" button |
 | Notes that go to the agent in one message | `notesFoot()` and `sendNotes()`, as in the file preview and the diff | A second list, field or message format |
 
 ## A page
