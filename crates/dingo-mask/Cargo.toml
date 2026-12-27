@@ -1,0 +1,24 @@
+[package]
+name = "dingo-mask"
+version.workspace = true
+edition.workspace = true
+# `zip` needs it, and the lock on the vault is `std::fs::File::lock`.
+rust-version = "1.89"
+license.workspace = true
+description = "Replaces real names and numbers in office files with stable pseudonyms, and turns them back."
+
+[dependencies]
+clap.workspace = true
+globset.workspace = true
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+quick-xml = "0.42"
+regex.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
