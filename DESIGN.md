@@ -61,7 +61,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 
 ## Shape and size
 
-- **Three control heights:** `--ctl-sm` 28, `--ctl` 32, `--ctl-lg` 40. There is no fourth.
+- **Three control heights:** `--ctl-sm` 28, `--ctl` 32, `--ctl-lg` 40. There is no fourth. Only a button with the words of an agent grows: it wraps instead of leaving its box or squeezing the text beside it.
 - **Corners:** `--r0` tags, `--r1` controls and rows, `--r2` blocks, `--r3` cards and menus, `--r4` windows and the message box. A nested corner is the outer corner minus the padding.
 - Space inside a group is at least half the space around it. The usual steps are 4, 6, 8, 12, 16, 20, 24.
 
@@ -102,7 +102,8 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 ## Motion
 
 Motion shows where something came from. Hover and press take 120–150 ms, menus appear at once, windows rise 6 px over 280 ms with `--ease`.
-A sent message travels from where its words were written to its place in the chat, in `--travel` (480 ms) with `--ease-way`. It is the one long motion, because the person has to see where their words went. The curve starts slowly: `--ease` does half the way in the first 80 ms, before an eye has found the message. The way starts once the message has been drawn in the box. Its place is taken before that, so nothing else moves, and typing goes on.
+A line in `--accent-text` brings a sent message to its place. It comes loose from the upper edge of the message box, runs to the right corner and on to the message, parts there, draws one half of the outline each way and closes on the left; then the words appear inside while it fades. This is `sendOff()`. It takes 0.7 s and is the one long motion, because the person has to see where their words went. An edited message is drawn from the box in which it was edited.
+The message has its place from the first frame, also for a screen reader, so nothing else moves, and typing goes on. A message taller than the view stays open at the end that is out of sight. Whatever goes wrong on the way, the message is there.
 Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades; a sent message is then simply there.
 
 ## Words
