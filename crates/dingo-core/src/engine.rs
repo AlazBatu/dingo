@@ -45,6 +45,9 @@ use crate::workspace::{
     run_verification_commands_with_options_in_project, worktree_changed_paths, GitRepoInfo,
     MergePolicy, NoRepo, VerificationResult, WorkspaceError, WorktreeHandle,
 };
+use crate::worktree_setup::{
+    copy_included_files, run_setup_command, setup_not_approved, NotInCopy,
+};
 
 const MAX_REVIEW_DIFF_BYTES: usize = 24 * 1024;
 const MAX_REVIEW_PROVIDER_OUTPUT_BYTES: usize = 4 * 1024;
@@ -3034,6 +3037,39 @@ fn resolve_session_worktree(
     }
 }
 
+/// Where the agent of `run_id` works.
+fn folder_of(store: &SqliteStore, run_id: &str, project_root: &Path) -> PathBuf {
+    let folder = store.last_exec_dir(run_id).ok().flatten();
+    let folder = folder.filter(|dir| dir.is_dir());
+    folder.unwrap_or_else(|| project_root.to_path_buf())
+}
+
+/// The changes in `folder` that the worktree `copy` does not have.
+fn changes_not_in(copy: &Path, folder: &Path) -> Option<NotInCopy> {
+    if same_exec_dir(copy, folder) {
+        return None;
+    }
+    let commit = crate::workspace::run_git(copy, &["rev-parse", "HEAD"]).ok()?;
+    NotInCopy::find(folder, &commit)
+}
+
+/// The changes that a subagent which `parent` starts now will not have in its copy.
+pub(crate) fn changes_a_subagent_misses(
+    store: &SqliteStore,
+    parent: &str,
+    project_root: &Path,
+    isolated: bool,
+) -> Option<NotInCopy> {
+    let folder = folder_of(store, parent, project_root);
+    let shares = !isolated && !has_active_writer(store, Some(parent)).ok()?;
+    let root = resolve_root_session(store, parent).ok()?;
+    let shared = root.and_then(|root| root.worktree_path);
+    match shared.filter(|copy| shares && copy.exists()) {
+        Some(copy) => changes_not_in(&copy, &folder),
+        None => NotInCopy::find(&folder, &detect_git_repo(project_root)?.base_commit),
+    }
+}
+
 /// Why a run works on the project's own files although its role normally gets a worktree.
 fn missing_worktree(
     project_root: &Path,
@@ -3353,9 +3389,31 @@ pub fn execute_queued_run_with_routing(
         exec_dir: Some(exec_dir.clone()),
         worktree_path: worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
     });
+    // What the agent reads in front of its task, and which of it the user has to know as well.
+    let mut notes = Vec::new();
+    let mut setup_trouble = Vec::new();
     if let Some((path, branch)) = created_worktree {
         on_progress(RunProgress::WorktreeCreated { path, branch });
+        if let Some(handle) = &worktree_handle {
+            let copy = &handle.worktree_path;
+            setup_trouble.extend(copy_included_files(&handle.repo_root, copy));
+            setup_trouble.extend(run_setup_command(
+                &config,
+                &options.project_root,
+                copy,
+                options.cancel_flag.as_ref(),
+            ));
+            notes.clone_from(&setup_trouble);
+            notes.extend(setup_not_approved(&config));
+        }
     }
+    if let (Some(parent), Some(handle)) = (&options.parent_run_id, &worktree_handle) {
+        let folder = folder_of(store, parent, &options.project_root);
+        let missing = changes_not_in(&handle.worktree_path, &folder);
+        notes.extend(missing.map(|missing| missing.for_the_subagent()));
+    }
+    notes.push(options.prompt.clone());
+    let first_message = notes.join("\n\n");
 
     let no_repo = missing_worktree(
         &options.project_root,
@@ -3426,6 +3484,9 @@ pub fn execute_queued_run_with_routing(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&options.role_name);
+    for trouble in &setup_trouble {
+        ctx.emit_system_notice(warning(trouble));
+    }
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
@@ -3439,8 +3500,8 @@ pub fn execute_queued_run_with_routing(
             initial_status: RunStatus::Queued,
             primary_role: &options.role_name,
             raw_task_prompt: &options.prompt,
-            turn_body: &options.prompt,
-            said: Some(&options.prompt),
+            turn_body: &first_message,
+            said: (notes.len() == 1).then_some(&options.prompt),
             run_started_ms: created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),

@@ -101,6 +101,10 @@ fn default_verify_secs() -> u64 {
     300
 }
 
+fn default_setup_secs() -> u64 {
+    600
+}
+
 fn default_hook_secs() -> u64 {
     60
 }
@@ -127,6 +131,9 @@ pub struct TimeoutsConfig {
     pub agent_idle_secs: u64,
     #[serde(default = "default_verify_secs")]
     pub verify_secs: u64,
+    /// For the `[worktree] setup` command.
+    #[serde(default = "default_setup_secs")]
+    pub setup_secs: u64,
     #[serde(default = "default_hook_secs")]
     pub hook_secs: u64,
     #[serde(default = "default_mcp_secs")]
@@ -143,6 +150,7 @@ impl Default for TimeoutsConfig {
             agent_wall_secs: default_agent_wall_secs(),
             agent_idle_secs: default_agent_idle_secs(),
             verify_secs: default_verify_secs(),
+            setup_secs: default_setup_secs(),
             hook_secs: default_hook_secs(),
             mcp_secs: default_mcp_secs(),
             http_connect_secs: default_http_connect_secs(),
@@ -1095,6 +1103,7 @@ pub struct RoleSummary {
 pub struct ProjectConfig {
     pub defaults: DefaultsConfig,
     pub verify: VerifyConfig,
+    pub worktree: WorktreeConfig,
     #[serde(default)]
     pub roles: BTreeMap<String, RoleModelConfig>,
     #[serde(default)]
@@ -1497,6 +1506,18 @@ impl VerifyConfig {
     }
 }
 
+/// What makes a new worktree ready, under `[worktree]`. The command runs like those of
+/// [`VerifyConfig`]: only once the user approves the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    /// A shell command that runs in the worktree before the agent begins, such as `npm ci`.
+    pub setup: Option<String>,
+    /// The command of a repo config the user has not approved. It never runs.
+    #[serde(skip)]
+    pub unapproved: Option<String>,
+}
+
 /// Project config file, relative to the project root. `$HOME/.dingo/config.toml` is the
 /// user's own config; only its safety settings are read (see [`ProjectConfig::load_for_run`]).
 pub const PROJECT_CONFIG_REL_PATH: &str = ".dingo/config.toml";
@@ -1691,9 +1712,9 @@ impl ProjectConfig {
     /// Loads the config a run in `project_root` uses, with its safety settings (sandbox,
     /// `alpha_solo`, `[hooks]`) resolved in layers: built-in defaults, then the user's
     /// `$HOME/.dingo/config.toml`, then the repo's `.dingo/config.toml`. The repo layer may
-    /// only tighten them (see `Safety::tighten`), and its `[verify]` commands are held back in
-    /// [`VerifyConfig::unapproved`], until the user approves its exact bytes with
-    /// `dingo trust approve config`. A missing, unreadable, or malformed repo config yields
+    /// only tighten them (see `Safety::tighten`), and its `[verify]` commands and `[worktree]`
+    /// setup are held back in [`VerifyConfig::unapproved`] and [`WorktreeConfig::unapproved`],
+    /// until the user approves its exact bytes with `dingo trust approve config`. A missing, unreadable, or malformed repo config yields
     /// the defaults plus the user's safety settings, so a broken repo file never drops them.
     /// A broken user file yields the strictest settings; to start a run, call
     /// [`ProjectConfig::load_for_new_run`], which reports it.
@@ -1780,6 +1801,10 @@ impl ProjectConfig {
             config.verify.unapproved = std::mem::take(&mut config.verify.commands);
             if !config.verify.unapproved.is_empty() {
                 held_back.push("[verify] commands");
+            }
+            config.worktree.unapproved = config.worktree.setup.take();
+            if config.worktree.unapproved.is_some() {
+                held_back.push("[worktree] setup");
             }
             config.verify.approval_hint = crate::trust::approval_hint(
                 data_dir,

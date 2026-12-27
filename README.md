@@ -207,6 +207,20 @@ Undo, `/rewind`, and `dingo rewind` can put your files back as they were before 
 
 To undo only the conversation, clear **Revert file changes** in the Undo dialog or pass `--keep-files`.
 
+### What a new worktree gets
+
+Git gives a worktree the files of the last commit. Two settings add to that before the agent begins:
+
+- **Ignored files.** List them in `.worktreeinclude` in the root of the repository, in the syntax of `.gitignore`, for example `.env`. Dingo copies the listed files that Git ignores, up to 50 MB together. It copies none when they are larger, and no file that a link takes from outside the repository.
+- **A setup command.** Dingo runs it in the worktree once you approve `config.toml`, and ends it after 10 minutes. To change the limit, set `setup_secs` under `[timeouts]`.
+
+  ```toml
+  [worktree]
+  setup = "npm ci"
+  ```
+
+If a file was left out or the command failed, the agent and the transcript say so. Changes that you have not committed stay in your folder. Dingo tells a subagent, and the agent that started it, which ones the worktree does not have.
+
 ### What a trust approval covers
 
 A repository can ship hooks, MCP servers, `[verify]` commands, permission rules, schedules, and maintenance checks. None of them run or loosen your settings until you approve them with `dingo trust approve <kind>`. The command prints every setting the approval covers, and any change to them needs a new approval.
@@ -215,7 +229,7 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 
 | File in `.dingo/` | What needs approval in a repository | Kind |
 | --- | --- | --- |
-| `config.toml` | `[verify]` and `[hooks]` commands, looser `sandbox*` settings, `alpha_solo` | `config` |
+| `config.toml` | `[verify]`, `[hooks]` and `[worktree]` commands, looser `sandbox*` settings, `alpha_solo` | `config` |
 | `permissions.toml` | a looser `mode`, new `allow` entries, dropped deny or ask rules | `permissions` |
 | `hooks.toml` | every hook | `hook` |
 | `mcp.json`, and `.mcp.json` in the root | every server, and `disabled` entries that would switch off your own; until then your own server of the same name is used | `mcp <name>` |

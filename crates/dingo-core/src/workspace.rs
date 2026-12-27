@@ -978,9 +978,33 @@ const MADE_AGAIN: [&str; 17] = [
     "Thumbs.db",
 ];
 
+/// Whether `other` holds the same files as `path`, a file or a folder.
+fn holds_the_same(path: &Path, other: &Path) -> std::io::Result<bool> {
+    let (kind, other_kind) = (path.symlink_metadata()?, other.symlink_metadata()?);
+    if kind.is_dir() && other_kind.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !holds_the_same(&entry.path(), &other.join(entry.file_name()))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    // A copy has the content of a link. Dingo copies nothing larger, so do not read it.
+    let other_kind = fs::metadata(other)?;
+    Ok(kind.is_file()
+        && other_kind.is_file()
+        && kind.len() <= crate::worktree_setup::MAX_COPIED_BYTES
+        && kind.len() == other_kind.len()
+        && fs::read(path)? == fs::read(other)?)
+}
+
 /// The files of `wt_path` that exist nowhere else, as Git names them: `(changed or new, ignored)`.
-/// Ignored ones, such as `.env`, count unless a tool makes them again.
+/// Ignored ones, such as `.env`, count unless a tool makes them again or the project has the same.
 fn files_only_here(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
+    let git_dir = run_git(wt_path, &["rev-parse", "--git-common-dir"])?;
+    let git_dir = wt_path.join(git_dir);
+    let project = git_dir.parent().filter(|project| *project != wt_path);
     let status = [
         "-c",
         "core.quotepath=off",
@@ -1001,6 +1025,10 @@ fn files_only_here(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), Workspa
             .rsplit('/')
             .next()
             .is_some_and(|last| MADE_AGAIN.contains(&last) || last.ends_with(".pyc"))
+            && !project.is_some_and(|project| {
+                let file = name.trim_matches('"');
+                holds_the_same(&wt_path.join(file), &project.join(file)).unwrap_or(false)
+            })
         {
             ignored.push(name.to_owned());
         }
