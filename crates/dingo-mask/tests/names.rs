@@ -760,3 +760,109 @@ fn a_name_in_a_broken_or_second_encoding_refuses_the_file() {
     desk.run(&["mask", "real", "masked"]);
     assert_eq!(desk.files("masked"), ["a.csv", "x.txt"]);
 }
+
+/// Whichever spelling a table has first, each one that stands in a table is found in text, also in
+/// a later run without the table.
+#[test]
+fn every_spelling_of_a_table_is_found_in_text_whichever_comes_first() {
+    let groups = [
+        (
+            "Yetkili",
+            ["Dr. Selin Aksoy", "Selin Aksoy", "AKSOY, Selin"],
+        ),
+        (
+            "Yetkili",
+            [
+                "KARATAŞ, Elif Nur",
+                "Elif Nur Karataş",
+                "Av. Elif Nur KARATAŞ",
+            ],
+        ),
+        (
+            "Yetkili",
+            ["Ali Can (Satış)", "Ali Can", "Ali Can / Veli Öz"],
+        ),
+        (
+            "Müşteri",
+            [
+                "Örnek Gıda A.Ş.",
+                "Örnek Gıda San. ve Tic. A.Ş.",
+                "ORNEK GIDA ANONİM ŞİRKETİ",
+            ],
+        ),
+        (
+            "Müşteri",
+            [
+                "Su A.Ş.",
+                "Su San. ve Tic. A.Ş.",
+                "Su Sanayi ve Ticaret Anonim Şirketi",
+            ],
+        ),
+    ];
+    for (column, spellings) in groups {
+        for first in 0..spellings.len() {
+            for second in (0..spellings.len()).filter(|second| *second != first) {
+                let pair = [spellings[first], spellings[second]];
+                let desk = Desk::new(RULES);
+                desk.write(
+                    "real/a.csv",
+                    format!("{column}\n\"{}\"\n\"{}\"\n", pair[0], pair[1]),
+                );
+                let text = format!("Bugün {} geldi.\n\nBugün x{} geldi.", pair[1], pair[1]);
+                desk.write("real/b.txt", &text);
+                for run in ["with the table", "without it"] {
+                    desk.mask();
+                    let masked = desk.text("masked/b.txt");
+                    let left = masked.split("\n\n").next().unwrap();
+                    let left: Vec<_> = pseudonyms(left)
+                        .iter()
+                        .fold(left.to_owned(), |left, name| left.replacen(name, "", 1))
+                        .split(|c: char| !c.is_alphanumeric())
+                        .map(str::to_owned)
+                        .collect();
+                    // A title and a department are no names.
+                    let known = ["", "Bugün", "geldi", "Dr", "Av", "Hanım", "Satış"];
+                    let left: Vec<_> = left
+                        .iter()
+                        .filter(|word| !known.contains(&&***word))
+                        .collect();
+                    assert!(left.is_empty(), "{pair:?} {run}: {masked}");
+                    desk.unmask();
+                    assert_eq!(desk.text("back/b.txt"), text, "{pair:?} {run}");
+                    let _ = std::fs::remove_file(desk.path("real/a.csv"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_that_a_table_has_only_with_a_title_is_found_without_it() {
+    let table =
+        "Yetkili\nDr. Selin Aksoy\n\"KARATAŞ, Elif\"\nAyşe Yılmaz (Satış)\nCan Öz / Ece Su\n";
+    let text =
+        "Selin Aksoy geldi. Elif Karataş'ın notu. ELİF KARATAŞ yok.\n\nAyşe Yılmaz ve Can Öz.";
+    let (desk, masked, _) = masked(table, text);
+    let names: Vec<_> = pseudonyms(&masked).into_iter().map(who).collect();
+    let rows = rows(&desk);
+    let wanted = [&rows[0], &rows[1], &rows[1], &rows[2], &rows[3]].map(|row| digits(row));
+    let found: Vec<_> = names.iter().map(|name| digits(name)).collect();
+    assert_eq!(found, wanted, "{masked}");
+}
+
+/// Two people whose names differ in more than their spelling stay two.
+#[test]
+fn a_department_or_a_second_person_in_a_cell_is_not_dropped() {
+    let table = "Yetkili\nAyşe Yılmaz (Satış)\nAyşe Yılmaz (Depo)\nCan Öz\nCan Öz / Ece Su\n\
+                 Elif Karataş\nEmre Karatas\n";
+    let (desk, masked, _) = masked(table, "Ayşe Yılmaz geldi. Bugün E. Karataş gitti.");
+    let rows = rows(&desk);
+    let all: std::collections::BTreeSet<_> = rows.iter().map(|row| digits(row)).collect();
+    assert_eq!(all.len(), 6, "{rows:?}");
+    let names = pseudonyms(&masked);
+    assert_eq!(names.len(), 2, "{masked}");
+    assert!(
+        names.iter().all(|name| name.starts_with("BelirsizKişi_")),
+        "{masked}"
+    );
+}

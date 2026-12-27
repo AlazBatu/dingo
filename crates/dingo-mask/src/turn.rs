@@ -164,7 +164,8 @@ impl<'a> Masker<'a> {
     }
 
     fn learn_named(&mut self, value: &str, label: &str, form: Form) {
-        let key = named_key(value, label);
+        // Every spelling with other letters has to be searched for.
+        let key = (value.to_owned(), label.to_owned());
         let next = self.named.len();
         let at = *self.named_at.entry(key).or_insert(next);
         if at == next {
@@ -189,14 +190,14 @@ impl<'a> Masker<'a> {
             if is_short(self.vault, value, label) {
                 short.push((value, label, *form));
             } else {
-                self.vault.place(value, label, true, *form);
+                self.vault.learn(value, label, true, *form);
             }
         }
         for (value, label) in std::mem::take(&mut self.patterns) {
             self.vault.place(&value, &label, true, Form::Unknown);
         }
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
-            self.vault.place(&value, label, false, form);
+            self.vault.learn(&value, label, false, form);
         }
         self.finder = self.vault.finder(&self.shown);
         let mut unknown = Vec::new();
@@ -209,7 +210,7 @@ impl<'a> Masker<'a> {
             }
         }
         for (value, label, form) in unknown {
-            let at = self.vault.place(value, label, true, form);
+            let at = self.vault.learn(value, label, true, form);
             self.vault.add_to(&mut self.finder, at);
         }
         self.named = named;

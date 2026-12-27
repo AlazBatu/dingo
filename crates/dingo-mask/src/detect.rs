@@ -137,8 +137,16 @@ impl Finder {
             });
         }
         let known = &mut self.nodes[at].known;
-        match known.iter_mut().find(|known| known.form == form) {
-            Some(known) => known.values.push(value),
+        match known
+            .iter_mut()
+            .find(|known| known.form.shape == form.shape && known.form.soft == form.soft)
+        {
+            Some(known) => {
+                // Two values that differ in accents only: neither may hide behind the other.
+                known.form.ordinary &= form.ordinary;
+                known.form.accents &= form.accents;
+                known.values.push(value);
+            }
             None => known.push(Known {
                 form,
                 values: vec![value],
@@ -245,7 +253,8 @@ impl Finder {
             let sets = &sets[..if close { 2 } else { 4 }];
             let who = sets.iter().find_map(|set| {
                 let mut fits = places().filter(|at| set.contains(at));
-                Some((fits.next()?, fits.next()))
+                let first = fits.next()?;
+                Some((first, fits.find(|at| *at != first)))
             });
             let who = match who {
                 None if !one.certain => continue,
@@ -294,6 +303,8 @@ impl Finder {
                 fits.retain(same);
             }
         }
+        // One value can be there in several spellings.
+        fits.dedup_by_key(|value| value.at.ok_or(&value.key));
         let who = match fits[..] {
             [one] => one.at.map_or(Who::New, |at| Who::Known(at, part)),
             _ if first.number => Who::New,
