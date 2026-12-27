@@ -124,7 +124,7 @@ fn build(
     let (options, rest) = args.split_at(subcommand_at(args));
     let subcommand = rest.first().copied().unwrap_or_default();
     let runs = runs.unwrap_or_else(|| Runs::of(subcommand, rest));
-    let mut git = bare(dir, index);
+    let mut git = bare(dir, index)?;
     let mut flags = rest.iter().skip(1).filter(|arg| arg.starts_with('-'));
     if NEEDS_NO_LOOK.contains(&subcommand)
         || (subcommand == "ls-files" && flags.all(|flag| LISTS_ONLY.contains(flag)))
@@ -160,13 +160,13 @@ fn build(
     Ok(git)
 }
 
-fn bare(dir: &Path, index: Option<&Path>) -> Command {
-    let mut git = Command::new("git");
+fn bare(dir: &Path, index: Option<&Path>) -> io::Result<Command> {
+    let mut git = crate::sandbox::confined(Command::new("git"))?;
     git.current_dir(dir);
     if let Some(index) = index {
         git.env("GIT_INDEX_FILE", index);
     }
-    git
+    Ok(git)
 }
 
 /// Where the subcommand stands in `args`, after git's own options.
@@ -231,7 +231,7 @@ fn settings_of(
     git_dir: Option<&str>,
 ) -> io::Result<Vec<Setting>> {
     let git = |args: &[&str]| {
-        let mut git = bare(dir, index);
+        let mut git = bare(dir, index)?;
         git.args([
             "-c",
             "core.fsmonitor=false",

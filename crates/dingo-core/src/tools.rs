@@ -498,6 +498,7 @@ fn write_file_atomic_nofollow(
         }
     }
     let mut file = opts.open(&tmp_path)?;
+    crate::sandbox::global_sandbox().private.check_open(&file)?;
     file.write_all(content)?;
     file.sync_all()?;
     if let Some(ref meta) = existing_meta {
@@ -608,6 +609,9 @@ fn check_denied_path(
     raw_path: &str,
     resolved: &Path,
 ) -> Result<(), String> {
+    crate::sandbox::global_sandbox()
+        .private
+        .check_path(resolved)?;
     if protected_database_files()?.contains(resolved) {
         return Err("permission denied: protected Dingo database".into());
     }
@@ -766,6 +770,15 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
     let project_dir = ctx
         .as_ref()
         .map_or(working_dir, |c| c.project_root.as_path());
+    if precheck_rejection.is_none() {
+        let private = crate::sandbox::global_sandbox().private;
+        if let Err(reason) = private.check_tool(name, &[working_dir, project_dir]) {
+            precheck_rejection = Some(ToolOutput {
+                output: clip_output(&reason),
+                is_error: true,
+            });
+        }
+    }
     let build_dirs = BuildDirs::of(project_dir, working_dir);
     let mut hooks = None;
     if precheck_rejection.is_none() {
@@ -1025,6 +1038,7 @@ fn open_regular_file_nofollow(path: &Path) -> std::io::Result<(fs::File, fs::Met
         }
     }
     let file = opts.open(path)?;
+    crate::sandbox::global_sandbox().private.check_open(&file)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -1515,7 +1529,13 @@ fn run_post_edit_hooks(working_dir: &Path, edited_file: &Path) -> Option<String>
             continue;
         }
         let expanded = trimmed.replace("{file}", &quoted_file);
-        let mut cmd = shell_command(&expanded);
+        let mut cmd = match crate::sandbox::confined(shell_command(&expanded)) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                sections.push(format!("[post_edit hook `{trimmed}` did not run: {err}]"));
+                continue;
+            }
+        };
         cmd.current_dir(working_dir)
             .env("DINGO_EDITED_FILE", file_str.as_ref());
         build_dirs.set_on(&mut cmd);
@@ -1803,8 +1823,9 @@ fn build_workspace_walker(
 
     let base_owned = base.to_path_buf();
     let databases = protected_database_files()?;
+    let private = crate::sandbox::global_sandbox().private;
     builder.filter_entry(move |entry| {
-        if databases.contains(entry.path()) {
+        if databases.contains(entry.path()) || private.holds(entry.path()) {
             return false;
         }
         if entry.depth() == 0 {
@@ -2054,12 +2075,13 @@ fn tool_list_dir(working_dir: &Path, input: &Value) -> Result<String, String> {
 
     let base = fs::canonicalize(working_dir).unwrap_or_else(|_| clean_path(working_dir));
     let read_dir = fs::read_dir(&resolved).map_err(|e| format!("cannot list {path}: {e}"))?;
+    let private = crate::sandbox::global_sandbox().private;
 
     let mut entries = Vec::new();
     for entry in read_dir {
         let Ok(entry) = entry else { continue };
         let entry_path = entry.path();
-        if policy.is_path_denied(&entry_path, &base) {
+        if policy.is_path_denied(&entry_path, &base) || private.holds(&entry_path) {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -2098,6 +2120,9 @@ fn tool_load_skill(working_dir: &Path, input: &Value) -> Result<String, String> 
         .unwrap_or_else(|| working_dir.to_path_buf());
 
     if let Some(skill) = load_skill(working_dir, name).or_else(|| load_skill(&project_root, name)) {
+        crate::sandbox::global_sandbox()
+            .private
+            .check_path(&skill.path)?;
         let findings = crate::security::scan_untrusted_text(&skill.body);
         let warning_banner = if findings.is_empty() {
             String::new()
@@ -3691,7 +3716,8 @@ fn tool_diagnostics(working_dir: &Path, input: &Value) -> Result<String, String>
         );
     };
 
-    let mut cmd = shell_command(&command);
+    let mut cmd = crate::sandbox::confined(shell_command(&command))
+        .map_err(|e| format!("failed to run diagnostics '{command}': {e}"))?;
     cmd.current_dir(working_dir);
     if !target_path.is_empty() {
         cmd.env("DINGO_DIAG_PATH", target_path);

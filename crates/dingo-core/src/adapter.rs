@@ -510,7 +510,8 @@ fn delegate_endpoint(
             return Some((Some(registration), server));
         }
     }
-    crate::session_tools::dispatch_allowed(ctx).then(|| {
+    let private = !crate::sandbox::global_sandbox().private.is_empty();
+    (!private && crate::session_tools::dispatch_allowed(ctx)).then(|| {
         let server = crate::mcp::McpServerConfig {
             command,
             args: vec!["delegate-tools".to_owned(), ctx.run_id.clone()],

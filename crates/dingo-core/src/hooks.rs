@@ -554,7 +554,7 @@ fn execute_rule(
     cwd: &Path,
     build_dirs: &BuildDirs,
 ) -> io::Result<HookRun> {
-    let mut command = shell_command(&rule.command);
+    let mut command = crate::sandbox::confined(shell_command(&rule.command))?;
     command
         .current_dir(cwd)
         .env("DINGO_HOOK_EVENT", event.as_str())

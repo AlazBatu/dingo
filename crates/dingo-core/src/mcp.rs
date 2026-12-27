@@ -913,6 +913,7 @@ impl StdioTransport {
     ) -> Result<Self, McpError> {
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args).current_dir(working_dir);
+        let mut cmd = crate::sandbox::confined(cmd)?;
         if let Some(project_root) = project_root {
             BuildDirs::of(project_root, working_dir).set_on(&mut cmd);
         }
