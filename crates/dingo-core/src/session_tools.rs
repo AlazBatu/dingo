@@ -109,6 +109,10 @@ pub fn schemas() -> Value {
          "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"Child ID from spawn_subagent."},"timeout_secs":{"type":"integer","description":"Default 300, at most 600."}},"required":["run_id"],"additionalProperties":false}},
         {"name":"read_subagent","description":"List the current Dingo session's child subagents and their results.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"message_subagent","description":tools::MESSAGE_SUBAGENT,
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"ID of a subagent you started, or of one below it."},"message":{"type":"string"}},"required":["run_id","message"],"additionalProperties":false}},
+        {"name":"stop_subagent","description":tools::STOP_SUBAGENT,
+         "inputSchema":{"type":"object","properties":{"run_id":{"type":"string","description":"ID of a subagent you started, or of one below it."}},"required":["run_id"],"additionalProperties":false}},
         {"name":"list_bots","description":"List all persistent Dingo bots (Alpha, Hunter, Scout, Watchdog, and custom bots) with their profiles, roles, skills, colors, avatars, and active revision versions.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"delete_bot","description":tools::DELETE_BOT_DESCRIPTION,
@@ -216,6 +220,16 @@ fn operation(name: &str, args: &Value) -> Result<(&'static str, Value), String> 
             Ok(("wait_subagent", args.clone()))
         }
         "read_subagent" if fields.is_empty() => Ok(("read_subagent", json!({}))),
+        "message_subagent"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "run_id" | "message")) =>
+        {
+            Ok(("message_subagent", args.clone()))
+        }
+        "stop_subagent" if fields.keys().all(|k| k == "run_id") => {
+            Ok(("stop_subagent", args.clone()))
+        }
         "list_bots" if fields.is_empty() => Ok(("list_bots", json!({}))),
         "delete_bot"
             if fields.len() == 1 && args["id"].as_str().is_some_and(|id| !id.trim().is_empty()) =>

@@ -3940,6 +3940,12 @@ pub fn continue_run(
     let (late, pending_notices): (Vec<_>, Vec<_>) = pending_notices
         .into_iter()
         .partition(|message| message.id.contains(crate::inbox::FROM_USER));
+    if let Some(lead) = run.parent_run_id.as_deref().filter(|_| {
+        late.iter()
+            .any(|message| message.id.contains(crate::inbox::FROM_LEAD))
+    }) {
+        let _ = crate::inbox::expect_child_again(&options.data_dir, lead, &run.id);
+    }
     let mut user_follow_up = options.follow_up_prompt.clone();
     for message in &late {
         let event = AgentEvent::TextDelta {
@@ -5843,6 +5849,60 @@ mod tests {
         assert!(!prompts[0].contains("User follow-up"));
         let after = crate::inbox::load_inbox(&data_dir.0, &parent.id).expect("inbox after");
         assert!(after.messages.is_empty());
+    }
+
+    #[test]
+    fn a_lead_hears_again_from_a_subagent_that_went_on_after_its_message() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let dir = TempDirGuard::new("dingo-heard-again");
+        let mut run = guard_test_run("lead", None, &dir.0, None);
+        store.insert_run(&run).expect("lead");
+        run.id = "child".to_owned();
+        run.parent_run_id = Some("lead".to_owned());
+        run.role_name = "scout".to_owned();
+        run.status = RunStatus::Completed;
+        store.insert_run(&run).expect("child");
+        let from_child = || {
+            let taken = crate::inbox::drain_steer_messages(&dir.0, "lead").expect("inbox");
+            taken.into_iter().map(|m| m.body).collect::<Vec<_>>()
+        };
+        notify_parent_best_effort(&store, &dir.0, "child");
+        assert_eq!(from_child().len(), 1);
+
+        let go_on = |id: &str, answer: &str| {
+            let lane = crate::inbox::DeliveryLane::Steer;
+            crate::inbox::enqueue_message(&dir.0, "child", id, lane, "Look again", true, 1)
+                .expect("message");
+            let text = answer.to_owned();
+            let adapter = ScriptedAdapter::new(
+                ProviderId::OPENCODE,
+                vec![vec![AgentEvent::TextDelta { text }]],
+            );
+            let options = ContinueOptions {
+                data_dir: dir.0.clone(),
+                follow_up_prompt: String::new(),
+                watchdog: None,
+                max_retries: 0,
+                max_tool_calls: 80,
+                context_window_tokens: 200_000,
+                auto_compact_threshold_pct: 80,
+                verify: Default::default(),
+                role_instructions: None,
+                watchdog_instructions: None,
+                cancel_flag: None,
+                permission_policy: PermissionPolicy::default(),
+                approval_handler: None,
+            };
+            continue_run(&store, "child", &adapter, None, &options, &mut |_| {}).expect("go on");
+            from_child()
+        };
+        // The CLI could not take it in the turn that was ending.
+        let id = format!("later-{}1", crate::inbox::FROM_LEAD);
+        let heard = go_on(&id, "second result");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("second result"), "{heard:?}");
+        // What the user talks about with a subagent is between the two.
+        assert!(go_on("steer-user", "to the user").is_empty());
     }
 
     #[test]
