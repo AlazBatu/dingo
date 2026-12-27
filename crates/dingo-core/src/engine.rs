@@ -5902,6 +5902,57 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_hears_why_a_subagent_was_stopped_in_circles() {
+        struct Circling(std::cell::Cell<u32>);
+        impl CliAdapter for Circling {
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
+            }
+            fn run(
+                &self,
+                _: &AdapterRequest,
+                _: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                self.0.set(self.0.get() + 1);
+                let why = "Dingo stopped the agent because it went in circles: `Bash`";
+                Err(AdapterError::InCircles(why.to_owned()))
+            }
+        }
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let dir = TempDirGuard::new("dingo-circles");
+        store
+            .insert_run(&guard_test_run("lead", None, &dir.0, None))
+            .expect("lead");
+        let options = RunOptions {
+            actor: crate::actor::ActorContext::user(),
+            project_root: dir.0.clone(),
+            data_dir: dir.0.clone(),
+            parent_run_id: Some("lead".to_owned()),
+            role_name: "hunter".to_owned(),
+            prompt: "Fix it".to_owned(),
+            provider: ProviderId::CLAUDE,
+            watchdog: None,
+            merge_policy: MergePolicy::ManualApproval,
+            isolated_worktree: false,
+            max_retries: 2,
+            max_tool_calls: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        let agent = Circling(Default::default());
+        let child = execute_run(&store, &agent, None, &options, &mut |_| {}).expect("child");
+        assert_eq!(child.status, RunStatus::Failed);
+        assert_eq!(agent.0.get(), 1, "another try would go in circles as well");
+        let told = crate::inbox::load_inbox(&dir.0, "lead").unwrap().messages;
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.contains("went in circles"), "{}", told[0].body);
+    }
+
+    #[test]
     fn a_lead_hears_again_from_a_subagent_that_went_on_after_its_message() {
         let store = SqliteStore::open_in_memory().expect("open store");
         let dir = TempDirGuard::new("dingo-heard-again");

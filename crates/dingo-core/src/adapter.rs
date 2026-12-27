@@ -25,6 +25,7 @@ use crate::providers::modes::Mode;
 
 mod acp;
 mod agy_log;
+mod circles;
 mod claude_live;
 mod codex_app;
 mod codex_items;
@@ -182,6 +183,10 @@ pub enum AdapterError {
     /// cannot help, another backend can.
     #[error("{0}")]
     NotApproved(String),
+
+    /// The agent went in circles, and would do so again.
+    #[error("{0}")]
+    InCircles(String),
 }
 
 impl AdapterError {
@@ -1437,6 +1442,8 @@ fn follow_turn(
         failure: None,
     };
     let mut read_err = None;
+    let mut circles = circles::Circles::default();
+    let mut in_circles = None;
     let mut waiting_lines = match stream {
         Stream::Dialog(turn) => turn.waiting_lines(),
         Stream::Lines(_) => Vec::new(),
@@ -1481,7 +1488,9 @@ fn follow_turn(
             }
             None => break,
         };
+        let mut brake = None;
         let mut pass_on = |event: AgentEvent| {
+            brake = circles.see(&event).or(brake.take());
             match &event {
                 AgentEvent::ToolCall { .. } => {
                     pending_tools.fetch_add(1, Ordering::Relaxed);
@@ -1508,6 +1517,20 @@ fn follow_turn(
                 }
             }
         }
+        match brake {
+            None => {}
+            Some(circles::Brake::Warn(text)) => {
+                if let Stream::Dialog(turn) = stream {
+                    if turn.add(&text) {
+                        on_event(AgentEvent::Notice { text, again: true });
+                    }
+                }
+            }
+            Some(circles::Brake::Stop(why)) => {
+                in_circles = Some(why);
+                break;
+            }
+        }
     }
     drop(done_guard);
     let _ = watchdog.join();
@@ -1527,6 +1550,11 @@ fn follow_turn(
     }
     if crate::tools::is_run_cancelled() {
         return Err(AdapterError::Cancelled);
+    }
+    if let Some(why) = in_circles {
+        kill_process_group_immediate(pid);
+        process.guard.terminate_and_wait();
+        return Err(AdapterError::InCircles(why));
     }
     match read_err {
         Some(err) => Err(AdapterError::Io(err)),
@@ -2784,6 +2812,91 @@ mod tests {
             }]
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// Reads the lines of Claude and keeps what it is told.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Listens {
+        parser: ClaudeStreamParser,
+        heard: Vec<String>,
+    }
+
+    #[cfg(unix)]
+    impl live::Dialog for Listens {
+        fn open(&mut self, _: live::Input) -> Result<(), AdapterError> {
+            Ok(())
+        }
+        fn ask(&mut self, _: live::Ask) {}
+        fn add(&mut self, text: &str) -> bool {
+            self.heard.push(text.to_owned());
+            true
+        }
+        fn session(&self) -> Option<&str> {
+            None
+        }
+        fn close(&mut self) {}
+        fn receive(
+            &mut self,
+            line: &str,
+            _: &AtomicBool,
+            emit: &mut dyn FnMut(AgentEvent),
+        ) -> Result<bool, AdapterError> {
+            self.parser.parse_line(line).into_iter().for_each(emit);
+            Ok(line.contains(r#""type":"result""#))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_in_circles_is_warned_and_then_stopped() {
+        let turn = |times: usize| {
+            let step = concat!(
+                r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+                "\n",
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"no such crate"}]}}"#,
+                "\n"
+            );
+            let end = r#"{"type":"result","subtype":"success","result":"done"}"#;
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "printf '%s\n' \"$1\"; sleep 30", "sh"])
+                .arg(format!("{}{end}", step.repeat(times)))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let limits = Limits {
+                wall: Some(Duration::from_secs(20)),
+                idle: None,
+            };
+            let mut listens = Listens::default();
+            let mut events = Vec::new();
+            let stream = Stream::Dialog(&mut listens);
+            let ended = run_cli_stream("sh", cmd, None, limits, stream, &mut |e| events.push(e));
+            let notices = events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::Notice { .. }))
+                .count();
+            assert_eq!(
+                notices,
+                listens.heard.len(),
+                "the user sees the warning too"
+            );
+            (ended.map(drop), listens.heard)
+        };
+        let (ended, heard) = turn(1);
+        assert!(ended.is_ok() && heard.is_empty(), "{ended:?} {heard:?}");
+        let (ended, heard) = turn(3);
+        assert!(ended.is_ok(), "it found the way out: {ended:?}");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+
+        let started = Instant::now();
+        let (ended, heard) = turn(9);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert!(heard[0].contains("cargo test"), "{heard:?}");
+        let err = ended.expect_err("stopped");
+        assert!(matches!(err, AdapterError::InCircles(_)), "{err:?}");
+        assert!(!err.is_retryable());
+        assert!(err.to_string().contains("4 times in a row"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
