@@ -503,7 +503,7 @@ mod tests {
             trigger: None,
             id: id.to_owned(),
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             project_root: project_root.to_path_buf(),
             prompt: "Implement OAuth device flow and add tests".to_owned(),
             worker: ProviderId::CLAUDE_OAUTH,
@@ -564,7 +564,7 @@ mod tests {
                 MemoryKind::Decision,
                 "Keep recall curated",
                 "Details",
-                &["role:orchestrator".to_owned()],
+                &["role:alpha".to_owned()],
                 &[],
                 false,
             )
@@ -576,7 +576,7 @@ mod tests {
                     &format!("run-{n}"),
                     "Finished work",
                     "Done",
-                    &["role:orchestrator".to_owned()],
+                    &["role:alpha".to_owned()],
                     &[],
                 )
                 .unwrap();

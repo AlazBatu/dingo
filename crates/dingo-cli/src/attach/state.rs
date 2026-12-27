@@ -951,7 +951,6 @@ impl AttachState {
         let (worker, model) = self
             .role_models
             .get("alpha")
-            .or_else(|| self.role_models.get("orchestrator"))
             .cloned()
             .unwrap_or((None, None));
         let worker = worker.unwrap_or(self.default_worker);

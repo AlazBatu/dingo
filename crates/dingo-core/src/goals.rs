@@ -194,10 +194,7 @@ pub fn resolve_goal_backend(
         })
     {
         resolve_role_with_override(config, ov, goal_role)
-    } else if let Some(ov) = role_overrides
-        .get("alpha")
-        .or_else(|| role_overrides.get("orchestrator"))
-    {
+    } else if let Some(ov) = role_overrides.get("alpha") {
         resolve_role_with_override(config, ov, "alpha")
     } else {
         config.resolve_role(goal_role)
@@ -1368,7 +1365,7 @@ mod tests {
         let db_path = dir.0.join("state.db");
         let store = SqliteStore::open(&db_path).expect("open db");
         let mut parent = insert_dummy_run(&store, "parent-orch", None);
-        parent.role_name = "orchestrator".to_owned();
+        parent.role_name = "alpha".to_owned();
         parent.worker = ProviderId::OPENCODE;
 
         let mut config = ProjectConfig::default();
@@ -1381,7 +1378,7 @@ mod tests {
             },
         );
         config.roles.insert(
-            "orchestrator".to_owned(),
+            "alpha".to_owned(),
             RoleModelConfig {
                 worker: Some(ProviderId::OPENCODE),
                 model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
@@ -1400,7 +1397,7 @@ mod tests {
 
         let mut live_overrides = HashMap::new();
         live_overrides.insert(
-            "orchestrator".to_owned(),
+            "alpha".to_owned(),
             RoleModelConfig {
                 worker: Some(ProviderId::AGY),
                 model: Some("gemini-4-neon-high".to_owned()),

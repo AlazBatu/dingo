@@ -438,7 +438,7 @@ mod tests {
             trigger: None,
             id: "replay-run-1234".to_owned(),
             parent_run_id: None,
-            role_name: "orchestrator".to_owned(),
+            role_name: "alpha".to_owned(),
             project_root: PathBuf::from("/tmp/repo"),
             prompt: "Add doctor command".to_owned(),
             worker: ProviderId::CLAUDE,
@@ -466,7 +466,7 @@ mod tests {
             .append_event(
                 &run.id,
                 0,
-                "orchestrator",
+                "alpha",
                 &AgentEvent::TextDelta {
                     text: "Hello ".to_owned(),
                 },
@@ -476,7 +476,7 @@ mod tests {
             .append_event(
                 &run.id,
                 1,
-                "orchestrator",
+                "alpha",
                 &AgentEvent::TextDelta {
                     text: "world!".to_owned(),
                 },
@@ -486,7 +486,7 @@ mod tests {
             .append_event(
                 &run.id,
                 2,
-                "orchestrator",
+                "alpha",
                 &AgentEvent::Completed {
                     summary: Some("Done".to_owned()),
                 },
@@ -503,7 +503,7 @@ mod tests {
         assert!(term.contains("Replay: Orion"));
         crate::role_names::assert_alpha_label(&md);
         crate::role_names::assert_alpha_label(&term);
-        assert_eq!(timeline.entries[0].role, "orchestrator");
+        assert_eq!(timeline.entries[0].role, "alpha");
     }
 
     #[test]

@@ -3363,7 +3363,7 @@ model = "claude-sonnet-5-5"
 worker = "opencode"
 reviewer = "claude"
 
-[roles.orchestrator]
+[roles.alpha]
 worker = "claude-oauth"
 model = "claude-opus-5-5"
 
@@ -3374,7 +3374,7 @@ model = "claude-sonnet-5-5"
         assert_eq!(cfg.defaults.context_window_tokens, 200_000);
         assert_eq!(cfg.defaults.auto_compact_threshold_pct, 80);
         assert_eq!(
-            cfg.resolve_role("orchestrator"),
+            cfg.resolve_role("alpha"),
             (ProviderId::CLAUDE_OAUTH, Some("claude-opus-5-5".to_owned()))
         );
         assert_eq!(

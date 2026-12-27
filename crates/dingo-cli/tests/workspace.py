@@ -28,11 +28,6 @@ def test_public_role_names():
         *root.glob("*.md"), *root.glob("reviews/**/*.md"),
         *root.glob("website/*.*"), *HTML.parents[1].rglob("*.rs"),
     ]
-    # Only these JS contexts use the wire ID as data. Keep labels, titles,
-    # placeholders and even single-word strings in rendering calls in scope.
-    internal = re.compile(
-        r"^\s*orchestrator:\s*(?='Alpha'|'alpha')"
-    )
     leaks = []
     for path in files:
         if path.suffix not in (".md", ".html", ".js", ".css", ".rs") or path.name == "tests.rs":
@@ -40,9 +35,7 @@ def test_public_role_names():
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if not RAW_ALPHA.search(line):
                 continue
-            if path == HTML:
-                line = internal.sub("", line)
-            elif path.suffix == ".rs":
+            if path.suffix == ".rs":
                 line = line.replace('"orchestrator"', "")
             if RAW_ALPHA.search(line):
                 leaks.append(f"{path.relative_to(root)}:{n} {line.strip()[:120]}")
@@ -815,7 +808,7 @@ def respond(route):
             rm = payload.get("role_model") or {}
             if payload.get("run_id") and "effort" in payload:
                 runs[1]["routing"]["effort"] = payload["effort"]
-            if rm.get("role") in (None, "alpha", "orchestrator"):
+            if rm.get("role") in (None, "alpha"):
                 runs[1]["routing"]["model"] = rm.get("model")
                 if rm.get("worker"):
                     runs[1]["routing"]["worker"] = rm.get("worker")
@@ -1980,7 +1973,7 @@ def check_chat_restore(page):
     expect(get("#timeline")).to_contain_text("Unable to load messages")
     page.unroute(path, offline)
     long_chat = [
-        dict(seq=i, role="user" if i % 20 == 0 else "orchestrator",
+        dict(seq=i, role="user" if i % 20 == 0 else "alpha",
              event=dict(type="text_delta", text=f"Message {i} "), created_at_ms=NOW)
         for i in range(1, 2001)
     ]
@@ -2026,9 +2019,9 @@ def check_session_switch_race(page):
                 return held.pop(i)
         raise AssertionError(f"no held events request for {run_id}: {[r.request.url for r in held]}")
 
-    zephyr_events = [dict(seq=1, role="orchestrator", event=dict(type="text_delta", text="Zephyr race message"), created_at_ms=NOW)]
-    vega_events = [dict(seq=1, role="orchestrator", event=dict(type="text_delta", text="Vega race message"), created_at_ms=NOW)]
-    orion_events = [dict(seq=1, role="orchestrator", event=dict(type="text_delta", text="Orion race message"), created_at_ms=NOW)]
+    zephyr_events = [dict(seq=1, role="alpha", event=dict(type="text_delta", text="Zephyr race message"), created_at_ms=NOW)]
+    vega_events = [dict(seq=1, role="alpha", event=dict(type="text_delta", text="Vega race message"), created_at_ms=NOW)]
+    orion_events = [dict(seq=1, role="alpha", event=dict(type="text_delta", text="Orion race message"), created_at_ms=NOW)]
     orion = next(r for r in runs if r["id"] == "orion")
     original_status = orion["status"]
     page.route("**/api/runs/*/events*", handler)
@@ -2221,11 +2214,11 @@ def check_error_states(page):
 def check_large_tool_output(page):
     big = "x" * 25_000
     seq = len(events) + 1
-    events.append(dict(seq=seq, role="orchestrator",
+    events.append(dict(seq=seq, role="alpha",
                        event=dict(type="tool_call", name="bash",
                                   input=dict(command="cat huge.log")),
                        created_at_ms=NOW))
-    events.append(dict(seq=seq + 1, role="orchestrator",
+    events.append(dict(seq=seq + 1, role="alpha",
                        event=dict(type="tool_result", name="bash", output=big, is_error=False),
                        created_at_ms=NOW))
     page.reload()

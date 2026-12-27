@@ -224,7 +224,7 @@ pub(crate) fn chosen(which: Ink) -> Style {
 /// The lane color of an agent.
 pub(crate) fn role_ink(role: &str) -> Ink {
     match dingo_core::role_id_for_name(role).as_str() {
-        "alpha" | "orchestrator" => Ink::Accent,
+        "alpha" => Ink::Accent,
         "hunter" => Ink::Hunter,
         "scout" => Ink::Scout,
         "watchdog" => Ink::Watchdog,

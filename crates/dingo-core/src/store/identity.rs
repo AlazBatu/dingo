@@ -111,7 +111,7 @@ impl SqliteStore {
     }
 
     /// Recent root sessions run under `bot_id` (excluding child subagents and `exclude_run_id`),
-    /// newest first. For `alpha`, legacy pre-Phase-4 `alpha`/`orchestrator` root runs (`bot_id IS NULL`)
+    /// newest first. For `alpha`, root runs from before Phase 4 (`bot_id IS NULL`)
     /// are also included so Alpha retains awareness of earlier sessions.
     pub fn recent_bot_runs(
         &self,
@@ -122,7 +122,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {RUN_SELECT_COLS} FROM runs
-             WHERE (bot_id = ?1 OR (?1 = 'alpha' AND bot_id IS NULL AND role_name IN ('alpha', 'orchestrator')))
+             WHERE (bot_id = ?1 OR (?1 = 'alpha' AND bot_id IS NULL AND role_name = 'alpha'))
                AND parent_run_id IS NULL
                AND COALESCE(trigger, '') NOT IN ('subagent','room','room_chat')
                AND (?2 IS NULL OR id != ?2)

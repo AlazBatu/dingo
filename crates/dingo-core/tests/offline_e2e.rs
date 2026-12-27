@@ -470,7 +470,7 @@ fn run_started_progress_reports_exec_dir_and_worktree_path() {
 
     // Direct role runs directly in project_root with worktree_path = None.
     let mut direct_opts = options(&repo, &data, &[], false, None);
-    direct_opts.role_name = "orchestrator".to_owned();
+    direct_opts.role_name = "alpha".to_owned();
     let mut direct_events = Vec::new();
     execute_run(&store, &worker, None, &direct_opts, &mut |p| {
         direct_events.push(p)

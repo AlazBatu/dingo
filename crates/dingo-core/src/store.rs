@@ -4327,6 +4327,14 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The ID of a role by the name it had before version 14.
+fn role_id_since_v14(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => "alpha".to_owned(),
+        _ => crate::role_id_for_name(name),
+    }
+}
+
 fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
     let role_case = |col: &str| {
         format!(
@@ -4377,7 +4385,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
         rows.collect::<Result<Vec<_>, _>>()?
     };
     for (run_id, legacy_role) in conv_rows {
-        let canonical = crate::role_id_for_name(&legacy_role);
+        let canonical = role_id_since_v14(&legacy_role);
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM run_conversations WHERE run_id = ?1 AND role = ?2)",
             params![run_id, canonical],
@@ -4404,7 +4412,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
     };
     for (rev_id, raw_json) in rev_rows {
         if let Ok(mut profile) = serde_json::from_str::<profiles::Profile>(&raw_json) {
-            let normalized = crate::role_id_for_name(&profile.role);
+            let normalized = role_id_since_v14(&profile.role);
             if normalized != profile.role {
                 profile.role = normalized;
                 let updated = serde_json::to_string(&profile)?;
@@ -4436,7 +4444,7 @@ fn migrate_legacy_roles_v14(tx: &Connection) -> Result<(), StoreError> {
         for tag in tags {
             let mapped = match tag.strip_prefix("role:") {
                 Some(r) => {
-                    let norm = format!("role:{}", crate::role_id_for_name(r));
+                    let norm = format!("role:{}", role_id_since_v14(r));
                     if norm != tag {
                         changed = true;
                     }
@@ -4895,7 +4903,7 @@ pub(crate) mod tests {
     fn turn_identity_is_pinned_across_child_and_refreshed_on_continue() {
         let db = SqliteStore::open_in_memory().unwrap();
         let mut run = sample_run("root", 1);
-        run.role_name = "orchestrator".into();
+        run.role_name = "alpha".into();
         db.pin_identity(&mut run).unwrap();
         db.insert_run(&run).unwrap();
         let old = db.begin_bot_turn(&mut run, true).unwrap().unwrap();
@@ -4940,7 +4948,7 @@ pub(crate) mod tests {
     fn bot_chat_skips_projects_and_recent_bot_runs_keeps_legacy_alpha_without_subagents() {
         let db = SqliteStore::open_in_memory().unwrap();
         let mut bot_chat = sample_run("bc1", 10);
-        bot_chat.role_name = "orchestrator".into();
+        bot_chat.role_name = "alpha".into();
         bot_chat.bot_id = Some("alpha".into());
         bot_chat.trigger = Some("bot_chat".into());
         bot_chat.project_root = PathBuf::from("/tmp/bot-chat-ws");
@@ -4956,7 +4964,7 @@ pub(crate) mod tests {
         assert_eq!(proj_count, 0);
 
         let mut legacy = sample_run("legacy-alpha", 20);
-        legacy.role_name = "orchestrator".into();
+        legacy.role_name = "alpha".into();
         legacy.bot_id = None;
         db.insert_run(&legacy).unwrap();
 
@@ -5361,7 +5369,7 @@ pub(crate) mod tests {
         let store = SqliteStore::open_in_memory().expect("open in-memory store");
 
         let mut run1 = sample_run("run-1", 100);
-        run1.role_name = "orchestrator".to_owned();
+        run1.role_name = "alpha".to_owned();
         let mut child = sample_run("run-2", 200);
         child.parent_run_id = Some("run-1".to_owned());
 
@@ -5392,7 +5400,7 @@ pub(crate) mod tests {
             .append_event(
                 "run-1",
                 0,
-                "orchestrator",
+                "alpha",
                 &AgentEvent::Started {
                     cli: ProviderId::OPENCODE,
                     model: None,
@@ -5429,7 +5437,7 @@ pub(crate) mod tests {
             .get_run("run-1")
             .expect("get run-1")
             .expect("run-1 exists");
-        assert_eq!(fetched.role_name, "orchestrator");
+        assert_eq!(fetched.role_name, "alpha");
         assert_eq!(fetched.status, RunStatus::ReadyForMerge);
         assert_eq!(fetched.input_tokens, 150);
         assert_eq!(fetched.output_tokens, 40);
@@ -5457,7 +5465,7 @@ pub(crate) mod tests {
 
         let events = store.list_events("run-1").expect("list events");
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].role, "orchestrator");
+        assert_eq!(events[0].role, "alpha");
         assert_eq!(events[1].role, "reviewer");
 
         let verifications = store
