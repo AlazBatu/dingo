@@ -862,7 +862,7 @@ pub fn execute_tool(working_dir: &Path, name: &str, input: &Value) -> ToolOutput
             "session_search" => tool_session_search(working_dir, input),
             "diagnostics" => tool_diagnostics(working_dir, input),
             "web_search" => tool_web_search(input),
-            "web_fetch" => tool_web_fetch(input),
+            "web_fetch" => tool_web_fetch(working_dir, input),
             crate::browser::TOOL => ctx
                 .as_ref()
                 .ok_or_else(|| "no active run".to_owned())
@@ -3807,21 +3807,24 @@ fn search_at(address: &str, query: &str, limit: u64) -> Result<String, String> {
     Ok(found)
 }
 
-fn tool_web_fetch(input: &Value) -> Result<String, String> {
+fn tool_web_fetch(working_dir: &Path, input: &Value) -> Result<String, String> {
     let url = get_str(input, "url")?.trim();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("web_fetch only allows http:// or https:// URLs".to_owned());
-    }
-
-    let limit = Duration::from_secs(15);
-    let agent = crate::http::agent_builder(url, limit, limit)
-        .timeout(limit)
-        .build();
-    let resp = agent
-        .get(url)
-        .set("User-Agent", "dingo-agent/0.1")
-        .call()
-        .map_err(|e| format!("web_fetch request failed: {e}"))?;
+    let ctx = current_run_context();
+    let allow = |url: &url::Url, address: std::net::IpAddr| {
+        let input = json!({ "url": url.as_str(), "address": address.to_string() });
+        match &ctx {
+            Some(ctx) => check_call(ctx, working_dir, "web_fetch", &input),
+            None => Err(format!(
+                "{address} is on this computer or in the local network, and nobody can be asked here"
+            )),
+        }
+    };
+    let web = crate::web_fetch::Web {
+        resolve: &crate::web_fetch::resolve,
+        env: &|name| std::env::var(name).ok(),
+    };
+    // In a run, `execute_tool` has checked the input itself.
+    let resp = crate::web_fetch::fetch(url, ctx.is_some(), &web, &allow)?;
     let status = resp.status();
     let content_type = resp.content_type().to_owned();
 
@@ -6500,17 +6503,124 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             }
         });
 
-        let ok = execute_tool(
-            &dir.0,
-            "web_fetch",
-            &json!({ "url": format!("http://{addr}/test") }),
+        // Outside of a run nobody can be asked.
+        let url = format!("http://{addr}/test");
+        let refused = execute_tool(&dir.0, "web_fetch", &json!({ "url": url }));
+        assert!(
+            refused.output.contains("local network"),
+            "{}",
+            refused.output
         );
+
+        let (ok, _) = fetch_as_agent(&url, false, Some(|_| true));
         handle.join().expect("server thread");
         assert!(!ok.is_error, "{}", ok.output);
         assert!(ok.output.contains("Hello & Welcome"), "{}", ok.output);
         assert!(ok.output.contains("Dingo"), "{}", ok.output);
         assert!(!ok.output.contains("alert(1)"), "{}", ok.output);
         assert!(!ok.output.contains("<h1>"), "{}", ok.output);
+    }
+
+    /// Answers every request with `head` and `body`, and passes on the first line of each.
+    fn web_server(head: String, body: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead as _, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let port = listener.local_addr().expect("local addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("connection");
+                let mut lines = BufReader::new(stream.try_clone().expect("clone")).lines();
+                let Some(Ok(first)) = lines.next() else {
+                    continue;
+                };
+                while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                if tx.send(first).is_err() {
+                    break;
+                }
+                let length = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        (port, rx)
+    }
+
+    /// Fetches `url` as an agent in `auto` mode. Returns what the user was asked as well.
+    fn fetch_as_agent(
+        url: &str,
+        full: bool,
+        answer: Option<fn(&str) -> bool>,
+    ) -> (ToolOutput, Vec<String>) {
+        let dir = TempDirGuard::new("dingo-tools-fetch-agent");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let _guard = enter_run_context(ToolRunContext {
+            run_id: "fetch-run".to_owned(),
+            data_dir: dir.0.clone(),
+            project_root: dir.0.clone(),
+            read_only: false,
+            max_tool_calls: 10,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy {
+                never_asks: full,
+                ..PermissionPolicy::default()
+            },
+            approval_handler: answer.map(|answer| -> ApprovalCallback {
+                Arc::new(move |request: ApprovalRequest| {
+                    let yes = answer(&request.summary);
+                    seen.lock().expect("asked").push(request.summary);
+                    yes
+                })
+            }),
+            actor: crate::actor::ActorContext::user(),
+        });
+        let out = execute_tool(&dir.0, "web_fetch", &json!({ "url": url }));
+        let asked = asked.lock().expect("asked").clone();
+        (out, asked)
+    }
+
+    #[test]
+    fn web_fetch_reaches_a_local_server_only_after_a_yes() {
+        let (port, requests) = web_server("200 OK".to_owned(), "dev server");
+        let url = format!("http://127.0.0.1:{port}/");
+
+        let (out, asked) = fetch_as_agent(&url, false, Some(|_| false));
+        assert!(out.is_error, "{}", out.output);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains(&url), "{asked:?}");
+        assert!(asked[0].contains("local network"), "{asked:?}");
+
+        let (out, _) = fetch_as_agent(&url, false, None);
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("local network"), "{}", out.output);
+        assert!(requests.try_recv().is_err(), "asked first, then connected");
+
+        let (out, asked) = fetch_as_agent(&url, false, Some(|_| true));
+        assert!(out.output.contains("dev server"), "{}", out.output);
+        assert_eq!(asked.len(), 1, "one question for one address: {asked:?}");
+
+        let (out, _) = fetch_as_agent(&url, true, None);
+        assert!(out.output.contains("dev server"), "{}", out.output);
+    }
+
+    #[test]
+    fn web_fetch_asks_again_when_a_redirect_leads_to_another_local_address() {
+        let (inner, inner_requests) = web_server("200 OK".to_owned(), "inner");
+        let to_inner = format!("302 Found\r\nLocation: http://127.0.0.1:{inner}/secret");
+        let (outer, _outer_requests) = web_server(to_inner, "");
+        let url = format!("http://127.0.0.1:{outer}/start");
+
+        let (out, asked) = fetch_as_agent(&url, false, Some(|summary| summary.contains("/start")));
+        assert!(out.is_error, "{}", out.output);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[1].contains("/secret"), "{asked:?}");
+        assert!(inner_requests.try_recv().is_err());
+
+        let (out, _) = fetch_as_agent(&url, false, Some(|_| true));
+        assert!(out.output.contains("inner"), "{}", out.output);
     }
 
     #[test]
