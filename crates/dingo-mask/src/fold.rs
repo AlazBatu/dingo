@@ -34,13 +34,13 @@ pub struct Word {
 }
 
 /// Marks that belong to the letter before them, and signs that nobody sees inside a word.
-fn is_silent(c: char) -> bool {
+pub fn is_silent(c: char) -> bool {
     matches!(c,
         '\u{300}'..='\u{36f}' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
 }
 
 /// The letter that a search compares: `Ş`, `ş` and `S` are all `s`, and every kind of i is `i`.
-fn plain(c: char) -> impl Iterator<Item = char> {
+pub fn plain(c: char) -> impl Iterator<Item = char> {
     let c = match c {
         'ı' | 'I' | 'İ' => 'i',
         other => base_letter(other),
@@ -91,21 +91,6 @@ pub fn words(text: &str) -> Vec<Word> {
     found
 }
 
-/// Where the first `letters` letters of the folded `word` end in `text`.
-pub fn end_of_letters(text: &str, word: &Word, letters: usize) -> usize {
-    let mut seen = 0;
-    let mut end = word.range.start;
-    for (at, c) in text[word.range.clone()].char_indices() {
-        let folded = plain(c).count();
-        if seen >= letters && folded > 0 {
-            break;
-        }
-        seen += folded;
-        end = word.range.start + at + c.len_utf8();
-    }
-    end
-}
-
 /// `text` without accents and capitals, for the comparison of labels and headings.
 pub fn loose(text: &str) -> String {
     text.chars().flat_map(plain).collect()
@@ -136,6 +121,5 @@ mod tests {
         let folded: Vec<_> = words.iter().map(|word| word.folded.as_str()).collect();
         assert_eq!(folded, ["ayse", "yilmaz", "in"]);
         assert_eq!(&text[words[0].range.clone()], "Ays\u{327}e");
-        assert_eq!(end_of_letters(text, &words[0], 3), "«Ays\u{327}".len());
     }
 }

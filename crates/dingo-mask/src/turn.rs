@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::detect::{self, Finder, Span};
 use crate::fold;
+use crate::leak::Search;
 use crate::number::{self, Style};
 use crate::pseudonym::{Found, NUMBER, VALUE};
 use crate::rules::Rule;
@@ -61,8 +62,6 @@ pub(crate) trait Turn {
     fn has_key_in(&self, _text: &str) -> bool {
         false
     }
-    /// Whether masked `text` still has a real value in it. Numbers are not looked at.
-    fn leaks(&self, text: &str) -> bool;
 }
 
 /// The heading of a column. One that a rule names is shown, unless it has something to hide.
@@ -103,9 +102,13 @@ pub(crate) struct Masker<'a> {
     /// Values that nothing named: cells without a rule, titles, comments. They wait until all
     /// named ones have their label.
     unnamed: HashMap<String, (String, &'static str, Form)>,
+    /// Values in free text that only their pattern gives away, with the label of the pattern.
+    patterns: Vec<(String, String)>,
     /// Names of columns and sheets that the rules name.
     shown: HashSet<String>,
     finder: Finder,
+    #[cfg(test)]
+    blind: bool,
     pub counts: Counts,
 }
 
@@ -115,19 +118,34 @@ impl<'a> Masker<'a> {
             vault,
             learning: true,
             unnamed: HashMap::new(),
+            patterns: Vec::new(),
             shown: HashSet::new(),
             finder: Finder::default(),
+            #[cfg(test)]
+            blind: false,
             counts: Counts::default(),
         }
     }
 
-    pub fn finish_learning(&mut self) {
+    /// Gives every value its pseudonym, and the search that looks through the finished copies.
+    pub fn finish_learning(&mut self) -> Search {
+        for (value, label) in std::mem::take(&mut self.patterns) {
+            self.vault.pseudonym(&value, &label, true, Form::Unknown);
+        }
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
             self.vault.pseudonym(&value, label, false, form);
         }
         self.finder = self.vault.finder(&self.shown);
         self.learning = false;
         self.counts = Counts::default();
+        self.vault.search(&self.shown)
+    }
+
+    /// The search and the patterns find nothing any more, so only the last check is left.
+    #[cfg(test)]
+    pub fn blind(&mut self) {
+        self.finder = Finder::default();
+        self.blind = true;
     }
 
     fn hide(&mut self, text: &str, label: &str, form: Form) -> Option<String> {
@@ -169,6 +187,10 @@ impl<'a> Masker<'a> {
     }
 
     fn spans(&self, text: &str) -> Vec<Span> {
+        #[cfg(test)]
+        if self.blind {
+            return Vec::new();
+        }
         let as_value = |found: Found| Span {
             range: found.range,
             label: VALUE.to_owned(),
@@ -179,11 +201,17 @@ impl<'a> Masker<'a> {
         let mut spans = detect::join(detect::all(&self.finder, text), lookalikes);
         // `26Kişi_014` is none, but it becomes one when a value that ends with the 26 is replaced.
         let mut glued = labels.find_glued(text);
+        let mut hidden_to = 0;
         glued.retain(|glued| {
             let touches = |span: &Span| {
                 span.range.start < glued.range.end && glued.range.start < span.range.end
             };
-            spans.iter().any(touches)
+            // One that is hidden takes the digits that held the next one.
+            let is_hidden = glued.range.start < hidden_to || spans.iter().any(touches);
+            if is_hidden {
+                hidden_to = glued.range.end;
+            }
+            is_hidden
         });
         if !glued.is_empty() {
             spans = detect::join(spans, glued.into_iter().map(as_value).collect());
@@ -257,6 +285,10 @@ impl Turn for Masker<'_> {
 
     fn free(&mut self, text: &str) -> Option<String> {
         if self.learning {
+            for span in detect::stand_alone(text, detect::patterns(text)) {
+                let value = text[span.range].to_owned();
+                self.patterns.push((value, span.label));
+            }
             return None;
         }
         let mut turned = String::new();
@@ -278,15 +310,6 @@ impl Turn for Masker<'_> {
 
     fn has_key_in(&self, text: &str) -> bool {
         self.vault.has_key_in(text)
-    }
-
-    fn leaks(&self, text: &str) -> bool {
-        let is_value = |span: &Span| {
-            let part = &text[span.range.clone()];
-            // `'Sheet2'!B5` is a place, also when a cell holds "Sheet2 B5".
-            part.contains(char::is_alphabetic) && !part.contains('!')
-        };
-        self.finder.find(text).iter().any(is_value)
     }
 }
 
@@ -382,8 +405,5 @@ impl Turn for Unmasker<'_> {
             self.turned += 1;
         }
         (end > 0).then(|| turned + &text[end..])
-    }
-    fn leaks(&self, _text: &str) -> bool {
-        false
     }
 }

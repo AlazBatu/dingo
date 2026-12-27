@@ -47,6 +47,20 @@ pub fn is_generic(name: &str) -> bool {
     GENERIC.is_match(name)
 }
 
+/// The formula without what points to cells. `ALI5` is a cell there and no name.
+pub fn without_places(formula: &str) -> String {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r#"(?x)( "(?:[^"]|"")*" | '(?:[^']|'')*' )
+            | \$?\b[A-Z]{1,3}\$?[0-9]{1,7}\b
+            | \$?\b[A-Z]{1,3}:\$?[A-Z]{1,3}\b"#,
+        )
+    });
+    let kept =
+        |found: &regex::Captures<'_>| found.get(1).map_or("$", |text| text.as_str()).to_owned();
+    PLACE.replace_all(formula, kept).into_owned()
+}
+
 /// A name that is hidden unless the program gave it.
 pub fn named(turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<String> {
     if turn.masking() && is_generic(name) {
