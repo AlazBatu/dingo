@@ -1224,142 +1224,143 @@ impl<'a> RunContext<'a> {
                         self.emit_system_notice(text);
                     }
                 }
+                let (store, run_id) = (self.store, self.run_id);
+                let mut take = |event: AgentEvent| {
+                    self.shortened |= crate::adapter::is_shortened(&event);
+                    if let AgentEvent::Notice { text, again } = event {
+                        let unsaid = if again {
+                            vec![warning(&text)]
+                        } else {
+                            unsaid_warnings(self.store, self.run_id, vec![text])
+                        };
+                        for text in unsaid {
+                            if told.insert(text.clone()) {
+                                self.emit_system_notice(text);
+                            }
+                        }
+                        return;
+                    }
+                    match &event {
+                        // One "thought, not shared" marker per stretch of thinking.
+                        AgentEvent::Thinking { text } => {
+                            if text.is_empty() && in_thought {
+                                return;
+                            }
+                            in_thought = true;
+                        }
+                        AgentEvent::Started { .. } | AgentEvent::Usage { .. } => {}
+                        _ => in_thought = false,
+                    }
+                    if store_error.is_none() {
+                        if let Err(err) =
+                            self.store.append_event(self.run_id, self.seq, role, &event)
+                        {
+                            store_error = Some(err);
+                            return;
+                        }
+                        self.seq += 1;
+
+                        match &event {
+                            AgentEvent::Started {
+                                session_id, model, ..
+                            } => {
+                                if current_kind == ProviderId::OPENAI {
+                                    if let Some((profile, _)) = model
+                                        .as_deref()
+                                        .and_then(|s| s.strip_prefix('@'))
+                                        .and_then(|s| s.split_once('/'))
+                                    {
+                                        usage_source = format!("profile/{profile}");
+                                    }
+                                }
+                                if crate::role_id_for_name(role) != "watchdog"
+                                    && owned_fallback.is_none()
+                                {
+                                    if let Some(session_id) = session_id {
+                                        self.session_id = Some(session_id.clone());
+                                        let _ = self.store.set_session_id(self.run_id, session_id);
+                                    }
+                                    if let Some(effective_model) =
+                                        model.as_deref().map(str::trim).filter(|m| !m.is_empty())
+                                    {
+                                        let _ = self.store.set_run_routing_model_if_missing(
+                                            self.run_id,
+                                            effective_model,
+                                        );
+                                    }
+                                }
+                            }
+                            AgentEvent::TextDelta { text } => {
+                                text_buf.push_str(text);
+                            }
+                            AgentEvent::Usage {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                cumulative,
+                            } => {
+                                let tokens = [
+                                    *input_tokens,
+                                    *output_tokens,
+                                    *cache_read_tokens,
+                                    *cache_write_tokens,
+                                ];
+                                let mut recorded = self.store.record_usage(
+                                    self.run_id,
+                                    Some(&usage_source),
+                                    tokens,
+                                );
+                                if recorded.is_ok() && crate::role_id_for_name(role) != "watchdog" {
+                                    let used = (!cumulative).then(|| tokens.iter().sum());
+                                    recorded = self.store.set_context_used(self.run_id, used);
+                                }
+                                if let Err(err) = recorded {
+                                    store_error = Some(err);
+                                    return;
+                                }
+                            }
+                            AgentEvent::Completed { summary } => {
+                                if summary.is_some() {
+                                    final_summary = summary.clone();
+                                }
+                            }
+                            AgentEvent::Failed { message } => {
+                                failure_message = Some(message.clone());
+                            }
+                            AgentEvent::ToolResult {
+                                name,
+                                output,
+                                is_error,
+                            } => work.note(name, output, *is_error),
+                            AgentEvent::ToolCall { name, input } => {
+                                work.called(name, input, &active_request.working_dir);
+                            }
+                            AgentEvent::Thinking { .. }
+                            | AgentEvent::Notice { .. }
+                            | AgentEvent::Unknown => {}
+                        }
+                    }
+
+                    (self.on_progress)(RunProgress::Agent {
+                        role: role.to_owned(),
+                        event,
+                    });
+                };
                 let adapter_result = active_adapter.run_with_session(
                     &active_request,
                     current_resume.as_deref(),
-                    &mut |event| {
-                        self.shortened |= crate::adapter::is_shortened(&event);
-                        if let AgentEvent::Notice { text, again } = event {
-                            let unsaid = if again {
-                                vec![warning(&text)]
-                            } else {
-                                unsaid_warnings(self.store, self.run_id, vec![text])
-                            };
-                            for text in unsaid {
-                                if told.insert(text.clone()) {
-                                    self.emit_system_notice(text);
-                                }
-                            }
-                            return;
+                    &mut |event| match aside.as_deref_mut() {
+                        None => take(event),
+                        Some(aside) => {
+                            let shown = aside.pass(event, store, run_id);
+                            shown.into_iter().for_each(&mut take);
                         }
-                        if let Some(aside) = aside.as_deref_mut() {
-                            if !aside.shows(&event, self.store, self.run_id) {
-                                return;
-                            }
-                        }
-                        match &event {
-                            // One "thought, not shared" marker per stretch of thinking.
-                            AgentEvent::Thinking { text } => {
-                                if text.is_empty() && in_thought {
-                                    return;
-                                }
-                                in_thought = true;
-                            }
-                            AgentEvent::Started { .. } | AgentEvent::Usage { .. } => {}
-                            _ => in_thought = false,
-                        }
-                        if store_error.is_none() {
-                            if let Err(err) =
-                                self.store.append_event(self.run_id, self.seq, role, &event)
-                            {
-                                store_error = Some(err);
-                                return;
-                            }
-                            self.seq += 1;
-
-                            match &event {
-                                AgentEvent::Started {
-                                    session_id, model, ..
-                                } => {
-                                    if current_kind == ProviderId::OPENAI {
-                                        if let Some((profile, _)) = model
-                                            .as_deref()
-                                            .and_then(|s| s.strip_prefix('@'))
-                                            .and_then(|s| s.split_once('/'))
-                                        {
-                                            usage_source = format!("profile/{profile}");
-                                        }
-                                    }
-                                    if crate::role_id_for_name(role) != "watchdog"
-                                        && owned_fallback.is_none()
-                                    {
-                                        if let Some(session_id) = session_id {
-                                            self.session_id = Some(session_id.clone());
-                                            let _ =
-                                                self.store.set_session_id(self.run_id, session_id);
-                                        }
-                                        if let Some(effective_model) = model
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|m| !m.is_empty())
-                                        {
-                                            let _ = self.store.set_run_routing_model_if_missing(
-                                                self.run_id,
-                                                effective_model,
-                                            );
-                                        }
-                                    }
-                                }
-                                AgentEvent::TextDelta { text } => {
-                                    text_buf.push_str(text);
-                                }
-                                AgentEvent::Usage {
-                                    input_tokens,
-                                    output_tokens,
-                                    cache_read_tokens,
-                                    cache_write_tokens,
-                                    cumulative,
-                                } => {
-                                    let tokens = [
-                                        *input_tokens,
-                                        *output_tokens,
-                                        *cache_read_tokens,
-                                        *cache_write_tokens,
-                                    ];
-                                    let mut recorded = self.store.record_usage(
-                                        self.run_id,
-                                        Some(&usage_source),
-                                        tokens,
-                                    );
-                                    if recorded.is_ok()
-                                        && crate::role_id_for_name(role) != "watchdog"
-                                    {
-                                        let used = (!cumulative).then(|| tokens.iter().sum());
-                                        recorded = self.store.set_context_used(self.run_id, used);
-                                    }
-                                    if let Err(err) = recorded {
-                                        store_error = Some(err);
-                                        return;
-                                    }
-                                }
-                                AgentEvent::Completed { summary } => {
-                                    if summary.is_some() {
-                                        final_summary = summary.clone();
-                                    }
-                                }
-                                AgentEvent::Failed { message } => {
-                                    failure_message = Some(message.clone());
-                                }
-                                AgentEvent::ToolResult {
-                                    name,
-                                    output,
-                                    is_error,
-                                } => work.note(name, output, *is_error),
-                                AgentEvent::ToolCall { name, input } => {
-                                    work.called(name, input, &active_request.working_dir);
-                                }
-                                AgentEvent::Thinking { .. }
-                                | AgentEvent::Notice { .. }
-                                | AgentEvent::Unknown => {}
-                            }
-                        }
-
-                        (self.on_progress)(RunProgress::Agent {
-                            role: role.to_owned(),
-                            event,
-                        });
                     },
                 );
+                if let Some(aside) = aside.as_deref_mut() {
+                    aside.end_line().into_iter().for_each(&mut take);
+                }
 
                 if let Some(err) = store_error {
                     return Err(err.into());
@@ -1713,13 +1714,19 @@ enum Did {
     Edit,
 }
 
-/// A question of Dingo to an agent that has just answered the user. The chat shows nothing of it,
-/// until the user writes: then their message is part of this turn, and so is all that follows.
+/// A question of Dingo to an agent that has just answered the user. The chat shows what the agent
+/// does, should it use a tool after all, but not what it says, and no failure. When the user
+/// writes meanwhile, their message is part of this turn, and so is everything after it.
 struct Aside {
     /// The last event before the question.
     after_seq: i64,
     /// Everything the agent said.
     said: String,
+    /// The line it is writing. Text comes in pieces, and only a whole line tells what it is.
+    line: String,
+    /// That line began after the user had written.
+    line_is_open: bool,
+    /// The user has written.
     open: Arc<AtomicBool>,
     /// Ends the agent: the user stopped the run, or it takes too long to answer.
     stop: Arc<AtomicBool>,
@@ -1758,6 +1765,8 @@ impl Aside {
         Self {
             after_seq,
             said: String::new(),
+            line: String::new(),
+            line_is_open: false,
             open,
             stop,
             done,
@@ -1768,30 +1777,71 @@ impl Aside {
         self.open.load(Ordering::Relaxed)
     }
 
-    /// Whether the chat shows `event`. What the question costs always counts.
-    fn shows(&mut self, event: &AgentEvent, store: &SqliteStore, run_id: &str) -> bool {
-        if matches!(event, AgentEvent::Usage { .. }) {
-            return true;
-        }
-        let works = matches!(event, AgentEvent::ToolCall { name, .. } if !is_talk(name));
-        if works || store.user_wrote_after(run_id, self.after_seq) {
+    /// What the chat gets of `event`. What the question costs always counts.
+    fn pass(&mut self, event: AgentEvent, store: &SqliteStore, run_id: &str) -> Vec<AgentEvent> {
+        if store.user_wrote_after(run_id, self.after_seq) {
             self.open.store(true, Ordering::Relaxed);
         }
-        match event {
-            AgentEvent::Started { .. } => false,
-            AgentEvent::TextDelta { text } => {
-                self.said.push_str(text);
-                self.is_open() && !decided::is_only_an_answer(text)
+        if let AgentEvent::TextDelta { text } = event {
+            return self.hear(&text).into_iter().collect();
+        }
+        if matches!(event, AgentEvent::Notice { .. }) {
+            return vec![event];
+        }
+        // Whatever else comes, the message before it is complete.
+        let mut shown: Vec<AgentEvent> = self.end_line().into_iter().collect();
+        shown.extend(match event {
+            AgentEvent::Started { .. } => None,
+            AgentEvent::Usage { .. } => Some(event),
+            AgentEvent::ToolCall { ref name, .. } | AgentEvent::ToolResult { ref name, .. } => {
+                (self.is_open() || !is_talk(name)).then_some(event)
             }
             AgentEvent::Completed { summary } => {
-                let summary = summary.as_deref().unwrap_or_default();
+                let summary = summary.unwrap_or_default();
                 if self.said.trim().is_empty() {
-                    self.said.push_str(summary);
+                    self.said.push_str(&summary);
                 }
-                self.is_open() && !decided::is_only_an_answer(summary)
+                let summary = decided::without_answers(&summary).trim().to_owned();
+                let summary = Some(summary).filter(|text| !text.is_empty());
+                self.is_open().then_some(AgentEvent::Completed { summary })
             }
-            _ => self.is_open(),
+            _ => self.is_open().then_some(event),
+        });
+        shown
+    }
+
+    fn hear(&mut self, text: &str) -> Option<AgentEvent> {
+        let mut shown = String::new();
+        for piece in text.split_inclusive('\n') {
+            if self.line.is_empty() {
+                self.line_is_open = self.is_open();
+            }
+            self.said.push_str(piece);
+            self.line.push_str(piece);
+            if piece.ends_with('\n') {
+                shown.push_str(&self.take_line());
+            }
         }
+        (!shown.is_empty()).then_some(AgentEvent::TextDelta { text: shown })
+    }
+
+    /// The finished line, if the user may read it.
+    fn take_line(&mut self) -> String {
+        let line = std::mem::take(&mut self.line);
+        if self.line_is_open {
+            decided::without_answers(&line)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Ends the message, also when its last line has no end.
+    fn end_line(&mut self) -> Option<AgentEvent> {
+        if !self.said.is_empty() && !self.said.ends_with('\n') {
+            self.said.push('\n');
+        }
+        let text = self.take_line();
+        (!text.is_empty()).then_some(AgentEvent::TextDelta { text })
     }
 }
 
@@ -9533,6 +9583,120 @@ EOF
         assert_eq!(run.summary.as_deref(), Some("Done"));
         let events = store.list_events(&run.id).unwrap();
         assert!(!format!("{events:?}").contains("overloaded"));
+    }
+
+    /// Runs a turn that edits a file and says "Done", and then `answer` to the question.
+    fn answer_the_question(
+        answer: impl Fn(&dyn Fn(), &mut dyn FnMut(AgentEvent)) -> Result<(), AdapterError>,
+    ) -> (RunRecord, String, Vec<String>) {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (data, work) = (TempDirGuard::new("dingo-decided-data"), repo_dir());
+        let alpha = Played::new(|call, dir, emit| {
+            if call > 0 {
+                // As the CLIs do that take a message while they work.
+                let run = crate::tools::current_run_context().unwrap().run_id;
+                let user_writes = || {
+                    let text = says("Use Letter");
+                    store.append_event(&run, 0, "user", &text).unwrap();
+                };
+                return answer(&user_writes, emit);
+            }
+            emit(calls("Edit", serde_json::json!({"file_path":"a.txt"})));
+            fs::write(dir.join("a.txt"), "changed")?;
+            emit(says("Done"));
+            emit(done());
+            Ok(())
+        });
+        let options = alpha_options(&data, &work, ProviderId::CLAUDE);
+        let run = execute_run(&store, &alpha, None, &options, &mut |_| {}).unwrap();
+        assert_eq!(alpha.sent.borrow().len(), 2, "it is asked once");
+        let events = format!("{:?}", store.list_events(&run.id).unwrap());
+        let decided = decided_of(&store, &run.id);
+        (run, events, decided)
+    }
+
+    #[test]
+    fn a_tool_that_fails_during_the_question_leaves_the_turn_as_it_was() {
+        let result = |is_error: bool| AgentEvent::ToolResult {
+            name: "Bash".to_owned(),
+            output: "permission denied by user for 'bash'".to_owned(),
+            is_error,
+        };
+        let failed = || AgentEvent::Failed {
+            message: "overloaded".to_owned(),
+        };
+        let bash = || calls("Bash", serde_json::json!({"command":"git push"}));
+        for ends_well in [true, false] {
+            let (run, events, decided) = answer_the_question(|_, emit| {
+                emit(says("DECIDED: Reports use A4\n"));
+                emit(bash());
+                emit(result(true));
+                emit(says("I could not push."));
+                emit(failed());
+                if ends_well {
+                    return Ok(());
+                }
+                Err(AdapterError::ExecutionFailed("overloaded".to_owned()))
+            });
+            assert_eq!((run.status, run.error), (RunStatus::Completed, None));
+            assert_eq!(run.summary.as_deref(), Some("Done"));
+            // What it did is no secret, unlike what it said.
+            assert!(events.contains("git push"), "{events}");
+            assert!(!events.contains("could not push") && !events.contains("overloaded"));
+            assert_eq!(decided, ["Reports use A4"]);
+        }
+    }
+
+    #[test]
+    fn a_line_that_comes_in_pieces_stays_out_of_sight_as_a_whole() {
+        let decided = "Reports use A4 paper in every country, also where another size is common";
+        let line = format!("DECIDED: {decided} | WHY: All others do | INSTEAD: Use Letter");
+        // Where the user writes: before the line, within it, after it.
+        for writes_at in 0..=3 {
+            for ends in ["\n", ""] {
+                let (run, events, listed) = answer_the_question(|user_writes, emit| {
+                    for (at, piece) in [&line[..30], &line[30..90], &line[90..]].iter().enumerate()
+                    {
+                        if writes_at == at {
+                            user_writes();
+                        }
+                        emit(says(piece));
+                    }
+                    if writes_at == 3 {
+                        user_writes();
+                    }
+                    if ends.is_empty() {
+                        // Another message begins without a line break.
+                        emit(usage([1, 1, 1, 1], false));
+                    } else {
+                        emit(says(ends));
+                    }
+                    emit(says("Reports use "));
+                    emit(says("Letter now."));
+                    emit(AgentEvent::Completed {
+                        summary: Some(format!("{line}\nReports use Letter now.")),
+                    });
+                    Ok(())
+                });
+                let case = format!("{writes_at} {ends:?}: {events}");
+                assert_eq!(run.summary.as_deref(), Some("Reports use Letter now."));
+                assert!(events.contains("Reports use Letter now."), "{case}");
+                for part in ["DECIDED", "WHY", "INSTEAD", "country"] {
+                    assert!(!events.contains(part), "{part} {case}");
+                }
+                assert_eq!(listed, [decided], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_user_has_written_is_the_failure_of_the_turn() {
+        let (run, _, _) = answer_the_question(|user_writes, emit| {
+            user_writes();
+            emit(says("I look"));
+            Err(AdapterError::ExecutionFailed("broken".to_owned()))
+        });
+        assert_eq!(run.status, RunStatus::Failed);
     }
 
     #[test]

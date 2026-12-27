@@ -141,10 +141,13 @@ pub(crate) fn without_decisions(answer: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// Whether `text` only answers Dingo's question and says nothing to the user.
-pub(crate) fn is_only_an_answer(text: &str) -> bool {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    lines.all(|line| form_line().is_match(line) || is_nothing(line))
+/// `text` without the lines that answer Dingo's question, which say nothing to the user.
+pub(crate) fn without_answers(text: &str) -> String {
+    // A line of a code block or a rule has no letters either, and belongs to the answer.
+    let says_none = |line: &str| line.contains(char::is_alphanumeric) && is_nothing(line);
+    let lines = text.split_inclusive('\n');
+    let lines = lines.filter(|line| !form_line().is_match(line.trim_end()) && !says_none(line));
+    lines.collect()
 }
 
 fn on_the_list(known: &[(i64, String)]) -> String {
@@ -502,6 +505,14 @@ mod tests {
         }
         let json = r#"{"verdict":"APPROVE","decisions":["No bin",{"decided":"A4","instead":"Letter"},7,{}]}"#;
         assert_eq!(Decided::read(json).len(), 2);
+    }
+
+    #[test]
+    fn only_the_answer_to_the_question_is_taken_out() {
+        let reply = "It is done.\n\n```\nlet a = 1;\n```\n---\n- None of them is left\n";
+        assert_eq!(without_answers(reply), reply);
+        let mixed = format!("NONE\n**None.**\n- DECIDED: x | WHY: y\n{reply}");
+        assert_eq!(without_answers(&mixed), reply);
     }
 
     #[test]
