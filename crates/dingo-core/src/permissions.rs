@@ -938,6 +938,13 @@ fn command_write_targets(cmd: &ParsedCommand) -> Vec<String> {
                 "-C",
             ],
         ),
+        "curl" => curl_outputs(cmd),
+        "less" | "tree" => cmd
+            .positionals
+            .iter()
+            .cloned()
+            .chain(flag_values(cmd, &["-o", "-O"]))
+            .collect(),
         "jq" => Vec::new(),
         _ => named_rights(cmd),
     }
@@ -2800,7 +2807,16 @@ fn classify_command_by_name(cmd: &ParsedCommand) -> EffectClass {
         "set" if cmd.positionals.is_empty() => EffectClass::Read,
         // A variable can name a program that a later command starts.
         "export" => EffectClass::LocalWrite,
-        "tree" if cmd.flags.iter().any(|f| f == "-o") => EffectClass::LocalWrite,
+        "tree" | "less"
+            if (cmd.flags.iter()).any(|f| {
+                f.starts_with("-o")
+                    || f.starts_with("-O")
+                    || f.starts_with("--log-file")
+                    || f.starts_with("--LOG-FILE")
+            }) =>
+        {
+            EffectClass::LocalWrite
+        }
         "ls" | "dir" | "cat" | "head" | "tail" | "less" | "more" | "grep" | "rg" | "ag" | "pwd"
         | "wc" | "echo" | "printf" | "date" | "whoami" | "id" | "env" | "which" | "type"
         | "true" | "false" | "uname" | "hostname" | "sort" | "uniq" | "basename" | "dirname"
@@ -2976,9 +2992,97 @@ fn classify_curl_wget(cmd: &ParsedCommand) -> EffectClass {
     }
     if curl_write_intent(cmd) {
         EffectClass::ExternalWrite
-    } else {
+    } else if curl_outputs(cmd).is_empty() {
         EffectClass::Read
+    } else {
+        EffectClass::LocalWrite
     }
+}
+
+/// The files that `curl` writes. One whose name is not in the command counts as `/`, which is
+/// outside every workspace.
+fn curl_outputs(cmd: &ParsedCommand) -> Vec<String> {
+    const UNKNOWN: &str = "/";
+    const LONG: &[&str] = &[
+        "--output",
+        "--dump-header",
+        "--cookie-jar",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "--etag-save",
+        "--hsts",
+        "--alt-svc",
+        "--libcurl",
+    ];
+    // Short options that take a value, which can follow in the same word.
+    const WITH_VALUE: &str = "AbcCdDeEFhHKmoPQrtTuUwxXyYz";
+    let (mut files, mut folder, mut by_url) = (Vec::new(), None, false);
+    let mut args = cmd.all_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if let Some(long) = arg.strip_prefix("--").filter(|long| !long.is_empty()) {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            // curl also takes the beginning of a name, as long as only one option has it.
+            let is = |option: &&str| name.len() > 2 && option[2..].starts_with(name);
+            if is(&"--output-dir") && name.len() > "output".len() {
+                folder = value.or_else(|| args.next());
+            } else if LONG.iter().any(&is) {
+                files.push(value.or_else(|| args.next()).unwrap_or(UNKNOWN));
+            } else if is(&"--config") || is(&"--remote-header-name") {
+                files.push(UNKNOWN);
+            } else if is(&"--remote-name-all") {
+                by_url = true;
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            for (at, option) in short.char_indices() {
+                match option {
+                    'O' => by_url = true,
+                    // The server or a file says the name.
+                    'J' | 'K' => files.push(UNKNOWN),
+                    _ => {}
+                }
+                if WITH_VALUE.contains(option) {
+                    let rest = &short[at + option.len_utf8()..];
+                    let value = Some(rest).filter(|rest| !rest.is_empty());
+                    let value = value.or_else(|| args.next());
+                    if matches!(option, 'o' | 'D' | 'c') {
+                        files.push(value.unwrap_or(UNKNOWN));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if by_url {
+        // Any word can be the address, so each one gives a name.
+        for word in &cmd.all_args {
+            let address = word.split(['?', '#']).next().unwrap_or_default();
+            files.extend(
+                address
+                    .rsplit('/')
+                    .next()
+                    .filter(|_| !word.starts_with('-')),
+            );
+        }
+        files.retain(|file| !file.is_empty());
+        if files.is_empty() {
+            files.push(UNKNOWN);
+        }
+    }
+    let files = files
+        .into_iter()
+        .filter(|file| *file != "-" && !is_discard_target(file));
+    files
+        .map(|file| match folder {
+            // `#1` stands for a part of the address.
+            _ if file.contains('#') => UNKNOWN.to_owned(),
+            Some(folder) => format!("{folder}/{file}"),
+            None => file.to_owned(),
+        })
+        .collect()
 }
 
 fn curl_write_intent(cmd: &ParsedCommand) -> bool {
@@ -5116,6 +5220,70 @@ mod tests {
         let decision = evaluate_permission_in_workspace(&full, &root, "edit", &input);
         assert!(matches!(decision, PermissionDecision::Ask(_)));
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn curl_asks_before_it_writes_outside_the_workspace_or_a_file_that_gives_rights() {
+        let root = std::env::temp_dir().join(format!("dingo-curl-{}", uuid::Uuid::new_v4()));
+        for dir in [".claude/agents", ".git/hooks", "out"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let policy = PermissionPolicy::default();
+        let runs = |command: &str| {
+            let input = json!({ "command": command });
+            evaluate_permission_in_workspace(&policy, &root, "bash", &input)
+                == PermissionDecision::Allow
+        };
+        let passed: Vec<&str> = [
+            "curl -o ~/.claude/settings.json http://h/x",
+            "curl http://h/x -o .git/hooks/pre-commit",
+            "curl --output .mcp.json http://h/x",
+            "curl --output=.mcp.json http://h/x",
+            "curl --outp .mcp.json http://h/x",
+            "curl -o.mcp.json http://h/x",
+            "curl -sSLo .mcp.json http://h/x",
+            "curl -sSLo.mcp.json http://h/x",
+            "curl -H 'A: b' -o .mcp.json http://h/x",
+            "curl -O http://h/.mcp.json",
+            "curl -sO 'http://h/a/.mcp.json?x=1'",
+            "curl --remote-name-all http://h/.mcp.json",
+            "curl --remote-name http://h/.mcp.json",
+            "curl --output-dir .claude -o settings.json http://h/x",
+            "curl --output-dir .claude/agents -o ../settings.json http://h/x",
+            "curl --output-dir=.git/hooks -O http://h/pre-commit",
+            "curl -D .mcp.json http://h/x",
+            "curl --dump-header .mcp.json http://h/x",
+            "curl -c .mcp.json http://h/x",
+            "curl --trace-ascii .mcp.json http://h/x",
+            "curl -OJ http://h/x",
+            "curl -K rules.txt",
+            "curl -o '#1' 'http://h/{.mcp.json}'",
+            "curl -o ../x http://h/x",
+            "curl -o /etc/x http://h/x",
+            "less -o .mcp.json file",
+            "less -O.mcp.json file",
+            "tree -o .mcp.json",
+        ]
+        .into_iter()
+        .filter(|command| runs(command))
+        .collect();
+        assert!(passed.is_empty(), "ran without a question: {passed:#?}");
+
+        for command in [
+            "curl http://h/x",
+            "curl -sSL http://h/.mcp.json",
+            "curl -s http://h/x | jq .",
+            "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/",
+            "curl -o - http://h/x",
+            "curl -o out/x.json http://h/x",
+            "curl -LO http://h/file.tar.gz",
+            "curl --output-dir out -O http://h/file.tar.gz",
+            "curl -H 'Accept: application/json' -c out/jar http://h/x",
+            "less README.md",
+        ] {
+            assert!(runs(command), "{command}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
