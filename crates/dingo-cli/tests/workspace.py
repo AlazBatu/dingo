@@ -6140,10 +6140,101 @@ def test_sent_message_has_its_place_at_once():
     assert not problems, problems
 
 
+def test_sent_message_travels_from_the_box():
+    """The message leaves the box in the first frame and lands in its place after about half a second."""
+    # One line per painted frame: what travels, the place it goes to, and the time since the key press.
+    watch = """() => { window.path = null;
+        addEventListener('keydown', e => { if (e.key === 'Enter' && !window.path) { window.path = []; window.t0 = performance.now(); } }, { capture: true });
+        const top = n => n ? Math.round(n.getBoundingClientRect().top * 10) / 10 : null;
+        const seen = new ResizeObserver(() => { if (!window.path) return;
+            path.push({ at: performance.now() - t0, flying: top(document.querySelector('.flight .bubble')),
+                        place: top([...document.querySelectorAll('#timeline .msg-user .bubble')].pop()),
+                        hidden: !!document.querySelector('#timeline .landing') }); });
+        (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
+    saved, problems = [dict(r) for r in runs], []
+    runs[1]["status"] = "verifying"
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+
+        def chat(**context):
+            page = browser.new_page(viewport={"width": 1360, "height": 760}, **context)
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+            page.route("**/*", respond)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.wait_for_timeout(300)
+            return page, page.locator("#main-input"), page.locator("#timeline .msg-user", has=page.locator(".msg-wait"))
+
+        page, box, sent = chat()
+        page.evaluate(watch)
+        start = box.bounding_box()["y"]
+        box.fill("The first one")
+        box.press("Enter")
+        page.wait_for_timeout(900)
+        path = page.evaluate("path")
+        flight = [f for f in path if f["flying"] is not None]
+        assert path[0]["flying"] is not None and start - 80 <= path[0]["flying"] <= start + 5, (start, path[0])
+        tops = [f["flying"] for f in flight]
+        assert tops == sorted(tops, reverse=True), tops
+        assert abs(tops[-1] - flight[-1]["place"]) <= 2, flight[-1]
+        assert 380 <= flight[-1]["at"] <= 650, flight[-1]
+        # The place is taken once and nothing in the chat moves meanwhile. There is always one of the two to see.
+        places = {f["place"] for f in path}
+        assert max(places) - min(places) <= 1, places
+        assert all((f["flying"] is not None) == f["hidden"] for f in path)
+
+        # A second message does not wait for the first, and typing goes on at once.
+        for text in ("two", "three"):
+            box.press_sequentially(text)
+            box.press("Enter")
+        box.press_sequentially("more")
+        assert page.locator(".flight").count() == 2
+        expect(box).to_have_value("more")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent).to_have_count(3)
+        box.fill("")
+
+        # Somebody who reads further up goes to the end, where the message is.
+        page.evaluate("document.getElementById('chat-scroll').scrollTop = 0")
+        expect(page.locator("#jump-latest-btn")).to_be_visible()
+        box.fill("From above")
+        box.press("Enter")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent.last).to_be_in_viewport(ratio=1)
+        expect(page.locator("#jump-latest-btn")).to_be_hidden()
+
+        # A tall question under the chat does not hide it.
+        page.evaluate("""() => { const tall = document.getElementById('run-files'); tall.style.paddingBottom = '700px'; }""")
+        box.fill("Above a question")
+        box.press("Enter")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(sent.last).to_be_in_viewport(ratio=1)
+
+        # A window in the background has no frames to travel in.
+        page.evaluate("Object.defineProperty(document, 'hidden', { get: () => true, configurable: true })")
+        box.fill("Unseen")
+        box.press("Enter")
+        assert page.locator(".flight, .landing").count() == 0
+        expect(sent).to_have_count(6)
+        page.close()
+
+        page, box, sent = chat(reduced_motion="reduce")
+        box.fill("Without motion")
+        box.press("Enter")
+        assert page.locator(".flight, .landing").count() == 0
+        expect(sent).to_be_in_viewport(ratio=1)
+        browser.close()
+    runs[:] = saved
+    posts.clear()
+    assert not problems, problems
+
+
 if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
     test_diff_notes()
     test_chat_stays_at_the_end()
     test_sent_message_has_its_place_at_once()
+    test_sent_message_travels_from_the_box()
     test_workspace()
