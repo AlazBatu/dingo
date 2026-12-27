@@ -32,6 +32,8 @@ pub struct Left {
     pub tiny: u64,
     /// A single word that also stands where no rule names it.
     pub unnamed: u64,
+    /// A first or last name alone, far from the whole one, or an ordinary word that is also a name.
+    pub alone: u64,
 }
 
 /// What happened. Files are named as in the masked folder.
@@ -55,6 +57,8 @@ pub struct Report {
     pub replaced: BTreeMap<String, u64>,
     /// Values in another spelling than their first, such as `Kişi_014v2`.
     pub other_spelling: u64,
+    /// Names that fit several values, and so have a pseudonym that belongs to none of them.
+    pub unclear: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
     /// How many pseudonyms were turned back.
@@ -100,7 +104,8 @@ fn mask_with(
     check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
     let mut masker = Masker::new(vault);
-    for file in &walk.files {
+    for (number, file) in walk.files.iter().enumerate() {
+        masker.start_file(number);
         // What refuses the file refuses it again below.
         if let Ok(bytes) = fs::read(&file.path) {
             let _ = turn_file(
@@ -122,7 +127,8 @@ fn mask_with(
         let (shown, _) = look_at_name(&mut search, masker.vault, &parts);
         report.left_out.push(shown);
     }
-    for file in &walk.files {
+    for (number, file) in walk.files.iter().enumerate() {
+        masker.start_file(number);
         let parts = turned_parts(&mut masker, &file.parts);
         let (shown, in_name) = look_at_name(&mut search, masker.vault, &parts);
         masker.counts = Default::default();
@@ -149,6 +155,7 @@ fn mask_with(
                 inside: seen.inside,
                 tiny: seen.tiny,
                 unnamed: seen.unnamed,
+                alone: seen.alone,
             });
         }
         report.written += 1;
@@ -162,6 +169,7 @@ fn mask_with(
         for (label, count) in std::mem::take(&mut masker.counts.replaced) {
             *report.replaced.entry(label).or_default() += count;
         }
+        report.unclear += masker.counts.unclear;
         report.other_spelling += masker.counts.other_spelling;
         report.not_numbers += masker.counts.not_numbers;
     }

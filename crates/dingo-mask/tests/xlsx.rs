@@ -105,7 +105,7 @@ fn workbook() -> Parts {
     add(
         "docProps/custom.xml",
         format!(
-            "{HEAD}<Properties xmlns:vt=\"vt\"><property fmtid=\"{{D5}}\" pid=\"2\" name=\"Onaylayan Oya\">\
+            "{HEAD}<Properties xmlns:vt=\"vt\"><property fmtid=\"{{D5}}\" pid=\"2\" name=\"Onaylayan Olcay\">\
              <vt:lpwstr>Özel Özge</vt:lpwstr></property></Properties>"
         ),
     );
@@ -312,7 +312,7 @@ fn workbook() -> Parts {
 
 /// One word of every name above, and the hidden numbers.
 const REAL: &str = "Hale Tunç Örnek Tarım Ayşe Yılmaz İpek Işık Kaan Uslu Selim Rana Berna \
-    Yavuz Asuman Adnan Serpil Tülay Metin Şahin Oya Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
+    Yavuz Asuman Adnan Serpil Tülay Metin Şahin Olcay Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
     Dağıtım Yok Fikret Taner Sabiha Sönmez Sami Kenan İlhan Seda Leyla Kerim Gülay Ülkü Alper emre \
     sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Engin Demet Zerrin Vural Temel Teoman Refik Bora Dagitim Gonca \
     Esra Yasin Özlem Kadir Vedat Aliye Ömer Tolga 1234.5 45678 98765 31415 7.0000000000000007E-2 \
@@ -509,6 +509,29 @@ fn a_formula_with_other_capitals_points_to_the_same_name() {
         sheet.contains(&format!("INDEX('{tab}'!A:A,2)")),
         "{tab}: {sheet}"
     );
+}
+
+#[test]
+fn the_row_of_a_note_says_whose_last_name_it_has() {
+    let desk = Desk::new(RULES);
+    let mut parts = workbook();
+    let strings = parts.get_mut("xl/sharedStrings.xml").unwrap();
+    let note = "<r><t xml:space=\"preserve\">Ayşe Yıl</t></r><r><rPr><i/></rPr><t>maz'ın siparişi, 0532 123 45 67</t></r>";
+    assert!(strings.contains(note));
+    *strings = strings
+        .replace(note, "<t>Yılmaz Hanım'ın siparişi</t>")
+        // Somebody else with the same last name, in another row.
+        .replace("<t>İpek Işık</t>", "<t>İpek Yılmaz</t>");
+    desk.write("real/a.xlsx", pack(&parts));
+    desk.mask();
+    let masked = unpack(&desk.read("masked/a.xlsx"));
+    let strings = &masked["xl/sharedStrings.xml"];
+    let start = strings
+        .find("<b/></rPr><t xml:space=\"preserve\">Kişi_")
+        .unwrap();
+    let digits = &strings[start..][strings[start..].find("Kişi_").unwrap() + "Kişi_".len()..][..3];
+    let wanted = format!("<t>KişiSoyad_{digits} Hanım'ın siparişi</t>");
+    assert!(strings.contains(&wanted), "{wanted}: {strings}");
 }
 
 #[test]

@@ -261,3 +261,428 @@ fn a_vault_of_the_first_version_opens_and_its_copies_come_back() {
     desk.unmask();
     assert_eq!(desk.text("back/a.csv"), real);
 }
+
+/// Masks `text` beside a table and gives what became of it.
+fn masked(table: &str, text: &str) -> (Desk, String, String) {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", table);
+    desk.write("real/b.txt", text);
+    let said = desk.mask();
+    let masked = desk.text("masked/b.txt");
+    assert_back(&desk);
+    (desk, masked, said)
+}
+
+/// The pseudonym in each row of the first column.
+fn rows(desk: &Desk) -> Vec<String> {
+    let table = desk.text("masked/a.csv");
+    let rows = table.lines().skip(1);
+    rows.map(|row| row.split(';').next().unwrap().to_owned())
+        .collect()
+}
+
+fn digits(pseudonym: &str) -> &str {
+    who(pseudonym).split_once('_').unwrap().1
+}
+
+#[test]
+fn a_company_is_known_without_its_ending_and_with_another_spelling_of_it() {
+    let table = "Müşteri\nÖrnek Gıda San. ve Tic. A.Ş.\n";
+    let short = [
+        "Örnek Gıda'ya",
+        "ÖRNEK GIDA",
+        "ÖrnekGıda",
+        "Örnek Gıdanın",
+        "(Örnek_Gıda)",
+        "ornekgida",
+    ];
+    let whole = [
+        "ORNEK GIDA SAN.TIC.AS",
+        "Örnek Gıda Sanayi ve Ticaret Anonim Şirketi",
+        "Örnek Gıda A.Ş.'nin",
+        "Örnek Gıda SAN VE TİC AŞ",
+        "ÖRNEK GIDA SANAYİ TİCARET A.Ş",
+        "Örnek Gıda AŞ'ye",
+    ];
+    let text = short
+        .iter()
+        .chain(&whole)
+        .map(|name| format!("Bugün {name} geldi."));
+    let (desk, masked, _) = masked(table, &text.collect::<Vec<_>>().join("\n\n"));
+    let company = rows(&desk).remove(0);
+    let names = pseudonyms(&masked);
+    assert_eq!(names.len(), short.len() + whole.len(), "{masked}");
+    for name in &names[..short.len()] {
+        assert_eq!(
+            who(name),
+            format!("FirmaKısa_{}", digits(&company)),
+            "{masked}"
+        );
+    }
+    for name in &names[short.len()..] {
+        assert_eq!(who(name), company, "{masked}");
+    }
+    assert!(
+        masked.contains("'ya geldi.") && masked.contains("'nin geldi."),
+        "{masked}"
+    );
+}
+
+#[test]
+fn the_same_company_in_two_tables_is_one() {
+    let table = "Müşteri\nÖrnek Gıda\nORNEK GIDA SAN.TIC.AS\nÖrnek Gıda San. ve Tic. A.Ş.\n\
+                 Örnek Gıda Anonim Şirketi\nBaşka Gıda A.Ş.\nBaşka Gıda Ltd. Şti.\nBaşka Gıda\n";
+    let (desk, _, _) = masked(table, "yok");
+    let rows = rows(&desk);
+    for row in &rows[1..4] {
+        assert_eq!(digits(row), digits(&rows[0]), "{rows:?}");
+    }
+    assert!(
+        rows[0].starts_with("FirmaKısa_") && rows[1].starts_with("Firma_"),
+        "{rows:?}"
+    );
+    // Two companies, and a name that both have.
+    let all: std::collections::BTreeSet<_> = rows[4..].iter().map(|row| digits(row)).collect();
+    assert_eq!(all.len(), 3, "{rows:?}");
+    assert!(rows[6].starts_with("BelirsizFirma_"), "{rows:?}");
+}
+
+#[test]
+fn a_person_is_known_with_the_last_name_first_and_with_initials() {
+    let table = "Yetkili\nAyşe Yılmaz\nMehmet Can Öztürk\n";
+    let whole = [
+        "Yılmaz Ayşe",
+        "YILMAZ, Ayşe",
+        "YILMAZ Ayşe'nin",
+        "yilmaz ayse",
+        "Sn. Ayşe Yılmaz",
+    ];
+    let short = [
+        "A. Yılmaz",
+        "A.Yılmaz'ın",
+        "A YILMAZ",
+        "Yılmaz A.",
+        "YILMAZ, A.",
+        "a.yilmaz",
+    ];
+    let other = [
+        "Mehmet Öztürk",
+        "M. C. Öztürk",
+        "M. Can Öztürk",
+        "Mehmet C. Öztürk",
+        "M. Öztürk",
+    ];
+    let text = [&whole[..], &short, &other].concat();
+    let text: Vec<_> = text
+        .iter()
+        .map(|name| format!("Bugün {name} geldi."))
+        .collect();
+    let (desk, masked, _) = masked(table, &text.join("\n\n"));
+    let rows = rows(&desk);
+    let names = pseudonyms(&masked);
+    assert_eq!(names.len(), text.len(), "{masked}");
+    let (whole, rest) = names.split_at(whole.len());
+    let (short, other) = rest.split_at(short.len());
+    for name in whole {
+        assert_eq!(who(name), rows[0], "{masked}");
+    }
+    for name in short {
+        assert_eq!(
+            who(name),
+            format!("KişiKısa_{}", digits(&rows[0])),
+            "{masked}"
+        );
+    }
+    for name in other {
+        assert_eq!(
+            who(name),
+            format!("KişiKısa_{}", digits(&rows[1])),
+            "{masked}"
+        );
+    }
+}
+
+#[test]
+fn what_only_looks_like_a_short_form_stays() {
+    let table = "Yetkili;Müşteri\nAyşe Yılmaz;Örnek Gıda A.Ş.\nOkan Deniz;Kaya Yapı A.Ş.\n";
+    let text = "Yılmaza dedi ki, bu a yılmaz bir iştir. O deniz çok derin.\n\
+                Ahmet. Yılmaz A Blok. örnek gıda alımı yapı ve örnek gıda.\n\
+                kaya yapı malzemesi";
+    let (_, masked, said) = masked(table, text);
+    assert_eq!(pseudonyms(&masked), [""; 0], "{masked}");
+    assert!(
+        said.contains("b.txt: ") && said.contains("one name alone, or an ordinary word"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_name_that_two_have_is_hidden_and_belongs_to_neither() {
+    let table =
+        "Yetkili;Müşteri\nElif Karataş;Örnek Gıda A.Ş.\nEmre Karataş;Örnek Gıda Ltd. Şti.\n";
+    let text = "E. Karataş geldi.\n\nÖrnek Gıda aradı.\n\nE. KARATAŞ gitti.\n\n\
+                Örnek Gıda Ltd. ve Örnek Gıda A.Ş. ayrı.\n\nEl. Karataş";
+    let (desk, masked, said) = masked(table, text);
+    let names = pseudonyms(&masked);
+    let table = desk.text("masked/a.csv");
+    let known: Vec<_> = pseudonyms(&table).into_iter().map(digits).collect();
+    assert!(
+        names[0].starts_with("BelirsizKişi_") && names[1].starts_with("BelirsizFirma_"),
+        "{masked}"
+    );
+    assert_eq!(who(names[0]), who(names[2]), "{masked}");
+    assert!(
+        !known.contains(&digits(names[0])) && !known.contains(&digits(names[1])),
+        "{masked}"
+    );
+    assert_eq!(
+        [digits(names[3]), digits(names[4])],
+        [known[3], known[1]],
+        "{masked}"
+    );
+    assert!(said.contains("fit several people or companies: "), "{said}");
+}
+
+#[test]
+fn one_name_alone_is_hidden_near_the_whole_one_and_counted_elsewhere() {
+    let desk = Desk::new(RULES);
+    let people = "Yetkili;Not\nElif Karataş;Elif aradı, Karataş Hanım'ın notu\n\
+                  Emre Karataş;Karataş ödedi\nAyşe Yılmaz;\n";
+    desk.write("real/a.csv", people);
+    // The nearest whole name says who it is.
+    desk.write(
+        "real/b.txt",
+        "Elif Karataş geldi. Karataş'a sorduk, Elif biliyor.\n\n\
+         Emre Karataş gitti. Karataş dönecek.\n\nKarataş kim?",
+    );
+    desk.write("real/c.txt", "Karataş aradı, Ayşe de; elif yok.");
+    desk.write("real/d.txt", "Karataş Hanım aradı. Sn. Yılmaz da.");
+    desk.write("real/e.txt", "Ayşe Yılmaz ve Ayşe Kaya");
+    let said = desk.mask();
+    let table = desk.text("masked/a.csv");
+    let rows: Vec<Vec<_>> = table.lines().map(pseudonyms).collect();
+    let (elif, emre) = (digits(rows[1][0]), digits(rows[2][0]));
+    assert_eq!(who(rows[1][1]), format!("KişiAd_{elif}"), "{table}");
+    assert_eq!(who(rows[1][2]), format!("KişiSoyad_{elif}"), "{table}");
+    assert_eq!(who(rows[2][1]), format!("KişiSoyad_{emre}"), "{table}");
+    let text = desk.text("masked/b.txt");
+    let names: Vec<_> = pseudonyms(&text).into_iter().map(who).collect();
+    assert_eq!(
+        names[1..3],
+        [format!("KişiSoyad_{elif}"), format!("KişiAd_{elif}")],
+        "{text}"
+    );
+    assert_eq!(names[4], format!("KişiSoyad_{emre}"), "{text}");
+    assert!(names[5].starts_with("BelirsizKişiSoyad_"), "{text}");
+    // Far from any whole name it can be anybody.
+    assert_eq!(desk.text("masked/c.txt"), desk.text("real/c.txt"));
+    assert!(
+        said.contains("  c.txt: 3 one name alone, or an ordinary word\n"),
+        "{said}"
+    );
+    // A title says that it is a person, but not which one.
+    let text = desk.text("masked/d.txt");
+    let names = pseudonyms(&text);
+    assert_eq!(names.len(), 2, "{text}");
+    assert!(
+        names
+            .iter()
+            .all(|name| name.starts_with("BelirsizKişiSoyad_")),
+        "{text}"
+    );
+    let text = desk.text("masked/e.txt");
+    assert!(
+        pseudonyms(&text)[1].starts_with("BelirsizKişiAd_"),
+        "{text}"
+    );
+    assert_back(&desk);
+}
+
+#[test]
+fn a_company_called_like_an_ordinary_word_leaves_the_word_alone() {
+    let table = "Müşteri\nGüven Ltd. Şti.\nHayat A.Ş.\nEge Tic. A.Ş.\nArkas A.Ş.\n";
+    let text = "Karşılıklı güven esastır, hayat güzel. Bugün Güven aradı, Güven'in malı geldi.\n\
+                Güven ltd. ödedi. Arkas ve arkas geldi. Tatilde Ege kıyısındaydık.\n\
+                Hayat devam ediyor.";
+    let (desk, masked, said) = masked(table, text);
+    for kept in [
+        "Karşılıklı güven esastır, hayat güzel.",
+        " Ege kıyısında",
+        "Hayat devam",
+    ] {
+        assert!(masked.contains(kept), "{kept}: {masked}");
+    }
+    let rows = rows(&desk);
+    let names: Vec<_> = pseudonyms(&masked).into_iter().map(digits).collect();
+    let (guven, arkas) = (digits(&rows[0]), digits(&rows[3]));
+    assert_eq!(names, [guven, guven, guven, arkas, arkas], "{masked}");
+    assert!(
+        said.contains("  b.txt: 4 one name alone, or an ordinary word\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_ordinary_word_is_no_name_in_small_letters_or_other_ones() {
+    let table = "Yetkili\nŞen\nGül\nEkim\nKarataş\nCan\nIşık\n";
+    let text =
+        "sen de gel, Senin raporun. 15 Ekim 2026, kara taş kaplama, gül gibi, can sıkıntısı.\n\
+                Şen, Gül, Ekim'in, KARATAŞ, Can, ISIK ve isik, Şen'i.";
+    let (_, masked, said) = masked(table, text);
+    let (words, names) = masked.split_once('\n').unwrap();
+    assert_eq!(words, text.lines().next().unwrap());
+    assert_eq!(pseudonyms(names).len(), 8, "{masked}");
+    assert!(
+        said.contains("  b.txt: 1 inside other words, 5 one name alone, or an ordinary word\n"),
+        "{said}"
+    );
+}
+
+/// Without the search that hides, the last check has to know every form by itself. Wide letters
+/// are such a case: only the check reads them.
+#[test]
+fn the_last_check_knows_the_short_forms() {
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Yetkili;Müşteri\nAyşe Yılmaz;Örnek Gıda San. ve Tic. A.Ş.\n",
+    );
+    let wide = |text: &str| -> String {
+        let wide = |c: char| match c {
+            'a'..='z' | 'A'..='Z' => char::from_u32(c as u32 + 0xfee0).unwrap(),
+            c => c,
+        };
+        text.chars().map(wide).collect()
+    };
+    let names = ["Ornek Gida", "Yilmaz Ayse", "A. Yilmaz", "Yilmaz, A."];
+    for (at, name) in names.iter().enumerate() {
+        desk.write(
+            &format!("real/{at}.txt"),
+            format!("Bugün {} geldi.", wide(name)),
+        );
+    }
+    let said = common::printed(&desk.run(&["mask", "real", "masked"]), 3);
+    assert_eq!(desk.files("masked"), ["a.csv"], "{said}");
+    assert_eq!(
+        said.matches("a real value is left in").count(),
+        names.len(),
+        "{said}"
+    );
+}
+
+/// Words that hid as a name in ordinary Turkish before each of them had a rule.
+#[test]
+fn ordinary_turkish_stays_as_it_is() {
+    let table = "Yetkili;Müşteri\nAli Kara;Destek A.Ş.\nİpek Taş;Güven Ltd. Şti.\n\
+                 Deniz Kaya;Proje A.Ş.\n";
+    let text = "Müşteri desteği iyi, desteğin sürüyor. Ofiste Güvenlik önlemi alındı.\n\n\
+                Kapılar kapalı; kararlı bir ekip. Oranın %1'i. Taşınca değişir.\n\n\
+                Mesajı alıcıya ilet. Bugün Denizli kuru. Deniz kenarında bir depo.\n\n\
+                Proje takvimi hazır, kapalı beyaz kutu.\n\n\
+                Deniz Kaya burada. Ali Kara da.";
+    let (_, masked, _) = masked(table, text);
+    let same = text
+        .rsplit_once("\n\n")
+        .unwrap()
+        .0
+        .replace(" ali kıran", "");
+    assert_eq!(
+        masked
+            .rsplit_once("\n\n")
+            .unwrap()
+            .0
+            .replace(" ali kıran", ""),
+        same
+    );
+}
+
+/// The search that hides and the last check read a text in two ways. Where they do not agree, the
+/// check refuses the file.
+#[test]
+fn the_last_check_agrees_with_the_search_whatever_stands_around_a_form() {
+    let desk = Desk::new(RULES);
+    let table = "Yetkili;Müşteri\nAyşe Nur Yılmaz;Örnek Gıda San. ve Tic. A.Ş.\n\
+                 Can Kaya;Güven Ltd. Şti.\nDeniz Can;Yeni Hayat A.Ş.\nEce Su;Arkas A.Ş.\n";
+    desk.write("real/a.csv", table);
+    let forms = [
+        "Örnek Gıda",
+        "Örnek Gıda Ltd.",
+        "örnek gıda aş",
+        "ORNEKGIDA",
+        "Güven",
+        "güven",
+        "Güven A.Ş.",
+        "Yeni Hayat",
+        "yeni hayat",
+        "Arkas",
+        "arkas",
+        "Yılmaz Ayşe Nur",
+        "Ayşe Yılmaz",
+        "YILMAZ, Ayşe",
+        "A. N. Yılmaz",
+        "A. Yılmaz",
+        "Yılmaz A.",
+        "a.yılmaz",
+        "Ayşe N. Yılmaz",
+        "Kaya Can",
+        "C. Kaya",
+        "Can",
+        "can",
+        "Can Deniz",
+        "Deniz",
+        "Su",
+        "Ece",
+        "Kaya Hanım",
+        "Sn. Can",
+        "E. Su",
+        "Nur",
+    ];
+    let sides = [
+        "",
+        " ",
+        "x",
+        "X",
+        "2",
+        "_",
+        "-",
+        ", ",
+        ". ",
+        "'",
+        "\n",
+        " ve ",
+        " O ",
+        "A. ",
+        " Sayın ",
+        "Kaya ",
+        "lar",
+        "Ayşe",
+        "(",
+        " Hanım",
+        " Ltd. Şti.",
+        "@",
+        "Kişi_014",
+        "\u{ad}",
+    ];
+    let mut text = String::new();
+    for form in forms {
+        for before in sides {
+            for after in sides {
+                text.push_str(&format!("{before}{form}{after}\n\n;\n\n"));
+            }
+        }
+    }
+    for sign in [" ", ". ", ", "] {
+        for one in forms {
+            for other in forms {
+                text.push_str(&format!("{one}{sign}{other}\n\n;\n\n"));
+            }
+        }
+    }
+    desk.write("real/b.txt", text);
+    // Without a whole name in the file.
+    let alone: String = forms.iter().map(|form| format!("{form};\n\n")).collect();
+    desk.write("real/c.txt", alone);
+    desk.mask();
+    assert_eq!(desk.files("masked").len(), 3);
+    assert_back(&desk);
+}

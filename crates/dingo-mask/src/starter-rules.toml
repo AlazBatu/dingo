@@ -10,8 +10,14 @@
 #   "multiply"            numbers times a secret factor; sums, order and ratios stay right
 #   "code"                the agent sees Sayı_442 and writes a formula or a program
 #
-# Kişi_014v2 is Kişi_014 in another spelling, such as AYSE YILMAZ for Ayşe Yılmaz. Tell the agent
-# that both are the same person, and that it must not write such numbers itself.
+# What to tell the agent: the number says who it is.
+#
+#   Kişi_014v2                       Kişi_014 in another spelling: AYSE YILMAZ for Ayşe Yılmaz
+#   KişiAd_014, KişiSoyad_014        only the first name, only the last name
+#   KişiKısa_014, FirmaKısa_271      A. Yılmaz, or a company without A.Ş. or Ltd. Şti.
+#   BelirsizKişi_522                 several people are written like this; it is none of them for sure
+#
+# Such short forms are found for the rules "person" and "company".
 #
 # The first rule that names a column counts.
 
