@@ -32,3 +32,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+# windows-sys has no COM interfaces, and the volume of a device is one. `sysinfo` already brings
+# this version.
+windows = { version = "0.62", default-features = false, features = ["Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }

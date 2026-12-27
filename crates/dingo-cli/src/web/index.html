@@ -22315,13 +22315,13 @@
         var quietSwitch = el('button', 'switch');
         quietSwitch.id = 'dictation-quiet-toggle';
         quietSwitch.type = 'button';
-        quietSwitch.setAttribute('aria-label', 'Mute this Mac while I dictate');
+        quietSwitch.setAttribute('aria-label', 'Mute this computer while I dictate');
         quietSwitch.setAttribute('aria-pressed', String(wantsQuiet()));
         quietSwitch.addEventListener('click', function () {
           try { localStorage.setItem(QUIET_KEY, wantsQuiet() ? '0' : '1'); } catch (_) { /* storage may be unavailable */ }
           quietSwitch.setAttribute('aria-pressed', String(wantsQuiet()));
         });
-        quietInfo.append(el('span', 'settings-row-title', 'Mute this Mac while I dictate'),
+        quietInfo.append(el('span', 'settings-row-title', 'Mute this computer while I dictate'),
           el('span', 'settings-row-desc', 'Keeps music out of your text. The sound comes back when you stop.'));
         quietCtrl.append(quietSwitch);
         quietRow.append(quietInfo, quietCtrl);

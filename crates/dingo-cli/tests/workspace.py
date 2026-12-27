@@ -4547,6 +4547,7 @@ def check_dictation_draft(page, port):
         assert step in timed, timed
     open_settings(page)
     page.click("#settings-nav-voice")
+    expect(page.locator("#settings-voice-host")).to_contain_text("Mute this computer while I dictate")
     page.click("#dictation-times summary")
     expect(page.locator("#dictation-times")).to_contain_text("Microphone open: ")
     page.keyboard.press("Escape")
