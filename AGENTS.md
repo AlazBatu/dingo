@@ -9,6 +9,19 @@ Dingo is a desktop app for macOS, Windows and Linux. **The smallest window is 90
 - Do not report a problem that shows only below 900. Old styles for narrow windows may stay where they are; do not extend them.
 - The website in `website/` is the exception: people do open it on a phone.
 
+## For Everybody, on Three Systems
+
+Dingo is open source. The person who asks for a feature is one of its users, not the only one.
+
+- A feature works on macOS, Windows and Linux. Name what it does on each before you write code.
+- When a system cannot have it, say why in the report and add the missing part to the backlog. "I only have a Mac here" is a reason for not testing, not for leaving it out.
+- The same holds for providers: a feature is Dingo's own and works with every CLI and API model, not with the one you tried.
+- Texts say "this computer", not "this Mac", unless only a Mac can do it.
+
+## Design Before Patch
+
+Before you write code, compare the smallest patch with the design that makes the problem impossible. Keeping existing code is no reason by itself. When you choose the design, delete the old way in the same change. What is kept in two places becomes one first.
+
 ## Installing a Local Release Build (macOS Apple Silicon)
 
 Never overwrite `~/.cargo/bin/dingo` in place with `cp target/release/dingo ~/.cargo/bin/dingo`.
