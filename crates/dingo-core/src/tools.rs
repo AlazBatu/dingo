@@ -4677,7 +4677,7 @@ pub fn tool_schemas() -> Vec<Value> {
                     "role": { "type": "string", "description": "Optional role name (defaults to Hunter)." },
                     "wait": { "type": "boolean", "description": "Wait for child completion and return summary (default true)." },
                     "no_review": { "type": "boolean", "description": "Skip Watchdog review gate for this child run." },
-                    "isolated": { "type": "boolean", "description": "Create a separate dedicated worktree/branch instead of sharing the session worktree (default false)." },
+                    "isolated": { "type": "boolean", "description": "Create a separate dedicated worktree/branch, made from your last commit, instead of sharing the session worktree (default false)." },
                     "model": { "type": "string", "description": CHOSEN_MODEL },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh"], "description": CHOSEN_EFFORT }
                 },
@@ -5568,6 +5568,11 @@ mod tests {
         let copy = dir.0.join("copy");
         let copy_name = copy.to_string_lossy().into_owned();
         git(&["worktree", "add", "-q", "-b", "dingo/lead", &copy_name]);
+        fs::write(copy.join("done.txt"), "done").unwrap();
+        crate::workspace::run_git(&copy, &["add", "."]).unwrap();
+        let who = ["-c", "user.name=t", "-c", "user.email=t@local"];
+        let commit = [&who[..], &["commit", "-qm", "done"]].concat();
+        crate::workspace::run_git(&copy, &commit).unwrap();
         fs::write(copy.join("more.txt"), "more").unwrap();
         store
             .set_worktree("actor-run", &copy, "dingo/lead", "main")
@@ -5576,6 +5581,7 @@ mod tests {
         assert_eq!(hears(json!({})), None);
         let text = hears(json!({"isolated":true})).expect("a copy of its own");
         assert!(text.contains("more.txt"), "{text}");
+        assert!(!text.contains("done.txt"), "it is committed: {text}");
     }
 
     #[test]
