@@ -255,8 +255,12 @@ impl Turn for Masker<'_> {
     }
 
     fn leaks(&self, text: &str) -> bool {
-        let is_word = |span: &Span| text[span.range.clone()].contains(char::is_alphabetic);
-        self.finder.find(text).iter().any(is_word)
+        let is_value = |span: &Span| {
+            let part = &text[span.range.clone()];
+            // `'Sheet2'!B5` is a place, also when a cell holds "Sheet2 B5".
+            part.contains(char::is_alphabetic) && !part.contains('!')
+        };
+        self.finder.find(text).iter().any(is_value)
     }
 }
 

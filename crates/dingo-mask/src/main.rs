@@ -170,6 +170,12 @@ fn show_masked(report: &Report) -> ExitCode {
             println!("  {file}: {place}");
         }
     }
+    if !report.dropped.is_empty() {
+        println!("These copies are without a part that cannot be masked:");
+        for (file, what) in &report.dropped {
+            println!("  {file}: {what}");
+        }
+    }
     if report.free_text > 0 {
         println!(
             "Read the {} text files before you share them: only names that the vault knows are \

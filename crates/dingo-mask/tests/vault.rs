@@ -152,18 +152,18 @@ fn a_killed_run_loses_no_pseudonym_that_is_in_a_file() {
             people(&format!("Ad {file}"), 50),
         );
     }
-    for wait in [5, 15, 30, 60, 90] {
+    for count in [1, 10, 25] {
+        let _ = fs::remove_dir_all(desk.path("masked"));
         let mut child = desk
-            .command(&["mask", "real", "masked", "--overwrite"])
+            .command(&["mask", "real", "masked"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(wait));
+        while desk.files("masked").len() < count {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let _ = child.kill();
         child.wait().unwrap();
-        if !desk.path("masked").exists() {
-            continue;
-        }
         desk.unmask();
         for file in desk.files("back") {
             assert_eq!(

@@ -1,14 +1,704 @@
-use std::collections::BTreeSet;
+//! Workbooks. A name can stand in many places of one: cells, shared strings, formulas and their
+//! results, comments, sheet names, defined names, tables, filters, document properties, pivot
+//! caches, charts and links. Each part is read, only the places with content are changed, and the
+//! rest stays byte for byte. A workbook with a part that is not known here is refused.
 
-use crate::rules::Rules;
+mod data;
+mod formula;
+mod package;
+mod sheet;
+mod xml;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::pseudonym::{LINK, NAME, PERSON, TABLE, VALUE};
+use crate::rules::{header_key, Rules};
 use crate::turn::{Refusal, Turn};
+use formula::Names;
+use package::{Content, Part};
+use sheet::{Cells, Runs, Sheet, Strings};
+use xml::{Edits, Kind, Xml};
+
+/// Things to tell the user about one file.
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    /// Where no rule says what the cells are.
+    pub unruled: BTreeSet<String>,
+    /// What the copy does not have.
+    pub dropped: BTreeSet<String>,
+}
+
+const WORKBOOK: &str = "xl/workbook.xml";
+const STRINGS: &str = "xl/sharedStrings.xml";
+const CUSTOM: &str = "docProps/custom.xml";
 
 pub(crate) fn turn(
-    _turn: &mut dyn Turn,
-    _bytes: &[u8],
-    _path: &str,
-    _rules: &Rules,
-    _unruled: &mut BTreeSet<String>,
+    turn: &mut dyn Turn,
+    bytes: &[u8],
+    path: &str,
+    rules: &Rules,
+    notes: &mut Notes,
 ) -> Result<Vec<u8>, Refusal> {
-    Err(Refusal::new("workbooks are not supported yet"))
+    let mut parts = package::read(bytes)?;
+    if turn.masking() {
+        if let Some(refusal) = parts.iter().find_map(|part| package::refuses(&part.name)) {
+            return Err(refusal);
+        }
+        drop_parts(&mut parts, notes)?;
+    }
+    let changed = Book::read(turn, &parts, path, rules)?.turn(turn, notes)?;
+    for (index, text) in changed {
+        if let Content::Xml { text: old, .. } = &mut parts[index].content {
+            *old = text;
+        }
+    }
+    if turn.masking() {
+        for part in &parts {
+            check(turn, part)?;
+        }
+    }
+    package::write(&parts)
+}
+
+/// Removes parts that only matter for one printer or a preview, and what points to them.
+fn drop_parts(parts: &mut Vec<Part>, notes: &mut Notes) -> Result<(), Refusal> {
+    if !parts.iter().any(|part| package::is_dropped(&part.name)) {
+        return Ok(());
+    }
+    let mut cuts = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let relations = package::relations(parts, &part.name)?;
+        let gone: HashSet<_> = relations
+            .iter()
+            .filter(|relation| relation.part.as_deref().is_some_and(package::is_dropped))
+            .map(|relation| relation.id.as_str())
+            .collect();
+        if gone.is_empty() {
+            continue;
+        }
+        let list = package::relations_name(&part.name);
+        let list = parts.iter().position(|part| part.name == list);
+        cuts.push((index, cut(part, "pageSetup", "id", &gone, false)?));
+        if let Some(list) = list {
+            cuts.push((list, cut(&parts[list], "Relationship", "Id", &gone, true)?));
+        }
+    }
+    // The preview belongs to the package itself, not to a part.
+    if let Some(index) = parts.iter().position(|part| part.name == "_rels/.rels") {
+        let relations = package::relations(parts, "")?;
+        let gone = relations
+            .iter()
+            .filter(|relation| relation.part.as_deref().is_some_and(package::is_dropped));
+        let gone = gone.map(|relation| relation.id.as_str()).collect();
+        cuts.push((
+            index,
+            cut(&parts[index], "Relationship", "Id", &gone, true)?,
+        ));
+    }
+    if let Some(index) = parts
+        .iter()
+        .position(|part| part.name == "[Content_Types].xml")
+    {
+        let gone: Vec<_> = parts
+            .iter()
+            .filter(|part| package::is_dropped(&part.name))
+            .collect();
+        let gone: Vec<_> = gone.iter().map(|part| format!("/{}", part.name)).collect();
+        let gone = gone.iter().map(String::as_str).collect();
+        cuts.push((
+            index,
+            cut(&parts[index], "Override", "PartName", &gone, true)?,
+        ));
+    }
+    for (index, new) in cuts {
+        if let (Content::Xml { text, .. }, Some(new)) = (&mut parts[index].content, new) {
+            *text = new;
+        }
+    }
+    parts.retain(|part| !package::is_dropped(&part.name));
+    notes
+        .dropped
+        .insert("printer settings or the preview picture".to_owned());
+    Ok(())
+}
+
+/// Cuts the elements, or only the attribute, where `attr` is one of `values`.
+fn cut(
+    part: &Part,
+    element: &str,
+    attr: &str,
+    values: &HashSet<&str>,
+    whole: bool,
+) -> Result<Option<String>, Refusal> {
+    let Some(text) = part.text() else {
+        return Ok(None);
+    };
+    let xml = Xml::parse(text)?;
+    let mut edits = Edits::default();
+    for at in xml.all(element) {
+        for found in xml.attrs(at).iter().filter(|found| found.name == attr) {
+            if values.contains(&*xml.decoded(&found.value)?) {
+                edits.raw(
+                    if whole {
+                        xml.tokens[at].range.start..xml.tokens[xml.close(at)].range.end
+                    } else {
+                        xml.whole_attr(found)
+                    },
+                    "",
+                );
+            }
+        }
+    }
+    edits.apply(text)
+}
+
+pub struct Book<'a, 'r> {
+    parts: &'a [Part],
+    /// The XML parts, by their index in `parts`.
+    xml: BTreeMap<usize, Xml<'a>>,
+    sheets: Vec<Sheet<'r>>,
+    /// Which sheet a table is in.
+    tables: BTreeMap<String, usize>,
+    names: Names,
+    strings: Strings,
+    /// Whether text outside the cells is free text.
+    other_text: bool,
+}
+
+impl<'a, 'r> Book<'a, 'r> {
+    fn read(
+        turn: &dyn Turn,
+        parts: &'a [Part],
+        path: &str,
+        rules: &'r Rules,
+    ) -> Result<Self, Refusal> {
+        let mut xml = BTreeMap::new();
+        for (index, part) in parts.iter().enumerate() {
+            match part.text().map(Xml::parse) {
+                Some(Ok(parsed)) => drop(xml.insert(index, parsed)),
+                Some(Err(refusal)) if turn.masking() => return Err(refusal),
+                _ => {}
+            }
+        }
+        let part = |name: &str| xml.get(&find(parts, name)?);
+        let strings = Strings::read(part(STRINGS))?;
+        let mut names = Names::default();
+        let mut other_text = false;
+        let unknown = || Refusal::new("it is built in an unknown way");
+        let workbook = part(WORKBOOK).ok_or_else(unknown)?;
+        let relations = package::relations(parts, WORKBOOK)?;
+        let mut sheets = Vec::new();
+        for at in workbook.all("sheet") {
+            let name = workbook.attr(at, "name")?.ok_or_else(unknown)?.into_owned();
+            let ids = workbook.attrs(at).iter();
+            let mut ids = ids.filter(|attr| attr.name == "id" && !attr.prefix.is_empty());
+            let id = ids.next().map(|attr| &workbook.text[attr.value.clone()]);
+            let target = relations
+                .iter()
+                .find(|relation| Some(relation.id.as_str()) == id);
+            let target = target
+                .and_then(|target| target.part.clone())
+                .ok_or_else(unknown)?;
+            let real = turn.real(&name);
+            let table = rules.table(path, Some(&real));
+            if table.names_sheet(&real) {
+                names.shown_sheets.insert(name.clone());
+            }
+            other_text |= table.other_text();
+            let mut columns = BTreeMap::new();
+            if let Some(xml) = part(&target) {
+                for (column, header) in sheet::headers(xml, &strings, table.header_row())? {
+                    let rule = table.rule(&turn.real(&header));
+                    if rule.is_some() {
+                        names.ruled_columns.insert(header_key(&header));
+                    }
+                    columns.insert(column, rule);
+                }
+            }
+            sheets.push(Sheet {
+                name,
+                part: target,
+                rules: table,
+                columns,
+            });
+        }
+        for at in workbook.all("definedName") {
+            let name = workbook.attr(at, "name")?.unwrap_or_default();
+            names.defined.insert(header_key(&name));
+        }
+        let mut tables = BTreeMap::new();
+        for (index, sheet) in sheets.iter().enumerate() {
+            for relation in package::relations(parts, &sheet.part)? {
+                let Some(xml) = relation.part.and_then(|name| part(&name)) else {
+                    continue;
+                };
+                for at in xml.all("table") {
+                    for attr in ["name", "displayName"] {
+                        let name = header_key(&xml.attr(at, attr)?.unwrap_or_default());
+                        names.defined.insert(name.clone());
+                        tables.insert(name, index);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            parts,
+            xml,
+            sheets,
+            tables,
+            names,
+            strings,
+            other_text,
+        })
+    }
+
+    /// The new text of each part that changes.
+    fn turn(
+        mut self,
+        turn: &mut dyn Turn,
+        notes: &mut Notes,
+    ) -> Result<Vec<(usize, String)>, Refusal> {
+        let mut edits: BTreeMap<usize, Edits> = BTreeMap::new();
+        let mut formulas = false;
+        for sheet in &self.sheets {
+            let Some(index) = find(self.parts, &sheet.part) else {
+                continue;
+            };
+            let Some(xml) = self.xml.get(&index) else {
+                continue;
+            };
+            let mut cells = Cells {
+                xml,
+                sheet,
+                names: &self.names,
+                strings: &mut self.strings,
+                edits: edits.entry(index).or_default(),
+                unruled: &mut notes.unruled,
+            };
+            formulas |= cells.turn(turn)?;
+        }
+        let strings = find(self.parts, STRINGS);
+        let read = std::mem::replace(&mut self.strings, Strings::read(None)?);
+        if let Some(index) = strings {
+            edits.insert(index, read.finish(turn));
+        }
+        let fields = self.pivot_fields(turn)?;
+        for (&index, xml) in &self.xml {
+            let name = self.parts[index].name.as_str();
+            let edits = edits.entry(index).or_default();
+            if Some(index) == strings {
+                continue;
+            }
+            if name.starts_with("xl/charts/chart") {
+                self.chart(turn, xml, edits)?;
+            } else if let Some(fields) = fields.get(name) {
+                data::pivot(turn, xml, fields, edits)?;
+            }
+            self.others(turn, name, xml, edits)?;
+            if name == WORKBOOK && formulas && !turn.masking() {
+                recalculate(xml, edits);
+            }
+        }
+        let texts = edits.into_iter().filter_map(|(index, edits)| {
+            let text = self.parts[index].text()?;
+            edits.apply(text).transpose().map(|text| Ok((index, text?)))
+        });
+        texts.collect()
+    }
+
+    /// Everything that is not a cell, a shared string or a copy of cells.
+    fn others(
+        &self,
+        turn: &mut dyn Turn,
+        part: &str,
+        xml: &Xml<'_>,
+        edits: &mut Edits,
+    ) -> Result<(), Refusal> {
+        let is_sheet = part.starts_with("xl/worksheets/sheet");
+        let shown = document_text(part);
+        let mut at = 0;
+        while at < xml.tokens.len() {
+            let element = xml.name(at);
+            if is_sheet && element == "c" {
+                at = xml.close(at) + 1;
+                continue;
+            }
+            let Kind::Open { attrs, .. } = &xml.tokens[at].kind else {
+                at += 1;
+                continue;
+            };
+            if turn.masking() && REFUSED.iter().any(|(name, _)| *name == element) {
+                let why = REFUSED.iter().find(|(name, _)| *name == element);
+                return Err(Refusal::new(why.map_or("", |(_, why)| why)));
+            }
+            // A pseudonym does not fit into a property that is a number.
+            if turn.masking() && part == CUSTOM && CUSTOM_NUMBERS.contains(&element) {
+                return Err(Refusal::new(
+                    "a document property in it is a number or a date",
+                ));
+            }
+            for attr in attrs {
+                let what = ATTRS.iter().find(|(name, attrs, _)| {
+                    *name == element && attrs.split(' ').any(|name| name == attr.name)
+                });
+                let what = match what.map(|(_, _, what)| *what) {
+                    Some(What::Outside)
+                        if xml.attr(at, "TargetMode")?.as_deref() != Some("External") =>
+                    {
+                        None
+                    }
+                    Some(What::Style) if xml.attr(at, "builtinId")?.is_some() => None,
+                    what => what,
+                };
+                let done = part.starts_with("xl/pivotCache/") && data::is_copy(element, &attr.name);
+                if what.is_none() && (turn.masking() || attr.prefix == "xmlns" || done) {
+                    continue;
+                }
+                let value = xml.decoded(&attr.value)?;
+                if let Some(new) = self.other(turn, what.unwrap_or(What::Text), &value)? {
+                    edits.attr(xml, attr, &new);
+                }
+            }
+            // One text can be in several pieces, and a name can go from one into the next.
+            let whole = matches!(element, "text" | "p") && (self.other_text || !turn.masking());
+            if whole && xml.below(at, "t").next().is_some() {
+                let runs = Runs::below(xml, at)?;
+                if let Some(new) = turn.free(&runs.text) {
+                    runs.set(turn, edits, &new);
+                }
+                at = xml.close(at) + 1;
+                continue;
+            }
+            if let Some(range) = xml.inner(at) {
+                let text = xml.decoded(&range)?;
+                let what = match shown {
+                    Some(shown) if shown.contains(&element) => None,
+                    Some(_) => Some(self.document_place(part, element, &text)),
+                    None if part.ends_with(".vml") => {
+                        VML_TEXT.contains(&element).then_some(What::Text)
+                    }
+                    None => TEXTS
+                        .iter()
+                        .find(|(name, _)| *name == element)
+                        .map(|(_, what)| *what),
+                };
+                // The copies of cells in charts are turned with the chart.
+                let skipped = part.starts_with("xl/charts/") && element == "v";
+                let what = what.or((!turn.masking() && !skipped).then_some(What::Text));
+                if let Some(what) = what.filter(|_| !text.trim().is_empty()) {
+                    if let Some(new) = self.other(turn, what, &text)? {
+                        edits.text(range, &new);
+                    }
+                }
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+
+    fn document_place(&self, part: &str, element: &str, text: &str) -> What {
+        if part.ends_with("core.xml") && matches!(element, "creator" | "lastModifiedBy") {
+            return What::Person;
+        }
+        if part.ends_with("app.xml") && element == "lpstr" {
+            if self.sheets.iter().any(|sheet| sheet.name == text) {
+                return What::Sheet;
+            }
+            if text.contains('!') {
+                return What::Formula;
+            }
+        }
+        What::Text
+    }
+
+    fn other(
+        &self,
+        turn: &mut dyn Turn,
+        what: What,
+        text: &str,
+    ) -> Result<Option<String>, Refusal> {
+        Ok(match what {
+            What::Formula => self.names.formula(turn, None, text)?,
+            What::List => match text
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+            {
+                Some(list) if turn.masking() && !list.contains('"') => {
+                    let items = list.split(',').map(|item| {
+                        let hidden = turn.whole(VALUE, item);
+                        hidden.unwrap_or_else(|| item.to_owned())
+                    });
+                    Some(format!("\"{}\"", items.collect::<Vec<_>>().join(",")))
+                }
+                _ => self.names.formula(turn, None, text)?,
+            },
+            What::Sheet => self.names.sheet(turn, text),
+            What::Name => formula::named(turn, NAME, text),
+            What::Table => formula::named(turn, TABLE, text),
+            What::Column => self.names.column(turn, text),
+            What::Person => turn.whole(PERSON, text),
+            What::Outside => turn.whole(LINK, text),
+            What::Format if turn.masking() => hide_in_format(turn, text),
+            What::Text if turn.masking() && formula::is_generic(text) => None,
+            What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
+            What::Style if turn.masking() => turn.whole(VALUE, text),
+            What::Text | What::Style | What::Format => turn.free(text),
+        })
+    }
+}
+
+fn find(parts: &[Part], name: &str) -> Option<usize> {
+    parts.iter().position(|part| part.name == name)
+}
+
+/// What a place outside the cells holds.
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    Formula,
+    /// The choices of a cell: a formula, or `"Ayşe Yılmaz,Can Öz"`.
+    List,
+    Sheet,
+    Name,
+    Table,
+    Column,
+    Person,
+    /// The target of a link that leads out of the workbook.
+    Outside,
+    /// The code of a number format, which can have text in quotes.
+    Format,
+    /// The name of a cell style that the user made.
+    Style,
+    Text,
+}
+
+/// Attributes with content, by element. Several names are separated by spaces.
+const ATTRS: &[(&str, &str, What)] = &[
+    ("absPath", "url", What::Text),
+    ("cNvPr", "name descr title", What::Text),
+    ("cacheField", "name", What::Column),
+    ("cacheField", "caption", What::Text),
+    ("cellStyle", "name", What::Style),
+    ("cfRule", "text", What::Text),
+    ("cfvo", "val", What::Formula),
+    ("customFilter", "val", What::Text),
+    ("customWorkbookView", "name", What::Text),
+    ("dataField", "name", What::Text),
+    (
+        "dataValidation",
+        "error errorTitle prompt promptTitle",
+        What::Text,
+    ),
+    ("definedName", "name", What::Name),
+    (
+        "definedName",
+        "comment customMenu description help statusBar",
+        What::Text,
+    ),
+    ("fileSharing", "userName", What::Person),
+    (
+        "filter",
+        "val name description stringValue1 stringValue2",
+        What::Text,
+    ),
+    ("hlinkClick", "tooltip", What::Text),
+    ("hlinkHover", "tooltip", What::Text),
+    ("hyperlink", "display tooltip", What::Text),
+    ("hyperlink", "location", What::Formula),
+    ("item", "n", What::Text),
+    ("numFmt", "formatCode", What::Format),
+    ("pageField", "name cap", What::Text),
+    ("person", "displayName", What::Person),
+    ("person", "userId", What::Text),
+    ("pivotCacheDefinition", "refreshedBy", What::Person),
+    ("pivotField", "name subtotalCaption", What::Text),
+    (
+        "pivotTableDefinition",
+        "name dataCaption grandTotalCaption errorCaption missingCaption rowHeaderCaption \
+         colHeaderCaption tag",
+        What::Text,
+    ),
+    ("property", "name linkTarget", What::Text),
+    ("protectedRange", "name", What::Text),
+    ("Relationship", "Target", What::Outside),
+    ("shape", "alt title", What::Text),
+    ("sheet", "name", What::Sheet),
+    ("sheetPr", "codeName", What::Name),
+    ("sp", "textlink", What::Formula),
+    ("table", "comment", What::Text),
+    ("table", "name displayName", What::Table),
+    ("tableColumn", "name", What::Column),
+    ("tableColumn", "totalsRowLabel uniqueName", What::Text),
+    ("workbookPr", "codeName", What::Name),
+    ("worksheetSource", "name", What::Table),
+    ("worksheetSource", "sheet", What::Sheet),
+];
+
+/// Elements with content.
+const TEXTS: &[(&str, What)] = &[
+    ("author", What::Person),
+    ("calculatedColumnFormula", What::Formula),
+    ("definedName", What::Formula),
+    ("evenFooter", What::Text),
+    ("evenHeader", What::Text),
+    ("f", What::Formula),
+    ("firstFooter", What::Text),
+    ("firstHeader", What::Text),
+    ("formatCode", What::Format),
+    ("formula", What::Formula),
+    ("formula1", What::List),
+    ("formula2", What::Formula),
+    ("oddFooter", What::Text),
+    ("oddHeader", What::Text),
+    ("t", What::Text),
+    ("text", What::Text),
+    ("totalsRowFormula", What::Formula),
+];
+
+/// Elements of old drawings that hold what the user wrote. The others hold numbers.
+const VML_TEXT: [&str; 8] = ["div", "font", "span", "b", "i", "u", "p", "textbox"];
+
+/// Elements that keep values in ways that are not turned.
+const REFUSED: [(&str, &str); 7] = [
+    ("scenarios", "it has scenarios, which keep values of cells"),
+    (
+        "top10",
+        "it has a top-ten filter, which keeps a value of a cell",
+    ),
+    (
+        "dynamicFilter",
+        "it has a filter that keeps values of cells",
+    ),
+    (
+        "calculatedItems",
+        "a pivot table in it has calculated items",
+    ),
+    ("consolidation", "a pivot table in it joins several ranges"),
+    ("externalData", "a chart in it has a table of its own"),
+    (
+        "webPublishItems",
+        "it has settings for publishing on the web",
+    ),
+];
+
+const CUSTOM_NUMBERS: [&str; 15] = [
+    "i1", "i2", "i4", "i8", "int", "ui1", "ui2", "ui4", "ui8", "uint", "r4", "r8", "decimal", "cy",
+    "date",
+];
+
+/// The elements of document properties that tell nothing about people or content. All others are
+/// hidden.
+fn document_text(part: &str) -> Option<&'static [&'static str]> {
+    Some(match part {
+        "docProps/core.xml" => &[
+            "created",
+            "modified",
+            "lastPrinted",
+            "revision",
+            "version",
+            "language",
+        ],
+        "docProps/app.xml" => &[
+            "Application",
+            "AppVersion",
+            "DocSecurity",
+            "ScaleCrop",
+            "LinksUpToDate",
+            "SharedDoc",
+            "HyperlinksChanged",
+            "TotalTime",
+            "i4",
+        ],
+        CUSTOM => &["bool", "filetime"],
+        _ => return None,
+    })
+}
+
+/// Hides words in quotes. Units such as `"TL"` stay.
+fn hide_in_format(turn: &mut dyn Turn, code: &str) -> Option<String> {
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""([^"]*)""#).expect("the pattern is constant"));
+    let mut hidden = String::new();
+    let mut end = 0;
+    for quoted in QUOTED.captures_iter(code).filter_map(|found| found.get(1)) {
+        if quoted
+            .as_str()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            <= 4
+        {
+            continue;
+        }
+        if let Some(new) = turn.whole(VALUE, quoted.as_str()) {
+            hidden.push_str(&code[end..quoted.start()]);
+            hidden.push_str(&new);
+            end = quoted.end();
+        }
+    }
+    (end > 0).then(|| hidden + &code[end..])
+}
+
+/// Makes the program that opens the file work out its formulas: an agent's tools leave results
+/// that belong to pseudonyms.
+fn recalculate(workbook: &Xml<'_>, edits: &mut Edits) {
+    if let Some(at) = workbook.all("calcPr").next() {
+        let attrs = workbook.attrs(at);
+        if let Some(attr) = attrs.iter().find(|attr| attr.name == "fullCalcOnLoad") {
+            edits.attr(workbook, attr, "1");
+        } else {
+            let name = workbook.tokens[at].name.end;
+            edits.raw(name..name, " fullCalcOnLoad=\"1\"");
+        }
+    } else if let Some(at) = workbook
+        .all("definedNames")
+        .chain(workbook.all("sheets"))
+        .next()
+    {
+        let end = workbook.tokens[workbook.close(at)].range.end;
+        let prefix = workbook.prefix(at);
+        edits.raw(end..end, format!("<{prefix}calcPr fullCalcOnLoad=\"1\"/>"));
+    }
+}
+
+/// Looks once more for known values in a finished part, in a way that does not depend on the lists
+/// above.
+fn check(turn: &dyn Turn, part: &Part) -> Result<(), Refusal> {
+    let Some(text) = part.text() else {
+        return Ok(());
+    };
+    let xml = Xml::parse(text)?;
+    let leak = || Refusal(format!("a real value is left in {}", part.name));
+    for at in 0..xml.tokens.len() {
+        // Names that the formats themselves use, such as "Microsoft Excel".
+        const FIXED: [&str; 6] = [
+            "Type",
+            "ContentType",
+            "Ignorable",
+            "Requires",
+            "uri",
+            "typeface",
+        ];
+        for attr in xml.attrs(at) {
+            let fixed = attr.prefix == "xmlns" || FIXED.contains(&attr.name.as_str());
+            if !fixed && attr.name != "xmlns" && turn.leaks(&xml.decoded(&attr.value)?) {
+                return Err(leak());
+            }
+        }
+        let token = &xml.tokens[at];
+        let is_fixed = at > 0 && xml.name(at - 1) == "Application";
+        let content = matches!(token.kind, Kind::Text | Kind::Other) && !is_fixed;
+        if content && turn.leaks(&xml.decoded(&token.range)?) {
+            return Err(leak());
+        }
+        if matches!(xml.name(at), "si" | "is" | "p" | "text")
+            && matches!(token.kind, Kind::Open { .. })
+            && turn.leaks(&Runs::below(&xml, at)?.text)
+        {
+            return Err(leak());
+        }
+    }
+    Ok(())
 }
