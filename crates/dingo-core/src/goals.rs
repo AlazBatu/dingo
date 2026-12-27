@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -313,12 +312,12 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+fn git_output(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    crate::git::command(dir, args)?.output()
+}
+
 fn git_rev_parse(dir: &Path, rev: &str) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--verify", rev])
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let out = git_output(dir, &["rev-parse", "--verify", rev]).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -330,19 +329,15 @@ fn git_rev_parse(dir: &Path, rev: &str) -> Option<String> {
     }
 }
 
-fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
+pub(crate) fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
     if !dir.exists() || crate::workspace::git_is_apple_stub() {
         return None;
     }
     let head = match git_rev_parse(dir, "HEAD") {
         Some(sha) => sha,
         None => {
-            let is_git = Command::new("git")
-                .args(["rev-parse", "--git-dir"])
-                .current_dir(dir)
-                .output()
-                .ok()
-                .is_some_and(|o| o.status.success());
+            let is_git =
+                git_output(dir, &["rev-parse", "--git-dir"]).is_ok_and(|out| out.status.success());
             if !is_git {
                 return None;
             }
@@ -350,11 +345,8 @@ fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
         }
     };
 
-    let status_out = Command::new("git")
-        .args(["status", "--porcelain=v1", "--untracked-files=all"])
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let status = ["status", "--porcelain=v1", "--untracked-files=all"];
+    let status_out = git_output(dir, &status).ok()?;
     if !status_out.status.success() {
         return None;
     }
@@ -364,15 +356,11 @@ fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
     hash = fnv1a_update(hash, b"\0status\0");
     hash = fnv1a_update(hash, &status_out.stdout);
 
-    if let Ok(diff_out) = Command::new("git").args(["diff"]).current_dir(dir).output() {
+    if let Ok(diff_out) = git_output(dir, &["diff"]) {
         hash = fnv1a_update(hash, b"\0diff\0");
         hash = fnv1a_update(hash, &diff_out.stdout);
     }
-    if let Ok(cached_out) = Command::new("git")
-        .args(["diff", "--cached"])
-        .current_dir(dir)
-        .output()
-    {
+    if let Ok(cached_out) = git_output(dir, &["diff", "--cached"]) {
         hash = fnv1a_update(hash, b"\0cached\0");
         hash = fnv1a_update(hash, &cached_out.stdout);
     }
@@ -398,15 +386,12 @@ fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
     Some(format!("{head}:{hash:016x}"))
 }
 
-fn git_has_changes_from_base(dir: &Path, base_branch: Option<&str>) -> bool {
+pub(crate) fn git_has_changes_from_base(dir: &Path, base_branch: Option<&str>) -> bool {
     if !dir.exists() || crate::workspace::git_is_apple_stub() {
         return false;
     }
-    if let Ok(status_out) = Command::new("git")
-        .args(["status", "--porcelain=v1", "--untracked-files=all"])
-        .current_dir(dir)
-        .output()
-    {
+    let status = ["status", "--porcelain=v1", "--untracked-files=all"];
+    if let Ok(status_out) = git_output(dir, &status) {
         if status_out.status.success()
             && !String::from_utf8_lossy(&status_out.stdout)
                 .trim()
@@ -922,6 +907,7 @@ mod tests {
     use std::env;
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use uuid::Uuid;
 
     struct TempDirGuard(PathBuf);

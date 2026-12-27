@@ -13,8 +13,7 @@ use crate::config::ProjectConfig;
 use crate::skipped::clip;
 use crate::trust::printable;
 use crate::workspace::{
-    git_command, run_git, run_git_raw, run_verification_commands_with_options_in_project,
-    WorkspaceError,
+    run_git, run_git_raw, run_verification_commands_with_options_in_project, WorkspaceError,
 };
 
 /// Names the ignored files that a new worktree gets too, in the syntax of `.gitignore`.
@@ -107,9 +106,7 @@ fn copy_matching(
 
 /// Those of `files` that Git ignores in `worktree`.
 fn ignored_in(worktree: &Path, files: &[&str]) -> Result<BTreeSet<String>, WorkspaceError> {
-    let mut git = git_command()?
-        .args(["check-ignore", "-z", "--stdin"])
-        .current_dir(worktree)
+    let mut git = crate::git::command(worktree, &["check-ignore", "-z", "--stdin"])?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
