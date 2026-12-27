@@ -46,7 +46,11 @@ const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
         "/pages",
         "Routines, bots, rooms, notes, costs, settings",
     ),
-    ("/decided", "/decided", dingo_core::features::DECIDED),
+    (
+        "/assumptions",
+        "/assumptions",
+        "What agents decided without asking you",
+    ),
     ("/routines", "/routines", "Tasks that start by themselves"),
     ("/bots", "/bots", "Agents with a name and a role"),
     ("/rooms", "/rooms", "Several bots discuss one question"),

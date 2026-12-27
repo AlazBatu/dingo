@@ -184,7 +184,7 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Pack & Bot Profiles** | Dedicated bot personas (`Alpha`, `Hunter`, `Scout`, `Forge`, or custom profiles) with versioned instructions, scoped memory (global, project, bot, bot-project), and per-role fallback routing. |
 | **Rooms** | Multi-bot group chat with `@bot` / `@everyone` routing and natural voice addressing. |
 | **Board & Routines** | Shared project scratchpad, and routines on a week calendar that repeat or run once (`dingo schedule run-due`). |
-| **Questions & Decisions** | An agent can ask you to choose and shows what each choice changes. What it decided without asking you is on a list, so you can correct it: the Watchdog adds what Hunter did not mention, and Dingo asks Alpha when it forgets. Answer in the app or in the terminal. |
+| **Questions & Assumptions** | An agent can ask you to choose and shows what each choice changes. What it decided without asking you is under "Assumptions", so you can correct it: the Watchdog adds what Hunter did not mention, and Dingo asks Alpha when it forgets. Answer in the app or in the terminal. |
 | **Notifications** | Dingo tells you when a session finishes or needs an answer while you look at another app (macOS and Linux). |
 | **Review** | Approve or reject each change. Rejected changes hold the merge back, and one button puts them in the message box for the agent. |
 | **Files** | Preview of Word, Excel, CSV, PDF, Markdown, notebooks and images next to the chat, with notes on a cell or a paragraph that go back to the agent. |
