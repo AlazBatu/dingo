@@ -6343,7 +6343,7 @@ def test_edit_and_undo_in_the_chat():
         for far in (True, False):
             message = users.filter(has_text=question) if far else users.last
             for kind in ("edit", "undo"):
-                for doing in ("typing", "dialog", "nothing"):
+                for doing in ("typing", "typed and deleted", "dialog", "nothing"):
                     get("#chat-scroll").hover()
                     for _ in range(12):
                         page.mouse.wheel(0, -1500 if far else 1500)
@@ -6358,6 +6358,9 @@ def test_edit_and_undo_in_the_chat():
                     count = len(asked)
                     if doing == "typing":
                         page.keyboard.type("Next")
+                    elif doing == "typed and deleted":
+                        page.keyboard.type("N")
+                        page.keyboard.press("Backspace")
                     elif doing == "dialog":
                         page.keyboard.press("Meta+f" if page.evaluate("navigator.platform").startswith("Mac") else "Control+f")
                         expect(page.get_by_role("searchbox", name="Search this conversation")).to_be_focused()
@@ -6369,6 +6372,8 @@ def test_edit_and_undo_in_the_chat():
                     assert len(asked) == count, where
                     if doing == "typing":
                         expect(main).to_have_value("Next and on")
+                    elif doing == "typed and deleted":
+                        expect(main).to_have_value(" and on")
                     elif doing == "dialog":
                         expect(page.get_by_role("searchbox", name="Search this conversation")).to_have_value(" and on")
                         page.keyboard.press("Escape")
@@ -6619,6 +6624,9 @@ def test_long_chat():
         assert asked == sorted(set(asked), reverse=True), f"a page was loaded twice: {asked}"
         assert page.evaluate("document.querySelectorAll('#timeline *').length") <= many * 1.5
 
+        # Chromium can still have a turn of the wheel to do, which would come after the button.
+        scroller.evaluate("""async s => { for (let at, still = 0; still < 10; still = s.scrollTop === at ? still + 1 : 0) {
+            at = s.scrollTop; await new Promise(requestAnimationFrame); } }""")
         page.click("#jump-latest-btn")
         expect(get("#timeline")).to_contain_text("News for the end.")
         assert scroller.evaluate("s => s.scrollTop") == 0
@@ -6705,6 +6713,72 @@ def test_long_chat():
             expect(get("#timeline")).to_contain_text(f"The last line, {i}.")
             page.wait_for_timeout(150)
         assert page.evaluate("least") > 0, "the chat went empty for a moment"
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_a_chat_comes_to_rest_wherever_somebody_stops():
+    """What is on the page depends on the place alone, so filling ends, also with messages of very different heights."""
+    saved, problems, chat = [dict(r) for r in runs], [], []
+    runs[1]["status"] = "completed"
+
+    def add(role, kind, text):
+        chat.append(dict(seq=len(chat) + 1, role=role, created_at_ms=NOW, event=dict(type=kind, text=text)))
+
+    for i in range(36):
+        add("user", "text_delta", f"Question {i}. " + "More words. " * (0, 90, 0, 30)[i % 4])
+        for j in range((1, 5, 2)[i % 3]):
+            add("alpha", "thinking", "I look at it. " * 9)
+            add("alpha", "text_delta", "\n\n".join(["A line of an answer. " * (1, 40, 8, 1, 8)[(i + j) % 5]] * (1, 12, 3, 3)[(i + 3 * j) % 4]))
+
+    def handler(route):
+        url = route.request.url
+        if not url.split("?")[0].endswith("/zephyr/events"):
+            return respond(route)
+        after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+        route.fulfill(json=dict(events=[e for e in chat if e["seq"] > after], truncated=False))
+
+    # Brings the end of a message to the edge of what is on the page, and passes it in small steps. A
+    # message there must not come because it is away, and go because it is there.
+    restless = """async () => {
+        const s = document.getElementById('chat-scroll'), list = document.getElementById('timeline'), found = [];
+        let swaps = 0;
+        new MutationObserver(() => swaps++).observe(list, { childList: true, subtree: true });
+        const rests = async () => {
+            for (let tries = 0; tries < 20; tries++) {
+                const at = s.scrollTop;
+                swaps = 0;
+                for (let n = 0; n < 5; n++) await new Promise(requestAnimationFrame);
+                if (!swaps && s.scrollTop === at) return true;
+            }
+            return false; };
+        const edge = s.getBoundingClientRect().bottom + NEAR;
+        for (let up = 3000; up < s.scrollHeight - s.clientHeight - 3000; up += 5200) {
+            s.scrollTop = -up;
+            await rests();
+            const ends = [...list.querySelectorAll(':scope > :not(.chat-gap)')].map(n => n.getBoundingClientRect().bottom - edge);
+            s.scrollTop += ends.sort((a, b) => Math.abs(a) - Math.abs(b))[0] - 44;
+            for (let step = 0; step < 22; step++) {
+                s.scrollTop += 4;
+                if (await rests()) continue;
+                found.push(s.scrollTop);
+                break;
+            }
+        }
+        return found; }""".replace("NEAR", re.search(r"var NEAR = (\d+);", HTML.read_text())[1])
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.set_default_timeout(5000)
+        keep_errors(page, problems, ("error",))
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#timeline")).to_contain_text("Question 35")
+        page.wait_for_timeout(300)
+        found = page.evaluate(restless)
+        assert not found, f"the chat goes on filling while nobody touches it, at {found}"
         browser.close()
     runs[:] = saved
     forget_requests()

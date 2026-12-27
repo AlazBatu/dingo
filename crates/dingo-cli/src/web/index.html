@@ -8258,6 +8258,8 @@
        it, so the cost does not grow with the chat. The rest stands as gaps with the height it
        had when it was last seen, or a guess. A list is filled by its units, and the turns in
        it by their rows, in the same way.
+       A gap takes exactly the room of what it stands for, margins too. If it did not, each
+       swap would move the text, which asks for another swap, and the chat would tremble for ever.
        What leaves or comes above the reader cannot move the text, since a chat is scrolled from
        its end. What was guessed wrong below the reader is put right by `keepEnd`.
        ------------------------------------------------------------------- */
@@ -8292,26 +8294,35 @@
     }
     /* Shows what is wanted of `units` in `parent`, and sets `look.came` when something came or went. */
     function fillPart(parent, units, look) {
-      var old = parent.units || {}, shown = parent.shown || [], tall = look.tall, at = {}, sums = [0], known = 0, count = 0;
-      shown.forEach(function (one, i) {
+      var old = parent.units || {}, shown = parent.shown || [], tall = look.tall, at = {}, known = 0, count = 0;
+      /* Never measured by what stands next to it: that can be a gap. */
+      shown.forEach(function (one) {
         if (one.gap || !one.node.isConnected) return;
-        var next = shown[i + 1], end = next && next.node.isConnected ? next.node.offsetTop
-          : one.node.offsetParent === parent ? parent.offsetHeight : parent.offsetTop + parent.offsetHeight;
-        tall.set(one.key, Math.max(0, end - one.node.offsetTop));
+        var style = getComputedStyle(one.node);
+        tall.set(one.key, { size: one.node.getBoundingClientRect().height, before: parseFloat(style.marginTop), after: parseFloat(style.marginBottom) });
       });
-      units.forEach(function (u) { if (tall.has(u.key)) { known += tall.get(u.key); count++; } });
-      var guess = count ? known / count : parent === look.list ? 300 : 60;
-      units.forEach(function (u, i) { at[u.key] = i; sums.push(sums[i] + (tall.has(u.key) ? tall.get(u.key) : guess)); });
+      units.forEach(function (u) { var t = tall.get(u.key); if (t) { known += t.before + t.size + t.after; count++; } });
+      var guess = { size: count ? Math.round(known / count) : parent === look.list ? 300 : 60, before: 0, after: 0 };
+      /* From the top of the first unit: where each one begins and ends. Margins add up in the list, and in a turn the larger one counts. */
+      var tops = [], ends = [], total = 0, below = 0;
+      units.forEach(function (u, i) {
+        var t = tall.get(u.key) || guess;
+        at[u.key] = i;
+        tops.push(total + (parent === look.list ? below + t.before : Math.max(below, t.before)));
+        ends.push(total = tops[i] + t.size);
+        below = t.after;
+      });
+      total += below;
       /* Where the units stand now: from the first one in view, or from the end that is known. */
       var rect = parent.getBoundingClientRect(), base = null;
       if (shown.length) shown.some(function (one) {
         if (at[one.key] === undefined || !one.node.isConnected) return false;
         var now = one.node.getBoundingClientRect();
         if (now.bottom <= look.top) return false;
-        base = now.top - sums[at[one.key]];
+        base = now.top - tops[at[one.key]];
         return true;
       });
-      if (base === null || !look.reads) base = look.reads && rect.top >= look.bottom ? rect.top : rect.bottom - sums[units.length];
+      if (base === null || !look.reads) base = look.reads && rect.top >= look.bottom ? rect.top : rect.bottom - total;
       var from = look.top - NEAR, to = look.bottom + NEAR, first = Infinity, last = -1;
       function held(u) {
         var node = old[u.key] && old[u.key].node;
@@ -8329,26 +8340,27 @@
       }
       var next = [], gap = null, came = false;
       units.forEach(function (u, i) {
-        if (base + sums[i + 1] > from && base + sums[i] < to || i >= first && i <= last || held(u)) {
+        if (base + ends[i] > from && base + tops[i] < to || i >= first && i <= last || held(u)) {
           gap = null;
           came = came || !old[u.key];
           next.push(u);
         } else {
           came = came || !!old[u.key];
-          if (!gap) next.push(gap = chatGap(u.key));
-          gap.sig += sums[i + 1] - sums[i];
+          var t = tall.get(u.key) || guess;
+          if (!gap) next.push(gap = chatGap(u.key, tops[i], t.before));
+          gap.sig = 'height:' + (ends[i] - gap.top) + 'px;margin:' + gap.before + 'px 0 ' + t.after + 'px';
         }
       });
       look.came = look.came || came;
       reconcile(parent, next, look);
       parent.shown = next.map(function (u) { return { key: u.gap || u.key, gap: !!u.gap, node: parent.units[u.key].node }; });
     }
-    function chatGap(key) {
-      return { key: 'gap:' + key, gap: key, sig: 0, build: function (old) {
+    function chatGap(key, top, before) {
+      return { key: 'gap:' + key, gap: key, top: top, before: before, sig: '', build: function (old) {
         var node = old || el('div', 'chat-gap');
         /* Somebody who goes from button to button, or a screen reader, comes to what is not there. */
         if (!old) node.append(plainButton('sr-only', 'More messages', function () { node.scrollIntoView({ block: 'end' }); }));
-        node.style.height = this.sig + 'px';
+        node.style.cssText = this.sig;
         return node;
       } };
     }
@@ -14466,10 +14478,12 @@
         chatEnd.go();
         sendOff(item.id, document.getElementById('timeline'), chatEnd, from);
       }
-      var main = document.getElementById('main-input'), draft = main.value;
+      var main = document.getElementById('main-input'), draft = main.value, typed = false;
       main.focus({ preventScroll: true });
+      /* Also when the box is as before by then: they deleted the words, or sent them. */
+      main.addEventListener('input', function () { typed = true; }, { once: true });
       /* A refusal can come while they type or use a dialog. A space on Undo would send it again. */
-      function busy() { return !c.input || document.activeElement !== main || main.value !== draft; }
+      function busy() { return !c.input || document.activeElement !== main || typed || main.value !== draft; }
       apiPost('/api/runs/' + encodeURIComponent(c.runId) + '/take-back', ask).then(function (r) {
         if (leaving[c.runId]) leaving[c.runId].done = true;
         if (item) {
