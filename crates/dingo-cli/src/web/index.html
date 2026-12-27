@@ -7946,7 +7946,7 @@
       return next;
     }
 
-    function crewSign(run) { return run.id + ':' + run.status + (run.workflow ? ':' + run.workflow.id + run.workflow.status : ''); }
+    function crewSign(run) { return run.id + ':' + run.status + (run.workflow ? ':' + run.workflow.id + run.workflow.status + run.workflow.done : ''); }
     function stepName(run) { return run.workflow.step.replace(/_/g, ' '); }
     function crewRow(run) {
       var row = el('button', 'crew-row');
@@ -7966,8 +7966,8 @@
       var label = 'Delegated to ' + (runs.length === 1 ? runName(runs[0]) : runs.length + ' agents');
       if (flow) {
         active = flow.status === 'running';
-        var ended = runs.filter(function (r) { return r.status === 'completed' || r.status === 'ready_for_merge'; }).length;
-        label = 'Workflow ' + flow.name + (active ? ', ' + ended + ' of ' + plural(flow.steps, 'step') + ' done' : flow.status === 'completed' ? ' finished, ' + plural(flow.steps, 'step') : flow.status === 'cancelled' ? ' stopped' : ' failed');
+        var part = flow.done + ' of ' + plural(flow.steps, 'step');
+        label = 'Workflow ' + flow.name + (active ? ', ' + part + ' done' : flow.status === 'completed' ? ' finished, ' + (flow.done < flow.steps ? part : plural(flow.steps, 'step')) : flow.status === 'cancelled' ? ' stopped' : ' failed');
       }
       var node = foldRow(flow ? 'delegation workflow' : 'delegation', keyPrefix + 'c' + runs[0].id, {
         icon: 'flow', busy: active, err: !!flow && flow.status === 'failed', label: label

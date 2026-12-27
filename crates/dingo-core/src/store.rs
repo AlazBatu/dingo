@@ -3550,6 +3550,8 @@ pub struct WorkflowSeat {
     pub step: String,
     /// How many steps the workflow has.
     pub steps: i64,
+    /// How many of them were done, not skipped or failed.
+    pub done: i64,
 }
 
 impl SqliteStore {
@@ -3673,7 +3675,9 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT s.run_id, w.id, w.workflow_name, w.status, s.step_id,
-                    (SELECT COUNT(*) FROM workflow_step_runs all_s WHERE all_s.workflow_run_id = w.id)
+                    (SELECT COUNT(*) FROM workflow_step_runs all_s WHERE all_s.workflow_run_id = w.id),
+                    (SELECT COUNT(*) FROM workflow_step_runs all_s WHERE all_s.workflow_run_id = w.id
+                     AND all_s.status IN ('completed', 'ready_for_merge'))
              FROM (SELECT * FROM workflow_runs ORDER BY created_at_ms DESC LIMIT 200) w
              JOIN workflow_step_runs s ON s.workflow_run_id = w.id WHERE s.run_id IS NOT NULL",
         )?;
@@ -3684,6 +3688,7 @@ impl SqliteStore {
                 status: row.get(3)?,
                 step: row.get(4)?,
                 steps: row.get(5)?,
+                done: row.get(6)?,
             };
             Ok((row.get(0)?, seat))
         })?;
@@ -6922,7 +6927,11 @@ r#"
             (seat.name.as_str(), seat.step.as_str(), seat.steps),
             ("council", "a", 2)
         );
-        assert_eq!(seat.status, "running");
+        assert_eq!((seat.status.as_str(), seat.done), ("running", 0));
+        store
+            .mark_workflow_step_finished("wf", "a", Some("run-a"), "completed", 3, None)
+            .unwrap();
+        assert_eq!(store.workflow_seats().unwrap()["run-a"].done, 1);
 
         assert!(store.workflow_models("wf").unwrap().is_empty());
         let models = vec!["one".to_owned()];
