@@ -159,20 +159,13 @@ static ENDING: LazyLock<Regex> = LazyLock::new(|| {
 
 static EMAILS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"[\w.+%'-]*[\w+%-]@[\w-]+(?:\.[\w-]+)+"));
-static ELEVEN_DIGITS: LazyLock<Regex> = LazyLock::new(|| pattern(r"[1-9][0-9]{10}"));
-static IBANS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"[A-Za-z]{2}[0-9]{2}(?:[ \u{a0}-]?[A-Za-z0-9]){11,30}"));
-static TURKISH_PHONES: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?:0[ .-]?)?\(?[2-58][0-9]{2}\)?[ .\-/]{0,2}[0-9]{3}[ .-]?[0-9]{2}[ .-]?[0-9]{2}")
-});
-static FOREIGN_PHONES: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?:\+|00)[ ]?[1-9][0-9 ().\-/]{6,20}[0-9]"));
-
 fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("the pattern is constant")
 }
 
-/// Turkish identity numbers, IBANs, phone numbers and e-mail addresses in `text`.
+/// Turkish identity numbers, IBANs, phone numbers and e-mail addresses in `text`. Each place where
+/// one can start is tried by itself, so that a wrong guess never hides the number after it. The
+/// results can overlap.
 pub fn patterns(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     let mut add = |range: Range<usize>, label: &str| {
@@ -184,47 +177,99 @@ pub fn patterns(text: &str) -> Vec<Span> {
     for found in EMAILS.find_iter(text) {
         add(found.range(), EMAIL);
     }
-    if !text.bytes().any(|byte| byte.is_ascii_digit()) {
-        return spans;
-    }
-    for found in IBANS.find_iter(text) {
-        if stands_alone(text, &(found.start()..found.start())) {
-            if let Some(length) = iban_length(&text[found.start()..]) {
-                add(found.start()..found.start() + length, IBAN);
+    let bytes = text.as_bytes();
+    let is_digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    for at in (0..bytes.len()).filter(|at| is_digit(*at)) {
+        let letters = at.checked_sub(2).and_then(|start| text.get(start..at));
+        if let Some(country) = letters.filter(|country| country.is_ascii()) {
+            if let Some(length) = iban_length(country, &text[at - 2..]) {
+                add(at - 2..at - 2 + length, IBAN);
             }
         }
-    }
-    for found in ELEVEN_DIGITS.find_iter(text) {
-        if stands_alone(text, &found.range()) && is_tckn(found.as_str()) {
-            add(found.range(), TCKN);
+        if at > 0 && is_digit(at - 1) {
+            continue;
         }
-    }
-    for found in FOREIGN_PHONES.find_iter(text) {
-        let digits = found.as_str().bytes().filter(u8::is_ascii_digit).count();
-        if (8..=17).contains(&digits) && stands_alone(text, &found.range()) {
-            add(found.range(), PHONE);
+        let run = text[at..].bytes().take_while(u8::is_ascii_digit).count();
+        if is_tckn(&text[at..at + run]) {
+            add(at..at + run, TCKN);
         }
-    }
-    for found in TURKISH_PHONES.find_iter(text) {
-        let number = found.as_str();
-        // Ten digits in a row are a phone number when they start like a mobile one.
-        let bare = number.len() == 10 && !number.starts_with('5');
-        if !bare && stands_alone(text, &found.range()) {
-            add(found.range(), PHONE);
+        if let Some(range) = phone(text, at) {
+            add(range, PHONE);
         }
     }
     spans
 }
 
-/// Whether no letter or digit touches `range`.
-fn stands_alone(text: &str, range: &Range<usize>) -> bool {
-    let before = text[..range.start].chars().next_back();
-    let after = text[range.end..].chars().next();
-    let after = after.filter(|_| !range.is_empty());
-    ![before, after]
-        .into_iter()
-        .flatten()
-        .any(char::is_alphanumeric)
+struct Digit {
+    value: u8,
+    end: usize,
+    /// Whether something stands between it and the digit before.
+    apart: bool,
+}
+
+/// The phone number whose first digit is at `at`.
+fn phone(text: &str, at: usize) -> Option<Range<usize>> {
+    let mut digits: Vec<Digit> = Vec::new();
+    let mut gap = 0;
+    for (index, c) in text[at..].char_indices() {
+        if c.is_ascii_digit() {
+            digits.push(Digit {
+                value: c as u8,
+                end: at + index + 1,
+                apart: gap > 0,
+            });
+            gap = 0;
+        } else if " \u{a0}\u{202f}\t().-/".contains(c) && gap < 3 && digits.len() < 20 {
+            gap += 1;
+        } else {
+            break;
+        }
+    }
+    let before = text[..at].strip_suffix(' ').unwrap_or(&text[..at]);
+    let has_plus = before.ends_with('+');
+    let length = turkish_length(&digits).or_else(|| foreign_length(&digits, has_plus))?;
+    let end = digits[length - 1].end;
+    let mut start = if has_plus { before.len() - 1 } else { at };
+    if text[..start].ends_with('(') && text[start..end].contains(')') {
+        start -= 1;
+    }
+    Some(start..end)
+}
+
+/// Ten digits after `0`, `90` or both, or alone in the usual groups.
+fn turkish_length(digits: &[Digit]) -> Option<usize> {
+    let values: Vec<u8> = digits.iter().map(|digit| digit.value).collect();
+    ["00900", "0090", "900", "90", "0", ""]
+        .iter()
+        .find_map(|prefix| {
+            let number = digits.get(prefix.len()..prefix.len() + 10)?;
+            let next = digits.get(prefix.len() + 10);
+            let area = matches!(number[0].value, b'2'..=b'5' | b'8') && !number[1].apart;
+            let fits = values.starts_with(prefix.as_bytes())
+                && area
+                && !number[2].apart
+                && next.is_none_or(|next| next.apart);
+            let gaps = |at: &usize| number[*at].apart;
+            let is_usual = (1..10).filter(gaps).all(|at| matches!(at, 3 | 6 | 8))
+                && ((1..10).any(|at| gaps(&at)) || number[0].value == b'5');
+            (fits && (!prefix.is_empty() || is_usual)).then_some(prefix.len() + 10)
+        })
+}
+
+/// 8 to 15 digits after `+` or `00`, up to the end of a group.
+fn foreign_length(digits: &[Digit], has_plus: bool) -> Option<usize> {
+    let zeros = digits
+        .iter()
+        .take_while(|digit| digit.value == b'0')
+        .count();
+    let prefix = match (has_plus, zeros) {
+        (true, 0) => 0,
+        (false, 2) => 2,
+        _ => return None,
+    };
+    let is_end = |length: &usize| digits.get(*length).is_none_or(|next| next.apart);
+    let most = digits.len().min(prefix + 15);
+    (prefix + 8..=most).rev().find(is_end)
 }
 
 /// The checksum of a Turkish identity number.
@@ -233,34 +278,48 @@ fn is_tckn(digits: &str) -> bool {
     let [d1, d2, d3, d4, d5, d6, d7, d8, d9, tenth, eleventh] = digits[..] else {
         return false;
     };
+    if d1 == 0 {
+        return false;
+    }
     let odd = d1 + d3 + d5 + d7 + d9;
     let even = d2 + d4 + d6 + d8;
     (odd * 7 + 10 * 9 - even) % 10 == tenth && (odd + even + tenth) % 10 == eleventh
 }
 
-/// The longest start of `text` that is an IBAN. A Turkish one with a wrong checksum counts too: 24
+/// How many signs the IBANs of each country have.
+const IBAN_LENGTHS: &str = "AD24 AE23 AL28 AT20 AZ28 BA20 BE16 BG22 BH22 BI27 BR29 BY28 CH21 CR22 \
+    CY28 CZ24 DE22 DJ27 DK18 DO28 EE20 EG29 ES24 FI18 FK18 FO18 FR27 GB22 GE22 GI23 GL18 GR27 GT28 \
+    HN28 HR21 HU28 IE22 IL23 IQ23 IS26 IT27 JO30 KW30 KZ20 LB28 LC32 LI21 LT20 LU20 LV21 LY25 MC27 \
+    MD24 ME22 MK19 MN20 MR27 MT31 MU30 NI28 NL18 NO15 OM23 PK24 PL28 PS29 PT25 QA29 RO24 RS22 RU33 \
+    SA24 SC31 SD18 SE24 SI19 SK24 SM27 SO23 ST25 SV28 TL23 TN24 TR26 UA29 VA22 VG24 XK20 YE30";
+
+/// The length of the IBAN at the start of `text`, which begins with `country`. Any signs can stand
+/// between its groups, also the end of a line. A Turkish one with a wrong checksum counts too: 24
 /// digits after TR are nothing else, and a mistyped one still tells a lot.
-fn iban_length(text: &str) -> Option<usize> {
+fn iban_length(country: &str, text: &str) -> Option<usize> {
+    let country = country.to_ascii_uppercase();
+    let mut lengths = IBAN_LENGTHS.split_whitespace();
+    let length: usize = lengths.find_map(|entry| entry.strip_prefix(&country)?.parse().ok())?;
     let mut signs = String::new();
-    let mut longest = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            ' ' | '\u{a0}' | '-' => continue,
-            c if c.is_ascii_alphanumeric() => signs.push(c.to_ascii_uppercase()),
-            _ => break,
+    let mut gap = 0;
+    for (at, c) in text.char_indices() {
+        if !c.is_ascii_alphanumeric() {
+            gap += 1;
+            if gap > 3 || c.is_alphanumeric() {
+                return None;
+            }
+            continue;
         }
-        let ends = !chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
-        let turkish =
-            signs.len() == 26 && signs.starts_with("TR") && signs[2..].parse::<u128>().is_ok();
-        if ends && (turkish || ((15..=34).contains(&signs.len()) && has_iban_checksum(&signs))) {
-            longest = Some(at + c.len_utf8());
-        }
-        if turkish || signs.len() == 34 {
-            break;
+        gap = 0;
+        signs.push(c.to_ascii_uppercase());
+        if signs.len() == length {
+            let next = text[at + 1..].bytes().next();
+            let ends = !next.is_some_and(|next| next.is_ascii_digit());
+            let turkish = country == "TR" && signs[2..].bytes().all(|sign| sign.is_ascii_digit());
+            return (ends && (turkish || has_iban_checksum(&signs))).then_some(at + 1);
         }
     }
-    longest
+    None
 }
 
 fn has_iban_checksum(signs: &str) -> bool {
@@ -393,6 +452,58 @@ mod tests {
             "Sipariş 4500012345",
         ] {
             assert_eq!(found(&none, text), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn no_pattern_hides_the_next_one() {
+        const TR: &str = "TR33 0006 1005 1978 6457 8413 26";
+        const DE: &str = "DE89 3704 0044 0532 0130 00";
+        let none = Finder::default();
+        let glued = TR.replace(' ', "");
+        for (text, values) in [
+            (format!("Fatura2025 {TR}"), vec![TR]),
+            (format!("ab20 {TR}"), vec![TR]),
+            (format!("DE2025 {glued}"), vec![&*glued]),
+            (format!("{TR} {TR}"), vec![TR, TR]),
+            (format!("{DE} {TR} {DE}"), vec![DE, TR, DE]),
+            (format!("{glued} / {glued}"), vec![&*glued, &*glued]),
+            (format!("IBAN{glued}ya"), vec![&*glued]),
+            (
+                "TR33 0006 1005 1978\r\n6457 8413 26".to_owned(),
+                vec!["TR33 0006 1005 1978\r\n6457 8413 26"],
+            ),
+            ("905321234567".to_owned(), vec!["905321234567"]),
+            ("90 532 123 45 67".to_owned(), vec!["90 532 123 45 67"]),
+            ("902121234567 no".to_owned(), vec!["902121234567"]),
+            ("0532 1234 567".to_owned(), vec!["0532 1234 567"]),
+            ("tel05321234567".to_owned(), vec!["05321234567"]),
+            ("(532) 123 45 67".to_owned(), vec!["(532) 123 45 67"]),
+            (
+                "0532 123 45 67 0533 123 45 67".to_owned(),
+                vec!["0532 123 45 67", "0533 123 45 67"],
+            ),
+            ("TC10000000146".to_owned(), vec!["10000000146"]),
+            ("10000000146 10000000146".to_owned(), vec!["10000000146"; 2]),
+        ] {
+            assert_eq!(found(&none, &text), values, "{text}");
+        }
+        // Where one number ends and the next starts is not always clear, but no digit stays.
+        for text in [
+            "+90 532 123 45 67 0533 123 45 67",
+            // The end of the first and the start of the second look like a phone number too.
+            "GB05-7142-1702-5858-0856-25 90406 0363805",
+            "+49 30 901820 +90 532 123 45 67",
+            "00905321234567 905321234567",
+        ] {
+            let mut left = text.to_owned();
+            for span in all(&none, text).iter().rev() {
+                left.replace_range(span.range.clone(), "");
+            }
+            assert!(
+                !left.contains(|c: char| c.is_ascii_digit()),
+                "{text}: {left}"
+            );
         }
     }
 

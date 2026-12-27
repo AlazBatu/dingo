@@ -144,7 +144,18 @@ fn workbook() -> Parts {
              <numFmt numFmtId=\"165\" formatCode=\"&quot;Biçim Birol&quot;\\ 0\"/></numFmts>\
              <fonts count=\"1\"><font><name val=\"Calibri\"/></font></fonts>\
              <cellStyles count=\"2\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/>\
-             <cellStyle name=\"Stil Suzan\" xfId=\"1\"/></cellStyles></styleSheet>"
+             <cellStyle name=\"Stil Suzan\" xfId=\"1\"/></cellStyles>\
+             <tableStyles count=\"1\" defaultTableStyle=\"Varsayilan Vural\" defaultPivotStyle=\"PivotStyleLight16\">\
+             <tableStyle name=\"Tablo Stili Temel\" count=\"0\"/></tableStyles><extLst><ext><x14:slicerStyles xmlns:x14=\"x14\" defaultSlicerStyle=\"Dilim Demet\"/>\
+             <x15:timelineStyles xmlns:x15=\"x15\" defaultTimelineStyle=\"Zaman Zerrin\"/></ext></extLst></styleSheet>"
+        ),
+    );
+    add(
+        "xl/theme/theme1.xml",
+        format!(
+            "{HEAD}<a:theme xmlns:a=\"a\" name=\"Tema Teoman\"><a:themeElements><a:clrScheme name=\"Renk Refik\"/>\
+             <a:fontScheme name=\"Office\"><a:latin typeface=\"Isik Dagitim Sans\"/></a:fontScheme><a:fmtScheme name=\"Bicim Bora\"/></a:themeElements>\
+             <a:prstGeom><a:gd name=\"adj1\" fmla=\"val 5\"/></a:prstGeom></a:theme>"
         ),
     );
     let strings: String = STRINGS
@@ -237,7 +248,8 @@ fn workbook() -> Parts {
         format!(
             "{HEAD}<table {MAIN} id=\"1\" name=\"Tablo_Taner\" displayName=\"Tablo_Taner\" ref=\"A1:C3\"><tableColumns count=\"2\">\
              <tableColumn id=\"1\" name=\"Müşteri\" totalsRowLabel=\"Toplam Turgut\"/><tableColumn id=\"2\" name=\"Hale Tunç\">\
-             <calculatedColumnFormula>Tablo_Taner[[#This Row],[Hale Tunç]]</calculatedColumnFormula></tableColumn></tableColumns></table>"
+             <calculatedColumnFormula>Tablo_Taner[[#This Row],[Hale Tunç]]</calculatedColumnFormula></tableColumn></tableColumns>\
+             <tableStyleInfo name=\"Tablo Stili Temel\" showRowStripes=\"1\"/></table>"
         ),
     );
     add(
@@ -302,7 +314,7 @@ fn workbook() -> Parts {
 const REAL: &str = "Hale Tunç Örnek Tarım Ayşe Yılmaz İpek Işık Kaan Uslu Selim Rana Berna \
     Yavuz Asuman Adnan Serpil Tülay Metin Şahin Oya Özge Pelin kemal Mehmet Kaya Sibel Birol Suzan \
     Dağıtım Yok Fikret Taner Sabiha Sönmez Sami Kenan İlhan Seda Leyla Kerim Gülay Ülkü Alper emre \
-    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Engin Gonca \
+    sirket Yeliz Kübra Yunus Yeşim Koray Kadriye Turgut Şule Reha Kutlu ötesi Ercan Vildan Karışık Kazım Kamil Sıla Dilek Bülent Barış Engin Demet Zerrin Vural Temel Teoman Refik Bora Dagitim Gonca \
     Esra Yasin Özlem Kadir Vedat Aliye Ömer Tolga 1234.5 45678 98765 31415 7.0000000000000007E-2 \
     1481.48 136079 73500 1.37 8642.5";
 
@@ -446,6 +458,14 @@ fn the_copy_stays_a_workbook_that_makes_sense() {
     );
     assert!(sheet.contains(&format!("location=\"'{tab}'!A1\"")));
     assert!(masked["docProps/app.xml"].contains(&format!("<vt:lpstr>{tab}</vt:lpstr>")));
+    // A style has one name, and what the formats name themselves stays.
+    let styles = &masked["xl/styles.xml"];
+    let start = styles.find("<tableStyle name=\"").unwrap() + "<tableStyle name=\"".len();
+    let style = &styles[start..start + styles[start..].find('"').unwrap()];
+    assert!(masked["xl/tables/table1.xml"].contains(&format!("<tableStyleInfo name=\"{style}\"")));
+    assert!(styles.contains("defaultPivotStyle=\"PivotStyleLight16\""));
+    let theme = &masked["xl/theme/theme1.xml"];
+    assert!(theme.contains("<a:fontScheme name=\"Office\">") && theme.contains("name=\"adj1\""));
     // Multiplied numbers keep their ratio in the cell, the chart and the pivot table.
     let number = |text: &str, before: &str| -> f64 {
         let from = text

@@ -28,7 +28,12 @@ fn pattern(pattern: &str) -> Regex {
 /// Names that the program gives by itself. They tell nothing.
 static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"^(?i:_xl(?:nm|fn|ws|eta)\..*|(?:sheet|sayfa|table|tablo|chart|grafik|pivottable|textbox|comment|picture|resim) ?[0-9]*)$",
+        r"(?ix)^(?:
+            _xl(?:nm|fn|ws|eta)\..*
+            | (?:sheet|sayfa|table|tablo|chart|grafik|pivottable|textbox|comment|picture|resim)\x20?[0-9]*
+            | (?:table|pivot|slicer|timeslicer)style(?:light|medium|dark)[0-9]+
+            | office(?:\x20(?:theme|temasi|teması))?(?:\x20[0-9]{4}\x20-\x20[0-9]{4})?
+        )$",
     )
 });
 static CELL: LazyLock<Regex> =
@@ -52,8 +57,9 @@ pub fn named(turn: &mut dyn Turn, label: &'static str, name: &str) -> Option<Str
 
 impl Names {
     pub fn sheet(&self, turn: &mut dyn Turn, name: &str) -> Option<String> {
-        if self.shown_sheets.contains(name) && turn.free(name).is_none() {
-            return None;
+        if self.shown_sheets.contains(name) {
+            turn.show(name);
+            turn.free(name)?;
         }
         named(turn, SHEET, name)
     }

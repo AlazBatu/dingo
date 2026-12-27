@@ -198,6 +198,9 @@ fn turn_file(
         .ok()
         .filter(|text| !text.contains('\0'));
     let text = text.ok_or(Refusal::new("it is not saved as UTF-8"))?;
+    if turn.has_key_in(text) {
+        return Err(holds_key());
+    }
     let (mark, text) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text),
@@ -207,6 +210,10 @@ fn turn_file(
         _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
     };
     Ok(format!("{mark}{turned}").into_bytes())
+}
+
+pub(crate) fn holds_key() -> Refusal {
+    Refusal::new("it holds the key of the vault")
 }
 
 fn turned_parts(turn: &mut dyn Turn, parts: &[String]) -> Vec<String> {
@@ -287,10 +294,16 @@ fn check(source: &Path, target: &Path, vault: &Vault, existing: Existing) -> Res
     if target.starts_with(&source) || source.starts_with(&target) {
         return Err(Error::Folder("one of the two folders is inside the other"));
     }
-    let vault = resolve(vault.path())?;
-    if vault.starts_with(&source) || vault.starts_with(&target) {
+    let vault_file = resolve(vault.path())?;
+    if vault_file.starts_with(&source) || vault_file.starts_with(&target) {
         return Err(Error::Folder(
             "the vault is inside one of the folders; keep it where no agent reads",
+        ));
+    }
+    let key_file = vault.key_file().map(resolve).transpose()?;
+    if key_file.is_some_and(|key| key.starts_with(&source) || key.starts_with(&target)) {
+        return Err(Error::Folder(
+            "the key file is inside one of the folders; keep it where no agent reads",
         ));
     }
     Ok(())
