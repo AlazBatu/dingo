@@ -65,6 +65,9 @@ pub struct Report {
     pub unclear: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
+    /// Cells that look as if they hold several names, one of which is not searched for in free text:
+    /// a department, a place, a single letter, or `Kaya ve Oğulları`, which can be one or two.
+    pub not_searched: u64,
     /// How many pseudonyms were turned back.
     pub turned_back: u64,
     /// Pseudonyms that the vault does not know. They stay as they are.
@@ -182,6 +185,7 @@ fn mask_with(
         report.unclear += masker.counts.unclear;
         report.other_spelling += masker.counts.other_spelling;
         report.not_numbers += masker.counts.not_numbers;
+        report.not_searched += masker.counts.not_searched;
     }
     Ok(report)
 }
