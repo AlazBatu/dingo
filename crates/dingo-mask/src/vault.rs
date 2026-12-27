@@ -1,0 +1,373 @@
+//! The encrypted file that knows which pseudonym stands for which real value.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::hmac;
+use serde::{Deserialize, Serialize};
+
+use crate::detect::Finder;
+use crate::key::{random_bytes, to_hex, Key, KeySource};
+use crate::number::Factor;
+use crate::pseudonym::{Found, Labels};
+use crate::{files, fold, Error, Result};
+
+const MAGIC: &[u8] = b"dingo-mask vault 1\n";
+const ID_BYTES: usize = 16;
+const HEADER: usize = MAGIC.len() + ID_BYTES;
+
+/// Whether a value was a number or text where it was found. A workbook needs to know when the
+/// value goes back into a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Form {
+    /// Seen only in files that do not tell, such as csv.
+    Unknown,
+    Number,
+    Text,
+    Both,
+}
+
+impl Form {
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, form) | (form, Self::Unknown) => form,
+            (one, other) if one == other => one,
+            _ => Self::Both,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    label: String,
+    digits: String,
+    value: String,
+    form: Form,
+    /// The rules or a pattern said what the value is, so it is searched for in free text.
+    named: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Contents {
+    /// Chooses the numbers of the pseudonyms, so that they do not tell the order of the values.
+    secret: [u8; 32],
+    factor: u64,
+    entries: Vec<Entry>,
+}
+
+/// Counts that say nothing about the values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// How many values each kind of pseudonym stands for.
+    pub kinds: BTreeMap<String, usize>,
+    /// Values that are too short to be looked for in free text.
+    pub too_short: usize,
+}
+
+/// Its `Debug` output shows no value.
+pub struct Vault {
+    path: PathBuf,
+    id: [u8; ID_BYTES],
+    key: Key,
+    key_file: Option<PathBuf>,
+    contents: Contents,
+    by_value: HashMap<String, usize>,
+    by_name: HashMap<(String, String), usize>,
+    per_label: HashMap<String, u64>,
+    labels: Labels,
+    changed: bool,
+    /// Held while this process may write.
+    lock: Option<File>,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("entries", &self.contents.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vault {
+    /// Makes an empty vault at `path`, which must be free.
+    pub fn create(path: &Path, keys: &KeySource) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            files::create_private_dir(dir)?;
+        }
+        let lock = lock(path)?;
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(Error::VaultExists);
+        }
+        let id = random_bytes()?;
+        let key = keys.create(path, &to_hex(&id))?;
+        let contents = Contents {
+            secret: random_bytes()?,
+            factor: Factor::from_random(u64::from_le_bytes(random_bytes()?)).stored(),
+            entries: Vec::new(),
+        };
+        let mut vault = Self::new(path, id, key, contents, Some(lock));
+        vault.key_file = keys.file();
+        vault.changed = true;
+        vault.save().inspect_err(|_| keys.discard(&to_hex(&id)))?;
+        Ok(vault)
+    }
+
+    /// Opens the vault to read it. Another process may write at the same time.
+    pub fn open(path: &Path, keys: &KeySource) -> Result<Self> {
+        Self::load(path, keys, None)
+    }
+
+    /// Opens the vault to add values. Waits until no other process does.
+    pub fn open_to_write(path: &Path, keys: &KeySource) -> Result<Self> {
+        if !path.is_file() {
+            return Err(Error::NoVault);
+        }
+        let lock = lock(path)?;
+        Self::load(path, keys, Some(lock))
+    }
+
+    fn load(path: &Path, keys: &KeySource, lock: Option<File>) -> Result<Self> {
+        let file = match fs::read(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoVault),
+            Err(err) => return Err(err.into()),
+        };
+        if file.len() < HEADER + NONCE_LEN || !file.starts_with(MAGIC) {
+            return Err(Error::VaultClosed);
+        }
+        let (header, sealed) = file.split_at(HEADER);
+        let (nonce, sealed) = sealed.split_at(NONCE_LEN);
+        let id: [u8; ID_BYTES] = header[MAGIC.len()..]
+            .try_into()
+            .map_err(|_| Error::VaultClosed)?;
+        let key = keys.load(path, &to_hex(&id))?;
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| Error::VaultClosed)?;
+        let mut sealed = sealed.to_vec();
+        let contents = cipher(&key)?
+            .open_in_place(nonce, Aad::from(header), &mut sealed)
+            .map_err(|_| Error::VaultClosed)?;
+        // The error of the parser would repeat a value.
+        let contents: Contents =
+            serde_json::from_slice(contents).map_err(|_| Error::VaultClosed)?;
+        if Factor::from_stored(contents.factor).is_none() {
+            return Err(Error::VaultClosed);
+        }
+        let mut vault = Self::new(path, id, key, contents, lock);
+        vault.key_file = keys.file();
+        Ok(vault)
+    }
+
+    fn new(
+        path: &Path,
+        id: [u8; ID_BYTES],
+        key: Key,
+        contents: Contents,
+        lock: Option<File>,
+    ) -> Self {
+        let mut vault = Self {
+            path: path.to_owned(),
+            id,
+            key,
+            key_file: None,
+            by_value: HashMap::new(),
+            by_name: HashMap::new(),
+            per_label: HashMap::new(),
+            labels: Labels::new(contents.entries.iter().map(|entry| entry.label.as_str())),
+            contents,
+            changed: false,
+            lock,
+        };
+        for at in 0..vault.contents.entries.len() {
+            vault.index(at);
+        }
+        vault
+    }
+
+    fn index(&mut self, at: usize) {
+        let entry = &self.contents.entries[at];
+        let label = fold::loose(&entry.label);
+        self.by_value.insert(fold::same_value_key(&entry.value), at);
+        *self.per_label.entry(label.clone()).or_default() += 1;
+        self.by_name.insert((label, entry.digits.clone()), at);
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes the vault when something was added. The old file stays until the new one is
+    /// complete.
+    pub fn save(&mut self) -> Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        if self.lock.is_none() {
+            return Err(Error::Folder("the vault was opened to read only"));
+        }
+        let mut file = MAGIC.to_vec();
+        file.extend(self.id);
+        let nonce: [u8; NONCE_LEN] = random_bytes()?;
+        let mut sealed = serde_json::to_vec(&self.contents).map_err(|_| Error::VaultClosed)?;
+        cipher(&self.key)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&file[..]),
+                &mut sealed,
+            )
+            .map_err(|_| Error::VaultClosed)?;
+        file.extend(nonce);
+        file.extend(sealed);
+        files::replace(&self.path, &file)?;
+        self.changed = false;
+        Ok(())
+    }
+
+    /// The pseudonym of `value`, a new one when the vault does not know it. The flag tells that
+    /// the vault keeps another spelling, which is the one that comes back.
+    pub(crate) fn pseudonym(
+        &mut self,
+        value: &str,
+        label: &str,
+        named: bool,
+        form: Form,
+    ) -> (String, bool) {
+        let value = value.trim();
+        let key = fold::same_value_key(value);
+        let at = match self.by_value.get(&key) {
+            Some(&at) => {
+                let entry = &mut self.contents.entries[at];
+                let form = entry.form.and(form);
+                if form != entry.form || (named && !entry.named) {
+                    entry.form = form;
+                    entry.named |= named;
+                    self.changed = true;
+                }
+                at
+            }
+            None => {
+                let digits = self.free_digits(label, &key);
+                self.labels.add(label);
+                self.contents.entries.push(Entry {
+                    label: label.to_owned(),
+                    digits,
+                    value: value.to_owned(),
+                    form,
+                    named,
+                });
+                self.changed = true;
+                let at = self.contents.entries.len() - 1;
+                self.index(at);
+                at
+            }
+        };
+        let entry = &self.contents.entries[at];
+        (
+            format!("{}_{}", entry.label, entry.digits),
+            entry.value != value,
+        )
+    }
+
+    /// Digits that no other value with this label has. At most half of the numbers of a length are
+    /// used before the next length starts, so a free one is always near.
+    fn free_digits(&self, label: &str, key: &str) -> String {
+        let label = fold::loose(label);
+        let used = self.per_label.get(&label).copied().unwrap_or(0);
+        let mut width = 3;
+        while 10_u64.pow(width) < 2 * (used + 1) {
+            width += 1;
+        }
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, &self.contents.secret);
+        let mut attempt = 0_u64;
+        loop {
+            let tag = hmac::sign(&secret, format!("{attempt}\0{label}\0{key}").as_bytes());
+            let first = tag.as_ref()[..8].iter();
+            let number = first.fold(0_u64, |number, byte| number << 8 | u64::from(*byte));
+            let number = number % 10_u64.pow(width);
+            let digits = format!("{number:0>width$}", width = width as usize);
+            let name = (label.clone(), digits);
+            if !self.by_name.contains_key(&name) {
+                return name.1;
+            }
+            attempt += 1;
+        }
+    }
+
+    /// The real value behind a pseudonym.
+    pub(crate) fn real(&self, found: &Found) -> Option<(&str, Form)> {
+        let entry = &self.contents.entries[*self.by_name.get(&found.name)?];
+        Some((&entry.value, entry.form))
+    }
+
+    pub(crate) fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    pub(crate) fn factor(&self) -> Factor {
+        Factor::from_stored(self.contents.factor).expect("it was checked when the vault was opened")
+    }
+
+    /// A search for the values in the vault, also those of earlier runs. `shown` are names of
+    /// columns and sheets that the rules name now. They do not count as long as nothing said that
+    /// they are more than a name.
+    pub(crate) fn finder(&self, shown: &HashSet<String>) -> Finder {
+        let mut finder = Finder::default();
+        for entry in &self.contents.entries {
+            let is_shown = || shown.contains(&fold::same_value_key(&entry.value));
+            if entry.named || is_distinct(&entry.value) && !is_shown() {
+                finder.add(&entry.value, &entry.label);
+            }
+        }
+        finder
+    }
+
+    /// Whether the key is in `text`.
+    pub(crate) fn has_key_in(&self, text: &str) -> bool {
+        let key = self.key.to_hex();
+        let mut windows = text.as_bytes().windows(key.len());
+        windows.any(|part| part.eq_ignore_ascii_case(key.as_bytes()))
+    }
+
+    pub(crate) fn key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
+    }
+
+    pub fn status(&self) -> Status {
+        let mut kinds = BTreeMap::new();
+        let mut finder = Finder::default();
+        let mut too_short = 0;
+        for entry in &self.contents.entries {
+            *kinds.entry(entry.label.clone()).or_default() += 1;
+            if entry.named && !finder.add(&entry.value, &entry.label) {
+                too_short += 1;
+            }
+        }
+        Status { kinds, too_short }
+    }
+}
+
+/// Whether a value that nothing named is worth a search. A single word such as "Evet" would make
+/// every text unreadable.
+fn is_distinct(value: &str) -> bool {
+    let is_number = value.bytes().all(|byte| byte.is_ascii_digit());
+    fold::words(value).len() > 1 || is_number && value.len() >= 5
+}
+
+fn cipher(key: &Key) -> Result<LessSafeKey> {
+    let key = UnboundKey::new(&AES_256_GCM, key.bytes()).map_err(|_| Error::VaultClosed)?;
+    Ok(LessSafeKey::new(key))
+}
+
+/// The lock is a file of its own, because the vault itself is replaced on every save.
+fn lock(vault: &Path) -> Result<File> {
+    let mut name = vault.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    let file = files::private_file()
+        .create(true)
+        .truncate(false)
+        .open(vault.with_file_name(name))?;
+    file.lock()?;
+    Ok(file)
+}
